@@ -143,9 +143,9 @@ pub fn preview_only_explanation(reason: &str) -> String {
     )
 }
 
-/// A panel notice for a raw shown from its embedded preview (Edit, Info): an amber info icon,
-
-/// `notice:previewOnly:{key}`. `true` when the button was clicked.
+/// Panel notice for a raw shown from its embedded preview (Edit, Info): amber info icon, "Preview only", explanation, and
+/// Reload from Disk (`button:reloadPreviewOnly:{key}`: file a newer version can decode, offline when its library opened).
+/// Registered as `notice:previewOnly:{key}`. `true` when the button was clicked.
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let mut reload = false;
     let t = Tokens::get(ui.ctx());
@@ -223,7 +223,6 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, shade: Shade, t: &Tokens, thu
     let y = rect.center().y;
     let h = 1.0;
     if shade != Shade::Plain && track_stops(track).is_none() {
-
         let hh = h + 0.5;
         let steps: u32 = 48;
         let mut mesh = egui::Mesh::default();
@@ -241,11 +240,9 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, shade: Shade, t: &Tokens, thu
         }
         p.add(egui::Shape::mesh(mesh));
         if matches!(track, Track::Centered) {
-
             p.rect_filled(Rect::from_center_size(pos2(rect.center().x, y), vec2(1.0, 6.0)), 0.0, t.text_label);
         }
     } else if let Some(stops) = track_stops(track) {
-
         let n = stops.len().max(2) - 1;
         let steps = 48;
         for i in 0..steps {
@@ -347,7 +344,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     let row_h = if two_rows {
         t.slider_row_h + TWO_ROW_EXTRA + TWO_ROW_TEXT_H * (k - 1.0)
     } else if compact {
-
         crate::theme::COMPACT_SLIDER_ROW_H.max(font.size + 4.0)
     } else {
         t.slider_row_h
@@ -451,7 +447,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         && let (Some(origin), Some(p)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
         && (p.x - origin.x).abs() >= SCRUB_START
     {
-
         typing = None;
         ui.data_mut(|m| m.remove::<(String, u8, bool)>(typing_id));
         ui.memory_mut(|m| m.surrender_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
@@ -487,7 +482,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     }
     let mut v = value;
     if let Some(mut pos) = scrub {
-
         if !scrub_started && value_resp.dragged() {
             let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
             let dx = ui.input(|i| i.pointer.delta().x);
@@ -508,7 +502,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             ui.data_mut(|m| m.insert_temp(scrub_id, pos));
         }
     } else if let Some((mut text, frames, pressed)) = typing.take() {
-
         let opening_release = pressed && value_released;
         if opening_release {
             ui.memory_mut(|m| m.request_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
@@ -531,7 +524,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             typing = Some((text.clone(), frames, pressed));
             ui.data_mut(|m| m.insert_temp(typing_id, (text, frames, pressed)));
         } else if field.ending.is_some() || !field.editing || !enabled {
-
             let cancelled = !enabled || field.cancelled();
             if let Some(nv) = typed_value(spec, &text).filter(|nv| !cancelled && (nv - value).abs() > 1e-12) {
                 out.value = Some(nv);
@@ -549,7 +541,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         out.value = Some(spec.default);
         v = spec.default;
     } else {
-
         // distance (6 points): a slow, careful drag moved nothing for a second or two (ported from OneSlips,
 
         let early_id = id.with("drag-early");
@@ -579,7 +570,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             let grab_id = id.with("grab");
             let at = |x: f32, grab: f32| f64::from((x - grab - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
             let nv = if fine {
-
                 let fine_id = id.with("fine-pos");
                 let dx = ui.input(|i| i.pointer.delta().x);
                 let kept = ui.data(|m| m.get_temp::<f64>(fine_id)).filter(|&p| (spec.snap(spec.value_at(p)) - value).abs() < step / 2.0);
@@ -592,7 +582,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 });
                 spec.value_at(pos)
             } else if start_now {
-
                 let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
                 let grab = if on_thumb(origin) { origin.x - to_x(value) } else { 0.0 };
                 let pos = at(p.x, grab);
@@ -602,7 +591,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 });
                 spec.value_at(pos)
             } else if crate::theme::slider_control(ui.ctx()).on_slider() {
-
                 let accel_id = id.with("accel-pos");
                 let dx = ui.input(|i| i.pointer.delta().x);
                 let pos = (ui.data(|m| m.get_temp::<f64>(accel_id)).unwrap_or_else(|| spec.position(value))
@@ -611,7 +599,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 ui.data_mut(|m| m.insert_temp(accel_id, pos));
                 spec.value_at(pos)
             } else {
-
                 let grab = ui.data(|m| m.get_temp::<f32>(grab_id)).unwrap_or(0.0);
                 spec.value_at(at(p.x, grab))
             };
@@ -623,7 +610,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         } else if !ended
             && resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
-
             && !on_thumb(p)
         {
             let nv = spec.snap(from_x(p.x));
@@ -669,7 +655,6 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         if !enabled || typing.is_some() || out.value.is_some() || !pointer_in_row || dx.abs() <= dy.abs() {
             ui.data_mut(|m| m.remove::<f32>(side_id));
         } else {
-
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
             let mut remainder = ui.data(|m| m.get_temp::<f32>(side_id)).unwrap_or(0.0);
             let steps = wheel_nudges(&mut remainder, dx);
@@ -805,7 +790,6 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     }
     let mut out = SliderOut::default();
     if more && enabled {
-
         let held_id = id.with("more-held");
         let held = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t).unwrap_or(0.0));
         let still = ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
@@ -851,7 +835,6 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
             field.response.request_focus();
             typing = Some((text, frames.saturating_add(1)));
         } else if field.ending.is_some() || !field.editing || !enabled {
-
             let cancelled = !enabled || field.cancelled();
             if let Some(nv) = typed_value(spec, &text).filter(|nv| !cancelled && (nv - value).abs() > 1e-12) {
                 out.value = Some(nv);
@@ -875,7 +858,6 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
         out.value = Some(spec.default);
         v = spec.default;
     } else {
-
         let early_id = id.with("drag-early");
         let pressed = enabled && resp.is_pointer_button_down_on();
         let was: bool = ui.data(|m| m.get_temp(early_id)).unwrap_or(false);
@@ -973,7 +955,6 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
         p.with_clip_rect(fill.intersect(p.clip_rect())).rect_filled(pill, radius, c);
     }
     if let Some(stops) = track_stops(&spec.track) {
-
         let line = Rect::from_min_max(
             pos2(pill.left() + radius, pill.bottom() - 6.0),
             pos2((pill.right() - radius).max(pill.left() + radius), pill.bottom() - 4.0),
@@ -1003,12 +984,10 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     p.galley(pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0), galley, text_c);
     let mut after = label_rect.left() + gw;
     if (v - spec.default).abs() > 1e-9 && !spec.id.starts_with("wb.") {
-
         p.circle_filled(pos2(after + 7.0, label_rect.center().y), 2.5, t.pick);
         after += 10.0;
     }
     if more {
-
         let m = Rect::from_center_size(pos2(after + 12.0, label_rect.center().y), egui::Vec2::splat(12.0));
         crate::icons::paint(p, m, crate::icons::Icon::More, t.text_dim);
         register(ui.ctx(), format!("sliderMore:{}", spec.id), m);
@@ -1044,7 +1023,6 @@ const MAX_LABEL_COL: f32 = 76.0;
 
 impl SliderGeometry {
     fn new(row: Rect, label_col: f32, k: f32) -> Self {
-
         let (pad_l, pad_r, gap) = (12.0, PANEL_PAD_R, 8.0);
         let label = Rect::from_min_size(pos2(row.left() + pad_l, row.top()), vec2(label_col, row.height()));
         let value =
@@ -1055,8 +1033,8 @@ impl SliderGeometry {
         Self { label, track, value }
     }
 
-    /// The Compact layout's row (LAYOUT-DENSE, ported from OneSlips): on the rows' shared margins
-
+    /// Compact layout row (LAYOUT-DENSE, ported from OneSlips): shared margins ([`PAD_L`], [`PAD_R`]), name right-aligned
+    /// [`NAME_GAP`] before the track so it never hits the thumb at the left end (gap shrinks in very narrow rows).
     fn dense(row: Rect, label_col: f32, k: f32) -> Self {
         let left = row.left() + PAD_L;
         let right = (row.right() - PAD_R).max(left);
@@ -1528,7 +1506,6 @@ pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -
     if one_row {
         draw(ui, 0..labels.len(), &mut clicked);
     } else {
-
         ui.horizontal_wrapped(|ui| {
             for i in 0..labels.len() {
                 draw(ui, i..i + 1, &mut clicked);
@@ -1558,7 +1535,6 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     let rows = items.chunks(per_row).count();
     let outer_y = ui.spacing().item_spacing.y;
     for (row_i, row) in items.chunks(per_row).enumerate() {
-
         ui.spacing_mut().item_spacing.y = if row_i + 1 < rows { gap } else { outer_y };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -1770,7 +1746,6 @@ mod tests {
 
     #[test]
     fn wheel_steps_accumulate_small_movements_and_preserve_direction() {
-
         let notch = crate::theme::WHEEL_LINE_POINTS;
         let mut remainder = 0.0;
         assert_eq!(wheel_nudges(&mut remainder, notch * 0.375), 0.0);
@@ -1836,11 +1811,11 @@ mod tests {
         }
     }
 
-    /// A typed value and a keyboard nudge land where [`ControlSpec::snap`] puts the same number, for every
-    /// control and for values inside, at the ends of and far outside its range (one snap rule: a slider
-    /// path that re-inlined its own rounding would show here). The one deliberate difference: a typed
-    /// number that is not finite is refused (`None`, the slider keeps its value), where `snap` gives
-    /// the default; a nudge from a value that is not a number gives the default, as `snap` does (on its steps).
+    /// A typed value and a keyboard nudge land where [`ControlSpec::snap`] puts the same number, for every control and
+    /// for values inside, at the ends of and far outside its range (one snap rule: a slider path re-inlining its own
+    /// rounding would show here). One deliberate difference: a non-finite typed number is refused (`None`, the slider
+    /// keeps its value) where `snap` gives the default; a nudge from a non-number gives the default, as `snap` does (on
+    /// its steps).
     #[test]
     fn typed_values_and_nudges_land_where_snap_does() {
         for spec in lcc_develop::controls::CONTROLS {

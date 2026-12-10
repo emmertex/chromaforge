@@ -47,7 +47,7 @@ pub(crate) type RetouchStub = fn(&[u8], usize, usize, &[PartRequest]) -> Vec<Ret
 #[derive(Default)]
 pub(crate) struct RetouchJobs {
     pub pending: Vec<RetouchKey>,
-    /// Asked for, not yet handed to the pool: [`Session::parts_pump`] does that a few at a time each frame.
+    /// Asked for, not yet in the pool ([`Session::parts_pump`] hands a few over each frame).
     pub queued: std::collections::VecDeque<RetouchKey>,
     pub failed: Vec<RetouchKey>,
     /// Stands in for the models (tests).
@@ -205,7 +205,7 @@ impl Session {
         }
     }
 
-    /// The models (or a test's stand-in for them) as a function of the 8-bit RGB picture `w × h`, for `key`'s parts.
+    /// The models (or a test stand-in) as a function of the 8-bit RGB picture `w × h`, for `key`'s parts.
     #[allow(clippy::type_complexity)]
     fn parts_analyser(&self, key: &RetouchKey) -> crate::Result<Box<dyn FnOnce(&[u8], usize, usize) -> Result<Vec<RetouchMask>, String> + Send>> {
         #[cfg(test)]
@@ -228,8 +228,8 @@ impl Session {
         }
     }
 
-    /// Queue `key` on the teeth queue ([`crate::analysis_pool`]: a few run at a time behind one activity row, the photo
-    /// on screen first); [`Session::retouch_poll`] applies it.
+    /// Queue `key` on the teeth queue ([`crate::analysis_pool`]: few at a time, one activity row, on-screen photo
+    /// first); [`Session::retouch_poll`] applies it.
     pub(crate) fn segment_parts_later(&mut self, key: &RetouchKey) -> crate::Result<()> {
         let analyse_with = self.parts_analyser(key)?;
         let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
@@ -322,7 +322,7 @@ impl Session {
             return Err(crate::EngineError::Other("Retouch couldn't find the teeth on this photo before; use Find Again to try again".into()));
         }
         let r = if self.segmenter.background {
-            // the models are looked for now; the render and the queueing wait for the next polls ([`Session::parts_pump`])
+            // models are looked up now; render and queueing wait for later polls ([`Session::parts_pump`])
             self.parts_analyser(&key).map(|_| {
                 self.segmenter.parts.queued.push_back(key.clone());
                 self.segmenter.parts.pending.push(key.clone());
@@ -373,7 +373,7 @@ impl Session {
         self.segmenter.parts.pending.iter().any(|k| k.photo == id)
     }
 
-    /// Hand the queued retouch requests to the pool, for as long as the skin pump's budget (the photo on screen first).
+    /// Hand queued retouch requests to the pool within the skin pump's budget (on-screen photo first).
     fn parts_pump(&mut self, polled: &mut super::Polled) {
         let t0 = std::time::Instant::now();
         let on_screen = self.active();
@@ -410,7 +410,7 @@ impl Session {
             };
             for RetouchDone { key, look, result } in done {
                 self.segmenter.parts.pending.retain(|k| *k != key);
-                // never ran (replaced by a newer request, or stopped): the photo can be asked again; nothing to say
+                // never ran (superseded or stopped): can be asked again; silent
                 if result.as_ref().is_err_and(|e| e == super::skin::SKIPPED) {
                     continue;
                 }

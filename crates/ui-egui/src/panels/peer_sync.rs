@@ -1,13 +1,11 @@
-//! Settings ▸ Sync: this device's name, the devices it is paired with (finding, pairing with a
-//! code both people confirm, removing), syncing the open catalog with them (the whole catalog or
-//! collections only, invitations, Sync Now, stopping) and, per collection, what this device allows
-//! or takes. Everything goes through the engine's `sync.*` commands ([`lcc_engine::device_sync`]);
-//! nothing here touches the network or the disk.
+//! Settings ▸ Sync: device name, paired devices (find, pair with a code both people confirm, remove), syncing the
+//! open catalog (whole or collections only, invitations, Sync Now, stop) and per-collection allow/take. All via the
+//! engine's `sync.*` commands ([`lcc_engine::device_sync`]); no network or disk access here.
 //!
-//! [`pump`] runs every frame, Settings open or not: it starts the service once when devices are
-//! paired, keeps the status known (slowly while the tab is closed) and runs `sync.tick` once a
-//! second while sync runs (every 0.15 s while an exchange is going). [`dialogs`] asks how to share a
-//! collection created while the catalog syncs, and [`waiting`] counts what needs an answer (the top bar's cloud shows it).
+//! [`pump`] runs every frame, Settings open or not: starts the service once devices are paired, keeps the status
+//! known (slowly while the tab is closed), runs `sync.tick` each second while sync runs (0.15 s during an exchange).
+//! [`dialogs`] asks how to share a collection created while syncing; [`waiting`] counts what needs an answer (the top
+//! bar's cloud shows it).
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -27,11 +25,9 @@ const STOP_AFTER: f64 = 1.0;
 const POLL_EVERY: f64 = 0.4;
 const POLL_CLOSED: f64 = 2.0;
 const TICK_EVERY: f64 = 1.0;
-/// How often it runs while an exchange is going: each round waits for the next tick of both apps,
-/// so a long exchange would otherwise crawl (seconds).
+/// Tick interval during an exchange (seconds): each round waits for both apps' next tick, so a slow one crawls.
 const TICK_BUSY: f64 = 0.15;
-/// How long after a tick that answered an exchange (or started one) the fast ticks go on, to carry
-/// the exchange over the rounds where this app has no job to answer (seconds).
+/// Fast ticks continue this long after a tick that answered/started an exchange, bridging rounds with no job (seconds).
 const BUSY_FOR: f64 = 2.0;
 /// After this long looking with nothing found, the tab says what to check (seconds).
 const HINT_AFTER: f64 = 10.0;
@@ -101,8 +97,7 @@ fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     if !app.peer_sync.waker_set {
-        // an exchange thread that queues a job wakes the next frame, which ticks at once (below)
-        // instead of the job waiting for the timer
+        // a job queued by an exchange thread wakes the next frame, which ticks at once instead of waiting for the timer
         app.peer_sync.waker_set = true;
         let ctx = ctx.clone();
         app.session.device_sync.set_waker(Some(std::sync::Arc::new(move || ctx.request_repaint())));
@@ -134,7 +129,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if running(&app.peer_sync.status) && tick_due(now, app.peer_sync.ticked, every, app.session.device_sync.jobs_pending()) {
         app.peer_sync.ticked = now;
         match app.session.execute("sync.tick", &json!({})) {
-            // (the tick says whether it answered an exchange's jobs or started one: no status call needed)
+            // (the tick reports jobs answered/exchanges started: no status call needed)
             Ok(v) => {
                 if v.get("jobs").and_then(Value::as_u64).unwrap_or(0) + v.get("started").and_then(Value::as_u64).unwrap_or(0) > 0 {
                     app.peer_sync.busy_until = now + BUSY_FOR;
@@ -149,18 +144,18 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether `sync.tick` should run this frame: when the timer says so, or at once when an exchange
-/// thread has a job waiting for it (the timer only paces the periodic exchange scheduling).
+/// `sync.tick` due this frame: timer elapsed, or an exchange thread has a job waiting (the timer only paces periodic
+/// exchange scheduling).
 fn tick_due(now: f64, ticked: f64, every: f64, jobs_pending: bool) -> bool {
     jobs_pending || now - ticked >= every
 }
 
-/// Whether the last status shows an exchange with some device running.
+/// Last status shows an exchange running with some device.
 fn exchanging(status: &Value) -> bool {
     status.get("links").and_then(Value::as_object).is_some_and(|l| l.values().any(|d| d.get("running").and_then(Value::as_bool) == Some(true)))
 }
 
-/// Whether the open catalog syncs with other devices (as last known; [`pump`] keeps it fresh).
+/// Open catalog syncs with other devices (as last known; [`pump`] keeps it fresh).
 pub(crate) fn catalog_syncs(app: &LccApp) -> bool {
     !app.peer_sync.status.field("catalogue").field("group").is_null()
 }
@@ -939,7 +934,7 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-    /// The fast tick follows the status's own word that an exchange runs, and idle stays slow.
+    /// Fast ticks follow the status's `running`; idle stays slow.
     #[test]
     fn an_exchange_in_the_status_is_seen_and_an_idle_one_is_not() {
         assert!(!exchanging(&json!({"running": true})));
@@ -947,7 +942,7 @@ mod tests {
         assert!(exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {"running": true}}})));
     }
 
-    /// A queued job ticks the next frame whatever the interval says; with none, the interval rules.
+    /// A queued job ticks next frame regardless of interval; otherwise the interval rules.
     #[test]
     fn a_waiting_job_ticks_at_once_and_otherwise_the_interval_rules() {
         assert!(!tick_due(10.0, 9.9, TICK_EVERY, false), "idle: not before the interval");

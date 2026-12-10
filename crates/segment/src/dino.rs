@@ -369,7 +369,6 @@ impl Pointwise {
 }
 
 pub struct Conv3x3 {
-
     w: Tensor,
     b: Option<Tensor>,
     conv: candle_nn::Conv2d,

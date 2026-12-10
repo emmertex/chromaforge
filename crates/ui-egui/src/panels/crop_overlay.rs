@@ -1,22 +1,21 @@
-
 use crate::state::CropOverlay;
 
-/// The golden ratio: the golden-section lines and the spiral's rectangle are both made from it.
+/// Golden ratio: the golden-section lines and the spiral's rectangle both derive from it.
 const GOLDEN: f32 = std::f32::consts::GOLDEN_RATIO;
 
-/// Guide lines for `kind` on a `w × h` (pixels, any unit) crop. `orient` (0..4) mirrors the
-/// asymmetric guides (triangle, spiral): bit 0 across, bit 1 down.
+/// Guide lines for `kind` on a `w × h` crop (pixels, any unit). `orient` (0..4) mirrors asymmetric guides (triangle,
+/// spiral): bit 0 across, bit 1 down.
 pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
     let (w, h) = (w.max(1e-3), h.max(1e-3));
     let lines = |fracs: &[f32]| fracs.iter().flat_map(|&f| [vec![(f, 0.0), (f, 1.0)], vec![(0.0, f), (1.0, f)]]).collect();
-    // each guide with whether it is asymmetric (so `orient` mirrors it)
+    // each guide with whether it is asymmetric (`orient` mirrors it)
     let (out, mirrors): (Vec<Vec<(f32, f32)>>, bool) = match kind {
         CropOverlay::None => (vec![], false),
         CropOverlay::Thirds => (lines(&[1.0 / 3.0, 2.0 / 3.0]), false),
         CropOverlay::Grid => (lines(&(1..8).map(|i| i as f32 / 8.0).collect::<Vec<_>>()), false),
-        // the section that leaves the larger part 1/φ of the whole (0.618) and the smaller what is left (0.382)
+        // section leaving the larger part 1/φ of the whole (0.618), the smaller the rest (0.382)
         CropOverlay::Golden => (lines(&[1.0 - 1.0 / GOLDEN, 1.0 / GOLDEN]), false),
-        // 45° (in pixels) from each corner until it meets the far side
+        // 45° (pixels) from each corner until it meets the far side
         CropOverlay::Diagonal => {
             let (du, dv) = (w.min(h) / w, w.min(h) / h);
             (
@@ -49,7 +48,7 @@ pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32
 }
 
 fn spiral(w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
-    // A `PHI × 1` rectangle less a `1 × 1` square is `1 × 1/PHI`, the same shape again.
+    // a `PHI × 1` rectangle less a `1 × 1` square is `1 × 1/PHI`: the same shape again
     const PHI: f32 = GOLDEN;
     // work landscape; transpose back for portrait crops
     let portrait = h > w;
@@ -158,8 +157,8 @@ mod tests {
         }
     }
 
-    /// The golden-section lines sit at 1/φ and 1 − 1/φ (0.618 and 0.382), both ways, from the same ratio
-    /// the spiral is carved from.
+    /// Golden-section lines sit at 1/φ and 1 − 1/φ (0.618, 0.382), both ways, from the same ratio the spiral is carved
+    /// from.
     #[test]
     fn the_golden_lines_are_the_golden_section() {
         let p = paths(CropOverlay::Golden, 0, 3.0, 2.0);
@@ -168,13 +167,13 @@ mod tests {
         us.sort_by(f32::total_cmp);
         assert!((us[0] - 0.381_966).abs() < 1e-5 && (us[1] - 0.618_034).abs() < 1e-5, "{us:?}");
         assert!((us[0] + us[1] - 1.0).abs() < 1e-6, "symmetric about the middle");
-        // the golden lines don't mirror: orientation changes nothing for them
+        // golden lines don't mirror: orientation changes nothing
         assert_eq!(paths(CropOverlay::Golden, 3, 3.0, 2.0), p);
     }
 
-    /// Only the asymmetric guides (triangle, spiral) mirror with `orient`; the rest ignore it. Only its low
-    /// two bits count (across, down), so 4 is 0 and 7 is 3, and a crop with no usable size (zero,
-    /// negative, NaN) still draws a finite guide inside the crop.
+    /// Only asymmetric guides (triangle, spiral) mirror with `orient`; the rest ignore it. Only the low two bits count
+    /// (across, down): 4 is 0, 7 is 3; an unusable crop size (zero, negative, NaN) still draws a finite guide inside
+    /// the crop.
     #[test]
     fn orientation_mirrors_only_the_asymmetric_guides_and_only_by_its_two_bits() {
         for kind in [CropOverlay::Thirds, CropOverlay::Grid, CropOverlay::Golden, CropOverlay::Diagonal] {

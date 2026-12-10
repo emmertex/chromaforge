@@ -303,7 +303,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
                 h.app.run("plugins.marketplace", json!({"open": true})).unwrap();
                 crate::panels::marketplace::ask_signer();
             },
-
             |h| {
                 let (open, asking, _) = crate::panels::marketplace::showing();
                 assert!(open && !asking, "Esc answers the signer question and leaves the Marketplace open");
@@ -376,7 +375,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         "the catalog chooser over the open library",
         "the Export sheet",
         "Plug-in Manager",
-        // (the manager under it closes on Esc, and the question goes with it)
+        // (Esc closes the manager under it, and the question with it)
         "a plug-in update's question",
         "Getting Started",
         "Edit In Presets",
@@ -406,7 +405,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         );
     }
     for &(name, open, close) in &rows {
-
         let (mut h, active) = fresh();
         h.app.session.execute("photo.rate", &json!({"ids": [active.0], "rating": 0})).unwrap();
         h.app.session.execute("photo.flag", &json!({"ids": [active.0], "flag": "reject"})).unwrap();

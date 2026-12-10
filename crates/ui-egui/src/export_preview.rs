@@ -58,7 +58,6 @@ enum Stage {
 
 #[derive(Clone)]
 enum Phase {
-
     Waiting,
 
     Running(Base),
@@ -145,9 +144,7 @@ fn key_of(app: &LccApp, id: lcc_catalog::PhotoId, o: &ExportOptions, want_hdr: b
 }
 
 fn request(app: &mut LccApp, ctx: &egui::Context, id: lcc_catalog::PhotoId, o: &ExportOptions, want_hdr: bool) -> Option<(u64, Phase)> {
-
     if app.session.activity.list().iter().any(|t| t.batch && t.kind == "export") {
-
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         return None;
     }
@@ -340,7 +337,6 @@ fn show_fit(app: &mut LccApp, ctx: &egui::Context, key: u64, fit: [usize; 2], fi
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Info {
-
     pub hdr: Hdr,
 
     pub line: Option<String>,
@@ -425,7 +421,6 @@ pub(crate) fn draw(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, title
     let hdr = hdr_state(app, id, &o);
     let mut line: Option<String> = None;
     if !o.format.is_rendered() {
-
         let video = app.session.catalog.photo(id).is_some_and(|p| p.video.is_some());
         line = Some(crate::i18n::tr(if video { VIDEO } else { FILE_COPIED }).to_string());
         o.format = lcc_engine::export::ExportFormat::Jpeg;
@@ -441,7 +436,6 @@ pub(crate) fn draw(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, title
                 Stage::Running => (key, true, None),
                 Stage::Done(Ok(f)) => (key, false, Some(Arc::clone(f))),
                 Stage::Done(Err(e)) => {
-
                     line = Some(e.clone());
                     (key, false, None)
                 }
@@ -516,7 +510,6 @@ pub(crate) fn draw(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, title
             crate::widgets::register(&ctx, WIDGET, at);
 
             if let Some(s) = before.as_ref() {
-
                 let (row, _) = ui.allocate_exact_size(egui::vec2(with_line.width(), CAPTION_H), egui::Sense::hover());
                 let mut caption = ui.new_child(
                     egui::UiBuilder::new()
@@ -543,7 +536,6 @@ pub(crate) fn draw(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, title
     }
 
     if let Some(text) = &line {
-
         let r = ui.add(egui::Label::new(egui::RichText::new(text.clone()).font(t.font(12.5)).color(t.text_dim)).wrap());
         crate::widgets::register(&ctx, NOTE, r.rect);
     }

@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use egui::RichText;
 use serde_json::{Value, json};
@@ -303,8 +302,8 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         } else {
-            // the button decides what is asked, never the words in the box: Remove erases (no text) or follows
-            // the text as an instruction; Generate invents what the text says (it needs text)
+            // the button decides what is asked, never the words in the box: Remove erases (no text) or follows the
+            // text as an instruction; Generate invents what the text says (needs text)
             let again = sp.generated.is_some();
             if refused.is_none() && text_button(ui, "genfillRemove", crate::i18n::tr(if again { "Remove Again" } else { "Remove" }), false).clicked()
             {
@@ -397,8 +396,8 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
     });
 }
 
-/// Generate: straight away when the provider is set up and agreed to; else the consent dialog
-/// (which shows what is sent) or a pointer to Settings for the key.
+/// Generate: at once when the provider is set up and agreed to; else the consent dialog (shows what is sent) or a
+/// pointer to Settings for the key.
 fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value, fill: bool) {
     let pid = provider["id"].as_str().unwrap_or("openai").to_string();
     if provider["configured"] != true {
@@ -420,16 +419,15 @@ fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Valu
     start(app, ctx, &pid, index, &prompt, fill, variations);
 }
 
-/// Send the generation (consent and key are in place). A refusal before anything is sent (no
-/// key, one already running) shows like a failed generation, with Retry.
+/// Send the generation (consent and key in place). A refusal before sending (no key, one already running) shows like a
+/// failed generation, with Retry.
 pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) {
     if let Err(e) = send(app, provider, index, prompt, fill, variations) {
         app.toast_error(ctx, crate::i18n::tr_format!("Generative Fill failed: {e}", e = e));
     }
 }
 
-/// [`start`] without the toast (the consent dialog's Generate): the error is also kept for the
-/// Remove panel's Retry.
+/// [`start`] without the toast (the consent dialog's Generate): the error is also kept for the Remove panel's Retry.
 pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) -> Result<Value, String> {
     app.session.genfill.last = None;
     let mode = if fill { "fill" } else { "remove" };
@@ -440,8 +438,8 @@ pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, fill: 
     })
 }
 
-/// The consent dialog's body, short and calm: the crop that is sent, its size and the cost. The
-/// service's data policy and provenance marks are behind Details.
+/// Consent dialog body, short and calm: the crop sent, its size and the cost. The service's data policy and provenance
+/// marks are behind Details.
 pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) {
     let t = Tokens::get(ui.ctx());
     let list = providers(app);

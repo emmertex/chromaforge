@@ -117,8 +117,8 @@ fn red_eye_commands_controls_update_and_catchlight() {
     assert_eq!(lcc_develop::DevelopSettings::from_json(&d.to_json()).unwrap(), d);
 }
 
-/// The point-curve channel names are the ones `develop.curve` and `curve.reset` accept: `rgb` and `luma` are the master
-/// curve's other names, and a misspelling is refused instead of being read as the master curve.
+/// Point-curve channel names match `develop.curve`/`curve.reset`: `rgb` and `luma` alias the master curve; a
+/// misspelling is refused, not read as the master curve.
 #[test]
 fn targeted_adjustment_takes_the_shared_channel_names_and_refuses_a_misspelling() {
     let mut s = demo();

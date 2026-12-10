@@ -609,8 +609,8 @@ fn cancelling_the_question_after_the_wait_forgets_that_the_wait_ran_out() {
     assert!(h.app.quit_wait_timed_out.is_none(), "and forgets the wait");
 }
 
-/// Quit Anyway, then Cancel at a later question (unsaved changes, or the backup): the app stays open, and plug-in
-/// background work isn't held back for the rest of the session as though it were still quitting.
+/// Quit Anyway, then Cancel at a later question (unsaved changes / backup): app stays open and plug-in background
+/// work is no longer held back as if quitting.
 #[test]
 fn cancelling_a_later_question_after_quit_anyway_lets_background_work_start_again() {
     for prompt in [crate::QuitPrompt::Unsaved("changes not saved".into()), crate::QuitPrompt::Backup("back up?".into())] {
@@ -1701,7 +1701,7 @@ fn a_system_quit_before_the_first_frame_is_handled() {
     h.settle(T);
 }
 
-/// "Stop all" under the activity rows stops every background action that can be stopped, at once.
+/// "Stop all" under the activity rows cancels every cancellable task at once.
 #[test]
 fn stop_all_stops_every_cancellable_task() {
     let mut h = demo();

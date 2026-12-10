@@ -18,7 +18,6 @@ use crate::widgets::register;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BookView {
-
     #[default]
     Multi,
 
@@ -112,7 +111,6 @@ pub struct BookUi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookPrefs {
-
     pub zoom_to_fill: bool,
 
     pub autofill: bool,
@@ -129,7 +127,6 @@ impl Default for BookPrefs {
 }
 
 impl BookPrefs {
-
     fn apply(self, book: &mut Book) {
         book.guides.filler_text = self.filler_text;
         book.guides.text_safe = self.caption_safe_area;
@@ -249,7 +246,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(json!({"headerBar": st.header_bar, "infoOverlay": st.info_overlay}))
         }
         "book.go" => {
-
             let r = match (p.get("page"), p.get("delta").and_then(Value::as_i64)) {
                 (Some(v), _) => PageRef::parse(v).ok_or_else(|| format!("invalid page: {v}"))?,
                 (None, Some(d)) => {
@@ -271,7 +267,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             run_op(app, "book.guides", &json!({"show": show}))
         }
         "book.refreshCaptions" => {
-
             let n = with_text(|c| std::mem::take(&mut c.tex).len());
             Ok(json!({"cleared": n}))
         }
@@ -462,7 +457,6 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(json!({"saved": n, "path": path.to_string_lossy(), "creation": creation}))
         }
         "book.open" if p.get("id").is_some() => {
-
             let c = p.get("id").and_then(Value::as_u64).ok_or("id must be a collection id")?;
             let r = app.run("creation.get", json!({"id": c}))?;
             if r.get("kind").and_then(Value::as_str) != Some("book") {
@@ -589,7 +583,6 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err(format!("can't start the book export: {e}"));
         }
         if wait {
-
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
             return r.map(|files| json!({"files": files, "taskId": task_id}));
         }
@@ -607,7 +600,6 @@ fn write_export(
     engine: &mut lcc_text::TextEngine,
     progress: lcc_book::export::Progress,
 ) -> Result<Vec<String>, String> {
-
     let write = |p: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
         if std::fs::symlink_metadata(p).is_ok() {
             guard.check(p)?;
@@ -812,7 +804,6 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
             }
             if c.is_photo() && c.photo_id().is_some() {
                 if ui.input(|i| i.modifiers.alt) && resp.dragged() {
-
                     let d = resp.drag_delta();
                     if let CellContent::Photo { pan, .. } = &c.content {
                         let np = [

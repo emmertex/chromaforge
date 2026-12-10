@@ -1,4 +1,3 @@
-
 use egui::{Color32, Painter, Rect, vec2};
 
 use lcc_geo::LatLon;

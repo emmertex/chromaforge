@@ -315,8 +315,8 @@ fn colour_nr_speckle_pull_keeps_a_hue_edge() {
     assert!(near > 0.5 * far, "the hue edge bleeds: near {near} vs far {far}");
 }
 
-/// Noise Reduction's Contrast (process V11, gap 44): at 0 the render is the one V10 makes; raised, an edge keeps more
-/// of its contrast while flat noise is still smoothed; under V1–V10 the slider changes nothing.
+/// Noise Reduction Contrast (process V11, gap 44): at 0 = V10's render; raised, edges keep more contrast while flat
+/// noise is still smoothed; under V1–V10 the slider does nothing.
 #[test]
 fn contrast_keeps_edges_from_v11_and_changes_nothing_before() {
     let src = noisy_scene(0.08);
@@ -333,14 +333,14 @@ fn contrast_keeps_edges_from_v11_and_changes_nothing_before() {
     assert_eq!(v10.data, v10_contrast.data, "before V11 the slider reads nothing");
     let (off, on) = (run(Process::V11, 0.0), run(Process::V11, 100.0));
     assert_eq!(off.data, v10.data, "Contrast 0 is the V10 render");
-    // the step at x = 900: its height in stops, from columns a few pixels either side
+    // step at x = 900: height in stops, from columns a few px either side
     let step = |img: &Rgb32f| {
         let col = |x: usize| (200..800).map(|y| log_lum(img.data[y * W + x])).sum::<f32>() / 600.0;
         col(902) - col(897)
     };
     let (original, smoothed, kept) = (step(&src), step(&off), step(&on));
     assert!(kept > smoothed && (original - kept).abs() < (original - smoothed).abs(), "edge {original} → {smoothed} off, {kept} on");
-    // flat noise: still well below the noisy source's
+    // flat noise still well below the source's
     let flat = |img: &Rgb32f| {
         let v: Vec<f32> = (300..340).flat_map(|y| (300..340).map(move |x| (x, y))).map(|(x, y)| log_lum(img.data[y * W + x])).collect();
         let m = v.iter().sum::<f32>() / v.len() as f32;

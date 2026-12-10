@@ -122,11 +122,9 @@ pub fn is_model_dir(dir: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-
 pub const GPU_BUILD: bool = cfg!(target_os = "macos");
 
 #[cfg(not(target_arch = "wasm32"))]
-
 pub fn best_device() -> Device {
     #[cfg(target_os = "macos")]
     if let Ok(d) = Device::new_metal(0) {
@@ -136,7 +134,6 @@ pub fn best_device() -> Device {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-
 pub struct Sam3 {
     dir: PathBuf,
     device: Device,
@@ -149,7 +146,6 @@ pub struct Sam3 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-
 pub struct Encoded {
     backbone: Tensor,
     tracker: Option<tracker::Features>,
@@ -164,7 +160,6 @@ pub struct Prediction {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Sam3 {
-
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, best_device())
     }
@@ -279,14 +274,12 @@ impl Sam3 {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Encoded {
-
     pub fn backbone(&self) -> &Tensor {
         &self.backbone
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-
 fn hugging_face_format(weights: &weights::Weights) -> Result<()> {
     let first = "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
     if !weights.contains(first) && (weights.has_prefix("detector.backbone.") || weights.has_prefix("tracker.")) {
@@ -307,7 +300,6 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 pub use detector::Output as DetectorOutput;
 
 #[cfg(not(target_arch = "wasm32"))]
-
 pub fn sync(model: &Sam3) -> Result<()> {
     Ok(model.device.synchronize()?)
 }
@@ -318,7 +310,6 @@ mod tests {
 
     #[test]
     fn meta_original_checkpoint_is_named_as_such() {
-
         let dir = std::env::temp_dir().join(format!("lc-sam3-original-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let header = r#"{"detector.backbone.vision_backbone.trunk.blocks.0.attn.freqs_cis":{"dtype":"C64","shape":[2],"data_offsets":[0,16]},"tracker.sam_mask_decoder.iou_token.weight":{"dtype":"F32","shape":[2],"data_offsets":[16,24]}}"#;

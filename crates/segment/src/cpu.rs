@@ -18,7 +18,6 @@ pub struct Grid {
 }
 
 impl Grid {
-
     fn window(&self) -> (usize, usize) {
         if self.win == 0 { (self.h, self.w) } else { (self.win, self.win) }
     }
@@ -250,7 +249,6 @@ impl CustomOp2 for Heads<'_> {
                     *o = x + b;
                 }
                 if let Some((cos, sin)) = self.rope {
-
                     let (cos, sin) = (&cos[t * d..][..d], &sin[t * d..][..d]);
                     for ((o, cos), sin) in o.as_chunks_mut::<2>().0.iter_mut().zip(cos.as_chunks::<2>().0).zip(sin.as_chunks::<2>().0) {
                         let [a, b] = *o;
@@ -430,7 +428,6 @@ mod tests {
 
     #[test]
     fn sdpa_matches_the_tensor_ops() {
-
         let (q, k, v) = (randn(&[2, 3, 150, 8]), randn(&[2, 3, 1000, 8]), randn(&[2, 3, 1000, 5]));
         let biases =
             [None, Some(randn(&[1, 1, 1, 1000])), Some(randn(&[1, 3, 150, 1000])), Some(randn(&[2, 1, 150, 1000])), Some(randn(&[2, 3, 1, 1000]))];

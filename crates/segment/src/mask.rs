@@ -95,7 +95,6 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
                 }
             }
             for (c, a) in acc.iter().enumerate() {
-
                 let v = a.round().clamp(0.0, 255.0) / 255.0;
                 if let (Some(d), Some(m), Some(s)) = (out.get_mut((c * side + oy) * side + ox), mean.get(c), std.get(c)) {
                     *d = (v - m) / s;

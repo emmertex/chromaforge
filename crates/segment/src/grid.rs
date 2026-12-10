@@ -7,7 +7,6 @@ pub const MAX_SIDE: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
-
     Bilinear,
 
     Bicubic,
@@ -221,7 +220,6 @@ mod tests {
 
     #[test]
     fn square_logits_follow_the_grid() {
-
         let probs = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
         let l = to_square_logits(&probs, 4, 2, 8);
         assert_eq!(l.len(), 64);

@@ -186,12 +186,12 @@ fn choose_library_opens_the_launch_list() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The command ids of File's catalog items (Open Recent's and Catalog's included).
+/// Command ids of File's catalog items (Open Recent's and Catalog's included).
 fn file_libraries_ids(app: &LccApp) -> Vec<String> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);
     let file = &bar.iter().find(|(t, _)| t == "File").unwrap().1;
-    // (File's catalog group: its items, and the Open Recent and Catalog submenus')
+    // File's catalog group: its items, plus the Open Recent and Catalog submenus'
     let sub = |name: &str| {
         let children = file.iter().find_map(|n| match n {
             MenuNode::Submenu { label, children } if label == name => Some(children.clone()),
@@ -204,8 +204,8 @@ fn file_libraries_ids(app: &LccApp) -> Vec<String> {
     file.iter().chain(&recent).chain(&catalog).filter_map(|n| if let MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }).collect()
 }
 
-/// Issue #871 (AC-5): the desktop's File ▸ Catalog backs the library up (into its backup folder)
-/// and says where; a host with a backup of its own (the web build) shows only that one.
+/// Issue #871 (AC-5): the desktop's File ▸ Catalog backs the library up (into its backup folder) and says where; a
+/// host with its own backup (web build) shows only that one.
 #[test]
 fn file_libraries_backs_up_the_library_on_the_desktop() {
     let root = temp("backup");
@@ -335,8 +335,8 @@ fn refine_photos_asks_before_changing_flags() {
     assert_eq!(app.session.catalog.photo(first).unwrap().flag, lcc_catalog::Flag::None);
 }
 
-/// File's catalog group in either layout: New and Open, then Open Recent (only the recent
-/// catalogs and the list's own Remove / Clear), then Catalog (everything that acts on the open one).
+/// File's catalog group in either layout: New and Open, Open Recent (only recent catalogs plus the list's own Remove /
+/// Clear), then Catalog (everything acting on the open one).
 #[test]
 fn file_splits_recent_catalogs_from_the_actions_on_the_open_catalog() {
     use crate::menubar::MenuNode;

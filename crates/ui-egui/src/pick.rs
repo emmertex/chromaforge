@@ -4,7 +4,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickKind {
-
     Files,
 
     File,
@@ -85,7 +84,6 @@ pub struct Pending {
 }
 
 pub enum Picked {
-
     Now(Vec<String>),
 
     Later,
@@ -166,7 +164,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     if !waiting.is_empty() {
-
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     app.pending_picks = waiting;

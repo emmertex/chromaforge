@@ -212,7 +212,6 @@ fn spawn_prepare(
             let result =
                 lcc_engine::guard::catch("Lightroom import", || job.prepare(&cancel)).and_then(|r| r.map(Box::new).map_err(|e| e.to_string()));
             if let Err(mpsc::SendError(Message::Prepared(Ok(prepared)))) = tx.send(Message::Prepared(result)) {
-
                 prepared.rollback();
             }
             ctx.request_repaint();
@@ -400,7 +399,6 @@ fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::stat
         details.push(warning.to_string());
     }
     if let Some(warnings) = report["warnings"].as_array() {
-
         details.extend(warnings.iter().take(MAX_LINES).filter_map(Value::as_str).map(str::to_string));
         if warnings.len() > MAX_LINES {
             details.push(crate::i18n::tr_format!("{count} more warnings.", count = warnings.len() - MAX_LINES));

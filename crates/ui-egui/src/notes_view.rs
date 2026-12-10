@@ -81,7 +81,6 @@ pub fn open_link(app: &mut crate::LccApp, ctx: &egui::Context, url: &str) {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
-
     pub h2: (f32, f32),
 
     pub h3: (f32, f32),
@@ -193,7 +192,6 @@ pub fn flat<'a>(ui: &mut egui::Ui, t: &Tokens, look: Look, lines: impl Iterator<
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section<'a> {
-
     pub heading: &'a str,
     pub lines: Vec<&'a str>,
 }
@@ -272,7 +270,6 @@ pub(crate) fn sections_view(ui: &mut egui::Ui, t: &Tokens, open: u64, all: &[Sec
     }
     let mut now = built;
     if built < all.len() {
-
         let (end, _) = ui.allocate_exact_size(egui::vec2(1.0, 1.0), egui::Sense::hover());
         if ui.is_rect_visible(end) {
             now = (built + NEXT_BATCH).min(all.len());

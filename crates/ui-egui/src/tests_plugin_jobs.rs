@@ -41,7 +41,6 @@ fn spinning_job(id: &str, requests: &[&str], spin: u32, reply: &str) -> Vec<u8> 
 }
 
 fn demo_with(module: &[u8]) -> Headless {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().install_bytes(module, None, false).unwrap();
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -76,7 +75,6 @@ fn row(h: &mut Headless, id: u64) -> Option<Value> {
 
 #[test]
 fn a_job_shows_its_progress_and_its_cross_stops_it() {
-
     let mut h = demo_with(&job_module(
         "test.uijob",
         &[r#"{"method":"job.progress","params":{"done":1,"total":3}}"#, r#"{"method":"job.detail","params":{"text":"a.jpg"}}"#],
@@ -183,9 +181,9 @@ fn quit_anyway_stops_waiting_for_a_job_past_its_window() {
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uilate").unwrap();
 }
 
-/// The quit prompt names a plug-in's queued work once however many items it has, says what is still queued is lost,
-/// and counts a running background hook (no ✕) with the plug-ins Quit tells, not with the tasks that can't be
-/// stopped. Work that ends while it asks leaves the list at once.
+/// Quit prompt: names a plug-in's queued work once however many items; says queued work is lost; counts a running
+/// background hook (no ✕) with the plug-ins Quit tells, not with unstoppable tasks; work ending while it asks leaves
+/// the list at once.
 #[test]
 fn quit_names_queued_work_once_and_a_running_background_hook_with_the_plugins() {
     use lcc_engine::activity::{Activity, Cancel};

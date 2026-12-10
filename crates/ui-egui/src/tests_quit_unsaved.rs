@@ -48,7 +48,6 @@ fn has(h: &Headless, id: &str) -> bool {
 }
 
 fn click(h: &mut Headless, id: &str) {
-
     h.step();
     h.step();
     assert_eq!(h.request("ui.clickWidget", json!({"id": id}), T)["ok"], true, "{id}");

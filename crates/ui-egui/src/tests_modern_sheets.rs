@@ -115,7 +115,6 @@ fn the_layout_row_switches_both_ways_and_is_saved() {
 
 #[test]
 fn a_ui_json_saved_with_the_touch_layout_opens_in_modern() {
-
     let mut v = serde_json::to_value(crate::state::UiState::default()).unwrap();
     let obj = v.as_object_mut().unwrap();
     obj.remove("modern");

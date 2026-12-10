@@ -76,7 +76,6 @@ pub fn watch_tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     }
     let library = lcc_engine::folder_watch::library_token(&app.session);
     let due = match &app.camera_roll_watch_at {
-
         None => true,
         Some((_, l)) if !Arc::ptr_eq(l, &library) => true,
         Some((at, _)) => came_forward || at.elapsed() >= Duration::from_secs(WATCH_INTERVAL_SECS),
@@ -84,7 +83,6 @@ pub fn watch_tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     if due {
         watch_list(app);
     } else {
-
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 }
@@ -114,7 +112,6 @@ fn watch_collect(app: &mut LccApp, ctx: &egui::Context) {
     app.pending_camera_roll_watch = None;
     match answer {
         Ok(paths) => {
-
             let _ = app.session.execute("sync.cameraRollSeen", &serde_json::json!({"paths": paths.iter().take(16).collect::<Vec<_>>()}));
             import_new(app, paths)
         }

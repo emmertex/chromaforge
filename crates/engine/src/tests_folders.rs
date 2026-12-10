@@ -704,7 +704,6 @@ fn labels_follow_a_relocated_folder_and_undo_puts_them_back() {
     }
 }
 
-
 /// A library photo of the real file `path` (written with `body`); returns its id.
 fn add_file(s: &mut Session, path: &str, body: &str) -> lcc_catalog::PhotoId {
     std::fs::write(path, body).unwrap();

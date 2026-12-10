@@ -80,7 +80,6 @@ pub fn refresh(app: &mut LccApp) -> Result<(), String> {
     app.review_comments.state = State::Loading;
     let work = move || job.fetch().map_err(|e| e.to_string());
     let done = move |app: &mut LccApp, ctx: &egui::Context, r: Result<CommentsReview, String>| {
-
         if app.review_comments.collection != Some(album) {
             if let Err(e) = refresh(app) {
                 app.review_comments.state = State::Failed(e);

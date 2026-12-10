@@ -26,9 +26,8 @@
 //! on the session's thread wait at most [`SESSION_HOOK_WAIT`] in all (over one import or
 //! export), so a long slice can't hold the window: past it, the hook fails as busy.
 //!
-//! Quit Anyway stops queued work as it stops a job: the item running gets the shutdown signal and the plug-in
-//! window, past which the app stops waiting and drops what it held; the items still queued are dropped without
-//! running, and the plug-in's log names each.
+//! Quit Anyway stops queued work like a job: the running item gets the shutdown signal and the plug-in window (past
+//! it the app stops waiting, drops what it held); still-queued items are dropped unrun; the plug-in's log names each.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -76,7 +75,7 @@ struct Queued {
     /// The session's activity stack, for [`take_finished`].
     activity: Activity,
     host: JobHost,
-    /// Its first slice has begun (its row's lapse line says what became of it, [`TaskGuard::wind_down`]).
+    /// First slice has begun (row's lapse line says what became of it, [`TaskGuard::wind_down`]).
     started: Arc<AtomicBool>,
 }
 
@@ -178,14 +177,14 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
         return Err(format!("{ahead} items are queued already, the most a plug-in may have; queue more once some have run"));
     }
     let row = Row::on(activity, &label, &plugin_name);
-    // the quit prompt names a plug-in's queued work once, not once per item
+    // quit prompt names a plug-in's queued work once, not per item
     row.guard.name("queued", &plugin_name);
     let started = Arc::new(AtomicBool::new(false));
     {
         let (library, plugin, label, started, window) =
             (library.to_string(), plugin.clone(), label.clone(), started.clone(), activity.plugin_window());
         row.guard.wind_down(move || {
-            // an item that never ran is counted when the worker drops it
+            // a never-run item is counted when the worker drops it
             if !started.load(Ordering::Acquire) {
                 return;
             }
@@ -221,7 +220,7 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
     Ok(json!({"job": id, "queued": ahead}))
 }
 
-/// How many items plug-in `id` of `library` has queued that haven't started.
+/// Items of plug-in `id` in `library` queued and not started.
 fn queued_items(library: &str, id: &str) -> usize {
     queues().iter().find(|q| q.library == library && q.plugin == id).map_or(0, |q| q.items.len())
 }
@@ -316,7 +315,7 @@ fn run_queued(library: &str, id: &str, item: Queued) {
             Err(e) => break Err(e),
         }
     };
-    // past its window after Quit Anyway the app has given up on it: what it held is dropped
+    // past its Quit Anyway window the app gives up on it: what it held is dropped
     let in_time = row.guard.finish_in_time();
     let ran = started.load(Ordering::Acquire);
     let shutdown = row.guard.stop_reason() == Some(StopReason::Shutdown);
@@ -328,7 +327,7 @@ fn run_queued(library: &str, id: &str, item: Queued) {
         };
         quit_log(library, id, format!("quit: queued work \"{label}\" {how}"));
     } else if shutdown {
-        // logged before its row goes, so it is written before Quit Anyway stops waiting for it
+        // logged before its row goes, so it lands before Quit Anyway stops waiting
         quit_log(library, id, format!("quit: queued work \"{label}\" was dropped without running"));
     }
     let Holding { inner: job, held } = host;
@@ -1451,7 +1450,7 @@ mod tests {
         assert!(!s.activity.quit_waits_for().iter().any(|t| t.id == started["job"]), "and Quit Anyway no longer waits for it");
         let lines = quit_lines("test.late");
         assert!(lines.iter().any(|l| l.contains("didn't reply within") && l.contains("dropped")), "its log says so at once: {lines:?}");
-        // its reply comes after the window: what it held is dropped
+        // reply after the window: held writes dropped
         let ended = finish(&mut s, &started["job"]);
         assert_eq!(ended["held"]["discarded"], 1, "{ended}");
         assert_eq!(title_of(&mut s, id), old, "a job given up on writes nothing");
@@ -1460,7 +1459,7 @@ mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.late").unwrap();
     }
 
-    /// The program `bg` (`hooks: true`, so a job may run it) [`slow_spawner`]'s plug-ins declare.
+    /// Program `bg` (`hooks: true`, so a job may run it) declared by [`slow_spawner`]'s plug-ins.
     const BG: &str = r#"{"id":"bg","name":"Background","macBundleIds":["org.example.bg"],"windowsExe":"bg.exe","linuxExe":"bg","hooks":true}"#;
 
     /// Plug-in `id` whose command `go` queues `spawns` items (`job.spawn {label: "Spin"}`) and whose job handler sends
@@ -1503,8 +1502,8 @@ mod tests {
         wat::parse_str(&src).unwrap()
     }
 
-    /// Queues two items of plug-in `id` (made by [`slow_spawner`] with a held title write on photo `photo`, then a
-    /// progress report as the test's cue) and waits until the first has made its write: `(first row, second row)`.
+    /// Queues two items of plug-in `id` ([`slow_spawner`]: held title write on `photo`, then a progress report as
+    /// cue); waits for the first's write: `(first row, second row)`.
     fn two_queued_writing(s: &mut Session, id: &str, photo: u64, title: &str) -> (u64, u64) {
         install_writing(&slow_spawner(
             id,
@@ -1526,8 +1525,8 @@ mod tests {
         (rows[0], rows[1])
     }
 
-    /// Quit Anyway stops queued work as it stops a job: the item running is told and replies within its window, so
-    /// its held writes are kept; the item still queued is dropped without running; the plug-in's log says both.
+    /// Quit Anyway: the running item is told and replies within its window (held writes kept); the queued item is
+    /// dropped unrun; the log says both.
     #[test]
     fn quit_anyway_lets_the_running_queued_item_finish_in_its_window_and_drops_the_rest() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1567,8 +1566,8 @@ mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.qintime").unwrap();
     }
 
-    /// A queued item that outlasts its window after Quit Anyway is given up on: the app stops waiting for it and for
-    /// the item still queued, and drops what it held; the log says so at once.
+    /// A queued item outlasting its Quit Anyway window is given up on with the rest of its queue: held writes
+    /// dropped; the log says so at once.
     #[test]
     fn a_queued_item_past_its_window_after_quit_anyway_is_given_up_on_with_the_rest_of_its_queue() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1608,8 +1607,8 @@ mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.qlate").unwrap();
     }
 
-    /// A `program.end` hook waiting for a slice of its plug-in's queued work stops waiting once the app has given up
-    /// on it after Quit Anyway (not after [`HOOK_WAIT`]), and never runs.
+    /// A `program.end` hook waiting on a queued slice stops once the app gives up on it after Quit Anyway (not after
+    /// [`HOOK_WAIT`]); it never runs.
     #[test]
     fn a_program_end_hook_waiting_for_a_slice_stops_once_the_app_gives_up_on_it() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1617,7 +1616,7 @@ mod tests {
         install(&slow_spawner("test.endwait", 0, &[], 0, r#"{"ok":{"message":"Done"}}"#));
         let s = Session::with_demo();
         s.activity.set_plugin_window(Duration::from_millis(300));
-        // a slice runs: the plug-in is busy with it, and a hook that finds it so waits
+        // a slice runs: the plug-in is busy, so a hook waits
         let slice = manager()
             .get_or_insert_with(Manager::in_memory)
             .begin_spawned("test.endwait", "Spin", json!({"hook": "job", "label": "Spin", "state": 1}))
@@ -1634,7 +1633,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!hook.is_finished(), "within the window it waits for the slice");
         within("the window to lapse", || Some(s.activity.abandon_lapsed()).filter(|v| !v.is_empty()));
-        // (the plug-in stays busy with the slice meanwhile, so the hook can't have run)
+        // (plug-in stays busy with the slice: the hook can't have run)
         within("the hook to stop waiting, long before HOOK_WAIT", || hook.is_finished().then_some(()));
         hook.join().unwrap();
         queues().retain(|q| q.plugin != "test.endwait");
@@ -1643,8 +1642,8 @@ mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.endwait").unwrap();
     }
 
-    /// A `program.run` wait in a queued item at Quit Anyway ends through its stop: the item replies within its
-    /// window, and the run folder stays with the program until it exits.
+    /// A `program.run` wait in a queued item ends via Quit Anyway's stop: item replies within its window; the run
+    /// folder stays with the program until it exits.
     #[test]
     fn quit_anyway_ends_a_program_run_wait_in_a_queued_item_and_leaves_the_folder_to_the_program() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

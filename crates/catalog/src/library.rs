@@ -604,11 +604,10 @@ pub struct CatalogSettings {
     pub previews: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_id: Option<String>,
-    /// How this catalog's windows were last left (the Primary's and the Secondary Display's size,
-    /// place and screen mode), to open them like that again. Owned by the interface; kept opaque
-    /// here (any JSON reads, so a value of another shape never costs the other settings). Kept
-    /// here rather than in the library's `prefs.json`, which [`Journal::backup_mark`] reads: a
-    /// window moved is not a change to back up.
+    /// How this catalog's windows were last left (Primary and Secondary Display size, place, screen mode), to reopen
+    /// them so. Interface-owned, kept opaque (any JSON reads, so a value of another shape never costs other settings).
+    /// Here, not in the library's `prefs.json` that [`Journal::backup_mark`] reads: a moved window is not a change to
+    /// back up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<serde_json::Value>,
 }

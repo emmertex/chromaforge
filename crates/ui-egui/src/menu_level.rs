@@ -29,7 +29,6 @@ pub fn level_room(screen: Rect, bar_bottom: Option<f32>, depth: usize, anchor: O
     let below_bar = bottom - top;
     let room = match anchor.filter(|_| depth > 1) {
         Some(row) => {
-
             let (down, up) = (bottom - row.top(), row.bottom() - top);
             let opens_up = |h: f32| row.top() - (frame - 2.0) / 2.0 + h + frame > screen.bottom();
             let want = rows.unwrap_or(f32::INFINITY);

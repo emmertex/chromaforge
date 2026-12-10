@@ -1,4 +1,3 @@
-
 use egui::{Align, Layout, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_engine::activity::{BatchSummary, Controls, TaskInfo, Unit, fill};
 use serde_json::json;
@@ -452,8 +451,8 @@ pub fn plate(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
 
 fn ordered<'a>(tasks: &[&'a TaskInfo], open: &std::collections::HashSet<u64>) -> Vec<(&'a TaskInfo, u8, usize)> {
     let ids: std::collections::HashSet<u64> = tasks.iter().map(|t| t.id).collect();
-    // (one pass over the rows, not one per row: a batch of hundreds of photos has hundreds of children, and this runs
-    // several times a frame)
+    // (one pass over the rows, not one per row: a batch of hundreds of photos has hundreds of children; runs several
+    // times a frame)
     let mut kids_of: std::collections::HashMap<u64, Vec<&'a TaskInfo>> = std::collections::HashMap::new();
     for k in tasks {
         if let Some(p) = k.parent {
@@ -491,7 +490,7 @@ fn announce_finished(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 /// Stop all: every background action at once, the import finish included (`activity.cancel` with `all`). Flags and
-/// queues only, so the window never waits for the work to stop.
+/// queues only: the window never waits for the work to stop.
 pub(crate) fn stop_all(app: &mut LccApp) {
     let _ = app.session.execute("activity.cancel", &json!({"all": true}));
 }
@@ -509,8 +508,8 @@ fn stop_all_link(ui: &mut egui::Ui, t: &Tokens) -> bool {
     r.clicked()
 }
 
-/// ✕ on task `id`'s row. The task may have just finished or stopped being cancellable: nothing to tell the user then,
-/// so the command goes to the engine directly (`LccApp::run` would put its error in the status bar).
+/// ✕ on task `id`'s row. The task may have just finished or stopped being cancellable (nothing to tell the user), so
+/// the command goes to the engine directly (`LccApp::run` would put its error in the status bar).
 pub(crate) fn cancel(app: &mut LccApp, id: u64) {
     let _ = app.session.execute("activity.cancel", &json!({"id": id}));
 }

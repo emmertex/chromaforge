@@ -1,10 +1,9 @@
-//! Tone-curve commands: reset a channel or the whole curve; point-curve presets (built-in Linear /
-//! Medium / Strong Contrast plus the user's, saved with the library preferences, imported and
-//! exported as small JSON files).
+//! Tone-curve commands: reset a channel or the whole curve; point-curve presets (built-in Linear / Medium / Strong
+//! Contrast plus the user's, saved with library prefs, imported/exported as small JSON files).
 //!
-//! With `mask: id` the point-curve commands (`develop.curve`, `curve.reset`, `curve.presets`,
-//! `curve.applyPreset`, `curve.savePreset`) work on that mask's local Curve instead of the photo's
-//! Tone Curve: the same channels without the parametric curve, and the same presets.
+//! With `mask: id` the point-curve commands (`develop.curve`, `curve.reset`, `curve.presets`, `curve.applyPreset`,
+//! `curve.savePreset`) act on that mask's local Curve instead of the photo's Tone Curve: same channels minus the
+//! parametric curve, same presets.
 
 use std::collections::HashSet;
 
@@ -19,8 +18,8 @@ use super::{
 };
 use crate::{Result, Session};
 
-/// What `curve.reset` can put back: the whole Tone Curve, its four point curves, its parametric part or one
-/// point channel.
+/// What `curve.reset` can put back: the whole Tone Curve, its four point curves, its parametric part or one point
+/// channel.
 enum ResetTarget {
     All,
     Point,
@@ -37,8 +36,7 @@ fn reset_target(name: &str) -> Option<ResetTarget> {
     }
 }
 
-/// The names `curve.reset` accepts: for the photo's Tone Curve, or (`mask`) for a mask's local Curve, which has no
-/// parametric part.
+/// Names `curve.reset` accepts: for the photo's Tone Curve, or (`mask`) a mask's local Curve (no parametric part).
 pub fn reset_channels(mask: bool) -> Vec<&'static str> {
     let mut v = vec!["all", "point"];
     if !mask {
@@ -82,8 +80,8 @@ pub fn reset_points(c: &mut PointCurves, channel: &str) -> std::result::Result<(
     Ok(())
 }
 
-/// The `mask` parameter of the point-curve commands: the id of the mask whose local Curve they work
-/// on, `None` (the photo's Tone Curve) when absent or null.
+/// The `mask` parameter of the point-curve commands: id of the mask whose local Curve they act on; `None` (photo's Tone
+/// Curve) when absent/null.
 pub(crate) fn mask_param(p: &Value, c: &str) -> Result<Option<u32>> {
     match p.get("mask") {
         None | Some(Value::Null) => Ok(None),
@@ -105,8 +103,8 @@ fn points_of(d: &DevelopSettings, mask: Option<u32>, c: &str) -> Result<PointCur
 }
 
 /// The `channel` parameter of the point-curve commands (`curve.reset`: default `all`; `develop.curve`: default
-/// `master`): absent / null is `default`; anything but a text is an error (a number or a bool silently standing for a
-/// channel, or resetting the whole curve, is worse than a refusal).
+/// `master`): absent/null is `default`; a non-text is an error (a number/bool silently standing for a channel, or
+/// resetting the whole curve, is worse than a refusal).
 pub(crate) fn channel_param<'a>(p: &'a Value, c: &str, default: &'a str) -> Result<&'a str> {
     match p.get("channel") {
         None | Some(Value::Null) => Ok(default),
@@ -211,8 +209,8 @@ pub const CURVE_PRESET_EXT: &str = "lccurve";
 const FILE_FORMAT: &str = crate::legacy::CURVE_PRESETS_FORMAT;
 /// `version` of the exported curve-preset file; a file of a newer version is refused, not half-read.
 const FILE_VERSION: u64 = 1;
-/// Most user presets kept (saved or imported); the rest of an import is reported, not stored. The cap every named list
-/// shares ([`MAX_USER_LIST_ENTRIES`]).
+/// Most user presets kept (saved or imported); the rest of an import is reported, not stored. The cap every named
+/// list shares ([`MAX_USER_LIST_ENTRIES`]).
 pub const MAX_USER_PRESETS: usize = MAX_USER_LIST_ENTRIES;
 /// Most points one channel of a preset may carry (the curve editor's own limit is far lower).
 pub const MAX_POINTS_PER_CURVE: usize = 256;
@@ -264,10 +262,10 @@ impl Normalized {
     }
 }
 
-/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty. With what changed.
+/// Points clamped to 0..1, sorted by x, x-duplicates dropped; a linear curve becomes empty. Returns what changed.
 ///
-/// Thresholds (pinned in the tests): an x within `< 1e-6` of the one before is a duplicate (exactly 1e-6 is not),
-/// fewer than two points is linear, and so is a curve whose every point has `|x - y| < 1e-9`.
+/// Thresholds (pinned in tests): x within `< 1e-6` of the previous is a duplicate (exactly 1e-6 is not); fewer than
+/// two points is linear, as is a curve whose every point has `|x - y| < 1e-9`.
 fn normalize_counted(v: &[[f64; 2]]) -> (Vec<[f64; 2]>, Normalized) {
     let mut n = Normalized::default();
     let mut out: Vec<[f64; 2]> = Vec::new();
@@ -353,8 +351,8 @@ impl CurvePreset {
     }
 }
 
-/// The presets that ship with the app: a linear curve and two symmetric S-curves (our own
-/// values: the quarter-tones pulled 0.05 / 0.11 towards the ends, midpoint fixed).
+/// Presets shipped with the app: linear plus two symmetric S-curves (own values: quarter-tones pulled 0.05 / 0.11
+/// towards the ends, midpoint fixed).
 pub fn builtin_presets() -> Vec<CurvePreset> {
     let s = |name: &str, master: Vec<[f64; 2]>| CurvePreset { name: name.into(), master, builtin: true, ..Default::default() };
     vec![
@@ -390,9 +388,9 @@ fn is_builtin_name(name: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 struct ListFull;
 
-/// Add or replace (the same name, [`same_name`]) a user preset: was one replaced? The one place a preset enters the
-/// list, so the cap is checked here once: a new name past [`MAX_USER_PRESETS`] is [`ListFull`] and changes nothing
-/// (replacing one needs no room).
+/// Add or replace (same name, [`same_name`]) a user preset: was one replaced? The one place a preset enters the list,
+/// so the cap is checked here once: a new name past [`MAX_USER_PRESETS`] is [`ListFull`], changing nothing (replacing
+/// needs no room).
 fn upsert(s: &mut Session, p: CurvePreset) -> std::result::Result<bool, ListFull> {
     if let Some(at) = s.curve_presets.iter().position(|x| same_name(&x.name, &p.name)) {
         if let Some(x) = s.curve_presets.get_mut(at) {
@@ -485,8 +483,8 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------------------------------------------------------- reading a preset file
 
-/// Why a preset of a file (or of prefs.json) is left out. A closed list ([`PresetDrop::kind`] is the typed name);
-/// the `Display` text is for a message that names the preset.
+/// Why a preset of a file (or prefs.json) is left out. Closed list ([`PresetDrop::kind`] is the typed name); `Display`
+/// text is for a message naming the preset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresetDrop {
     NotAnObject,
@@ -559,19 +557,19 @@ pub struct ParsedFile {
     pub dropped: Vec<DroppedPreset>,
     /// What normalizing the points of the kept presets changed (clamped, merged, ...).
     pub adjusted: Normalized,
-    /// Keys of a kept preset this version doesn't know (a misspelled channel, a newer field): not imported. A preset
-    /// that was left out reports none, and neither does the file's own envelope; `builtin` is known and discarded.
+    /// Keys of a kept preset this version doesn't know (misspelled channel, newer field): not imported. A left-out
+    /// preset reports none, nor does the file envelope; `builtin` is known and discarded.
     pub ignored_keys: Vec<String>,
 }
 
-/// The keys a preset file may carry: the fields of [`CurvePreset`] as it serializes (so a field added to it is known
-/// from the day it exists) and the envelope's `format` / `version`.
+/// Keys a preset file may carry: the fields of [`CurvePreset`] as serialized (so a new field is known from day one)
+/// plus the envelope's `format` / `version`.
 fn known_keys() -> &'static [String] {
     static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
         let mut keys: Vec<String> = match serde_json::to_value(CurvePreset { builtin: true, ..Default::default() }) {
             Ok(Value::Object(o)) => o.keys().cloned().collect(),
-            // (a struct of numbers and texts always serializes; were it not, every key would be reported as ignored)
+            // (a struct of numbers and texts always serializes; else every key would be reported as ignored)
             _ => Vec::new(),
         };
         keys.extend(["format", "version"].map(String::from));
@@ -579,8 +577,8 @@ fn known_keys() -> &'static [String] {
     })
 }
 
-/// Why `name` (trimmed) can't name a new or imported preset: the shared name rules ([`name_fault`]) at
-/// [`MAX_PRESET_NAME_CHARS`]. The one place the rule lives: `curve.savePreset`, an import and an export all ask it.
+/// Why `name` (trimmed) can't name a new/imported preset: the shared name rules ([`name_fault`]) at
+/// [`MAX_PRESET_NAME_CHARS`]. The one place the rule lives: `curve.savePreset`, import and export all ask it.
 fn name_refusal(name: &str) -> Option<PresetDrop> {
     name_fault(name, MAX_PRESET_NAME_CHARS).map(|f| match f {
         NameFault::Empty => PresetDrop::EmptyName,
@@ -589,9 +587,9 @@ fn name_refusal(name: &str) -> Option<PresetDrop> {
     })
 }
 
-/// Why an import would leave out the stored preset `p`: its name (as trimmed), or every channel linear. What an export
-/// writes of the user's presets is what this lets through, so a file this app wrote reads back whole. (A list loaded from prefs.json may hold
-/// such presets: older versions stored them; see [`sanitize_presets`].)
+/// Why an import would leave out the stored preset `p`: its name (as trimmed), or every channel linear. Export writes
+/// what this lets through, so a file this app wrote reads back whole. (A list loaded from prefs.json may hold such
+/// presets: older versions stored them; see [`sanitize_presets`].)
 fn import_refusal(p: &CurvePreset) -> Option<PresetDrop> {
     name_refusal(p.name.trim()).or_else(|| p.is_linear().then_some(PresetDrop::Linear))
 }
@@ -651,8 +649,8 @@ fn read_preset(v: &Value) -> std::result::Result<(CurvePreset, Normalized, Vec<S
     Ok((preset, notes, ignored))
 }
 
-/// The `format` and `version` tags `to_file` writes: a file of another format, or of a newer version, is refused
-/// by name instead of being read as far as it happens to look like a preset.
+/// `format`/`version` tags `to_file` writes: a file of another format or newer version is refused by name, not read as
+/// far as it happens to look like a preset.
 fn check_envelope(o: &serde_json::Map<String, Value>) -> std::result::Result<(), String> {
     if let Some(f) = o.get("format")
         && f.as_str() != Some(FILE_FORMAT)
@@ -669,10 +667,9 @@ fn check_envelope(o: &serde_json::Map<String, Value>) -> std::result::Result<(),
     }
 }
 
-/// Presets in a curve-preset file: `{format, version, presets: [...]}`, a bare array, or one preset. Each preset is
-/// read on its own: one that can't be used is listed in `dropped` and the others still come through, up to
-/// [`MAX_USER_PRESETS`] kept (what follows is one `OverCap` entry, not read). An error when the file is no
-/// curve-preset file, or none of its presets can be used.
+/// Presets in a curve-preset file: `{format, version, presets: [...]}`, a bare array, or one preset. Each is read on
+/// its own: an unusable one goes to `dropped`, the rest still come through, up to [`MAX_USER_PRESETS`] kept (the
+/// remainder is one `OverCap` entry, unread). Error when the file is no curve-preset file or none is usable.
 pub fn parse_file(bytes: &[u8]) -> std::result::Result<ParsedFile, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a curve preset file: {e}"))?;
     let items: &[Value] = match &v {
@@ -726,12 +723,12 @@ pub struct Sanitized {
     pub adjusted: usize,
 }
 
-/// The user presets of a library's prefs.json as the commands could have made them: names trimmed and not empty,
-/// not a built-in's, unique ([`same_name`], the first stays); points normalized and at most
-/// [`MAX_POINTS_PER_CURVE`] a channel; `builtin` false (never stored); at most [`MAX_USER_PRESETS`]. A hand-edited
-/// file can't put in what the commands refuse; what is left out is returned with the reason, so the caller can warn
-/// (the next save writes the list without it). Long names, names with control characters and linear presets are kept:
-/// older versions stored them (an import refuses them, and an export leaves them out: [`import_refusal`]).
+/// User presets of a library's prefs.json as the commands could have made them: names trimmed, non-empty, not a
+/// built-in's, unique ([`same_name`], first stays); points normalized, at most [`MAX_POINTS_PER_CURVE`] a channel;
+/// `builtin` false (never stored); at most [`MAX_USER_PRESETS`]. A hand-edited file can't put in what commands refuse;
+/// what's left out is returned with the reason so the caller can warn (next save writes the list without it). Long
+/// names, control-character names and linear presets are kept: older versions stored them (import refuses them, export
+/// leaves them out: [`import_refusal`]).
 pub fn sanitize_presets(list: Vec<CurvePreset>) -> Sanitized {
     let mut out = Sanitized::default();
     let mut seen: HashSet<String> = HashSet::new();
@@ -770,8 +767,8 @@ pub fn sanitize_presets(list: Vec<CurvePreset>) -> Sanitized {
     out
 }
 
-/// The JSON of a curve-preset file holding `presets` (points normalized, never the `builtin` flag). An error rather
-/// than an empty string when it can't be written: an export must not write an empty file and call it a success.
+/// JSON of a curve-preset file holding `presets` (points normalized, never the `builtin` flag). Errors rather than
+/// returning an empty string: an export must not write an empty file and call it a success.
 pub fn to_file(presets: &[CurvePreset]) -> std::result::Result<String, String> {
     let presets: Vec<CurvePreset> = presets
         .iter()

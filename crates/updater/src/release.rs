@@ -26,14 +26,7 @@ impl Release {
         if prerelease && !allow_prerelease {
             return None;
         }
-        let notes = v
-            .get("body")
-            .or_else(|| v.get("notes"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .take(200_000)
-            .collect::<String>();
+        let notes = v.get("body").or_else(|| v.get("notes")).and_then(Value::as_str).unwrap_or("").chars().take(200_000).collect::<String>();
         let assets = v.get("assets").and_then(Value::as_array).map(|list| list.iter().filter_map(asset_of).collect()).unwrap_or_default();
         Some(Release {
             version,

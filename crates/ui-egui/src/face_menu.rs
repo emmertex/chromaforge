@@ -72,7 +72,6 @@ fn find_similar(app: &mut LccApp, (photo, index): (u64, usize)) -> Result<Value,
 
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if id == DRAW_REGIONS {
-
         return Some(app.ui.draw_faces || (app.ui.view == ViewMode::Detail && app.ui.module == ModuleId::Library && app.session.active().is_some()));
     }
     let face = chosen_face(app);
@@ -85,7 +84,6 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
 
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == DRAW_REGIONS {
-
         app.ui.draw_faces = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.draw_faces);
         if !app.ui.draw_faces {
             return Some(Ok(json!({"on": false})));
@@ -113,7 +111,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         FIND_SIMILAR => find_similar(app, (photo, index)),
         _ => {
             if app.ui.view == ViewMode::People {
-
                 app.ui.unnamed_focus = true;
             } else {
                 let text = region_name(app, (photo, index)).unwrap_or_default();

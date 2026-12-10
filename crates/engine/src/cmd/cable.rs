@@ -1,7 +1,6 @@
-//! Cable remover commands (`docs/cable-remover.md`): `spot.cableDetect` finds the wires, cables and cords in the
-//! photo and adds each as a Cable spot (dabs along the line), `spot.cableSnap` snaps a brushed stroke onto the line it
-//! follows. Detection and snapping run on a render of the photo as it looks now; the spots they make are ordinary
-//! Cable spots, so the selection stays editable (move, delete, resize, undo) like any other.
+//! Cable remover commands (`docs/cable-remover.md`): `spot.cableDetect` adds each detected wire/cable as a Cable spot
+//! (dabs along the line); `spot.cableSnap` snaps a brushed stroke onto the line it follows. Both run on a render of
+//! the photo as it looks now; the resulting spots are ordinary Cable spots (move, delete, resize, undo).
 
 use lcc_develop::{Spot, SpotMode};
 use lcc_geom::Point;
@@ -10,12 +9,12 @@ use serde_json::{Value, json};
 use super::{CommandSpec, bad, cmd, f64_or, has_active};
 use crate::{PhotoId, Result, Session};
 
-/// Longest edge of the render the detector reads. A cable is a few pixels wide here even on a 60 MP photo.
+/// Longest edge of the detector's render; a cable is a few px wide here even on a 60 MP photo.
 const DETECT_EDGE: usize = 2560;
-/// Most cables one click turns into spots (the strongest first).
+/// Most cables one click turns into spots (strongest first).
 const MAX_CABLES: usize = 12;
 
-/// The photo as it looks now at [`DETECT_EDGE`], as linear luma, with the map from its pixels to normalised coords.
+/// The photo as it looks now at [`DETECT_EDGE`], linear luma, plus the pixel -> normalised coords map.
 fn luma_render(s: &mut Session, id: PhotoId) -> Result<(usize, usize, Vec<f32>, lcc_geom::Affine)> {
     let mut job = s.render_job(id, DETECT_EDGE, DETECT_EDGE, false, false).ok_or_else(|| bad("spot.cableDetect", "no photo"))?;
     job.key ^= 0x6361_626c_6573_0001;
@@ -35,13 +34,12 @@ fn luma_render(s: &mut Session, id: PhotoId) -> Result<(usize, usize, Vec<f32>, 
     Ok((w, h, luma, frame.out_to_norm(w, h)))
 }
 
-/// A Cable spot whose dabs follow `cable` (render pixels), spaced a little under one radius.
+/// Cable spot whose dabs follow `cable` (render px), spaced just under one radius.
 fn spot_of(cable: &lcc_cable::Cable, w: usize, h: usize, to_norm: &lcc_geom::Affine) -> Option<Spot> {
     let long = w.max(h) as f32;
-    // the fill hole is the dabs' discs: the line's half width plus a margin for its soft edge (the render grows it a
-    // little more, as it does every filled area)
+    // fill hole = the dabs' discs: line half width + soft-edge margin (the render grows it a bit more, as for any fill)
     let radius = (cable.half_width * 1.25 + 2.0).max(2.0);
-    // dabs close enough that the edge between two of them stays straight
+    // dabs close enough to keep the edge between two straight
     let step = (radius * 0.5).max(1.0);
     let line = lcc_cable::resample(&cable.points, step);
     let points: Vec<Point> =
@@ -53,7 +51,7 @@ fn spot_of(cable: &lcc_cable::Cable, w: usize, h: usize, to_norm: &lcc_geom::Aff
         mode: SpotMode::Cable,
         points,
         size: f64::from(radius / long),
-        // a solid edge: a feathered one lets the cable's own edge show through
+        // solid edge: a feathered one shows the cable's own edge
         feather: 0.0,
         opacity: 100.0,
         source_offset: None,
@@ -96,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut found = lcc_cable::detect(w, h, &luma, &params);
                 if let Some(q) = p.get("point").and_then(Value::as_array).filter(|a| a.len() >= 2) {
                     let (nx, ny) = (q[0].as_f64().unwrap_or(0.5), q[1].as_f64().unwrap_or(0.5));
-                    // the render pixel under the normalised point
+                    // render pixel under the normalised point
                     let px = to_norm.inverse().unwrap_or(lcc_geom::Affine::IDENTITY).apply(Point::new(nx, ny));
                     let near = |cb: &lcc_cable::Cable| {
                         cb.points

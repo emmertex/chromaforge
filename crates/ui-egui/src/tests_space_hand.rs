@@ -80,7 +80,6 @@ fn hand_shown(h: &Headless) -> bool {
 
 #[test]
 fn a_held_space_toggles_the_zoom_once_however_long_it_repeats() {
-
     let mut h = detail(None);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     space(&mut h, "down");

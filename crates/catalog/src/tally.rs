@@ -14,10 +14,7 @@ const WORDS_TO_START: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Members {
-    Bits {
-        words: Vec<u64>,
-        len: usize,
-    },
+    Bits { words: Vec<u64>, len: usize },
     Set(HashSet<PhotoId>),
 }
 

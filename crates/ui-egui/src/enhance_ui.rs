@@ -15,7 +15,6 @@ use crate::LccApp;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EnhanceDialog {
-
     pub super_resolution: bool,
 
     pub ai_super_resolution: bool,
@@ -76,7 +75,6 @@ pub struct Shown {
 
 #[derive(Default)]
 pub struct EnhanceUi {
-
     pub ids: Vec<PhotoId>,
     task: Option<PreviewTask>,
     pub preview: Option<Shown>,
@@ -149,7 +147,6 @@ fn spawn(app: &mut LccApp, kind: EnhanceKind) -> Result<PreviewTask, String> {
 }
 
 fn texture(app: &LccApp, ctx: &egui::Context, name: &str, mut img: lcc_raster::Rgba8) -> egui::TextureHandle {
-
     if let Some(d) = app.renderer.display()
         && let Err(e) = d.profile.from_srgb(&mut img)
     {
@@ -321,7 +318,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog) {
                     );
                 }
             } else if app.session.keeps_ai_models() {
-
                 crate::dialog_frame::note(
                     ui,
                     egui::RichText::new(crate::i18n::tr("AI Super Resolution and AI Sharpen need an AI upscaler, under Settings ▸ AI Models."))

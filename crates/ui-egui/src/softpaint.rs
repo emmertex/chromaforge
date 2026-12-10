@@ -29,7 +29,6 @@ pub struct TextureStore {
 }
 
 impl TextureStore {
-
     pub fn apply(&mut self, mut delta: TexturesDelta) {
         for id in self.deferred_free.drain(..) {
             self.map.remove(&id);
@@ -102,7 +101,6 @@ struct PVert {
 }
 
 struct Prepared<'a> {
-
     clip: [usize; 4],
     tex: Option<&'a CpuTexture>,
     verts: Vec<PVert>,
@@ -418,7 +416,6 @@ mod tests {
 
     #[test]
     fn shared_diagonal_is_not_blended_twice() {
-
         let c = Color32::from_rgba_premultiplied(64, 64, 64, 128);
         let img = paint(&[quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0)), c)], &white_tex(), [8, 8], 1.0, Color32::BLACK);
         let first = img.pixels[0];

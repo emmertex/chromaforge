@@ -1,21 +1,18 @@
-//! Each catalog's window configuration: how its windows were left (the Primary's size, place,
-//! zoom and screen mode; the Secondary Display's too, and whether it was open and what it showed),
-//! saved with the catalog and restored when it opens. Kept in the catalog's own settings
-//! (`catalog-settings.json`, [`lcc_catalog::library::CatalogSettings::windows`]), under
-//! `{"primary": record, "secondary": record}`, not in its `prefs.json`: that file counts in the
-//! catalog's backup mark, and a window moved is not a change to back up.
+//! Each catalog's window configuration: how its windows were left (Primary's size, place, zoom, screen mode; the
+//! Secondary Display's too, plus whether it was open and what it showed), saved with the catalog and restored on open.
+//! Kept in the catalog's own settings (`catalog-settings.json`, [`lcc_catalog::library::CatalogSettings::windows`]) as
+//! `{"primary": record, "secondary": record}`, not `prefs.json`: that file counts in the catalog's backup mark, and a
+//! window moved is not a change to back up.
 //!
-//! The app settings (`ui.json`) keep the last-used catalog's records as `window` and
-//! `secondDisplay`, which a catalog without records of its own opens with (so a new catalog starts
-//! as the last one used was). [`ui_json_to_file`] and [`ui_json_from_file`] move the screen mode and
-//! the Secondary's open / view into those records and back, so the interface's state
-//! ([`crate::UiState`]) keeps its fields and `ui.set` / `ui.get` are unchanged. The keys the
-//! records replace (the top-level `screenMode`, `secondWindow` and `secondMode`) are read where a
-//! record has no value, and no longer written; `fullscreen` (Full Screen Preview) is never written
-//! nor read: the app always opens in the screen mode beneath it.
+//! App settings (`ui.json`) keep the last-used catalog's records as `window` and `secondDisplay`; a catalog without
+//! records of its own opens with them (a new catalog starts as the last one used was). [`ui_json_to_file`] and
+//! [`ui_json_from_file`] move the screen mode and the Secondary's open / view into those records and back, so
+//! [`crate::UiState`] keeps its fields and `ui.set` / `ui.get` are unchanged. The keys the records replace (top-level
+//! `screenMode`, `secondWindow`, `secondMode`) are read where a record has no value, no longer written; `fullscreen`
+//! (Full Screen Preview) is never written nor read: the app always opens in the screen mode beneath it.
 //!
-//! Every value is read on its own: one that is not one (another shape, NaN, a size no window has)
-//! leaves what the window had, and never costs the rest.
+//! Every value is read on its own: an invalid one (another shape, NaN, a size no window has) leaves what the window
+//! had, never costing the rest.
 
 use std::path::PathBuf;
 
@@ -25,8 +22,8 @@ use crate::module::{ScreenMode, SecondMode};
 use crate::window_place::{MIN_SIZE, SECOND_MIN_SIZE, WindowPlace};
 use crate::{LccApp, UiState};
 
-/// How often (seconds) the records are compared with what the catalog holds. A window's frame
-/// only changes once it has rested (`window_place`), so this only spaces the writes out.
+/// Seconds between comparisons of the records with what the catalog holds. A window's frame only changes once it has
+/// rested (`window_place`), so this only spaces the writes out.
 const CHECK_SECONDS: f64 = 1.0;
 
 /// One window as a record holds it. `None`: not in the record (or not readable there).
@@ -50,8 +47,7 @@ impl Record {
         }
     }
 
-    /// The record as a file holds it (the frame's fields beside the others, as `ui.json`'s
-    /// `window` always had them).
+    /// The record as a file holds it (frame fields beside the others, as `ui.json`'s `window` always had them).
     pub fn to_value(&self) -> Value {
         let mut out = match self.place.map(serde_json::to_value) {
             Some(Ok(Value::Object(m))) => m,
@@ -69,8 +65,7 @@ impl Record {
         Value::Object(out)
     }
 
-    /// The Primary's record in `ui` (always open: no `open`, and no `view`: what it shows is the
-    /// module's).
+    /// The Primary's record in `ui` (always open: no `open`, no `view`: what it shows is the module's).
     pub fn primary(ui: &UiState) -> Record {
         Record { place: ui.window, open: None, screen_mode: Some(ui.screen_mode), view: None }
     }
@@ -95,9 +90,9 @@ pub struct Applied {
     pub secondary: Option<WindowPlace>,
 }
 
-/// Applies a catalog's records (`windows`, as its settings hold them) to `ui`: each value that
-/// reads, and only those (anything else stays as it was: the last good value). A screen mode
-/// that takes the window in or out of full screen asks for it (`window_fullscreen`).
+/// Applies a catalog's records (`windows`, as its settings hold them) to `ui`: each value that reads, and only those
+/// (anything else stays: the last good value). A screen mode that takes the window in or out of full screen asks for
+/// it (`window_fullscreen`).
 pub fn apply_catalog_record(ui: &mut UiState, windows: &Value) -> Applied {
     let mut applied = Applied::default();
     if let Some(primary) = windows.get("primary").map(|v| Record::read(v, MIN_SIZE)) {
@@ -134,9 +129,8 @@ pub fn apply_catalog_record(ui: &mut UiState, windows: &Value) -> Applied {
     applied
 }
 
-/// `ui.json` as the interface's state serializes (`v`), made into the file: the screen mode goes
-/// into the Primary's record, the Secondary's open and view into its own (`secondDisplay`), and
-/// Full Screen Preview is left out.
+/// `ui.json` as the interface's state serializes (`v`), made into the file: screen mode goes into the Primary's
+/// record, the Secondary's open and view into its own (`secondDisplay`); Full Screen Preview is left out.
 pub fn ui_json_to_file(v: &mut Value) {
     let Some(fields) = v.as_object_mut() else { return };
     fields.remove("fullscreen");
@@ -162,9 +156,8 @@ pub fn ui_json_to_file(v: &mut Value) {
     fields.insert("secondDisplay".into(), Value::Object(second));
 }
 
-/// `ui.json` as read (`fields`), made into what the interface's state reads: a record's screen
-/// mode, open and view take the place of the older top-level keys (which stay where a record has
-/// no value that reads), and Full Screen Preview is dropped.
+/// `ui.json` as read (`fields`), made into what the interface's state reads: a record's screen mode, open and view
+/// replace the older top-level keys (which stay where a record has no value that reads); Full Screen Preview dropped.
 pub fn ui_json_from_file(fields: &mut Map<String, Value>) {
     fields.remove("fullscreen");
     if let Some(primary) = fields.get("window").map(|v| Record::read(v, MIN_SIZE))
@@ -182,10 +175,9 @@ pub fn ui_json_from_file(fields: &mut Map<String, Value>) {
     }
 }
 
-/// Keeps the open catalog's records up to date, and applies a catalog's records when it opens.
-/// Off until the host turns it on ([`CatalogWindows::watch`]): only a desktop app with real
-/// windows has anything to save (a headless snapshot run against a library must not write its
-/// make-believe window into it).
+/// Keeps the open catalog's records up to date, and applies a catalog's records on open. Off until the host turns it
+/// on ([`CatalogWindows::watch`]): only a desktop app with real windows has anything to save (a headless snapshot run
+/// against a library must not write its make-believe window into it).
 #[derive(Debug, Default)]
 pub struct CatalogWindows {
     on: bool,
@@ -203,8 +195,7 @@ pub struct CatalogWindows {
     pending: Option<Applied>,
 }
 
-/// The interface's state that the records are made of, to tell cheaply, each frame, whether
-/// anything to save has changed.
+/// The interface state the records are made of, to tell cheaply each frame whether anything to save changed.
 type Windows = (Option<WindowPlace>, Option<WindowPlace>, ScreenMode, bool, SecondMode);
 
 fn windows_of(ui: &UiState) -> Windows {
@@ -229,9 +220,8 @@ impl CatalogWindows {
     }
 }
 
-/// The catalog `dir` names, if one is open, has records: what `ui` should open its windows with
-/// before they are built (launch). Nothing changes when it has none. (Native only: the web build
-/// opens no catalog folder.)
+/// If the catalog `dir` names is open and has records: what `ui` should open its windows with before they are built
+/// (launch). Nothing changes when it has none. (Native only: the web build opens no catalog folder.)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn apply_at_launch(ui: &mut UiState, dir: &std::path::Path) {
     if let Some(windows) = lcc_catalog::library::CatalogSettings::load(dir).windows {
@@ -241,9 +231,9 @@ pub fn apply_at_launch(ui: &mut UiState, dir: &std::path::Path) {
     }
 }
 
-/// Each frame: a catalog that has just opened gets its records applied (and nothing of the one
-/// before is written into it); otherwise records that changed are saved, at most about once a
-/// second (a frame is asked for then: an idle app draws none by itself).
+/// Each frame: a catalog that has just opened gets its records applied (nothing of the previous one is written into
+/// it); otherwise changed records are saved, at most about once a second (a frame is asked for then: an idle app draws
+/// none by itself).
 pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     if !app.catalog_windows.on {
         return;
@@ -285,10 +275,9 @@ fn opened(app: &mut LccApp, dir: Option<PathBuf>) {
     app.catalog_windows.written = windows;
 }
 
-/// Saves the records with the open catalog if they changed. Nothing is written while the session
-/// promises to save nothing (the library couldn't be opened), with no catalog on disk, or before
-/// the host has turned this on; a catalog settings file that couldn't be read is never written
-/// over (`CatalogSettings::save` refuses, and that is said once).
+/// Saves the records with the open catalog if they changed. Nothing is written while the session promises to save
+/// nothing (library couldn't be opened), with no catalog on disk, or before the host turns this on; an unreadable
+/// catalog settings file is never written over (`CatalogSettings::save` refuses; said once).
 pub fn flush(app: &mut LccApp) {
     let cw = &app.catalog_windows;
     if !cw.on || cw.dir.is_none() || app.library_problem.as_ref().is_some_and(crate::panels::library_problem::LibraryProblem::saves_nothing) {

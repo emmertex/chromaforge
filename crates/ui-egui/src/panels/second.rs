@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use egui::{Color32, Rect, Sense, pos2, vec2};
@@ -12,18 +11,16 @@ use crate::render::Slot;
 use crate::widgets::register;
 
 const SLIDE_SECONDS: f64 = 4.0;
-/// The most photos the secondary grid draws; "Showing n of m" says when there are more. (Survey shows
-/// what the main window's does: [`super::compare::SURVEY_MAX`].)
+/// Max photos the secondary grid draws ("Showing n of m" when more); Survey uses the main window's
+/// [`super::compare::SURVEY_MAX`].
 const MAX_TILES: usize = 200;
-/// The longest text the filter keeps, in characters.
+/// Longest filter text kept, in characters.
 const MAX_FILTER_TEXT: usize = 200;
 const BAR_H: f32 = 30.0;
 const FILM_H: f32 = 84.0;
 
-/// The secondary window's filter: a search text, a minimum rating, picks only. It narrows the Grid, the
-/// filmstrip and the Slideshow (not the Loupe, Compare or Survey), and it is the catalog's own filter
-/// that decides what passes ([`SecondFilter::to_filter`]), so a text finds in this window what it finds
-/// in the grid.
+/// Secondary window filter: search text, minimum rating, picks only. Narrows Grid, filmstrip and Slideshow (not
+/// Loupe/Compare/Survey); the catalog's own filter decides ([`SecondFilter::to_filter`]), so text matches as in grid.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SecondFilter {
@@ -37,9 +34,8 @@ impl SecondFilter {
         self.text.trim().is_empty() && self.rating == 0 && !self.picks
     }
 
-    /// The library filter that says the same: the text as the search box reads it (every word against the
-    /// file name, title, caption, keywords, camera, lens… and `rating:3`-style fields), this rating or more,
-    /// picks only.
+    /// Equivalent library filter: text as the search box reads it (every word against file name, title, caption,
+    /// keywords, camera, lens…, `rating:3`-style fields), rating or more, picks only.
     pub fn to_filter(&self) -> Filter {
         Filter {
             text: self.text.trim().to_string(),
@@ -51,9 +47,9 @@ impl SecondFilter {
     }
 }
 
-/// `second.filter {text?, rating?: 0..5, picks?: bool, clear?: bool}`. Every value is checked before any is
-/// applied, so a refusal leaves the filter as it was; `null` leaves a value alone. The result is the filter,
-/// with `truncated: true` when the text was longer than [`MAX_FILTER_TEXT`] characters and was cut.
+/// `second.filter {text?, rating?: 0..5, picks?: bool, clear?: bool}`. All values are checked before any applies (a
+/// refusal leaves the filter unchanged); `null` leaves a value alone. Result is the filter, `truncated: true` when the
+/// text exceeded [`MAX_FILTER_TEXT`] and was cut.
 pub fn set_filter(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let given = |key: &str| p.get(key).filter(|v| !v.is_null());
     let clear = match given("clear") {
@@ -92,9 +88,8 @@ pub fn set_filter(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-/// A [`SecondFilter`] ready to test photos with. The catalog's filter also decides what is in view
-/// (Recently Deleted, a browsed folder); the list this window filters is the view already, so those two
-/// questions are answered the way each photo needs, and only text, rating and pick are asked.
+/// A [`SecondFilter`] ready to test photos. The catalog filter also decides view membership (Recently Deleted, browsed
+/// folder); this window's list is already the view, so only text, rating and pick are asked.
 struct Matcher {
     live: Filter,
     deleted: Filter,
@@ -121,7 +116,7 @@ impl Matcher {
     }
 }
 
-/// What the filter let through for one generation of the visible photos.
+/// Filter result for one generation of the visible photos.
 #[derive(Clone)]
 struct Passed {
     generation: u64,
@@ -129,9 +124,8 @@ struct Passed {
     ids: Arc<[PhotoId]>,
 }
 
-/// The library's visible photos that pass the secondary filter: all of them, shared rather than copied
-/// (with no filter, the very list the library holds). A filter's answer is kept until the visible
-/// photos change (any edit to the catalog is a new generation) or the filter does.
+/// Visible photos passing the secondary filter, shared not copied (no filter: the library's own list). The answer is
+/// kept until the visible photos change (any catalog edit = new generation) or the filter does.
 pub fn passing(app: &mut LccApp, ctx: &egui::Context) -> Arc<[PhotoId]> {
     let (generation, all) = app.session.visible_shared();
     if app.ui.second_filter.is_empty() {
@@ -151,32 +145,30 @@ pub fn passing(app: &mut LccApp, ctx: &egui::Context) -> Arc<[PhotoId]> {
     ids
 }
 
-/// The first `max` of `ids` (all of them when there are fewer): what the grid draws.
+/// First `max` of `ids` (all when fewer): what the grid draws.
 fn first_of(ids: &[PhotoId], max: usize) -> &[PhotoId] {
     ids.get(..max).unwrap_or(ids)
 }
 
-/// Whether the filmstrip fits under a view `area_height` tall: only where the view stays more than
-/// twice its height.
+/// Whether the filmstrip fits under a view `area_height` tall: only when the view stays over twice its height.
 fn film_fits(area_height: f32) -> bool {
     area_height > FILM_H * 2.0
 }
 
-/// The cells of a filmstrip `fits` photos wide over `len` photos with the active one at `at`: where the
-/// window starts (the active photo near its middle, the window kept inside the list) and how many
-/// photos it holds. An active photo that isn't in the list (`None`) starts at the first.
+/// Filmstrip cells: `fits` photos wide over `len` with the active one at `at`; returns (window start, count). Active
+/// near the middle, window kept inside the list; `None` starts at the first.
 fn film_window(len: usize, at: Option<usize>, fits: usize) -> (usize, usize) {
     let start = at.unwrap_or(0).saturating_sub(fits / 2).min(len.saturating_sub(fits));
     (start, fits.min(len.saturating_sub(start)))
 }
 
-/// Columns of the Grid's tiles: a near-square block for the shape of the area. Survey and Compare have
-/// their own ([`super::compare::survey_columns`], two).
+/// Grid tile columns: near-square block for the area's shape. Survey/Compare have their own
+/// ([`super::compare::survey_columns`], two).
 fn grid_columns(n: usize, area: Rect) -> usize {
     ((n as f32 * area.width() / area.height().max(1.0)).sqrt().ceil() as usize).clamp(1, n.max(1))
 }
 
-/// The columns the tiles of `mode` take.
+/// Tile columns for `mode`.
 fn tile_columns(mode: SecondMode, n: usize, area: Rect) -> usize {
     match mode {
         SecondMode::Compare => 2,
@@ -185,34 +177,31 @@ fn tile_columns(mode: SecondMode, n: usize, area: Rect) -> usize {
     }
 }
 
-/// Run a command from this window's controls; a refusal is shown, not dropped.
+/// Runs a command from this window's controls; a refusal is shown, not dropped.
 fn run(app: &mut LccApp, ctx: &egui::Context, command: &str, params: Value) {
     let r = app.run(command, params);
     app.report(ctx, r);
 }
 
-/// The Secondary Display's window between frames: what it was built with, and how its frame is
-/// followed to be remembered (`UiState::second_display`).
+/// Secondary Display window state between frames (`UiState::second_display`).
 #[derive(Debug)]
 pub struct Host {
-    /// What the open window was built with, kept as it was while it is open: egui moves and
-    /// resizes a window whenever its builder differs from the last, so a builder made from each
-    /// frame's place would fight a drag. Made again, from the place remembered, each time the
-    /// window is shown (it is destroyed when hidden).
+    /// What the open window was built with, kept fixed while open: egui moves/resizes a window whenever its builder
+    /// differs from the last, so rebuilding from each frame's place would fight a drag. Rebuilt from the remembered
+    /// place each time the window is shown (destroyed when hidden).
     builder: Option<egui::ViewportBuilder>,
-    /// It has drawn a frame (it is built hidden and shown after it, so it never flashes empty).
+    /// Has drawn a frame (built hidden, shown after, so it never flashes empty).
     painted: bool,
-    /// It was then asked to show.
+    /// Then asked to show.
     shown: bool,
-    /// It had the keyboard focus at its last frame.
+    /// Had keyboard focus at its last frame.
     focused: bool,
-    /// It was reopened by a restore (launch, a catalog switch), not by the person: once it shows,
-    /// the focus goes back to the Primary, whose shortcuts they are about to use.
+    /// Reopened by a restore (launch, catalog switch), not the person: once shown, focus returns to the Primary.
     pub(crate) restored: bool,
     watch: crate::window_place::WindowWatch,
-    /// Where another catalog left it, to move the open window to.
+    /// Where another catalog left it; the open window moves there.
     pub(crate) move_to: Option<crate::window_place::WindowPlace>,
-    /// Until when (its clock) its frame is not taken: it was just moved there.
+    /// Clock time until which its frame is not taken (just moved).
     hold_until: Option<f64>,
 }
 
@@ -226,33 +215,31 @@ fn second_watch() -> crate::window_place::WindowWatch {
     crate::window_place::WindowWatch::default().at_least(crate::window_place::SECOND_MIN_SIZE)
 }
 
-/// The Secondary Display is about to be reopened by a restore, not by the person: it gives the
-/// focus back to the Primary once it shows. Nothing changes when its window is already open.
+/// Secondary Display is about to be reopened by a restore, not the person: refocuses the Primary once shown. No-op
+/// when already open.
 pub fn restoring(app: &mut LccApp) {
     if app.ui.second_window && app.second_host.builder.is_none() {
         app.second_host.restored = true;
     }
 }
 
-/// Whether the Secondary Display's window has the focus (the app is in front, though the Primary
-/// is not the window in front).
+/// Whether the Secondary Display window has focus (app in front though the Primary is not).
 pub fn focused(app: &LccApp) -> bool {
     app.ui.second_window && app.second_host.focused
 }
 
-/// How long a window sent to another catalog's place is given to get there.
+/// Time a window sent to another catalog's place gets to arrive.
 const MOVE_SETTLE_SECONDS: f64 = 1.0;
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if !app.ui.second_window {
-        // (closed: the next one is built from the place remembered)
+        // closed: next one is built from the remembered place
         app.second_host = Host::default();
         return;
     }
     let vid = egui::ViewportId::from_hash_of("app-second-window");
     let place = app.ui.second_display;
-    // (a builder's sizes and place are taken as the interface's points, which the zoom scales;
-    // the remembered frame is in the system's)
+    // builder sizes/place are interface points (zoom-scaled); the remembered frame is in system units
     let zoom = Some(ctx.zoom_factor()).filter(|z| z.is_finite() && *z > 0.0).unwrap_or(1.0);
     let points = |v: [f32; 2]| [v[0] / zoom, v[1] / zoom];
     let builder = app.second_host.builder.get_or_insert_with(|| {
@@ -266,8 +253,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         };
         if place.is_some_and(|p| p.zoomed) { b.with_maximized(true) } else { b }
     });
-    // (only the title follows the interface while it is open: it is the language's, and a title
-    // changed moves nothing)
+    // only the title follows the interface while open (language's; a changed title moves nothing)
     builder.title = Some(crate::i18n::tr("{app}: Second Window").to_string());
     let builder = builder.clone();
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
@@ -281,13 +267,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     });
 }
 
-/// The open window, each frame: shown once it has drawn, moved where another catalog left it,
-/// and otherwise its frame noted to be remembered.
+/// Open window, each frame: shown once drawn, moved where another catalog left it, else frame noted for remembering.
 fn follow(app: &mut LccApp, ctx: &egui::Context) {
     let host = &mut app.second_host;
     host.focused = ctx.input(|i| i.viewport().focused) == Some(true);
     if !std::mem::replace(&mut host.painted, true) {
-        // (its first frame is drawn hidden: shown with the next, and its frame taken from then on)
+        // first frame is drawn hidden: shown with the next; frame taken from then on
         ctx.request_repaint();
         return;
     }
@@ -297,7 +282,7 @@ fn follow(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if std::mem::take(&mut host.restored) {
-        // (shown in the frame before, and taking the focus as a new window does)
+        // shown in the frame before; takes focus as a new window does
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
     let zoom = ctx.zoom_factor();
@@ -417,8 +402,7 @@ fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, film: Rect) {
     let photos = passing(app, ui.ctx());
     let side = film.height() - 12.0;
     let active = app.session.active();
-    // keep the active photo in view: start the strip so it sits near the middle (it is looked for in the whole
-    // list, however long)
+    // keep the active photo in view: strip starts so it sits near the middle (searched in the whole list)
     let per = side + 6.0;
     let fits = ((film.width() / per).floor() as usize).max(1);
     let at = active.and_then(|a| photos.iter().position(|p| *p == a));
@@ -442,17 +426,16 @@ fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, film: Rect) {
     }
 }
 
-/// What the window shows in its current mode: the photos, and how many there were before a cap cut them
-/// (the Grid's [`MAX_TILES`], the Survey's [`super::compare::SURVEY_MAX`]).
+/// Photos the window shows in its mode, and how many there were before a cap cut them
+/// (Grid [`MAX_TILES`], Survey [`super::compare::SURVEY_MAX`]).
 struct Shown {
     photos: Vec<PhotoId>,
     total: usize,
 }
 
-/// The photos the window's mode shows, by the rules the main window follows: Compare's pair and Survey's
-/// photos are [`super::compare::compare_pair`] and [`super::compare::survey_photos`], and a photo pinned or
-/// hovered shows only while it is [`super::compare::live`] (in the catalog and not in Recently Deleted).
-/// `now` (s) picks the Slideshow's photo.
+/// Photos shown, by the main window's rules: Compare's pair and Survey's photos are [`super::compare::compare_pair`] /
+/// [`super::compare::survey_photos`]; a pinned or hovered photo shows only while [`super::compare::live`] (in catalog,
+/// not Recently Deleted). `now` (s) picks the Slideshow photo.
 fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
     use super::compare::{live, survey_photos};
     let active = app.session.active();
@@ -467,7 +450,7 @@ fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
         },
         SecondMode::Survey => {
             let photos = survey_photos(app);
-            // (a selection longer than the survey holds says so: the main window counts the same way)
+            // a selection longer than the survey holds says so (main window counts the same way)
             let total = app.session.selection.ids.len().max(photos.len());
             Shown { photos, total }
         }
@@ -484,10 +467,9 @@ fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
     }
 }
 
-/// [`super::compare::compare_pair`] as a question: the main window's pair when it holds one that is still alive, else
-/// the pair the selection makes, without writing that pair into the main window's `compare` (which is the main
-/// window's own pin: writing it here, every frame, would stop this window following the selection and decide what the
-/// main window's Compare opens with).
+/// [`super::compare::compare_pair`] as a question: the main window's pair if still alive, else the selection's pair,
+/// without writing it into the main window's `compare` (its own pin: writing every frame would stop this window
+/// following the selection and decide what the main Compare opens with).
 fn pair_without_pinning(app: &mut LccApp) -> Option<(PhotoId, PhotoId)> {
     let pinned = app.ui.compare;
     let pair = super::compare::compare_pair(app);
@@ -507,7 +489,7 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
         loupe(app, ui, area, first);
         return;
     }
-    // tiles: Compare two side by side, a Survey as the main window tiles it, the Grid a near-square block
+    // tiles: Compare two side by side, Survey as the main window tiles it, Grid near-square
     let n = photos.len();
     let cols = tile_columns(app.ui.second_mode, n, area);
     let rows = n.div_ceil(cols);
@@ -529,7 +511,7 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             }
         }
     }
-    // a cap that cut the list says how many are shown of how many there are
+    // a capped list says how many are shown of how many
     if total > n && matches!(app.ui.second_mode, SecondMode::Grid | SecondMode::Survey) {
         let text = crate::i18n::tr_format!("Showing {n} of {}", total, n = n);
         ui.painter().text(
@@ -567,11 +549,11 @@ fn loupe(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, id: PhotoId) {
     }
 }
 
-/// The whole texture, as the UV rectangle `image` takes.
+/// Whole texture as the UV rect `image` takes.
 const FULL_UV: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
-/// Where a render fits in `area`: by the picture's own size (`size`), which is not the size of its
-/// `tex` for a render that stayed on the GPU (that holds a 1 x 1 stand-in).
+/// Where a render fits in `area`: by the picture's own size (`size`), not its `tex`'s (a GPU-resident render holds a
+/// 1 x 1 stand-in).
 fn tex_rect(area: Rect, t: &crate::render::Tex) -> Rect {
     super::layout_overlay::fit(area, t.size)
 }
@@ -597,7 +579,7 @@ mod tests {
         app.session.execute(command, &p).unwrap_or_else(|e| panic!("{command} {p}: {e}"));
     }
 
-    /// What the library grid shows for the filter `p` (and nothing else asked).
+    /// What the library grid shows for filter `p`.
     fn grid(app: &mut LccApp, p: Value) -> Vec<PhotoId> {
         exec(app, "library.clearFilter", json!({}));
         exec(app, "library.filter", p);
@@ -610,8 +592,8 @@ mod tests {
         (0..n as u64).map(PhotoId).collect()
     }
 
-    /// The same query finds the same photos in this window as in the grid: text across title, keywords,
-    /// camera and the rest (not the file name alone), a minimum rating, picks, and the three together.
+    /// Same query finds the same photos here as in the grid: text across title, keywords, camera etc. (not file name
+    /// alone), minimum rating, picks, and all three.
     #[test]
     fn the_same_query_finds_the_same_photos_here_and_in_the_grid() {
         let mut app = app();
@@ -654,13 +636,12 @@ mod tests {
             }
         }
         assert!(differing >= 8, "the queries tell photos apart, so the comparison means something");
-        // the old rule, a file-name search, found nothing for a title: this finds the photo
+        // regression: the old file-name-only search found nothing for a title
         set(&mut app, json!({"clear": true, "text": title}));
         assert!(passing(&mut app, &ctx).contains(&all[2]));
     }
 
-    /// Recently Deleted is a view of its own: a filter set in this window still lists the deleted photos
-    /// the view holds, not none.
+    /// Recently Deleted is its own view: a filter set here still lists the view's deleted photos, not none.
     #[test]
     fn a_filter_keeps_the_deleted_photos_of_the_recently_deleted_view() {
         let mut app = app();
@@ -677,8 +658,8 @@ mod tests {
         assert!(passing(&mut app, &ctx).is_empty());
     }
 
-    /// The answer is kept for one generation of the visible photos and one filter, and recomputed when either
-    /// changes; with no filter it is the library's own list, not a copy.
+    /// Kept for one generation of visible photos and one filter, recomputed when either changes; no filter = the
+    /// library's own list, not a copy.
     #[test]
     fn the_filtered_list_is_shared_and_kept_until_the_photos_or_the_filter_change() {
         let mut app = app();
@@ -691,7 +672,7 @@ mod tests {
         set(&mut app, json!({"rating": 4}));
         let b = passing(&mut app, &ctx);
         assert!(!Arc::ptr_eq(&a, &b) && a.len() > b.len(), "another filter: another answer");
-        // an edit to the catalog is a new generation: the photo that now has the rating passes
+        // a catalog edit is a new generation: the photo now rated passes
         let all = app.session.visible_cloned();
         let low = all.iter().copied().find(|id| app.session.catalog.photo(*id).is_some_and(|p| p.rating < 4)).unwrap_or(all[0]);
         exec(&mut app, "photo.rate", json!({"ids": [low.0], "rating": 5}));
@@ -699,8 +680,8 @@ mod tests {
         assert!(c.contains(&low) && c.len() == b.len() + 1, "{} then {}", b.len(), c.len());
     }
 
-    /// `second.filter` checks every value before it changes any: a refusal leaves the filter as it was, a
-    /// value of the wrong kind is refused (not ignored), `null` leaves a value alone, `clear` resets first.
+    /// `second.filter` checks every value before changing any (refusal leaves the filter as it was); wrong-kind value
+    /// refused, not ignored; `null` leaves a value alone; `clear` resets first.
     #[test]
     fn the_filter_command_is_all_or_nothing() {
         let mut app = app();
@@ -719,7 +700,7 @@ mod tests {
             assert!(set_filter(&mut app, &bad).is_err(), "{bad}");
             assert_eq!(app.ui.second_filter, was, "{bad}: refused with the filter unchanged");
         }
-        // the edges of the rating
+        // rating edges
         assert_eq!(set(&mut app, json!({"rating": 5}))["rating"], 5);
         assert!(set_filter(&mut app, &json!({"rating": 6})).is_err());
         assert_eq!(set(&mut app, json!({"rating": 0}))["rating"], 0);
@@ -732,8 +713,7 @@ mod tests {
         assert_eq!(app.ui.second_filter, SecondFilter::default());
     }
 
-    /// The filter's text is cut at 200 characters and the result says so: 199 and 200 are kept whole, 201 is cut
-    /// to 200 with `truncated`.
+    /// Text cut at 200 chars with `truncated`: 199 and 200 kept whole, 201 cut to 200.
     #[test]
     fn the_filter_text_is_cut_at_200_characters_and_says_so() {
         let mut app = app();
@@ -744,7 +724,7 @@ mod tests {
         }
     }
 
-    /// What a grid draws: the first `MAX_TILES` photos, all of them below that; one below the cap, at it, one over.
+    /// Grid draws the first `MAX_TILES`, all below that: one below the cap, at it, one over.
     #[test]
     fn the_grid_draws_at_most_its_cap_of_tiles_and_all_below_that() {
         for (n, shown) in
@@ -757,8 +737,8 @@ mod tests {
         assert!(first_of(&ids(5), 0).is_empty());
     }
 
-    /// The filmstrip window keeps the active photo near its middle and inside the list, wherever the active
-    /// photo is: at the start, the end, past the old 500 cut, in a list shorter than the strip, or not in the list.
+    /// Filmstrip window keeps the active photo near its middle and inside the list: at start, end, past the old 500
+    /// cut, list shorter than the strip, or active not in list.
     #[test]
     fn the_filmstrip_window_follows_the_active_photo_through_the_whole_list() {
         // (list length, active position, cells that fit) -> (first, how many)
@@ -784,8 +764,7 @@ mod tests {
         }
     }
 
-    /// The filmstrip shows only where the view stays more than twice its height: at that height it is
-    /// off, just above it is on.
+    /// Filmstrip shows only when the view stays over twice its height: off at that height, on just above.
     #[test]
     fn the_filmstrip_needs_more_than_twice_its_height() {
         let h = FILM_H * 2.0;
@@ -794,8 +773,8 @@ mod tests {
         assert!(!film_fits(0.0) && !film_fits(f32::NAN));
     }
 
-    /// Tile columns: one photo one column, an exact square in a square area its root, never more columns than
-    /// photos, enough rows for all, Compare two, Survey the main window's rule.
+    /// Tile columns: one photo one column; exact square in a square area its root; never more columns than photos;
+    /// enough rows; Compare two; Survey the main window's rule.
     #[test]
     fn the_tiles_have_columns_for_every_photo() {
         let square = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
@@ -818,8 +797,8 @@ mod tests {
         assert_eq!(tile_columns(SecondMode::Grid, 7, wide), grid_columns(7, wide));
     }
 
-    /// A photo pinned or hovered shows only while it is in the catalog and out of Recently Deleted, and
-    /// Compare's pair is the main window's: a deleted photo does not appear in the second window.
+    /// A pinned or hovered photo shows only while in the catalog and not Recently Deleted; Compare's pair is the main
+    /// window's: a deleted photo never appears in the second window.
     #[test]
     fn a_deleted_photo_does_not_appear_in_the_second_window() {
         let mut app = app();
@@ -847,8 +826,7 @@ mod tests {
         assert_eq!(pair.len(), 2, "Compare repairs its pair as the main window does");
     }
 
-    /// Survey is the main window's survey (its cap and its order) and says how many were left out; the Grid says
-    /// the same when its cap cuts it.
+    /// Survey is the main window's (cap, order) and says how many were left out; Grid says the same when capped.
     #[test]
     fn survey_follows_the_main_windows_rules() {
         let mut app = app();
@@ -865,7 +843,7 @@ mod tests {
         assert_eq!((g.photos.len(), g.total), (all.len().min(MAX_TILES), all.len()));
     }
 
-    /// The slideshow picks a photo by the clock and never indexes past the list (an empty list shows none).
+    /// Slideshow picks by the clock and never indexes past the list (empty shows none).
     #[test]
     fn the_slideshow_cycles_the_filtered_photos_by_the_clock() {
         let mut app = app();
@@ -879,8 +857,8 @@ mod tests {
         assert!(shown(&mut app, &ctx, 12.0).photos.is_empty());
     }
 
-    /// A browsed photo (Folder view: `local`, never in the library) passes the filter by its own folder, as it does in
-    /// the grid; the same photo is refused when it does not meet the filter, and a Windows path is cut at its `\\`.
+    /// A browsed photo (Folder view: `local`, never in the library) passes by its own folder as in the grid; refused
+    /// when it fails the filter; a Windows path is cut at its `\\`.
     #[test]
     fn a_browsed_photo_passes_the_filter_by_its_own_folder() {
         use lcc_catalog::{Op, Photo};
@@ -908,14 +886,14 @@ mod tests {
             assert_eq!(passing(&mut app, &ctx).len(), all.len(), "{folder}: no filter, all of them");
             set(&mut app, json!({"rating": 3}));
             assert_eq!(passing(&mut app, &ctx).to_vec(), passes, "{folder}: a browsed photo is tested by its own folder, not refused as out of view");
-            // and what the grid shows for the same query in that folder is the same
+            // the grid shows the same for that query in that folder
             exec(&mut app, "library.filter", json!({"folder": folder, "rating": 3}));
             assert_eq!(app.session.visible_cloned(), passes, "{folder}: the grid");
         }
     }
 
-    /// The second window's Compare follows the selection until the main window pins a pair itself: showing it writes
-    /// nothing into the main window's `compare`.
+    /// Second window's Compare follows the selection until the main window pins a pair; showing it writes nothing
+    /// into the main window's `compare`.
     #[test]
     fn the_second_windows_compare_does_not_pin_the_main_windows_pair() {
         let mut app = app();
@@ -929,14 +907,14 @@ mod tests {
         assert_eq!(app.ui.compare, None, "drawing the second window leaves the main window's pair alone");
         exec(&mut app, "library.select", json!({"ids": [a.0, c.0], "active": c.0}));
         assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![c, a], "and it follows the selection");
-        // a pair the main window did pin is shown, and stays as it was
+        // a pinned pair is shown and stays as it was
         app.ui.compare = Some((b.0, c.0));
         assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![b, c]);
         assert_eq!(app.ui.compare, Some((b.0, c.0)));
     }
 
-    /// A render that stayed on the GPU holds a 1 x 1 stand-in texture and carries its real size apart: it is
-    /// fitted by that size, so a 2:1 picture is drawn 2:1, not square.
+    /// A GPU-resident render holds a 1 x 1 stand-in texture and carries its real size apart: fitted by that size, so
+    /// a 2:1 picture draws 2:1, not square.
     #[test]
     fn a_gpu_render_is_fitted_by_its_real_size() {
         let ctx = egui::Context::default();

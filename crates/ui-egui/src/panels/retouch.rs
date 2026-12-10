@@ -1,4 +1,3 @@
-
 use egui::{Align2, RichText, Sense, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_develop::{DevelopSettings, SkinArea, SkinSmoothing};

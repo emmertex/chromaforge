@@ -1,8 +1,7 @@
-//! The Plug-in Manager's Marketplace tab: showing it fetches the list; community entries show only
-//! when asked for, with a warning; a page says which platforms an entry supports and offers nothing
-//! where it doesn't; Install and Update work from the page, and an installed plug-in's page leads
-//! to the Installed tab; the automatic pass updates an installed plug-in by itself only when it is
-//! turned on. The window is one: it opens on Installed, and resizes both ways.
+//! Plug-in Manager Marketplace tab: showing it fetches the list; community entries show only when asked, with a
+//! warning; a page lists supported platforms and offers nothing where unsupported; Install/Update work from the page;
+//! an installed plug-in's page leads to Installed; the automatic pass updates an installed plug-in only when turned on.
+//! One window: opens on Installed, resizes both ways.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,7 +88,7 @@ fn finish(h: &mut Headless) {
     h.settle(T);
 }
 
-/// Opens the Plug-in Manager on its Marketplace tab (with entry `id` selected), or closes it.
+/// Opens the Plug-in Manager on Marketplace (entry `id` selected), or closes it.
 fn open(h: &mut Headless, open: bool, id: Option<&str>) {
     let mut p = json!({"open": open});
     if let Some(id) = id {
@@ -183,13 +182,13 @@ fn the_marketplace_lists_installs_and_updates() {
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
 
-    // Remove is on the Installed tab, not here
+    // Remove lives on the Installed tab
     open(&mut h, true, Some(TOOLS));
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
 }
 // ---- One dialog: the Plug-in Manager's Installed and Marketplace tabs ----
 
-/// Counts the fetches of the marketplace's index, serving what `inner` serves.
+/// Counts fetches of the marketplace index, serving what `inner` serves.
 #[derive(Debug)]
 struct Counting {
     inner: Arc<Served>,
@@ -211,8 +210,7 @@ impl Counting {
     }
 }
 
-/// A demo app on a served marketplace listing [`TOOLS`] and [`LOOK`] (both vetted), counting its
-/// fetches.
+/// Demo app on a served marketplace listing [`TOOLS`] and [`LOOK`] (both vetted), counting fetches.
 fn served_app() -> (Headless, Market, Arc<Counting>) {
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::marketplace::reset_for_test();
@@ -228,8 +226,8 @@ fn served_app() -> (Headless, Market, Arc<Counting>) {
     (h, market, counting)
 }
 
-/// Which tab of the Plug-in Manager shows: `installed`, `marketplace`, or `none` when it's closed.
-/// There is one window: the Marketplace has no close button of its own.
+/// Which Plug-in Manager tab shows: `installed`, `marketplace`, or `none` when closed. One window: Marketplace has no
+/// close button of its own.
 fn tab(h: &Headless) -> &'static str {
     assert!(!has(h, "plugin-marketplace:close"), "the Marketplace is no window of its own");
     match (has(h, "plugin-manager:close"), has(h, "button:pluginInstallFile"), has(h, "marketplaceSearch")) {
@@ -269,20 +267,20 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
     }
     click(&mut h, "pluginsTab:installed");
     assert_eq!(tab(&h), "installed");
-    // the strip's tabs are the command's
+    // strip tabs are the command's
     exec(&mut h, "plugins.manager", json!({"open": true, "tab": "marketplace"}));
     assert_eq!(tab(&h), "marketplace");
     let r = h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true, "tab": "elsewhere"}}), T);
     assert_eq!(r["ok"], false, "an unknown tab is refused: {r}");
 
-    // closed on the Marketplace tab, it opens on Installed again
+    // closed on Marketplace, it reopens on Installed
     click(&mut h, "pluginsTab:marketplace");
     click(&mut h, "plugin-manager:close");
     assert_eq!(tab(&h), "none");
     exec(&mut h, "plugins.manager", json!({"open": true}));
     assert_eq!(tab(&h), "installed", "every opening starts on Installed");
 
-    // the Marketplace's own command opens the Marketplace tab of the same window
+    // Marketplace's own command opens its tab of the same window
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
     finish(&mut h);
@@ -324,7 +322,7 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _restore = Restore;
     let (mut h, mut market, _) = served_app();
-    // another plug-in installed first, whose page the Installed tab shows (it is first in the list)
+    // another plug-in installed first; its page shows on Installed (first in list)
     exec(&mut h, "marketplace.refresh", json!({}));
     exec(&mut h, "marketplace.install", json!({"id": LOOK}));
     exec(&mut h, "plugins.manager", json!({"open": true}));
@@ -339,7 +337,7 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     assert_eq!(tab(&h), "installed", "a new install switches to the Installed tab");
     assert!(shows_tools(&h), "with the new plug-in's page showing");
 
-    // an installed plug-in's Marketplace page: one button to it, no Remove of its own
+    // an installed plug-in's Marketplace page: one button to it, no own Remove
     exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
     assert_eq!(tab(&h), "marketplace");
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && !has(&h, &format!("button:marketplaceManage:{TOOLS}")));
@@ -350,7 +348,7 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     assert_eq!(tab(&h), "installed");
     assert!(shows_tools(&h), "on its page");
 
-    // plugins.page goes to the Installed tab from the Marketplace too
+    // plugins.page goes to Installed from Marketplace too
     exec(&mut h, "plugins.marketplace", json!({"open": true}));
     assert_eq!(tab(&h), "marketplace");
     exec(&mut h, "plugins.page", json!({"id": LOOK, "tab": "about"}));
@@ -376,7 +374,7 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is on screen"))
 }
 
-/// Presses at `from`, moves by `by` over a few frames and lets go.
+/// Presses at `from`, moves by `by` over a few frames, releases.
 fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
     use egui::{Event, Modifiers, PointerButton};
     let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
@@ -392,8 +390,7 @@ fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
     h.settle(T);
 }
 
-/// The footer sits at the window's bottom edge and inside it, on both tabs, and the window keeps
-/// its size frame after frame.
+/// Footer sits at the window's bottom edge and inside it on both tabs; window size is stable frame to frame.
 fn footers_fit(h: &mut Headless, when: &str) {
     for t in ["installed", "marketplace"] {
         click(h, &format!("pluginsTab:{t}"));

@@ -11,7 +11,7 @@ use super::curves::mask_param;
 use super::{CommandSpec, always, bad, cmd};
 use crate::Result;
 
-/// The name in `key`: a string, trimmed, 1..=[`crate::concepts_store::MAX_NAME`] characters.
+/// `key` as a trimmed string of 1..=[`crate::concepts_store::MAX_NAME`] chars.
 fn name_param(p: &Value, key: &str, c: &str) -> Result<String> {
     let n = match p.get(key) {
         None | Some(Value::Null) => return Err(bad(c, format!("missing `{key}`"))),
@@ -25,7 +25,7 @@ fn name_param(p: &Value, key: &str, c: &str) -> Result<String> {
     }
 }
 
-/// `op`: add (the default), subtract or intersect; anything else, a non-string too, is an error.
+/// `op`: add (default) | subtract | intersect; anything else (non-strings too) errors.
 fn op_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
     match p.get("op") {
         None | Some(Value::Null) => Ok("add"),
@@ -37,7 +37,7 @@ fn op_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "concepts.list", "Remembered Objects", [], None, "→ {concepts: [{name, examples, photos}]}", always, |s, _| {
-            // a file that can't be read is an error, not an empty list
+            // unreadable file: error, not an empty list
             let store = s.concept_store_checked().map_err(|e| bad("concepts.list", e))?;
             let list: Vec<Value> = store.concepts.iter().map(|c| json!({"name": c.name, "examples": c.examples.len(), "photos": c.photos})).collect();
             Ok(json!({"concepts": list}))
@@ -75,9 +75,8 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "concepts.find";
                 let name = name_param(p, "name", c)?;
-                // what can be checked up front is, before the selection moves: the parameters, the photo, the object
-                // (its name and its file) and the model. What the finding itself runs into after that (the object
-                // isn't on the photo, a worker error) is the run's own and leaves the selection on the photo.
+                // validate before the selection moves: params, photo, object (name, file), model. Later failures
+                // (object not on photo, worker error) belong to the run and leave the selection on the photo.
                 let id = s.photo_or_active(p, c)?;
                 let mask = mask_param(p, c)?;
                 let op = op_param(p, c)?;

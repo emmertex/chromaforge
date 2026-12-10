@@ -328,9 +328,8 @@ pub enum Process {
     /// instead of on the output's sRGB-encoded values; strong per-channel curves then act as in Lightroom
     /// and an edit no longer depends on the export colour space (fork issue #1142).
     V10,
-    /// Noise Reduction's Contrast works: luminance noise reduction leaves alone the part of a pixel's change that is
-    /// larger than noise, so detail keeps its contrast as the slider rises (gap 44; idea from upstream #1259).
-    /// V1–V10 keep the slider stored but unread.
+    /// Noise Reduction's Contrast works: luminance NR leaves alone changes larger than noise, so detail keeps contrast
+    /// as the slider rises (gap 44; idea from upstream #1259). V1–V10 store the slider but never read it.
     V11,
 }
 
@@ -997,9 +996,9 @@ impl ToneCurve {
     }
 }
 
-/// One of the four point channels of a curve (the Tone Curve's and a mask's local Curve's). The spellings commands
-/// take for them are listed once, in [`PointChannel::NAMES`]; every reader of a channel name goes through
-/// [`PointChannel::parse`] (`develop.curve`, `curve.reset`, [`PointCurves::channel`]), so they can't disagree.
+/// One of a curve's four point channels (Tone Curve and mask local Curve). Accepted spellings live only in
+/// [`PointChannel::NAMES`]; all name readers use [`PointChannel::parse`] (`develop.curve`, `curve.reset`,
+/// [`PointCurves::channel`]) so they can't disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointChannel {
     Master,
@@ -1009,7 +1008,7 @@ pub enum PointChannel {
 }
 
 impl PointChannel {
-    /// Every accepted spelling, in the order commands list them: `rgb` and `luma` are the master channel's other names.
+    /// Accepted spellings, in command-listing order (`rgb`, `luma` alias master).
     pub const NAMES: [(&'static str, PointChannel); 6] = [
         ("master", PointChannel::Master),
         ("rgb", PointChannel::Master),
@@ -1019,12 +1018,12 @@ impl PointChannel {
         ("blue", PointChannel::Blue),
     ];
 
-    /// The channel `name` spells (exactly, lower case), if any.
+    /// Channel for `name` (exact, lower case).
     pub fn parse(name: &str) -> Option<PointChannel> {
         Self::NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
     }
 
-    /// The spellings, for an error message.
+    /// Spellings, for error messages.
     pub fn names() -> impl Iterator<Item = &'static str> {
         Self::NAMES.iter().map(|(n, _)| *n)
     }
@@ -2709,8 +2708,8 @@ pub enum SpotMode {
     /// stored as a patch of the photo's own pixels ([`GenFill`]). Until it is generated (or when
     /// it was moved since, or its patch file is missing) it changes nothing: it only marks the area.
     Generate,
-    /// Cable remover: a thin line (a wire, a cord) rebuilt from both sides with the photo's own grain
-    /// (`lcc-cable`); the spot's dabs follow the cable. No source.
+    /// Cable remover: a thin line (wire, cord) rebuilt from both sides with the photo's own grain (`lcc-cable`); the
+    /// spot's dabs follow the cable. No source.
     Cable,
 }
 

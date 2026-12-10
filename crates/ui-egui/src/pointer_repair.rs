@@ -1,44 +1,35 @@
 //! Restores mouse-button releases dropped by egui-winit after `PointerGone`.
 //!
-//! egui-winit forwards a button event only while it knows where the pointer is, and it forgets
-//! that when the cursor leaves the window (`CursorLeft` → `PointerGone`). A release that comes
-//! after the cursor left, with no move in between, is dropped. Ending a slider drag just past the
-//! window's edge is enough. egui then believes the button is still down: the slider stays
-//! captured, follows the cursor when it comes back, and takes every later press, so clicks on the
-//! photo stop working.
+//! egui-winit forwards a button event only while it knows the pointer position, and forgets it when the cursor
+//! leaves the window (`CursorLeft` → `PointerGone`). A release after the cursor left, with no move between, is
+//! dropped (e.g. ending a slider drag just past the edge). egui then thinks the button is still down: the slider
+//! stays captured, follows the cursor back, and takes every later press, so clicks on the photo stop working.
 //!
-//! [`PointerRepair::repair`] runs over each frame's raw events before egui sees them and puts the
-//! release back:
-//! - **Back inside:** a pointer that left during a press and comes back inside the window without
-//!   having moved outside was released out there (while the button is held the window keeps
-//!   receiving moves outside it), so it is released where it left.
-//! - **Press while down:** a press of a button egui still believes is down gets its missing
-//!   release first.
+//! [`PointerRepair::repair`] runs over each frame's raw events before egui sees them and restores the release:
+//! - **Back inside:** a pointer that left during a press and returns without having moved outside was released out
+//!   there (held buttons keep delivering outside moves); it is released where it left.
+//! - **Press while down:** a press of a button egui believes down gets its missing release first.
 //!
-//! A press an agent or a script made (synthetic input) is never finished as a click by the user's
-//! input: a release that isn't the agent's own, made up here or the window's, ends it with the
-//! detour [`TouchCancel`] uses, so egui reads no click. Only the agent's events count as its own,
-//! not the window's events that share their frame. What
-//! only the user may do (allowing a plug-in's permission) refuses a click made in a synthetic
-//! frame; without this an agent's press on Allow would become the user's click at their next
-//! press or release.
+//! A press by an agent/script (synthetic input) is never finished as a click by user input: a release that isn't the
+//! agent's own (made up here, or the window's) ends it via the detour [`TouchCancel`] uses, so egui reads no click.
+//! Only the agent's events count as its own, not window events sharing the frame. User-only actions (allowing a
+//! plug-in permission) refuse a click made in a synthetic frame; otherwise an agent's press on Allow would become
+//! the user's click at their next press/release.
 //!
-//! A touch the system takes away is different: Android cancels it (`ACTION_CANCEL`, e.g. when
-//! gesture navigation recognises its Back swipe from a screen edge, or the notification shade is
-//! pulled), and egui-winit turns that into `Touch { phase: Cancel }` and `PointerGone`, with no
-//! release. That is not a pointer leaving the window: [`PointerRepair::repair`] forgets the press
-//! (a release made up at the next touch would be a click there: it would land on whatever is under
-//! the edge then, such as a photo in the grid Back went to, and open it), and [`TouchCancel`],
-//! run on the events egui is about to get, ends it at once with a release that is no click.
+//! A system-cancelled touch differs: Android cancels it (`ACTION_CANCEL`, e.g. Back-swipe gesture from a screen
+//! edge, notification shade pulled); egui-winit turns that into `Touch { phase: Cancel }` + `PointerGone`, no
+//! release. Not a pointer leaving: [`PointerRepair::repair`] forgets the press (a release made up at the next touch
+//! would click whatever is under the edge then, e.g. open a photo in the grid Back returned to), and
+//! [`TouchCancel`], run on the events egui is about to get, ends it at once with a no-click release.
 
 const BUTTONS: usize = egui::NUM_POINTER_BUTTONS;
 
 #[derive(Debug, Default)]
 pub struct PointerRepair {
     down: [bool; BUTTONS],
-    /// Of those, the ones an agent or a script pressed.
+    /// Of those, pressed by an agent/script.
     synthetic_down: [bool; BUTTONS],
-    /// Where the pointer was last seen.
+    /// Last seen pointer position.
     last: Option<egui::Pos2>,
     left_at: Option<egui::Pos2>,
     screen: Option<egui::Rect>,
@@ -67,8 +58,8 @@ fn button(i: usize) -> Option<egui::PointerButton> {
 }
 
 impl PointerRepair {
-    /// Puts back the releases egui-winit dropped in `raw` (see the module docs). The last
-    /// `synthetic` events of `raw` are an agent's or a script's, the rest the window's.
+    /// Restores releases egui-winit dropped in `raw` (module docs). The last `synthetic` events of `raw` are an
+    /// agent's/script's, the rest the window's.
     pub fn repair(&mut self, raw: &mut egui::RawInput, synthetic: usize) {
         if let Some(r) = raw.screen_rect {
             self.screen = Some(r);
@@ -102,7 +93,7 @@ impl PointerRepair {
                 egui::Event::PointerButton { pos, button: b, pressed, modifiers: m } => {
                     let i = index(b);
                     let was_down = self.down.get(i).copied().unwrap_or(false);
-                    // the user's input ends an agent's press: no click
+                    // user input ends an agent's press: no click
                     let unclick = was_down && !synthetic && self.synthetic_down.get(i).copied().unwrap_or(false);
                     if pressed {
                         if was_down {
@@ -155,16 +146,14 @@ impl PointerRepair {
     }
 }
 
-/// Moves the pointer far off and back to `at`, so the release that follows is no click (see
-/// [`TouchCancel`]).
+/// Moves the pointer far off and back to `at` so the following release is no click (see [`TouchCancel`]).
 fn detour(at: egui::Pos2, out: &mut Vec<egui::Event>) {
     out.push(egui::Event::PointerMoved(at + egui::vec2(DETOUR, DETOUR)));
     out.push(egui::Event::PointerMoved(at));
 }
 
-/// Ends a press whose touch the system cancelled (see the module docs), on the events egui is
-/// about to get (after the Modern layout's touch scroller, which holds presses back: only a press
-/// egui got needs ending).
+/// Ends a press whose touch the system cancelled (module docs), on the events egui is about to get (after the Modern
+/// layout's touch scroller, which holds presses back: only a press egui got needs ending).
 ///
 /// Detours `DETOUR` points and back in one frame so egui 0.36 sees `> max_click_dist` (no click)
 /// while widgets see the final position.
@@ -305,15 +294,14 @@ mod tests {
         assert!(!down && !click);
     }
 
-    /// An agent's press (synthetic input) is never finished as a click by the user's input:
-    /// not by a release made up at the user's next press, nor by a real release, nor by a release
-    /// put back when the pointer returns. Only the agent's own release, or the user's own press
-    /// and release, make a click.
+    /// An agent's press (synthetic) is never finished as a click by user input (not by a release made up at the
+    /// user's next press, a real release, or one restored on pointer return). Only the agent's own release, or the
+    /// user's own press+release, makes a click.
     #[test]
     fn an_agents_press_is_not_finished_as_a_click_by_the_users_input() {
         let at = pos2(300.0, 300.0);
-        // one run of frames through the repair and egui (each with how many of its last events are
-        // the agent's): whether each frame made a click
+        // one run of frames through repair + egui (each with how many trailing events are the agent's): did each
+        // frame click
         let clicks = |frames: Vec<(usize, Vec<Event>)>| -> Vec<bool> {
             let ctx = egui::Context::default();
             let mut r = PointerRepair::default();
@@ -345,13 +333,13 @@ mod tests {
             [false, false, false],
             "the release put back as the pointer comes back"
         );
-        // the agent's own click is a click (what only the user may do refuses it elsewhere), and so is the user's
+        // the agent's own click is a click (user-only actions refuse it elsewhere), as is the user's
         assert_eq!(clicks(vec![agent_press.clone(), (1, vec![press(at, false)])]), [false, true]);
         assert_eq!(clicks(vec![user_press.clone(), user_release.clone()]), [false, true]);
-        // the user's press in a frame that also carries an agent's move is the user's
+        // a user press in a frame also carrying an agent move stays the user's
         let shared = (1, vec![Event::PointerMoved(at), press(at, true), Event::PointerMoved(at)]);
         assert_eq!(clicks(vec![shared, user_release.clone()]), [false, true], "the user's click, sharing a frame with the agent");
-        // after the agent's press is ended, the user's own click at the same spot is one
+        // after the agent's press ends, the user's own click at the same spot counts
         assert_eq!(clicks(vec![agent_press, user_press, user_release]), [false, false, true]);
     }
 

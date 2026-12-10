@@ -144,7 +144,6 @@ fn a_merge_whose_result_exists_is_not_refused_and_never_touches_it() {
 
 #[test]
 fn a_merge_that_fails_while_running_says_so() {
-
     let (dir, mut h, ids) = series("fails");
     select(&mut h, &ids);
     h.app.run("merge.pixelShiftNow", json!({})).unwrap();
@@ -226,7 +225,6 @@ fn delete_merge_sources_moves_frames_two_to_sixteen_to_recently_deleted() {
         assert!(crate::menus::ui_enabled(&h.app, DELETE), "enabled on the merged photo");
         h.app.run(DELETE, json!({})).unwrap();
         if confirm {
-
             assert!(format!("{:?}", h.app.ui.dialog).contains("ConfirmDeleteSources"), "{:?}", h.app.ui.dialog);
             assert!(ids.iter().all(|i| !h.app.session.catalog.photo(*i).unwrap().deleted));
             h.step();

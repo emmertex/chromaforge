@@ -16,7 +16,6 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
     }
     panels::library_problem::banner(app, ui);
     if module::edge_visible(app, module::Edge::Right) && !m.own_sides() {
-
         if app.ui.module == module::ModuleId::Library && app.ui.right == state::RightPanel::None {
             panels::classic::right_column(app, ui);
         } else if app.ui.right != state::RightPanel::None {
@@ -33,7 +32,6 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
 }
 
 fn right(app: &mut LccApp, ui: &mut egui::Ui) {
-
     let reserve = if app.ui.left_panel { state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
     let drag =

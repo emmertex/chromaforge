@@ -142,19 +142,19 @@ pub fn may_close(app: &mut LccApp) -> bool {
     }
 }
 
-/// Rows of plug-in work the quit prompt names apart: a job or an item of queued work, a wait for a program a plug-in
-/// opened, a background hook (a watch folder's, a timer's).
+/// Plug-in work rows the quit prompt names apart: a job or queued-work item, a wait for a program a plug-in opened, a
+/// background hook (watch folder, timer).
 fn is_plugin_work(t: &lcc_engine::activity::TaskInfo) -> bool {
     matches!(t.kind, "pluginJob" | "pluginProgram" | "pluginBackground")
 }
 
-/// The plug-in whose queued work (`job.spawn`) row `t` is, if it is one.
+/// Plug-in whose queued work (`job.spawn`) row `t` is, if it is one.
 fn queue_of(t: &lcc_engine::activity::TaskInfo) -> Option<&str> {
     t.templates.as_ref()?.names.iter().find(|(k, _)| *k == "queued").map(|(_, v)| v.as_str())
 }
 
-/// What the quit prompt names for plug-in rows: each one's label, but a plug-in's queued work once, however many
-/// items it has; and whether a queue has items waiting (more than the one running).
+/// Quit-prompt names for plug-in rows: each label, but a plug-in's queued work once however many items; and whether a
+/// queue has items waiting (more than the running one).
 fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>, bool) {
     let mut names = Vec::new();
     let mut queues: Vec<&str> = Vec::new();
@@ -455,8 +455,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Retry => app.exit_backup = Some(true),
             Choice::QuitAnyway => app.exit_backup = Some(false),
             Choice::Cancel | Choice::Ok => {
-                // this quit is over: a later one doesn't log that its tasks outlasted this one's wait, and plug-in
-                // background work starts again
+                // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
+                // work restarts
                 app.quit_wait_timed_out = None;
                 app.session.activity.quit_called_off();
                 return;

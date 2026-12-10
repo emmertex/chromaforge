@@ -11,12 +11,8 @@ pub const MAX_NAME: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum PairState {
-    Pending {
-        code: String,
-    },
-    Approved {
-        token: String,
-    },
+    Pending { code: String },
+    Approved { token: String },
     Denied,
 }
 

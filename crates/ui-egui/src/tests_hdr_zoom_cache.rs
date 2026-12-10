@@ -38,7 +38,6 @@ fn kept(h: &mut Headless) -> u64 {
 }
 
 fn click(h: &mut Headless) {
-
     crate::settings_screen::reveal(h, "check:settings.hdrZoomCache");
     let reply = h.request("ui.clickWidget", json!({"id": "check:settings.hdrZoomCache"}), TIMEOUT);
     assert_eq!(reply["ok"], true, "{reply}");

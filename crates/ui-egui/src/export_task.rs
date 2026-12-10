@@ -24,7 +24,6 @@ pub struct ExportTask {
 }
 
 impl ExportTask {
-
     pub(crate) fn new(
         total: usize,
         progress: Arc<Mutex<(usize, String)>>,
@@ -127,7 +126,6 @@ fn start_now(
     after: Option<AfterExport>,
     then: Option<Then>,
 ) -> Result<Value, String> {
-
     let after = match after {
         Some(after) => after,
         None => app.session.after_export(&opts)?,
@@ -174,7 +172,6 @@ fn start_now(
         );
         let r = r.map(|files| {
             if !after.is_none() {
-
                 row.set_cancellable(false);
                 if let Ok(mut g) = p.lock() {
                     g.1 = adding;
@@ -351,7 +348,6 @@ pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
 
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.export else {
-
         if !app.export_queue.is_empty() {
             start_next(app, ctx);
         }
@@ -517,7 +513,6 @@ mod contact_sheet_tests {
 
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
-
             poll(&mut app, &ctx);
             if app.export.is_none() {
                 break;

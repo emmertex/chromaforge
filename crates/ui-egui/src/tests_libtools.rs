@@ -237,7 +237,6 @@ fn cropped_ignores_an_uncropped_edit() {
 
 #[test]
 fn plugin_fields_edit_every_selected_photo() {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let manifest = r#"{"id":"test.uifields","name":"Jobs","version":"1.0.0","metadataFields":[{"key":"job","label":"Job","type":"text"}]}"#;
     let reply = r#"{"ok":{}}"#;

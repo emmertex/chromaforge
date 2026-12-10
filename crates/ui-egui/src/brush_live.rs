@@ -8,7 +8,6 @@ const MAX_SIDE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveParams {
-
     pub clip: Rect,
 
     pub scale: f32,
@@ -93,7 +92,6 @@ impl LiveStroke {
             let pq = pressure.get(first + k).or(pressure.last()).copied().unwrap_or(1.0);
             let from = if self.last.is_some() { self.last_pressure } else { pq };
             let taken = if lrc.is_some() {
-
                 ts.clear();
                 let taken = walk_dabs(&mut dabs, &mut self.emitted, &mut self.walk, q, DAB_SPACING * r, &mut ts);
                 pressures.extend(ts.iter().map(|t| from + (pq - from) * *t as f32));
@@ -209,7 +207,6 @@ fn buffer_size(clip: Rect, scale: f32) -> (usize, usize) {
 pub fn paint(slot: &mut Option<LiveStroke>, ctx: &egui::Context, painter: &egui::Painter, params: LiveParams, points: &[Pos2], pressure: &[f32]) {
     let fresh = match slot {
         Some(s) => {
-
             let same = s.params == LiveParams { scale: buffer_scale(params.clip, params.scale), ..params };
             !same || points.len() < s.placed
         }

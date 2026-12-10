@@ -61,7 +61,7 @@ struct Inner {
     finished: Mutex<VecDeque<BatchSummary>>,
     /// [`Activity::set_plugin_window`] in ms; 0 is [`PLUGIN_QUIT_WINDOW`].
     plugin_window_ms: AtomicU64,
-    /// Quit Anyway asked the tasks to stop ([`Activity::cancel_all_for`] with [`StopReason::Shutdown`]).
+    /// Quit Anyway asked tasks to stop ([`Activity::cancel_all_for`] with [`StopReason::Shutdown`]).
     shutting_down: AtomicBool,
 }
 
@@ -297,7 +297,7 @@ struct Entry {
     controls: Mutex<Option<Controls>>,
     /// The strongest [`StopReason`] asked so far (0: none asked through the registry).
     reason: AtomicU8,
-    /// The user may stop it (its ✕, `activity.cancel`); off, only a shutdown does ([`TaskGuard::stop_only_for_quit`]).
+    /// User may stop it (✕, `activity.cancel`); off, only a shutdown does ([`TaskGuard::stop_only_for_quit`]).
     user_stops: AtomicBool,
     /// When it was told the app is shutting down.
     shutdown_at: Mutex<Option<web_time::Instant>>,
@@ -629,13 +629,13 @@ impl Activity {
         tasks.iter().filter(|e| e.try_cancel(why)).count()
     }
 
-    /// Quit Anyway has asked the tasks to stop: work that would start now (a plug-in's background hook) doesn't.
+    /// Quit Anyway asked tasks to stop: work that would start now (a plug-in background hook) doesn't.
     pub fn shutting_down(&self) -> bool {
         self.inner.shutting_down.load(Ordering::Acquire)
     }
 
-    /// The quit was called off after Quit Anyway (Cancel at a later question): work may start again. The tasks Quit
-    /// Anyway stopped stay stopped.
+    /// Quit called off after Quit Anyway (Cancel at a later question): work may start again; already-stopped tasks
+    /// stay stopped.
     pub fn quit_called_off(&self) {
         self.inner.shutting_down.store(false, Ordering::Release);
     }
@@ -769,9 +769,9 @@ impl TaskGuard {
         self.entry.set_cancellable(yes);
     }
 
-    /// From now on only a shutdown stops the task: the row loses its ✕ and `activity.cancel` refuses it, while Quit
-    /// Anyway still tells it the app is quitting (a plug-in's background hook once its call runs: it can't be
-    /// interrupted, but its host calls fail from then on). A stop asked before still holds; read the flag after.
+    /// From now on only a shutdown stops the task: row loses its ✕, `activity.cancel` refuses it, Quit Anyway still
+    /// tells it the app is quitting (a plug-in background hook once its call runs: uninterruptible, but its host calls
+    /// fail from then on). A stop asked before still holds; read the flag after.
     pub fn stop_only_for_quit(&self) {
         let _gate = lock(&self.entry.gate);
         self.entry.user_stops.store(false, Ordering::Relaxed);

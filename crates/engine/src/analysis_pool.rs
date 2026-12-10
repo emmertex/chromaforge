@@ -1,15 +1,13 @@
-//! A small worker pool for the per-photo analyses an import or a preset starts for every photo at once
-//! (Smooth Skin's skin finder, Retouch's teeth finder).
+//! Worker pool for per-photo analyses started for every photo at once by an import or preset (Smooth Skin's skin
+//! finder, Retouch's teeth finder).
 //!
-//! Each of those used to start a thread and an activity row of its own the moment a photo asked, so a 748-photo import
-//! with Smooth Skin in its preset ran 748 threads (each rendering its photo and running the models, all at once, on the
-//! same graphics cards) and listed 748 rows ("748 operations in progress…") that could not be stopped. Now the requests
-//! wait in a queue and at most [`MAX_WORKERS`] run at a time; the activity stack shows **one** row for the queue with
-//! its count (`docs/background-tasks.md`) and its ✕ (or Stop all) empties the queue. The photo the user is looking at
-//! jumps the queue (`urgent`), and a newer request for a photo replaces the one still waiting for it.
+//! Replaces a thread + activity row per photo (a 748-photo import ran 748 threads on the same GPUs and listed 748
+//! unstoppable rows). Requests queue; at most [`MAX_WORKERS`] run at a time; the activity stack shows **one** row with
+//! the count (`docs/background-tasks.md`), and its ✕ (or Stop all) empties the queue. The photo on screen jumps the
+//! queue (`urgent`); a newer request for a photo replaces the one still waiting for it.
 //!
-//! The pool holds no thread while it has nothing to do: a worker leaves when the queue is empty, and the row goes with
-//! the last one. Dropping the pool (the session ends or opens another library) drops what still waits.
+//! No idle threads: a worker leaves when the queue is empty, the row with the last one. Dropping the pool (session
+//! end/library switch) drops what waits.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,19 +15,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::activity::{Activity, Cancel, TaskGuard};
 
-/// Analyses running at once: the models and the renders behind them share the machine's two graphics cards.
+/// Analyses running at once: models and renders share the machine's two GPUs.
 pub const MAX_WORKERS: usize = 2;
 
-/// The processor threads an analysis may use (a quarter of the machine, at least two). The models and the renders under
-/// them spread over every core through rayon: two analyses running at once took ~15 cores for each photo while the
-/// graphics cards sat idle, and the preview build the user asked for waited behind them (2026-12-06).
+/// Threads an analysis may use (a quarter of the cores, min 2). Models/renders spread over every core via rayon: two
+/// concurrent analyses took ~15 cores each while GPUs idled and the user's preview build waited (2026-12-06).
 fn cap() -> usize {
     std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).max(2))
 }
 
-/// Run `f` on the analyses' own small thread pool ([`cap`] threads), so the rayon work inside it (`par_iter` in the
-/// models, the render) never takes more than that share of the machine. Without a pool (threads could not start) `f`
-/// runs as it is.
+/// Run `f` on the analyses' own small pool ([`cap`] threads) so rayon work inside (`par_iter` in models, render) stays
+/// within that share. Runs `f` directly if the pool could not start.
 pub(crate) fn capped<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let pool = POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(cap()).thread_name(|i| format!("lc-analysis-{i}")).build().ok());
@@ -39,7 +35,7 @@ pub(crate) fn capped<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
-/// Told to a running job: whether the queue was stopped meanwhile (the job may give up between its steps).
+/// Passed to a running job: whether the queue was stopped meanwhile (the job may give up between steps).
 pub struct Stop(Arc<AtomicBool>);
 
 impl Stop {
@@ -48,8 +44,7 @@ impl Stop {
     }
 }
 
-/// What a request is: which pool it joins, which photo it is for (a newer request for the same one replaces it) and
-/// whether it goes first.
+/// A request: pool, photo key (a newer request for the same key replaces it), and whether it goes first.
 pub struct Ask {
     pub kind: &'static str,
     pub label: &'static str,
@@ -101,7 +96,7 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Empty the queue for a stop: every job that waited is told it never ran (outside the lock, by the caller).
+/// Empty the queue for a stop: each waiting job is told it never ran (the caller runs them outside the lock).
 fn drain(st: &mut State) -> Vec<Skipped> {
     let n = st.queue.len() as u64;
     let skipped = st.queue.drain(..).map(|j| j.skipped).collect();
@@ -136,10 +131,9 @@ impl Pool {
         }
     }
 
-    /// Queue `run`; it runs on a pool thread as soon as one is free, after what is queued (`urgent`: before it). A
-    /// request with the same `key` as one still waiting replaces it (the replaced one's `skipped` runs). While the queue
-    /// is stopping nothing new is taken (`skipped` runs at once). `Err` when no thread could be started (nothing was
-    /// queued).
+    /// Queue `run` on a pool thread (`urgent`: ahead of the queue). A waiting request with the same `key` is replaced
+    /// (its `skipped` runs). While stopping nothing new is taken (`skipped` runs at once). `Err` if no thread could
+    /// start (nothing queued).
     pub fn submit(
         &self,
         key: Option<u64>,
@@ -212,8 +206,8 @@ impl Pool {
         Ok(())
     }
 
-    /// Stop the queue now: what waits is dropped (each one's `skipped` runs), what runs finishes its step, and nothing
-    /// new is taken until the row is gone. → how many were dropped. The row's ✕ does the same at the next job.
+    /// Stop now: waiting jobs are dropped (`skipped` runs), running ones finish their step, nothing new is taken until
+    /// the row is gone. → number dropped. The row's ✕ does the same at the next job.
     pub fn cancel_all(&self) -> usize {
         let s = &self.shared;
         let skipped = {
@@ -248,8 +242,8 @@ impl Drop for Pool {
     }
 }
 
-/// A pool thread: run what is queued, then go (the last one takes the row with it). A stopped queue (✕ on its row)
-/// is emptied here, between two jobs.
+/// A pool thread: run queued jobs, then exit (the last takes the row with it). A stopped queue (row ✕) is emptied
+/// here, between jobs.
 fn work_through(s: &Arc<Shared>) {
     loop {
         let (job, stop, dropped) = {
@@ -364,8 +358,8 @@ mod tests {
         }
     }
 
-    /// 748 photos asking at once: at most [`MAX_WORKERS`] run, the stack lists one row counting them, the order is the
-    /// order asked in, and the row and the threads are gone when the queue is empty.
+    /// 748 photos at once: at most [`MAX_WORKERS`] run, one row counts them, FIFO order, row and threads gone when
+    /// empty.
     #[test]
     fn a_flood_of_requests_runs_a_few_at_a_time_behind_one_row() {
         let activity = Activity::default();
@@ -415,8 +409,8 @@ mod tests {
         assert_eq!(order, vec![0, 4, 1, 2, 3]);
     }
 
-    /// A look change asks again for a photo that still waits: the new request replaces the old (it keeps the place),
-    /// the old one is told, and the row's count does not grow.
+    /// A look change re-asks for a still-waiting photo: the new request replaces the old (keeps its place), the old is
+    /// told, the row count does not grow.
     #[test]
     fn a_newer_request_for_a_waiting_photo_replaces_it() {
         let activity = Activity::default();
@@ -446,8 +440,8 @@ mod tests {
         assert!(wait_until(|| activity.list().is_empty()));
     }
 
-    /// Stop all: what waits is dropped at once and told, what runs finishes its step, nothing new is taken until the row
-    /// is gone, and the stop is remembered for the finish that asked for these.
+    /// Stop all: waiting jobs dropped and told at once, running ones finish their step, nothing new is taken until the
+    /// row is gone; the stop is remembered for the finish that asked.
     #[test]
     fn stopping_the_queue_drops_what_waits_and_refuses_new_requests() {
         let activity = Activity::default();

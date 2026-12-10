@@ -46,8 +46,8 @@ pub fn no_mirrors_message() -> String {
     )
 }
 
-/// The BiRefNet_lite checkpoint (`ZhengPeng7/BiRefNet_lite`, MIT) the Subject and Background
-
+/// BiRefNet_lite checkpoint (`ZhengPeng7/BiRefNet_lite`, MIT) for Subject/Background masks; pinned by size + SHA-256
+/// (HF LFS hash).
 pub const BIREFNET_FILES: &[FileSpec] = &[FileSpec {
     name: crate::birefnet::WEIGHTS_FILE,
     size: Some(BIREFNET_WEIGHTS_SIZE),
@@ -57,8 +57,7 @@ pub const BIREFNET_FILES: &[FileSpec] = &[FileSpec {
 
 pub const BIREFNET_WEIGHTS_SIZE: u64 = 177_634_392;
 
-/// Where BiRefNet_lite downloads from: the author's MIT repository on Hugging Face (not gated),
-
+/// BiRefNet_lite source: author's MIT HF repo (not gated), pinned to a revision so the file can't change under the hash.
 pub const BIREFNET_MIRRORS: &[&str] = &["https://huggingface.co/ZhengPeng7/BiRefNet_lite/resolve/aa62cd87eafb9cc43056d08ef3615a14628b831d"];
 
 pub const BIREFNET_MIRRORS_ENV: &str = "BIREFNET_MIRRORS";

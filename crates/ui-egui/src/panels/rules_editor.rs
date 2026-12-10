@@ -1,5 +1,5 @@
-//! The smart-album rule editor: match all / any / none of a list of rules (field, operator,
-//! value), with nested groups. Field and operator lists come from `lcc_catalog::rules`.
+//! Smart-album rule editor: match all/any/none of a list of rules (field, operator, value) with nested groups.
+//! Field/operator lists come from `lcc_catalog::rules`.
 
 use crate::popup_typeahead::PopupItems;
 use egui::RichText;
@@ -12,20 +12,17 @@ use crate::date_picker::{DatePicker, PickedDate};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// A sensible starting value for `field` / `op`; `today` is the session's clock ([`Env::today`]),
-/// which a new date rule starts at.
+/// Starting value for `field`/`op`; `today` is the session clock ([`Env::today`]), where a new date rule starts.
 pub fn default_value(field: &str, op: &str, today: &str) -> Value {
     default_for_kind(field_kind(field), field, op, today)
 }
 
-/// [`default_value`] for a field already known to be of `kind` (a field just picked: its kind is
-/// read once, for the operators and for the value alike).
+/// [`default_value`] for a field already known to be of `kind` (read once for operators and value).
 fn default_for_kind(kind: Option<Kind>, field: &str, op: &str, today: &str) -> Value {
     match (kind, op) {
         (_, op) if !takes_value(op) => Value::Null,
         (Some(Kind::Date), "inLast" | "notInLast") => json!({"n": 30, "unit": "days"}),
-        // this year (the session's clock): a date that means something, not an empty one that
-        // matches nothing ("is") or every date ("between")
+        // this year: a meaningful date, not an empty one that matches nothing ("is") or everything ("between")
         (Some(Kind::Date), "between") => {
             let year = this_year(today);
             json!([format!("{year}-01"), format!("{year}-12")])
@@ -43,9 +40,8 @@ fn default_for_kind(kind: Option<Kind>, field: &str, op: &str, today: &str) -> V
     }
 }
 
-/// The current year (`2026`) of the session's clock `today` (`YYYY-MM-DD…`); a clock that isn't
-/// readable as one (the default [`Env`] has none) falls back to the catalog's, which is the computer's
-/// unless a pass set it.
+/// Current year (`2026`) of the session clock `today` (`YYYY-MM-DD…`); if unreadable (default [`Env`] has none) falls
+/// back to the catalog's clock (the computer's unless a pass set it).
 fn this_year(today: &str) -> String {
     let year = |s: &str| s.get(..4).filter(|y| y.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
     year(today).or_else(|| year(&lcc_catalog::rules::now())).unwrap_or_default()
@@ -84,8 +80,7 @@ fn text_value(ui: &mut egui::Ui, v: &mut Value, width: f32, hint: &str, salt: &s
     }
 }
 
-/// How a Number field is edited: the range the spinner drags in, its speed, and whether the value
-/// is a whole number (written as an integer, shown with no decimals).
+/// How a Number field is edited: spinner range, speed, and whether whole-number (written as an integer, no decimals).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NumberSpec {
     lo: f64,
@@ -98,19 +93,18 @@ const fn spec(lo: f64, hi: f64, speed: f64, whole: bool) -> NumberSpec {
     NumberSpec { lo, hi, speed, whole }
 }
 
-/// What the generic editor is for: the Number fields with no natural range or step of their own
-/// (a duration, a size in MB, a focal length, megapixels) and the plug-in number fields.
+/// For Number fields with no natural range/step (duration, size in MB, focal length, megapixels) and plug-in number
+/// fields.
 const GENERIC_NUMBER: NumberSpec = spec(0.0, 100_000.0, 0.5, false);
 
 /// The one Number field written in camera notation (1/250), not with a spinner.
 const SHUTTER_FIELD: &str = "shutterSpeed";
 
-/// Per-field range, speed and integrality, from what the catalog stores for the field (`Analysis`,
-/// `CullReport`, `QualityScan` in `lcc_catalog::model`). Every Number field of
-/// `lcc_catalog::rules::FIELDS` is here, each with a spec of its own or an explicit
-/// [`GENERIC_NUMBER`], or is [`SHUTTER_FIELD`] (a test checks), so a new field is a decision, not a
-/// silent default; only plug-in number fields fall back to the generic one. A cross-crate home for this (range and
-/// integral on `Kind::Number` in `catalog/src/rules.rs`) is recorded as a deferred decision.
+/// Per-field range, speed and integrality from what the catalog stores (`Analysis`, `CullReport`, `QualityScan` in
+/// `lcc_catalog::model`). Every Number field of `lcc_catalog::rules::FIELDS` has a spec here, an explicit
+/// [`GENERIC_NUMBER`], or is [`SHUTTER_FIELD`] (a test checks): a new field is a decision, not a silent default; only
+/// plug-in number fields fall back to generic. Cross-crate home (range/integral on `Kind::Number` in
+/// `catalog/src/rules.rs`) is a deferred decision.
 const NUMBER_SPECS: &[(&str, NumberSpec)] = &[
     ("rating", spec(0.0, 5.0, 0.05, true)),
     // no natural range or step
@@ -137,8 +131,8 @@ const NUMBER_SPECS: &[(&str, NumberSpec)] = &[
     ("captureMonth", spec(1.0, 12.0, 0.1, true)),
     ("captureDay", spec(1.0, 31.0, 0.1, true)),
     ("processVersion", spec(0.0, 100.0, 0.1, true)),
-    // assisted culling: focus 0..100, the clipped share and eyes-open 0..1, aesthetic 1..10,
-    // the cull score 0..1, suggested stars 1..5
+    // assisted culling: focus 0..100, clipped share and eyes-open 0..1, aesthetic 1..10, cull score 0..1, suggested
+    // stars 1..5
     ("sharpness", spec(0.0, 100.0, 0.5, false)),
     ("clipped", spec(0.0, 1.0, 0.01, false)),
     ("eyesOpen", spec(0.0, 1.0, 0.01, false)),
@@ -163,7 +157,7 @@ fn number_spec(field: &str) -> NumberSpec {
     NUMBER_SPECS.iter().find(|(f, _)| *f == field).map_or(GENERIC_NUMBER, |(_, s)| *s)
 }
 
-/// The value a spinner's number is stored as: an integer for a whole-number field (never `4000.5`).
+/// A spinner's number as stored: integer for a whole-number field (never `4000.5`).
 fn number_to_value(n: f64, whole: bool) -> Value {
     if whole { json!(n.round() as i64) } else { json!(n) }
 }
@@ -171,8 +165,8 @@ fn number_to_value(n: f64, whole: bool) -> Value {
 fn number_value(ui: &mut egui::Ui, v: &mut Value, field: &str) {
     let mut n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0);
     let NumberSpec { lo, hi, speed, whole } = number_spec(field);
-    // the range limits dragging; a stored value outside it (a rating of 9 from an agent) is shown
-    // as it is, marked by the check, not quietly clamped to something that matches
+    // range limits dragging; a stored value outside it (rating 9 from an agent) is shown as-is, marked by the check,
+    // not clamped
     let dv = egui::DragValue::new(&mut n).range(lo..=hi).clamp_existing_to_range(false).speed(speed);
     let dv = if whole { dv.fixed_decimals(0) } else { dv.max_decimals(2) };
     if ui.add(dv).changed() {
@@ -180,9 +174,8 @@ fn number_value(ui: &mut egui::Ui, v: &mut Value, field: &str) {
     }
 }
 
-/// A rule date's calendar ([`DatePicker`]): opens on the date as written (or today), keeps its
-/// precision, and writes what is picked as `2026`, `2026-08` or `2026-08-14`. It picks dates, not
-/// times: picking a day for "2026-08-14T10:00" leaves "2026-08-14" (a time is typed).
+/// A rule date's calendar ([`DatePicker`]): opens on the written date (or today), keeps its precision, writes `2026`,
+/// `2026-08` or `2026-08-14`. Dates only: picking a day for "2026-08-14T10:00" leaves "2026-08-14".
 fn date_picker(ui: &mut egui::Ui, v: &mut Value, salt: &str, min: Option<PickedDate>, max: Option<PickedDate>, env: &Env) {
     let mut date = v.as_str().and_then(PickedDate::parse);
     let today = PickedDate::parse(&env.today);
@@ -193,21 +186,19 @@ fn date_picker(ui: &mut egui::Ui, v: &mut Value, salt: &str, min: Option<PickedD
     }
 }
 
-/// What the editor shows besides the rules: the problems `RuleSet::check` found in them (each
-/// row marks its own) and the albums an Album rule can test.
+/// Editor context: problems from `RuleSet::check` (each row marks its own) and the albums an Album rule can test.
 #[derive(Default)]
 pub struct Env {
     pub problems: Vec<Problem>,
-    /// Today (`YYYY-MM-DD…`, the session's clock): where a date picker opens when a rule has no date.
+    /// Today (`YYYY-MM-DD…`, session clock): where a date picker opens when a rule has no date.
     pub today: String,
-    /// The albums, smart albums and folders an Album rule picks from, in the sidebar's order
-    /// ([`crate::album_picker::entries_from`]); the album being edited and those that would loop
-    /// back to it are blocked, with the reason.
+    /// Albums, smart albums and folders for an Album rule, in sidebar order ([`crate::album_picker::entries_from`]);
+    /// the album being edited and those that would loop back to it are blocked, with the reason.
     pub albums: Vec<AlbumEntry>,
 }
 
-/// An Album rule's value: an album or a smart album, picked from the tree or by typing
-/// ([`AlbumPicker`]). The id is read as the catalog reads it (`3`, `"3"`) and written as a number.
+/// An Album rule's value: album or smart album picked from the tree or typed ([`AlbumPicker`]). Id read as the catalog
+/// reads it (`3`, `"3"`), written as a number.
 fn album_value(ui: &mut egui::Ui, v: &mut Value, salt: &str, env: &Env) {
     let mut chosen = lcc_catalog::rules::album_rule_id(v).map(|a| a.0);
     if AlbumPicker::new(salt, &mut chosen, &env.albums).width(200.0).show(ui).changed()
@@ -223,8 +214,8 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
         (_, op) if !takes_value(op) => {}
         (Some(Kind::Album), _) => album_value(ui, v, salt, env),
         (Some(Kind::Date), "inLast" | "notInLast") => {
-            // shown as stored ({n, unit}, or a plain number of days) and only written when changed:
-            // drawing never turns "0 days" into 1 or 20,000 into the spinner's 10,000
+            // shown as stored ({n, unit} or plain days), written only when changed: drawing never turns "0 days" into 1
+            // or 20,000 into the spinner's 10,000
             let (stored_n, stored_unit) = match &*v {
                 // n as the catalog reads it: a number, or one written as text ("7")
                 Value::Object(o) => (
@@ -251,10 +242,8 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
             }
         }
         (Some(k), "between") => {
-            // a value that isn't a pair is shown as the default pair but kept until one is edited,
-            // so the check can mark it
-            // (a field whose default isn't a pair, a Text one an agent wrote "between" for, gets two
-            // empty text values, which the check marks)
+            // a non-pair value shows as the default pair but is kept until edited so the check can mark it (a field
+            // whose default isn't a pair, e.g. a Text one an agent wrote "between" for, gets two empty text values)
             let mut pair = v.as_array().filter(|a| a.len() == 2).cloned().map_or_else(|| default_value(field, op, &env.today), Value::Array);
             if pair.as_array().is_none_or(|a| a.len() != 2) {
                 pair = json!(["", ""]);
@@ -301,8 +290,8 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
             });
         }
         (Some(Kind::Bool), _) => {
-            // the catalog's reading of the value ("false" is no); one that is neither yes nor no is
-            // shown as written and kept until a choice replaces it, so the dialog reports it
+            // catalog's reading ("false" is no); a value that is neither yes nor no is shown as written and kept until
+            // a choice replaces it, so the dialog reports it
             let cur = bool_value(v);
             let text = cur.map_or_else(|| v.to_string(), |b| crate::i18n::bool_text(b).to_string());
             crate::widgets::combo_box(format!("{salt}-bool")).width(60.0).selected_text(text).show_ui(ui, |ui| {
@@ -321,8 +310,8 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
     }
 }
 
-/// The field menu of one rule: the top-level fields, then one submenu per field group. Picking a
-/// field keeps the operator when the new field has it, else takes the field's first operator.
+/// Field menu of one rule: top-level fields, then a submenu per group. Picking keeps the operator if the new field has
+/// it, else takes the field's first.
 fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String, value: &mut Value, today: &str) {
     // G19: plug-in metadata fields (`plugin:<id>/<key>`), by their plug-in's and field's names
     #[cfg(not(target_arch = "wasm32"))]
@@ -349,9 +338,8 @@ fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String
             item(ui, id);
         }
         ui.separator();
-        // submenu rows look like the items above them; the one holding the current field stands out
-        // (a transparent frame, not none: a frameless button drops its padding and hover fill; the
-        // list's style already drops the resting border)
+        // submenu rows look like the items above; the one holding the current field stands out (transparent frame, not
+        // none: a frameless button drops padding and hover fill; the list's style already drops the resting border)
         ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
         for (group, ids) in FIELD_GROUPS {
             let text = RichText::new(crate::i18n::tr(group));
@@ -381,8 +369,8 @@ fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String
         pick
     });
     register(ui.ctx(), format!("ruleField:{salt}"), r.response.rect);
-    // one path for a core field and a plug-in's: the kind is `field_kind`'s either way (a plug-in's
-    // number field is a Number, its others Text)
+    // one path for core and plug-in fields: kind is `field_kind`'s either way (plug-in number field is Number, others
+    // Text)
     let picked = match (plugin_pick, r.inner) {
         (Some(id), _) => id,
         (None, Some(Some(id))) => id.to_string(),
@@ -391,9 +379,8 @@ fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String
     retarget(field, op, value, &picked, field_kind(&picked).unwrap_or(Kind::Text), today);
 }
 
-/// A rule's field becomes `id` (of kind `kind`): the operator stays when the new field has it, else
-/// it is the field's first operator, and the value starts at the new default. The same field again
-/// changes nothing.
+/// A rule's field becomes `id` (of kind `kind`): operator kept if the new field has it, else the field's first; value
+/// starts at the new default. Same field again: no change.
 fn retarget(field: &mut String, op: &mut String, value: &mut Value, id: &str, kind: Kind, today: &str) {
     if field == id {
         return;
@@ -406,14 +393,13 @@ fn retarget(field: &mut String, op: &mut String, value: &mut Value, id: &str, ki
     *value = default_for_kind(Some(kind), field, op, today);
 }
 
-/// How wide `ui.small_button(text)` is: its text and the button's padding.
+/// Width of `ui.small_button(text)`: text plus padding.
 fn small_button_width(ui: &egui::Ui, text: &str) -> f32 {
     let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
     galley.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
-/// A rule's problem, shown under it in the caution colour (`ruleProblem:<salt>` for tests and
-/// agents).
+/// A rule's problem, shown under it in the caution colour (`ruleProblem:<salt>` for tests/agents).
 fn problem_note(ui: &mut egui::Ui, problem: Option<&Problem>, salt: &str) {
     let Some(p) = problem else { return };
     let t = Tokens::get(ui.ctx());
@@ -421,11 +407,11 @@ fn problem_note(ui: &mut egui::Ui, problem: Option<&Problem>, salt: &str) {
     register(ui.ctx(), format!("ruleProblem:{salt}"), r.rect);
 }
 
-/// Where the moved row landed: its handle takes the keyboard focus on the next frame.
+/// Where the moved row landed: its handle takes keyboard focus next frame.
 const MOVE_FOCUS: &str = "rule-move-focus";
 
-/// A row's move handle: focus it (Tab or a click) and ↑ ↓ move the row, ← takes it out of its group,
-/// → into the group next to it (`super::rules_move`). Records the key in `pending` for [`finish_frame`].
+/// A row's move handle: focus it (Tab/click); ↑ ↓ move the row, ← out of its group, → into the next group
+/// (`super::rules_move`). Records the key in `pending` for [`finish_frame`].
 fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize], pending: &mut Pending) {
     use super::rules_move::Dir;
     let ctx = ui.ctx().clone();
@@ -455,8 +441,8 @@ fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize], pending: &mut Pend
     }
 }
 
-/// Apply the move recorded this frame to the whole rule set; a refused or pointless one changes nothing.
-/// Returns where the row landed.
+/// Apply the move recorded this frame to the whole rule set; a refused or pointless one changes nothing. → where the
+/// row landed.
 pub fn apply_move(rs: &mut RuleSet, from: &[usize], dir: super::rules_move::Dir) -> Option<Vec<usize>> {
     use super::rules_move::{key_dest, move_node};
     let dest = key_dest(rs, from, dir)?;
@@ -464,32 +450,29 @@ pub fn apply_move(rs: &mut RuleSet, from: &[usize], dir: super::rules_move::Dir)
     move_node(rs, from, &dest)
 }
 
-/// What one frame of the editor asks of the whole rule set, besides the edits each list applies to
-/// itself as it is drawn.
+/// What one frame asks of the whole rule set, besides edits each list applies as drawn.
 #[derive(Default)]
 struct Pending {
-    /// The arrow key pressed on a row's move handle, and that row's path.
+    /// Arrow key pressed on a row's move handle, and that row's path.
     moved: Option<(Vec<usize>, super::rules_move::Dir)>,
-    /// A list was reshaped this frame (a row removed or added): every path and index recorded
-    /// earlier in the frame names rows as they were before, so none is applied any more.
+    /// A list was reshaped this frame (row removed/added): paths and indices recorded earlier name pre-change rows, so
+    /// none is applied.
     reshaped: bool,
 }
 
-/// Whether a list at `depth` (the top list is 0) may hold a group: the mover's limit
-/// ([`MAX_GROUP_DEPTH`](super::rules_move::MAX_GROUP_DEPTH)), which is what refuses a deeper one.
+/// Whether a list at `depth` (top = 0) may hold a group: the mover's limit
+/// ([`MAX_GROUP_DEPTH`](super::rules_move::MAX_GROUP_DEPTH)).
 fn group_allowed(depth: usize) -> bool {
     depth < super::rules_move::MAX_GROUP_DEPTH
 }
 
-/// A new rule for the "+" of a row in a list at `depth`: a group when `alt` is held and a group may
-/// go there, else a rule.
+/// New rule for a row's "+" in a list at `depth`: a group when `alt` is held and a group may go there, else a rule.
 fn new_row(depth: usize, alt: bool) -> Rule {
     if alt && group_allowed(depth) { Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![new_rule()] } } } else { new_rule() }
 }
 
-/// Apply the row removal or insertion a list recorded while it was drawn; at most one, the removal
-/// first, and an index that no longer names a row (a removal past the end) changes nothing. Whether
-/// the list was reshaped.
+/// Apply the row removal/insertion a list recorded while drawn (at most one, removal first; an index that no longer
+/// names a row changes nothing). → whether the list was reshaped.
 fn apply_list_edits(rs: &mut RuleSet, remove: Option<usize>, insert: Option<(usize, Rule)>) -> bool {
     if let Some(i) = remove
         && i < rs.rules.len()
@@ -504,9 +487,8 @@ fn apply_list_edits(rs: &mut RuleSet, remove: Option<usize>, insert: Option<(usi
     false
 }
 
-/// The end of a frame at the top list: the arrow-key move recorded in it applies unless the frame
-/// also reshaped a list (a click on a row's "−" or "+" in the same frame), whose indices the move's
-/// path would then read wrongly; it is dropped, and the key pressed again. Returns where the row landed.
+/// End of a frame at the top list: the arrow-key move applies unless the frame also reshaped a list (a "−"/"+" click
+/// whose indices the path would misread); then it is dropped and the key pressed again. → where the row landed.
 fn finish_frame(rs: &mut RuleSet, pending: Pending) -> Option<Vec<usize>> {
     let (from, dir) = pending.moved?;
     if pending.reshaped {
@@ -515,8 +497,8 @@ fn finish_frame(rs: &mut RuleSet, pending: Pending) -> Option<Vec<usize>> {
     apply_move(rs, &from, dir)
 }
 
-/// Edit `rs` in place; `salt` keeps widget ids apart between groups, `path` is where `rs` sits
-/// (empty at the top) so each row finds its own problem in `env`.
+/// Edit `rs` in place; `salt` separates widget ids between groups, `path` is where `rs` sits (empty at top) so each row
+/// finds its problem in `env`.
 pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env) {
     let mut pending = Pending::default();
     edit_list(ui, rs, salt, depth, path, env, &mut pending);
@@ -572,9 +554,8 @@ fn edit_list(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path
                         }
                     });
                     value_editor(ui, field, op, value, &rsalt, env);
-                    // − and + at the end of the row, after the value however long it is: a
-                    // right-to-left layout put them over the value when the row had no room left
-                    // (#2353), and the dialog widens to the row instead
+                    // − and + at the row's end, after the value however long: right-to-left layout put them over the
+                    // value when the row had no room (#2353); the dialog widens to the row instead
                     let buttons = small_button_width(ui, "−") + ui.spacing().item_spacing.x + small_button_width(ui, "+");
                     ui.add_space((ui.available_width() - buttons).max(0.0));
                     let del = ui.small_button("−").on_hover_text(crate::i18n::tr("Remove this rule"));
@@ -622,9 +603,9 @@ mod tests {
 
     const TODAY: &str = "2026-10-09T12:00:00";
 
-    /// Every field × operator starts with a known operator and a value of the right shape: none for
-    /// the empty tests, a pair for "between", one of the choices, a number for number fields (a
-    /// real time in camera notation for shutter speed); and evaluating it never panics.
+    /// Every field × operator starts with a known operator and a right-shaped value (none for empty tests, a pair for
+    /// "between", a choice, a number for number fields, a real camera-notation time for shutter); evaluating never
+    /// panics.
     #[test]
     fn default_values_make_valid_rules() {
         let cat = Catalog::new();
@@ -669,8 +650,8 @@ mod tests {
         assert_eq!(default_value("iso", "gte", TODAY), json!(0));
     }
 
-    /// A new date rule starts at the year of the session clock the editor was given (`Env::today`),
-    /// not the computer's and not a hard-coded one; with no session clock it is the catalog's.
+    /// A new date rule starts at the year of the editor's session clock (`Env::today`), not the computer's or a
+    /// hard-coded one; with no session clock, the catalog's.
     #[test]
     fn the_year_a_new_date_rule_starts_at_is_the_session_clocks() {
         lcc_catalog::rules::set_now(Some("2031-03-04T00:00:00".into()));
@@ -682,10 +663,9 @@ mod tests {
         lcc_catalog::rules::set_now(None);
     }
 
-    /// Every Number field of the catalog has an editor decision: a spec in [`NUMBER_SPECS`] (an
-    /// explicit [`GENERIC_NUMBER`] where no range is intended) or camera notation. A field added to
-    /// `FIELDS` without one fails here instead of silently getting 0..100000 with decimals; an entry
-    /// for a field that is gone, or that is not a Number, fails too.
+    /// Every catalog Number field has an editor decision: a [`NUMBER_SPECS`] entry (explicit [`GENERIC_NUMBER`] where
+    /// no range is intended) or camera notation. A field added to `FIELDS` without one fails here (not silently
+    /// 0..100000 with decimals); so does an entry for a gone or non-Number field.
     #[test]
     fn every_number_field_has_an_editor_spec() {
         let numbers: Vec<&str> = FIELDS.iter().filter(|f| f.2 == Kind::Number).map(|f| f.0).collect();
@@ -707,8 +687,7 @@ mod tests {
         assert_eq!(number_spec("plugin:com.ex/rank"), GENERIC_NUMBER);
     }
 
-    /// The fields #94 found wrong: whole-number fields are whole (written as integers, never 4000.5)
-    /// and the scores' ranges are their own, not 0..100000.
+    /// #94: whole-number fields are whole (integers, never 4000.5); score ranges are their own, not 0..100000.
     #[test]
     fn whole_number_fields_are_whole_and_scores_have_their_own_range() {
         for f in
@@ -719,8 +698,8 @@ mod tests {
         for f in ["aperture", "exposureBias", "duration", "fileSize", "focalLength", "sharpness", "clipped", "cullScore"] {
             assert!(!number_spec(f).whole, "{f} is fractional");
         }
-        // (properties of the ranges, not the table's own numbers: none of these is the generic 0..100000 any more, a whole
-        // field has whole bounds, and a calendar or star field offers no value its calendar or stars can't have)
+        // (properties of the ranges, not the table's values: none is generic 0..100000, whole fields have whole bounds,
+        // calendar/star fields offer nothing they can't hold)
         for f in ["rating", "iso", "aperture", "exposureBias", "captureMonth", "captureDay", "cullScore"] {
             assert_ne!(number_spec(f), GENERIC_NUMBER, "{f} has a range of its own");
         }
@@ -752,8 +731,8 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// A value stored outside the field's range (a rating of 9 from an agent), a "0 days", and an
-    /// "in the last" of 20,000 are drawn as they are: drawing alone writes nothing back.
+    /// A value outside the field's range (rating 9 from an agent), "0 days" and "in the last" 20,000 draw as stored:
+    /// drawing writes nothing back.
     #[test]
     fn drawing_never_rewrites_a_stored_value() {
         let mut rating = json!(9);
@@ -776,8 +755,8 @@ mod tests {
         assert_eq!(big, json!({"n": 20_000, "unit": "Weeks"}), "20,000 is not turned into the spinner's 10,000");
     }
 
-    /// "between" on a field whose default isn't a pair (an agent wrote it for a Text field, or a
-    /// stored value isn't a pair) still shows two value editors, and drawing keeps what was stored.
+    /// "between" on a field whose default isn't a pair (agent-written for Text, or a non-pair stored value) still shows
+    /// two editors; drawing keeps what was stored.
     #[test]
     fn between_on_a_field_without_a_pair_default_shows_two_values() {
         let env = Env::default();
@@ -789,9 +768,8 @@ mod tests {
         }
     }
 
-    /// Picking a field that is a Number (a plug-in's numeric field, which `field_kind` reports as
-    /// one) from a text rule takes the Number operators: "contains" is not one, so the operator
-    /// becomes the first Number one and the value a number, not a text operator on a number field.
+    /// Picking a Number field (a plug-in's numeric field, per `field_kind`) from a text rule takes Number operators
+    /// ("contains" isn't one): operator becomes the first Number one, value a number.
     #[test]
     fn picking_a_number_field_from_a_text_rule_takes_number_operators() {
         let (mut field, mut op, mut value) = ("title".to_string(), "contains".to_string(), json!("abc"));
@@ -834,8 +812,8 @@ mod tests {
             .collect()
     }
 
-    /// A removal or insertion index that no longer names a row (the list shrank since it was
-    /// recorded) never panics and never removes another row; one structural edit per list.
+    /// A removal/insertion index that no longer names a row never panics or removes another; one structural edit per
+    /// list.
     #[test]
     fn a_stale_remove_or_insert_index_changes_nothing_and_never_panics() {
         for len in 0..3 {
@@ -864,8 +842,8 @@ mod tests {
         assert_eq!(rs.rules.len(), 2);
     }
 
-    /// The arrow-key move and a removal in one frame: the move is dropped (its path was read before
-    /// the list changed), whatever the path, and nothing panics.
+    /// Arrow-key move plus a removal in one frame: the move is dropped (path read pre-change), whatever the path; no
+    /// panic.
     #[test]
     fn a_move_in_a_frame_that_reshaped_a_list_is_dropped() {
         let mut rs = rules(3);
@@ -887,9 +865,8 @@ mod tests {
         }
     }
 
-    /// A group is offered where the mover accepts one: in a list at depth `MAX_GROUP_DEPTH - 1`, the
-    /// "+ Group" button and an ⌥-click on "+" make one; at `MAX_GROUP_DEPTH` neither does (the editor
-    /// and the mover share the one constant).
+    /// A group is offered where the mover accepts one: at depth `MAX_GROUP_DEPTH - 1` "+ Group" and ⌥-click "+" make
+    /// one; at `MAX_GROUP_DEPTH` neither (editor and mover share the constant).
     #[test]
     fn a_group_is_offered_only_below_the_depth_the_mover_allows() {
         for depth in 0..=MAX_GROUP_DEPTH + 1 {

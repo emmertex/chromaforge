@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use egui::RichText;
 

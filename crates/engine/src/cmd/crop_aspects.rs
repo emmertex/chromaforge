@@ -1,12 +1,11 @@
-//! The crop tool's aspect-ratio list (issue #1854): the built-in ratios, which of them the user
-//! hid, and the ratios the user saved under a name (as many as they like, in their own order),
-//! kept with the library preferences. Picking one is `crop.aspect` with its value.
+//! The crop tool's aspect-ratio list (issue #1854): built-in ratios, which the user hid, and ratios the user saved
+//! under a name (any number, own order), kept with library prefs. Picking one is `crop.aspect` with its value.
 //!
 //! Names follow the rules every named list shares ([`super::name_key`]: `É` is `é`; [`super::name_fault`]: trimmed, not
-//! empty, no control characters, at most [`MAX_NAME_CHARS`]); keys of the built-in ratios are compared exactly: a key is
-//! the value `crop.aspect` takes, which only knows the lower-case `4x5`.
-//! What a hand-edited or newer prefs.json holds that this build can't keep is not lost without a word:
-//! [`CropAspects::sanitize`] hands back every entry it leaves out, with the reason.
+//! empty, no control characters, at most [`MAX_NAME_CHARS`]); built-in keys are compared exactly: a key is the value
+//! `crop.aspect` takes, which only knows the lower-case `4x5`. What a hand-edited or newer prefs.json holds that this
+//! build can't keep is not lost silently: [`CropAspects::sanitize`] hands back every entry it leaves out, with the
+//! reason.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,7 +39,7 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// The most ratios a user may save (the cap every named list shares, [`MAX_USER_LIST_ENTRIES`]).
 pub const MAX_CUSTOM_ASPECTS: usize = MAX_USER_LIST_ENTRIES;
 
-/// A ratio the user saved under a name (`[width, height]`): it passes [`valid_ratio`], as `crop.saveAspect` and
+/// A ratio the user saved under a name (`[width, height]`): passes [`valid_ratio`], as `crop.saveAspect` and
 /// [`CropAspects::sanitize`] check (finite, positive, 1:20 to 20:1, neither side rounding to zero hundredths).
 /// `crop.saveAspect` stores the pair as `crop.aspect` applies it (rounded to hundredths: `4.004:5` is `4:5`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,8 +49,8 @@ pub struct CustomAspect {
     pub aspect: [f64; 2],
 }
 
-/// Why an entry of prefs.json is not in the aspect menu. A closed list: callers branch on it, [`DropReason::describe`]
-/// is for a log line or a warning that names the entry (not a localized UI string).
+/// Why an entry of prefs.json is not in the aspect menu. Closed list: callers branch on it; [`DropReason::describe`]
+/// is for a log line or warning naming the entry (not a localized UI string).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropReason {
     /// `cropAspects` itself is not an object.
@@ -107,9 +106,9 @@ pub struct DroppedAspect {
 
 /// The user's part of the aspect menu: saved ratios in menu order, hidden built-in keys.
 ///
-/// Read leniently ([`CropAspects::from_value`]): an entry that doesn't read, a list that isn't one, even a
-/// `cropAspects` that isn't an object never fails the whole prefs.json (which holds every other preference too);
-/// each is set aside in `unread` for [`CropAspects::sanitize`] to report.
+/// Read leniently ([`CropAspects::from_value`]): an unreadable entry, a non-list, even a non-object `cropAspects` never
+/// fails the whole prefs.json (which holds every other preference too); each is set aside in `unread` for
+/// [`CropAspects::sanitize`] to report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct CropAspects {
     pub custom: Vec<CustomAspect>,
@@ -130,8 +129,8 @@ impl<'de> Deserialize<'de> for CropAspects {
 }
 
 impl CropAspects {
-    /// Read `cropAspects` as prefs.json holds it: every entry that reads is kept, the others (and a value of the
-    /// wrong type) are listed in `unread`. Absent / null is an empty menu.
+    /// Read `cropAspects` as prefs.json holds it: entries that read are kept, the others (and a wrong-typed value) are
+    /// listed in `unread`. Absent / null is an empty menu.
     pub fn from_value(v: &Value) -> CropAspects {
         let mut out = CropAspects::default();
         let o = match v {
@@ -169,10 +168,10 @@ impl CropAspects {
         out
     }
 
-    /// Only what the commands would have accepted: a hand-edited prefs.json can't add a ratio
-    /// `crop.aspect` refuses, an empty, built-in or duplicate name, or hide Free / Original. Returns what was
-    /// left out, with the reasons (those that didn't read included): the next save of prefs.json writes the list
-    /// without them, so the caller should say so (a library warning) instead of letting them go silently.
+    /// Only what the commands would have accepted: a hand-edited prefs.json can't add a ratio `crop.aspect` refuses,
+    /// an empty, built-in or duplicate name, or hide Free / Original. Returns what was left out, with reasons
+    /// (unreadable ones included): the next prefs.json save writes the list without them, so the caller should say so
+    /// (a library warning) rather than let them go silently.
     pub fn sanitize(mut self) -> (CropAspects, Vec<DroppedAspect>) {
         let mut dropped = std::mem::take(&mut self.unread);
         let mut custom: Vec<CustomAspect> = Vec::new();
@@ -214,9 +213,9 @@ impl CropAspects {
     }
 }
 
-/// A ratio `crop.aspect` takes as `[w, h]`: both positive and finite, at most 20:1 either way,
-/// and each at least 0.005 so it doesn't round to zero hundredths (what `crop.aspect` stores).
-/// The same check `crop.aspect` makes, so a ratio saved in the menu can always be applied.
+/// A ratio `crop.aspect` takes as `[w, h]`: positive, finite, at most 20:1 either way, each at least 0.005 so it
+/// doesn't round to zero hundredths (what `crop.aspect` stores). Same check as `crop.aspect`, so a saved ratio can
+/// always be applied.
 pub fn valid_ratio(w: f64, h: f64) -> bool {
     check_ratio("crop.aspect", w, h).is_ok()
 }
@@ -227,8 +226,8 @@ pub fn check_ratio(command: &str, w: f64, h: f64) -> Result<[f64; 2]> {
     Ok([f64::from(a) / 100.0, f64::from(b) / 100.0])
 }
 
-/// A built-in ratio the menu may leave out (every one but Free and Original). Keys are exact: they are the values
-/// `crop.aspect` takes.
+/// A built-in ratio the menu may leave out (every one but Free and Original). Keys are exact: the values `crop.aspect`
+/// takes.
 fn hideable(key: &str) -> bool {
     !ALWAYS_SHOWN.contains(&key) && BUILTIN_ASPECTS.iter().any(|(_, k)| *k == key)
 }
@@ -293,8 +292,8 @@ fn list(s: &Session) -> Value {
     json!({"aspects": v})
 }
 
-/// Write prefs.json after a change to the saved ratios, and the new list. When the write fails the
-/// change is undone (`before`).
+/// Write prefs.json after a change to the saved ratios, and the new list. When the write fails the change is undone
+/// (`before`).
 fn persist(s: &mut Session, before: CropAspects) -> Result<Value> {
     save_prefs_or_restore(s, |s| &mut s.crop_aspects, before)?;
     Ok(list(s))
@@ -333,8 +332,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     persist(s, before)
 }
 
-/// `crop.moveAspect`: `to` is the position the ratio ends up at (0 = first, the number of saved ratios minus one =
-/// last); beyond that is an error, not a silent move to the end. Moving a ratio where it is writes nothing.
+/// `crop.moveAspect`: `to` is the position the ratio ends up at (0 = first, saved ratios minus one = last); beyond that
+/// is an error, not a silent move to the end. Moving a ratio where it is writes nothing.
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "crop.moveAspect";
     let before = s.crop_aspects.clone();

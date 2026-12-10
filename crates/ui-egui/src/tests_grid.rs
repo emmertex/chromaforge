@@ -423,7 +423,6 @@ fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
 fn assert_as_made_afresh(h: &mut Headless, what: &str) {
     let vis = h.app.session.visible().to_vec();
     if vis.is_empty() {
-
         return;
     }
     let (runs, shapes) = h.app.caches.grid.runs_and_shapes().expect("the grid was drawn");
@@ -490,7 +489,6 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
         for step in 0..120 {
             let vis = h.app.session.visible().to_vec();
             if vis.is_empty() {
-
                 h.app.session.filter.flag = None;
                 continue;
             }
@@ -532,7 +530,6 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
                     assert!(r.is_ok(), "{r:?}");
                 }
                 7 => {
-
                     let other = vis[n as usize % vis.len()].0;
                     let _ = h.app.session.execute("stack.group", &json!({"ids": [id, other], "top": id, "collapsed": n.is_multiple_of(2)}));
                 }
@@ -540,7 +537,6 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
                     let _ = h.app.session.execute("edit.undo", &json!({}));
                 }
                 9 => {
-
                     for k in 0..1 + n % 40 {
                         let p = vis[(n as usize * 7 + k as usize * 13) % vis.len()];
                         h.app.session.commit("Flag", Op::SetFlag { id: p, flag: lcc_catalog::Flag::Pick }).unwrap();

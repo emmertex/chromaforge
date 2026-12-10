@@ -10,53 +10,49 @@ use crate::safe_file::sync_file;
 /// Flat namespace of named files for the catalog journal.
 pub trait Store: Send {
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>>;
-    /// Replace a file atomically: after a crash either the old or the new content is visible,
-    /// never a mix (native: write temp + fsync + rename + fsync directory).
+    /// Replace a file atomically: after a crash either the old or the new content is visible, never a mix (native:
+    /// write temp + fsync + rename + fsync directory).
     ///
-    /// **What an `Err` means:** the old file is intact, EXCEPT when [`published_not_durable`] says `true` of it: then the
-    /// rename already put the new content in place and only the final folder sync failed, so the new file is visible
-    /// now and may be lost in a power cut. A caller that restores its own state on `Err` (a log's byte counters, an
-    /// in-memory copy of the file) must check that first and treat the write as done but unverified. [`FsStore`] is
-    /// the only store that returns such an error; [`MemStore`] never does.
+    /// **`Err`:** the old file is intact, EXCEPT when [`published_not_durable`] says `true`: the rename already put
+    /// the new content in place and only the final folder sync failed, so the new file is visible now and may be lost
+    /// in a power cut. A caller restoring its own state on `Err` (a log's byte counters, an in-memory copy) must check
+    /// that first and treat the write as done but unverified. Only [`FsStore`] returns such an error; [`MemStore`]
+    /// never does.
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
-    /// Create a file that doesn't exist yet: `AlreadyExists` when `name` is taken, and a file
-    /// that is there is never replaced, even when another writer creates it at the same moment
-    /// (that is the difference from reading first and then calling [`Store::write_atomic`]). Same
-    /// durability as [`Store::write_atomic`]: the file appears whole or not at all, and an `Err` for which
-    /// [`published_not_durable`] is `true` means it appeared but its folder could not be synced.
+    /// Create a file that doesn't exist yet: `AlreadyExists` when `name` is taken; an existing file is never replaced,
+    /// even when another writer creates it at the same moment (unlike reading first then [`Store::write_atomic`]).
+    /// Same durability as [`Store::write_atomic`]: the file appears whole or not at all; an `Err` with
+    /// [`published_not_durable`] `true` means it appeared but its folder could not be synced.
     ///
-    /// The default checks and then writes, which is only as safe as the store is unshared: a store
-    /// that other writers can reach ([`FsStore`], [`MemStore`]) overrides it with one atomic step.
+    /// The default checks then writes, only as safe as the store is unshared: a store other writers can reach
+    /// ([`FsStore`], [`MemStore`]) overrides it with one atomic step.
     fn write_new(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         if self.read(name)?.is_some() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists")));
         }
         self.write_atomic(name, data)
     }
-    /// [`Store::write_atomic`] with streamed content: `fill` writes the new content into the
-    /// given writer (an error aborts and leaves the old file). Same durability: the file is
-    /// replaced only once all of it is written (native: and fsynced). Returns its length. The `Err` contract is
-    /// [`Store::write_atomic`]'s ([`published_not_durable`]); the length is not reported then.
+    /// [`Store::write_atomic`] with streamed content: `fill` writes the new content into the given writer (an error
+    /// aborts, leaving the old file). Same durability: replaced only once all of it is written (native: and fsynced).
+    /// Returns its length. `Err` contract is [`Store::write_atomic`]'s ([`published_not_durable`]); no length then.
     ///
-    /// The default buffers the content in memory; [`FsStore`] streams it into the temp file, so
-    /// a large snapshot is never held in memory as a whole.
+    /// The default buffers the content in memory; [`FsStore`] streams it into the temp file, so a large snapshot is
+    /// never held whole in memory.
     fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
         let mut buf = Vec::new();
         fill(&mut buf)?;
         self.write_atomic(name, &buf)?;
         Ok(buf.len() as u64)
     }
-    /// Append and make durable (fsync): before returning, or, where [`Store::log_progress`] says
-    /// `Some` (natively, [`FsStore`]'s own log thread), right after; it is acknowledged once
-    /// [`LogProgress::durable_len`] covers it. On an error, part of `data` may have
-    /// been written (a full disk, a dropped network share): the journal cuts the file back to its
-    /// previous length with [`Store::truncate`] before appending again. A log file this append had to create is only
-    /// appended to once its folder entry is synced: an `Err` for that leaves `data` unwritten, and the next append
-    /// syncs the folder again before it writes anything (it never finds the file and skips the sync).
+    /// Append and make durable (fsync): before returning, or, where [`Store::log_progress`] says `Some` (natively,
+    /// [`FsStore`]'s own log thread), right after; acknowledged once [`LogProgress::durable_len`] covers it. On an
+    /// error, part of `data` may have been written (full disk, dropped network share): the journal cuts the file back
+    /// to its previous length with [`Store::truncate`] before appending again. A log file this append had to create is
+    /// only appended to once its folder entry is synced: an `Err` for that leaves `data` unwritten, and the next
+    /// append syncs the folder again before writing (it never finds the file and skips the sync).
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Cut a file to `len` bytes (drop a torn tail before appending again), never longer than it is (a `len` past the
-    /// end leaves the file as it is, never padded with zero bytes: [`MemStore`] and [`FsStore`] agree). A missing file
-    /// is left missing.
+    /// end leaves the file as is, never zero-padded: [`MemStore`] and [`FsStore`] agree). A missing file stays missing.
     fn truncate(&mut self, name: &str, len: u64) -> io::Result<()>;
     fn describe(&self) -> String;
     /// Separate handle for background snapshot compaction; `None` = synchronous.
@@ -90,9 +86,9 @@ pub struct LogProgress {
     pub failed: Option<String>,
 }
 
-/// The error of a write that published its result (the rename, or the new name, is in place) but whose folder sync then
-/// failed: the new content is visible now and may be lost in a power cut. Carried inside an [`io::Error`] of the sync's own
-/// kind; ask [`published_not_durable`], never the message.
+/// Error of a write that published its result (rename or new name in place) but whose folder sync then failed: the new
+/// content is visible now and may be lost in a power cut. Carried inside an [`io::Error`] of the sync's own kind; ask
+/// [`published_not_durable`], never the message.
 #[derive(Debug)]
 pub struct PublishedNotDurable {
     source: io::Error,
@@ -110,8 +106,8 @@ impl std::error::Error for PublishedNotDurable {
     }
 }
 
-/// Is `e` a write that was published but is not known to be durable ([`PublishedNotDurable`])? The old content is NOT
-/// intact then. `false` for every other error (the write did not happen).
+/// Is `e` a write that was published but not known durable ([`PublishedNotDurable`])? The old content is NOT intact
+/// then. `false` for every other error (the write did not happen).
 pub fn published_not_durable(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<PublishedNotDurable>())
 }
@@ -131,8 +127,8 @@ pub struct FsStore {
     log: Option<crate::log_writer::LogWriter>,
     /// Force format 3 JSON snapshots instead of v4 store.
     json_only: bool,
-    /// The log whose creation was not made durable: its folder sync failed after the file was created, so the next
-    /// append that opens it syncs the folder again (the file exists by then, and "I created it" would be false).
+    /// The log whose creation was not made durable: its folder sync failed after creation, so the next append that
+    /// opens it syncs the folder again (the file exists by then; "I created it" would be false).
     unsynced_create: Option<String>,
 }
 
@@ -178,9 +174,9 @@ impl FsStore {
     fn sync_dir_published(&self) -> io::Result<()> {
         self.sync_dir().map_err(not_durable)
     }
-    /// Open the log `name` to append to it (never through a link), its folder entry durable: a file created here, or
-    /// one whose creation an earlier attempt could not sync ([`FsStore::unsynced_create`]), is not written to until
-    /// the folder is synced. An `Err` after the create leaves the file empty and the next attempt syncs again.
+    /// Open the log `name` to append (never through a link), its folder entry durable: a file created here, or one
+    /// whose creation an earlier attempt could not sync ([`FsStore::unsynced_create`]), is not written to until the
+    /// folder is synced. An `Err` after the create leaves the file empty; the next attempt syncs again.
     fn open_log_file(&mut self, name: &str) -> io::Result<std::fs::File> {
         let (f, created) = crate::safe_file::open_or_create_regular(&self.path(name), std::fs::OpenOptions::new().append(true))?;
         if created || self.unsynced_create.as_deref() == Some(name) {
@@ -315,8 +311,8 @@ impl Store for FsStore {
             }
         }
         if self.appender.as_ref().is_none_or(|(n, _)| n != name) {
-            // never through a link at the name: the records would land in the file it points to, and
-            // a dangling link would create that file (issue #2552)
+            // never through a link at the name: records would land in the file it points to, and a dangling link would
+            // create that file (issue #2552)
             let f = self.open_log_file(name)?;
             self.appender = Some((name.to_string(), f));
         }
@@ -489,8 +485,8 @@ mod tests_sync_dir {
     }
 
     /// The shipped write path: the replacement is in place when the folder sync fails, the error says so
-    /// ([`published_not_durable`]: the old file is NOT intact), no temp file is left, and the same write succeeds
-    /// plainly once the folder can be synced. Fails when the sync's `?` is dropped (the write then reports `Ok`).
+    /// ([`published_not_durable`]: old file NOT intact), no temp file is left, and the same write succeeds plainly once
+    /// the folder can be synced. Fails when the sync's `?` is dropped (the write then reports `Ok`).
     #[test]
     fn write_atomic_reports_a_failed_folder_sync_as_published_not_durable() {
         let dir = tmp("write-atomic");
@@ -535,8 +531,8 @@ mod tests_sync_dir {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The log's own replacement (the reset after a snapshot) while its thread runs goes through the thread, which
-    /// renames and syncs without a word of a failure: the store reports it all the same, as the other path does.
+    /// The log's own replacement (reset after a snapshot) while its thread runs goes through the thread, which renames
+    /// and syncs without a word of a failure: the store reports it all the same, as the other path does.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn replacing_the_log_with_its_thread_running_reports_a_failed_folder_sync() {
@@ -558,8 +554,8 @@ mod tests_sync_dir {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `write_new` publishes the file under its name and then fails the folder sync: that is the same error, and a
-    /// taken name is still a plain `AlreadyExists`.
+    /// `write_new` publishes the file under its name then fails the folder sync: same error; a taken name is still a
+    /// plain `AlreadyExists`.
     #[test]
     fn write_new_reports_a_failed_folder_sync_as_published_not_durable() {
         let dir = tmp("write-new");
@@ -577,7 +573,7 @@ mod tests_sync_dir {
     }
 
     /// A log created by an append whose folder sync fails is not appended to until the folder is synced: the retry
-    /// does not find the file, skip the sync and acknowledge records whose directory entry was never made durable.
+    /// must not find the file, skip the sync and acknowledge records whose directory entry was never made durable.
     #[test]
     fn a_log_whose_creation_could_not_be_synced_is_not_appended_to_until_it_can() {
         let dir = tmp("append-create");
@@ -604,8 +600,8 @@ mod tests_sync_dir {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A cut to a length past the end leaves the file as it is (as [`MemStore`] does), on either write path: a caller whose
-    /// byte count went stale (after a published-but-unreported reset) must not pad the log with zero bytes.
+    /// A cut past the end leaves the file as is (as [`MemStore`]), on either write path: a caller whose byte count went
+    /// stale (after a published-but-unreported reset) must not pad the log with zero bytes.
     #[test]
     fn truncate_never_extends_a_file() {
         let dir = tmp("truncate");
@@ -627,8 +623,8 @@ mod tests_sync_dir {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The journal over a real folder whose sync fails during a snapshot: the snapshot and the reset log are in place
-    /// (the error says so), and what is written afterwards still reloads to exactly the live catalog.
+    /// Journal over a real folder whose sync fails during a snapshot: snapshot and reset log are in place (the error
+    /// says so), and later writes still reload to exactly the live catalog.
     #[test]
     fn a_journal_snapshot_whose_folder_sync_failed_still_reloads_to_the_live_catalog() {
         use crate::{Catalog, Journal, Op, Photo, Source};

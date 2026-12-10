@@ -1,5 +1,5 @@
-//! Remembered objects (`concepts.*`): the store's commands, hostile input, and with SAM 2.1
-//! installed (`<PREFIX>_SAM2_DIR` = its folder) teaching on one photo and finding on others.
+//! Remembered objects (`concepts.*`): store commands, hostile input, and (with SAM 2.1 installed,
+//! `<PREFIX>_SAM2_DIR` = its folder) teaching on one photo and finding on others.
 
 use serde_json::json;
 
@@ -83,8 +83,8 @@ fn teach_and_find_refuse_a_mistyped_photo_or_mask_instead_of_using_the_active_on
     assert_eq!(s.selection, selected, "nothing moved");
 }
 
-/// Name and op guards, each by its own message: 120 characters pass, 121 do not (characters, not bytes); `op`
-/// is one of three words and a non-string is not "add".
+/// Name and op guards, each by its own message: 120 characters pass, 121 do not (characters, not bytes); `op` is one of
+/// three words and a non-string is not "add".
 #[test]
 fn the_name_limit_and_the_op_list_are_pinned() {
     let mut s = Session::with_demo();
@@ -111,8 +111,8 @@ fn the_name_limit_and_the_op_list_are_pinned() {
     }
 }
 
-/// A file that can't be read (damaged, or a newer version's) is an error on every path, never an empty list
-/// or "no object called X", and it is never overwritten.
+/// A file that can't be read (damaged, or a newer version's) is an error on every path, never an empty list or "no
+/// object called X", and is never overwritten.
 #[test]
 fn an_unreadable_concepts_file_is_reported_and_left_alone() {
     for (file, said) in [(&b"{ nope"[..], "damaged"), (&br#"{"version": 9, "concepts": []}"#[..], "newer")] {
@@ -130,8 +130,8 @@ fn an_unreadable_concepts_file_is_reported_and_left_alone() {
     }
 }
 
-/// A `concepts.json` store that can be told to fail its reads or its writes (a full disk, an unreadable file), and
-/// whose other files are in memory.
+/// A `concepts.json` store that can be told to fail reads or writes (full disk, unreadable file); other files in
+/// memory.
 #[derive(Clone, Default)]
 struct FaultyFiles {
     files: lcc_catalog::MemStore,
@@ -192,7 +192,7 @@ fn names(s: &mut Session) -> Vec<String> {
 }
 
 /// All or nothing for a failing FILE WRITE (not only a store too large to serialise): the change is neither kept in
-/// memory nor reported as done, and the file is as it was.
+/// memory nor reported as done; the file is as it was.
 #[test]
 fn a_change_whose_file_write_fails_leaves_memory_and_file_as_they_were() {
     use std::sync::atomic::Ordering;
@@ -222,8 +222,8 @@ fn a_change_whose_file_write_fails_leaves_memory_and_file_as_they_were() {
     assert_eq!(&on_disk, s.concept_store_checked().unwrap());
 }
 
-/// A call that changes nothing writes nothing: a full disk does not turn a forget of a name that isn't there, or a
-/// refused rename, into a failure that is about something else.
+/// A call that changes nothing writes nothing: a full disk doesn't turn a forget of a missing name, or a refused
+/// rename, into a failure about something else.
 #[test]
 fn a_change_that_changes_nothing_does_not_write_the_file() {
     use std::sync::atomic::Ordering;
@@ -243,8 +243,8 @@ fn a_change_that_changes_nothing_does_not_write_the_file() {
     assert_eq!(file(&mut s), saved);
 }
 
-/// A concepts file that can't be READ (an I/O error, not a damaged file) is reported by every command, says why, and
-/// is not written over.
+/// A concepts file that can't be READ (I/O error, not a damaged file) is reported by every command, says why, and is
+/// not written over.
 #[test]
 fn a_concepts_file_that_cannot_be_read_is_reported_and_not_written_over() {
     use std::sync::atomic::Ordering;
@@ -270,8 +270,8 @@ fn a_concepts_file_that_cannot_be_read_is_reported_and_not_written_over() {
     assert_eq!(file(&mut s).as_deref(), Some(&br#"{"version":1,"concepts":[]}"#[..]));
 }
 
-/// `concepts.find` that cannot run (an unreadable concepts file, an object that is not there, no model) is refused
-/// before the selection moves to the photo it was asked about.
+/// `concepts.find` that cannot run (unreadable concepts file, missing object, no model) is refused before the
+/// selection moves to the photo asked about.
 #[test]
 fn a_find_that_cannot_run_leaves_the_selection_where_it_was() {
     let (mut s, _) = session_with_faulty_files();

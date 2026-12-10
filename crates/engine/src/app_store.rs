@@ -1,8 +1,7 @@
-//! The app-wide store: develop presets (and their At Import / hidden marks), imported LUT
-//! profiles, local adjustment (mask effect) presets, import develop defaults and the user's way of
-//! working ([`Habits`]: export presets, print templates, metadata / filter / curve / label /
-//! keyword-set presets, slideshow settings, the last export), shared by every library on this
-//! computer, like the other app's presets folder (LR-PREF-SHARED, LR-PREF-HABITS).
+//! The app-wide store: develop presets (with At Import / hidden marks), imported LUT profiles, local adjustment (mask
+//! effect) presets, import develop defaults and the user's way of working ([`Habits`]: export presets, print
+//! templates, metadata / filter / curve / label / keyword-set presets, slideshow settings, last export), shared by
+//! every library on this computer (LR-PREF-SHARED, LR-PREF-HABITS).
 //!
 //! ```text
 //! <settings folder>/Library Store/
@@ -11,25 +10,23 @@
 //!   Profiles/      (the LUT profiles' .cube files)
 //! ```
 //!
-//! A host turns it on ([`Session::with_default_app_store`]: the desktop app, and the CLI when it
-//! opens a library or runs with `--shared-settings`); a bare [`Session`] keeps everything with its
-//! library, so tests stay hermetic. A library can still keep its own (`store.useLibrary
-//! {keep: true}`, `storeWithLibrary` in its `prefs.json`).
+//! A host turns it on ([`Session::with_default_app_store`]: desktop app; CLI when it opens a library or runs with
+//! `--shared-settings`); a bare [`Session`] keeps everything with its library (hermetic tests). A library can keep its
+//! own (`store.useLibrary {keep: true}`, `storeWithLibrary` in its `prefs.json`).
 //!
-//! **Migration.** Each library is merged into the store once: when it is opened, and on request
-//! for any library folder (`store.mergeLibraries`). Its profile files are copied into `Profiles/`,
-//! its presets, effects and named habits are added (the same one twice is kept once, the same name
-//! with other content as "name 2"), its At Import / hidden marks join the store's (the marks lived
-//! in each library's `presets.json` before), and nothing in the library is written. A profile or
-//! preset id the store already uses for something else gets a new id; the library's photos follow a
-//! profile's new id when it is opened ([`Merged::remap`]).
+//! **Migration.** Each library is merged once: on open, and on request for any library folder
+//! (`store.mergeLibraries`). Profile files are copied into `Profiles/`; presets, effects and named habits are added
+//! (same one twice kept once, same name with other content as "name 2"); At Import / hidden marks join the store's
+//! (they lived in each library's `presets.json` before); nothing in the library is written. A profile or preset id the
+//! store already uses for something else gets a new id; the library's photos follow a profile's new id on open
+//! ([`Merged::remap`]).
 //!
-//! While a library uses the store its own copies stay as they were read: `prefs.json` keeps those
-//! keys unchanged (for older builds) and `presets.json` is not written.
+//! While a library uses the store its own copies stay as read: `prefs.json` keeps those keys unchanged (older builds)
+//! and `presets.json` is not written.
 //!
-//! **Never a crash.** A store file that doesn't parse is kept as `<name>.corrupt-<time>` and the
-//! defaults are used, with a warning that names the file; one that can't be read is never
-//! overwritten this session. Every write is atomic ([`Store::write_atomic`]).
+//! **Never a crash.** A store file that doesn't parse is kept as `<name>.corrupt-<time>` and defaults are used, with a
+//! warning naming the file; one that can't be read is never overwritten this session. Every write is atomic
+//! ([`Store::write_atomic`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,10 +60,10 @@ const MAX_PROFILE_FILE: u64 = 64 << 20;
 const MAX_BACKUPS: usize = 200;
 const SHARED_VERSION: u32 = 1;
 
-/// The user's way of working beyond develop presets and profiles: the same in every library. In a
-/// library's `prefs.json` under the same keys, where older builds and libraries that keep their own
-/// have them. What belongs to a library's photos and disk (XMP writing, cache size, smart-preview
-/// folder, recent keywords, auto import, folder watching…) stays with the library.
+/// The user's way of working beyond develop presets and profiles: same in every library. Also in a library's
+/// `prefs.json` under the same keys (older builds, libraries keeping their own). What belongs to a library's photos
+/// and disk (XMP writing, cache size, smart-preview folder, recent keywords, auto import, folder watching…) stays with
+/// the library.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Habits {
@@ -93,8 +90,8 @@ pub struct Habits {
     /// The grid's sort (while the store is in use; a library keeping its own has it in view.json).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid_sort: Option<lcc_catalog::Sort>,
-    /// What Copy Settings, Sync and New Preset tick, New Preset's group, and the other dialogs'
-    /// last answers (LR-PRE-CREATE).
+    /// What Copy Settings, Sync and New Preset tick, New Preset's group, and the other dialogs' last answers
+    /// (LR-PRE-CREATE).
     #[serde(skip_serializing_if = "DialogMemory::is_default", deserialize_with = "lenient_dialogs")]
     pub dialogs: DialogMemory,
 }
@@ -257,8 +254,8 @@ pub struct Merged {
     /// The remap was applied to the library's photos.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remapped: bool,
-    /// An older install's camera profiles installed (`None`: not taken, merged by a build that
-    /// didn't take them: the next import takes them, once).
+    /// An older install's camera profiles installed (`None`: not taken, or merged by a build that didn't take them:
+    /// the next import takes them, once).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_profiles: Option<usize>,
 }
@@ -312,8 +309,8 @@ pub(crate) struct Content {
     pub favorites: Vec<String>,
     pub profile_favorites: Vec<String>,
     pub profile_recent: Vec<String>,
-    /// The Profile Manager's lists (hidden profiles, renames and regroupings, each camera body's profile): written
-    /// to presets.json with the other profile lists, so read back with them.
+    /// The Profile Manager's lists (hidden profiles, renames and regroupings, each camera body's profile): written to
+    /// presets.json with the other profile lists, so read back with them.
     pub profile_hidden: Vec<String>,
     pub profile_edits: crate::profile_edits::ProfileEdits,
     pub body_profiles: BTreeMap<String, String>,
@@ -417,8 +414,8 @@ impl AppStore {
     }
 
     /// A store file, parsed; `None` when missing or unusable. One that doesn't parse whole is kept as
-    /// `<name>.corrupt-<time>` and read again part by part with `by_parts` (what it can't take is left out and
-    /// named in the warning, the rest is used); one that can't be read is never written this session.
+    /// `<name>.corrupt-<time>` and read again part by part with `by_parts` (what can't be taken is left out and named
+    /// in the warning); one that can't be read is never written this session.
     fn read<T>(&mut self, name: &'static str, by_parts: impl FnOnce(Value, &mut Vec<String>) -> T) -> Option<T>
     where
         T: DeserializeOwned,
@@ -486,9 +483,9 @@ impl AppStore {
     }
 }
 
-/// The folders that may hold backups of the library in `dir` (each backup a folder of its own):
-/// `Backups/` and `backups/` in it, and the backup folder its catalog settings name, which may be
-/// elsewhere (another drive) and may keep each library's backups under the library's name.
+/// Folders that may hold backups of the library in `dir` (each backup its own folder): `Backups/` and `backups/` in
+/// it, and the backup folder its catalog settings name (maybe another drive, maybe keeping each library's backups
+/// under the library's name).
 fn backup_roots(dir: &Path) -> Vec<PathBuf> {
     #[allow(unused_mut)]
     let mut roots = vec![dir.join("Backups"), dir.join("backups")];
@@ -658,9 +655,9 @@ struct OlderPresetState {
     for_import: Vec<String>,
 }
 
-/// An older install's store folder `dir`, read only: its develop presets with their favourites and
-/// At Import / hidden marks, local adjustment presets, LUT profiles, import defaults and habits. What
-/// can't be read is left out and named in `problems` (a preset that doesn't read costs only itself).
+/// An older install's store folder `dir`, read only: develop presets with favourites and At Import / hidden marks,
+/// local adjustment presets, LUT profiles, import defaults and habits. What can't be read is left out and named in
+/// `problems` (a preset that doesn't read costs only itself).
 pub(crate) fn read_store_folder(dir: &Path, problems: &mut Vec<String>) -> Content {
     let shared = json_file(&dir.join(SHARED), MAX_PREFS_FILE, problems);
     let prefs: LibraryPrefs = lenient(&shared, SHARED, problems);
@@ -712,9 +709,8 @@ fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// Add `theirs` to `mine` by their `name`: the same item twice is kept once; the same name with other
-/// content is kept as "name 2" (nothing lost). Items are compared as JSON, so no type needs
-/// `PartialEq`. → how many were added.
+/// Add `theirs` to `mine` by `name`: the same item twice is kept once; the same name with other content is kept as
+/// "name 2" (nothing lost). Items compared as JSON, so no type needs `PartialEq`. → how many were added.
 fn merge_named<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T>) -> usize {
     let mut have: Vec<Value> = mine.iter().filter_map(|t| serde_json::to_value(t).ok()).collect();
     let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -772,8 +768,8 @@ impl Habits {
         n
     }
 
-    /// Add what a library's `other` has: named presets by name; a single setting (the last export,
-    /// the slideshow's…) only where this has none of its own → presets added.
+    /// Add what a library's `other` has: named presets by name; a single setting (last export, slideshow's…) only where
+    /// this has none of its own → presets added.
     fn merge(&mut self, other: Habits) -> usize {
         let d = Habits::default();
         let same = |a: &dyn erased::Json, b: &dyn erased::Json| a.json() == b.json();
@@ -979,9 +975,8 @@ pub(crate) fn merge_content(
 }
 
 impl Session {
-    /// Keep presets, profiles and habits in the settings folder (`<settings>/Library Store`),
-    /// shared by every library. Not with `<PREFIX>_NO_PREFS` (tests, scripts) or without a
-    /// settings folder.
+    /// Keep presets, profiles and habits in the settings folder (`<settings>/Library Store`), shared by every
+    /// library. Not with `<PREFIX>_NO_PREFS` (tests, scripts) or without a settings folder.
     pub fn with_default_app_store(self) -> Self {
         if lcc_brand::env_is_set("NO_PREFS") {
             return self;
@@ -1032,8 +1027,8 @@ impl Session {
         let shared: SharedFile = st.read(SHARED, |v, problems| lenient(&v, SHARED, problems)).unwrap_or_default();
         let presets: PresetsFile = st.read(PRESETS, presets_file_lenient).unwrap_or_default();
         if shared.version > SHARED_VERSION && !st.blocked.contains(&SHARED) {
-            // written by a newer build: read as far as this one knows it, never written over (it would lose what
-            // the newer one added), like a newer concepts.json
+            // written by a newer build: read as far as this one knows it, never written over (would lose what the
+            // newer one added), like a newer concepts.json
             st.blocked.push(SHARED);
             st.warnings.push(format!(
                 "The shared {SHARED} in {} was written by a newer version (format {}, this one reads {SHARED_VERSION}); it isn't overwritten this session.",
@@ -1149,8 +1144,8 @@ impl Session {
         crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = h.metadata_presets;
         self.filter_presets = h.filter_presets;
-        // as the commands could have made them (the same rules as a library's own prefs.json); what is left out is
-        // said once, like the store's other load problems
+        // as the commands could have made them (same rules as a library's own prefs.json); what's left out is said
+        // once, like the store's other load problems
         let curves = crate::cmd::curves::sanitize_presets(h.curve_presets);
         if !curves.dropped.is_empty() || curves.adjusted > 0 {
             let first = curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ");
@@ -1234,8 +1229,8 @@ impl Session {
     /// shared.json's bytes. An error is a file not to write (never an empty one in its place).
     fn shared_json(&self) -> Result<Vec<u8>> {
         let (merged, gathered) = self.app_store.as_ref().map(|s| (s.merged.clone(), s.gathered.clone())).unwrap_or_default();
-        // only what shared.json holds: never `content()`, which copies every preset (it runs after
-        // every command; 250 ms each with a ten-thousand-preset collection)
+        // only what shared.json holds: never `content()`, which copies every preset (runs after every command; 250 ms
+        // each with a ten-thousand-preset collection)
         let f = SharedFile {
             version: SHARED_VERSION,
             lut_profiles: self.lut_profiles.clone(),
@@ -1392,12 +1387,12 @@ impl Session {
         Ok(out)
     }
 
-    /// `store.importOlderInstalls`: the presets of older installs' stores (`dirs`; none given: every one
-    /// on this computer, [`older_install_stores`]) join the shared store, each folder once unless
-    /// `force`: develop presets with their favourites and At Import / hidden marks, local adjustment
-    /// presets, LUT profiles, import defaults and habits, and the camera profiles (`.dcp`) of their
-    /// `Profiles/` with the bodies they were bound to ([`crate::cmd::dcp_profiles::import_older`]).
-    /// The same preset or camera profile twice is kept once. Reads the folders only; saves the store.
+    /// `store.importOlderInstalls`: presets of older installs' stores (`dirs`; none given: every one on this computer,
+    /// [`older_install_stores`]) join the shared store, each folder once unless `force`: develop presets with
+    /// favourites and At Import / hidden marks, local adjustment presets, LUT profiles, import defaults and habits, and
+    /// camera profiles (`.dcp`) of their `Profiles/` with the bodies they were bound to
+    /// ([`crate::cmd::dcp_profiles::import_older`]). Same preset or camera profile twice kept once. Reads the folders
+    /// only; saves the store.
     pub fn merge_older_installs(&mut self, dirs: &[PathBuf], force: bool) -> Result<Vec<MergeReport>> {
         self.merge_older_installs_in(dirs, force, None)
     }
@@ -1484,11 +1479,10 @@ impl Session {
         Ok(())
     }
 
-    /// `store.gatherPresets`: the named presets (export presets, print templates, filter /
-    /// metadata / curve / label / keyword-set presets) of library folders `dirs`, the open one and
-    /// every one merged before, read from each library's `prefs.json` and its backups'
-    /// (`Backups/*/prefs.json`), join the store, once per library (`force`: again). Nothing in the
-    /// libraries is written.
+    /// `store.gatherPresets`: named presets (export presets, print templates, filter / metadata / curve / label /
+    /// keyword-set presets) of library folders `dirs` (the open one and every one merged before), read from each
+    /// library's `prefs.json` and its backups' (`Backups/*/prefs.json`), join the store, once per library (`force`:
+    /// again). Nothing in the libraries is written.
     pub fn gather_presets(&mut self, dirs: &[PathBuf], force: bool) -> Result<Value> {
         self.check_store()?;
         let mut all: Vec<PathBuf> = dirs.to_vec();
@@ -1730,15 +1724,14 @@ pub(crate) fn content_copies() -> usize {
 mod tests {
     use super::*;
 
-    /// The keys shared.json holds that are not `prefs.json` keys the store freezes (the merge record, the marks that
-    /// live in presets.json too, the format version, the prep settings kept per app): the one list to extend when
-    /// shared.json grows a key that must NOT be frozen. Every other key is in [`SHARED_PREFS_KEYS`].
+    /// Keys shared.json holds that are not `prefs.json` keys the store freezes (merge record, marks that live in
+    /// presets.json too, format version, prep settings kept per app): the one list to extend when shared.json grows a
+    /// key that must NOT be frozen. Every other key is in [`SHARED_PREFS_KEYS`].
     const NOT_FROZEN: [&str; 5] = ["version", "presetMarks", "merged", "gathered", "prep"];
 
-    /// `SHARED_PREFS_KEYS` decides which `prefs.json` keys a library keeps as read while the store holds them. It is
-    /// checked against what shared.json really serializes (every `Habits` field and the other shared sections, the
-    /// optional ones switched on), so a field added to `Habits` or `SharedFile` and left out of the list fails here
-    /// unless it is named in [`NOT_FROZEN`] on purpose.
+    /// `SHARED_PREFS_KEYS` decides which `prefs.json` keys a library keeps as read while the store holds them. Checked
+    /// against what shared.json really serializes (every `Habits` field and other shared sections, optional ones on),
+    /// so a field added to `Habits` or `SharedFile` and left out of the list fails here unless named in [`NOT_FROZEN`].
     #[test]
     fn every_key_the_store_holds_is_frozen_in_a_libraries_prefs_or_named_as_excluded() {
         let habits = Habits {

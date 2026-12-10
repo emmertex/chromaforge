@@ -110,7 +110,6 @@ pub struct ToolProfile {
 }
 
 impl ToolProfile {
-
     fn from_value(v: &Value) -> Option<Self> {
         let o = v.as_object()?;
         let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -184,14 +183,12 @@ fn clean_name(name: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolProfiles {
-
     pub active: String,
 
     pub user: Vec<ToolProfile>,
 }
 
 impl<'de> Deserialize<'de> for ToolProfiles {
-
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         Ok(Self::from_value(&v))
@@ -199,7 +196,6 @@ impl<'de> Deserialize<'de> for ToolProfiles {
 }
 
 impl Default for ToolProfiles {
-
     fn default() -> Self {
         ToolProfiles { active: DEFAULT.into(), user: Vec::new() }
     }

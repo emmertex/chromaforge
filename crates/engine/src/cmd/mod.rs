@@ -484,13 +484,12 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lcc_catalog::Photo
     }
 }
 
-/// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
-/// history still holds).
+/// Undo steps added since [`Session::undo_mark`] was `mark` (as many as the undo history still holds).
 pub(crate) fn steps_since(s: &Session, mark: u64) -> usize {
     usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
 }
 
-/// Undo the last `steps` undo steps, leaving no redo behind.
+/// Undoes the last `steps` undo steps, leaving no redo.
 pub(crate) fn take_back_steps(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
     for _ in 0..steps {
         s.undo_step().map_err(|e| e.to_string())?;
@@ -545,8 +544,7 @@ pub(crate) fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
 pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
 }
-/// A text parameter: absent / null is `None`; a supplied value that is not a text is an error, never "absent"
-/// (`{"name": 5}` is not a missing name).
+/// Text parameter: absent/null is `None`; a supplied non-text is an error, never "absent" (`{"name": 5}` isn't missing).
 pub(crate) fn str_opt<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -554,12 +552,12 @@ pub(crate) fn str_opt<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&
         Some(v) => Err(bad(cmd, format!("`{key}` must be text, got {v}"))),
     }
 }
-/// Like [`str_opt`], but absent / null is an error too.
+/// Like [`str_opt`], but absent/null is an error too.
 pub(crate) fn str_req<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<&'a str> {
     str_opt(p, key, cmd)?.ok_or_else(|| bad(cmd, format!("missing `{key}`")))
 }
-/// A list of texts from `p[key]` (absent / null: `None`); anything else in it, an entry that is not a text too, is an
-/// error, not skipped.
+/// List of texts from `p[key]` (absent/null: `None`); anything else, including a non-text entry, is an error, not
+/// skipped.
 pub(crate) fn str_list_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<String>>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -571,8 +569,8 @@ pub(crate) fn str_list_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec
         Some(other) => Err(bad(cmd, format!("`{key}` must be a list of texts, not {other}"))),
     }
 }
-/// The files a command names: `paths` (a list of texts) and / or `path` (a text), in that order. Neither given is an
-/// error, and so is a `path` / `paths` of the wrong type or a list entry that is not a text: nothing is skipped.
+/// Files a command names: `paths` (list of texts) and/or `path` (text), in that order. Neither given is an error, as is
+/// a wrong-type `path`/`paths` or non-text list entry: nothing is skipped.
 pub(crate) fn paths_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     let mut paths = str_list_opt(p, "paths", cmd)?.unwrap_or_default();
     match p.get("path") {
@@ -585,8 +583,8 @@ pub(crate) fn paths_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     }
     Ok(paths)
 }
-/// Read the regular file at `path`, at most `cap` bytes (a pipe or a device is refused, not read; see
-/// [`crate::bounded_read`]); the error names the file kind (`what`: "curve preset") and reports a file past the cap in MB.
+/// Reads the regular file at `path`, at most `cap` bytes (pipe/device refused, not read; see [`crate::bounded_read`]);
+/// the error names the file kind (`what`: "curve preset") and reports an over-cap file in MB.
 pub(crate) fn read_file_capped(path: &str, cap: u64, what: &str) -> std::result::Result<Vec<u8>, String> {
     crate::bounded_read::read_bounded(std::path::Path::new(path), cap).map_err(|e| match e {
         crate::bounded_read::ReadError::TooLarge(len) => format!("too large for a {what} file ({} MB)", len >> 20),
@@ -596,17 +594,17 @@ pub(crate) fn read_file_capped(path: &str, cap: u64, what: &str) -> std::result:
 
 // ---------- the user's named lists (saved crop ratios, point-curve presets): one rule for "the same name"
 
-/// The most entries of a user's named list kept in prefs.json (saved ratios, point-curve presets): one number, so the
-/// lists can't drift apart. (Remembered objects keep their own: `concepts_store::MAX_CONCEPTS`.)
+/// Max entries of a user's named list in prefs.json (saved ratios, point-curve presets): one number so lists can't
+/// drift apart. (Remembered objects keep their own: `concepts_store::MAX_CONCEPTS`.)
 pub(crate) const MAX_USER_LIST_ENTRIES: usize = 500;
 
-/// `name` as the user's named lists compare names: lower-cased by Unicode rules (`É` and `é` are one name). The standard
-/// library has no full case folding (`ß` stays distinct from `ss`). Trim first (see [`name_param`]).
+/// `name` as the named lists compare names: Unicode lower-cased (`É` = `é`); the standard library has no full case
+/// folding (`ß` stays distinct from `ss`). Trim first (see [`name_param`]).
 pub(crate) fn name_key(name: &str) -> String {
     name.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// Are `a` and `b` the same name for a named list ([`name_key`])?
+/// Whether `a` and `b` are the same name for a named list ([`name_key`]).
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
     name_key(a) == name_key(b)
 }
@@ -615,14 +613,14 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameFault {
     Empty,
-    /// More than the list's limit, in characters.
+    /// Over the list's limit, in characters.
     TooLong,
-    /// A new line, a tab or another control character.
+    /// Newline, tab or other control character.
     ControlCharacters,
 }
 
-/// The faults of `name` (already trimmed) for a list whose names hold at most `max_chars` characters: empty, too long
-/// (counted in characters, `max_chars` itself is fine), a control character. Not a built-in's name: that is each list's own set.
+/// Faults of `name` (already trimmed) for a list with names of at most `max_chars` characters: empty, too long (in
+/// characters; `max_chars` itself is fine), control character. Not a built-in's name: that is each list's own set.
 pub(crate) fn name_fault(name: &str, max_chars: usize) -> Option<NameFault> {
     if name.is_empty() {
         Some(NameFault::Empty)
@@ -635,8 +633,8 @@ pub(crate) fn name_fault(name: &str, max_chars: usize) -> Option<NameFault> {
     }
 }
 
-/// The `name` parameter of a named-list command: a text, trimmed, not empty. A name that is absent, null or blank is
-/// "missing `name`"; one that is not a text says so (`{"name": 5}`).
+/// `name` parameter of a named-list command: a trimmed non-empty text. Absent, null or blank is "missing `name`"; a
+/// non-text says so (`{"name": 5}`).
 pub(crate) fn name_param(p: &Value, cmd: &str) -> Result<String> {
     let name = str_req(p, "name", cmd)?.trim();
     if name.is_empty() {
@@ -645,14 +643,14 @@ pub(crate) fn name_param(p: &Value, cmd: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// Write prefs.json after `field` of the session was changed, or put `before` back when the write fails: the list a
-/// menu shows is the list the write was asked to save. One mechanism for a user list kept in prefs.json (saved ratios,
-/// point-curve presets), so they fail the same way.
+/// Writes prefs.json after `field` of the session changed, or restores `before` if the write fails: the menu's list is
+/// the list the write was asked to save. One mechanism for user lists in prefs.json (saved ratios, point-curve presets)
+/// so they fail alike.
 ///
-/// Limits: `save_prefs` writes the app store, then prefs.json, and says only that something failed, so when the first
-/// write landed and the second did not, the list is put back in memory while shared.json already holds the new one
-/// (a later save writes the restored list over it). The prefs.json lists not routed through here (filter presets,
-/// mask effects, metadata and export presets, LUT profiles, `library.holdView`) keep a change in memory when the write fails.
+/// Limits: `save_prefs` writes the app store, then prefs.json, and says only that something failed; when the first
+/// write landed and the second didn't, the list is restored in memory while shared.json already holds the new one (a
+/// later save overwrites it with the restored list). prefs.json lists not routed through here (filter presets, mask
+/// effects, metadata/export presets, LUT profiles, `library.holdView`) keep a change in memory when the write fails.
 pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) -> &mut T, before: T) -> Result<()> {
     if let Err(e) = s.save_prefs() {
         *field(s) = before;

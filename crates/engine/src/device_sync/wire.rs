@@ -159,8 +159,8 @@ fn lead(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel) -> Outcome {
             match ask(hub, |r| Job::Apply { peer: peer.clone(), batch: Box::new(reply), reply: r })? {
                 Ok(()) => {
                     moved.received += got;
-                    // (a batch of items queued to send again keeps the same `upto` round after round: each
-                    // still needs its ack, or the other side never confirms it and sends it again)
+                    // (items queued to send again keep the same `upto` round after round: each still needs its ack,
+                    // or the other side never confirms it and sends it again)
                     if got > 0 || acked != Some(their_upto) {
                         ack = Some(their_upto);
                         acked = Some(their_upto);

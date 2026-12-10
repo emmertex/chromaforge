@@ -52,7 +52,7 @@ fn every_provider_round_trips_through_the_mock() {
     assert!(seen.iter().any(|s| s.path == "/v2beta/stable-image/edit/erase"));
     assert!(seen.iter().any(|s| s.path == "/v2beta/stable-image/edit/inpaint" && s.fields.iter().any(|f| f == "prompt")));
     assert!(seen.iter().any(|s| s.path == "/v1/flux-tools/erase-v1"));
-    // Generative Fill goes to FLUX.2 [pro] (no mask: the selection is painted into the picture), never to FLUX.1 Fill
+    // Generative Fill: FLUX.2 [pro] (no mask; selection painted into the picture), never FLUX.1 Fill
     assert!(seen.iter().any(|s| s.path == "/v1/flux-2-pro" && s.fields.iter().any(|f| f == "input_image") && !s.fields.iter().any(|f| f == "mask")));
     assert!(seen.iter().all(|s| s.path != "/v1/flux-pro-1.0-fill"));
     assert!(seen.iter().any(|s| s.path == "/fal-ai/object-removal/mask"));
@@ -179,16 +179,16 @@ fn remove_with_text_is_an_instruction_edit_and_never_an_inpaint() {
         generate(p, KEY, &at, &r, &ctl(&cancel)).unwrap_or_else(|e| panic!("{p:?}: {e}"));
     }
     let seen = mock.seen();
-    // BFL: FLUX.2 [pro] with the selection painted green; the old FLUX.1 fill (which painted a red blob) is never used
+    // BFL: FLUX.2 [pro] with selection painted green; FLUX.1 fill (painted a red blob) never used
     let bfl = seen.iter().find(|s| s.path == "/v1/flux-2-pro").unwrap();
     let said = bfl.prompt.as_deref().unwrap_or_default();
     assert!(said.contains("the red cup") && said.contains("green area only"), "{said}");
     assert!(seen.iter().all(|s| s.path != "/v1/flux-pro-1.0-fill" && s.path != "/v1/flux-tools/erase-v1"));
-    // OpenAI: an edit instruction with the mask, on the current model
+    // OpenAI: edit instruction with the mask, current model
     let oa = seen.iter().find(|s| s.path == "/v1/images/edits").unwrap();
     assert_eq!(oa.model.as_deref(), Some("gpt-image-2.6-sunburst"));
     assert!(oa.prompt.as_deref().unwrap_or_default().starts_with("Edit only the masked area"));
-    // services with no instruction edit refuse in plain words and send nothing
+    // services without instruction edit refuse plainly, send nothing
     let before = mock.seen().len();
     for p in [Provider::Stability, Provider::Fal] {
         let e = generate(p, KEY, &at, &r, &ctl(&cancel)).unwrap_err();

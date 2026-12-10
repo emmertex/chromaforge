@@ -1,6 +1,6 @@
-//! The photo menu acts on the photo right-clicked, and a right-click leaves the selection alone: on a selected photo
-//! the menu acts on the selection; on any other photo, on that photo alone (a flag, rating or label: on its collapsed
-//! stack's photos). Items whose dialog reads the selection select the photo first.
+//! Photo menu acts on the right-clicked photo; right-click leaves the selection alone. On a selected photo the menu
+//! acts on the selection; on any other, on that photo alone (flag/rating/label: its collapsed stack's photos). Items
+//! whose dialog reads the selection select the photo first.
 
 use std::time::Duration;
 
@@ -16,13 +16,13 @@ const SETTLE: Duration = Duration::from_secs(120);
 const A: PhotoId = PhotoId(1);
 const B: PhotoId = PhotoId(2);
 const C: PhotoId = PhotoId(3);
-/// The top of a collapsed stack of three (`STACKED` are its photos).
+/// Top of a collapsed stack of three (`STACKED` are its photos).
 const TOP: PhotoId = PhotoId(5);
 const STACKED: [PhotoId; 3] = [PhotoId(5), PhotoId(6), PhotoId(7)];
 /// A photo of an expanded stack (with `PhotoId(9)`).
 const MEMBER: PhotoId = PhotoId(8);
 
-/// A grid of 12 photos: 5–7 a collapsed stack (5 on top), 8–9 an expanded one.
+/// 12-photo grid: 5–7 collapsed stack (5 on top), 8–9 expanded.
 fn grid() -> Headless {
     let mut s = crate::tests_grid::library_of(12);
     s.sort.ascending = true;
@@ -45,7 +45,7 @@ fn ok(h: &mut Headless, method: &str, params: Value) -> Value {
     r
 }
 
-/// Select `ids`, the first active.
+/// Selects `ids`, first active.
 fn select(h: &mut Headless, ids: &[PhotoId]) {
     let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
     let active = ids.first().copied();
@@ -56,7 +56,7 @@ fn right_click(h: &mut Headless, id: PhotoId) {
     ok(h, "ui.clickWidget", json!({"id": format!("thumb:{}", id.0), "button": "right"}));
 }
 
-/// Click the photo menu's item `path` (`contextMenu:<name>` widgets, submenus first).
+/// Clicks photo-menu item `path` (`contextMenu:<name>` widgets, submenus first).
 fn choose(h: &mut Headless, path: &[&str]) {
     for name in path {
         let id = if name.starts_with("button:") || name.starts_with("photoLabel:") { name.to_string() } else { format!("contextMenu:{name}") };
@@ -158,7 +158,7 @@ fn a_mark_on_a_photo_not_selected_does_not_auto_advance() {
     assert_ne!(h.app.session.selection.active, Some(A), "a mark on the selection auto-advances as before");
 }
 
-/// The items that run a command name the photo right-clicked; each leaves the selection alone.
+/// Command-running items name the right-clicked photo; each leaves the selection alone.
 #[test]
 fn every_command_item_acts_on_the_photo_right_clicked() {
     let mut h = grid();
@@ -208,7 +208,7 @@ fn every_command_item_acts_on_the_photo_right_clicked() {
         assert_eq!(state(&h), (vec![A], Some(A)), "{path:?} leaves the selection");
     }
 
-    // a virtual copy becomes the selection, as the Photo menu's does: of the photo right-clicked
+    // a virtual copy becomes the selection, as the Photo menu's does: of the right-clicked photo
     select(&mut h, &[A]);
     right_click(&mut h, C);
     choose(&mut h, &["copyAndVersion", "virtualCopy"]);
@@ -237,7 +237,7 @@ fn a_dialog_item_selects_the_photo_right_clicked_first() {
     h.app.ui.dialog = None;
     h.settle(SETTLE);
 
-    // a selected photo: the selection stays, and the dialog is about it
+    // selected photo: selection stays, dialog is about it
     select(&mut h, &[A, B]);
     right_click(&mut h, B);
     choose(&mut h, &["file", "rename"]);
@@ -260,7 +260,7 @@ fn open_in_detail_opens_the_photo_right_clicked() {
     assert_eq!(state(&h), (vec![A, B], Some(B)), "in a selection it becomes the active photo and the selection stays");
 }
 
-/// The Filmstrip's photo menu follows the same rule as the Grid's.
+/// Filmstrip's photo menu follows the Grid's rule.
 #[test]
 fn the_filmstrips_menu_acts_on_the_photo_right_clicked_and_leaves_the_selection() {
     let mut h = grid();
@@ -275,15 +275,15 @@ fn the_filmstrips_menu_acts_on_the_photo_right_clicked_and_leaves_the_selection(
     assert_eq!(state(&h), before);
 }
 
-/// What the menu shows follows the photo right-clicked: a deleted photo right-clicked while a live one is selected
-/// offers Restore and Delete Permanently, not Delete Photo, and Restore brings back that photo.
+/// Menu follows the right-clicked photo: a deleted one right-clicked while a live one is selected offers Restore and
+/// Delete Permanently, not Delete Photo; Restore brings back that photo.
 #[test]
 fn the_menu_shows_the_items_of_the_photo_right_clicked() {
     let mut h = grid();
     select(&mut h, &[C]);
     ok(&mut h, "engine.execute", json!({"command": "photo.delete", "params": {"ids": [C.0]}}));
     ok(&mut h, "engine.execute", json!({"command": "library.source", "params": {"kind": "recentlyDeleted"}}));
-    // a live photo stays selected behind the deleted one shown
+    // a live photo stays selected behind the deleted one
     h.app.session.selection = lcc_engine::Selection::single(A);
     h.settle(SETTLE);
     right_click(&mut h, C);
@@ -295,8 +295,8 @@ fn the_menu_shows_the_items_of_the_photo_right_clicked() {
     assert_eq!(state(&h), (vec![A], Some(A)), "the selection stays");
 }
 
-/// In Survey (a culling view) a right-click on a selected photo makes it the active one, as before: the selection
-/// stays, and a flag from its menu marks that photo, as the keys mark the active one.
+/// In Survey (culling) right-clicking a selected photo makes it active: selection stays, and a menu flag marks that
+/// photo, as keys mark the active one.
 #[test]
 fn in_survey_a_right_click_on_a_selected_photo_marks_that_photo() {
     let mut h = grid();
@@ -309,8 +309,7 @@ fn in_survey_a_right_click_on_a_selected_photo_marks_that_photo() {
     assert_eq!((flag(&h, A), flag(&h, B), flag(&h, C)), (Flag::None, Flag::Pick, Flag::None), "only that photo is picked");
 }
 
-/// One-photo items (Set as Top of Stack) act on the photo right-clicked, also when it is selected but not the
-/// active photo.
+/// One-photo items (Set as Top of Stack) act on the right-clicked photo, also when selected but not active.
 #[test]
 fn a_one_photo_item_acts_on_the_photo_right_clicked_in_a_selection() {
     let mut h = grid();

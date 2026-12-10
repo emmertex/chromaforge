@@ -2,7 +2,6 @@ use egui::{Response, Ui};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
-
     Return,
 
     Away,
@@ -19,7 +18,6 @@ pub struct TextFieldResponse {
 }
 
 impl TextFieldResponse {
-
     pub fn committed(&self) -> bool {
         matches!(self.ending, Some(Ending::Return | Ending::Away))
     }
@@ -57,7 +55,6 @@ pub(crate) fn was_editing(ctx: &egui::Context, widget: &str) -> bool {
 }
 
 impl<'a> TextField<'a> {
-
     pub fn singleline(widget: &'a str, text: &'a mut String) -> Self {
         TextField {
             widget,
@@ -231,7 +228,6 @@ impl<'a> TextField<'a> {
         if focused && memo.before.is_none() {
             memo.before = Some(self.text.clone());
             if self.select_on_focus {
-
                 if pressing {
                     memo.select_on_release = true;
                 } else {
@@ -258,7 +254,6 @@ impl<'a> TextField<'a> {
 
         if response.lost_focus() && memo.before.is_some() {
             if escape && menu_was_open {
-
                 memo.action = Some(Action::Refocus);
             } else if escape {
                 if let Some(before) = memo.before.take()
@@ -272,17 +267,14 @@ impl<'a> TextField<'a> {
                 ending = Some(Ending::Return);
                 close_menu(ui);
             } else if menu_was_open || memo.menu_open || memo.action.is_some() {
-
                 memo.away = true;
             } else {
                 ending = Some(Ending::Away);
             }
         } else if memo.away && escape && memo.action.is_none() {
-
             memo.action = Some(Action::Refocus);
             memo.away = false;
         } else if memo.away && !memo.menu_open && memo.action.is_none() && !focused {
-
             ending = Some(Ending::Away);
         }
         if focused {
@@ -299,7 +291,6 @@ impl<'a> TextField<'a> {
 
 #[derive(Clone, Default)]
 struct Memo {
-
     before: Option<String>,
 
     menu_open: bool,
@@ -340,7 +331,6 @@ fn menu(ui: &mut Ui, widget: &str, id: egui::Id, text: &str, action: &mut Option
     let items = [
         (Action::Cut, "cut", "Cut", "Cmd+X", selected),
         (Action::Copy, "copy", "Copy", "Cmd+C", selected),
-
         (Action::Paste, "paste", "Paste", "Cmd+V", !cfg!(target_arch = "wasm32")),
         (Action::SelectAll, "selectAll", "Select All", "Cmd+A", !text.is_empty()),
     ];
@@ -430,7 +420,6 @@ mod tests {
         }
 
         fn click_at(&mut self, at: Pos2, button: PointerButton) {
-
             self.time += 1.0;
             let press = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
             self.frame(vec![Event::PointerMoved(at), press(true)]);

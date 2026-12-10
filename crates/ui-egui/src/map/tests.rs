@@ -1,4 +1,3 @@
-
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -907,8 +906,8 @@ fn choosing_a_collection_in_the_column_changes_the_photos_on_the_map() {
     assert!(shown > 0 && shown < all, "a collection shows its own photos ({shown} of {all})");
 }
 
-/// The column header's hiding mode sets the left edge: with the column hidden and Auto Hide on, a click at the window's
-/// left edge brings it back and leaving it hides it again.
+/// Column header hiding mode sets the left edge: column hidden + Auto Hide: a click at the window's left edge
+/// reveals it; leaving hides it again.
 #[test]
 fn auto_hide_brings_the_maps_left_column_back_on_a_click_at_the_edge() {
     let mut h = map_with_left_column();

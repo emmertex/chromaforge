@@ -1,6 +1,6 @@
 use super::*;
 
-/// A tiny deterministic generator (the tests need noise, not quality).
+/// A tiny deterministic generator (noise, not quality).
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> f32 {
@@ -78,7 +78,7 @@ fn a_bright_cable_is_found_too_and_a_curled_cord_keeps_its_curls() {
         .collect();
     draw(&mut luma, &cord, 2.0, -0.2);
     let found = detect(W, H, &luma, &Params::default());
-    // how much of the cord lies within 3 px of something found
+    // fraction of the cord within 3 px of a detection
     let all: Vec<(f32, f32)> = found.iter().flat_map(|c| resample(&c.points, 1.0)).collect();
     let truth = resample(&cord, 2.0);
     let covered = truth.iter().filter(|p| all.iter().any(|q| dist(**p, *q) < 3.0)).count() as f32 / truth.len() as f32;
@@ -131,7 +131,7 @@ fn the_bars_of_a_grille_are_not_cables_but_a_cord_on_its_own_is() {
     draw(&mut luma, &cord, 1.2, 0.2);
     let found = detect(W, H, &luma, &Params::default());
     assert!(found.iter().any(|c| mean_distance(&c.points, &cord) < 2.0), "the cord was missed");
-    // the outermost bars have neighbours on one side only; every bar inside the grille stays
+    // outermost bars have one-sided neighbours; every inner bar stays
     for c in &found {
         let inner = c.points.iter().filter(|p| (413.0..450.0).contains(&p.0)).count();
         assert!(inner * 2 < c.points.len(), "a bar of the grille was taken for a cable: {:?}", c.points.first());
@@ -188,8 +188,7 @@ fn the_filled_line_is_gone_and_keeps_the_skys_noise() {
         }
     }
     assert!(err_fill < 0.55 * err_line, "fill error {} vs line {}", err_fill / n, err_line / n);
-    // the filled pixels are noisy like the sky (their deviation from the clean sky is of the sky's noise size, not zero
-    // and not a flat band)
+    // filled pixels are noisy like the sky (deviation ~ sky noise: not zero, not a flat band)
     let std = ((sum2 / n) - (sum / n).powi(2)).max(0.0).sqrt();
     assert!(std > 0.004 && std < 0.03, "grain {std}");
     // outside the hole nothing changed

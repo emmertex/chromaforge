@@ -97,10 +97,7 @@ pub enum DownloadError {
     Cancelled,
     TimedOut,
     Disk(String),
-    AllMirrorsFailed {
-        file: String,
-        errors: Vec<String>,
-    },
+    AllMirrorsFailed { file: String, errors: Vec<String> },
 }
 
 impl std::fmt::Display for DownloadError {

@@ -17,7 +17,6 @@ const TABLET: f32 = 600.0;
 
 #[derive(Default)]
 pub struct ModernSheets {
-
     pub settings: crate::settings_screen::SettingsScreen,
 
     pub export: Option<ExportSheet>,
@@ -38,7 +37,6 @@ struct Gallery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
-
     Save,
 
     Share,
@@ -134,7 +132,6 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
 }
 
 pub(crate) fn back(app: &mut LccApp) -> Option<&'static str> {
-
     if app.ui.dialog.is_none() && app.modern_sheets.export.take().is_some() {
         return Some("export");
     }
@@ -144,7 +141,6 @@ pub(crate) fn back(app: &mut LccApp) -> Option<&'static str> {
 
 fn dim(ctx: &egui::Context, screen: Rect) {
     egui::Area::new(Id::new("modern-sheet-dim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-
         let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));
     });
@@ -232,7 +228,6 @@ fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: The
     if app.export.is_some() {
         app.modern_sheets.handoff = Some(then);
     } else {
-
         let files = paths(&r);
         hand_off(app, &files, then)?;
     }

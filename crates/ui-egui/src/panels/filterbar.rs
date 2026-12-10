@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};

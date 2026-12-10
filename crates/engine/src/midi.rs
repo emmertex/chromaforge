@@ -511,9 +511,8 @@ set = \"light.exposure\"
         assert_eq!(value_for("nope", 1), None);
     }
 
-    /// A controller position lands where [`controls::ControlSpec::snap`] puts the track position's
-    /// value, for every control and every position (the one snap-to-step rule, not a copy of it), and
-    /// a position past 127 counts as 127.
+    /// Controller position == [`controls::ControlSpec::snap`] of the track position's value, for every control and
+    /// position (one snap-to-step rule, no copy); positions past 127 count as 127.
     #[test]
     fn a_controller_position_lands_where_snap_puts_it() {
         for spec in controls::CONTROLS {

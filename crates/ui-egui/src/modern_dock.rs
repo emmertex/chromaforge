@@ -28,7 +28,6 @@ pub enum Group {
 }
 
 impl Group {
-
     pub const ADJUST: [Group; 7] = [Group::Presets, Group::Light, Group::Colour, Group::Tone, Group::Detail, Group::Optics, Group::Effects];
 
     pub const TOOLS: [Group; 5] = [Group::Crop, Group::Masks, Group::Heal, Group::Dodge, Group::Burn];
@@ -277,7 +276,6 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
     };
     let full: f32 = slots.iter().map(along).sum::<f32>() + 2.0 * PAD;
     let rect = if side {
-
         let top = area.top() + TOP_ROW;
         let room = (area.bottom() - MARGIN - top).max(item.y + 2.0 * PAD);
         let h = full.min(room).max(item.y + 2.0 * PAD);
@@ -423,7 +421,6 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
     let last_h: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(200.0);
     let min = if side || tool { min } else { pos2(min.x, dock.top() - gap - last_h.min(max_h)) };
     egui::Area::new(id).fixed_pos(min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
-
         ui.set_max_height(max_h);
         let frame = egui::Frame::NONE
             .inner_margin(egui::Margin::same(12))
@@ -434,7 +431,6 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
             ui.set_width(max_w - 24.0);
             ui.horizontal(|ui| {
                 if let Some(key) = &more {
-
                     let name = g.sections().iter().find(|(k, _)| k == key).map_or("", |(_, l)| *l);
                     let b = crate::button::Button::new(name).icon(Icon::ChevronLeft).kind(crate::button::Kind::Ghost).widget("modern:moreBack");
                     if b.show(ui).clicked() {
@@ -449,7 +445,6 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
             egui::ScrollArea::vertical().id_salt(("modern-card-scroll", g.label(), side, more.clone())).max_height(max_h - 60.0).show(ui, |ui| {
                 ui.set_width(max_w - 24.0);
                 if let (Some(key), Some(photo)) = (&more, photo) {
-
                     if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
                         edit::show_section(app, ui, photo, "primaries");
                         ui.add_space(10.0);

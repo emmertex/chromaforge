@@ -1,9 +1,7 @@
-//! Before / After: what the "before" side shows. By default a photo's import state: the photo as
-//! it came into the library, with the import's presets and adjustments ([`Photo::before_base`]).
-//! It can be set from the current settings, a history step or a version, and copied or swapped
-//! with the current settings; what is set is kept with the photo in the library
-//! ([`Photo::before`], `Op::SetBefore`, an undo step). The before side always uses the current
-//! crop and orientation so the two line up.
+//! Before / After: what the "before" side shows. Default: the photo's import state, with the import's presets and
+//! adjustments ([`Photo::before_base`]). Settable from the current settings, a history step or a version; copied or
+//! swapped with the current settings; kept with the photo ([`Photo::before`], `Op::SetBefore`, an undo step). The
+//! before side always uses the current crop and orientation so the two line up.
 
 use std::sync::Arc;
 
@@ -48,7 +46,7 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
             let i = index_req(p, "index", C)?;
             Some(photo.history.get(i).ok_or_else(|| bad(C, format!("no history step {i}")))?.settings.clone())
         }
-        // by `index` like every version command; a `name` only when it names one version (names are not unique)
+        // by `index` like every version command; `name` only when it names one version (names are not unique)
         "version" => {
             let v = match index_opt(p, "index", C)? {
                 Some(i) => photo.versions.get(i).ok_or_else(|| bad(C, format!("no version {i}")))?,
@@ -73,14 +71,13 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
     state(s)
 }
 
-/// Copy the before settings to the photo (an edit, undoable); `swap` also makes the old
-/// current settings the new before. Either is one undo step.
+/// Copy the before settings to the photo; `swap` also makes the old current settings the new before. One undo step.
 fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     before_to_after_with(s, swap, Session::commit)
 }
 
-/// What commits the second half of a swap (the new before side): [`Session::commit`], or in a test a commit that fails,
-/// which no real edit of an existing photo does.
+/// Commits a swap's second half (new before side): [`Session::commit`], or in a test a failing commit (no real edit
+/// of an existing photo fails).
 type CommitSecond = fn(&mut Session, &str, lcc_catalog::Op) -> Result<()>;
 
 fn before_to_after_with(s: &mut Session, swap: bool, commit_second: CommitSecond) -> Result<Value> {
@@ -175,9 +172,8 @@ mod tests {
         assert_eq!((b.crop, b.orientation), (now.crop, now.orientation));
     }
 
-    /// Copy Before to After and Swap are one edit each, and one Undo takes all of it back, the photo's crop and
-    /// orientation included. (Whether the photo's own crop and orientation survive the copy is an open question the
-    /// module doc and the command disagree on; nothing here pins either answer.)
+    /// Copy Before to After and Swap are one edit each; one Undo reverts all of it, crop and orientation included.
+    /// (Whether the photo's crop/orientation survive the copy: module doc and command disagree; not pinned here.)
     #[test]
     fn copy_before_to_after_and_swap_are_one_undoable_edit() {
         for swap in [false, true] {
@@ -202,8 +198,8 @@ mod tests {
         }
     }
 
-    /// A swap whose second half cannot be committed leaves nothing of the first: the photo, its before side, the
-    /// undo history and the redo stack are as they were, and the error is the commit's own.
+    /// A swap whose second half fails to commit leaves nothing of the first (photo, before side, undo and redo
+    /// unchanged); the error is the commit's own.
     #[test]
     fn a_swap_whose_second_half_fails_is_taken_back_whole() {
         let (mut s, _) = demo();
@@ -220,13 +216,13 @@ mod tests {
         assert_ne!(photo(&s).develop.light.exposure, 1.5);
     }
 
-    /// When the first half cannot be taken back either, the error says both, and says the first half is still there.
+    /// If the first half can't be taken back either, the error says both and that the first half remains.
     #[test]
     fn a_swap_that_cannot_be_taken_back_says_so() {
         let (mut s, _) = demo();
         s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
         let e = super::before_to_after_with(&mut s, true, |s, _, _| {
-            // the photo goes (by a path the swap does not know), so its first half has nothing to be undone on
+            // the photo goes (by a path the swap does not know): its first half has nothing to undo on
             if let Some(id) = s.active() {
                 let _ = s.catalog.apply(lcc_catalog::Op::RemovePhoto { id });
             }

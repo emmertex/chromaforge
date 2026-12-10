@@ -109,7 +109,7 @@ pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
         .iter()
         .map(|&r| {
             let r2 = r * r;
-    // weight by r: the error that matters is the displacement r·Δratio
+            // weight by r: the error that matters is the displacement r·Δratio
             ([r, r * r2, r * r2 * r2, r * r2 * r2 * r2], r * ratio(r))
         })
         .collect();

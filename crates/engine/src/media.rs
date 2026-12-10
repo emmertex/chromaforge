@@ -1271,17 +1271,16 @@ impl MediaCache {
         }
     }
 
-    /// The picture photo `p`'s per-photo analyses (the Subject, scene and depth models, the sky analysis) are made from
-    /// ([`SourceInfo::analysis`]): its preview-level decode, as the loupe's is (the same decode, shared while the loupe
-    /// holds it, `decode_share`), read only when an analysis has to be made. Every render of the photo then reads the
-    /// same masks, whatever its own source's size and whichever render asked first (issue #1938). `None` for a photo
-    /// that isn't a still from a file (a demo scene, a clip).
+    /// Picture photo `p`'s per-photo analyses (Subject, scene, depth models, sky) are made from
+    /// ([`SourceInfo::analysis`]): its preview-level decode, same as the loupe's (shared while the loupe holds it,
+    /// `decode_share`), read only when an analysis is needed. Every render then reads the same masks regardless of
+    /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
     pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
         let Source::File { path } = &p.source else { return None };
         if p.kind == MediaKind::Video {
             return None;
         }
-        // (the smart preview stands in when the original can't be read, as for the loupe's decode)
+        // (the smart preview stands in when the original is unreadable, as for the loupe's decode)
         #[cfg(not(target_arch = "wasm32"))]
         let fallback = self.smart_dir.as_ref().map(|dir| {
             let sharded = crate::smart::sharded_file_path(dir, p);
@@ -2608,8 +2607,8 @@ fn header_info(p: &Photo) -> SourceInfo {
 }
 
 impl crate::Session {
-    /// What a render of `p` is interpreted against: [`source_info`], the photo's generated patches, the catalog's
-    /// flat-field maps its settings use and the picture its per-photo analyses are made from ([`Media::analysis_source`]).
+    /// What a render of `p` is interpreted against: [`source_info`], generated patches, the catalog's flat-field maps
+    /// its settings use, and the analysis source picture ([`Media::analysis_source`]).
     pub fn job_info(&self, p: &Photo) -> SourceInfo {
         SourceInfo {
             generated: self.genfill_store(p),

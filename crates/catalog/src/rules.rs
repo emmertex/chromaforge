@@ -26,7 +26,9 @@ pub struct RuleSet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Rule {
-    Group { group: RuleSet },
+    Group {
+        group: RuleSet,
+    },
     Field {
         field: String,
         op: String,

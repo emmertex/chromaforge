@@ -138,7 +138,6 @@ impl EdgeFlags {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PanelId {
-
     Sources,
 
     Presets,
@@ -225,7 +224,6 @@ impl PanelId {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModuleLayout {
-
     pub shown: EdgeFlags,
 
     pub auto_show: EdgeFlags,
@@ -321,7 +319,6 @@ impl LightsOut {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IdentityPlate {
-
     pub text: String,
 
     pub mark: bool,
@@ -358,7 +355,6 @@ impl Default for IdentityPlate {
 }
 
 impl IdentityPlate {
-
     pub fn graphic(&self) -> Option<&str> {
         (!self.text_plate && !self.image.is_empty()).then_some(self.image.as_str())
     }
@@ -426,7 +422,7 @@ struct Develop;
 
 pub const LIBRARY_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Collections, PanelId::Versions, PanelId::Publish, PanelId::Local];
-/// Map's left column: the catalog's ways of choosing photos, in Library's order (no Navigator yet).
+/// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
 pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Folders, PanelId::Collections];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
@@ -451,7 +447,6 @@ pub const DEVELOP_KEYS: &[ModuleKey] = &[
     ("Alt+Shift+Q", "spot.cycleMode", "{}"),
     ("Home", "library.first", "{}"),
     ("End", "library.last", "{}"),
-
     ("Cmd+N", "version.create", "{}"),
     ("Cmd+Shift+N", "dialog.createPreset", "{}"),
     ("Cmd+Left", "library.previous", "{}"),
@@ -606,7 +601,6 @@ pub fn show_edit_for_section(app: &mut LccApp) -> bool {
     true
 }
 fn implied(module: ModuleId, view: ViewMode, right: RightPanel) -> ModuleId {
-
     let editing = right.is_edit_tool() || (right == RightPanel::None && module == ModuleId::Develop);
     if view == ViewMode::Reference || (view == ViewMode::Detail && editing) { ModuleId::Develop } else { ModuleId::Library }
 }
@@ -668,7 +662,6 @@ fn swap(app: &mut LccApp, to: ModuleId, full: bool) {
 }
 
 pub fn sync(app: &mut LccApp) {
-
     if let Some(key) = app.session.take_module_request()
         && let Some(to) = ModuleId::parse(&key)
         && to != app.ui.module
@@ -711,7 +704,6 @@ pub fn sync(app: &mut LccApp) {
 }
 
 pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
-
     app.leave_fullscreen_preview();
     if app.ui.module == to {
         return Ok(json!({"module": to}));
@@ -723,13 +715,11 @@ pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
         }
         let _ = crate::import_tab::switch(app, crate::import_tab::Tab::Library);
     } else if app.ui.import_develop && to != ModuleId::Library && !crate::import_tab::acts_in_place(to) {
-
         crate::import_tab::end_without_import(app);
     }
     match to {
         ModuleId::Develop => {
             if app.session.active().is_none() {
-
                 let first = app.session.visible().first().copied();
                 let Some(first) = first else { return Err("Develop needs a photo: the catalog is empty".into()) };
                 app.run("library.select", json!({"ids": [first.0]}))?;
@@ -757,7 +747,6 @@ pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
             app.ui.tool.clear();
         }
         _ => {
-
             if matches!(to, ModuleId::Export | ModuleId::Print)
                 && app.ui.module == ModuleId::Develop
                 && let Some(active) = app.session.active()
@@ -867,7 +856,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.filter", "Secondary Window Filter", None, ""),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
-
     ("slideshow.get", "Slideshow Settings", None, ""),
     ("slideshow.set", "Set Slideshow Settings", None, ""),
     ("slideshow.toggleGuides", "Show Guides", None, ""),
@@ -894,7 +882,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("slideshow.exportJpeg", "Export JPEG Slideshow…", None, "Slideshow"),
     ("slideshow.exportPdf", "Export PDF Slideshow…", None, "Slideshow"),
     ("slideshow.exportVideo", "Export Video Slideshow…", None, "Slideshow"),
-
     ("webui.export", "Export Web Gallery…", None, ""),
     ("webui.upload", "Upload Web Gallery", None, ""),
     ("webui.shareImmich", "Share Web Gallery via Immich", None, ""),
@@ -909,7 +896,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("webui.moveTemplate", "Move Web Template to Folder", None, ""),
     ("webui.templates", "Web Templates", None, ""),
     ("webui.guides", "Show Web Guides", None, "Web"),
-
     ("book.new", "New Book", None, ""),
     ("book.get", "Book Document", None, ""),
     ("book.preferences", "Book Preferences", None, ""),
@@ -1065,7 +1051,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(edges_json(app))
         }
         "panel.sides" => {
-
             let on = bool_param(p, "show").unwrap_or(!(edge_shown(app, Edge::Left) || edge_shown(app, Edge::Right)));
             set_edge(app, Edge::Left, on);
             set_edge(app, Edge::Right, on);
@@ -1187,7 +1172,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 app.ui.identity_plate = IdentityPlate { setup, ..IdentityPlate::default() };
             }
             if let Some(t) = p.get("text").and_then(Value::as_str) {
-
                 app.ui.identity_plate.text = t.chars().take(80).collect();
             }
             if let Some(m) = bool_param(p, "mark") {
@@ -1227,7 +1211,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 if path.is_empty() {
                     app.ui.identity_plate.image.clear();
                 } else {
-
                     crate::plate::load(path)?;
                     app.ui.identity_plate.image = path.to_string();
                     app.ui.identity_plate.text_plate = false;

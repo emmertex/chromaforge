@@ -46,7 +46,6 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     if !drop.photos.is_empty() && waiting {
         out.push(crate::i18n::tr("The photos are imported once a catalog is open").to_string());
     } else if !drop.photos.is_empty() && app.lightroom.is_some() && !cfg!(target_arch = "wasm32") {
-
         out.push(crate::i18n::tr("Finish the catalog import before adding photos").to_string());
     } else if !drop.photos.is_empty() && crate::import::running(app) && !cfg!(target_arch = "wasm32") {
         out.push(crate::i18n::tr("An import is running. Drop photos when it has finished").to_string());

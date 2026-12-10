@@ -1,5 +1,5 @@
 //! A failed save is an error, not a silent success: a command whose journal append fails returns
-//! [`EngineError::NotSaved`], its change stays applied and queued, and the next save writes it.
+//! [`EngineError::NotSaved`]; its change stays applied and queued, and the next save writes it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,8 +96,7 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
     assert!(!s.undo.is_empty());
     assert_eq!(s.unsaved().map(|u| u.0), Some(1));
-    // queries and commands that change nothing are unaffected (they retry the queue, but report
-    // their own result)
+    // queries and commands that change nothing are unaffected (they retry the queue but report their own result)
     let info = s.execute("library.info", &json!({})).unwrap();
     assert_eq!(info["unsavedOps"], 1, "{info}");
     assert!(info["unsavedError"].as_str().unwrap().contains("disk full"), "{info}");
@@ -158,8 +157,8 @@ fn failed_snapshot_does_not_fail_the_command() {
     assert_eq!(open(&store, false).catalog.albums().count(), 2);
 }
 
-/// Issue #101: quitting while the log can't be appended to still saves the queued changes in the
-/// closing snapshot (a fresh file), and reports success; they are not appended again later.
+/// Issue #101: quitting while the log can't be appended still saves the queued changes in the closing snapshot (fresh
+/// file) and reports success; they are not appended again later.
 #[test]
 fn close_saves_queued_changes_in_the_snapshot_when_appends_fail() {
     let store = Flaky { appends_only: true, ..Default::default() };
@@ -186,8 +185,7 @@ fn close_saves_queued_changes_in_the_snapshot_when_appends_fail() {
     assert_eq!(open(&store, true).catalog.to_snapshot(), expect);
 }
 
-/// When neither the log nor the snapshot can be written, closing fails with `NotSaved` and the
-/// changes stay queued (a later retry can still save them).
+/// With neither log nor snapshot writable, closing fails with `NotSaved`; changes stay queued (a later retry can save).
 #[test]
 fn close_fails_when_nothing_can_be_saved() {
     let store = Flaky::default();
@@ -202,8 +200,8 @@ fn close_fails_when_nothing_can_be_saved() {
     assert_eq!(s.unsaved(), None);
 }
 
-/// Issue #2266: a presets.json that can't be written isn't only logged: the preset counts as
-/// unsaved (the top bar warns, the web backup refuses) until a later save writes it.
+/// Issue #2266: an unwritable presets.json is not only logged: the preset counts as unsaved (top bar warns, web backup
+/// refuses) until a later save writes it.
 #[test]
 fn a_preset_that_cannot_be_written_counts_as_unsaved_until_it_is() {
     let files = Flaky::default();
@@ -227,9 +225,8 @@ fn a_preset_that_cannot_be_written_counts_as_unsaved_until_it_is() {
     assert!(String::from_utf8_lossy(&stored(&files)).contains("Mine"));
 }
 
-/// A store whose log is written "by a thread of its own", as natively: an append is handed over at once, and a
-/// failed write shows up later in [`Store::log_progress`]. Its log write and the log reset after a snapshot can be
-/// made to fail.
+/// A store whose log is written "by a thread of its own" as natively: an append is handed over at once, a failed write
+/// shows later in [`Store::log_progress`]. Log writes and the post-snapshot log reset can be made to fail.
 #[derive(Clone, Default)]
 struct ThreadedLog {
     files: MemStore,
@@ -307,10 +304,9 @@ fn open_threaded(store: &ThreadedLog, seed: bool) -> (Session, lcc_catalog::Load
     (s, report)
 }
 
-/// A log write fails, the snapshot that saves what it lost is durable, then resetting the log after it fails (a
-/// stalled share). The snapshot holds the queued change: the command succeeds and the change is never appended
-/// again. (It used to be appended under a new number, and the next open replayed it a second time: a duplicate
-/// History step, or a duplicate added photo counted only as a failure.)
+/// A log write fails, the snapshot saving what it lost is durable, then the post-snapshot log reset fails (stalled
+/// share): the command succeeds and the change is never appended again (it used to be appended under a new number and
+/// replayed twice on open: duplicate History step, or a duplicate added photo counted as a failure).
 #[test]
 fn a_change_a_durable_snapshot_saved_is_not_appended_again_when_the_log_reset_fails() {
     let store = ThreadedLog::default();
@@ -356,17 +352,17 @@ fn stored_presets(f: &Flaky) -> String {
     String::from_utf8_lossy(&f.files.files.lock().unwrap().get("presets.json").cloned().unwrap_or_default()).into_owned()
 }
 
-/// Issue #2266 for the desktop app, whose presets.json is written on the saver's thread: handing the save over is not
-/// saving. A write that fails there keeps the presets unsaved (the top bar warns, a backup refuses), also while the
-/// retry is under way, until the saver reports a write that landed.
+/// Issue #2266 for the desktop app (presets.json written on the saver's thread): handing over the save is not saving.
+/// A failed write keeps the presets unsaved (top bar warns, backup refuses), also during the retry, until the saver
+/// reports a write that landed.
 #[test]
 fn a_background_presets_save_that_fails_keeps_the_presets_unsaved_until_a_write_lands() {
     let (mut s, files) = background_session();
     assert!(s.unsaved().is_none());
     files.set_failing(true);
     s.execute("preset.create", &json!({"name": "Mine"})).unwrap();
-    // the hand-off is not a save: nothing says saved before the saver has answered, and a failure that arrives
-    // later is seen by the frame loop without another command
+    // the hand-off is not a save: nothing says saved before the saver answers; a later failure is seen by the frame
+    // loop without another command
     s.flush_presets();
     s.persist_if_dirty();
     let (n, why) = s.unsaved().expect("the failed background save is unsaved");
@@ -389,9 +385,8 @@ fn a_background_presets_save_that_fails_keeps_the_presets_unsaved_until_a_write_
     assert!(s.unsaved().is_none(), "written once the disk works again");
 }
 
-/// Closing the library while the presets save is still running past the wait: the newest presets may not be on disk,
-/// so closing says so (an error, and the presets count as unsaved) instead of only logging it; no second write of
-/// the same file is started meanwhile.
+/// Closing while the presets save still runs past the wait: the newest presets may not be on disk, so closing says so
+/// (error, presets count as unsaved) instead of only logging; no second write of the same file starts meanwhile.
 #[test]
 fn closing_while_the_presets_save_is_still_running_says_so() {
     let (mut s, files) = background_session();
@@ -427,8 +422,8 @@ fn closing_after_a_failed_background_presets_save_writes_them_in_the_close() {
     assert!(s.unsaved().is_none());
 }
 
-/// A library's prefs.json with a `cropAspects` that isn't an object (a hand-edited or newer file) still opens: that list
-/// is the default and every other preference is read, the file is not set aside as damaged.
+/// A prefs.json whose `cropAspects` isn't an object (hand-edited or newer file) still opens: that list is the default,
+/// every other preference is read, the file is not set aside as damaged.
 #[test]
 fn a_crop_aspects_value_of_the_wrong_kind_does_not_discard_the_other_preferences() {
     for bad in [json!(5), json!("wide"), json!([1, 2]), json!(null), json!({"custom": 3, "hidden": "all"})] {
@@ -480,8 +475,8 @@ fn open_with(prefs: Option<serde_json::Value>, presets: Option<serde_json::Value
     s
 }
 
-/// The camera-body map and the hidden-profile list are cut at 10 000 entries: at the limit nothing is said, one past
-/// it says so (and keeps the first 10 000).
+/// Camera-body map and hidden-profile list are cut at 10 000 entries: at the limit nothing is said, one past says so
+/// (keeps the first 10 000).
 #[test]
 fn the_profile_lists_are_cut_past_exactly_ten_thousand_and_only_then_reported() {
     let ids = |n: usize| (0..n).map(|i| format!("lut:{i}")).collect::<Vec<_>>();
@@ -512,8 +507,8 @@ fn profile_edits_cut_on_load_are_reported() {
     assert!(s.take_library_warnings().is_empty(), "nothing cut: nothing said");
 }
 
-/// Curve presets and crop aspects the load leaves out are said (library warnings), not only logged: the next save writes
-/// the lists without them.
+/// Curve presets and crop aspects the load leaves out are said (library warnings), not only logged; the next save
+/// writes the lists without them.
 #[test]
 fn curve_presets_and_crop_aspects_left_out_on_load_are_reported() {
     let long: Vec<[f64; 2]> = (0..300).map(|i| [f64::from(i) / 300.0, 0.5]).collect();
@@ -536,9 +531,9 @@ fn curve_presets_and_crop_aspects_left_out_on_load_are_reported() {
     assert!(s.take_library_warnings().is_empty());
 }
 
-/// PINNED current behaviour (design question open: per-entry tolerance for prefs.json's typed lists): one curve preset
-/// of the wrong type fails the whole prefs.json. It is set aside as `.corrupt-*`, said, and every preference is the
-/// default this session, unlike `cropAspects`, which never costs the file.
+/// PINNED current behaviour (design question open: per-entry tolerance for prefs.json's typed lists): one wrong-typed
+/// curve preset fails the whole prefs.json: set aside as `.corrupt-*`, said, every preference default this session
+/// (unlike `cropAspects`, which never costs the file).
 #[test]
 fn a_curve_preset_of_the_wrong_type_sets_the_whole_prefs_file_aside() {
     for bad in [json!([{"name": 5}]), json!([{"name": "x", "master": "s"}]), json!({}), json!([7])] {
@@ -577,8 +572,8 @@ fn naming_presets_and_user_presets_left_out_on_load_are_reported() {
     assert!(text.contains("Marked built-in"), "the next save writes it");
 }
 
-/// A malformed `previews` value in catalog-settings.json is said, and the preview settings are the others'.
-/// (Only for libraries on disk: this runs the on-disk open.)
+/// A malformed `previews` value in catalog-settings.json is said; preview settings are the others'. On-disk libraries
+/// only (runs the on-disk open).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_malformed_previews_setting_in_the_catalog_settings_is_reported() {
@@ -601,9 +596,9 @@ fn a_malformed_previews_setting_in_the_catalog_settings_is_reported() {
     assert!(w.iter().any(|m| m.contains("preview settings")), "{w:?}");
 }
 
-/// The inline write of presets.json (a session that does not save in the background, or a store that cannot) tells
-/// the saver what the file holds now: bytes it cached from an earlier write must not be taken for the file's content.
-/// Without that, the next background save of those older bytes is "unchanged" and never written.
+/// An inline write of presets.json (no background saving, or a store that cannot) tells the saver what the file holds
+/// now: bytes cached from an earlier write must not be taken for the file's content, else the next background save of
+/// those older bytes is "unchanged" and never written.
 #[test]
 fn an_inline_presets_write_makes_the_saver_forget_what_it_cached() {
     let (mut s, files) = background_session();
@@ -624,8 +619,8 @@ fn an_inline_presets_write_makes_the_saver_forget_what_it_cached() {
     assert!(on_disk.contains(&a) && !on_disk.contains("\"B\""), "the file still holds the inline write: {on_disk}");
 }
 
-/// Closing the library tells the saver (which outlives it) to forget what it cached, so a library opened next in the
-/// same session compares its first save with its own file, not with the closed library's.
+/// Closing the library tells the saver (which outlives it) to forget its cache, so the next library in the session
+/// compares its first save with its own file.
 #[test]
 fn closing_the_library_makes_the_saver_forget_what_it_cached() {
     let (mut s, _files) = background_session();
@@ -654,9 +649,9 @@ fn user_names(s: &Session) -> Vec<String> {
     s.presets.iter().filter(|p| !p.builtin).map(|p| format!("{}={}", p.id, p.name)).collect()
 }
 
-/// In a library's own store (the session has no app store), switching libraries in one session shows the new library's
-/// user presets only: the old library's are not carried over, and the next save of the new presets.json does not write
-/// them into it. (The settings panel switches libraries on the same session.)
+/// In a library's own store (session has no app store), switching libraries shows only the new library's user presets:
+/// the old library's are not carried over nor written into the new presets.json on the next save. (The settings panel
+/// switches libraries on the same session.)
 #[test]
 fn a_library_switch_shows_only_the_new_librarys_own_presets() {
     let preset = |id: &str, name: &str| json!({"id": id, "name": name, "group": "G", "settings": {}});

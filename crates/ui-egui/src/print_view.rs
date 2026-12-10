@@ -33,7 +33,6 @@ pub struct Drag {
 
 #[derive(Clone, Debug, Default)]
 pub struct PrintUi {
-
     pub page: usize,
 
     pub selected: Option<u32>,
@@ -517,7 +516,6 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
             }
         }
     } else if let Some(v) = check(ui, "printCropMarks", "Cut Guides", st.page.crop_marks) {
-
         patch(app, &ctx, json!({"page": {"cropMarks": v}}));
     }
 
@@ -910,7 +908,6 @@ fn paint_cell(
     }
     let clip = painter.with_clip_rect(avail.intersect(painter.clip_rect()));
     let tex = photo.and_then(|id| {
-
         if app.renderer.thumb(id).is_none() {
             let px = (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize;
             crate::panels::grid::request_thumb(app, id, px, 10);
@@ -934,7 +931,6 @@ fn paint_cell(
             clip.add(egui::Shape::mesh(mesh));
         }
         None => {
-
             clip.rect_filled(shown, 0.0, if photo.is_some() { Color32::from_gray(52) } else { Color32::from_gray(200) });
         }
     }

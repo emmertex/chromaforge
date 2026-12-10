@@ -8,7 +8,6 @@ use crate::theme::Tokens;
 pub const COMMANDS: &[UiCommand] = &[("app.openHelp", "Open Help Topic", None, "")];
 
 pub const TOPICS: &[(&str, &str)] = &[
-
     ("gettingStarted", "start/getting-started"),
     ("tourImport", "library/import"),
     ("tourLibrary", "library/browse"),
@@ -16,14 +15,12 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("tourAi", "ai"),
     ("tourOutput", "output/book"),
     ("tourExport", "output/export"),
-
     ("layout", "reference/settings#layout-and-settings-categories"),
     ("gradingMode", "develop/colour#two-grading-modes"),
     ("catalog", "reference/settings#catalog"),
     ("startup", "reference/settings#startup-and-updates"),
     ("culling", "reference/settings#culling-and-dialogs"),
     ("externalEditing", "reference/settings#external-editing"),
-
     ("importWindow", "library/import#browse-without-importing"),
     ("rawDefaults", "reference/settings#raw-defaults"),
     ("rawDecoder", "reference/settings#raw-decoder"),
@@ -33,41 +30,30 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("folderPolling", "reference/settings#folder-polling-and-drag-and-drop"),
     ("autoImport", "reference/settings#auto-import"),
     ("lensProfiles", "develop/lens#where-profiles-come-from"),
-
     ("folders", "reference/settings#folders"),
-
     ("rendering", "platforms/performance#rendering"),
     ("exports", "reference/settings#exports"),
     ("thumbnailCache", "reference/settings#thumbnail-cache-and-local-folders"),
     ("backgroundPrep", "reference/settings#background-preparation"),
     ("smartPreviews", "reference/settings#smart-previews"),
-
     ("display", "reference/settings#display"),
-
     ("appearance", "reference/settings#appearance"),
     ("gridAndFilmstrip", "reference/settings#filmstrip-grid-keywords-and-presets"),
     ("detailView", "reference/settings#detail-view-and-eye-focus-strip"),
     ("changeOverlay", "reference/settings#image-and-library-edits"),
     ("notifications", "reference/settings#messages"),
-
     ("slideshow", "reference/settings#slideshow"),
-
     ("faces", "ai/faces"),
     ("faceScan", "reference/settings#face-scan"),
-
     ("profiles", "reference/settings#profiles"),
-
     ("toolProfiles", "reference/settings#tool-profiles"),
-
     ("denoise", "reference/settings#ai-denoise"),
     ("denoiseModels", "ai/denoise#optional-models"),
-
     ("aiModels", "reference/settings#ai-models"),
     ("sam3", "ai/models#installing-sam-3"),
     ("semanticSearch", "reference/settings#semantic-search"),
     ("autoOrient", "ai/orientation"),
     ("genfill", "reference/settings#generative-fill"),
-
     ("shortcuts", "reference/settings#shortcuts"),
     ("controls", "reference/settings#controls"),
     ("connections", "sync/immich#connect"),
@@ -180,7 +166,6 @@ mod tests {
         let mut rest = heading;
         while let Some(c) = rest.chars().next() {
             if c == ']' && rest.starts_with("](") {
-
                 rest = rest.find(')').and_then(|i| rest.get(i + 1..)).unwrap_or("");
                 continue;
             }

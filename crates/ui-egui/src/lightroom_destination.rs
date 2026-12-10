@@ -7,7 +7,6 @@ use crate::state::{Dialog, LightroomImport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
-
     Open,
 
     New,
@@ -15,7 +14,6 @@ pub enum Destination {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
-
     pub into: Option<Destination>,
 
     pub name: Option<String>,
@@ -24,7 +22,6 @@ pub struct Request {
 }
 
 impl Request {
-
     pub fn parse(p: &Value) -> Result<Request, String> {
         let into = match p.get("into") {
             None | Some(Value::Null) => None,
@@ -43,7 +40,6 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
-
     Merge,
 
     NewLibrary,
@@ -92,7 +88,6 @@ fn busy(app: &LccApp) -> Result<(), String> {
 }
 
 pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
-
     if cfg!(target_arch = "wasm32") {
         return app.run("library.importLightroom", json!({"path": path}));
     }
@@ -212,7 +207,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let r = ui.radio_value(new_library, true, tr("Create a new catalog"));
     crate::widgets::register(ui.ctx(), "radio:lightroomDestination-new", r.rect);
     ui.add_enabled_ui(*new_library, |ui| {
-
         let font = egui::TextStyle::Body.resolve(ui.style());
         let caption_w = [tr("Catalog name"), tr("Location")]
             .iter()
@@ -278,7 +272,6 @@ mod tests {
         for setting in [Ask, AlwaysMerge] {
             for on_disk in [true, false] {
                 for photos in [0, 5] {
-
                     assert_eq!(decide(setting, on_disk, photos, Some(Open)), Plan::Merge);
                     assert_eq!(decide(setting, on_disk, photos, Some(New)), Plan::NewLibrary);
                 }

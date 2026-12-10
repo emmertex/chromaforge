@@ -54,7 +54,6 @@ fn masking_tile_labels_fit_without_eliding_at_supported_panel_widths() {
     }
     for locale in [Locale::En, Locale::De, Locale::PtBr] {
         for width in [250.0, 270.0, 330.0, 520.0] {
-
             for &scale in if width == 250.0 { &[1.0_f32, 2.0][..] } else { &[1.0_f32][..] } {
                 let (texts, widgets) = panel(width, scale, locale, false);
                 for (kind, label) in [("background", "Background"), ("luminanceRange", "Luminance"), ("prompt", "Describe")] {

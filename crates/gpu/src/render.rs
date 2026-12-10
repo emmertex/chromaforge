@@ -404,8 +404,8 @@ pub(crate) fn rgb_words(img: &Rgb32f) -> &[f32] {
 const CHUNK: usize = 16;
 
 /// One box pass of radius `r` (clamped edges) over a `w × h` image of `nc` interleaved channels,
-/// `src → dst`: horizontal or vertical. `own_sums`: a vertical pass sums every pixel's own window
-/// (see [`gaussian_own_sums`]).
+/// `src → dst`: horizontal or vertical. `own_sums`: a vertical pass sums every pixel's own window (see
+/// [`gaussian_own_sums`]).
 fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize, own_sums: bool) {
     let mut plan = box_plan(horizontal, r);
     if own_sums && !horizontal {
@@ -455,10 +455,10 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     gaussian_with(cx, src, w, h, nc, sigma, false)
 }
 
-/// [`gaussian`] whose pixels each sum their own window, in both directions, for a small `sigma` (a few
-/// reads a pixel). A running sum slid down runs of rows counted from the buffer's top rounds its last bits
-/// by where the run began, so a band of an image cut at another row came out slightly different
-/// (issue #1938). Summed per pixel, every band gives the whole image's bits.
+/// [`gaussian`] whose pixels each sum their own window, in both directions, for a small `sigma` (a few reads a pixel).
+/// A running sum slid down runs of rows counted from the buffer's top rounds its last bits by where the run began, so
+/// a band cut at another row came out slightly different (issue #1938). Summed per pixel, every band gives the whole
+/// image's bits.
 fn gaussian_own_sums(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
     gaussian_with(cx, src, w, h, nc, sigma, true)
 }
@@ -1782,9 +1782,9 @@ fn capped_band_rows(planned: usize, capped: usize, halo: usize) -> usize {
     planned.min(capped.max(2 * halo + 64))
 }
 
-/// Rows per band of an export's render: the `planned` ones, but never under the narrowest band that holds its halo
-/// (`limit`: the most the device's largest buffer takes). With little memory free an export stays on the card: a
-/// band's size changes only the time it takes, while the processor rounds the last bits its own way (issue #1938).
+/// Rows per band of an export's render: the `planned` ones, but never under the narrowest band holding its halo
+/// (`limit`: most the device's largest buffer takes). With little memory free an export stays on the card: band size
+/// changes only the time, while the processor rounds the last bits its own way (issue #1938).
 fn export_band_rows(planned: usize, halo: usize, limit: usize) -> usize {
     planned.max((2 * halo + 64).min(limit))
 }

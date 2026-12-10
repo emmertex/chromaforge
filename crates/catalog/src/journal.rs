@@ -1001,8 +1001,8 @@ impl Journal {
         if !self.log_is_empty()
             && let Err(e) = self.store.write_atomic(LOG, b"")
         {
-            // Emptied, but its folder entry may not survive a power cut: then the old log, whose records
-            // are all `<= seq`, comes back and is skipped on load. So the reset still counts; say so.
+            // emptied, but the folder entry may not survive a power cut: the old log (records all `<= seq`) returns and
+            // is skipped on load, so the reset still counts; say so
             if !crate::store::published_not_durable(&e) {
                 return Err(io(e));
             }
@@ -1171,9 +1171,9 @@ impl Journal {
         self.snapshot_seq = p.seq;
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
             if crate::store::published_not_durable(&e) {
-                // The trimmed log is in place but its folder entry may not survive a power cut, and it holds
-                // records (a failed write's) that the old log does not: they stay unacknowledged, so the
-                // counters describe the file as it is now and the error is still reported.
+                // trimmed log is in place but its folder entry may not survive a power cut; it holds records (a failed
+                // write's) the old log lacks, which stay unacknowledged: counters describe the file as now, error
+                // still reported
                 self.log_records = p.tail_records;
                 self.log_bytes = p.tail.len() as u64;
                 self.retry_at_records = self.log_records + self.policy.max_records;
@@ -1420,8 +1420,8 @@ mod tests_not_durable {
         dir
     }
 
-    /// A reset of the log whose folder cannot be synced still counts: the snapshot holds every record, and the old
-    /// log that a power cut could bring back is skipped on load. The journal's counters then describe an empty log.
+    /// A log reset whose folder can't be synced still counts: the snapshot holds every record and the old log a power
+    /// cut could restore is skipped on load; counters then describe an empty log.
     #[test]
     fn a_log_reset_whose_folder_cannot_be_synced_still_resets_the_journal() {
         let dir = temp_dir("reset");

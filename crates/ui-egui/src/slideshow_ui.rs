@@ -18,7 +18,6 @@ use crate::widgets::register;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UsePhotos {
-
     #[default]
     All,
     Selected,
@@ -281,7 +280,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     match id {
         "slideshow.get" => Ok(state_json(app)),
         "slideshow.set" => {
-
             if let Some(u) = p.get("usePhotos") {
                 app.ui.slides.use_photos = serde_json::from_value(u.clone()).map_err(|_| "usePhotos: all|selected|flagged")?;
             }
@@ -318,7 +316,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let given = crate::template_browser::folder_param(&app.ui.slides.template_folders, p)?;
             let list = &mut app.ui.slides.templates;
             match list.iter_mut().find(|t| t.name == name) {
-
                 Some(t) => {
                     t.settings = settings;
                     if let Some(f) = given {
@@ -350,7 +347,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(state_json(app))
         }
         "slideshow.saveSlideshow" => {
-
             let name = name_param(p)?;
             let ids: Vec<u64> = photos(app).into_iter().map(|i| i.0).collect();
             if ids.is_empty() {
@@ -571,7 +567,6 @@ fn anchored_text(p: &egui::Painter, area: Rect, a: Anchor, inset: f32, text: &st
 }
 
 fn star_shape(c: Pos2, r: f32, col: Color32) -> Vec<egui::Shape> {
-
     let pt = |i: usize, rr: f32| {
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
         pos2(c.x + rr * a.cos(), c.y + rr * a.sin())
@@ -624,7 +619,6 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
     if b.image_opacity > 0.0
         && let Some(bg) = backdrop_texture(ui.ctx(), &b.image)
     {
-
         let [bw, bh] = bg.size().map(|v| v.max(1) as f32);
         let k = (slide.width() / bw).max(slide.height() / bh).max(1e-6);
         let (u, v) = ((slide.width() / k / bw).min(1.0), (slide.height() / k / bh).min(1.0));

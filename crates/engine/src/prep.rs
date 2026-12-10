@@ -933,8 +933,8 @@ impl Session {
     /// Whether the photos changed off screen are to be rendered again now: there are some, no edit
     /// is in progress and nothing changed for a moment.
     fn resync_due(&self) -> bool {
-        // (not while Smooth Skin / teeth analyses are still being stored: each one changes its photo, so the build that
-        // is running would be stopped and started again for every photo, and never get on. One pass after the last)
+        // (not while Smooth Skin / teeth analyses are still being stored: each changes its photo, so the running build
+        // would restart for every photo and never get on; one pass after the last)
         !self.prep.changed.is_empty()
             && self.interaction.is_none()
             && !self.segmenter.analyses_in_flight()

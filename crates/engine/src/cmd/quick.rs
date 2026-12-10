@@ -1,7 +1,6 @@
-//! Quick Develop (Library): settings applied to every selected photo at once, each from its own
-//! state, as one undo step. Relative steps are `develop.quickAdjust`; this adds the absolute
-//! choices of the panel (treatment, white balance, crop ratio, auto tone) by running the
-//! single-photo command on each target in turn.
+//! Quick Develop (Library): settings applied to every selected photo at once, each from its own state, as one undo
+//! step. Relative steps are `develop.quickAdjust`; this adds the panel's absolute choices (treatment, white balance,
+//! crop ratio, auto tone) by running the single-photo command on each target in turn.
 
 use lcc_catalog::PhotoId;
 use lcc_develop::WbMode;
@@ -10,12 +9,12 @@ use serde_json::{Value, json};
 use super::{CommandSpec, bad, cmd, has_selection};
 use crate::{Result, Selection, Session};
 
-/// Most photos one call acts on: a scripted call with a huge id list must not run for minutes.
+/// Most photos per call (a scripted call with a huge id list must not run for minutes).
 const MAX_PHOTOS: usize = 100_000;
-/// Errors listed in a result; the rest are only counted (`failed`, `truncated`).
+/// Errors listed in a result; the rest only counted (`failed`, `truncated`).
 const MAX_ERRORS: usize = 5;
 
-/// What a call did, per photo: counted, with the first few errors listed.
+/// Per-photo result of a call: counts plus the first few errors.
 #[derive(Default)]
 struct Outcome {
     changed: usize,
@@ -31,22 +30,20 @@ impl Outcome {
         }
     }
 
-    /// `changed + failed` is the number of photos asked for; `truncated`: `errors` lists only
-    /// the first of the `failed` ones.
+    /// `changed + failed` = photos asked for; `truncated`: `errors` lists only the first `failed` ones.
     fn into_json(self) -> Value {
         json!({"changed": self.changed, "failed": self.failed, "errors": self.errors, "truncated": self.failed > self.errors.len()})
     }
 }
 
-/// Run `command` with `params` on each of `ids` alone (selected and active, so Auto Sync does not
-/// spread it to the rest of the selection), then fold the undo steps into one labelled `label`.
-/// The selection is put back afterwards (without photos the run deleted); a photo that the command
-/// refuses is skipped and reported in `out`, which already holds the photos that were not there to begin with.
+/// Run `command` with `params` on each of `ids` alone (selected and active, so Auto Sync doesn't spread it), then
+/// fold the undo steps into one step `label`. Selection restored afterwards (minus photos the run deleted); a photo
+/// the command refuses is skipped and reported in `out` (which already holds photos missing from the start).
 fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, label: &str, mut out: Outcome) -> Result<Value> {
     let saved = s.selection.clone();
     let (saved_mask, saved_spot) = (s.active_mask, s.active_spot);
     let mark = s.undo_mark();
-    // the history is not cut while the run's steps are still to be folded (it is full in a long session)
+    // history must not be cut before the run's steps are folded (full in a long session)
     let hold = s.hold_undo();
     for id in ids {
         s.selection = Selection::single(*id);
@@ -55,7 +52,7 @@ fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, lab
             Err(e) => out.fail(*id, e),
         }
     }
-    // as it was, minus the photos the run took out of the library (the session's own rule for that)
+    // as before, minus photos the run removed from the library (session's own rule)
     s.selection = saved;
     s.active_mask = saved_mask;
     s.active_spot = saved_spot;
@@ -67,7 +64,7 @@ fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, lab
     Ok(out.into_json())
 }
 
-/// `ids` split into the photos that are in the library and an [`Outcome`] that already lists the others as failed.
+/// `ids` split into library photos and an [`Outcome`] already listing the others as failed.
 fn split_missing(s: &Session, ids: Vec<PhotoId>) -> (Vec<PhotoId>, Outcome) {
     let mut out = Outcome::default();
     let mut there = Vec::with_capacity(ids.len());
@@ -81,7 +78,7 @@ fn split_missing(s: &Session, ids: Vec<PhotoId>) -> (Vec<PhotoId>, Outcome) {
     (there, out)
 }
 
-/// The one choice of a call.
+/// The single choice of a call.
 enum Choice {
     Treatment(bool),
     Wb(WbMode),
@@ -90,7 +87,7 @@ enum Choice {
     Preset(String),
 }
 
-/// The white balance presets Quick Develop offers: every mode but `custom`, by the name the commands take.
+/// WB presets offered: every mode but `custom`, by command name.
 fn wb_presets() -> String {
     let names: Vec<String> = WbMode::ALL
         .iter()
@@ -101,9 +98,8 @@ fn wb_presets() -> String {
     names.join(", ")
 }
 
-/// The choice `p` makes: exactly one of `treatment`, `wb`, `aspect`, `autoTone: true`, `preset`
-/// (`autoTone: false` and null keys are choices not made); a key of the wrong type, two choices
-/// at once or none is an error before anything is done.
+/// The choice `p` makes: exactly one of `treatment`, `wb`, `aspect`, `autoTone: true`, `preset` (`autoTone: false`
+/// and null keys are not choices); wrong-typed key, two choices or none is an error before anything runs.
 fn choice(p: &Value, c: &str) -> Result<Choice> {
     const KEYS: &str = "treatment, wb, aspect, autoTone, preset";
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
@@ -118,7 +114,7 @@ fn choice(p: &Value, c: &str) -> Result<Choice> {
         found.push(("treatment", Choice::Treatment(bw)));
     }
     if let Some(v) = given("wb") {
-        // the mode names are `WbMode`'s own (what `develop.wb` reads), not a list typed here
+        // names are `WbMode`'s own (what `develop.wb` reads), not a duplicated list
         let m: WbMode =
             serde_json::from_value(Value::String(text("wb", v)?)).map_err(|_| bad(c, format!("`wb` must be one of: {}", wb_presets())))?;
         if m == WbMode::Custom {
@@ -146,12 +142,12 @@ fn choice(p: &Value, c: &str) -> Result<Choice> {
     found.pop().map(|(_, choice)| choice).ok_or_else(|| bad(c, format!("give one of {KEYS}")))
 }
 
-/// A preset on `ids`: one batch, one undo step. The photos that are not there are reported;
-/// `skipped` names the masks the build could not compute and left out of the preset.
+/// A preset on `ids`: one batch, one undo step. Missing photos reported; `skipped` names masks the build could not
+/// compute and left out.
 fn apply_preset(s: &mut Session, ids: &[PhotoId], preset: &str, mut out: Outcome) -> Result<Value> {
     let there: Vec<u64> = ids.iter().map(|id| id.0).collect();
     let mut skipped = Value::Array(Vec::new());
-    // (nothing to apply it to: no call, so no empty undo step)
+    // (nothing to apply to: no call, no empty undo step)
     if !there.is_empty() {
         let r = s.execute("preset.apply", &json!({"id": preset, "ids": there}))?;
         skipped = r.get("skipped").cloned().unwrap_or(skipped);
@@ -182,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let choice = choice(p, c)?;
             let mut seen = std::collections::HashSet::new();
             ids.retain(|id| seen.insert(*id));
-            // the photos that are not there are told apart once, whichever choice is made
+            // missing photos are separated once, whichever choice
             let (ids, out) = split_missing(s, ids);
             match choice {
                 Choice::Treatment(bw) => for_each(s, &ids, "develop.treatment", &json!({"bw": bw}), "Quick Develop: Treatment", out),
@@ -222,8 +218,8 @@ mod tests {
         assert_eq!(s.undo.len(), crate::UNDO_STEPS);
     }
 
-    /// With the history at its cap every commit trims one, so the length no longer shows how many
-    /// steps a run added: several photos are still one step, and one Undo takes all of it back.
+    /// At the history cap every commit trims one, so length no longer shows steps added: several photos still make one
+    /// step; one Undo reverts all.
     #[test]
     fn several_photos_are_one_undo_step_when_the_history_is_full() {
         let (mut s, ids) = demo_with(3);
@@ -239,8 +235,8 @@ mod tests {
         assert!(ids.iter().all(|i| !bw(&s, *i)), "one Undo takes it all back");
     }
 
-    /// Each photo is done alone: Auto Sync with several selected must not spread each photo's change to the rest
-    /// (the History of each photo grows as it does with Auto Sync off).
+    /// Each photo is done alone: Auto Sync must not spread a photo's change to the rest selected (each History grows as
+    /// with Auto Sync off).
     #[test]
     fn auto_sync_does_not_spread_a_quick_develop_choice() {
         let grown = |auto_sync: bool| {
@@ -257,7 +253,7 @@ mod tests {
         assert_eq!(on, off, "Auto Sync adds no History entries");
     }
 
-    /// An explicit `ids` acts on those photos only, whatever else is selected (Auto Sync on).
+    /// Explicit `ids` act on those photos only, whatever else is selected (Auto Sync on).
     #[test]
     fn explicit_ids_act_on_those_photos_only_with_auto_sync_on() {
         let (mut s, ids) = demo_with(3);
@@ -267,7 +263,7 @@ mod tests {
         assert!(!bw(&s, ids[1]) && !bw(&s, ids[2]), "the rest of the selection is not edited");
     }
 
-    /// A photo that is not in the library is reported, not run; the others are done.
+    /// A photo not in the library is reported, not run; the others are done.
     #[test]
     fn a_missing_photo_is_reported_and_the_rest_are_done() {
         let (mut s, ids) = demo_with(2);
@@ -279,7 +275,7 @@ mod tests {
         assert_eq!(s.selection.ids, ids, "the selection is as it was");
     }
 
-    /// 4 / 5 / 6 failures: the list holds five, the count says how many, `truncated` says the list is cut.
+    /// 4 / 5 / 6 failures: list holds five, count gives the total, `truncated` flags the cut.
     #[test]
     fn errors_are_listed_up_to_five_and_counted_past_that() {
         let (mut s, ids) = demo_with(1);
@@ -307,7 +303,7 @@ mod tests {
         assert!(e.contains("too many photos"), "{e}");
     }
 
-    /// Ambiguous input is an error, not a silent pick of the first of several.
+    /// Ambiguous input is an error, not a silent first pick.
     #[test]
     fn ambiguous_or_mistyped_choices_are_errors_and_change_nothing() {
         let (mut s, ids) = demo_with(2);
@@ -324,13 +320,13 @@ mod tests {
             json!({"autoTone": false}),
             json!({"treatment": null}),
             json!({"ids": []}),
-            // a value of the right type that is not one of the words
+            // right type, not a known word
             json!({"treatment": "sepia"}),
             json!({"wb": "custom"}),
             json!({"wb": "Daylight"}),
             json!({"wb": "nonsense"}),
             json!({"wb": ""}),
-            // `ids` that are not photo ids are never read as "the selection"
+            // non-photo `ids` are never read as "the selection"
             json!({"treatment": "bw", "ids": "x"}),
             json!({"treatment": "bw", "ids": [1.5]}),
             json!({"treatment": "bw", "ids": [-1]}),
@@ -343,13 +339,13 @@ mod tests {
         }
         assert_eq!(s.undo.len(), undo, "nothing was done");
         assert!(!bw(&s, ids[0]));
-        // `autoTone: false` and null keys are choices not made, so they do not clash; the alias works
+        // `autoTone: false` and null keys are not choices, so no clash; the alias works
         s.execute("develop.quickSet", &json!({"treatment": "blackAndWhite", "autoTone": false, "wb": null})).unwrap();
         assert!(bw(&s, ids[0]) && bw(&s, ids[1]));
     }
 
-    /// Each refusal says what is wrong: `custom` is not a preset, a mode that does not exist lists the ones that do (the
-    /// names are `WbMode`'s, so a new mode shows up without this file knowing it), a treatment is `color` or `bw`.
+    /// Each refusal says what is wrong: `custom` is not a preset; an unknown mode lists the valid ones (`WbMode`'s: new
+    /// modes appear automatically); a treatment is `color` or `bw`.
     #[test]
     fn refusals_name_the_problem() {
         let (mut s, _) = demo_with(1);
@@ -360,15 +356,15 @@ mod tests {
         assert!(said(&mut s, json!({"treatment": "sepia"})).contains("color or bw"));
         let e = said(&mut s, json!({"treatment": "bw", "ids": [1.5]}));
         assert!(e.contains("ids[0]"), "{e}");
-        // every preset it lists is accepted
+        // every listed preset is accepted
         for mode in ["asShot", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash"] {
             let r = s.execute("develop.quickSet", &json!({"wb": mode})).unwrap();
             assert_eq!(r["changed"], 1, "{mode}: {r}");
         }
     }
 
-    /// The selection comes back as the session's own rule makes it (`drop_gone_from_selection`): photos that are not in
-    /// the library any more are out of it, and when the active one was among them the mask and spot picked on it go too.
+    /// Selection restored per the session's rule (`drop_gone_from_selection`): photos gone from the library drop out;
+    /// if the active one was among them, its picked mask and spot go too.
     #[test]
     fn the_selection_is_put_back_by_the_sessions_own_rule() {
         let (mut s, ids) = demo_with(2);
@@ -380,14 +376,14 @@ mod tests {
         assert_eq!(s.selection.ids, ids, "the photo that is not there is out of it");
         assert_eq!(s.selection.active, Some(ids[0]), "and the active one is the first left");
         assert_eq!((s.active_mask, s.active_spot), (None, None), "its mask and spot are not the new active photo's");
-        // an active photo that is still there keeps its mask and spot, whichever photo the run was on
+        // a surviving active photo keeps its mask and spot, whichever photo the run was on
         s.active_mask = Some(3);
         s.active_spot = Some(1);
         s.execute("develop.quickSet", &json!({"treatment": "color", "ids": [ids[1].0]})).unwrap();
         assert_eq!((s.selection.active, s.active_mask, s.active_spot), (Some(ids[0]), Some(3), Some(1)));
     }
 
-    /// A photo named twice is done once (and counted once).
+    /// A photo named twice is done and counted once.
     #[test]
     fn a_duplicate_id_is_done_once() {
         let (mut s, ids) = demo_with(2);
@@ -407,7 +403,7 @@ mod tests {
         assert_eq!(s.undo_mark() - mark, 1);
     }
 
-    /// A preset reports what it did: the photos it ran on, the missing ones as failures, one undo step.
+    /// A preset reports photos run, missing ones as failures, one undo step.
     #[test]
     fn a_preset_reports_real_counts_and_is_one_step() {
         let (mut s, ids) = demo_with(3);

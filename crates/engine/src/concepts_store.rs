@@ -1,7 +1,6 @@
-//! Remembered objects ("Wedding dress", "Groom's suit"): what the photographer taught, kept as
-//! `concepts.json` in the library (like `people.json`). Each example is opaque JSON here
-//! (`lcc_segment::concept::Example`: SAM 2.1 feature prototypes and colours of one taught
-//! selection; the AI crate isn't in every build).
+//! Remembered objects ("Wedding dress", "Groom's suit"): what the photographer taught, kept as `concepts.json` in the
+//! library (like `people.json`). Each example is opaque JSON here (`lcc_segment::concept::Example`: SAM 2.1 feature
+//! prototypes and colours of one taught selection; the AI crate isn't in every build).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,8 +44,8 @@ fn same(a: &str, b: &str) -> bool {
     a.trim() == b.trim() || a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-/// A name the store takes: trimmed, not empty, at most [`MAX_NAME`] characters. The one rule of
-/// teach, rename and the commands.
+/// A name the store takes: trimmed, not empty, at most [`MAX_NAME`] characters. The one rule of teach, rename and the
+/// commands.
 pub fn clean_name(name: &str) -> Result<&str, String> {
     let n = name.trim();
     if n.is_empty() || n.chars().count() > MAX_NAME {
@@ -56,9 +55,8 @@ pub fn clean_name(name: &str) -> Result<&str, String> {
 }
 
 impl ConceptStore {
-    /// Read a file's bytes. Nothing is cut: a store is as large as its file ([`MAX_BYTES`]), and a
-    /// file written by a newer version is refused, not read as this one and rewritten without
-    /// what it added.
+    /// Read a file's bytes. Nothing is cut: a store is as large as its file ([`MAX_BYTES`]); a file written by a newer
+    /// version is refused, not read as this one and rewritten without what it added.
     pub fn from_bytes(bytes: &[u8]) -> Result<ConceptStore, String> {
         if bytes.len() > MAX_BYTES {
             return Err(format!("{FILE} is unexpectedly large ({} MB)", bytes.len() >> 20));
@@ -119,8 +117,8 @@ impl ConceptStore {
         Ok(())
     }
 
-    /// Add `other`'s objects: the same name (any case) is one object, its examples added (the newest
-    /// [`MAX_EXAMPLES`] kept, the same example once). → objects added or grown.
+    /// Add `other`'s objects: the same name (any case) is one object, its examples added (newest [`MAX_EXAMPLES`] kept,
+    /// the same example once). → objects added or grown.
     pub fn merge(&mut self, other: ConceptStore) -> usize {
         let mut changed = 0;
         for theirs in other.concepts {
@@ -163,14 +161,14 @@ impl ConceptStore {
     }
 }
 
-/// The store on the session: loaded when first needed, saved on every change; a damaged file is
-/// left as it is and never overwritten.
+/// The store on the session: loaded when first needed, saved on every change; a damaged file is left as is, never
+/// overwritten.
 #[derive(Default)]
 pub(crate) struct ConceptState {
     loaded_for: Option<Option<std::path::PathBuf>>,
     store: ConceptStore,
-    /// Why the file can't be read (or is newer than this build), for the person: while this is set the file is
-    /// never overwritten.
+    /// Why the file can't be read (or is newer than this build), for the person: while set, the file is never
+    /// overwritten.
     blocked: Option<String>,
 }
 
@@ -206,8 +204,8 @@ impl crate::Session {
         &self.concepts.store
     }
 
-    /// The remembered objects, or why they can't be read: a damaged, oversized or newer file is
-    /// an error here, not an empty list.
+    /// The remembered objects, or why they can't be read: a damaged, oversized or newer file is an error here, not an
+    /// empty list.
     pub fn concept_store_checked(&mut self) -> Result<&ConceptStore, String> {
         self.concepts_load();
         match &self.concepts.blocked {
@@ -216,10 +214,9 @@ impl crate::Session {
         }
     }
 
-    /// Change the remembered objects and save them: all or nothing (the change is made on a copy
-    /// that replaces the store once the file is written). A change that changes nothing (a forget of
-    /// a name that isn't there, a refused rename) writes nothing. A session with no library has no
-    /// file: the objects live as long as it does.
+    /// Change the remembered objects and save them: all or nothing (the change is made on a copy that replaces the
+    /// store once the file is written). A no-op change (forget of a missing name, refused rename) writes nothing. A
+    /// session with no library has no file: the objects live as long as it does.
     pub fn with_concepts<T>(&mut self, f: impl FnOnce(&mut ConceptStore) -> T) -> Result<T, String> {
         self.concepts_load();
         if let Some(why) = &self.concepts.blocked {
@@ -314,8 +311,8 @@ mod tests {
         assert_eq!(c.examples.last(), Some(&Value::from(MAX_EXAMPLES)));
     }
 
-    /// A file is read whole: more objects or examples than a teach would make are not cut on load, so
-    /// the next change does not delete them.
+    /// A file is read whole: more objects or examples than a teach would make are not cut on load, so the next change
+    /// doesn't delete them.
     #[test]
     fn a_file_with_more_than_the_caps_loads_whole() {
         let concept = |i: usize| Concept { name: format!("o{i}"), examples: (0..MAX_EXAMPLES + 3).map(Value::from).collect(), photos: vec![] };

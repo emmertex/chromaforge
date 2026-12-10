@@ -367,7 +367,7 @@ pub fn window_for_reads_checked_with(
 /// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
     match spot.mode {
-        // a cable is thin: the fill reads grain from beside it, a good way off
+        // a cable is thin: the fill reads grain from beside it, well off
         SpotMode::Cable => 12.0,
         _ if synthesises(spot) => 2.0,
         _ => 1.5,
@@ -593,8 +593,8 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     }
 }
 
-/// A cable spot's fill: the thin `hole` rebuilt smooth across the line with the grain of its sides
-/// (`lcc_cable::fill`). `src` comes out holding the whole box (the pixels outside the hole as they were).
+/// Cable spot fill (`lcc_cable::fill`): thin `hole` rebuilt smooth across the line with its sides' grain. `src` ends
+/// up holding the whole box (pixels outside the hole unchanged).
 fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], hole: &[bool], bw: usize, bh: usize, seed: u64) {
     let flat: Vec<f32> = tgt.iter().flatten().copied().collect();
     let out = lcc_cable::fill(bw, bh, &flat, hole, seed);
@@ -604,12 +604,12 @@ fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], hole: &[bool], bw: usize, 
     }
 }
 
-/// Dabs carrying a cable's stroke on past both its ends, the way it was going, for three radii. A stroke often stops
-/// partway along a cable, and a fill that read the cable just past it as surroundings smeared its colour back into the
-/// end. These only widen what the fill solves: the stroke's alpha still decides which pixels of the photo change.
+/// Dabs extending a cable's stroke three radii past both ends along its direction. A stroke often stops partway along
+/// a cable; reading the cable just past it as surroundings smeared its colour into the end. Only widens what the fill
+/// solves: the stroke's alpha still decides which pixels change.
 fn past_the_ends(pts: &[(f32, f32)], reach: f32) -> Vec<(f32, f32)> {
     let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Vec::new() };
-    // the direction at an end is measured from the nearest dab two radii back along the stroke
+    // end direction: from the nearest dab two radii back along the stroke
     let far = |end: (f32, f32), q: &(f32, f32)| (q.0 - end.0).hypot(q.1 - end.1) >= 2.0 * reach;
     let ends = [(first, pts.iter().find(|q| far(first, q))), (last, pts.iter().rev().find(|q| far(last, q)))];
     ends.into_iter()
@@ -838,8 +838,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 .enumerate()
                 .filter(|(_, e)| **e)
                 .fold(0u128, |h, (i, _)| h.rotate_left(7) ^ (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            // a cable's fill solves the same stroke its own way: it is cached apart, so a spot whose mode changes gets
-            // its new fill
+            // a cable's fill solves the same stroke differently: cached separately so a mode change gets the new fill
             if spot.mode == SpotMode::Cable {
                 key = !key;
             }
@@ -863,7 +862,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
             // patch voting averages the copied grain away: give the fill the noise of its surroundings
             let ring: Vec<usize> = alpha.iter().zip(&exclude).enumerate().filter(|(_, (a, e))| **a <= 0.0 && !**e).map(|(i, _)| i).collect();
             let around = Rgb32f { width: bw, height: bh, data: tgt.clone() };
-            // (a cable's fill takes its grain from beside the line already)
+            // (a cable's fill already takes grain from beside the line)
             if spot.mode != SpotMode::Cable
                 && let Some(photo) = lcc_genfill::noise::estimate(&around, &ring)
             {
@@ -1875,7 +1874,7 @@ mod tests {
         assert!(window_for_reads_checked(&short, &frame, fw, fh, ppl, win).is_some());
     }
 
-    /// A Cable spot rebuilds a thin bright line from what is beside it, grain included, and leaves the rest of the photo alone.
+    /// A Cable spot rebuilds a thin bright line from its sides (grain included), leaving the rest alone.
     #[test]
     fn a_cable_spot_removes_a_thin_line_and_touches_nothing_else() {
         let (w, h) = (160usize, 120usize);
@@ -1906,7 +1905,7 @@ mod tests {
             row(&img, 60),
             row(&original, 40)
         );
-        // far from the line nothing changed; the grain inside is not flattened to a constant
+        // far from the line nothing changed; grain inside not flattened
         for y in (0..40).chain(80..h) {
             for x in 0..w {
                 assert_eq!(img.data[y * w + x], original.data[y * w + x]);
@@ -1922,7 +1921,7 @@ mod tests {
         let (w, h) = (96usize, 72usize);
         let original = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.002 * ((x * 13 + y * 29) % 31) as f32; 3]);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
-        // (an offset no other test uses: the fill's seed comes from it, so its solves can be counted)
+        // (offset unique to this test: the fill's seed derives from it, so its solves can be counted)
         let spot = |mode| Spot {
             mode,
             points: (20..60).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 36.5 / h as f64)).collect(),

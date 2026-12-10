@@ -1376,9 +1376,9 @@ fn gpu_matches_cpu() {
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
 }
 
-/// The float samples of the two cases whose last difference between cards is still open (#1938):
-/// Recolor and the local Color Mixer differ in a few of a million floats by under 1e-5, below a
-/// 16-bit step. Every other case, and these two in 8 bits, must match bit for bit.
+/// Float samples of the two cases with an open cross-card difference (#1938): Recolor and local Color Mixer differ in
+/// a few of a million floats by <1e-5 (below a 16-bit step). Every other case, and these two in 8 bits, must match
+/// bit for bit.
 fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeline::DeepImage>) -> bool {
     use lcc_pipeline::DeepSamples::F32;
     matches!(case, "masks (recolor)" | "masks (local color mixer)")
@@ -1387,11 +1387,10 @@ fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeli
                 if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)))
 }
 
-/// Issue #1938: every graphics card renders the same bits, so a photo exported on the second card
-/// is the file the editing card writes, and the preview matches both. Each card's shader compiler
-/// chooses which products to fuse into multiply-adds, so the kernels ask for unfused math
-/// (`NO_CONTRACTION`). Every case of [`gpu_matches_cpu`] is compared, in 8 bits and in float, on
-/// each other card of the editing card's maker (another maker's `exp` and `pow` round its own way).
+/// Issue #1938: every GPU renders the same bits, so an export on the second card equals the editing card's file and
+/// the preview matches both. Each shader compiler picks its own multiply-add fusion, so kernels request unfused
+/// math (`NO_CONTRACTION`). Every case of [`gpu_matches_cpu`] is compared (8-bit and float) on each other card of
+/// the editing card's vendor (other vendors round `exp`/`pow` differently).
 #[test]
 fn every_card_renders_the_same_bits() {
     if !gpu() {
@@ -1415,7 +1414,7 @@ fn every_card_renders_the_same_bits() {
     for other in others {
         lcc_gpu::set_helper(&other.key.to_string());
         let waited = std::time::Instant::now();
-        // (the card is picked on a thread of its own, so it reads "off" for a moment first)
+        // (the card is picked on its own thread, so it reads "off" briefly first)
         while lcc_gpu::helper_status() != ("ready", Some(other.name.clone())) {
             if lcc_gpu::helper_status().0 == "failed" || waited.elapsed() > std::time::Duration::from_secs(60) {
                 lcc_testkit::skip!(Gpu, "the second card {} did not start: {:?}", other.name, lcc_gpu::helper_status());

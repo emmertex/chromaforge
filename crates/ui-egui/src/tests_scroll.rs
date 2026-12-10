@@ -81,7 +81,6 @@ fn grid_keeps_the_users_scroll_position() {
 
 #[test]
 fn deleting_photos_does_not_jump_the_grid_to_the_top() {
-
     for (view, count) in [("photoGrid", 1), ("squareGrid", 3)] {
         {
             let mut h = demo(view);

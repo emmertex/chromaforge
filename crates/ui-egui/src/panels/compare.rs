@@ -1,4 +1,3 @@
-
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};

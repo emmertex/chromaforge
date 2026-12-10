@@ -29,7 +29,6 @@ pub struct TextEncoder {
 }
 
 impl TextEncoder {
-
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("embeddings");
         let mut layers = Vec::with_capacity(LAYERS);

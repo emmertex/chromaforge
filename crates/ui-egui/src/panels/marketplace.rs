@@ -1,13 +1,11 @@
-//! The Plug-in Manager's Marketplace tab (File ▸ Plug-ins ▸ Plug-in Marketplace…): the plug-ins and
-//! pixel filters the marketplace lists, searched and filtered by tier, each with the platforms it
-//! supports and what it may ask for, and Install, Update and automatic updates. An installed one's
-//! page leads to it on the Installed tab, where it is removed.
+//! Plug-in Manager's Marketplace tab (File ▸ Plug-ins ▸ Plug-in Marketplace…): listed plug-ins and pixel filters,
+//! search + tier filter, platforms and requested permissions per entry, Install/Update/automatic updates. An
+//! installed entry's page links to the Installed tab (removal).
 //!
-//! The window is the Plug-in Manager's ([`super::plugins`]): it draws this tab with [`begin`],
-//! [`body_ui`] and [`finish`], and the state here outlives it. The list is the engine's
-//! (`marketplace.list`); it is fetched again the first time the tab shows in each opening of the
-//! window, so it always shows each plug-in's newest release. Everything that waits for the network
-//! runs on a worker with a row in the activity stack; installing runs here, where the session is.
+//! The window is the Plug-in Manager's ([`super::plugins`]): it draws this tab with [`begin`], [`body_ui`] and
+//! [`finish`]; state here outlives it. List = engine's `marketplace.list`, refetched the first time the tab shows in
+//! each window opening (newest releases). Network waits run on a worker with an activity-stack row; installing runs
+//! here, where the session is.
 
 use std::sync::Mutex;
 
@@ -27,17 +25,17 @@ struct SignerAsk {
 
 #[derive(Clone, Debug, Default)]
 struct State {
-    /// The list was fetched for this opening of the Plug-in Manager.
+    /// List fetched for this opening of the Plug-in Manager.
     fetched_open: bool,
     query: String,
     selected: Option<String>,
     message: String,
     ask: Option<SignerAsk>,
-    /// When the automatic pass last looked at whether it should run.
+    /// When the automatic pass last checked whether to run.
     auto_looked: Option<std::time::Instant>,
 }
 
-/// The signer question's window id: under the Plug-in Manager's, as its other questions are.
+/// Signer question's window id (under the Plug-in Manager's, like its other questions).
 fn signer_key() -> egui::Id {
     egui::Id::new("plugin-manager").with("signer")
 }
@@ -65,8 +63,7 @@ pub(crate) fn ask_signer() {
     set_state(s);
 }
 
-/// Whether the Plug-in Manager shows the Marketplace tab, whether the signer question is up, and
-/// the text in the search field.
+/// Whether the Marketplace tab shows, whether the signer question is up, and the search text.
 #[cfg(test)]
 pub(crate) fn showing() -> (bool, bool, String) {
     let s = state();
@@ -97,8 +94,7 @@ fn set_state(s: State) {
     STATE.set(Some(s));
 }
 
-/// Whether the signer question is up (only ever over the Plug-in Manager): the keyboard is its
-/// ([`crate::keyboard::modal_open`]).
+/// Signer question is up (only over the Plug-in Manager): it owns the keyboard ([`crate::keyboard::modal_open`]).
 pub(crate) fn modal_open() -> bool {
     #[cfg(not(test))]
     return STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|s| s.ask.is_some());
@@ -110,10 +106,9 @@ fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
 
-/// UI commands: `plugins.marketplace {open?, query?, id?}` opens the Plug-in Manager on its
-/// Marketplace tab (or closes it, when it shows that tab), optionally with a search typed and an
-/// entry selected; `plugins.marketplaceLink {id?, link}` opens an entry's `homepage`, `repository`
-/// or `changelog`, or (no `id`) the marketplace's own page.
+/// UI commands: `plugins.marketplace {open?, query?, id?}` opens the Plug-in Manager on the Marketplace tab (closes
+/// it if already showing), optionally with a search and a selected entry; `plugins.marketplaceLink {id?, link}`
+/// opens an entry's `homepage`, `repository` or `changelog`, or (no `id`) the marketplace's own page.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let ctx = app_ctx(app);
     let mut s = state();
@@ -171,15 +166,8 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 
 enum Done {
     Refreshed(Result<(), String>),
-    Downloaded {
-        id: String,
-        how: InstallAs,
-        download: Result<Box<Download>, String>,
-    },
-    Updates {
-        auto: bool,
-        downloads: Vec<Result<Download, (String, String)>>,
-    },
+    Downloaded { id: String, how: InstallAs, download: Result<Box<Download>, String> },
+    Updates { auto: bool, downloads: Vec<Result<Download, (String, String)>> },
 }
 
 struct Task {
@@ -293,9 +281,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         tr_format!("Updated {name} to version {version}", name = name, version = version)
                     },
                 );
-                // a new plug-in (from Install, or the signer question's Install Anyway) shows on
-                // the Installed tab when the Marketplace tab is showing; an update leaves the tab
-                // as it is
+                // a new plug-in (Install, or the signer question's Install Anyway) switches to the Installed tab
+                // when the Marketplace tab is showing; an update leaves the tab
                 if new
                     && super::plugins::market_showing()
                     && let Some(Err(e)) = super::plugins::run(app, "plugins.page", &json!({"id": id}))
@@ -324,37 +311,36 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 const LIST_W: f32 = 270.0;
-/// The least height of the list and the page as the window is made smaller.
+/// Minimum list/page height when the window shrinks.
 const MIN_BODY_H: f32 = 200.0;
 const MIN_PAGE_W: f32 = 380.0;
-/// The tab's width when the window opens, and the narrowest its page lets it get.
+/// Tab width on open, and the narrowest its page allows.
 pub(crate) const WIDTH: f32 = LIST_W + 580.0;
 pub(crate) const MIN_WIDTH: f32 = LIST_W + MIN_PAGE_W;
-/// Room under the list and the page for the footer (its separator and row), until measured.
+/// Footer room (separator + row) under list and page, until measured.
 const FOOTER_H: f32 = 40.0;
 
-/// The Marketplace tab for one frame of the Plug-in Manager: its state, the list when the tab
-/// shows, and what was clicked, for [`finish`].
+/// The Marketplace tab for one Plug-in Manager frame: state, the list when shown, and clicks, for [`finish`].
 pub(crate) struct View {
     s: State,
     list: Option<Value>,
     actions: Vec<(&'static str, Value)>,
 }
 
-/// What the Marketplace asks the Plug-in Manager to do once its frame is done.
+/// What the Marketplace asks the Plug-in Manager to do after its frame.
 pub(crate) enum Then {
     /// Show this installed plug-in on the Installed tab.
     OpenInstalled(String),
 }
 
-/// Starts a frame of the open Plug-in Manager: `showing` when the Marketplace tab shows, which
-/// fetches the list the first time in each opening of the window.
+/// Starts a frame of the open Plug-in Manager; `showing` = Marketplace tab shown (fetches the list the first time
+/// per window opening).
 pub(crate) fn begin(showing: bool) -> View {
     let mut s = state();
     let mut actions = Vec::new();
     let list = showing.then(|| {
         if !s.fetched_open {
-            // every opening fetches the list as it is now: nothing is pinned
+            // every opening refetches: nothing pinned
             s.fetched_open = true;
             if live() {
                 actions.push(("market.refresh", Value::Null));
@@ -370,13 +356,12 @@ pub(crate) fn begin(showing: bool) -> View {
     View { s, list, actions }
 }
 
-/// Esc on the open Plug-in Manager: answers the signer question (its Cancel) when it is up, and
-/// says so; otherwise the window closes.
+/// Esc on the open Plug-in Manager: cancels the signer question if up (and says so); otherwise closes the window.
 pub(crate) fn esc_answers(v: &mut View) -> bool {
     v.s.ask.take().is_some()
 }
 
-/// The Plug-in Manager is closed: the next opening fetches again, and no question waits.
+/// Plug-in Manager closed: next opening refetches; no question pending.
 pub(crate) fn closed() {
     let mut s = state();
     if s.fetched_open || s.ask.is_some() {
@@ -386,8 +371,7 @@ pub(crate) fn closed() {
     }
 }
 
-/// The tab's contents, under the Plug-in Manager's header and tab strip: the list and the page
-/// fill the window's height down to the footer.
+/// Tab contents under the Plug-in Manager's header/tab strip; list and page fill the height down to the footer.
 pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     use crate::button::{Button, Kind};
     let Some(list) = v.list.as_ref() else { return };
@@ -440,7 +424,7 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
         ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Couldn't fetch the marketplace: {error}", error = err));
     }
     ui.separator();
-    // the list and the page take the height the window has, down to the footer
+    // list and page take the window's height down to the footer
     let body_h = super::plugins::body_height(ui, "marketplace", FOOTER_H, MIN_BODY_H);
     let body = ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -467,8 +451,8 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     super::plugins::measure_under(ui, "marketplace", body.response.rect.bottom());
 }
 
-/// Ends the frame: the signer question over the window, then what was clicked. Returns what the
-/// Plug-in Manager is to do next (it applies that to its own state, which it holds this frame).
+/// Ends the frame: signer question over the window, then clicks. Returns what the Plug-in Manager does next (it
+/// applies it to its own state, held this frame).
 pub(crate) fn finish(app: &mut LccApp, ctx: &egui::Context, v: View) -> Option<Then> {
     let View { mut s, actions: mut queued, .. } = v;
     signer_ask_ui(ctx, &mut s, &mut queued);
@@ -643,7 +627,7 @@ fn asks(e: &Value) -> Vec<String> {
     out
 }
 
-/// The selected entry's page.
+/// Selected entry's page.
 fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::{Button, Kind};
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -715,7 +699,7 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, actions: &m
             }
             (Some(_), false) => {}
         }
-        // its version, Remove and the rest are on its page on the Installed tab
+        // version, Remove etc. are on its Installed-tab page
         if installed.is_some() && Button::new("Open installed plug-in").widget(format!("button:marketplaceOpenInstalled:{id}")).show(ui).clicked() {
             actions.push(("market.openInstalled", json!({"id": id})));
         }
@@ -855,7 +839,7 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
                 }
             });
         });
-    // drawn over the Plug-in Manager, so its layer wins over the manager's
+    // drawn over the Plug-in Manager: its layer wins
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }

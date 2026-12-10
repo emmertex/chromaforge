@@ -187,8 +187,8 @@ pub struct Segmenter {
     pub(crate) skin: skin::SkinJobs,
     /// Retouch ▸ Teeth requests ([`parts`]).
     pub(crate) parts: parts::RetouchJobs,
-    /// The queues those two run their per-photo analyses on: a few at a time behind one activity row each, however
-    /// many photos ask at once ([`crate::analysis_pool`]).
+    /// Queues those two run per-photo analyses on: a few at a time behind one activity row each, however many photos
+    /// ask at once ([`crate::analysis_pool`]).
     #[cfg(any(feature = "sam", test))]
     pub(crate) pools: crate::analysis_pool::Pools,
     /// Photos whose Object / Describe selections should be computed at the next poll (a preset,
@@ -300,10 +300,10 @@ impl Segmenter {
         masks || queues
     }
 
-    /// Stop every analysis queue now ([`Session::stop_background`]): → how many waiting requests were dropped.
+    /// Stop every analysis queue now ([`Session::stop_background`]) → waiting requests dropped.
     pub(crate) fn stop_queues(&mut self) -> usize {
         self.cancel_recompute(None);
-        // asked for but not yet handed to a pool: forgotten, and free to be asked for again
+        // asked for, not yet handed to a pool: forgotten, free to be asked again
         let mut waiting = 0;
         for (key, _) in std::mem::take(&mut self.skin.queued) {
             self.skin.pending.retain(|k| *k != key);
@@ -353,8 +353,8 @@ impl Segmenter {
         false
     }
 
-    /// Whether Smooth Skin or teeth analyses are waiting or running for some photo (each one stored changes its photo's
-    /// settings: [`crate::Session::resync_due`] waits for the last).
+    /// Whether Smooth Skin or teeth analyses are waiting or running for some photo (each stored one changes its
+    /// photo's settings: [`crate::Session::resync_due`] waits for the last).
     pub(crate) fn analyses_in_flight(&self) -> bool {
         !self.skin.pending.is_empty() || !self.parts.pending.is_empty()
     }
@@ -574,9 +574,9 @@ pub(super) fn on_photo(d: &mut lcc_develop::DevelopSettings) {
     d.optics.ca_blue = 0.0;
 }
 
-/// The stored examples of remembered object `name` that this build can read. Examples that don't
-/// read (another version's, hand-edited) are left in the file, not used; when none read, the error
-/// says so rather than that the object has no examples. → the examples and how many stored ones were left out.
+/// Stored examples of remembered object `name` this build can read. Unreadable ones (another version's, hand-edited)
+/// stay in the file, unused; when none read, the error says so rather than "no examples". → examples and how many
+/// stored ones were left out.
 #[cfg(feature = "sam")]
 fn readable_examples(stored: Vec<serde_json::Value>, name: &str) -> Result<(Vec<lcc_segment::concept::Example>, usize), String> {
     let total = stored.len();
@@ -790,7 +790,7 @@ impl Session {
     /// picked (editable like any). In background mode → `None` (applied by
     /// [`Session::segment_poll`]); otherwise the command's result.
     pub fn concept_find(&mut self, id: PhotoId, name: &str, mask: Option<u32>, op: &str) -> Result<Option<serde_json::Value>, String> {
-        // the stored name (its own case and spacing) and examples, from the one read that checked the file
+        // the stored name (own case and spacing) and examples, from the one read that checked the file
         let (name, examples): (String, Vec<serde_json::Value>) = self
             .concept_store_checked()?
             .get(name)
@@ -832,9 +832,9 @@ impl Session {
         readable_examples(examples, name).map(|(examples, _)| examples)
     }
 
-    /// What `concepts.find` can know before it touches anything: the remembered object `name` exists, its file reads
-    /// and the model it needs is there. The same checks [`Session::concept_find`] makes, so the command can make
-    /// them before it moves the selection to the photo.
+    /// What `concepts.find` can know before touching anything: the remembered object `name` exists, its file reads and
+    /// the needed model is there. Same checks as [`Session::concept_find`], so the command can make them before moving
+    /// the selection to the photo.
     pub fn concept_find_ready(&mut self, name: &str) -> Result<(), String> {
         if self.concept_store_checked()?.get(name).is_none() {
             return Err(format!("no remembered object called “{name}”"));
@@ -1709,7 +1709,7 @@ mod tests {
 mod readable_examples_tests {
     use super::readable_examples;
 
-    /// Stored examples this build can't read are not "no examples yet": the error names the real cause.
+    /// Unreadable stored examples are not "no examples yet": the error names the real cause.
     #[test]
     fn unreadable_stored_examples_are_not_reported_as_none_taught() {
         let none = readable_examples(Vec::new(), "Dress").unwrap_err();
@@ -1718,7 +1718,7 @@ mod readable_examples_tests {
         assert!(unreadable.contains("2 stored example") && unreadable.contains("none can be read"), "{unreadable}");
     }
 
-    /// With some unreadable the rest are used and the count of the others is returned, for the caller to tell.
+    /// With some unreadable the rest are used and the count of the others returned, for the caller to tell.
     #[test]
     fn a_partial_loss_is_counted() {
         let good = serde_json::to_value(lcc_segment::concept::Example::default()).unwrap();

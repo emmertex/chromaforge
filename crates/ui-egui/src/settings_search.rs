@@ -141,7 +141,6 @@ pub fn around(app: &mut LccApp, ui: &mut Ui, tab: &str, draw: impl FnOnce(&mut L
         let registry = d.get_temp_mut_or_default::<Registry>(registry_id());
         let ids = registry.0.iter().skip(registered).filter_map(|(id, _)| command_id(id)).collect();
         if off {
-
             registry.0.truncate(registered);
         }
         ids
@@ -222,13 +221,11 @@ fn spans_of(pos: Pos2, galley: &Galley, words: &[String]) -> Vec<Rect> {
     let at = pos.to_vec2();
     let mut out: Vec<Rect> = Vec::new();
     for i in marked.iter().enumerate().filter(|(_, m)| **m).map(|(i, _)| i) {
-
         let mut at_start = egui::text::CCursor::new(i);
         at_start.prefer_next_row = true;
         let from = galley.pos_from_cursor(at_start);
         let to = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
         if to.min.y > from.min.y + 0.5 {
-
             continue;
         }
         let r = Rect::from_min_max(pos2(from.min.x, from.min.y), pos2(to.min.x.max(from.min.x + 1.0), from.max.y)).translate(at);
@@ -258,7 +255,6 @@ mod tests {
 
     #[test]
     fn a_match_that_starts_a_wrapped_row_is_marked_from_its_first_letter() {
-
         let g = galley("alpha beta gamma", 40.0);
         assert!(g.rows.len() >= 3, "the text wrapped: {} rows", g.rows.len());
         let whole = spans_of(pos2(0.0, 0.0), &g, &["beta".to_string()]);

@@ -1,5 +1,5 @@
-//! Snap a brush stroke to the cable under it: the least-cost path through the ridge response, kept in a corridor
-//! around the stroke, from the strongest ridge near its start to the strongest ridge near its end.
+//! Snaps a brush stroke to the cable under it: least-cost path through the ridge response, kept in a corridor around
+//! the stroke, from the strongest ridge near its start to the strongest near its end.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -21,19 +21,18 @@ impl PartialOrd for Node {
     }
 }
 impl Ord for Node {
-    // reversed: the smallest cost first
+    // reversed: smallest cost first
     fn cmp(&self, o: &Self) -> Ordering {
         o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
     }
 }
 
-/// How much further than the stroke's `radius` the path may go: a quick stroke strays here and there, and a path held
-/// to the radius there runs beside the cable and leaves a sliver of it. Staying near the stroke still costs less.
+/// Extra reach beyond the stroke `radius`: quick strokes stray, and a path held to the radius runs beside the cable
+/// leaving a sliver. Staying near the stroke still costs less.
 const STRAY: f32 = 1.75;
 
-/// The cable under `stroke` (pixel coordinates in the luma buffer), looking about `radius` pixels from the stroke
-/// (up to [`STRAY`] times that where the cable leads).
-/// `None` when the stroke does not lie along a line (the caller keeps the stroke as drawn).
+/// Cable under `stroke` (luma-buffer pixel coords), looking about `radius` px from it (up to [`STRAY`] times that where
+/// the cable leads). `None` when the stroke is not along a line (caller keeps the stroke as drawn).
 pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32) -> Option<Cable> {
     if !size_ok(w, h, luma.len()) || stroke.len() < 2 || !radius.is_finite() || radius < 1.0 {
         return None;
@@ -41,7 +40,7 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     if stroke.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
         return None;
     }
-    // work on the box around the stroke only
+    // work on the stroke's bounding box only
     let wide = radius * STRAY;
     let pad = wide.ceil() + 8.0;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -169,7 +168,7 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     }
     path.reverse();
     let mean = path.iter().map(|&i| r.strength.get(i).copied().unwrap_or(0.0)).sum::<f32>() / path.len().max(1) as f32;
-    // a stroke that is not along a line: the path wanders over weak ridges
+    // not along a line: the path wanders over weak ridges
     if mean < 0.3 * m || mean < 0.004 {
         return None;
     }
@@ -183,8 +182,8 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     let k = (0..3).max_by_key(|k| sc[*k]).unwrap_or(0);
     let sigma = crate::detect::SIGMAS.get(k).copied().unwrap_or(1.6);
     let guess = (sigma * 1.75).max(1.0);
-    // the least-cost path can run along one edge of a thick cable: move it to the middle and measure the width
-    // there, so the fill covers both edges
+    // least-cost path can run along one edge of a thick cable: move it to the middle and measure width there so the
+    // fill covers both edges
     let mut line = refine(&r, &resample(&smooth(&pts), 2.0));
     for _ in 0..3 {
         line = recentre(&r, &line, guess);

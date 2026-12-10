@@ -13,7 +13,6 @@ fn edit_panel(raw: bool) -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let id = if raw {
-
         let id = PhotoId(h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
         let path = std::env::temp_dir().join("lc-temp-slider").join("IMG_1.dng");
         let mut photo =

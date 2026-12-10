@@ -666,7 +666,7 @@ pub struct Work {
     pub source: crate::media::SourceRef,
     pub header: lcc_pipeline::SourceInfo,
     pub prompt: String,
-    /// What the tool asked for (never worked out from the words in the prompt).
+    /// What the tool asked for (never inferred from the prompt text).
     pub intent: lcc_genfill::cloud::Intent,
     pub variations: u32,
     pub dir: PathBuf,
@@ -775,11 +775,10 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     Ok(Generated { fill, warnings })
 }
 
-/// The settings files generative fill keeps: the keys and the accepted terms.
+/// Generative fill's settings files: keys and accepted terms.
 const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
 
-/// Copy each of [`GENFILL_FILES`] that `current` lacks from the first legacy folder that has it. Errors leave the
-/// service to be set up again, as before.
+/// Copy each [`GENFILL_FILES`] entry `current` lacks from the first legacy folder having it (errors: set up again).
 pub fn migrate_genfill_files(current: &Path, legacy: &[PathBuf]) {
     for name in GENFILL_FILES {
         let _ = lcc_brand::migrate_file_from(current, legacy, name);
@@ -790,8 +789,8 @@ impl crate::Session {
     /// Keep API keys and consent in the app's settings folder ([`crate::config::config_dir`]).
     pub fn with_default_genfill(mut self) -> Self {
         let dir = crate::config::config_dir();
-        // keys and consent set up under a previous name come along (never overwriting): without them the service
-        // shows as not set up. Only in the user's own settings folder, not an override or a portable one.
+        // keys/consent from a previous name come along (never overwriting), else the service shows as not set up;
+        // only in the user's own settings folder (not an override or portable one).
         if let (Some(d), Some(own)) = (&dir, lcc_brand::settings_dir())
             && *d == own
         {
@@ -1388,12 +1387,12 @@ mod migrate_tests {
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(old.join("genfill-keys.json"), br#"{"openai":"old-key-123456"}"#).unwrap();
         std::fs::write(old.join("genfill-consent.json"), br#"{"accepted":{"openai":"2026-10-15"}}"#).unwrap();
-        // the new folder already has its own keys: kept
+        // existing keys in the new folder are kept
         std::fs::write(new.join("genfill-keys.json"), br#"{"openai":"new-key-654321"}"#).unwrap();
         migrate_genfill_files(&new, std::slice::from_ref(&old));
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("new-key"));
         assert!(std::fs::read_to_string(new.join("genfill-consent.json")).unwrap().contains("2026-10-15"));
-        // with no keys yet, they are copied, and the old ones stay
+        // no keys yet: copied; old ones stay
         std::fs::remove_file(new.join("genfill-keys.json")).unwrap();
         migrate_genfill_files(&new, std::slice::from_ref(&old));
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("old-key"));

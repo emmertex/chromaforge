@@ -14,16 +14,15 @@ Panel opens on last-used tool. Painted strokes or existing masks (**Fill Selecte
 
 ## Content-Aware (Fill) — `crates/inpaint`
 
-- **Content-Aware** (Fill): Chromaforge's own patch synthesis, on this computer, no model.
-- **Generative**: a cloud image model you choose and pay for (your own API key). Off until you set
-  it up; nothing is sent until you click **Remove** or **Generate**. The button decides what is asked,
-  never the words in the box:
-  - **Remove**, box empty: erases the selection and continues the background (the service's erase
-    model where it has one).
-  - **Remove**, with text: an instruction edit ("remove the red cup"), applied inside the selection
-    only. Services with no instruction edit (Stability, fal.ai) refuse in plain words; the text is
-    never sent to an inpainting model (on 6 Dec a removal with text went to FLUX.1 Fill and painted a red blob).
-  - **Generate** (Generative Fill): invents what the text says ("add a tree", "add a shadow", "add a
+- **Content-Aware** (Fill): Chromaforge's own patch synthesis, local, no model.
+- **Generative**: cloud image model you choose and pay for (own API key). Off until set up; nothing is sent until you
+  click **Remove** or **Generate**. The button decides what is asked, never the box's words:
+  - **Remove**, box empty: erases the selection, continues the background (the service's erase model where it has one).
+  - **Remove**, with text: instruction edit ("remove the red cup") inside the selection only. Services with no
+    instruction edit (Stability, fal.ai) refuse in plain words; the text is never sent to an inpainting model (6 Dec: a
+    removal with text went to FLUX.1 Fill and painted a red blob).
+  - **Generate** (Generative Fill): invents what the text says ("add a tree", "add a shadow", "add a sunflare") inside
+    the selection; needs text. Only pixels inside the selection are kept.
     sunflare") inside the selection. It needs text. Only the pixels inside the selection are kept.
 
 ## Generative Fill
@@ -119,13 +118,12 @@ of the long edge) is unchanged.
 
 ### Model ids and prices (checked 9 Dec 2026 on the services' own pages)
 
-- **OpenAI**: `gpt-image-2.6-sunburst` (the edits endpoint's default and the one its docs describe for editing
-  precision; `…-flare` is the faster one). `gpt-image-2` is deprecated (shutdown 2027-02-10) and `gpt-image-1.5`
-  shut down on 2026-12-01. `input_fidelity` is not sent (the API refuses to change it for these models). The
-  mask's transparent pixels are the ones edited (confirmed with a live edit).
-- **Black Forest Labs**: there is no "FLUX.2 Fill" in its docs. FLUX.2 [pro] (`/v1/flux-2-pro`) edits from a text
-  instruction and has no mask field, so Remove with text and Generate send the crop with the selection painted
-  solid green plus an instruction, and Chromaforge keeps only the pixels inside the selection. In a side-by-side
-  live test the same prompt gave a full apple tree with FLUX.2 [pro] and OpenAI, and two small apples with
-  FLUX.1 Fill [pro], so FLUX.1 Fill is no longer used. Erase with no text stays on FLUX Erase
-  (`/v1/flux-tools/erase-v1`, built on FLUX.2 Klein 9B, which has a real mask).
+- **OpenAI**: `gpt-image-2.6-sunburst` (edits endpoint default; its docs describe it for editing precision; `…-flare`
+  is the faster one). `gpt-image-2` deprecated (shutdown 2027-02-10); `gpt-image-1.5` shut down 2026-12-01.
+  `input_fidelity` not sent (API refuses to change it for these models). The mask's transparent pixels are the ones
+  edited (confirmed with a live edit).
+- **Black Forest Labs**: no "FLUX.2 Fill" in its docs. FLUX.2 [pro] (`/v1/flux-2-pro`) edits from a text instruction
+  with no mask field, so Remove with text and Generate send the crop with the selection painted solid green plus an
+  instruction; Chromaforge keeps only pixels inside the selection. Side-by-side live test, same prompt: full apple tree
+  with FLUX.2 [pro] and OpenAI, two small apples with FLUX.1 Fill [pro], so FLUX.1 Fill is no longer used. Erase with
+  no text stays on FLUX Erase (`/v1/flux-tools/erase-v1`, built on FLUX.2 Klein 9B, which has a real mask).

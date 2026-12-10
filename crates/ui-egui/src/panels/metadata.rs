@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 

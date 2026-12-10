@@ -883,10 +883,9 @@ fn read_originals_and_reload_key_photos_by_the_sha1_they_compute() {
     assert_eq!(super::catalog::local_key(lib, &format!("sha1:{want_c}")), content_key, "another device's SHA-1 key still finds it");
 }
 
-/// The device that leads (the lower id: a phone, say) joins a keeper whose collection is several
-/// batches long, all of it queued to send again after the take: one exchange moves every batch.
-/// (The leader once never acked a batch whose `upto` hadn't moved, so the keeper sent the first
-/// batch again and again and each exchange moved one.)
+/// The leading device (lower id, e.g. a phone) joins a keeper whose collection is several batches long, all queued to
+/// send again after the take: one exchange moves every batch. (The leader once never acked a batch whose `upto` hadn't
+/// moved, so the keeper resent the first batch and each exchange moved one.)
 #[test]
 fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
     let dir = lcc_testkit::TempDir::new("lcc-engine-sync-resend-queue");
@@ -933,9 +932,8 @@ fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
     assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
 }
 
-/// A photo from another device is named as its file name when that is free, else with part of its
-/// key: also when the name was taken by a photo adopted earlier in the same batch, or by a file
-/// already there.
+/// A photo from another device is named by its file name when free, else with part of its key: also when a photo
+/// adopted earlier in the same batch, or an existing file, took the name.
 #[test]
 fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_there() {
     let dir = lcc_testkit::TempDir::new("lcc-engine-sync-synced-names");
@@ -959,8 +957,8 @@ fn hub(waker: Option<super::Waker>) -> super::Hub {
     super::Hub::new("me".into(), crate::activity::Activity::default(), waker)
 }
 
-/// A job queued from an exchange thread calls the app's waker and marks jobs pending until the
-/// tick takes them; a job queued with no waker (headless) only marks.
+/// A job queued from an exchange thread calls the app's waker and marks jobs pending until the tick takes them; with
+/// no waker (headless) it only marks.
 #[test]
 fn a_queued_job_wakes_the_app_and_stays_pending_until_the_tick() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -990,8 +988,8 @@ fn a_queued_job_wakes_the_app_and_stays_pending_until_the_tick() {
     assert_eq!(super::lock(&quiet.jobs).len(), 1);
 }
 
-/// The waker registered on the state reaches a hub started later, and `jobs_pending` follows the
-/// hub; `sync.tick` (here with no service) leaves a state without a hub not pending.
+/// The waker registered on the state reaches a hub started later; `jobs_pending` follows the hub; `sync.tick` (no
+/// service) leaves a hubless state not pending.
 #[test]
 fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
     use std::sync::atomic::{AtomicUsize, Ordering};

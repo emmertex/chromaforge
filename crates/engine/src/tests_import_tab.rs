@@ -240,10 +240,9 @@ fn an_unfinished_import_is_taken_up_after_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Stop all (`activity.cancel` with `all`) ends a 748-photo import finish within a second, from the UI thread's point of
-/// view (flags and queues only, no waiting), and the finish is gone for good: not in memory, not in the library's file,
-/// and not taken up when the library opens again (6 Dec: the user could not stop a finish of 746 photos, and a restart
-/// took it up again).
+/// Stop all (`activity.cancel` with `all`) ends a 748-photo import finish within 1 s on the UI thread (flags and queues
+/// only, no waiting); the finish is gone for good: not in memory, not in the library file, not resumed on reopen
+/// (6 Dec: a 746-photo finish could not be stopped and a restart resumed it).
 #[test]
 fn stop_all_ends_a_748_photo_finish_and_a_restart_does_not_resume_it() {
     let dir = temp_dir("finish-stop-all");
@@ -254,7 +253,7 @@ fn stop_all_ends_a_748_photo_finish_and_a_restart_does_not_resume_it() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         s.execute("library.import", &json!({"paths": [photos.to_string_lossy()]})).unwrap();
-        // 748 photos asked to be finished (the plan keeps ids; the ones that are not photos are skipped by the work)
+        // 748 ids (non-photos are skipped by the work)
         let plan = crate::finishing::FinishPlan { ids: (1..=748).collect(), previews: "none".into() };
         s.finishing_started(plan, None);
         assert_eq!(kept_plan(&mut s).map(|p| p.ids.len()), Some(748), "the finish is kept in the library");
@@ -267,7 +266,7 @@ fn stop_all_ends_a_748_photo_finish_and_a_restart_does_not_resume_it() {
         assert!(kept_plan(&mut s).is_some_and(|p| p.ids.is_empty()), "forgotten in the library too");
         s.close_library().unwrap();
     }
-    // a restart (the app was quit, or killed, after the stop)
+    // restart (app quit or killed after the stop)
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     assert!(s.finish_pending.is_none(), "not taken up again");

@@ -143,12 +143,12 @@ pub(crate) enum SkinPurpose {
     Blemishes(lcc_pipeline::blemish::Options),
 }
 
-/// How long one frame's poll spends handing queued analyses to the pool (each renders its photo's input first): a
-/// preset or a slider over hundreds of photos asks for all of them in one go, and the UI thread must not carry that.
+/// Time one frame's poll spends handing queued analyses to the pool (each renders its photo's input first): a preset or
+/// slider over hundreds of photos asks for all at once, and the UI thread must not carry that.
 pub(crate) const PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
-/// The `result` of a request that never ran: a newer request for the same photo replaced it, or the queue was stopped
-/// ([`crate::analysis_pool`]). It only frees the photo to be asked again: nothing is stored and nothing is said.
+/// `result` of a request that never ran: a newer request for the same photo replaced it, or the queue was stopped
+/// ([`crate::analysis_pool`]). Only frees the photo to be asked again: nothing stored, nothing said.
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 pub(crate) const SKIPPED: &str = "skipped";
 
@@ -171,7 +171,7 @@ pub(crate) type SkinStub = fn(&[u8], usize, usize, SkinArea, u32) -> SkinFound;
 #[derive(Default)]
 pub(crate) struct SkinJobs {
     pub pending: Vec<SkinKey>,
-    /// Asked for, not yet handed to the pool: [`Session::skin_pump`] does that a few at a time each frame.
+    /// Asked for, not yet handed to the pool: [`Session::skin_pump`] does that a few per frame.
     pub queued: std::collections::VecDeque<(SkinKey, SkinPurpose)>,
     pub failed: Vec<SkinKey>,
     /// Stands in for the models (tests).
@@ -394,7 +394,7 @@ impl Session {
         super::Segmenter::AVAILABLE && self.segmenter.open_model_dir("face").is_some()
     }
 
-    /// The models (or a test's stand-in for them) as a function of the 8-bit RGB picture `w × h` for `key`'s area and person.
+    /// The models (or a test's stand-in) as a function of the 8-bit RGB picture `w × h` for `key`'s area and person.
     #[allow(clippy::type_complexity)]
     fn skin_analyser(&self, key: SkinKey) -> crate::Result<Box<dyn FnOnce(&[u8], usize, usize) -> Result<SkinFound, String> + Send>> {
         #[cfg(test)]
@@ -413,9 +413,9 @@ impl Session {
         }
     }
 
-    /// Queue skin request `key` for `purpose` on the skin queue ([`crate::analysis_pool`]: a few run at a time, one
-    /// activity row counts them, the photo on screen goes first); [`Session::skin_poll`] applies it. An import that
-    /// brings Smooth Skin to hundreds of photos used to start a thread and a row for each, all at once.
+    /// Queue skin request `key` for `purpose` on the skin queue ([`crate::analysis_pool`]: a few at a time, one
+    /// activity row counts them, the on-screen photo first); [`Session::skin_poll`] applies it. (An import bringing
+    /// Smooth Skin to hundreds of photos used to start a thread and row each, all at once.)
     pub(crate) fn segment_skin_later(&mut self, key: SkinKey, purpose: SkinPurpose) -> crate::Result<()> {
         let analyse_with = self.skin_analyser(key)?;
         let (job, look) = self.skin_render(key.photo).map_err(crate::EngineError::Other)?;
@@ -440,7 +440,7 @@ impl Session {
                     &self.activity,
                     ask,
                     move |stop| {
-                        // (stopped while it waited, or while it rendered: nothing is worth the model's time)
+                        // (stopped while queued or rendering: nothing is worth the model's time)
                         let result = if stop.is_set() {
                             Err(SKIPPED.to_string())
                         } else {
@@ -513,9 +513,8 @@ impl Session {
             return Err(crate::EngineError::Other("Smooth Skin couldn't find the skin on this photo before; use Find Skin to try again".into()));
         }
         if self.segmenter.background {
-            // the models are looked for now (a missing one is the command's reply); the render and the queueing wait
-            // for the next polls ([`Session::skin_pump`]), so a change over hundreds of photos costs the UI thread
-            // nothing per photo here
+            // models are looked up now (a missing one is the command's reply); render and queueing wait for the next
+            // polls ([`Session::skin_pump`]), so a change over hundreds of photos costs the UI thread nothing per photo
             match self.skin_analyser(key) {
                 Ok(_) => {
                     self.segmenter.skin.queued.push_back((key, SkinPurpose::Smooth));
@@ -582,7 +581,7 @@ impl Session {
         self.segmenter.skin.pending.iter().any(|k| k.photo == id)
     }
 
-    /// Hand the queued skin requests to the pool, for as long as [`PUMP_BUDGET`] (the photo on screen first).
+    /// Hand queued skin requests to the pool for up to [`PUMP_BUDGET`] (on-screen photo first).
     pub(crate) fn skin_pump(&mut self, polled: &mut super::Polled) {
         let t0 = std::time::Instant::now();
         let on_screen = self.active();
@@ -632,7 +631,7 @@ impl Session {
         if purpose == SkinPurpose::Smooth {
             self.segmenter.skin.pending.retain(|k| *k != key);
         }
-        // never ran (replaced by a newer request, or stopped): the photo can be asked again; nothing to store or say
+        // never ran (replaced by a newer request, or stopped): photo can be asked again; nothing to store or say
         if result.as_ref().is_err_and(|e| e == SKIPPED) {
             return;
         }

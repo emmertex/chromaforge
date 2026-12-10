@@ -53,12 +53,12 @@ pub struct Policy {
 pub struct Info {
     pub id: &'static str,
     pub name: &'static str,
-    /// The model used for Generative Fill (invents what the prompt says inside the selection).
+    /// Model for Generative Fill (invents the prompt inside the selection).
     pub fill_model: &'static str,
-    /// The model used for Remove with no text (erases the selection).
+    /// Model for Remove with no text (erases the selection).
     pub remove_model: &'static str,
-    /// The model used for Remove with text (an instruction edit inside the selection); empty: the service has none,
-    /// and Remove with text is refused with a plain message rather than sent to an inpainting model.
+    /// Model for Remove with text (instruction edit inside the selection); empty: the service has none and Remove with
+    /// text is refused with a plain message, not sent to an inpainting model.
     pub edit_model: &'static str,
     /// Largest crop side sent at native resolution.
     pub max_side: u32,
@@ -112,9 +112,9 @@ impl Provider {
     }
 }
 
-/// OpenAI's current image model for editing (developers.openai.com/api/docs/models/gpt-image-2.6-sunburst, checked
-/// 2026-12-09). `gpt-image-2` is deprecated (shutdown 2027-02-10, replacement named as this one or `…-flare`) and
-/// `gpt-image-1.5` shut down on 2026-12-01.
+/// OpenAI's current image-editing model (developers.openai.com/api/docs/models/gpt-image-2.6-sunburst, checked
+/// 2026-12-09). `gpt-image-2` is deprecated (shutdown 2027-02-10, replacement this or `…-flare`); `gpt-image-1.5` shut
+/// down 2026-12-01.
 const OPENAI_MODEL: &str = "gpt-image-2.6-sunburst";
 
 const OPENAI: Info = Info {
@@ -126,7 +126,7 @@ const OPENAI: Info = Info {
     max_side: 1536,
     sizes: &[(1024, 1024), (1536, 1024), (1024, 1536)],
     per_request: 4,
-    // medium quality, a 1.5 MP crop: 1,616 input + 1,132 output tokens at $8 / $30 per million (measured 2026-12-09)
+    // medium quality, 1.5 MP crop: 1,616 input + 1,132 output tokens at $8 / $30 per million (measured 2026-12-09)
     usd_per_image: 0.05,
     key_url: "https://platform.openai.com/api-keys",
     policy: Policy {
@@ -160,9 +160,9 @@ const STABILITY: Info = Info {
     caveat: "Turn off model training in your Stability account before sending client photos.",
 };
 
-/// Black Forest Labs' model for Generative Fill. The docs (docs.bfl.ai, checked 2026-12-09) list no "FLUX.2 Fill":
-/// FLUX.2 [pro] takes no mask, so Fill and instruction edits send the crop with the selection painted solid green
-/// ([`mark_selection`]) and the app keeps only the pixels inside it.
+/// Black Forest Labs' Generative Fill model. Docs (docs.bfl.ai, checked 2026-12-09) list no "FLUX.2 Fill"; FLUX.2 [pro]
+/// takes no mask, so Fill and instruction edits send the crop with the selection painted solid green
+/// ([`mark_selection`]) and keep only the pixels inside it.
 const BFL_FILL_MODEL: &str = "flux-2-pro";
 
 const BFL: Info = Info {
@@ -174,7 +174,7 @@ const BFL: Info = Info {
     max_side: 2048,
     sizes: &[],
     per_request: 1,
-    // FLUX.2 [pro]: $0.03 first MP + $0.015 each further MP, for the output and the input picture: $0.075 for 1.5 MP
+    // FLUX.2 [pro]: $0.03 first MP + $0.015 per further MP, output and input picture: $0.075 for 1.5 MP
     usd_per_image: 0.08,
     key_url: "https://dashboard.bfl.ai/",
     policy: Policy {
@@ -214,15 +214,15 @@ pub const DEFAULT: Provider = Provider::OpenAi;
 /// Remove prompt used when the user gives none and the provider always wants one.
 pub const REMOVE_PROMPT: &str = "Remove whatever is in the masked area and fill it with the background that would be behind it, matching the surrounding scene, light, grain and perspective exactly. Do not add any new object or person.";
 
-/// What the user asked for. The tool decides, never the words in the prompt box.
+/// What the user asked for; the tool decides, never the prompt-box words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Intent {
-    /// Remove with no text: erase the selection and continue the background.
+    /// Remove with no text: erase the selection, continue the background.
     #[default]
     Erase,
-    /// Remove with text: an instruction edit ("remove the red cup"), applied inside the selection only.
+    /// Remove with text: instruction edit ("remove the red cup") inside the selection only.
     Edit,
-    /// Generative Fill: invent what the prompt says ("add a tree") inside the selection.
+    /// Generative Fill: invent the prompt ("add a tree") inside the selection.
     Fill,
 }
 
@@ -239,7 +239,7 @@ impl Intent {
         [Intent::Erase, Intent::Edit, Intent::Fill].into_iter().find(|i| i.id() == id)
     }
 
-    /// The intent of Remove (`fill: false`) or Generative Fill (`fill: true`) with this prompt.
+    /// Intent of Remove (`fill: false`) or Generative Fill (`fill: true`) with this prompt.
     pub fn of(fill: bool, prompt: &str) -> Intent {
         match (fill, prompt.trim().is_empty()) {
             (true, _) => Intent::Fill,
@@ -249,21 +249,21 @@ impl Intent {
     }
 }
 
-/// The instruction for Remove with text on services that edit from a picture and a mask (OpenAI).
+/// Remove-with-text instruction for picture+mask services (OpenAI).
 fn edit_prompt(text: &str) -> String {
     format!(
         "Edit only the masked area of this photo and keep every other pixel exactly as it is. Instruction for the masked area: {text}. Where the instruction removes something, continue the background behind it. Match the surrounding scene, light, colour, grain and perspective. Do not add anything the instruction does not ask for."
     )
 }
 
-/// What to paint on services that edit from a picture and a mask (OpenAI), for Generative Fill.
+/// Generative Fill prompt for picture+mask services (OpenAI).
 fn fill_prompt(text: &str) -> String {
     format!(
         "Inside the masked area only, add this to the photo: {text}. Make it look photographed in the same scene: match light direction, colour, grain, depth of field and perspective. Keep every other pixel exactly as it is."
     )
 }
 
-/// Services without a mask (FLUX.2) get the crop with the selection painted solid green, and these words.
+/// Maskless services (FLUX.2) get the crop with the selection painted solid green, plus these words.
 fn marked_prompt(intent: Intent, text: &str) -> String {
     let task = match intent {
         Intent::Fill => format!(
@@ -597,7 +597,7 @@ fn pngs(p: Provider, r: &Request) -> Result<(Vec<u8>, Vec<u8>), GenError> {
     Ok((image, mask))
 }
 
-/// `quality` sent to OpenAI. Only the selection's pixels are kept, so the middle tier is enough for a crop.
+/// OpenAI `quality`: only the selection's pixels are kept, so the middle tier suffices for a crop.
 const OPENAI_QUALITY: &str = "medium";
 
 fn openai_size(w: usize, h: usize) -> &'static str {
@@ -662,7 +662,7 @@ fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Resul
         Intent::Fill => (OPENAI.fill_model, fill_prompt(r.prompt.trim())),
     };
     let mut m = Multipart::new(r.seed);
-    // no `input_fidelity`: the API refuses to change it for these models (they take every input at high fidelity)
+    // no `input_fidelity`: the API refuses to change it for these models (all inputs are high fidelity)
     m.text("model", model)
         .text("prompt", &prompt)
         .text("n", &n.min(OPENAI.per_request).to_string())
@@ -784,7 +784,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
             "/v1/flux-tools/erase-v1".to_string(),
             json!({"image": b64_encode(&image), "mask": b64_encode(&mask), "dilate_pixels": 4, "seed": seed, "output_format": "png", "safety_tolerance": 2}),
         ),
-        // FLUX.2 [pro] has no mask field: it gets the crop with the selection painted green and an instruction
+        // FLUX.2 [pro] has no mask field: crop with the selection painted green plus an instruction
         Intent::Edit | Intent::Fill => {
             let marked = png_encode(r.width, r.height, 3, &mark_selection(&r.rgb, &r.mask))
                 .map_err(|e| GenError::Provider(format!("could not encode the crop: {e}")))?;

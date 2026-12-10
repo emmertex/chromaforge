@@ -711,7 +711,7 @@ fn sam2_job(state: &mut State, shared: &Shared, job: &mut Job, placement: Placem
                 alpha.data.get(y * aw + x).copied().unwrap_or(0.0)
             };
             let ex = lcc_segment::concept::learn(&emb, es, dim, at, &input.rgb, input.w, input.h);
-            // (what was learned that can't be kept is an error, not "selects too little to learn from")
+            // what was learned but can't be kept is an error, not "selects too little to learn from"
             state.extra = match ex {
                 Some(e) => Some(serde_json::to_value(e).map_err(|e| format!("couldn't keep what was learned: {e}"))?),
                 None => None,

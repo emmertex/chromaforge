@@ -73,7 +73,6 @@ struct Layer {
 }
 
 impl Layer {
-
     fn forward(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
         if x.device().is_cpu() { self.forward_cpu(x, rope) } else { self.forward_tensors(x, rope) }
     }
@@ -83,7 +82,6 @@ impl Layer {
         let y = self.ln1.forward(x)?;
         let y = match (h.checked_div(self.window), w.checked_div(self.window)) {
             (Some(nh), Some(nw)) => {
-
                 let ws = self.window;
                 let y = y.reshape((b, nh, ws, nw, ws, c))?.permute((0, 1, 3, 2, 4, 5))?.reshape((b * nh * nw, ws, ws, c))?;
                 let y = self.attend(&y, rope)?;
@@ -140,7 +138,6 @@ pub struct Vit {
 }
 
 impl Vit {
-
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
         let cfg = Conv2dConfig { stride: PATCH, ..Default::default() };
@@ -226,7 +223,6 @@ mod tests {
 
     #[test]
     fn cpu_kernels_match_the_tensor_ops() {
-
         for (window, (h, w), side, scale) in [(6, (12, 24), 6, 1.0), (0, (12, 12), 12, 0.5)] {
             let x = Tensor::randn(0f32, 1.0, (2, h, w, HIDDEN), &Device::Cpu).unwrap();
             let (l, rope) = (layer(window), rope_tables(side, scale, &Device::Cpu).unwrap());

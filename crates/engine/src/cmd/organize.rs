@@ -88,8 +88,8 @@ fn copy_number(name: Option<&str>) -> u32 {
     name.and_then(|n| n.strip_prefix("Copy ")).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Resolve every requested name before creating copies, so an exhausted counter cannot leave a
-/// partially completed batch. Explicit names do not depend on the numeric sequence.
+/// Resolve every requested name before creating copies, so an exhausted counter can't leave a partly completed batch.
+/// Explicit names don't depend on the numeric sequence.
 fn virtual_copy_names(s: &Session, targets: &[PhotoId], name: Option<&str>) -> Result<Vec<Option<String>>> {
     if let Some(name) = name {
         return Ok(targets.iter().map(|id| s.catalog.photo(*id).map(|_| name.to_string())).collect());
@@ -124,17 +124,17 @@ fn virtual_copy_names(s: &Session, targets: &[PhotoId], name: Option<&str>) -> R
         .collect()
 }
 
-/// One virtual copy of `src`, named `name` or the next "Copy N" of its master, as
-/// `photo.virtualCopy` names them; the selection is left alone. For plug-ins.
+/// One virtual copy of `src`, named `name` or the next "Copy N" of its master, as `photo.virtualCopy` names them; the
+/// selection is left alone. For plug-ins.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn virtual_copy_one(s: &mut Session, src: PhotoId, name: Option<&str>) -> Result<Option<PhotoId>> {
     let Some(Some(name)) = virtual_copy_names(s, &[src], name)?.into_iter().next() else { return Ok(None) };
     virtual_copy(s, src, &name)
 }
 
-/// Create one virtual copy of `src`: a new photo sharing its file, with the same settings and
-/// metadata, added to the same albums and stacked right after it (the stack is expanded so the
-/// copy is visible). `name` is resolved by the command before any copies are created.
+/// Create one virtual copy of `src`: a new photo sharing its file, with the same settings and metadata, in the same
+/// albums and stacked right after it (the stack is expanded so the copy is visible). `name` is resolved by the command
+/// before any copies are created.
 pub(crate) fn virtual_copy(s: &mut Session, src: PhotoId, name: &str) -> Result<Option<PhotoId>> {
     let Some(orig) = s.catalog.photo(src).cloned() else { return Ok(None) };
     let master = orig.copy_of.unwrap_or(src);
@@ -189,10 +189,9 @@ fn is_virtual_copy(s: &Session) -> std::result::Result<(), String> {
     copy_and_master(s, id).map(|_| ())
 }
 
-/// Swap what the master and the virtual copy `copy` hold as their own: the develop settings,
-/// History, Before state, metadata, rating, flag and colour label. The master keeps its place
-/// (file, sidecar, stack, albums, versions) and the other copies stay its copies; the photo that
-/// was the original now carries the copy's edit and the copy carries the original's.
+/// Swap what the master and the virtual copy `copy` hold as their own: develop settings, History, Before state,
+/// metadata, rating, flag and colour label. The master keeps its place (file, sidecar, stack, albums, versions) and the
+/// other copies stay its copies; the former original now carries the copy's edit and the copy the original's.
 fn set_copy_as_original(s: &mut Session, copy: PhotoId) -> Result<PhotoId> {
     let master = copy_and_master(s, copy).map_err(|e| bad("photo.setCopyAsOriginal", e))?;
     let (Some(m), Some(c)) = (s.catalog.photo(master).cloned(), s.catalog.photo(copy).cloned()) else {

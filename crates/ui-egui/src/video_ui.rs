@@ -1,17 +1,15 @@
-//! Video in the loupe and the Edit panel (M14.3 / M14.4 / M14.6): the control bar under the image
-//! (play / pause, time, scrub bar with trim handles and the poster marker, frame steps), the
-//! grid's video badge, and greying out the develop controls video can't take.
+//! Video in the loupe and the Edit panel (M14.3 / M14.4 / M14.6): control bar under the image (play/pause, time, scrub
+//! bar with trim handles and poster marker, frame steps), the grid's video badge, greying out develop controls video
+//! can't take.
 //!
-//! The bar is drawn from a plain [`VideoUiState`] and only *asks* for changes: it returns command
-//! requests by id (`video.togglePlay`, `video.seek`, `video.setTrim`, `video.stepFrame`,
-//! `video.setPoster`), which [`show_bar`] sends through [`LccApp::run`] like every other control.
-//! Photos never reach any of this: everything is gated on the catalog kind being video.
+//! The bar is drawn from a plain [`VideoUiState`] and only *asks* for changes: it returns command requests by id
+//! (`video.togglePlay`, `video.seek`, `video.setTrim`, `video.stepFrame`, `video.setPoster`) that [`show_bar`] sends
+//! through [`LccApp::run`]. Photos never reach any of this: everything is gated on catalog kind video.
 //!
-//! The clip's keys ([`VideoFocus`]): Space and ← / → act on the clip only once the user gives its
-//! playback controls the keys (a click in the frame or on the scrubber, Return, `video.focus`).
-//! Until then they act as on a photo (zoom, previous / next photo). Esc, Return, a click outside the
-//! frame and the bar, or another photo shown takes them back. The bar draws a ring around the
-//! scrubber while the clip holds them.
+//! The clip's keys ([`VideoFocus`]): Space and ← / → act on the clip only once the user gives its playback controls the
+//! keys (click in the frame or scrubber, Return, `video.focus`); until then they act as on a photo (zoom,
+//! previous/next). Esc, Return, a click outside frame and bar, or another photo shown takes them back. A ring around
+//! the scrubber shows the clip holds them.
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lcc_catalog::{MediaKind, Photo, PhotoId};
@@ -42,7 +40,7 @@ pub struct VideoUiState {
     pub poster: Option<f64>,
     /// Frames per second (for display; frame steps are the engine's).
     pub fps: f64,
-    /// The playback controls hold Space and the arrow keys ([`VideoFocus`]): the bar rings the scrubber.
+    /// The playback controls hold Space and the arrow keys ([`VideoFocus`]): the scrubber is ringed.
     pub focused: bool,
 }
 
@@ -284,21 +282,21 @@ pub fn control_bar(ui: &mut Ui, s: &VideoUiState) -> BarOutput {
     BarOutput { requests, track }
 }
 
-/// Who holds Space and the arrow keys in the loupe: the clip's playback controls, or (by default)
-/// the photo's usual commands. Tied to the clip it was given on, so another photo shown takes it
-/// back ([`sync_focus`]) and a clip shown again starts without it.
+/// Who holds Space and the arrow keys in the loupe: the clip's playback controls, or (default) the photo's usual
+/// commands. Tied to the clip it was given on: another photo shown takes it back ([`sync_focus`]); a clip shown again
+/// starts without it.
 #[derive(Clone, Debug, Default)]
 pub struct VideoFocus {
     /// The clip holding the keys.
     pub clip: Option<PhotoId>,
-    /// Just given: the next frame takes egui's keyboard focus off whatever widget had it (a
-    /// selected slider keeps ↑ / ↓ otherwise), so the last click wins.
+    /// Just given: the next frame takes egui's keyboard focus off whatever widget had it (a selected slider keeps ↑ / ↓
+    /// otherwise), so the last click wins.
     claim: bool,
 }
 
-/// The loupe's clip, if a clip is what the loupe shows. Slideshow, Print, Book and Web keep the
-/// Detail view of the module they were opened from, and a running slideshow covers the loupe:
-/// their keys (Return plays the slideshow, ← / → turn pages) are theirs.
+/// The loupe's clip, if a clip is what the loupe shows. Slideshow, Print, Book and Web keep the Detail view of the
+/// module they were opened from, and a running slideshow covers the loupe: their keys (Return plays, ← / → turn pages)
+/// are theirs.
 fn loupe_clip(app: &LccApp) -> Option<PhotoId> {
     if app.ui.view != crate::state::ViewMode::Detail || app.ui.module.is_placeholder() || app.ui.slideshow.is_some() {
         return None;
@@ -311,8 +309,7 @@ pub fn focused(app: &LccApp) -> bool {
     app.video_focus.clip.is_some() && app.video_focus.clip == loupe_clip(app)
 }
 
-/// Give the loupe's clip the keys (`on`), or take them back. Giving them with no clip in the loupe
-/// is an error.
+/// Give the loupe's clip the keys (`on`) or take them back. Giving them with no clip in the loupe is an error.
 pub fn set_focus(app: &mut LccApp, on: bool) -> Result<(), String> {
     if !on {
         app.video_focus = VideoFocus::default();
@@ -327,9 +324,8 @@ pub fn set_focus(app: &mut LccApp, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Once a frame, before the shortcuts: the keys go back when the clip is no longer in the loupe or
-/// a press lands outside the frame and the control bar; keys just given take egui's focus off
-/// the widget that had it.
+/// Once a frame, before the shortcuts: keys go back when the clip leaves the loupe or a press lands outside frame and
+/// bar; keys just given take egui's focus off the widget that had it.
 pub fn sync_focus(app: &mut LccApp, ctx: &egui::Context) {
     let Some(clip) = app.video_focus.clip else { return };
     if loupe_clip(app) != Some(clip) {
@@ -354,9 +350,9 @@ pub fn sync_focus(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// A click or drag in the frame of a clip in the loupe, where a photo's click would zoom: the
-/// first click gives the clip the keys, a click while it holds them does nothing (as in Lightroom
-/// Classic), and a drag pans a zoomed frame. `false`: not a clip, the photo's handling applies.
+/// A click or drag in a loupe clip's frame, where a photo's click would zoom: the first click gives the clip the keys,
+/// a click while it holds them does nothing (as in Lightroom Classic), a drag pans a zoomed frame. `false`: not a clip,
+/// the photo's handling applies.
 pub fn frame_pointer(app: &mut LccApp, resp: &egui::Response, zoomed: bool, pan: impl FnOnce(&mut LccApp, egui::Vec2)) -> bool {
     if loupe_clip(app).is_none() {
         return false;
@@ -370,12 +366,10 @@ pub fn frame_pointer(app: &mut LccApp, resp: &egui::Response, zoomed: bool, pan:
     true
 }
 
-/// The loupe's keys for a clip. Without the clip's focus only Return acts here (it gives the clip
-/// the keys, when `enter_free`: no tool panel takes it and no other command has it). With it, Space
-/// plays / pauses, ← / → step a frame while paused (and do nothing while playing), ↑ / ↓ do
-/// nothing, and Esc or
-/// Return gives the keys back. Consumes the keys it uses, so they don't also reach their usual
-/// commands. Photos are untouched.
+/// The loupe's keys for a clip. Without the clip's focus only Return acts (gives the clip the keys, when `enter_free`:
+/// no tool panel or other command has it). With it: Space plays/pauses, ← / → step a frame while paused (nothing while
+/// playing), ↑ / ↓ nothing, Esc or Return gives the keys back. Consumes the keys it uses so they don't also reach their
+/// usual commands. Photos are untouched.
 pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context, enter_free: bool) {
     let Some(id) = loupe_clip(app) else { return };
     let none = egui::Modifiers::NONE;
@@ -389,8 +383,8 @@ pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context, enter_free: bool) {
     let (release, space, left, right) = ctx.input_mut(|i| {
         let release = i.consume_key(none, egui::Key::Escape) | (enter_free && i.consume_key(none, egui::Key::Enter));
         let space = i.consume_key(none, egui::Key::Space);
-        // consumed while playing too: the arrows never change the photo while the clip holds them
-        // (↑ / ↓ browse in the loupe, and nudge a selected slider: the clip takes them and does nothing)
+        // consumed while playing too: the arrows never change the photo while the clip holds them (↑ / ↓ browse in the
+        // loupe and nudge a selected slider: the clip takes them and does nothing)
         let left = i.consume_key(none, egui::Key::ArrowLeft) && !playing;
         let right = i.consume_key(none, egui::Key::ArrowRight) && !playing;
         let _ = i.consume_key(none, egui::Key::ArrowUp) | i.consume_key(none, egui::Key::ArrowDown);
@@ -415,8 +409,8 @@ pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context, enter_free: bool) {
     }
 }
 
-/// The clip's UI command: `video.focus` gives the loupe's clip the keys (`{on: true}`), takes them
-/// back (`{on: false}`), or switches without `on`; it answers `{on}`.
+/// The clip's UI command: `video.focus` gives the loupe's clip the keys (`{on: true}`), takes them back (`{on: false}`)
+/// or switches without `on`; answers `{on}`.
 pub const COMMANDS: &[UiCommand] = &[("video.focus", "Video Playback Keys", None, "")];
 
 /// Runs `video.focus`; `None` for other ids.
@@ -468,10 +462,10 @@ pub fn spoken_suffix(p: &Photo) -> String {
     }
 }
 
-/// Edit panel sections video can take (global grading, lens corrections and Transform; plan §7).
-/// The others are greyed out. One table with the grade itself
-/// ([`lcc_pipeline::grade::VIDEO_FIELDS`]), so a section is enabled exactly when its settings reach a clip.
-/// A develop control (by spec id, `light.exposure`) counts by its section: the part before the first `.`.
+/// Edit panel sections video can take (global grading, lens corrections, Transform; plan §7); the others are greyed
+/// out. One table with the grade itself ([`lcc_pipeline::grade::VIDEO_FIELDS`]): a section is enabled exactly when its
+/// settings reach a clip. A develop control (spec id, `light.exposure`) counts by its section: the part before the
+/// first `.`.
 pub fn section_allowed(section: &str) -> bool {
     lcc_pipeline::grade::video_takes_panel(section)
 }

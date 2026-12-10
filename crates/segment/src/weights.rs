@@ -10,7 +10,6 @@ use candle_nn::var_builder::SimpleBackend;
 use crate::{Error, Result};
 
 struct Entry {
-
     dtype: std::result::Result<DType, String>,
     shape: Vec<usize>,
     start: u64,
@@ -107,7 +106,6 @@ pub struct Backend(pub Arc<Weights>);
 
 impl SimpleBackend for Backend {
     fn get(&self, s: Shape, name: &str, _h: candle_nn::Init, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
-
         if let Some(stored) = self.0.shape(name)
             && stored != s.dims()
         {
@@ -154,7 +152,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_tensor_of_another_dtype_fails_when_read_not_when_opened() {
-
         let p = write(
             "c64",
             r#"{"freqs_cis":{"dtype":"C64","shape":[2],"data_offsets":[0,16]},"a":{"dtype":"F32","shape":[2],"data_offsets":[16,24]}}"#,

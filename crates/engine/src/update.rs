@@ -349,7 +349,6 @@ impl Updater {
         self.dir.is_some()
     }
 
-
     pub fn prefs(&self) -> &Prefs {
         &self.prefs
     }
@@ -408,7 +407,6 @@ impl Updater {
             format!("{}: {e}", path.display())
         })
     }
-
 
     pub fn check(&self) -> &Check {
         &self.check
@@ -508,7 +506,6 @@ impl Updater {
         }
         v
     }
-
 
     /// The options a check runs with (the user's prerelease choice included, and the feed override
     /// when one is set).
@@ -701,7 +698,6 @@ impl Updater {
             self.progress = Progress::Idle;
         }
     }
-
 
     /// Start fetching the offered release. `Err` says why it cannot start.
     pub fn start_download(&mut self, activity: &Activity) -> Result<(), String> {

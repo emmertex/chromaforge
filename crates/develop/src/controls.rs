@@ -81,11 +81,20 @@ pub enum Track {
     /// Green → magenta (tint).
     Tint,
     /// Two-colour gradient (sRGB hex strings).
-    Gradient { from: &'static str, to: &'static str },
+    Gradient {
+        from: &'static str,
+        to: &'static str,
+    },
     /// Mixer band hue: neighbouring hues → the band colour.
-    Hue { band: u8 },
-    Sat { band: u8 },
-    Lum { band: u8 },
+    Hue {
+        band: u8,
+    },
+    Sat {
+        band: u8,
+    },
+    Lum {
+        band: u8,
+    },
     Rainbow,
 }
 
@@ -124,14 +133,12 @@ impl ControlSpec {
     pub fn clamp(&self, v: f64) -> f64 {
         crate::clamp_finite(v, self.min, self.max, self.default)
     }
-    /// `v` on the control's own steps and inside its range: the one rule every writer of a control's
-    /// value follows (the sliders' drag, wheel, keys and typed values, the histogram drag, MIDI), so a
-    /// value lands on the same step whichever way it was entered. Rounded to the nearest step (a tie
-    /// rounds away from zero), then clamped. A value that is not a number gives the default, as
-    /// [`ControlSpec::clamp`] does; one past either end gives that end (the clamp comes first, so a
-    /// huge value cannot overflow the rounding). A step that is zero, negative or not a number counts
-    /// as `1e-9`, so the division is always defined. Every control's ends are on its steps (a test
-    /// pins it), so the clamp after the rounding only absorbs float noise at an end.
+    /// `v` on the control's own steps and inside its range: the one rule every writer of a control's value follows
+    /// (slider drag/wheel/keys/typed values, histogram drag, MIDI), so a value lands on the same step however entered.
+    /// Rounded to the nearest step (tie away from zero), then clamped. NaN gives the default, as [`ControlSpec::clamp`]
+    /// does; past either end gives that end (clamp first, so a huge value cannot overflow the rounding). A step that is
+    /// zero, negative or NaN counts as `1e-9` (division always defined). Every control's ends are on its steps (a test
+    /// pins it), so the final clamp only absorbs float noise at an end.
     pub fn snap(&self, v: f64) -> f64 {
         let step = self.step.max(1e-9);
         let on_steps = (self.clamp(v) / step).round() * step;
@@ -811,9 +818,8 @@ mod tests {
         let narrow = ControlSpec { min: 7000.0, max: 9000.0, ..*temp };
         assert_eq!((narrow.position(8000.0), narrow.value_at(0.5)), (0.5, 8000.0));
     }
-    /// `snap` rounds to the control's steps, clamps to its range, and is defined for every `f64`:
-    /// at, just below and just above a tie and each end; NaN and infinities; a step of zero, a
-    /// negative step and a NaN step.
+    /// `snap` rounds to the control's steps, clamps to its range, and is defined for every `f64`: at/just below/just
+    /// above a tie and each end; NaN and infinities; zero, negative and NaN steps.
     #[test]
     fn snap_puts_a_value_on_the_steps_inside_the_range() {
         let blacks = find("light.blacks").unwrap();
@@ -848,9 +854,9 @@ mod tests {
         // negative zero comes out as zero
         assert!(blacks.snap(-0.2).is_sign_positive());
     }
-    /// The first clamp is what keeps a huge value from overflowing the rounding: with the `1e-9` floor
-    /// step, `1e300 / 1e-9` is infinite, which the final clamp alone would turn into the default
-    /// (not the end). Every step below the floor counts as the floor, so those behave alike.
+    /// The first clamp keeps a huge value from overflowing the rounding: with the `1e-9` floor step `1e300 / 1e-9` is
+    /// infinite, which the final clamp alone would turn into the default (not the end). Steps below the floor count as
+    /// the floor, so they behave alike.
     #[test]
     fn snap_clamps_before_it_rounds_so_a_huge_value_reaches_the_end_not_the_default() {
         let exposure = find("light.exposure").unwrap();
@@ -870,10 +876,9 @@ mod tests {
             assert!((floor.snap(v) - v).abs() < 1e-8, "{v}");
         }
     }
-    /// Every control's steps are usable and its two ends and its default are on them, so the first
-    /// clamp, the rounding and the last clamp of [`ControlSpec::snap`] never disagree about an end: a
-    /// range whose end is not a multiple of its step would make "round, then clamp" (what the sliders
-    /// used to do inline) and `snap` differ for a value near that end.
+    /// Every control's steps are usable and its ends and default are on them, so the first clamp, rounding and last
+    /// clamp of [`ControlSpec::snap`] never disagree about an end: a range end that isn't a multiple of its step would
+    /// make "round, then clamp" (the sliders' old inline rule) and `snap` differ near that end.
     #[test]
     fn every_controls_ends_and_default_are_on_its_steps() {
         for spec in CONTROLS {

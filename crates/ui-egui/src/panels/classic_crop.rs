@@ -1,4 +1,3 @@
-
 use lcc_catalog::PhotoId;
 use serde_json::json;
 

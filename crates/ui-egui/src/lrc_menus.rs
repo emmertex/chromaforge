@@ -447,7 +447,6 @@ const TOOLS: &[&str] = &[
     "@Crop Guide Overlay",
     "@Mask Overlay",
     "---",
-
     "@Brush=Window>Tools",
 ];
 
@@ -646,7 +645,6 @@ const SUB: &[(&str, &str, &[&str])] = &[
             "develop.matchExposure",
             "develop.matchLook",
             "---",
-
             "develop.copy=Copy All Settings",
             "dialog.pasteSettings",
             "version.create",
@@ -727,9 +725,7 @@ const fn soon(id: &'static str, label: &'static str, hint: Option<&'static str>,
     ComingSoon { id, label, hint, size, wire, what }
 }
 
-pub const COMING_SOON: &[ComingSoon] = &[
-
-];
+pub const COMING_SOON: &[ComingSoon] = &[];
 
 pub fn coming_soon(id: &str) -> Option<&'static ComingSoon> {
     COMING_SOON.iter().find(|s| s.id == id)

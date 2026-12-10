@@ -51,21 +51,20 @@ let photo = batch.child("denoise", "AI Denoise"); // or Activity::start_child(pa
 
 ## Per-photo analyses queue behind one row (`analysis_pool`)
 
-An import or a preset asks for one analysis per photo (Smooth Skin's skin finder, Retouch's teeth finder). These do
-**not** start a thread and a row each: `Session::segment_skin_later` / `segment_parts_later` submit to
-`crates/engine/src/analysis_pool.rs`, a pool of at most two workers per analysis with **one** activity row
-("Finding skin · 120 of 748", not cancellable: it writes nothing, the UI thread applies what it finds). The photo on
-screen jumps the queue; the workers and the row go when the queue is empty. A new per-photo analysis that can be
-asked for hundreds of photos at once uses a `Pool`, not `std::thread::spawn` + `activity.start`.
+Imports/presets ask for one analysis per photo (Smooth Skin's skin finder, Retouch's teeth finder). No thread + row
+each: `Session::segment_skin_later` / `segment_parts_later` submit to `crates/engine/src/analysis_pool.rs`, ≤2 workers
+per analysis, **one** activity row ("Finding skin · 120 of 748"; not cancellable: writes nothing, the UI thread applies
+results). The on-screen photo jumps the queue; workers and row go when the queue empties. A per-photo analysis that can
+be asked for hundreds of photos uses a `Pool`, not `std::thread::spawn` + `activity.start`.
 
 ## Stop all
 
-The activity stack ends with **Stop all** (`activity.cancel {all: true}`, `Session::stop_background`): it forgets the
-import finish (in memory and in `import-finishing.json`, so a restart does not take it up again), drops every queued
-analysis at once, pauses the scans that keep their queue (faces, search indexing; Resume picks them up) and asks every
-other cancellable row to stop. It only sets flags and empties queues, so the window never waits for the work. A row
-that can't be stopped says why (`Cancel::MustFinish` / `Cancel::Drop`) and has no ✕. A finish also counts as stopped when
-the user presses ✕ on one of its rows (the previews', the AI masks', the skin queue's).
+The activity stack ends with **Stop all** (`activity.cancel {all: true}`, `Session::stop_background`): forgets the
+import finish (memory + `import-finishing.json`, so a restart doesn't resume it), drops every queued analysis, pauses
+scans that keep their queue (faces, search indexing; Resume continues), asks every other cancellable row to stop.
+Only sets flags/empties queues, so the window never waits. A row that can't be stopped says why
+(`Cancel::MustFinish` / `Cancel::Drop`) and has no ✕. A finish also counts as stopped when ✕ is pressed on one of its
+rows (previews', AI masks', skin queue's).
 
 ## Who goes first
 

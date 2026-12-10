@@ -1,23 +1,21 @@
-//! The thin-line detector: Hessian ridge strength at three scales, non-maximum suppression across the line,
-//! hysteresis, then tracing of each connected line into a centre line and keeping the ones that look like cables
-//! (long, smooth, not a bush of short strokes).
+//! Thin-line detector: Hessian ridge strength at three scales, NMS across the line, hysteresis, then each connected
+//! line traced to a centre line; kept if cable-like (long, smooth, not a bush of short strokes).
 
 use std::collections::VecDeque;
 
 use crate::{Cable, dist, resample, size_ok};
 
-/// What the detector is asked for.
 #[derive(Clone, Copy, Debug)]
 pub struct Params {
     /// Shortest cable kept, as a fraction of the long edge.
     pub min_len: f32,
-    /// How many times the noise level a line's response must reach to start a cable (the strong threshold).
+    /// Strong threshold: multiple of the noise level a response must reach to start a cable.
     pub strong: f32,
-    /// The same to continue one (the weak threshold).
+    /// Weak threshold: same, to continue one.
     pub weak: f32,
-    /// Smallest contrast (square-root-of-linear luma) a line must have, whatever the noise says.
+    /// Minimum line contrast (sqrt-linear luma), regardless of noise.
     pub floor: f32,
-    /// Largest mean turn per 8 pixels in radians (grass, hair and foliage turn much more than a cable).
+    /// Max mean turn per 8 px, radians (grass, hair, foliage turn far more than a cable).
     pub max_turn: f32,
 }
 
@@ -93,20 +91,19 @@ pub(crate) fn sep(w: usize, h: usize, src: &[f32], kx: &[f32], ky: &[f32]) -> Ve
     out
 }
 
-/// The ridge field of a luma image: per pixel the strength of the strongest thin line through it (any polarity),
-/// the direction across it (`nx`, `ny`) and the scale index. Strength is in contrast units: a line of contrast `c`
-/// (square-root-of-linear luma) gives about `c`.
+/// Ridge field of a luma image: per pixel the strongest thin-line strength (any polarity), the direction across it
+/// (`nx`, `ny`) and the scale index. Strength in contrast units: a line of contrast `c` (sqrt-linear luma) gives ~`c`.
 pub struct Ridges {
     pub w: usize,
     pub h: usize,
     pub strength: Vec<f32>,
     pub across: Vec<(f32, f32)>,
     pub scale: Vec<u8>,
-    /// The square root of linear luma the ridges were measured on.
+    /// Sqrt of linear luma the ridges were measured on.
     pub v: Vec<f32>,
 }
 
-/// The ridge field of `luma` (linear light, `w × h`); `None` for a size the detector refuses.
+/// Ridge field of `luma` (linear, `w × h`); `None` for a refused size.
 pub fn ridge_response(w: usize, h: usize, luma: &[f32]) -> Option<Ridges> {
     if !size_ok(w, h, luma.len()) {
         return None;
@@ -127,7 +124,7 @@ pub fn ridge_response(w: usize, h: usize, luma: &[f32]) -> Option<Ridges> {
             let d = (((a - c) * 0.5).powi(2) + b * b).sqrt();
             let (l1, l2) = (mean + d, mean - d);
             let (la, lo) = if l1.abs() >= l2.abs() { (l1, l2) } else { (l2, l1) };
-            // a line, not a blob or a corner: the curvature along it is small next to the one across
+            // a line, not a blob/corner: curvature along it small next to across
             if lo.abs() > 0.45 * la.abs() {
                 continue;
             }
@@ -163,7 +160,7 @@ impl Ridges {
     }
 }
 
-/// Median of a subsample of the strengths (the noise level the thresholds are multiples of).
+/// Median of a subsample of the strengths (the noise level the thresholds scale).
 fn noise_level(r: &Ridges) -> f32 {
     let mut s: Vec<f32> = r.strength.iter().step_by(7).copied().collect();
     if s.is_empty() {
@@ -177,7 +174,7 @@ fn noise_level(r: &Ridges) -> f32 {
 /// Find the cables in a luma image (linear light, `w × h`).
 pub fn detect(w: usize, h: usize, luma: &[f32], p: &Params) -> Vec<Cable> {
     let mut out = Vec::new();
-    // thick cables (a rope, a steel cable close to the lens) are thin lines once the photo is four times smaller
+    // thick cables (rope, steel cable near the lens) become thin lines at 4x downscale
     const COARSE: usize = 4;
     let (cw, ch) = (w / COARSE, h / COARSE);
     if cw >= 96 && ch >= 96 && size_ok(w, h, luma.len()) {
@@ -199,7 +196,7 @@ pub fn detect(w: usize, h: usize, luma: &[f32], p: &Params) -> Vec<Cable> {
             out.push(Cable { points, half_width: c.half_width * f, strength: c.strength });
         }
     }
-    // the fine level: what lies inside a coarse cable's band is its own texture (the strands of a rope), not more cables
+    // fine level: inside a coarse cable's band is its own texture (rope strands), not more cables
     let coarse = std::mem::take(&mut out);
     for c in detect_level(w, h, luma, p, 24.0) {
         let inside = c.points.iter().filter(|q| coarse.iter().any(|k| k.points.iter().any(|o| dist(*o, **q) < k.half_width + 2.0))).count();
@@ -212,7 +209,7 @@ pub fn detect(w: usize, h: usize, luma: &[f32], p: &Params) -> Vec<Cable> {
     out
 }
 
-/// One resolution of the detector (`floor_len` is the shortest cable it reports, in pixels of this level).
+/// One detector resolution (`floor_len`: shortest cable reported, px at this level).
 fn detect_level(w: usize, h: usize, luma: &[f32], p: &Params, floor_len: f32) -> Vec<Cable> {
     let Some(r) = ridge_response(w, h, luma) else { return Vec::new() };
     let noise = noise_level(&r).max(1e-6);
@@ -237,7 +234,7 @@ fn detect_level(w: usize, h: usize, luma: &[f32], p: &Params, floor_len: f32) ->
             }
         }
     }
-    // hysteresis: weak pixels count when they connect to a strong one (a gap of one pixel is bridged)
+    // hysteresis: weak pixels count when connected to a strong one (1 px gaps bridged)
     let mut label = vec![u32::MAX; n];
     let mut comps: Vec<Vec<usize>> = Vec::new();
     for start in 0..n {
@@ -280,8 +277,8 @@ fn detect_level(w: usize, h: usize, luma: &[f32], p: &Params, floor_len: f32) ->
     out
 }
 
-/// Longest path through `comp` (pixel indices) by two breadth-first sweeps; the pixels beside it are removed and the
-/// rest traced again, so a branching line gives its branches too.
+/// Longest path through `comp` (pixel indices) by two BFS sweeps; pixels beside it removed, rest retraced
+/// (branches too).
 fn trace_component(r: &Ridges, comp: &[usize], w: usize, min_len: f32, p: &Params, out: &mut Vec<Cable>) {
     let mut alive: std::collections::HashSet<usize> = comp.iter().copied().collect();
     for _ in 0..8 {
@@ -321,7 +318,7 @@ fn trace_component(r: &Ridges, comp: &[usize], w: usize, min_len: f32, p: &Param
         if length < min_len {
             continue;
         }
-        // a bush of short strokes is not a cable (a thick line's ridge is several pixels wide: about 4 per pixel of length)
+        // a bush of short strokes is not a cable (a thick line's ridge is several px wide: ~4 per px of length)
         if (total as f32) / length.max(1.0) > 8.0 {
             continue;
         }
@@ -345,7 +342,7 @@ fn trace_component(r: &Ridges, comp: &[usize], w: usize, min_len: f32, p: &Param
         for _ in 0..2 {
             all = recentre(r, &all, hw);
         }
-        // only the stretches that are lines: a path that runs on from a cable onto an edge (a post, a roof) keeps the cable
+        // keep only line stretches: a path running from a cable onto an edge (post, roof) keeps the cable
         for run in line_runs(r, &all, hw) {
             let Some(pts) = all.get(run) else { continue };
             let pts = pts.to_vec();
@@ -360,7 +357,7 @@ fn trace_component(r: &Ridges, comp: &[usize], w: usize, min_len: f32, p: &Param
                 continue;
             }
             let half_width = measured_half_width(r, &pts, hw).unwrap_or(hw);
-            // window bars, railings, blinds: a short line with others running beside it is part of something rigid
+            // window bars, railings, blinds: a short line with parallel neighbours is rigid structure
             if len < r.w.max(r.h) as f32 * ROW_MAX_LEN && in_a_row(r, &pts, half_width) {
                 continue;
             }
@@ -396,8 +393,7 @@ impl Ridges {
     }
 }
 
-/// Move each point to the crest of the ridge across the path (the hop path cuts corners by a pixel or two on a bend),
-/// then smooth the offsets so the line stays a line.
+/// Move each point to the ridge crest across the path (the hop path cuts bends by 1-2 px), then smooth the offsets.
 pub(crate) fn refine(r: &Ridges, pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let n = pts.len();
     if n < 3 {
@@ -440,7 +436,7 @@ pub(crate) fn refine(r: &Ridges, pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// The pixel of `alive` farthest (in steps) from `from`, and every pixel's predecessor on the way.
+/// Pixel of `alive` farthest (in steps) from `from`, plus every pixel's predecessor.
 fn farthest(alive: &std::collections::HashSet<usize>, from: usize, w: usize) -> (usize, std::collections::HashMap<usize, usize>) {
     let mut parent = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
@@ -470,7 +466,7 @@ fn farthest(alive: &std::collections::HashSet<usize>, from: usize, w: usize) -> 
     (last, parent)
 }
 
-/// Moving average of a path (the pixel grid's staircase taken out), end points kept.
+/// Moving average of a path (removes grid staircase), end points kept.
 fn smooth_path(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let n = p.len();
     if n < 5 {
@@ -507,8 +503,8 @@ fn turn_per_step(p: &[(f32, f32)]) -> f32 {
     if n == 0 { 0.0 } else { total / n as f32 }
 }
 
-/// The stretches of `pts` that are thin lines rather than the border between two areas: where the level beside the
-/// line is about the same on both sides (the difference between the sides is small next to the line's contrast).
+/// Stretches of `pts` that are thin lines, not area borders: level beside the line about equal on both sides (side
+/// difference small next to line contrast).
 fn line_runs(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> Vec<std::ops::Range<usize>> {
     let n = pts.len();
     if n < 3 || r.w == 0 || r.h == 0 {
@@ -530,7 +526,7 @@ fn line_runs(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> Vec<std::ops::R
             (s1 - s2).abs() <= 0.6 * (c - (s1 + s2) * 0.5).abs()
         })
         .collect();
-    // a point is a line point when most of its neighbours are (a single bad sample does not cut a cable)
+    // line point when most neighbours are (one bad sample doesn't cut a cable)
     let line: Vec<bool> = (0..n)
         .map(|i| {
             let (a, b) = (i.saturating_sub(4), (i + 4).min(n - 1));
@@ -551,7 +547,7 @@ fn line_runs(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> Vec<std::ops::R
             i += 1;
         }
     }
-    // short gaps (a strand of a rope, a bird on the wire) do not cut a cable in two
+    // short gaps (rope strand, bird on the wire) don't split a cable
     let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
     for r in runs {
         match merged.last_mut() {
@@ -562,12 +558,12 @@ fn line_runs(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> Vec<std::ops::R
     merged
 }
 
-/// Lines shorter than this part of the long edge are checked by [`in_a_row`]; overhead wires that run side by side
-/// are longer.
+/// Lines shorter than this fraction of the long edge are checked by [`in_a_row`]; side-by-side overhead wires are
+/// longer.
 const ROW_MAX_LEN: f32 = 0.3;
 
-/// `true` when two or more other lines of the same kind run parallel and close beside most of `pts`: the bars of a window grille or a
-/// railing, the slats of a blind, the seams of decking. A cable hangs or lies by itself (or with one neighbour).
+/// `true` when 2+ other same-kind lines run parallel and close beside most of `pts` (grille bars, railing, blind
+/// slats, decking seams); a cable hangs or lies alone (or with one neighbour).
 fn in_a_row(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> bool {
     let n = pts.len();
     if n < 8 {
@@ -588,7 +584,7 @@ fn in_a_row(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> bool {
         }
         let (nx, ny) = (-ty / l, tx / l);
         let mut beside = 0usize;
-        // how much a line at offset `o` across stands out from the level 3 px either side of it (sign: dark or bright)
+        // how much a line at offset `o` stands out from the level 3 px either side (sign: dark/bright)
         let pol = |o: f32| {
             let g = |d: f32| r.luma_at(p.0 + nx * d, p.1 + ny * d);
             g(o) - 0.5 * (g(o + 3.0) + g(o - 3.0))
@@ -604,8 +600,8 @@ fn in_a_row(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> bool {
                     && (c.0 as usize) < r.w
                     && r.across.get(c.1 as usize * r.w + c.0 as usize).is_some_and(|(ax, ay)| (ax * nx + ay * ny).abs() > 0.9);
                 if parallel && s >= floor && s >= at(q(off - 1.0)) && s > at(q(off + 1.0)) {
-                    // only a neighbour of the same kind counts: dark beside dark, bright beside bright, about as strong
-                    // (the two sides of a doorway or a wall edge beside a cable are not)
+                    // only same-kind neighbours count (dark/dark, bright/bright, similar strength); doorway/wall
+                    // edges don't
                     let (a, b) = (pol(0.0), pol(sign * off));
                     beside += usize::from(a * b > 0.0 && b.abs() > 0.5 * a.abs());
                     off += 4.0;
@@ -620,7 +616,7 @@ fn in_a_row(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> bool {
     samples >= 4 && crowded * 2 > samples
 }
 
-/// `pts` continued past both ends by `by` pixels along the end tangent (the ridge fades before a line ends).
+/// `pts` extended `by` px past both ends along the end tangent (ridge fades before a line ends).
 fn extend_ends(pts: &[(f32, f32)], by: f32, w: usize, h: usize) -> Vec<(f32, f32)> {
     let n = pts.len();
     if n < 4 {
@@ -649,8 +645,8 @@ fn extend_ends(pts: &[(f32, f32)], by: f32, w: usize, h: usize) -> Vec<(f32, f32
     out
 }
 
-/// The half width of the line along `pts`, measured: how far from the centre the level has fallen to half way between
-/// the line and the level beside it (median over the path). `guess` is the scale's estimate, which sets where "beside" is.
+/// Measured half width of the line along `pts`: distance from centre where the level falls half way to the level
+/// beside it (median over path). `guess` (the scale's estimate) sets where "beside" is.
 pub(crate) fn measured_half_width(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Option<f32> {
     let n = pts.len();
     if n < 3 {
@@ -697,8 +693,8 @@ pub(crate) fn measured_half_width(r: &Ridges, pts: &[(f32, f32)], guess: f32) ->
     Some((*m).max(0.8))
 }
 
-/// Move each point to the middle of the line across it: half way between the two places where the level has fallen to
-/// half way between the line and the level beside it. (The ridge of a thick, textured cable wanders inside it.)
+/// Move each point to the line's middle: half way between the two half-level crossings (a thick, textured cable's
+/// ridge wanders inside it).
 pub(crate) fn recentre(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Vec<(f32, f32)> {
     let n = pts.len();
     if n < 5 {

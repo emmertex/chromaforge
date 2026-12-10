@@ -91,24 +91,11 @@ pub const MAX_GETS: usize = 64;
 pub enum Msg {
     Hello(Hello),
     Batch(Batch),
-    Gets {
-        wants: Vec<Get>,
-    },
-    Blob {
-        key: String,
-        depth: Depth,
-        size: u64,
-        offset: u64,
-    },
-    NotHere {
-        key: String,
-        depth: Depth,
-        later: bool,
-    },
+    Gets { wants: Vec<Get> },
+    Blob { key: String, depth: Depth, size: u64, offset: u64 },
+    NotHere { key: String, depth: Depth, later: bool },
     Turn,
-    Bye {
-        reason: String,
-    },
+    Bye { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

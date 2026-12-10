@@ -772,9 +772,9 @@ impl PendingCall {
         }
     }
 
-    /// [`PendingCall::run`] for a call that isn't a job (a background hook), stopped by `stop`: once it reports
-    /// cancelled, the plug-in's host calls fail ("shutting down" when [`JobReporter::shutting_down`]) and a wait in
-    /// one (`program.run`, `fs.copy`, a transfer) ends. The plug-in's own code isn't interrupted. A job runs as
+    /// [`PendingCall::run`] for a non-job call (a background hook), stopped by `stop`: once it reports cancelled, the
+    /// plug-in's host calls fail ("shutting down" when [`JobReporter::shutting_down`]) and a wait in one
+    /// (`program.run`, `fs.copy`, a transfer) ends. The plug-in's own code isn't interrupted. A job runs as
     /// [`PendingCall::run_with`].
     pub fn run_stoppable(&mut self, host: &mut dyn HostApi, stop: &dyn JobReporter) -> crate::Outcome {
         if self.job.is_some() {

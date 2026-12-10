@@ -90,11 +90,11 @@ impl Session {
         false
     }
 
-    /// Stop every background action at once (Stop all, `activity.cancel` with `all`): the import finish (its previews,
-    /// AI masks and skin), every queue of analyses and every other task that can be cancelled. What waits is dropped
-    /// now, what runs stops at its next photo or step. A stopped finish is forgotten, in memory and in the library's
-    /// file, so a restart does not take it up again. Never waits for the work: it only sets flags and empties queues.
-    /// → how many tasks and requests were stopped.
+    /// Stop every background action at once (Stop all, `activity.cancel` with `all`): the import finish (previews, AI
+    /// masks, skin), every analysis queue and every other cancellable task. What waits is dropped now, what runs stops
+    /// at its next photo or step. A stopped finish is forgotten in memory and in the library's file (a restart doesn't
+    /// resume it). Never waits for the work: only sets flags and empties queues. → how many tasks and requests were
+    /// stopped.
     pub fn stop_background(&mut self) -> usize {
         let mut n = self.stop_finishing();
         n += self.segmenter.stop_queues();

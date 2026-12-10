@@ -1941,7 +1941,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "{label: red|yellow|green|blue|purple|none, ids?, toggle?: bool, advance?: bool}: without `ids`, the selection moves on when this takes the active photo out of the view",
                 has_selection,
                 |s, p| {
-                    // `none` (or null) clears; a missing label or one that isn't text is an error, not a clear
+                    // `none`/null clears; a missing or non-text label is an error, not a clear
                     let mut l = match p.get("label") {
                         Some(Value::Null) => None,
                         Some(Value::String(x)) if x == "none" => None,
@@ -2606,7 +2606,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 has_library_selection,
                 |s, p| {
                     let id = album_param(p, "id", "album.addPhotos")?;
-                    // (`id` is the album's: the selection check runs here, only when no `ids` name the photos)
+                    // (`id` is the album's: selection check runs here, only when no `ids` name the photos)
                     let targets = match super::photo_ids(p, "album.addPhotos")? {
                         Some(ids) => ids,
                         None => {
@@ -2621,7 +2621,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     let (targets, skipped) = album_targets_or_err(s, "album.addPhotos", targets)?;
                     let mut photos = al.photos.clone();
                     let before = photos.len();
-                    // looked up, not searched for: adding thousands to a big album stays linear
+                    // looked up, not searched: adding thousands to a big album stays linear
                     let mut held: std::collections::HashSet<PhotoId> = photos.iter().copied().collect();
                     for t in targets {
                         if held.insert(t) {
@@ -2629,8 +2629,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     let added = photos.len() - before;
-                    // all of them were there already (or none was left to add): the album is unchanged,
-                    // so no undo step, and redo stays
+                    // all already there (or none left to add): album unchanged, no undo step, redo stays
                     if added == 0 {
                         return Ok(json!({"added": 0, "skipped": skipped}));
                     }
@@ -2718,7 +2717,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     let targets =
                         album_targets_or_err(s, "album.toggleTarget", super::photo_ids(p, "album.toggleTarget")?.unwrap_or_else(|| s.selected()))?;
                     let (targets, skipped) = targets;
-                    // nothing left to toggle (every id named is gone): no album is made or changed
+                    // nothing left to toggle (all named ids gone): no album made or changed
                     if targets.is_empty() {
                         let existing = s
                             .target_album
@@ -2740,7 +2739,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.toggleTarget", "no target collection"))?;
-                    // looked up, not searched for: thousands toggled in a big album stay linear
+                    // looked up, not searched: thousands toggled in a big album stay linear
                     let mut held: std::collections::HashSet<PhotoId> = al.photos.iter().copied().collect();
                     let all_in = targets.iter().all(|t| held.contains(t));
                     let photos: Vec<PhotoId> = if all_in {
@@ -2750,7 +2749,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         al.photos.iter().copied().chain(targets.iter().copied().filter(|t| held.insert(*t))).collect()
                     };
                     let name = al.name.clone();
-                    // photos that went in or came out: what a toast can say (not the ones that were in already)
+                    // photos that went in or came out (what a toast can say; not those already in)
                     let toggled = al.photos.len().abs_diff(photos.len());
                     let cover = al.cover.filter(|c| photos.contains(c)).or(photos.first().copied());
                     s.commit(
@@ -3008,7 +3007,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             _ => return Err(bad("album.removePhotos", "no album: pass `id` or show an album")),
                         },
                     };
-                    // (`id` is the album's: the selection check runs here, only when no `ids` name the photos)
+                    // (`id` is the album's: selection check runs here, only when no `ids` name the photos)
                     let targets = match super::photo_ids(p, "album.removePhotos")? {
                         Some(ids) => ids,
                         None => {
@@ -3034,8 +3033,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             )
         },
-        // `id` names the album, so the dispatcher always skips `has_active`: the body asks for an
-        // active photo only when the call names no `photo`.
+        // `id` names the album, so the dispatcher always skips `has_active`: the body wants an active photo only when
+        // the call names no `photo`.
         CommandSpec {
             explicit_targets: true,
             ..cmd!("album.setCover", "Set as Collection Cover", [], None, "{id: albumId, photo?: photoId}", has_active, |s, p| {

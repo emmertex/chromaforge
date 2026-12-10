@@ -130,8 +130,8 @@ pub fn needed(s: &DevelopSettings) -> bool {
     s.masks.iter().any(|m| m.components.iter().any(|c| wants(&c.shape)))
 }
 
-/// Whether the Subject selection is all of the analysis `s`'s masks read: every automatic one is a Subject, a
-/// Background or an Object found by its hint ([`AutoMasks::for_shape`]).
+/// Whether the Subject selection is all analysis `s`'s masks read: every automatic one is a Subject, a Background, or
+/// an Object found by its hint ([`AutoMasks::for_shape`]).
 fn only_subject(s: &DevelopSettings) -> bool {
     let mut shapes = s.masks.iter().flat_map(|m| &m.components).map(|c| &c.shape).filter(|shape| wants(shape));
     shapes.all(|shape| matches!(shape, MaskShape::Subject | MaskShape::Background | MaskShape::Object { .. }))
@@ -193,10 +193,10 @@ pub(crate) fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     frame
 }
 
-/// The picture a per-photo analysis of `src` is made from, when it is not `src` itself: the photo's fixed analysis
-/// source ([`SourceInfo::analysis`]), read here, only when an analysis has to be made. `None` (the render's own source
-/// is used): the render has none, the photo has no identity (its analyses are kept by the pixels), a Source filter
-/// changes what the analyses see (kept by the filtered pixels too), or the picture can't be read.
+/// Picture a per-photo analysis of `src` is made from when not `src` itself: the photo's fixed analysis source
+/// ([`SourceInfo::analysis`]), read only when an analysis has to be made. `None` (use the render's own source) when the
+/// render has none, the photo has no identity (analyses keyed by pixels), a Source filter changes what analyses see
+/// (also keyed by filtered pixels), or the picture can't be read.
 pub(crate) fn fixed_source(info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<Rgb32f>> {
     info.identity?;
     if s.active_plugin_filters(lcc_develop::FilterStage::Source).next().is_some() {
@@ -205,8 +205,8 @@ pub(crate) fn fixed_source(info: &SourceInfo, s: &DevelopSettings) -> Option<Arc
     info.analysis.as_ref()?.read().filter(|p| p.width > 0 && p.height > 0)
 }
 
-/// `src` at `edge` px on its long edge as the models sample it ([`analysis_frame`]): read from the photo's fixed
-/// analysis source when the render has one ([`fixed_source`]). With the sample's width and height.
+/// `src` at `edge` px on its long edge as the models sample it ([`analysis_frame`]), from the photo's fixed analysis
+/// source when the render has one ([`fixed_source`]). Returns the sample's width and height too.
 pub(crate) fn model_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, edge: usize) -> (Rgb32f, usize, usize) {
     let fixed = fixed_source(info, s);
     let src = fixed.as_deref().unwrap_or(src);
@@ -297,7 +297,7 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
-    // (an analysis of the Subject alone is kept apart from a whole one)
+    // a Subject-alone analysis is kept apart from a whole one
     let alone = want_subject && !want_depth && only_subject(s);
     let key = photo_key(src, info, s, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject, alone));
     let hit = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone());
@@ -315,8 +315,8 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
         }
         return with;
     }
-    // Subject and Background masks read the Subject grid alone. With the model's selection nothing else is analysed,
-    // and the photo's analysis source is read only if the model has to run: a kept selection costs no decode.
+    // Subject and Background masks read the Subject grid alone: nothing else is analysed with the model's selection, and
+    // the analysis source is read only if the model has to run (a kept selection costs no decode).
     let mut model_failed = false;
     if alone {
         match model_subject(src, info, s) {
@@ -331,8 +331,8 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
             None => model_failed = true,
         }
     }
-    // made from the photo's fixed analysis source when the render has one, read once for all of the models (each is
-    // then handed it as the source, keyed as this analysis is)
+    // from the photo's fixed analysis source when the render has one, read once for all models (each gets it as the
+    // source, keyed as this analysis is)
     let fixed = fixed_source(info, s);
     let plain = fixed.as_ref().map(|_| SourceInfo { analysis: None, ..info.clone() });
     let (src, info) = (fixed.as_deref().unwrap_or(src), plain.as_ref().unwrap_or(info));
@@ -1054,14 +1054,14 @@ mod tests {
     }
 
     /// A photo's Subject selection is made from its fixed analysis source ([`SourceInfo::analysis`]) whichever render
-    /// asks first, so the same photo exported in two runs of the app comes out the same (issue #1938). Before, the
-    /// first render to ask decided it for all: a run whose loupe had analysed the photo first (from its preview-size
-    /// source) exported another Subject mask than a run whose export got there first. Renders that carry the source
-    /// share one run of the model, which reads the source only when it runs; a render without one keeps its own.
+    /// asks first, so the same photo exports identically across app runs (issue #1938; before, the first render to ask
+    /// decided: a run whose loupe analysed first, from the preview-size source, exported a different Subject mask).
+    /// Renders carrying the source share one model run, which reads it only when it runs; a render without one keeps
+    /// its own.
     #[test]
     fn every_render_reads_the_photos_one_subject_whichever_asked_first() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // a photo no other test uses, with detail a smaller decode of it holds differently
+        // a photo no other test uses, with detail a smaller decode holds differently
         let scene = |w: usize, h: usize| {
             Rgb32f::from_fn(w, h, |x, y| {
                 let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
@@ -1073,7 +1073,7 @@ mod tests {
         let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = runs.clone();
-        // the model's answer is the red of what it is given
+        // the model's answer is the red of its input
         let model: Arc<SubjectModel> = Arc::new(move |rgb: &[u8], w: usize, h: usize| {
             counted.fetch_add(1, Ordering::SeqCst);
             Some(Plane { width: w, height: h, data: (0..w * h).map(|i| f32::from(rgb.get(i * 3).copied().unwrap_or(0)) / 255.0).collect() })
@@ -1107,13 +1107,13 @@ mod tests {
             let plan = crate::plan(src, info, &s, req);
             plan.mattes.as_ref().and_then(|m| m.auto.clone()).map(|a| a.subject.data.clone()).expect("a Subject mask has the analysis")
         };
-        // what each picture gives the model on its own
+        // what each picture gives the model alone
         set_subject_model(Some(model.clone()));
         let of_small = subject(&small, &own, &view);
         let of_large = subject(&large, &own, &export);
         let of_fixed = subject(&fixed, &own, &crate::RenderRequest::fit(540, 360));
         assert!(of_small != of_large && of_small != of_fixed && of_large != of_fixed, "three pictures, three answers (else this proves nothing)");
-        // a run whose export got there first, and a run whose loupe did: the same mask, made once from the fixed source
+        // export-first and loupe-first runs: same mask, made once from the fixed source
         for first_view in [false, true] {
             set_subject_model(Some(model.clone()));
             let (runs0, reads0) = (runs.load(Ordering::SeqCst), reads.load(Ordering::SeqCst));
@@ -1131,9 +1131,9 @@ mod tests {
         assert_eq!(subject(&small, &with_source, &view), of_fixed, "the shared one is unchanged by it");
     }
 
-    /// A photo whose AI masks are all Subject or Background is analysed for the Subject alone, and its analysis source
-    /// is read only when the model has to run: an export of a photo whose selection is kept decodes nothing extra
-    /// (issue #1938). A Sky mask beside them brings the whole analysis back, with the same Subject.
+    /// A photo whose AI masks are all Subject or Background is analysed for the Subject alone, reading its analysis
+    /// source only when the model has to run: exporting a photo with a kept selection decodes nothing extra (issue
+    /// #1938). A Sky mask beside them brings back the whole analysis, same Subject.
     #[test]
     fn a_kept_subject_needs_no_analysis_source() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1169,7 +1169,7 @@ mod tests {
         let first = for_source(&picture, &info, &subject_only);
         assert_eq!(reads.load(Ordering::SeqCst), 1, "read to make the selection");
         assert!(first.sky.data.is_empty() && first.person.is_none(), "nothing else is analysed");
-        // the analysis has left memory; the selection is kept
+        // analysis left memory; selection kept
         CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let again = for_source(&picture, &info, &subject_only);
         assert_eq!(reads.load(Ordering::SeqCst), 1, "a kept selection reads nothing");

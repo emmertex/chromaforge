@@ -10,7 +10,6 @@ const LAYOUT: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Signature {
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub geometry: Vec<f32>,
 
@@ -152,7 +151,6 @@ pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u
     let (cx, cy) = (cx / w as f32, cy / h as f32);
     let mut sig = Signature { geometry: face.landmarks.as_deref().map(geometry).unwrap_or_default(), ..Default::default() };
     if let Some(map) = map {
-
         let mut acc = [[0f32; 4]; 3];
         let classes = [4usize, 1, 3];
         let step = 1.0 / map.side.max(1) as f32;
@@ -166,7 +164,6 @@ pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u
                     && let Some(px) = pixel(rgb, w, h, u, v)
                 {
                     for (k, c) in classes.iter().enumerate() {
-
                         if k == 0 && v < cy + 0.6 * fh {
                             continue;
                         }
@@ -226,7 +223,6 @@ fn rms(a: &[f32], b: &[f32]) -> Option<f32> {
 }
 
 pub fn similarity(a: &Signature, b: &Signature) -> f32 {
-
     let mut z = -0.84f32;
     let mut any = false;
     let mut add = |d: Option<f32>, w: f32, mean: f32, spread: f32| {
@@ -260,7 +256,6 @@ pub fn best_match(probe: &Signature, known: &[(String, Vec<Signature>)], thresho
         .iter()
         .enumerate()
         .filter_map(|(i, (_, sigs))| {
-
             let mut s: Vec<f32> = sigs.iter().map(|q| similarity(probe, q)).collect();
             s.sort_by(|a, b| b.total_cmp(a));
             let top: Vec<f32> = s.into_iter().take(2).collect();

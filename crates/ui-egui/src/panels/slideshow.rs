@@ -1,4 +1,3 @@
-
 use egui::{Align2, Color32, Pos2, Rect, pos2, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::slideshow::{Item, Playback, Tick, Title};

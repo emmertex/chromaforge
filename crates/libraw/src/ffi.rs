@@ -40,7 +40,7 @@ struct Handle(*mut c_void);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-    // SAFETY: `self.0` came from `lcc_libraw_open` (non-null) and is closed exactly once, here.
+        // SAFETY: `self.0` came from `lcc_libraw_open` (non-null) and is closed exactly once, here.
         unsafe { lcc_libraw_close(self.0) }
     }
 }

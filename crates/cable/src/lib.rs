@@ -1,17 +1,14 @@
-//! Cable remover: wires and cables of any kind (power lines against the sky, a cord curled on a floor, a cord
-//! hanging from a nightstand, cables indoors).
+//! Cable remover: wires/cables of any kind (power lines, floor cords, indoor cables).
 //!
-//! * [`detect`]: a multi-scale thin-line (ridge) detector on the photo's luma, so it finds dark and bright lines
-//!   of any curvature, not only straight ones, then traces and filters them ([`Cable`]).
-//! * [`snap`]: a brush stroke along a cable becomes the cable's own path (a least-cost path through the ridge
-//!   response, kept inside a corridor around the stroke).
-//! * [`fill`]: removes the line: a smooth membrane across it, then grain taken from the photo's own pixels beside
-//!   the line, chosen where the smooth tone matches, so bokeh and sky keep their texture.
+//! * [`detect`]: multi-scale thin-line (ridge) detector on luma (dark or bright, any curvature); traces and filters
+//!   ([`Cable`]).
+//! * [`snap`]: brush stroke -> the cable's own path (least-cost path through the ridge response, kept in a corridor).
+//! * [`fill`]: smooth membrane across the line, then grain from the photo's own pixels beside it (donors chosen
+//!   where the smooth tone matches, so bokeh/sky keep texture).
 //!
-//! No model and no weights: the detector is our own code (no licence to carry). Everything is deterministic, and
-//! hostile sizes or values return nothing instead of panicking.
+//! No model/weights: own detector (no licence to carry). Deterministic; hostile sizes/values return nothing.
 //!
-//! Buffers: luma is `w × h` floats in linear light; colour is interleaved `w × h × 3`.
+//! Buffers: luma is `w × h` linear-light floats; colour is interleaved `w × h × 3`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -24,7 +21,7 @@ pub use detect::{Params, detect, ridge_response};
 pub use fill::{fill, hole_mask};
 pub use snap::snap;
 
-/// A detected cable: its centre line in pixel coordinates (of the buffer it was found in) and its half width.
+/// A detected cable: centre line in pixel coordinates (of the source buffer) and half width.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cable {
     pub points: Vec<(f32, f32)>,
@@ -45,12 +42,12 @@ pub(crate) fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
-/// `true` when `w × h` is a size the detector will work on (non-zero, no overflow, a sane number of pixels).
+/// `w × h` is workable: at least 8×8, no overflow, matches `len`, at most 2^28 px.
 pub(crate) fn size_ok(w: usize, h: usize, len: usize) -> bool {
     w >= 8 && h >= 8 && w.checked_mul(h) == Some(len) && len <= (1 << 28)
 }
 
-/// Resample `pts` at about `step` pixel spacing (the end points kept).
+/// Resample `pts` at ~`step` px spacing (end points kept).
 pub fn resample(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
     let step = step.max(0.05);
     let Some(&first) = pts.first() else { return Vec::new() };

@@ -3353,10 +3353,9 @@ impl LccApp {
         });
     }
 
-    /// Returns how many events at the end of `raw.events` are a synthetic pointer event and what was
-    /// put with it (the move before it, the modifiers it carries; 0 for a frame of keys or none): the
-    /// window's own events come first, and
-    /// what runs next takes only Tab keys out ([`shell::defer_tabs`]).
+    /// Returns how many events at the end of `raw.events` are a synthetic pointer event and what was put with it (the
+    /// move before it, the modifiers it carries; 0 for a frame of keys or none): the window's own events come first,
+    /// and what runs next takes only Tab keys out ([`shell::defer_tabs`]).
     fn synthetic_input(&mut self, raw: &mut egui::RawInput) -> usize {
         // the frame after a synthetic release / key: modifiers back up
         if std::mem::take(&mut self.synthetic_mods_release) && self.synthetic_mods != egui::Modifiers::NONE {

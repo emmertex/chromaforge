@@ -132,7 +132,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 d.grain.amount = 0.0;
             })?;
             let channel = p.get("channel").and_then(Value::as_str).unwrap_or("parametric");
-            // one channel vocabulary with `develop.curve` and `curve.reset`: a misspelling is refused, not read as the master curve
+            // channel names shared with `develop.curve`/`curve.reset`: a misspelling is refused, not read as master
             let point_channel = match channel {
                 "parametric" => None,
                 other => Some(lcc_develop::PointChannel::parse(other).ok_or_else(|| {

@@ -2224,8 +2224,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if app.ui.right == Masking {
                     crate::panels::masking::disarm(app);
                 }
-                // back to the panel shown before the tool (hidden if it was); Guided Upright, armed
-                // from the Edit panel's Transform section (issue #1684), only puts the tool down
+                // back to the panel shown before the tool (hidden if it was); Guided Upright, armed from the Edit
+                // panel's Transform section (issue #1684), only puts the tool down
                 if matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
                     app.ui.right = app.ui.leave_tool();
                 }
@@ -3954,21 +3954,21 @@ fn thumb_size_view(app: &LccApp) -> bool {
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
-/// Whether `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye,
-/// Masking) or the Transform section's Guided Upright is armed, with no dialog. Return is free
-/// otherwise (a clip in the loupe takes it: `video_ui::handle_keys`).
+/// `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye, Masking) or Guided
+/// Upright (Transform section) is armed, no dialog. Otherwise Return is free (a loupe clip takes it:
+/// `video_ui::handle_keys`).
 pub(crate) fn tool_done_acts(app: &LccApp) -> bool {
     use RightPanel::*;
     app.ui.dialog.is_none() && (matches!(app.ui.right, Crop | Remove | RedEye | Masking) || (app.ui.right == Edit && app.ui.tool == "guidedUpright"))
 }
 
-/// Whether Photo Merge ▸ Delete Sources has sources to delete for photo `id` (the active one when `None`).
+/// Photo Merge ▸ Delete Sources has sources to delete for photo `id` (active when `None`).
 pub fn merge_sources_present(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
     id.or(app.session.active()).and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
 }
 
-/// Whether Open Original in Other Editor can hand photo `id` (the active one when `None`) over: only a file type the
-/// app reads (#2135); the extension alone decides, so no disk or share is touched while a menu is drawn.
+/// Open Original in Other Editor can hand over photo `id` (active when `None`): only app-readable file types
+/// (#2135); decided by extension alone, so no disk/share access while a menu is drawn.
 pub fn opens_original(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
     app.services.open_with.is_some()
         && id.or(app.session.active()).and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
@@ -3977,7 +3977,7 @@ pub fn opens_original(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
         })
 }
 
-/// Whether Show in Finder can show any of `ids`' files.
+/// Show in Finder can show any of `ids`' files.
 pub fn can_reveal(app: &LccApp, ids: &[lcc_catalog::PhotoId]) -> bool {
     (app.services.reveal.is_some() || app.services.reveal_many.is_some())
         && ids.iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
@@ -4457,9 +4457,9 @@ pub(crate) fn unplaceable_note(skipped: &Value) -> String {
     crate::i18n::tr_format!("; {unplaceable} with a time the zone can't place", unplaceable = unplaceable)
 }
 
-/// What `curve.importPresets` left out of a file, for the end of its toast: the first preset it dropped and why (the
-/// reply lists every one, with the reason as engine text, which is not translated), then `…` when there are more.
-/// Empty when nothing was left out, so the count a toast gives is never the whole story for a file with a bad preset.
+/// Toast suffix for what `curve.importPresets` left out: first dropped preset and why (the reply lists all, reasons
+/// as untranslated engine text), then `…` if more. Empty when nothing was dropped, so a toast's count never hides a
+/// bad preset.
 fn curve_import_note(reply: &Value) -> String {
     let dropped = reply["dropped"].as_array().map_or(&[][..], Vec::as_slice);
     let Some(first) = dropped.first() else { return String::new() };
@@ -4472,8 +4472,8 @@ fn curve_import_note(reply: &Value) -> String {
 mod curve_import_note_tests {
     use super::*;
 
-    /// One preset of a file that can't be used is named in the toast with its reason; a clean import adds nothing; more
-    /// than one is marked, and a reply without the key (an older engine) adds nothing.
+    /// One unusable preset is named with its reason; a clean import adds nothing; several are marked; a reply
+    /// without the key (older engine) adds nothing.
     #[test]
     fn the_curve_import_toast_says_what_was_left_out() {
         assert_eq!(curve_import_note(&json!({"dropped": []})), "");

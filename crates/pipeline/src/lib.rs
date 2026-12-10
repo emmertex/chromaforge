@@ -82,8 +82,8 @@ pub struct SourceIdentity {
     pub size: [usize; 2],
 }
 
-/// Reads the picture a photo's per-photo analyses are made from ([`SourceInfo::analysis`]); `None` when it can't be
-/// read. Compared by identity (so [`SourceInfo`] stays `PartialEq`).
+/// Reads the picture a photo's per-photo analyses are made from ([`SourceInfo::analysis`]); `None` when unreadable.
+/// Compared by identity (so [`SourceInfo`] stays `PartialEq`).
 #[derive(Clone)]
 pub struct AnalysisSource(pub Arc<dyn Fn() -> Option<Arc<Rgb32f>> + Send + Sync>);
 
@@ -149,17 +149,16 @@ pub struct SourceInfo {
     pub avoid: Option<Arc<Vec<[f64; 4]>>>,
     /// Pre-demosaic hot/dead/stuck pixel repair (`None` if not raw).
     pub pixels: Option<PixelRepair>,
-    /// The original's identity (its file and content), the same at every size it is decoded at:
-    /// per-photo analyses that take seconds (the Subject and scene models' selections,
-    /// [`auto_mask::for_source`]) are kept by it, so the loupe's and a 1:1 window's renders share
-    /// one run. They are made from the photo's fixed analysis source ([`SourceInfo::analysis`]), never from whichever
-    /// render asked first; a render without one keeps its own (see `plan`). `None`: they are kept by the pixels (a
-    /// source of another size runs them again).
+    /// The original's identity (file and content), the same at every decode size: slow per-photo analyses (Subject and
+    /// scene model selections, [`auto_mask::for_source`]) are kept by it, so the loupe's and a 1:1 window's renders
+    /// share one run. Made from the photo's fixed analysis source ([`SourceInfo::analysis`]), never whichever render
+    /// asked first; a render without one keeps its own (see `plan`). `None`: kept by the pixels (a source of another
+    /// size reruns them).
     pub identity: Option<SourceIdentity>,
-    /// The one picture of the photo its per-photo analyses are made from (the Subject, scene and depth models, the sky
+    /// The one picture of the photo its per-photo analyses are made from (Subject, scene and depth models, sky
     /// analysis), read only when one has to be made: the session's preview-size decode of the original. Every render
-    /// that carries it reads the same masks, whatever its own source's size and whichever render asked first (issue
-    /// #1938). `None`: a render makes them from its own source and keeps them apart.
+    /// carrying it reads the same masks, whatever its own source's size or which render asked first (issue #1938).
+    /// `None`: a render makes them from its own source and keeps them apart.
     pub analysis: Option<AnalysisSource>,
     /// Raw sources: where the developed picture sits in the active area and on the sensor (the same placement the
     /// raw's gain table uses), for a flat-field map ([`vignetting_calibration::field_for`]). `None`: not a raw.
@@ -755,14 +754,14 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     warnings
 }
 
-/// The source facts a render's per-photo analyses are keyed by ([`auto_mask::photo_key`]). A render that carries the
-/// photo's fixed analysis source ([`SourceInfo::analysis`]) keys them by the photo alone: they are made from that one
-/// picture whichever render asks first, so the loupe, a 1:1 window and an export share one run of the models and an
-/// export reads the same masks in every run of the app. A render without it keys them by the size of its own decode,
-/// so it never takes, or leaves behind, an analysis made from another render's picture: before this the first render
-/// to ask decided the masks for every later one, and the same photo exported in two runs of the app came out two ways
-/// (issue #1938: the loupe's 2560 px source or the export's own, 80 levels apart on 2 % of a masked photo). `None`:
-/// `info` as it is (a fixed analysis source, or no identity: the analyses are then keyed by the pixels).
+/// The source facts a render's per-photo analyses are keyed by ([`auto_mask::photo_key`]). A render carrying the
+/// photo's fixed analysis source ([`SourceInfo::analysis`]) keys them by the photo alone: made from that one picture
+/// whichever render asks first, so the loupe, a 1:1 window and an export share one run of the models and an export
+/// reads the same masks in every app run. A render without it keys them by its own decode size, so it never takes, or
+/// leaves behind, an analysis made from another render's picture (before: the first render to ask decided the masks
+/// for every later one, and the same photo exported in two runs came out two ways; issue #1938: loupe's 2560 px
+/// source vs the export's own, 80 levels apart on 2 % of a masked photo). `None`: `info` as is (a fixed analysis
+/// source, or no identity: analyses keyed by the pixels).
 fn analysis_info(src: &Rgb32f, info: &SourceInfo) -> Option<SourceInfo> {
     let id = info.identity.filter(|_| info.analysis.is_none())?;
     let key = hash_of((id.key, "own source", src.width, src.height));

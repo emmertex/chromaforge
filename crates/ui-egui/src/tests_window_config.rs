@@ -1,5 +1,4 @@
-//! Each catalog's window configuration ([`crate::window_config`]): the records, `ui.json`'s
-//! layout, and what a catalog switch saves and applies.
+//! Per-catalog window configuration ([`crate::window_config`]): records, `ui.json` layout, catalog-switch save/apply.
 
 use serde_json::{Value, json};
 
@@ -33,7 +32,7 @@ fn place(w: f32, h: f32, x: f32, y: f32) -> WindowPlace {
     WindowPlace { size: [w, h], zoomed: false, position: Some([x, y]) }
 }
 
-/// The `ui.json` the app writes for `ui` (as `PrefsWriter` makes it).
+/// The `ui.json` the app writes for `ui` (via `PrefsWriter`).
 fn file_of(ui: &UiState) -> Value {
     let mut v = serde_json::to_value(ui).unwrap();
     window_config::ui_json_to_file(&mut v);
@@ -51,14 +50,13 @@ fn windows_of(dir: &std::path::Path) -> Option<Value> {
     lcc_catalog::library::CatalogSettings::load(dir).windows
 }
 
-/// Given each field of both windows' records, when the app settings are written and read back,
-/// then every one comes back as it was.
+/// Every field of both windows' records survives a settings write/read round trip.
 #[test]
 fn every_window_field_survives_the_app_settings() {
     let mut ui = UiState {
         window: Some(WindowPlace { size: [1500.0, 950.0], zoomed: true, position: Some([-1200.0, 40.0]) }),
         screen_mode: ScreenMode::FullScreenHidePanels,
-        // (smaller than the Primary may be: the Secondary has a smallest of its own)
+        // (smaller than the Primary's minimum: the Secondary has its own)
         second_display: Some(place(700.0, 500.0, 2600.0, 80.0)),
         second_window: true,
         second_mode: SecondMode::Survey,
@@ -70,7 +68,7 @@ fn every_window_field_survives_the_app_settings() {
     assert_eq!(back.second_display, ui.second_display, "the Secondary's frame");
     assert!(back.second_window, "the Secondary open");
     assert_eq!(back.second_mode, SecondMode::Survey, "what it shows");
-    // and the same through a catalog's records
+    // same through a catalog's records
     let mut other = UiState::default();
     window_config::apply_catalog_record(&mut other, &window_config::catalog_record(&ui));
     assert_eq!(
@@ -83,8 +81,8 @@ fn every_window_field_survives_the_app_settings() {
     }
 }
 
-/// Given the app settings as written, then the screen mode and the Secondary's open and view are
-/// inside the window records, the keys they replace are gone, and Full Screen Preview is not there.
+/// Written settings: screen mode and the Secondary's open/view live inside the window records; replaced keys gone;
+/// no Full Screen Preview.
 #[test]
 fn the_records_replace_the_older_keys() {
     let ui = UiState {
@@ -104,9 +102,8 @@ fn the_records_replace_the_older_keys() {
     assert_eq!(v["secondDisplay"]["screenMode"], "normal", "the Secondary has no full screen of its own yet");
 }
 
-/// Given app settings from before the records (top-level `screenMode`, `secondWindow`,
-/// `secondMode`, `fullscreen`), when they are read, then the older keys are taken, except Full
-/// Screen Preview, which never reopens; and a record's value wins over an older key beside it.
+/// Pre-records settings (top-level `screenMode`, `secondWindow`, `secondMode`, `fullscreen`) are read, except Full
+/// Screen Preview (never reopens); a record's value wins over an older key beside it.
 #[test]
 fn older_app_settings_are_read_once_into_the_records() {
     let old =
@@ -117,15 +114,14 @@ fn older_app_settings_are_read_once_into_the_records() {
     assert_eq!(ui.second_mode, SecondMode::Compare);
     assert!(!ui.fullscreen, "Full Screen Preview is never reopened");
     assert_eq!(ui.window.map(|w| w.size), Some([1300.0, 800.0]));
-    // an older release ran since and wrote its keys again: the records win
+    // an older release rewrote its keys since: records win
     let both = json!({"window": {"size": [1300.0, 800.0], "screenMode": "normal"}, "screenMode": "fullScreen",
         "secondDisplay": {"open": false, "view": "loupe"}, "secondWindow": true, "secondMode": "grid"});
     let ui = read_file(both);
     assert_eq!((ui.screen_mode, ui.second_window, ui.second_mode), (ScreenMode::Normal, false, SecondMode::Loupe));
 }
 
-/// The fields of the app settings this change touches, as the last release (26.49.3) declares
-/// them: strict, as there.
+/// The app-settings fields this change touches, as the last release (26.49.3) declares them (strict, as there).
 #[derive(serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 #[allow(dead_code)]
@@ -153,8 +149,8 @@ impl Default for Released {
     }
 }
 
-/// Given the app settings this version writes, when a release from before reads them, then they
-/// parse (nothing it knows changed type, so the file is not set aside) and its window is kept.
+/// Settings written by this version parse in the previous release (no known field changed type, so the file isn't
+/// set aside) and its window is kept.
 #[test]
 fn a_release_from_before_reads_the_new_app_settings() {
     let ui = UiState {
@@ -168,12 +164,12 @@ fn a_release_from_before_reads_the_new_app_settings() {
     let old: Released = serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("an older release would set the file aside: {e}\n{v}"));
     assert_eq!(old.window, ui.window, "its window is read as before");
     assert!(!old.second_window, "it reads the Secondary as closed");
-    // and the whole of today's state, as the strict type it is, reads the file too
+    // the whole current state, as its strict type, reads the file too
     let _: UiState = serde_json::from_value(v).unwrap();
 }
 
-/// Given records with values no version writes, when they are read, then each value that is
-/// one is taken, the others are left out (never a panic, never the whole record lost).
+/// Records with values no version writes: valid values are taken, others dropped (no panic, never the whole record
+/// lost).
 #[test]
 fn a_hostile_record_keeps_what_reads() {
     let cases = [
@@ -193,7 +189,7 @@ fn a_hostile_record_keeps_what_reads() {
             assert!(p.position.is_none_or(|q| q.iter().all(|c| c.abs() <= 16_384.0)), "a place no desktop has is dropped: {v}");
         }
     }
-    // applied to a window, a bad frame leaves the last good one
+    // applied to a window, a bad frame keeps the last good one
     let mut ui = UiState { window: Some(place(1000.0, 700.0, 5.0, 5.0)), ..UiState::default() };
     let applied = window_config::apply_catalog_record(
         &mut ui,
@@ -205,7 +201,7 @@ fn a_hostile_record_keeps_what_reads() {
     assert_eq!(ui.window_fullscreen, Some(true), "the window is asked into full screen");
 }
 
-/// Runs frames for `secs` of the interface's clock.
+/// Runs frames for `secs` of the UI clock.
 fn run_for(h: &mut Headless, secs: f64) {
     let until = h.time + secs;
     while h.time < until {
@@ -220,9 +216,8 @@ fn app_on(dir: &std::path::Path) -> Headless {
     h
 }
 
-/// Given two catalogs, when the windows change in one and the app switches to the other and
-/// back, then each catalog keeps its own windows: the new one starts from the last-used one's,
-/// its own changes never reach the first, and the first's come back when it opens again.
+/// Two catalogs: each keeps its own windows across switches; a new one starts from the last-used one's, its changes
+/// never reach the first, and the first's return when reopened.
 #[test]
 fn a_catalog_switch_keeps_each_catalogs_windows() {
     let s = Scratch::new("switch");
@@ -264,8 +259,7 @@ fn a_catalog_switch_keeps_each_catalogs_windows() {
     assert_eq!(Record::read(&windows_of(&a).unwrap()["primary"], crate::window_place::MIN_SIZE).place, Some(in_a));
 }
 
-/// Given the windows changed and Full Screen Preview on, then the catalog's records hold the
-/// screen mode beneath the preview, and no preview.
+/// With Full Screen Preview on, the catalog's records hold the screen mode beneath it, not the preview.
 #[test]
 fn full_screen_preview_is_never_saved_with_the_catalog() {
     let s = Scratch::new("preview");
@@ -280,9 +274,8 @@ fn full_screen_preview_is_never_saved_with_the_catalog() {
     assert!(!saved.to_string().contains("fullscreen"), "no preview: {saved}");
 }
 
-/// Given an app whose host has no windows to save (headless, a snapshot), then nothing is
-/// written into the catalog; and once on, a catalog settings file that can't be read is never
-/// written over.
+/// A host with no windows to save (headless, snapshot) writes nothing into the catalog; an unreadable catalog
+/// settings file is never overwritten.
 #[test]
 fn the_catalog_is_written_only_by_a_window_host_and_never_over_a_damaged_file() {
     let s = Scratch::new("guard");

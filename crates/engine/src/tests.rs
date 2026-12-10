@@ -2600,9 +2600,8 @@ fn auto_sync_refits_a_crop_like_sync() {
     assert_eq!(crop_of_tall(true), crop_of_tall(false));
 }
 
-/// The photo menu names the photo right-clicked: a command given `ids` / `id` acts on those photos, whatever
-/// is selected, also with nothing selected or a selection its menu check would refuse (a stack command on a selection
-/// with no stack), and leaves the selection and the active photo alone.
+/// A command given `ids`/`id` (the right-clicked photo) acts on those photos whatever is selected (even nothing, or a
+/// selection its menu check would refuse, e.g. stack command with no stack); selection and active photo untouched.
 #[test]
 fn commands_given_their_photos_act_on_them_whatever_is_selected() {
     use lcc_catalog::{AlbumId, Flag, PhotoId};
@@ -2620,7 +2619,7 @@ fn commands_given_their_photos_act_on_them_whatever_is_selected() {
         s.execute("develop.copy", &json!({"id": b.0})).unwrap();
         (s, [a, b, c, d], AlbumId(al))
     };
-    // each check gets the session after the call and one as set up (`was`)
+    // each check gets the session after the call and the as-set-up one (`was`)
     type Check = fn(&Session, &Session, [PhotoId; 4], AlbumId) -> bool;
     let (_, [a, b, c, d], al) = setup();
     let calls: [(&str, Value, Check); 23] = [
@@ -2690,8 +2689,7 @@ fn commands_given_their_photos_act_on_them_whatever_is_selected() {
     assert!(s.execute("album.setCover", &json!({"id": al.0})).is_err(), "no active photo and no `photo`: refused as before");
 }
 
-/// Create Version and Copy Edit Settings take the photo as `id`; without it, the active photo as before. A photo the
-/// library doesn't have is an error.
+/// Create Version and Copy Edit Settings take the photo as `id` (default: active photo); an unknown photo errors.
 #[test]
 fn create_version_and_copy_settings_take_the_photo_as_id() {
     let mut s = demo();

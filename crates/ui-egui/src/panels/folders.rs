@@ -1,4 +1,3 @@
-
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use serde_json::json;
 

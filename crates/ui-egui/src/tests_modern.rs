@@ -190,7 +190,6 @@ fn a_tap_opens_the_photo_under_the_finger_not_the_one_active_before() {
 
 #[test]
 fn the_empty_library_offers_finger_sized_ways_in_without_desktop_hints() {
-
     for size in [[412.0, 960.0], [1092.0, 984.0]] {
         let app = LccApp::new(lcc_engine::Session::new(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, size, 1.0);

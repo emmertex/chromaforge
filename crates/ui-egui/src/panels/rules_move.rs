@@ -1,4 +1,3 @@
-
 use lcc_catalog::{Rule, RuleSet};
 
 pub const MAX_GROUP_DEPTH: usize = 3;

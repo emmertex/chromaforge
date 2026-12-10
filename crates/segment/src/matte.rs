@@ -86,7 +86,6 @@ pub fn clean_owners(owner: &mut [u16], side: usize, seeds: &[Option<usize>]) {
         }
     }
     for (o, k) in owner.iter_mut().zip(&keep) {
-
         let seeded = usize::from(*o) < seeds.len() && seeds.get(usize::from(*o)).is_some_and(Option::is_some);
         if *o != NOBODY && seeded && !*k {
             *o = NOBODY;
@@ -282,7 +281,6 @@ pub fn cell_colours(rgb: &[u8], w: usize, h: usize, side: usize, rect: [f64; 4])
     for j in 0..side {
         let (y0, y1) = span(j, rect[1], rect[3], h);
         for (i, &(x0, x1)) in xs.iter().enumerate() {
-
             let (sx, sy) = ((x1 - x0).div_ceil(4).max(1), (y1 - y0).div_ceil(4).max(1));
             let mut acc = [0f32; 3];
             let mut n = 0f32;
@@ -370,7 +368,6 @@ pub fn fill_sky_holes(cov: &mut [f32], guide: &[f32], foliage: &[f32], side: usi
         mean.push(m);
     }
     for k in 0..n {
-
         let reach = smoothstep(0.05, 0.2, foliage[k]) * smoothstep(0.002, 0.02, weight[k]);
         if reach <= 0.0 {
             continue;
@@ -483,7 +480,6 @@ mod tests {
 
     #[test]
     fn regions_are_four_connected() {
-
         let cov = [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let (label, count) = regions(&cov, 4, 0.5);
         assert_eq!(count, 3);
@@ -497,7 +493,6 @@ mod tests {
 
     #[test]
     fn a_coarse_mask_lands_on_the_photos_edge_without_a_halo() {
-
         let (w, h) = (256usize, 256usize);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -531,7 +526,6 @@ mod tests {
                 let k = j * side + i;
                 let sky = [0.5, 0.7, 0.95];
                 let c = if j < 24 && (10..12).contains(&i) && (8..20).contains(&j) {
-
                     cov[k] = 1.0;
                     foliage[k] = 0.5;
                     [0.2, 0.15, 0.1]
@@ -539,11 +533,9 @@ mod tests {
                     cov[k] = 1.0;
                     sky
                 } else if i < 32 {
-
                     foliage[k] = 1.0;
                     if (i + j) % 4 == 0 { sky } else { [0.15, 0.35, 0.1] }
                 } else {
-
                     [0.95, 0.95, 0.95]
                 };
                 guide[k * 3..k * 3 + 3].copy_from_slice(&c);
@@ -568,7 +560,6 @@ mod tests {
 
     #[test]
     fn cell_colours_average_and_reject_bad_input() {
-
         let mut rgb = vec![0u8; 4 * 2 * 3];
         for y in 0..2 {
             for x in 2..4 {

@@ -14,7 +14,6 @@ pub const FOUND: f32 = 0.15;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Example {
-
     #[serde(with = "b64")]
     pub positives: Vec<Vec<f32>>,
     #[serde(with = "b64")]

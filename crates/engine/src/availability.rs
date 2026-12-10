@@ -141,8 +141,8 @@ impl State {
         self.sweep = VecDeque::new();
     }
 
-    /// Forget every answer kept (the probe was replaced, or another library was opened: what was found
-    /// gone belongs to the old one). What is asked or swept is left to the worker.
+    /// Forget every kept answer (probe replaced or another library opened: found-gone belongs to the old one);
+    /// asked/swept state is left to the worker.
     fn forget_answers(&mut self) {
         self.known.clear();
         self.there.clear();
@@ -150,9 +150,8 @@ impl State {
         self.gone_generation += 1;
     }
 
-    /// The worker could not start (or died): the next question starts one again. Everything it was to
-    /// check is dropped, so the same path asked about again is queued afresh, not taken for one the
-    /// worker already has.
+    /// Worker could not start (or died): the next question starts one. Everything it was to check is dropped, so a
+    /// re-asked path is queued afresh, not taken for one the worker has.
     fn worker_lost(&mut self) {
         self.worker = false;
         self.queue.clear();
@@ -161,8 +160,7 @@ impl State {
     }
 }
 
-/// Frees the worker's place if its thread unwinds (a panicking waker or probe that got past the guards
-/// around them), so a later question starts another.
+/// Frees the worker's place if its thread unwinds (waker/probe panic past their guards) so a later question starts one.
 struct WorkerGuard(Arc<Mutex<State>>);
 
 impl Drop for WorkerGuard {
@@ -291,7 +289,7 @@ impl Availability {
     pub fn restart_sweeps(&self) -> u64 {
         let mut st = lock(&self.state);
         st.end_sweep();
-        // (what the old library's files were found to be is not what the next one's are)
+        // (old library's file states don't apply to the next)
         st.forget_answers();
         st.sweep_epoch += 1;
         st.sweep_epoch
@@ -368,9 +366,8 @@ impl Availability {
                         },
                     }
                 };
-                // A probe that panics (only an injected one can) finds nothing out: the question is dropped, so
-                // it is asked again, and the worker goes on.
-                // (`guard::catch` logs what the panic said)
+                // a panicking probe (only an injected one) finds nothing: question dropped, asked again, worker goes on
+                // (`guard::catch` logs the panic)
                 let Ok(ok) = crate::guard::catch("availability: the check of a file", || probe(&path)) else {
                     if asked {
                         lock(&state).queued.remove(&path);
@@ -392,13 +389,13 @@ impl Availability {
                     (asked && changed) || gone_changed
                 };
                 if wakes {
-                    // (a panic is logged, with its message, by `guard::catch`; the worker goes on)
+                    // (`guard::catch` logs the panic; the worker goes on)
                     let _ = crate::guard::catch("availability: the wake-up", || wake());
                 }
             }
         });
         if started.is_err() {
-            // try again on the next question, which is queued afresh; a sweep nobody works on would refuse every new one
+            // retry on the next question (queued afresh); a sweep nobody works on would refuse every new one
             lock(&self.state).worker_lost();
         }
     }
@@ -918,7 +915,7 @@ mod tests {
         assert!(a.is_offline("moved"), "found gone: not forgotten with the answers found there");
     }
 
-    /// A probe that counts its calls (and, while `gate` is shut, holds every one: a sleeping share).
+    /// Probe counting its calls (holds each while `gate` is shut: a sleeping share).
     fn counting(gate: &Arc<std::sync::atomic::AtomicBool>) -> (Availability, Arc<AtomicUsize>) {
         let mut a = Availability::default();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -935,8 +932,8 @@ mod tests {
         (a, calls)
     }
 
-    /// The UI asks every frame: against a blocked probe the same path is queued and checked once, and a fresh answer is
-    /// not checked again however often it is asked about.
+    /// UI asks every frame: against a blocked probe a path is queued and checked once; a fresh answer is never
+    /// rechecked however often asked.
     #[test]
     fn asking_again_neither_queues_a_path_twice_nor_rechecks_a_fresh_answer() {
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -949,14 +946,14 @@ mod tests {
         wait_until("the answer", || a.exists("slow") == Some(true));
         wait_idle(&a);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "checked once for all those questions");
-        // answered and fresh: asking is free
+        // fresh answer: asking is free
         for _ in 0..200 {
             assert_eq!(a.exists("slow"), Some(true));
         }
         assert_eq!(a.pending(), 0, "a fresh answer is not queued again");
         wait_idle(&a);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "and not checked again");
-        // an old one is checked again, once, however often it is asked about meanwhile
+        // stale answer: rechecked once however often asked meanwhile
         age(&a, "slow", RECHECK + Duration::from_secs(1));
         gate.store(false, Ordering::SeqCst);
         for _ in 0..200 {
@@ -984,8 +981,8 @@ mod tests {
         assert_eq!(a.gone_len(), 1);
     }
 
-    /// What was found gone belongs to the library that was open: another library, or another probe, starts with none
-    /// of it (the Missing Photos count is made of it), and what [`Availability::is_offline`] says changed.
+    /// Found-gone belongs to the open library: another library or probe starts with none (Missing Photos count is
+    /// made of it), and [`Availability::is_offline`] changes accordingly.
     #[test]
     fn replacing_the_probe_or_restarting_the_sweeps_forgets_what_was_found_gone() {
         for restart in [false, true] {
@@ -1006,8 +1003,7 @@ mod tests {
         }
     }
 
-    /// A worker that could not start (or died) leaves nothing behind that stops the next question from starting one:
-    /// the path that was waiting is asked afresh, not taken for one the worker has.
+    /// A lost worker leaves nothing blocking the next question from starting one; the waiting path is asked afresh.
     #[test]
     fn after_a_lost_worker_the_same_path_asked_again_is_checked() {
         let (a, _, _) = logged();
@@ -1024,7 +1020,7 @@ mod tests {
         wait_until("the answer", || a.exists("p") == Some(true));
     }
 
-    /// A probe that panics finds nothing out: the worker is not left claiming to run, and the question is asked again.
+    /// A panicking probe finds nothing: worker not left claiming to run; question asked again.
     #[test]
     fn a_probe_that_panics_does_not_stop_the_worker_for_good() {
         let mut a = Availability::default();
@@ -1047,8 +1043,8 @@ mod tests {
         wait_until("another path", || a.exists("other") == Some(true));
     }
 
-    /// A wake-up that panics (the frontend's repaint request) is caught like a probe's panic: the answer it announced is
-    /// kept, and the worker goes on to answer the next question.
+    /// A panicking wake-up (frontend repaint request) is caught like a probe panic: the announced answer is kept,
+    /// the worker continues.
     #[test]
     fn a_wake_up_that_panics_does_not_stop_the_worker() {
         let mut a = Availability::default();
@@ -1067,8 +1063,8 @@ mod tests {
         wait_until("the second answer", || a.exists("second") == Some(true));
     }
 
-    /// A thread that unwinds with the worker's guard alive (outside the probe and the wake-up, which are caught) frees
-    /// the worker's place and drops what it was to check; a thread that ends normally leaves both alone.
+    /// Unwinding with the worker guard alive (outside the caught probe/wake-up) frees the worker's place and drops
+    /// its pending checks; a normal end leaves both alone.
     #[test]
     fn a_worker_that_unwinds_frees_its_place_but_one_that_returns_does_not() {
         let state: Arc<Mutex<State>> = Arc::default();

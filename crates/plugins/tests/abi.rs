@@ -1747,9 +1747,8 @@ fn program_run_waits_for_the_program_and_its_folder_goes_with_the_call() {
     assert!(host.stopped && host.ran.is_empty());
 }
 
-/// A call that isn't a job, stopped as Quit Anyway stops a background hook
-/// ([`lcc_plugins::PendingCall::run_stoppable`]): a `program.run` wait in progress ends, later host calls fail with
-/// "shutting down", and the `job.*` calls stay a job's.
+/// A non-job call stopped as Quit Anyway stops a background hook ([`lcc_plugins::PendingCall::run_stoppable`]): a
+/// `program.run` wait ends, later host calls fail with "shutting down", `job.*` calls stay a job's.
 #[test]
 fn a_stopped_call_that_isnt_a_job_ends_its_program_wait_and_its_later_calls_fail() {
     let _one = CONV_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1793,7 +1792,7 @@ impl lcc_plugins::JobReporter for QuitLater {
         self.0.get() > 1
     }
     fn shutting_down(&self) -> bool {
-        // (doesn't count as an ask)
+        // doesn't count as an ask
         self.0.get() > 1
     }
 }

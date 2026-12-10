@@ -131,15 +131,15 @@ pub(crate) struct Hub {
     pub moving: Mutex<HashSet<String>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
-    /// Told whenever a job is queued, so the app can run `sync.tick` at once instead of at its next
-    /// timer (the UI wakes its next frame). `None` (headless, CLI): jobs wait for the next tick.
+    /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
+    /// `None` (headless, CLI): jobs wait for the next tick.
     waker: Mutex<Option<Waker>>,
     /// A job was queued since the last tick began.
     pending: AtomicBool,
 }
 
-/// What the app registers to be told a job is queued ([`Session::set_sync_waker`]). Called from the
-/// exchange threads: it must be cheap and must not call back into the session.
+/// App-registered job-queued callback ([`Session::set_sync_waker`]). Runs on exchange threads: keep it cheap; no
+/// calls back into the session.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 impl Hub {
@@ -161,7 +161,7 @@ impl Hub {
     pub(crate) fn ask(&self, job: Job) {
         lock(&self.jobs).push(job);
         self.pending.store(true, Ordering::SeqCst);
-        // (called outside the lock: the waker may take time, or ask again)
+        // (outside the lock: the waker may be slow or re-enter)
         let waker = lock(&self.waker).clone();
         if let Some(w) = waker {
             w();
@@ -209,8 +209,8 @@ pub(crate) struct Lib {
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
     pub generation: u64,
-    /// The catalogue's revision and [`Lib::generation`] when `catalog::reconcile` last finished: an
-    /// exchange that brings nothing, with both unchanged, has nothing to reconcile.
+    /// Catalogue revision and [`Lib::generation`] at the last `catalog::reconcile`; an empty exchange with both
+    /// unchanged has nothing to reconcile.
     pub reconciled: Option<(u64, u64)>,
     /// When something last changed here that a device is owed.
     pub changed_at: Option<Instant>,
@@ -236,7 +236,7 @@ pub struct State {
     /// The activity row while looking for devices, and its cancel flag.
     finding: Option<(TaskGuard, Arc<AtomicBool>)>,
     hub: Option<Arc<Hub>>,
-    /// Told when an exchange queues a job (kept here for a hub started later).
+    /// Notified when an exchange queues a job (kept for a hub started later).
     waker: Option<Waker>,
     pub(crate) lib: Option<Lib>,
 }
@@ -269,7 +269,7 @@ pub fn default_device_name() -> String {
 }
 
 impl State {
-    /// Registers (or with `None` removes) the waker the hub calls when a job is queued.
+    /// Sets (`None` removes) the waker called when a job is queued.
     pub fn set_waker(&mut self, waker: Option<Waker>) {
         if let Some(h) = &self.hub {
             *lock(&h.waker) = waker.clone();
@@ -277,12 +277,12 @@ impl State {
         self.waker = waker;
     }
 
-    /// The registered waker, if any.
+    /// Registered waker, if any.
     pub fn waker(&self) -> Option<Waker> {
         self.waker.clone()
     }
 
-    /// Whether an exchange queued a job that no `sync.tick` has answered yet.
+    /// An exchange queued a job no `sync.tick` has answered yet.
     pub fn jobs_pending(&self) -> bool {
         self.hub.as_ref().is_some_and(|h| h.pending.load(Ordering::SeqCst))
     }
@@ -979,7 +979,7 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     roll::tick(s);
-    // (cleared before taking, so a job queued meanwhile leaves it set)
+    // (cleared before taking, so a job queued meanwhile re-sets it)
     hub.pending.store(false, Ordering::SeqCst);
     let jobs = std::mem::take(&mut *lock(&hub.jobs));
     let mut handled = 0;

@@ -37,7 +37,6 @@ fn guide_rect(h: &Headless, i: usize) -> egui::Rect {
 }
 
 fn a_click_near_a_guide_selects_it(h: &mut Headless) {
-
     h.time += 1.0;
     assert_eq!(guides_len(h), 2);
     let id = h.app.session.active().expect("a photo");
@@ -49,7 +48,6 @@ fn a_click_near_a_guide_selects_it(h: &mut Headless) {
 }
 
 fn delete_removes_the_selected_guide(h: &mut Headless) {
-
     h.time += 1.0;
 
     if h.app.ui.selected_guide.map(|(_, i)| i) != Some(1) {
@@ -84,7 +82,6 @@ fn clicks_select_a_guide_and_delete_removes_only_the_selected_one() {
 }
 
 fn a_click_away_clears_the_selection(h: &mut Headless) {
-
     h.time += 1.0;
     let r = h.request("ui.click", json!({"x": guide_at(h, 0).x, "y": guide_at(h, 0).y}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -138,7 +135,6 @@ fn dragging_a_guide_endpoint_moves_it() {
 }
 
 fn clicking_an_endpoint_selects_it_without_changing_it(h: &mut Headless) {
-
     h.time += 1.0;
     let id = h.app.session.active().expect("a photo");
     let undo = h.app.session.undo.len();

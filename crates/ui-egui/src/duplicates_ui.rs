@@ -54,7 +54,6 @@ pub struct Member {
 }
 
 impl Finder {
-
     fn from_report(report: &ScanReport, similar_ran: bool) -> Finder {
         let groups = report
             .groups

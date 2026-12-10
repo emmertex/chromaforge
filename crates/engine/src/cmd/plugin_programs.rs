@@ -287,8 +287,8 @@ pub(super) fn hook_host(relay: RelayHost) -> impl HostApi {
     HookHost(relay, None)
 }
 
-/// Calls plug-in `plugin`'s `program.end` (status `quit`) for a run in `dir`, with `task` as its row and `relay` as
-/// its host, as a run's watcher does (tests).
+/// Calls plug-in `plugin`'s `program.end` (status `quit`) for a run in `dir`, with `task` as its row and `relay` as its
+/// host, as a run's watcher does (tests).
 #[cfg(test)]
 pub(super) fn end_hook(library: &str, relay: RelayHost, plugin: &str, dir: &std::path::Path, task: &TaskHandle) {
     call_end(library, plugin, "run-1", "bg", (EndStatus::Quit, None), dir, HookHost(relay, Some(task.clone())), task);
@@ -366,8 +366,8 @@ pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Calls plug-in `plugin`'s `program.end`, waiting while the plug-in is busy (not once the app has
-/// given up on `task` after Quit Anyway). Failures go to its log.
+/// Calls plug-in `plugin`'s `program.end`, waiting while the plug-in is busy (not once the app gave up on `task` after
+/// Quit Anyway). Failures go to its log.
 #[allow(clippy::too_many_arguments)]
 fn call_end(
     library: &str,
@@ -380,13 +380,13 @@ fn call_end(
     task: &TaskHandle,
 ) {
     let started = std::time::Instant::now();
-    // whether it has looked for the plug-in once: a hook the app gave up on before then still runs (its relayed
-    // requests are refused), as it would have if it had found the plug-in free
+    // whether it has looked for the plug-in once: a hook the app gave up on before then still runs (relayed requests
+    // refused), as it would had it found the plug-in free
     let mut looked = false;
     let mut pending = loop {
         // a slice of the plug-in's queued work is waited for, and gives way at its end
         let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
-        // (asked on every look while a slice runs: once the app has given up on it while it waited, it never runs)
+        // (asked on every look while a slice runs: once the app gave up on it while it waited, it never runs)
         let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| {
             if looked && task.is_abandoned() {
                 return Err(lcc_plugins::Error::Failed("the app stopped waiting for it after Quit Anyway".into()));
@@ -436,14 +436,13 @@ impl BackgroundTo {
         &self.library
     }
 
-    /// Calls plug-in `plugin`'s hook for `event` here (a worker of the background service), with a
-    /// row in the activity stack while it runs; waits while the plug-in is busy (a slice of its
-    /// queued work, another hook), up to [`BUSY_WAIT`]. Failures go to its log (the manager logs a
-    /// failed hook), and come back for the service's own log. The row's ✕ (and Quit) stops it while it waits
-    /// ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses its ✕. Quit Anyway still
-    /// reaches it: its host calls fail with "shutting down" from then on, it gets the plug-in window
-    /// ([`crate::activity::PLUGIN_QUIT_WINDOW`]), and past it the app stops waiting; the plug-in's log and the app's
-    /// say which. Once the app is quitting, no hook starts ([`HOOK_QUITTING`]).
+    /// Calls plug-in `plugin`'s hook for `event` here (a background-service worker), with an activity-stack row while
+    /// it runs; waits while the plug-in is busy (a slice of its queued work, another hook), up to [`BUSY_WAIT`].
+    /// Failures go to its log (the manager logs a failed hook) and come back for the service's log. The row's ✕ (and
+    /// Quit) stops it while it waits ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses
+    /// its ✕. Quit Anyway still reaches it: its host calls fail with "shutting down" from then on, it gets the plug-in
+    /// window ([`crate::activity::PLUGIN_QUIT_WINDOW`]), and past it the app stops waiting; the plug-in's log and the
+    /// app's say which. Once the app is quitting, no hook starts ([`HOOK_QUITTING`]).
     pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
         use crate::plugin_background::Event;
         if self.quitting() {
@@ -486,10 +485,10 @@ impl BackgroundTo {
         self.activity.shutting_down()
     }
 
-    /// `stopped()`: the wait for the plug-in ends; `running()`: called as the hook starts, when it
-    /// can no longer be stopped by the user (`stopped()` is asked once more after it, for a stop that came just
-    /// before). `task`: the hook's row; once it is stopped (Quit Anyway) the running hook's host calls fail, and once
-    /// the app has given up on it its relayed requests are refused.
+    /// `stopped()`: the wait for the plug-in ends; `running()`: called as the hook starts, when the user can no longer
+    /// stop it (`stopped()` is asked once more after, for a stop that came just before). `task`: the hook's row; once
+    /// stopped (Quit Anyway) the running hook's host calls fail, and once the app gave up on it its relayed requests
+    /// are refused.
     pub(crate) fn deliver_now(
         &self,
         plugin: &str,
@@ -520,8 +519,8 @@ impl BackgroundTo {
                 Err(e) => return Err(e.to_string()),
             }
         };
-        // a call that has started can't be interrupted by ✕: the row loses it, while Quit Anyway still reaches the
-        // call (its host calls fail, through `HookStop`) and waits for it within the plug-in window
+        // a started call can't be interrupted by ✕: the row loses it; Quit Anyway still reaches it (host calls fail,
+        // through `HookStop`) and waits for it within the plug-in window
         running();
         // a ✕ that came in before the row lost it: the call is handed back unrun
         if stopped() {
@@ -536,8 +535,8 @@ impl BackgroundTo {
     }
 }
 
-/// What stops a running background hook ([`lcc_plugins::PendingCall::run_stoppable`]): its row, once Quit Anyway
-/// has asked it to stop. A hook reports no progress.
+/// What stops a running background hook ([`lcc_plugins::PendingCall::run_stoppable`]): its row, once Quit Anyway asked
+/// it to stop. A hook reports no progress.
 struct HookStop(TaskHandle);
 
 impl lcc_plugins::JobReporter for HookStop {

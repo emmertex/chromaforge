@@ -1,4 +1,3 @@
-
 use egui::{Rect, pos2, vec2};
 use lcc_catalog::AlbumId;
 use lcc_engine::LibrarySource;
@@ -12,10 +11,10 @@ use crate::widgets::icon_button;
 /// The two buttons of the bar under a column: (widget id, label, command).
 pub(crate) type Bar = [(&'static str, &'static str, &'static str); 2];
 
-/// A module's Classic left column, composed of parts: the panels of `side` in the user's order, each under its
-/// collapsible header, in a scroll area as wide as its widest row; the Navigator pinned above them only when `side`
-/// lists it; and the `bar` of buttons under them only when the module has one. A module takes the parts it wants:
-/// nothing is drawn because another module's column has it.
+/// A module's Classic left column, in parts: the panels of `side` in the user's order, each under its collapsible
+/// header, in a scroll area as wide as its widest row; the Navigator pinned above them only when `side` lists it; the
+/// `bar` of buttons under them only when the module has one. A module takes the parts it wants: nothing is drawn
+/// because another module's column has it.
 pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: Option<Bar>) {
     // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
     // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
@@ -31,9 +30,8 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     }
     let counts = app.caches.counts(&app.session.catalog);
     let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
-    // The Navigator stays at the top of the column and the panels below it scroll under it, as in
-    // Lightroom Classic (issue #76): the loupe's level and the way back to it are always in reach,
-    // wherever the column was left scrolled. It is not a panel of the scroll: `columns` skips it.
+    // The Navigator stays at the top and the panels scroll under it, as in Lightroom Classic (issue #76): the loupe's
+    // level and the way back are always in reach. Not a panel of the scroll: `columns` skips it.
     if side.contains(&PanelId::Navigator) && !app.ui.hidden_panels.contains(&PanelId::Navigator) {
         pinned_navigator(app, ui);
     }

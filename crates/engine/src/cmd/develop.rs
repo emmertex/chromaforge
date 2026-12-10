@@ -629,14 +629,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     .iter()
                     .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
                     .filter_map(|(id, _d)| {
-                        // back to the photo's import defaults when a default preset gave it its look
+                        // back to import defaults when a default preset gave the look
                         let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
                         let fresh = match look {
                             Some(l) => (*l).clone(),
                             None => {
-                                // the photo's built-in defaults (raws: capture sharpening and colour noise
-                                // reduction, embedded lens corrections), as at import, with the white balance
-                                // of its current as-shot reference
+                                // built-in defaults as at import (raws: capture sharpening, colour NR, embedded lens
+                                // corrections) with WB from the current as-shot reference
                                 let info = s.source_info(id);
                                 let defaults = s.catalog.photo(id).map(|p| p.camera_defaults()).unwrap_or_default();
                                 let mut fresh = DevelopSettings {
@@ -652,7 +651,7 @@ pub fn specs() -> Vec<CommandSpec> {
                                 fresh
                             }
                         };
-                        // a fresh start renders with the current process (a section or slider reset doesn't change it)
+                        // fresh start uses the current process (section/slider resets don't change it)
                         s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                     })
                     .collect();
@@ -1464,17 +1463,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         s.dialogs.copy = pick;
                         remember_dialogs(s);
                     }
-                    // the whole settings: Paste Selected Settings can paste a group the copy left out (upstream #3148)
+                    // whole settings: Paste Selected Settings can paste a group the copy left out (upstream #3148)
                     let mut copied = d.to_json();
                     if let Some(only) = &only_masks
                         && let Some(masks) = copied.get_mut("masks").and_then(Value::as_array_mut)
                     {
-                        // (in the photo's own order, whatever order they were named in)
+                        // (photo's own order, regardless of naming order)
                         masks.retain(|m| {
                             m.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).is_some_and(|mid| only.contains(&mid))
                         });
                     }
-                    // portable: pasted in another catalog, a flat-field map still applies
+                    // portable: a flat-field map still applies when pasted in another catalog
                     s.clipboard = Some(s.portable(&copied));
                     s.clipboard_dims = oriented_dims(s, id, d.orientation);
                     s.clipboard_from = Some(id);
@@ -1535,14 +1534,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| {
                     let c = "develop.paste";
                     let mut whole = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
-                    // (copied in another catalog, the map comes with it: stored with the paste)
+                    // (copied from another catalog: the map comes with it, stored with the paste)
                     s.absorb_settings(&mut whole);
-                    // the clipboard holds the copied photo's whole settings: what Copy ticked, or any part of them
-                    // Paste Selected Settings names, also a group the copy left out (upstream #3148)
+                    // clipboard = copied photo's whole settings: Copy's ticks or any part Paste Selected Settings names
+                    // (incl. a group the copy left out, upstream #3148)
                     let pick = pick_param(p, c)?.unwrap_or_else(|| s.dialogs.copy.clone());
                     let src = lcc_develop::apply_partial(&DevelopSettings::default(), &whole, 1.0);
                     let mut clip = pick.extract(&src);
-                    // (the copied masks go as they were copied)
+                    // (copied masks go as copied)
                     if let (Some(m), Some(o)) = (whole.get("masks").cloned(), clip.as_object_mut())
                         && o.contains_key("masks")
                     {

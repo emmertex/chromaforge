@@ -3619,8 +3619,8 @@ fn general_interaction(
     let _ = (native, aspect);
 }
 
-/// A click or drag on the frame with no tool armed: a photo zooms and pans; a clip takes the click
-/// as its playback controls' focus instead ([`crate::video_ui::frame_pointer`]) and only pans.
+/// Click/drag on the frame with no tool armed: a photo zooms and pans; a clip takes the click as playback-controls
+/// focus ([`crate::video_ui::frame_pointer`]) and only pans.
 fn frame_click(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let pan = |app: &mut LccApp, delta: egui::Vec2| pan_image(app, canvas, img, delta);
     if !crate::video_ui::frame_pointer(app, resp, zoomed(img, canvas), pan) {
@@ -3990,8 +3990,8 @@ fn crop_zone(pts: &[Pos2], q: Pos2, inside: bool) -> Option<usize> {
 mod crop_zone_tests {
     use super::*;
 
-    /// The move handle is the one the geometry numbers `Move` (what `crop_zone` reports for the inside
-    /// of the box); no other number, in or out of range, is it.
+    /// Move handle is the number the geometry calls `Move` (`crop_zone` for the box inside); no other number, in or out
+    /// of range, is.
     #[test]
     fn the_move_handle_is_the_geometrys_own() {
         let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
@@ -4017,8 +4017,8 @@ mod crop_zone_tests {
     }
 }
 
-/// Whether the overlay's handle number `i` is the crop's move handle: named by the geometry's own numbering
-/// (`CropHandle::from_index`), not by a literal that would drift from it.
+/// Whether overlay handle `i` is the crop's move handle: by the geometry's numbering (`CropHandle::from_index`), not a
+/// literal that would drift.
 fn is_move_handle(i: usize) -> bool {
     u8::try_from(i).ok().and_then(lcc_geom::CropHandle::from_index) == Some(lcc_geom::CropHandle::Move)
 }
@@ -6466,7 +6466,7 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
-        // Special ▸ Cable Brush: the stroke snaps onto the cable it follows and becomes a Cable spot
+        // Special ▸ Cable Brush: the stroke snaps onto its cable and becomes a Cable spot
         if app.ui.tool == "cable" {
             if pts.len() >= 2 {
                 let _ = app.run("spot.cableSnap", json!({"points": pts}));

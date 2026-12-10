@@ -38,7 +38,6 @@ pub fn is_depth_dir(dir: &Path) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct DepthMap {
-
     pub width: usize,
     pub height: usize,
 
@@ -79,7 +78,6 @@ struct Fusion {
 }
 
 impl Fusion {
-
     fn forward(&self, x: &Tensor, residual: Option<&Tensor>, size: Option<(usize, usize)>) -> Result<Tensor> {
         let mut x = x.clone();
         if let Some(r) = residual {
@@ -120,7 +118,6 @@ pub struct DepthModel {
 }
 
 impl DepthModel {
-
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, best_device())
     }
@@ -321,7 +318,6 @@ mod tests {
 
     #[test]
     fn input_size_matches_the_dpt_processor() {
-
         assert_eq!(input_size(1600, 1067), (770, 518));
         assert_eq!(input_size(1067, 1600), (518, 770));
         assert_eq!(input_size(518, 518), (518, 518));

@@ -205,7 +205,6 @@ fn the_sam_bar_keeps_its_name_and_height_while_the_size_is_unknown() {
 
 #[test]
 fn the_denoise_and_sam_bar_texts_and_their_accessible_values_agree() {
-
     for (done, total, says) in
         [(3, 7, 42.0), (53, 100, 53.0), (59, 100, 59.0), (29, 100, 29.0), (99, 100, 99.0), (100, 100, 100.0), (999, 1000, 99.0)]
     {

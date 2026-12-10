@@ -71,7 +71,6 @@ impl Module for ExportModule {
     }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
-
         if crate::modern::on(app) {
             let back = app.ui.previous_module.filter(|m| *m != ModuleId::Export).unwrap_or(ModuleId::Library);
             let _ = app.run(back.command(), json!({}));
@@ -153,7 +152,6 @@ impl Module for ExportModule {
         }
 
         if b.clicked() || (n > 0 && !busy && crate::panels::dialogs::field_returned(ui.ctx())) {
-
             let ids = targets(app);
             match crate::panels::dialogs::start_export(
                 app,
@@ -225,7 +223,6 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
 }
 
 fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect, full: bool) {
-
     let ppp = p.ctx().pixels_per_point();
     let size = (r.width().max(r.height()).max(120.0) * ppp) as usize;
     crate::panels::grid::request_thumb(app, id, size, 8);

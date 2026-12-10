@@ -1,4 +1,3 @@
-
 use egui::{Color32, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use crate::LccApp;

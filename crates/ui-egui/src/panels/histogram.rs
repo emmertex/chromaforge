@@ -1,4 +1,3 @@
-
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Shape, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -123,8 +122,8 @@ pub fn interact(app: &mut LccApp, ui: &egui::Ui, resp: &Response, plot: Rect, id
             let next = dragged(spec, value, dx, width, ui.input(|i| i.modifiers.shift));
             app.gesture = Some(Gesture::HistogramDrag { control, value: next });
             let v = spec.snap(next);
-            // a step the engine refuses (no active photo any more, a video) ends the drag at once, with the
-            // reason shown, rather than being refused again every frame under an interaction left open
+            // a step the engine refuses (no active photo, a video) ends the drag at once with the reason shown, not
+            // refused again every frame under a left-open interaction
             if value_of(app, id, spec) != v && !set_value(app, ctx, control, v) {
                 finish(app, ctx);
             }
@@ -138,7 +137,7 @@ pub fn interact(app: &mut LccApp, ui: &egui::Ui, resp: &Response, plot: Rect, id
         && let Some(spec) = zone.spec()
         && begin(app, ctx, spec)
     {
-        // (a refused reset is shown by `set_value`; the interaction is closed all the same)
+        // (a refused reset is shown by `set_value`; the interaction closes regardless)
         set_value(app, ctx, spec.id, spec.default);
         finish(app, ctx);
     }
@@ -155,8 +154,8 @@ pub fn interact(app: &mut LccApp, ui: &egui::Ui, resp: &Response, plot: Rect, id
     Some(Active { zone, value: value_of(app, id, spec), dragging })
 }
 
-/// Open the interaction a zone's drag (or reset) edits inside, and name the control as dragged. A refusal
-/// (no active photo, a video) is shown to the user and nothing is left half open: `false`.
+/// Open the interaction a zone's drag (or reset) edits in and name the dragged control. A refusal (no active photo,
+/// a video) is shown, nothing is left half open: `false`.
 fn begin(app: &mut LccApp, ctx: &egui::Context, spec: &ControlSpec) -> bool {
     let began = app.run("develop.beginInteraction", json!({"label": spec.label}));
     if app.report(ctx, began).is_none() {
@@ -166,16 +165,15 @@ fn begin(app: &mut LccApp, ctx: &egui::Context, spec: &ControlSpec) -> bool {
     true
 }
 
-/// One live step of the drag: `develop.set` inside the open interaction. A refusal is shown to the user.
+/// One live drag step: `develop.set` inside the open interaction; a refusal is shown.
 fn set_value(app: &mut LccApp, ctx: &egui::Context, control: &str, value: f64) -> bool {
     let set = app.run("develop.set", json!({"control": control, "value": value}));
     app.report(ctx, set).is_some()
 }
 
-/// End the histogram drag: the interaction commits the whole drag as one undo step. The drag's state is
-/// cleared whatever happens, so a failure is shown once and never retried every frame; if the engine
-/// still holds the interaction after a failed end (the command was refused before it ran), it is
-/// cancelled rather than left open for the next edit to trip over.
+/// End the drag: the interaction commits it as one undo step. Drag state is cleared regardless (a failure shows once,
+/// never retried per frame); if the engine still holds the interaction after a failed end (refused before it ran),
+/// it is cancelled.
 fn finish(app: &mut LccApp, ctx: &egui::Context) {
     app.gesture = None;
     app.ui.dragging_control = None;
@@ -205,12 +203,12 @@ pub fn scale_of(app: &LccApp) -> HistogramScale {
 
 pub const CHANNEL_COLORS: [Color32; 3] = [Color32::from_rgb(232, 70, 70), Color32::from_rgb(70, 214, 70), Color32::from_rgb(56, 156, 236)];
 
-/// The secondary colours where two channels overlap (an overlap band's colour, a vectorscope target's ring).
+/// Secondary colours where two channels overlap (overlap band, vectorscope target ring).
 const YELLOW: Color32 = Color32::from_rgb(226, 210, 74);
 const CYAN: Color32 = Color32::from_rgb(74, 208, 214);
 const MAGENTA: Color32 = Color32::from_rgb(214, 74, 206);
 
-/// The plot's well: near-black, as a broadcast scope's, so the traces read at full contrast.
+/// Plot well: near-black like a broadcast scope, for full trace contrast.
 pub const SCOPE_BG: Color32 = Color32::from_gray(8);
 
 pub const GRATICULE: Color32 = Color32::from_rgb(168, 130, 42);
@@ -244,20 +242,18 @@ fn graticule_cols(p: &Painter, r: Rect, n: usize) {
     }
 }
 
-/// The five-bin box smoothing the panel draws its curves with: raw 256-bin histograms of a photo
-/// are spiky, and a single-bin spike would draw as a one-pixel needle.
+/// Five-bin box smoothing for the panel's curves (raw 256-bin histograms are spiky; one bin would draw as a needle).
 ///
-/// Always [`Histogram::BINS`] values: bins past the end of a shorter slice count as empty (their share of
-/// each window is zero, not the whole window), and bins past [`Histogram::BINS`] are not drawn.
+/// Always [`Histogram::BINS`] values: bins past a shorter slice count as empty (zero share of each window, not the
+/// whole window); bins past [`Histogram::BINS`] are not drawn.
 pub fn smooth(bins: &[u32]) -> Vec<f32> {
     let mut counts: Vec<f32> = bins.iter().take(Histogram::BINS).map(|&c| c as f32).collect();
     counts.resize(Histogram::BINS, 0.0);
     box5(&counts)
 }
 
-/// The mean of the five-bin window centred on each bin of a [`Histogram::BINS`]-long list, the window
-/// cut short (and divided by what is left of it) at the two ends: the one smoothing window [`smooth`]
-/// and [`soft`] share.
+/// Mean of the five-bin window centred on each bin of a [`Histogram::BINS`]-long list, cut short (and divided by
+/// what is left) at the ends; the window [`smooth`] and [`soft`] share.
 fn box5(bins: &[f32]) -> Vec<f32> {
     (0..Histogram::BINS)
         .map(|i| {
@@ -297,7 +293,7 @@ fn push_quad(mesh: &mut Mesh, rect: Rect, color: Color32) {
     push_corners(mesh, [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()], color);
 }
 
-/// Add the quadrilateral `corners` (in order around it) to `mesh` as two triangles.
+/// Add quadrilateral `corners` (in order) to `mesh` as two triangles.
 fn push_corners(mesh: &mut Mesh, corners: [Pos2; 4], color: Color32) {
     let k = u32::try_from(mesh.vertices.len()).unwrap_or(0);
     for pos in corners {
@@ -676,9 +672,8 @@ mod tests {
         }
     }
 
-    /// The drag's develop commands are checked: with no active photo a refused begin or step is shown
-    /// as an error toast (and opens or sets nothing), and a failed end clears the drag state without
-    /// leaving the engine's interaction open.
+    /// With no active photo a refused begin/step shows an error toast (opens/sets nothing); a failed end clears drag
+    /// state without leaving the engine interaction open.
     #[test]
     fn a_refused_drag_command_is_shown_and_leaves_nothing_open() {
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
@@ -691,12 +686,12 @@ mod tests {
         assert!(!begin(&mut app, &ctx, exposure));
         assert_eq!(errors(&app), 1, "the refusal is shown");
         assert!(app.ui.dragging_control.is_none() && app.session.interaction.is_none());
-        // a step: refused, shown (the same text is not shown twice, so the first refusal's toast is cleared to count this one)
+        // a step: refused, shown (same text isn't shown twice: clear the first toast to count this one)
         app.ui.toasts.clear();
         assert!(!set_value(&mut app, &ctx, "light.exposure", 1.0));
         assert_eq!(errors(&app), 1, "the refused step is shown");
         app.ui.toasts.clear();
-        // the end of a drag whose interaction the engine no longer has (or never had) is not an error, and clears the state
+        // ending a drag whose interaction the engine no longer has (or never had) is no error; clears state
         app.gesture = Some(Gesture::HistogramDrag { control: "light.exposure", value: 1.0 });
         app.ui.dragging_control = Some("light.exposure".into());
         finish(&mut app, &ctx);
@@ -713,8 +708,8 @@ mod tests {
         assert_eq!(errors(&app), 0, "nothing more was reported");
     }
 
-    /// One frame of `interact` over `plot` with the given pointer events (a real egui pass, so the press, the
-    /// drag threshold and the release are egui's own).
+    /// One frame of `interact` over `plot` with the given pointer events (real egui pass: its own press, drag
+    /// threshold, release).
     fn frame(app: &mut LccApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, id: PhotoId, plot: Rect) {
         let input =
             egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(time), events, ..Default::default() };
@@ -725,10 +720,9 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    /// A drag step the engine refuses (the photo stopped being the active one under the drag) ends the drag on
-    /// that frame, through `interact`: the error is shown, the drag's state is cleared and the engine's
-    /// interaction closed, instead of the same step being refused (and reported) on every later frame under an
-    /// interaction left open. Drives `interact` itself, so deleting its `finish` after a refused step fails it.
+    /// A refused drag step (photo no longer active) ends the drag that frame via `interact`: error shown, drag state
+    /// cleared, engine interaction closed, instead of refusing (and reporting) every later frame. Drives `interact`
+    /// itself, so deleting its `finish` after a refused step fails it.
     #[test]
     fn a_refused_step_ends_the_drag_through_interact_instead_of_every_frame() {
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
@@ -743,7 +737,7 @@ mod tests {
             t += 0.05;
             frame(app, &ctx, t, events, id, plot);
         };
-        // a press in the Exposure zone and a move past egui's drag threshold: the drag opens and sets a value
+        // press in the Exposure zone + move past egui's drag threshold: drag opens and sets a value
         step(&mut app, vec![egui::Event::PointerMoved(at(x))]);
         step(
             &mut app,
@@ -811,9 +805,9 @@ mod tests {
         assert!(dragged(blacks, f64::NAN, 20.0, 200.0, false).is_nan(), "a base that isn't a number stays as it is");
     }
 
-    /// What a drag dispatches stays inside the control's range for any travel, and is never a NaN (the
-    /// drag consumes `ControlSpec::snap`, whose rounding and clamping boundaries are pinned in the
-    /// develop crate; this checks only that the zones' controls are the ones it is defined for).
+    /// A drag's dispatched value stays in the control's range for any travel, never NaN (the drag uses
+    /// `ControlSpec::snap`, pinned in the develop crate; this checks only that the zones' controls are ones it is
+    /// defined for).
     #[test]
     fn a_dispatched_value_stays_inside_the_controls_range() {
         for zone in ZONES {
@@ -893,8 +887,8 @@ mod tests {
         assert_eq!(s[100], 0.0);
         assert!(s.iter().all(|v| v.is_finite()));
         assert_eq!(smooth(&[]).len(), Histogram::BINS, "no bins draws flat");
-        // a slice shorter than the histogram counts the missing bins as empty: a window that runs past the
-        // end keeps the bins it has (and still divides by its width), it doesn't turn to zero
+        // a slice shorter than the histogram counts missing bins as empty: a window past the end keeps its bins (still
+        // divided by its width), it doesn't go to zero
         let short = smooth(&[1, 2, 3]);
         assert_eq!(short.len(), Histogram::BINS);
         for (i, want) in [(0, 6.0 / 3.0), (1, 6.0 / 4.0), (2, 6.0 / 5.0), (3, 5.0 / 5.0), (4, 3.0 / 5.0), (5, 0.0)] {
@@ -904,11 +898,11 @@ mod tests {
         let long = smooth(&vec![7u32; Histogram::BINS + 40]);
         assert_eq!(long.len(), Histogram::BINS);
         assert!((long[Histogram::BINS - 1] - 7.0 * 3.0 / 3.0).abs() < 1e-6, "{}", long[Histogram::BINS - 1]);
-        // `soft` is the same window over the smoothed bins (a nine-bin triangle): its spike reaches four bins out
+        // `soft` = same window over the smoothed bins (nine-bin triangle): spike reaches four bins out
         let soft_spike = soft(&spike);
         assert!(soft_spike[124] > 0.0 && soft_spike[132] > 0.0, "nine bins wide");
         assert_eq!((soft_spike[123], soft_spike[133]), (0.0, 0.0));
-        // the peak is the 99th percentile of the bins, not the maximum: one raw spike does not set the scale
+        // peak = 99th percentile of bins, not the maximum: one raw spike doesn't set the scale
         let mut raw = vec![4.0f32; Histogram::BINS];
         raw[128] = 1000.0;
         assert_eq!(peak(&[&raw]), 4.0, "the spike is ignored");
@@ -917,7 +911,7 @@ mod tests {
         assert!(peak(&[]).is_finite() && peak(&[]) > 0.0, "an empty plot still has a scale");
     }
 
-    /// A flat photo's waveform is one level lit in every column, equally bright, whatever the width.
+    /// A flat photo's waveform lights one level in every column, equally bright, at any width.
     #[test]
     fn a_flat_photo_draws_an_even_waveform_whatever_its_width() {
         for width in [300usize, 517, 1000] {
@@ -932,8 +926,8 @@ mod tests {
         }
     }
 
-    /// The vectorscope fits inside the plot, puts neutral at its centre, and places the six 75 %
-    /// primary and secondary targets inside the disc in opposite pairs.
+    /// Vectorscope fits the plot, neutral at centre, six 75 % primary/secondary targets inside the disc in opposite
+    /// pairs.
     #[test]
     fn the_vectorscope_fits_the_plot_and_places_its_six_targets_around_the_disc() {
         let plot = Rect::from_min_max(pos2(20.0, 10.0), pos2(280.0, 166.0));

@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use egui::{Align2, Sense, pos2, vec2};
 use serde_json::json;

@@ -1,5 +1,5 @@
-//! Point-curve commands and presets: `normalize`'s thresholds, the channel vocabulary, preset files read through the
-//! bounded reader and reported, and the failed-write contract shared with the crop aspect list.
+//! Point-curve commands and presets: `normalize` thresholds, channel vocabulary, preset files via the bounded reader
+//! (reported), and the failed-write contract shared with the crop aspect list.
 
 use std::sync::atomic::Ordering;
 
@@ -20,7 +20,7 @@ fn names(s: &Session) -> Vec<String> {
     s.curve_presets.iter().map(|p| p.name.clone()).collect()
 }
 
-/// The active photo's red curve shaped, so there is something to save.
+/// Shapes the active photo's red curve, so there is something to save.
 fn shape(s: &mut Session) {
     s.execute("develop.curve", &json!({"channel": "red", "points": [[0.0, 0.1], [1.0, 0.9]]})).unwrap();
 }
@@ -39,26 +39,26 @@ fn preset(name: &str, y: f64) -> CurvePreset {
 
 // ---------------------------------------------------------------- normalize
 
-/// `normalize` decides what a curve is: which points survive, and whether it is linear (which `savePreset` refuses and
-/// `matching` treats as "Linear"). Each threshold at, just below and just above.
+/// `normalize` decides which points survive and whether the curve is linear (`savePreset` refuses; `matching` says
+/// "Linear"). Each threshold at, just below and just above.
 #[test]
 fn normalize_thresholds_are_pinned_at_below_and_above() {
-    // x within < 1e-6 of the one before: the same point; exactly 1e-6 (from 0.0, so exact) and more: two points
+    // x within < 1e-6 of the previous: same point; exactly 1e-6 (from 0.0, exact) or more: two points
     assert_eq!(normalize(&[[0.0, 0.2], [0.9e-6, 0.5], [1.0, 1.0]]), vec![[0.0, 0.2], [1.0, 1.0]], "below: merged, the earlier stays");
     assert_eq!(normalize(&[[0.0, 0.2], [1e-6, 0.5], [1.0, 1.0]]).len(), 3, "at the threshold: kept");
     assert_eq!(normalize(&[[0.0, 0.2], [2e-6, 0.5], [1.0, 1.0]]).len(), 3, "above: kept");
-    // the same x twice: the one that comes first in the input stays
+    // same x twice: the first in the input stays
     assert_eq!(normalize(&[[0.0, 0.2], [0.5, 0.3], [0.5, 0.7], [1.0, 1.0]]), vec![[0.0, 0.2], [0.5, 0.3], [1.0, 1.0]]);
     assert_eq!(normalize(&[[0.0, 0.2], [0.5, 0.7], [0.5, 0.3], [1.0, 1.0]]), vec![[0.0, 0.2], [0.5, 0.7], [1.0, 1.0]]);
 
-    // every point within < 1e-9 of the diagonal: linear (cleared); at 1e-9 and above it is a curve
+    // all points within < 1e-9 of the diagonal: linear (cleared); at 1e-9 and above: a curve
     assert!(normalize(&[[0.0, 0.9e-9], [1.0, 1.0]]).is_empty(), "below: linear");
     assert_eq!(normalize(&[[0.0, 1e-9], [1.0, 1.0]]).len(), 2, "at the threshold: a curve");
     assert_eq!(normalize(&[[0.0, 2e-9], [1.0, 1.0]]).len(), 2, "above: a curve");
     assert_eq!(normalize(&[[0.0, 0.0], [0.5, 0.5001], [1.0, 1.0]]).len(), 3, "a deliberate 1e-4 tweak is not erased");
     assert!(normalize(&[[0.0, 0.0], [1.0, 1.0]]).is_empty(), "the identity");
 
-    // fewer than two points is no curve
+    // < 2 points is no curve
     assert!(normalize(&[]).is_empty());
     assert!(normalize(&[[0.3, 0.9]]).is_empty(), "one point");
     assert_eq!(normalize(&[[0.0, 0.2], [1.0, 1.0]]).len(), 2, "two points");
@@ -67,22 +67,22 @@ fn normalize_thresholds_are_pinned_at_below_and_above() {
 
 #[test]
 fn normalize_clamps_sorts_and_drops_what_is_not_a_number() {
-    // clamped into 0..1 (a value on the edge is not a change)
+    // clamped to 0..1 (a value on the edge is no change)
     let (v, n) = normalize_counted(&[[-0.5, 0.2], [1.7, -0.3], [0.5, 0.4]]);
     assert_eq!(v, vec![[0.0, 0.2], [0.5, 0.4], [1.0, 0.0]]);
     assert_eq!(n, Normalized { clamped: 2, ..Default::default() });
     assert_eq!(normalize_counted(&[[0.0, 0.2], [0.5, 0.4], [1.0, 1.0]]).1, Normalized::default(), "0 and 1 are in range");
-    // clamping can make two points one
+    // clamping can merge two points
     let (v, n) = normalize_counted(&[[1.2, 0.3], [1.5, 0.9], [0.0, 0.2]]);
     assert_eq!(v, vec![[0.0, 0.2], [1.0, 0.3]]);
     assert_eq!((n.clamped, n.merged), (2, 1));
     // sorted by x
     assert_eq!(normalize(&[[0.9, 0.6], [0.1, 0.3], [0.5, 0.2]]), vec![[0.1, 0.3], [0.5, 0.2], [0.9, 0.6]]);
-    // NaN and infinity in either coordinate: the point is dropped, not clamped to the edge
+    // NaN/inf in either coordinate: point dropped, not clamped
     let (v, n) = normalize_counted(&[[f64::NAN, 0.5], [0.5, f64::INFINITY], [0.2, f64::NEG_INFINITY], [f64::INFINITY, 0.1], [0.1, 0.3], [0.9, 0.6]]);
     assert_eq!(v, vec![[0.1, 0.3], [0.9, 0.6]]);
     assert_eq!(n.non_finite, 4);
-    // a curve left with one usable point is cleared and counted; an empty one is not an adjustment
+    // one usable point left: cleared and counted; empty is no adjustment
     assert_eq!(normalize_counted(&[[f64::NAN, 0.5], [0.4, 0.8]]), (vec![], Normalized { non_finite: 1, cleared: 1, ..Default::default() }));
     assert_eq!(normalize_counted(&[]).1, Normalized::default());
     // normalizing again changes nothing
@@ -94,8 +94,8 @@ fn normalize_clamps_sorts_and_drops_what_is_not_a_number() {
 
 // ---------------------------------------------------------------- a failed write
 
-/// A change to the presets that prefs.json can't take isn't kept in the session either (the crop aspect list holds the
-/// same contract): the command fails, the menu lists what is on disk, and a later save doesn't write the lost change.
+/// A preset change prefs.json can't take isn't kept in the session either (same contract as the crop aspect list): the
+/// command fails, the menu lists what is on disk, a later save doesn't write the lost change.
 #[test]
 fn a_preset_change_that_cant_be_saved_is_not_kept() {
     let dir = temp("rollback");
@@ -125,9 +125,8 @@ fn a_preset_change_that_cant_be_saved_is_not_kept() {
 
 // ---------------------------------------------------------------- the channel vocabulary
 
-/// One vocabulary for `curve.reset`: the photo's Tone Curve and a mask's Curve take the same channel names (the
-/// mask's without `parametric`), a name that is not a text is refused rather than read as `all`, and the error lists
-/// what is accepted.
+/// One `curve.reset` vocabulary: photo Tone Curve and mask Curve take the same channel names (mask: no `parametric`);
+/// a non-text name is refused, not read as `all`; the error lists what is accepted.
 #[test]
 fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
     let mut s = Session::with_demo();
@@ -142,7 +141,7 @@ fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
     };
     let photo = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().curve.clone();
     let masked = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().masks[0].curve.clone();
-    // every spelling of the master channel resets it, on the photo and on a mask, and only it
+    // every master spelling resets it (photo and mask), and only it
     for alias in ["master", "rgb", "luma"] {
         set_all(&mut s);
         s.execute("curve.reset", &json!({"channel": alias})).unwrap();
@@ -151,7 +150,7 @@ fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
         assert!(c.master.is_empty() && m.master.is_empty(), "{alias}");
         assert!(c.red.len() == 4 && m.red.len() == 4 && c.green.len() == 4 && m.blue.len() == 4, "{alias} leaves the colour channels");
     }
-    // a text that names no channel: an error that lists luma and rgb, and the mask's list has no `parametric`
+    // unknown channel text: error listing luma and rgb; the mask's list has no `parametric`
     let e = err(&mut s, "curve.reset", json!({"channel": "alpha"}));
     for word in ["alpha", "all", "point", "parametric", "master", "rgb", "luma", "red", "green", "blue"] {
         assert!(e.contains(word), "{word}: {e}");
@@ -161,14 +160,14 @@ fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
     assert!(s.execute("curve.reset", &json!({"channel": "parametric", "mask": mask})).is_err());
     assert_eq!(reset_channels(true), ["all", "point", "master", "rgb", "luma", "red", "green", "blue"]);
     assert_eq!(reset_channels(false).len(), reset_channels(true).len() + 1);
-    // every name in the list is accepted (the list is the vocabulary, not a copy of it)
+    // every listed name is accepted (the list is the vocabulary, not a copy)
     for name in reset_channels(false) {
         assert!(s.execute("curve.reset", &json!({"channel": name})).is_ok(), "{name}");
     }
     for name in reset_channels(true) {
         assert!(s.execute("curve.reset", &json!({"channel": name, "mask": mask})).is_ok(), "{name} on a mask");
     }
-    // not a text: refused, nothing reset (absent and null are the default, all)
+    // non-text: refused, nothing reset (absent/null = default, all)
     set_all(&mut s);
     let before = s.develop_of(s.active().unwrap()).unwrap();
     for channel in [json!(3), json!(true), json!(["red"]), json!({"red": 1})] {
@@ -181,10 +180,9 @@ fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
     assert!(photo(&s).master.is_empty() && photo(&s).red.is_empty());
 }
 
-/// `develop.curve` and `curve.reset` read channel names through the same list: every point channel name that
-/// `curve.reset` accepts (`luma` included) sets the same channel through `develop.curve`, on the photo and on a mask,
-/// a name that is not a text is refused instead of standing for the master channel, and `PointCurves::channel_mut`
-/// agrees with both.
+/// `develop.curve` and `curve.reset` share one channel-name list: every name `curve.reset` accepts (`luma` included)
+/// sets the same channel via `develop.curve`, on photo and mask; a non-text name is refused, not master;
+/// `PointCurves::channel_mut` agrees with both.
 #[test]
 fn develop_curve_takes_the_same_channel_names_as_curve_reset() {
     let mut s = Session::with_demo();
@@ -214,27 +212,27 @@ fn develop_curve_takes_the_same_channel_names_as_curve_reset() {
         }
         let mut c = PointCurves::default();
         assert!(c.channel_mut(name).is_some() && c.channel(name).is_some(), "{name}: PointCurves");
-        // and the same name resets what it set
+        // the same name resets what it set
         s.execute("curve.reset", &json!({"channel": name})).unwrap();
         s.execute("curve.reset", &json!({"channel": name, "mask": mask})).unwrap();
         let d = s.develop_of(s.active().unwrap()).unwrap();
         assert!(d.curve.points().is_empty() && d.masks[0].curve.is_empty(), "{name} reset");
     }
-    // not a text: refused (it used to be the master channel), nothing set
+    // non-text: refused (was master), nothing set
     let before = s.develop_of(s.active().unwrap()).unwrap();
     for channel in [json!(5), json!(true), json!(["red"]), json!({"red": 1})] {
         let e = err(&mut s, "develop.curve", json!({"channel": channel, "points": pts}));
         assert!(e.contains("`channel` must be a channel name"), "{channel}: {e}");
         assert!(s.execute("develop.curve", &json!({"channel": channel, "points": pts, "mask": mask})).is_err());
     }
-    // a text that names no channel, any case but lower is one of them
+    // unknown channel text; any case but lower is one
     for name in ["alpha", "", "Red", "RGB"] {
         let e = err(&mut s, "develop.curve", json!({"channel": name, "points": pts}));
         assert!(e.contains("unknown channel") && e.contains("luma"), "{name}: {e}");
         assert!(PointCurves::default().channel(name).is_none(), "{name}");
     }
     assert_eq!(s.develop_of(s.active().unwrap()).unwrap(), before);
-    // absent and null are the master channel
+    // absent/null = master
     for p in [json!({"points": pts}), json!({"channel": null, "points": pts})] {
         s.execute("develop.curve", &p).unwrap();
         assert!(!s.develop_of(s.active().unwrap()).unwrap().curve.master.is_empty());
@@ -242,8 +240,8 @@ fn develop_curve_takes_the_same_channel_names_as_curve_reset() {
     }
 }
 
-/// `mask` is a mask id: a text, a fraction, a negative number or one past `u32` is refused by every point-curve command,
-/// and an id no mask has is an error, not the photo's curve.
+/// `mask` is a mask id: text, fraction, negative or > `u32` is refused by every point-curve command; an id no mask has
+/// is an error, not the photo's curve.
 #[test]
 fn the_mask_parameter_of_the_curve_commands_is_checked() {
     let mut s = Session::with_demo();
@@ -269,8 +267,7 @@ fn the_mask_parameter_of_the_curve_commands_is_checked() {
     assert!(s.execute("curve.presets", &json!({"mask": null})).is_ok());
 }
 
-/// `curve.presets` and the list a save or delete returns say which preset the point curves match, and with `mask` that
-/// is the mask's curve, not the photo's.
+/// `curve.presets` and the list a save/delete returns say which preset the curves match; with `mask`, the mask's curve.
 #[test]
 fn saving_a_preset_from_a_mask_reports_the_mask_curve_as_current() {
     let mut s = Session::with_demo();
@@ -284,7 +281,7 @@ fn saving_a_preset_from_a_mask_reports_the_mask_curve_as_current() {
     // a delete lists for the photo
     let r = s.execute("curve.deletePreset", &json!({"name": "mask look"})).unwrap();
     assert_eq!(r["current"], "Linear");
-    // no photo: the photo's list has no current; a mask's list has nothing to read
+    // no photo: photo's list has no current; a mask's has nothing to read
     let mut none = Session::new();
     assert_eq!(none.execute("curve.presets", &json!({})).unwrap()["current"], Value::Null);
     assert!(none.execute("curve.presets", &json!({"mask": 1})).is_err());
@@ -308,12 +305,12 @@ fn saving_a_preset_refuses_a_linear_curve_and_replaces_by_name_in_any_case() {
     for name in ["Linear", "LINEAR", "strong contrast"] {
         assert!(err(&mut s, "curve.savePreset", json!({"name": name})).contains("built-in"), "{name}");
     }
-    // names: 120 characters are fine, 121 are not (characters, not bytes)
+    // names: 120 chars fine, 121 not (chars, not bytes)
     let long = "é".repeat(MAX_PRESET_NAME_CHARS);
     s.execute("curve.savePreset", &json!({"name": long})).unwrap();
     assert!(err(&mut s, "curve.savePreset", json!({"name": format!("{long}x")})).contains("longer than 120"));
     assert_eq!(s.curve_presets.len(), 2);
-    // the list is capped: a new name past it is refused, replacing one still works
+    // list capped: a new name past it is refused; replacing still works
     s.curve_presets = (0..MAX_USER_PRESETS).map(|i| preset(&format!("P{i}"), 0.1)).collect();
     assert!(err(&mut s, "curve.savePreset", json!({"name": "One more"})).contains("at most 500"));
     s.execute("curve.savePreset", &json!({"name": "p3"})).unwrap();
@@ -326,9 +323,8 @@ fn kinds(r: &Value) -> Vec<String> {
     r["dropped"].as_array().unwrap().iter().map(|d| d["kind"].as_str().unwrap().to_string()).collect()
 }
 
-/// A named file is read through the bounded reader: a folder, a file past the size limit and a missing file are each a
-/// `failed` entry with the reason; a call where every file failed is an error (naming each), not a success with an
-/// empty list.
+/// A named file goes through the bounded reader: a folder, over-size or missing file is a `failed` entry with reason;
+/// all files failing is an error (naming each), not an empty success.
 #[test]
 fn import_reads_regular_files_of_bounded_size_and_fails_when_every_file_did() {
     let dir = temp("import-bounded");
@@ -344,7 +340,7 @@ fn import_reads_regular_files_of_bounded_size_and_fails_when_every_file_did() {
     let missing = dir.path().join("missing.lccurve");
     let good = write(dir.path(), "good.lccurve", &lift("Good", 0.1).to_string());
     let bad_paths: Vec<String> = [&big, &folder, &missing].iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    // some files fail: the rest still imports, every failure is listed with its file
+    // some files fail: the rest imports; each failure listed with its file
     let mut paths = bad_paths.clone();
     paths.push(good);
     let r = s.execute("curve.importPresets", &json!({"paths": paths})).unwrap();
@@ -354,7 +350,7 @@ fn import_reads_regular_files_of_bounded_size_and_fails_when_every_file_did() {
     assert!(failed[0][1].as_str().unwrap().contains("too large"), "{failed:?}");
     assert!(failed[1][1].as_str().unwrap().contains("not a regular file"), "{failed:?}");
     assert!(!failed[2][1].as_str().unwrap().is_empty(), "{failed:?}");
-    // every file fails: an error that names them all
+    // every file fails: error naming all
     let before = s.curve_presets.clone();
     let e = err(&mut s, "curve.importPresets", json!({"paths": bad_paths}));
     assert!(e.contains("no presets imported"), "{e}");
@@ -364,14 +360,14 @@ fn import_reads_regular_files_of_bounded_size_and_fails_when_every_file_did() {
     assert_eq!(s.curve_presets, before);
     let e = err(&mut s, "curve.importPresets", json!({"path": write(dir.path(), "junk.lccurve", "not json")}));
     assert!(e.contains("not a curve preset file"), "{e}");
-    // `path` / `paths` of the wrong type are refused, not skipped
+    // wrong-typed `path`/`paths` refused, not skipped
     for p in [json!({"paths": "a"}), json!({"paths": [1]}), json!({"path": 3}), json!({"paths": ["a", null]}), json!({})] {
         assert!(s.execute("curve.importPresets", &p).is_err(), "{p}");
     }
 }
 
-/// A FIFO named as a preset file reports 0 bytes and opening it waits for a writer: the import must refuse it, not read
-/// it (a writer is waiting with a valid preset: reading it would import).
+/// A FIFO named as a preset file reports 0 bytes and open waits for a writer: import must refuse, not read it (a
+/// waiting writer holds a valid preset: reading would import).
 #[cfg(unix)]
 #[test]
 fn a_fifo_named_as_a_curve_preset_file_is_refused_without_being_opened() {
@@ -393,8 +389,8 @@ fn a_fifo_named_as_a_curve_preset_file_is_refused_without_being_opened() {
     let _ = writer.join();
 }
 
-/// The file shapes: the wrapper, a bare array, a single preset. Not a curve-preset file: another `format`, a newer
-/// `version`, `presets` that is not a list or is empty, a value that is no object or array.
+/// File shapes: wrapper, bare array, single preset. Not a curve-preset file: other `format`, newer `version`,
+/// `presets` not a list or empty, a value that is no object/array.
 #[test]
 fn import_accepts_three_shapes_and_refuses_files_that_are_not_curve_presets() {
     let good = lift("A", 0.1);
@@ -424,7 +420,7 @@ fn import_accepts_three_shapes_and_refuses_files_that_are_not_curve_presets() {
     for text in ["5", "\"A\"", "null", "true", ""] {
         refused(text.into(), "not a curve preset file");
     }
-    // a name and nothing else is not a preset (it would be a linear one, which `curve.savePreset` refuses too)
+    // a name alone is no preset (it'd be linear; `curve.savePreset` refuses too)
     let e = parse_file(br#"{"name": "x"}"#).unwrap_err();
     assert!(e.contains("could be used") && e.contains("linear"), "{e}");
     // a blank name is left out, not imported under ""
@@ -433,9 +429,9 @@ fn import_accepts_three_shapes_and_refuses_files_that_are_not_curve_presets() {
     assert_eq!(f.dropped, [DroppedPreset { index: 0, name: String::new(), reason: PresetDrop::EmptyName }]);
 }
 
-/// One preset that can't be read doesn't cost the others in its file; each one left out is reported with its position and
-/// reason, and what normalizing changed in the ones kept is counted. A misspelled channel is reported, and a preset that
-/// is nothing but a misspelled channel is not imported as a linear one.
+/// An unreadable preset doesn't cost the others in its file; each omitted one is reported with position and reason;
+/// normalizing changes in kept ones are counted. A misspelled channel is reported; a preset of only a misspelled
+/// channel is not imported as linear.
 #[test]
 fn import_keeps_the_good_presets_of_a_file_and_reports_what_it_left_out_or_changed() {
     let dir = temp("import-report");
@@ -468,7 +464,7 @@ fn import_keeps_the_good_presets_of_a_file_and_reports_what_it_left_out_or_chang
     assert_eq!(r["failed"], json!([]));
     assert_eq!(r["replaced"], json!([]));
 
-    // normalizing is reported: clamped, merged and cleared points, and what is stored is the normalized curve
+    // normalizing is reported (clamped, merged, cleared points); the stored curve is the normalized one
     let adjusted = json!({
         "name": "Adjusted",
         "master": [[-0.2, 0.1], [0.5, 0.3], [0.5, 0.4], [1.5, 1.0]],
@@ -482,14 +478,14 @@ fn import_keeps_the_good_presets_of_a_file_and_reports_what_it_left_out_or_chang
     assert_eq!(p.master, vec![[0.0, 0.1], [0.5, 0.3], [1.0, 1.0]]);
     assert!(p.red.is_empty());
     assert_eq!(p.green, vec![[0.2, 0.9], [1.0, 0.0]], "a point outside 0..1 is clamped before it reaches a curve");
-    // a file whose presets are all unusable fails with the reason of the first one left out
+    // all presets unusable: fails with the first omitted one's reason
     let file = write(dir.path(), "none.lccurve", &json!([{"name": "OnlyReds", "reds": []}]).to_string());
     let e = err(&mut s, "curve.importPresets", json!({"path": file}));
     assert!(e.contains("no presets imported") && e.contains("could be used") && e.contains("linear"), "{e}");
 }
 
-/// A name twice in the files is one stored preset (the later wins), reported once under `imported`; `replaced` names
-/// only the presets the library already held before the call; the way a name finds its preset is `upsert`'s.
+/// A name twice in the files is one stored preset (later wins), reported once under `imported`; `replaced` names only
+/// presets the library held before the call; name lookup is `upsert`'s.
 #[test]
 fn import_reports_replaced_presets_and_follows_upserts_name_matching() {
     let dir = temp("import-replace");
@@ -503,8 +499,7 @@ fn import_reports_replaced_presets_and_follows_upserts_name_matching() {
     assert_eq!(names(&s), ["mine", "NEW", "Other"]);
     assert_eq!(s.curve_presets[1].master[0][1], 0.4, "the last of the three");
 
-    // a library that already holds two presets whose names differ only in case: the first is the one replaced, as
-    // `upsert` (curve.savePreset) finds it
+    // two held presets differing only in case: the first is replaced, as `upsert` (curve.savePreset) finds it
     let mut by_import = Session::new();
     by_import.curve_presets = vec![preset("X", 0.1), preset("x", 0.2)];
     let mut by_upsert = Session::new();
@@ -514,14 +509,14 @@ fn import_reports_replaced_presets_and_follows_upserts_name_matching() {
     assert_eq!(upsert(&mut by_upsert, preset("X", 0.9)), Ok(true));
     assert_eq!(by_import.curve_presets, by_upsert.curve_presets);
 
-    // a built-in name is kept apart, as before
+    // a built-in name is kept apart
     let file = write(dir.path(), "lin.lccurve", &lift("LINEAR", 0.1).to_string());
     let r = s.execute("curve.importPresets", &json!({"path": file})).unwrap();
     assert_eq!(r["imported"], json!(["LINEAR (imported)"]));
 }
 
-/// The limits on what an import stores: 500 presets, 256 points a curve (256 is fine), 120 characters a name (120 is
-/// fine). What is past a limit is reported, not silently cut.
+/// Import limits: 500 presets, 256 points a curve, 120 characters a name (each limit itself is fine). Excess is
+/// reported, not silently cut.
 #[test]
 fn import_limits_presets_points_and_name_length_and_reports_the_overflow() {
     let dir = temp("import-limits");
@@ -546,12 +541,12 @@ fn import_limits_presets_points_and_name_length_and_reports_the_overflow() {
     assert_eq!(kinds(&r), ["tooManyPoints", "nameTooLong"]);
     assert!(r["dropped"][0]["reason"].as_str().unwrap().contains("256"), "{}", r["dropped"][0]);
 
-    // 503 presets in one file: 500 are read, the three past it are one `overCap` entry that counts them
+    // 503 presets in one file: 500 read; the 3 past it are one `overCap` entry counting them
     let many: Vec<Value> = (0..MAX_USER_PRESETS + 3).map(|i| lift(&format!("P{i}"), 0.1)).collect();
     let parsed = parse_file(json!(many).to_string().as_bytes()).unwrap();
     assert_eq!(parsed.presets.len(), MAX_USER_PRESETS);
     assert_eq!(parsed.dropped, [DroppedPreset { index: MAX_USER_PRESETS, name: String::new(), reason: PresetDrop::OverCap(3) }]);
-    // ... and past the 500 a library may hold: the presets that don't fit are reported by name
+    // ... and past the library's 500: presets that don't fit are reported by name
     let mut s = Session::with_demo();
     s.curve_presets = (0..MAX_USER_PRESETS - 1).map(|i| preset(&format!("Old{i}"), 0.1)).collect();
     let file = write(dir.path(), "three.lccurve", &json!([lift("A", 0.1), lift("B", 0.1), lift("old1", 0.5)]).to_string());
@@ -562,7 +557,7 @@ fn import_limits_presets_points_and_name_length_and_reports_the_overflow() {
     assert_eq!(r["dropped"][0]["name"], "B");
 }
 
-/// A curve of `n` points on the way up, as a list of `[x, y]` (a real curve: every point off the diagonal but the ends).
+/// Rising curve of `n` points as `[x, y]` (a real curve: every point off the diagonal but the ends).
 fn curve_of(n: usize) -> Vec<[f64; 2]> {
     (0..n)
         .map(|i| {
@@ -572,9 +567,8 @@ fn curve_of(n: usize) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// The limit of 256 points a channel is enforced where a preset enters (an import) and where the stored list is read
-/// (prefs.json) and both must agree: 255 and 256 are kept, 257 is left out, in every channel; what a load keeps, an
-/// export writes and an import reads back.
+/// The 256-points-per-channel limit is enforced at import and at stored-list read (prefs.json); both must agree: 255
+/// and 256 kept, 257 left out, in every channel; what a load keeps, export writes and import reads back.
 #[test]
 fn the_point_limit_is_the_same_at_import_load_and_export() {
     for channel in ["master", "red", "green", "blue"] {
@@ -602,8 +596,7 @@ fn the_point_limit_is_the_same_at_import_load_and_export() {
     }
 }
 
-/// A file at the size limit (8 MB exactly) is read, one byte more is refused: the boundary is `MAX_FILE_BYTES` itself,
-/// not a byte either side.
+/// A file at the size limit (8 MB exactly) is read, one byte more refused: the boundary is `MAX_FILE_BYTES` exactly.
 #[test]
 fn a_preset_file_of_exactly_the_size_limit_is_imported() {
     let dir = temp("import-at-limit");
@@ -622,8 +615,8 @@ fn a_preset_file_of_exactly_the_size_limit_is_imported() {
     assert!(failed[0][1].as_str().unwrap().contains("too large"), "{failed:?}");
 }
 
-/// The cap of 500 in one file counts the presets kept, not the positions passed: unusable entries early in the file
-/// don't use it up, and what is past it is one `overCap` entry.
+/// The 500 cap per file counts presets kept, not positions passed: early unusable entries don't use it up; the excess
+/// is one `overCap` entry.
 #[test]
 fn the_per_file_cap_counts_presets_kept_not_positions() {
     let unusable = || json!({"name": "", "master": [[0, 0.1], [1, 1]]});
@@ -633,7 +626,7 @@ fn the_per_file_cap_counts_presets_kept_not_positions() {
     assert_eq!(parsed.presets.len(), MAX_USER_PRESETS, "all 500 usable ones are kept");
     assert_eq!(parsed.dropped.len(), 100);
     assert!(parsed.dropped.iter().all(|d| d.reason == PresetDrop::EmptyName), "no `overCap` for presets that fit");
-    // one more usable preset than fits: that one is over
+    // one usable preset too many: that one is over
     items.push(lift("One too many", 0.1));
     let parsed = parse_file(json!(items).to_string().as_bytes()).unwrap();
     assert_eq!(parsed.presets.len(), MAX_USER_PRESETS);
@@ -641,9 +634,9 @@ fn the_per_file_cap_counts_presets_kept_not_positions() {
     assert!(parsed.presets.iter().all(|(_, p)| p.name != "One too many"));
 }
 
-/// What an export writes is what an import accepts: a stored preset the importer would refuse (a legacy linear one, a name
-/// over the limit or with a control character; `sanitize_presets` keeps them on load) is left out and reported, not
-/// written to be dropped later on another machine. The names asked for that match nothing are reported too.
+/// Export writes only what import accepts: a stored preset the importer would refuse (legacy linear, over-long or
+/// control-character name; `sanitize_presets` keeps them on load) is omitted and reported, not written to be dropped
+/// on another machine. Requested names matching nothing are reported too.
 #[test]
 fn export_leaves_out_what_import_would_refuse_and_names_what_matched_nothing() {
     let dir = temp("export-roundtrip");
@@ -652,11 +645,11 @@ fn export_leaves_out_what_import_would_refuse_and_names_what_matched_nothing() {
     let long = preset(&"x".repeat(MAX_PRESET_NAME_CHARS + 1), 0.2);
     let ctl = preset("two\nlines", 0.3);
     let stored = vec![preset("Good", 0.1), linear, long, ctl];
-    // loading keeps them all (older versions stored them) ...
+    // load keeps them all (older versions stored them) ...
     let loaded = sanitize_presets(stored);
     assert_eq!(loaded.presets.len(), 4, "{:?}", loaded.dropped);
     s.curve_presets = loaded.presets;
-    // ... and the export writes the one an import takes
+    // ... export writes only the one import takes
     let path = dir.path().join("out.lccurve").to_string_lossy().into_owned();
     let r = s.execute("curve.exportPresets", &json!({"path": path})).unwrap();
     assert_eq!(r["count"], 1);
@@ -666,27 +659,26 @@ fn export_leaves_out_what_import_would_refuse_and_names_what_matched_nothing() {
     let back = parse_file(&std::fs::read(r["path"].as_str().unwrap()).unwrap()).unwrap();
     assert!(back.dropped.is_empty(), "everything the file holds reads back: {:?}", back.dropped);
     assert_eq!(back.presets.iter().map(|(_, p)| p.name.as_str()).collect::<Vec<_>>(), ["Good"]);
-    // nothing exportable: an error that says why, and no file
+    // nothing exportable: error with reason, no file
     s.curve_presets.remove(0);
     let none = dir.path().join("none.lccurve");
     let e = err(&mut s, "curve.exportPresets", json!({"path": none.to_string_lossy()}));
     assert!(e.contains("none of the presets can be exported") && e.contains("Legacy linear"), "{e}");
     assert!(!none.exists());
-    // names: matched with their spaces trimmed, one that matches nothing is told
+    // names matched trimmed; a non-match is reported
     s.curve_presets = vec![preset("Warm", 0.1), preset("Cool", 0.2)];
     let r = s.execute("curve.exportPresets", &json!({"path": path, "names": [" warm ", "Typo", "COOL"]})).unwrap();
     assert_eq!((r["count"].as_u64(), &r["unmatched"], &r["skipped"]), (Some(2), &json!(["Typo"]), &json!([])));
     let r = s.execute("curve.exportPresets", &json!({"path": path, "names": ["Warm"]})).unwrap();
     assert_eq!(r["unmatched"], json!([]));
-    // a built-in asked for by name is exported as asked (it is not one of the user's stored presets), Linear included
+    // a built-in asked by name is exported as asked (not a stored user preset), Linear included
     let r = s.execute("curve.exportPresets", &json!({"path": path, "names": ["Linear", "Warm"]})).unwrap();
     assert_eq!((r["count"].as_u64(), &r["skipped"]), (Some(2), &json!([])));
     let e = err(&mut s, "curve.exportPresets", json!({"path": path, "names": ["Only a typo"]}));
     assert!(e.contains("no curve presets to export"), "{e}");
 }
 
-/// Two files that each hold the same new name store one preset, which replaced nothing: `replaced` is for presets the
-/// library already held.
+/// Two files with the same new name store one preset that replaced nothing (`replaced` = presets already held).
 #[test]
 fn replaced_is_only_what_the_library_held_before_the_call() {
     let dir = temp("import-two-files");
@@ -695,16 +687,16 @@ fn replaced_is_only_what_the_library_held_before_the_call() {
     let r = s.execute("curve.importPresets", &json!({"paths": [a.clone(), b.clone()]})).unwrap();
     assert_eq!((&r["imported"], &r["replaced"]), (&json!(["foo"]), &json!([])));
     assert_eq!(s.curve_presets.len(), 1);
-    // the same again: now it replaces the one the library holds (once, however many files name it)
+    // again: now it replaces the held one (once, however many files name it)
     let r = s.execute("curve.importPresets", &json!({"paths": [a, b]})).unwrap();
     assert_eq!((&r["imported"], &r["replaced"]), (&json!(["foo"]), &json!(["foo"])));
 }
 
-/// The keys a preset file may carry come from `CurvePreset` itself, so the importer knows every field it reads; an
-/// unknown key of a kept preset is reported, the envelope's and `builtin` are not.
+/// Allowed preset-file keys derive from `CurvePreset`, so the importer knows every field it reads; an unknown key of a
+/// kept preset is reported (not the envelope's, nor `builtin`).
 #[test]
 fn the_known_keys_are_the_fields_of_a_preset() {
-    // (a literal with every field: a field added to `CurvePreset` stops this compiling until the reader is taught it)
+    // (literal with every field: a new `CurvePreset` field breaks compilation until the reader learns it)
     let full = CurvePreset {
         name: "All".into(),
         master: vec![[0.0, 0.1], [1.0, 1.0]],
@@ -758,7 +750,7 @@ fn sanitize_presets_keeps_what_the_commands_could_have_made_and_reports_the_rest
     let untidy = out.presets.iter().find(|p| p.name == "Untidy").unwrap();
     assert_eq!(untidy.master, vec![[0.0, 0.1], [0.5, 0.5], [1.0, 0.0]]);
     assert_eq!(out.adjusted, 3, "the trimmed name, the flag and the points; a preset that was fine is not counted");
-    // a list that is already what the commands make comes back as it was
+    // an already-normal list comes back unchanged
     let clean = vec![preset("A", 0.1), preset("B", 0.2)];
     let out = sanitize_presets(clean.clone());
     assert_eq!((out.presets, out.dropped, out.adjusted), (clean, vec![], 0));
@@ -771,7 +763,7 @@ fn sanitize_presets_caps_an_unbounded_list_and_counts_what_is_past_the_cap() {
     let out = sanitize_presets(list);
     assert_eq!(out.presets.len(), MAX_USER_PRESETS);
     assert_eq!(out.dropped, [DroppedPreset { index: MAX_USER_PRESETS, name: format!("P{MAX_USER_PRESETS}"), reason: PresetDrop::OverCap(5) }]);
-    // exactly the cap: nothing is dropped
+    // exactly the cap: nothing dropped
     let out = sanitize_presets((0..MAX_USER_PRESETS).map(|i| preset(&format!("P{i}"), 0.1)).collect());
     assert_eq!((out.presets.len(), out.dropped.len()), (MAX_USER_PRESETS, 0));
 }
@@ -791,11 +783,11 @@ fn export_writes_a_file_that_reads_back_and_refuses_a_names_list_that_is_not_one
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!((v["format"].as_str(), v["version"].as_u64()), (Some(FILE_FORMAT), Some(FILE_VERSION)));
     assert!(!text.contains("builtin"), "the flag is never written");
-    // what was written is what `parse_file` reads (Strong Contrast is built in; it comes back as a user preset)
+    // written = what `parse_file` reads (built-in Strong Contrast comes back as a user preset)
     let back = parse_file(text.as_bytes()).unwrap();
     assert_eq!(back.presets.iter().map(|(_, p)| p.name.as_str()).collect::<Vec<_>>(), ["Strong Contrast", "Faded Red"]);
     assert_eq!(back.adjusted, Normalized::default());
-    // a names value that is not a list of texts is an error, not "every preset"
+    // `names` that isn't a list of texts is an error, not "every preset"
     for names in [json!("Faded Red"), json!(5), json!({"a": 1}), json!(["Faded Red", 3]), json!([null])] {
         let e = err(&mut s, "curve.exportPresets", json!({"path": path, "names": names}));
         assert!(e.contains("`names` must be a list of texts"), "{names}: {e}");
@@ -804,9 +796,8 @@ fn export_writes_a_file_that_reads_back_and_refuses_a_names_list_that_is_not_one
     assert_eq!(r["count"], 1, "null is absent: every user preset");
 }
 
-/// `to_file` writes normalized points and never fails into an empty string: a NaN in a stored preset (the JSON of a
-/// float that isn't one is `null`, which no reader accepts as a point) is dropped, and the result is non-empty JSON
-/// that reads back.
+/// `to_file` writes normalized points, never an empty string: a stored NaN (JSON `null`, which no reader accepts as a
+/// point) is dropped; the result is non-empty JSON that reads back.
 #[test]
 fn to_file_returns_readable_json_with_normalized_points() {
     let p = CurvePreset { name: "Odd".into(), master: vec![[f64::NAN, 0.5], [0.0, 0.2], [1.5, f64::INFINITY], [1.0, 1.0]], ..Default::default() };

@@ -6,7 +6,6 @@ use crate::theme::Tokens;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToastKind {
-
     #[default]
     Message,
 
@@ -18,7 +17,6 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-
     pub const fn id(self) -> &'static str {
         match self {
             Self::Message => "message",
@@ -54,7 +52,6 @@ pub fn stay_seconds(kind: ToastKind, text: &str, info: f64) -> f64 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MessageSettings {
-
     pub size: f64,
 
     pub opacity: f64,
@@ -72,7 +69,6 @@ impl Default for MessageSettings {
 }
 
 impl MessageSettings {
-
     pub fn clamped(mut self) -> Self {
         let d = Self::default();
         let num = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
@@ -115,7 +111,6 @@ pub struct Toast {
 }
 
 impl Toast {
-
     pub fn new(kind: ToastKind, text: impl Into<String>, now: f64) -> Self {
         let text = text.into();
         let until = now + stay_seconds(kind, &text, MessageSettings::default().info_seconds());
@@ -168,7 +163,6 @@ pub fn look(t: &Tokens, kind: ToastKind, fade: f32, m: &MessageSettings) -> Look
 }
 
 impl Look {
-
     pub fn size(&self, text: egui::Vec2) -> egui::Vec2 {
         egui::vec2(text.x + 2.0 * self.pad_x, (text.y + 2.0 * self.pad_y).max(self.min_height))
     }

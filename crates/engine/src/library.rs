@@ -1,5 +1,5 @@
-//! A persistent library: a directory holding the catalog (op log + snapshot), user presets, the
-//! last view state and the preview cache.
+//! A persistent library: a directory holding the catalog (op log + snapshot), user presets, last view state and
+//! preview cache.
 //!
 //! ```text
 //! <Name> Library/
@@ -10,16 +10,14 @@
 //!   Originals/     (photos imported with "copy into library")
 //! ```
 //!
-//! The files live in [`Store`]s: a directory ([`FsStore`]) natively, or any other implementation
-//! via [`Session::open_library_in`] (the browser build keeps them in OPFS or IndexedDB).
+//! Files live in [`Store`]s: a directory ([`FsStore`]) natively, or any implementation via [`Session::open_library_in`]
+//! (the browser build uses OPFS or IndexedDB).
 //!
-//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning,
-//! so a crash loses at most the command in flight. When that write fails the command returns
-//! [`EngineError::NotSaved`]: its change stays applied in memory and queued, and every later save
-//! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
-//! disk is writable again. The log is compacted into a snapshot when it
-//! grows (see [`lcc_catalog::SnapshotPolicy`]; written by a worker thread on native, see
-//! [`lcc_catalog::journal`]) and on [`Session::close_library`].
+//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning: a crash loses at most
+//! the command in flight. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
+//! queued, every later save retries the queue ([`Session::unsaved`] reports it meanwhile). The log is compacted into a
+//! snapshot when it grows (see [`lcc_catalog::SnapshotPolicy`]; worker thread on native, see [`lcc_catalog::journal`])
+//! and on [`Session::close_library`].
 
 use std::path::{Path, PathBuf};
 
@@ -385,8 +383,8 @@ struct ViewFile {
 }
 
 impl Library {
-    /// A presets.json save failed (`why`): the presets count as unsaved, and the frame loop retries after a backoff.
-    /// The one place that arms both, for every writer of the file (the saver's thread, the inline write).
+    /// A presets.json save failed (`why`): presets count as unsaved; the frame loop retries after a backoff. Arms both,
+    /// for every writer of the file (saver thread, inline write).
     fn presets_failed(&mut self, why: impl std::fmt::Display) {
         self.presets_error = Some(format!("presets: {why}"));
         self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
@@ -457,8 +455,8 @@ struct PrefsFile {
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
     filter_presets: Vec<crate::cmd::filters::FilterPreset>,
     curve_presets: Vec<crate::cmd::curves::CurvePreset>,
-    /// The crop tool's saved and hidden aspect ratios (`CropAspects` reads a value of the wrong shape as an empty
-    /// list and reports it, so a damaged `cropAspects` never fails the whole file).
+    /// Crop tool's saved and hidden aspect ratios (`CropAspects` reads a wrong-shaped value as an empty list and
+    /// reports it: a damaged `cropAspects` never fails the whole file).
     crop_aspects: crate::cmd::crop_aspects::CropAspects,
     /// Mask effect presets.
     mask_effects: Vec<crate::cmd::mask_effects::MaskEffect>,
@@ -533,7 +531,7 @@ fn read_frozen(store: &mut dyn Store) -> serde_json::Map<String, serde_json::Val
     frozen
 }
 
-/// The text of presets.json. An error is a file not to write (never an empty one in its place).
+/// Text of presets.json. An error means don't write (never an empty file in its place).
 pub(crate) fn presets_json(s: &Session) -> Result<String> {
     #[cfg(test)]
     PRESETS_SERIALIZED.with(|c| c.set(c.get() + 1));
@@ -954,8 +952,8 @@ impl Session {
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
-        // The saved lists as the commands could have made them: what a hand-edited or newer file holds beyond that
-        // is left out, and said here (the next save of prefs.json writes the lists without it).
+        // saved lists as the commands could have made them: anything else a hand-edited/newer file holds is left out
+        // and said (the next prefs.json save writes the lists without it)
         let curves = crate::cmd::curves::sanitize_presets(prefs.curve_presets);
         if !curves.dropped.is_empty() || curves.adjusted > 0 {
             let said = curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ");
@@ -1053,9 +1051,9 @@ impl Session {
         }
         self.start_smart_scan();
         // presets
-        // Nothing of the library closed before is this one's: the list starts from the built-in presets, and a library with
-        // no presets.json (a new one), or one that can't be read, has the defaults, as its prefs.json does. (In the app
-        // store's mode the store's list replaces this one below.)
+        // Nothing of a previously closed library is this one's: the list starts from the built-in presets; a library
+        // with no presets.json (new) or an unreadable one has the defaults, as its prefs.json does. (App-store mode:
+        // the store's list replaces this one below.)
         self.presets = crate::presets::PresetList::new(crate::presets::builtin());
         let f = settings.read::<PresetsFile>(files.as_mut(), "presets.json").unwrap_or_default();
         self.preset_folders = f.folders;
@@ -1342,8 +1340,8 @@ impl Session {
             }
             return Ok(());
         }
-        // what became of the background saves: a failed one makes the presets count as unsaved (saved
-        // again below, backing off); only a write that landed makes them saved again
+        // background saves' outcome: a failed one makes presets unsaved (saved again below, backing off); only a write
+        // that landed makes them saved again
         match self.presets_save_outcome() {
             Some(Outcome::Failed(e)) => {
                 if let Some(lib) = self.library.as_mut() {
@@ -1374,8 +1372,8 @@ impl Session {
                 let mut state = PresetsSaved::state_of(self);
                 state.hash = known;
                 if let Some(lib) = self.library.as_mut() {
-                    // (`presets_error` stays as it was: only the saver reporting a write that landed clears
-                    // it, and a failure of this save sets it, on the next persist)
+                    // (`presets_error` stays: only the saver reporting a landed write clears it; a failure of this
+                    // save sets it on the next persist)
                     lib.presets_saved = state;
                 }
                 return Ok(());
@@ -1460,10 +1458,10 @@ impl Session {
     ///
     /// The snapshot is written even when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued. It also
-    /// fails, without closing anything (the library stays open and usable, its log made durable), when a
-    /// background presets.json save is still running after the wait: the presets may not be on disk, and a
-    /// second write of the file from here could publish a half-written one. Closing again once it ends works.
+    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued. Also fails, without
+    /// closing anything (library stays open, log made durable), when a background presets.json save still runs after
+    /// the wait: presets may not be on disk and a second write from here could publish a half-written file. Closing
+    /// again once it ends works.
     pub fn close_library(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
@@ -1484,12 +1482,11 @@ impl Session {
             let _ = self.persist();
             self.background_saves = saves;
         } else if self.presets_saver.is_some() {
-            // Still writing after the wait: a second write of the same file from here could publish a
-            // half-written one, so none is made. The newest presets may not be on disk: unsaved, and said.
-            // The library is NOT closed then (no closing snapshot, the identity stays, the saver's cached hashes and
-            // outcome stay with it): callers read an error as "still open" (switching libraries, renaming the
-            // catalog), and the save's outcome reaches this library's next persist instead of the next library's.
-            // The log is only made durable, as for an error at quit.
+            // Still writing after the wait: no second write (could publish a half-written file); newest presets may not
+            // be on disk: unsaved, and said. The library is NOT closed (no closing snapshot, identity stays, the
+            // saver's cached hashes/outcome stay with it): callers read an error as "still open" (switching libraries,
+            // renaming the catalog), and the outcome reaches this library's next persist, not the next library's. The
+            // log is only made durable, as for an error at quit.
             let why = "presets: the background save was still running when the library closed; the newest presets may not be on disk";
             let mut text = why.to_string();
             if let Err(EngineError::NotSaved(e)) = &persisted {
@@ -1613,8 +1610,8 @@ impl Session {
         lib.files.write_atomic(FOLDER_STAMPS, &v).map_err(|e| EngineError::Other(format!("{FOLDER_STAMPS}: {e}")))
     }
 
-    /// Save the library preferences (no-op for in-memory sessions). Both writes are made, whatever the first came to;
-    /// when both fail the error returned is the library's own file's and the app store's is logged.
+    /// Save the library preferences (no-op for in-memory sessions). Both writes are made regardless of the first; if
+    /// both fail the library's own file's error is returned and the app store's is logged.
     pub fn save_prefs(&mut self) -> Result<()> {
         let store = self.save_app_store();
         match (self.write_prefs_file(), store) {

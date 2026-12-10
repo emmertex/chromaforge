@@ -14,7 +14,6 @@ pub fn show(ctx: &egui::Context, tip: Pos2) {
 }
 
 pub fn paint(p: &egui::Painter, tip: Pos2) {
-
     let u = vec2(1.0, -1.0) / std::f32::consts::SQRT_2;
     let v = vec2(u.y, -u.x);
     let at = |along: f32, across: f32| tip + u * along + v * across;

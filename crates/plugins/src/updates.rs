@@ -1,12 +1,10 @@
-//! Plug-in updates (host feature `updates`): the feed a manifest's `updateUrl` names, and the
-//! update it offers ([`read_feed`]). The feed isn't signed: it only says what to show before
-//! anything is downloaded. What installs is the downloaded file, checked against the feed's
-//! SHA-256, its own stamped manifest and the author key pinned for the plug-in
-//! ([`crate::Manager::install_update`]).
+//! Plug-in updates (host feature `updates`): the feed a manifest's `updateUrl` names and the update it offers
+//! ([`read_feed`]). The feed isn't signed: it only says what to show before anything is downloaded. What installs is
+//! the downloaded file, checked against the feed's SHA-256, its own stamped manifest and the author key pinned for the
+//! plug-in ([`crate::Manager::install_update`]).
 //!
-//! A feed is one JSON object: the top-level `"format": 1` ([`FORMAT`]; a feed without it offers
-//! nothing), and an entry per plug-in under any key (a folder name; the app doesn't read it),
-//! matched to the plug-in by the entry's `id`:
+//! A feed is one JSON object: top-level `"format": 1` ([`FORMAT`]; without it the feed offers nothing) and an entry per
+//! plug-in under any key (folder name; not read by the app), matched by the entry's `id`:
 //!
 //! ```json
 //! {"format": 1,
@@ -23,7 +21,7 @@ use crate::about::{hidden, link_field};
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id};
 use crate::permissions::{Group, Permissions, Request};
 
-/// The feed format this version reads: a feed's top-level `format` must be this number.
+/// Feed format this version reads: a feed's top-level `format` must equal it.
 pub const FORMAT: u64 = 1;
 /// Largest feed the host reads.
 pub const MAX_FEED_BYTES: u64 = 1024 * 1024;
@@ -60,11 +58,9 @@ impl Offer {
     }
 }
 
-/// The update feed `feed` offers plug-in `id` over its `installed` version: `Ok(None)` when it
-/// offers nothing newer. An entry that can't be used (an unparsable version, a field it can't
-/// use, or two entries with the id) offers nothing, with a line pushed onto `log` saying why; a
-/// feed that isn't a JSON object of entries, or whose top-level `format` isn't [`FORMAT`], is an
-/// error.
+/// The update `feed` offers plug-in `id` over its `installed` version: `Ok(None)` if nothing newer. An unusable entry
+/// (unparsable version, unusable field, or two entries with the id) offers nothing, with a line pushed onto `log`
+/// saying why; a feed that isn't a JSON object of entries, or whose top-level `format` isn't [`FORMAT`], is an error.
 pub fn read_feed(feed: &[u8], id: &str, installed: &str, log: &mut Vec<String>) -> Result<Option<Offer>, String> {
     if feed.len() as u64 > MAX_FEED_BYTES {
         return Err(format!("the update feed is {} bytes (limit {MAX_FEED_BYTES})", feed.len()));
@@ -245,8 +241,8 @@ mod tests {
         json!({"id": "org.x.geo", "version": version, "url": "https://example.org/geo.wasm", "sha256": SHA})
     }
 
-    /// Reads `feed` as plug-in `org.x.geo` would, with the top-level `"format": 1` added when the
-    /// feed is an object that has none (the format tests call [`read_feed`] themselves).
+    /// Reads `feed` as plug-in `org.x.geo` would, adding top-level `"format": 1` when the feed is an object without it
+    /// (the format tests call [`read_feed`] themselves).
     fn read(feed: &Value, installed: &str) -> (Result<Option<Offer>, String>, Vec<String>) {
         let mut feed = feed.clone();
         if let Some(o) = feed.as_object_mut() {
@@ -256,8 +252,7 @@ mod tests {
         (read_feed(feed.to_string().as_bytes(), "org.x.geo", installed, &mut log), log)
     }
 
-    /// A feed without the top-level `"format": 1` offers nothing, with the reason, even when it
-    /// holds a newer entry for the plug-in.
+    /// A feed without top-level `"format": 1` offers nothing, with the reason, even with a newer entry for the plug-in.
     #[test]
     fn a_feed_without_format_1_offers_nothing_and_says_why() {
         let raw = |feed: &Value| read_feed(feed.to_string().as_bytes(), "org.x.geo", "1.0.0", &mut Vec::new());

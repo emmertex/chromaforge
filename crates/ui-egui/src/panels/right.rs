@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
@@ -937,7 +936,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     }
-    // Special: one click finds the wires, cables and cords and selects them as editable Cable spots
+    // Special: one click selects the wires, cables and cords as editable Cable spots
     padded(ui, |ui| {
         super::edit::sub_title(ui, crate::i18n::tr("Special"));
         if text_button(ui, "cableRemover", crate::i18n::tr("Cable Remover"), false)
@@ -962,7 +961,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.tool = if on { String::new() } else { "cable".into() };
         }
     });
-    // Visualize Spots (A): a black/white high-pass view that makes dust and specks stand out
+    // Visualize Spots (A): black/white high-pass view making dust and specks stand out
     padded(ui, |ui| {
         let mut v = app.ui.visualize_spots;
         if ui.checkbox(&mut v, crate::i18n::tr("Visualize Spots (A)")).changed() {

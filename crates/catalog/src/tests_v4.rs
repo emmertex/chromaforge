@@ -1124,9 +1124,7 @@ fn exit_backup_skips_a_catalog_unchanged_since_the_last() {
     assert!(CatalogSettings::load(s.path()).backup_wanted(library::now_secs(), None));
 }
 
-/// Given a catalog backed up with nothing changed since, when its windows are saved in its
-/// settings, then it still needs no backup (a window moved is not a change), and a backup taken
-/// later keeps the windows.
+/// Saving windows in the settings of a backed-up catalog needs no new backup; a later backup keeps the windows.
 #[test]
 fn saving_the_windows_is_no_change_to_back_up() {
     let s = Scratch::new("bk-windows");
@@ -1138,14 +1136,13 @@ fn saving_the_windows_is_no_change_to_back_up() {
     CatalogSettings { windows: Some(windows.clone()), ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
     assert_eq!(j.backup_mark().unwrap(), mark, "the windows are not part of what a backup is for");
     assert!(j.backup_if_due(&c).unwrap().is_none(), "no backup for a window moved");
-    // a backup written afterwards (it saves the settings again) keeps them
+    // a later backup (re-saves settings) keeps them
     CatalogSettings { backup: BackupSchedule::EveryExit, backup_mark: None, ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
     assert!(j.backup_if_due(&c).unwrap().is_some());
     assert_eq!(CatalogSettings::load(s.path()).windows, Some(windows), "the backup's settings save kept the windows");
 }
 
-/// Given catalog settings whose windows are of a shape no version writes, when they are read,
-/// then the other settings still are (the windows are the interface's to judge).
+/// Windows of an unwritable shape never cost the other settings on read (windows are the UI's to judge).
 #[test]
 fn odd_windows_never_cost_the_catalog_settings() {
     let s = Scratch::new("odd-windows");

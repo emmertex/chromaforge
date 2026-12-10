@@ -843,21 +843,20 @@ pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
     read_graphic_within(path, GRAPHIC_MAX_PIXELS, GRAPHIC_MAX_BYTES)
 }
 
-/// The most pixels a graphic (a logo or a layout image, not a photo) may have: 8192 x 8192, not the general gigapixel cap.
+/// Most pixels a graphic (logo, layout image; not a photo) may have: 8192 x 8192, not the general gigapixel cap.
 const GRAPHIC_MAX_PIXELS: u64 = 1 << 26;
 
-/// The most storage the decoder may take for its first output buffer, in the file's own sample layout:
-/// [`GRAPHIC_MAX_PIXELS`] at 8 bytes a pixel (RGBA, 16 bits), so every PNG or TIFF within the pixel limit reads, and a
-/// header that asks for more (a file of a few KB that makes the decoder allocate gigabytes: the general 4 GiB default) is
-/// refused first. An EXR is counted by its decoder at 16 bytes a pixel, so it is held to half the pixels (2^25, about
-/// 33 MP: a larger EXR was read before this limit and is refused now).
+/// Most storage the decoder may take for its first output buffer, in the file's own sample layout:
+/// [`GRAPHIC_MAX_PIXELS`] at 8 bytes/pixel (RGBA 16-bit), so every PNG or TIFF within the pixel limit reads and a
+/// header asking for more (a few-KB file making the decoder allocate gigabytes: the general 4 GiB default) is refused
+/// first. EXR is counted at 16 bytes/pixel, so held to half the pixels (2^25, ~33 MP; larger EXRs were read before this
+/// limit and are refused now).
 ///
-/// This is a bound on that one buffer, not on the whole decode: the float colour and alpha the decode then builds and the
-/// 8-bit copy come on top of it, so the peak for a graphic at the pixel limit is a few times this (over a gigabyte for a
-/// 16-bit RGBA PNG, transient, in the thread that reads it).
+/// Bounds that one buffer, not the whole decode: the float colour/alpha and the 8-bit copy come on top, so the peak at
+/// the pixel limit is a few times this (over a gigabyte for a 16-bit RGBA PNG, transient, in the reading thread).
 const GRAPHIC_MAX_BYTES: u64 = GRAPHIC_MAX_PIXELS * 8;
 
-/// The largest graphic file read (the file's own size, before any decode).
+/// Largest graphic file read (its own size, before any decode).
 const GRAPHIC_MAX_FILE_BYTES: u64 = 256 << 20;
 
 /// [`read_graphic`] with its two limits given.
@@ -876,9 +875,8 @@ fn read_graphic_within(path: &str, max_pixels: u64, max_bytes: u64) -> Result<Rg
     })
 }
 
-/// Runs a graphic's decode so that a decoder that panics on a hostile file is an error for whoever asked (the layout
-/// image, the watermark logo: both come through [`read_graphic`]), not an unwind through them. Where panics abort (the
-/// web build) there is nothing to catch.
+/// Runs a graphic's decode so a decoder that panics on a hostile file is an error for the asker (layout image,
+/// watermark logo: both via [`read_graphic`]), not an unwind. Where panics abort (web build) there is nothing to catch.
 fn guarded_decode<T>(path: &str, decode: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe) -> Result<T, String> {
     std::panic::catch_unwind(decode).unwrap_or_else(|_| Err(format!("can't decode {path}: the decoder failed on this file")))
 }
@@ -8113,9 +8111,8 @@ mod tests {
 mod graphic_limit_tests {
     use super::*;
 
-    /// A graphic's decode is held to a byte limit of its own: a file whose decode needs more than it is
-    /// refused (at the limit it reads, one byte under it does not), and the production limit keeps every graphic
-    /// inside the pixel limit readable.
+    /// A graphic's decode has its own byte limit: a file needing more is refused (reads at the limit, not one byte
+    /// under), and the production limit keeps every graphic within the pixel limit readable.
     #[test]
     fn a_graphic_is_held_to_its_own_decode_byte_limit() {
         // an EXR counts 16 bytes a pixel in the decode, whatever the file holds
@@ -8132,8 +8129,8 @@ mod graphic_limit_tests {
         assert!(at.is_ok(), "{at:?}");
         let under = read_graphic_within(&path, 1 << 26, need - 1);
         assert!(under.is_err(), "one byte under the need is refused");
-        // the production limit relates to the pixel limit at the widest layout a PNG has (16-bit RGBA, 8 bytes a
-        // pixel): a real PNG of that layout reads at exactly its share of the limit and is refused one byte under it
+        // production limit vs pixel limit at the widest PNG layout (16-bit RGBA, 8 bytes/pixel): a real PNG of that
+        // layout reads at exactly its share and is refused one byte under it
         let per_pixel = GRAPHIC_MAX_BYTES / GRAPHIC_MAX_PIXELS;
         let (pw, ph) = (64usize, 32usize);
         let samples = vec![0x1234u16; pw * ph * 4];
@@ -8153,8 +8150,8 @@ mod graphic_limit_tests {
         assert!(read_graphic(&path).is_ok(), "a small graphic reads");
     }
 
-    /// A decoder that panics on a hostile file is the error the caller shows, with the path named; a decode that
-    /// answers (either way) is passed through untouched.
+    /// A panicking decoder on a hostile file is the error the caller shows, path named; a decode that answers (either
+    /// way) passes through untouched.
     #[test]
     fn a_decoder_that_panics_is_an_error_naming_the_file() {
         let why = guarded_decode::<()>("/x/hostile.png", || panic!("the decoder broke")).err().unwrap_or_default();
@@ -8163,8 +8160,8 @@ mod graphic_limit_tests {
         assert_eq!(guarded_decode::<u8>("p", || Err("no".into())), Err("no".into()));
     }
 
-    /// A graphic file over the file limit is refused with the limit named (a sparse file stands in for a huge one:
-    /// the size is checked before anything is read), and at the limit the size is no longer the reason.
+    /// A graphic file over the file limit is refused with the limit named (a sparse file stands in for a huge one: size
+    /// is checked before reading); at the limit size is no longer the reason.
     #[test]
     fn a_graphic_file_over_the_size_limit_names_the_limit() {
         let dir = lcc_testkit::TempDir::new("graphic-file-limit");

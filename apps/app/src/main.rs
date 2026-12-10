@@ -166,8 +166,8 @@ impl eframe::App for App {
             stopped_while_running(&window_gpu::lost_text(which), log_file.as_deref());
             std::process::exit(1);
         }
-        // the window's device ran out of memory or was lost and was replaced: what the app had put on the old one
-        // itself (renders shown straight from the GPU) is drawn again from its next render
+        // window device ran out of memory/was lost and replaced: what the app put on the old one (GPU-direct renders) is
+        // redrawn from its next render
         if let Some(gone) = window_gpu::take_device_replaced() {
             if gone > 0 {
                 self.0.renderer.forget_all();
@@ -220,7 +220,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
-        // and with the catalog (every quit comes here: the menu's, the system's, a closed window)
+        // and with the catalog (every quit comes here: menu, system, closed window)
         lcc_ui_egui::window_config::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
@@ -463,7 +463,7 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     if recovered {
         fields.remove("docking");
     }
-    // the window records hold the screen mode and the Secondary's state (`window_config`)
+    // window records hold the screen mode and the Secondary's state (`window_config`)
     lcc_ui_egui::window_config::ui_json_from_file(fields);
     let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
     Ok((ui, recovered))
@@ -556,11 +556,11 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `ui.json`'s contents for `ui`: its window records hold the screen mode and the Secondary's
-/// state, and Full Screen Preview is left out (`window_config::ui_json_to_file`).
+/// `ui.json` contents for `ui`: window records hold the screen mode and Secondary state; Full Screen Preview is left
+/// out (`window_config::ui_json_to_file`).
 fn ui_file_bytes(ui: &UiState) -> Result<Vec<u8>, String> {
-    // Issue #44: a layout that doesn't validate is left out of the file instead of failing
-    // the save, so the rest of the settings (panel folds, sections, library) are still kept.
+    // Issue #44: a layout that doesn't validate is left out instead of failing the save, so the other settings (panel
+    // folds, sections, library) are still kept.
     let mut v = match &ui.docking {
         Some(workspace) if lcc_ui_egui::docking::validate(workspace).is_err() => serde_json::to_value(UiState { docking: None, ..ui.clone() }),
         _ => serde_json::to_value(ui),
@@ -596,22 +596,21 @@ struct PrefsWriter {
     /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
     /// `None` once done, and in tests.
     start: Option<lcc_ui_egui::window_place::StartPlace>,
-    /// Until when (the watch's clock) the window is not looked at: it was just sent to another
-    /// catalog's place, and a frame from before the move must not be saved with that catalog.
+    /// Until when (watch clock) the window is not looked at: just sent to another catalog's place; a pre-move frame
+    /// must not be saved with that catalog.
     hold_until: Option<f64>,
-    /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full
-    /// screen, where a frame sent is lost and leaving puts back the one from before.
+    /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full screen, where a sent frame
+    /// is lost and leaving restores the earlier one.
     move_to: Option<lcc_ui_egui::window_place::WindowPlace>,
-    /// The window opens in a full screen mode: it is built as a window and put into full screen
-    /// once it has shown at its frame and is in front (asked any sooner, macOS takes the screen's
-    /// frame for the one to go back to, and leaving full screen keeps it covering the screen).
+    /// Window opens in a full screen mode: built as a window, put into full screen once shown at its frame and in
+    /// front (any sooner, macOS takes the screen's frame as the one to return to, and leaving keeps covering it).
     full_screen_at_start: bool,
 }
 
-/// How long the window shows at its frame before it is put into full screen at launch.
+/// Time the window shows at its frame before going full screen at launch.
 const FULL_SCREEN_AFTER_SECONDS: f64 = 0.5;
 
-/// How long a window sent to another catalog's place is given to get there.
+/// Time a window sent to another catalog's place gets to arrive.
 const MOVE_SETTLE_SECONDS: f64 = 1.0;
 
 impl PrefsWriter {
@@ -663,8 +662,8 @@ impl PrefsWriter {
         if let Some(place) = app.catalog_windows.take_pending().and_then(|applied| applied.primary) {
             self.move_to = Some(place);
         }
-        // (a window in full screen, or on its way in or out, is moved once it is a window again:
-        // leaving full screen is an event, so no frame need be asked for meanwhile)
+        // a window in full screen (or entering/leaving) is moved once a window again: leaving is an event, so no frame
+        // need be asked for meanwhile
         if !seen.full_screen
             && !app.window_is_fullscreen
             && let Some(place) = self.move_to.take()
@@ -672,7 +671,7 @@ impl PrefsWriter {
             for command in lcc_ui_egui::window_place::moved_to(place, seen.zoomed, zoom) {
                 ctx.send_viewport_cmd(command);
             }
-            // (the frame it had is not its new catalog's: what it was seen at starts over)
+            // its frame is not the new catalog's: what it was seen at starts over
             self.window = lcc_ui_egui::window_place::WindowWatch::default();
             self.hold_until = Some(at + MOVE_SETTLE_SECONDS);
         }
@@ -685,8 +684,8 @@ impl PrefsWriter {
         }
         let placing = self.start.is_some() || held || self.move_to.is_some();
         if self.full_screen_at_start && !placing {
-            // (and only with the app in front: macOS leaves a window of an app in the background as
-            // it is. The Secondary Display opens over the Primary and may have the focus)
+            // only with the app in front: macOS leaves a background app's window as is (the Secondary Display opens
+            // over the Primary and may have focus)
             let focused = ctx.input(|i| i.viewport().focused) == Some(true) || lcc_ui_egui::panels::second::focused(app);
             if at >= FULL_SCREEN_AFTER_SECONDS && focused {
                 self.full_screen_at_start = false;
@@ -694,7 +693,7 @@ impl PrefsWriter {
                     app.ui.window_fullscreen = Some(true);
                 }
             } else if !focused {
-                // (coming to the front is an event: it draws a frame by itself)
+                // coming to the front is an event: it draws a frame by itself
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(FULL_SCREEN_AFTER_SECONDS - at));
             }
@@ -1766,7 +1765,7 @@ fn run() -> eframe::Result {
     // the window came up: a failure after this is the app stopping, not a start that failed
     let came_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let came_up_app = came_up.clone();
-    // the catalog opening has windows of its own (it may not be the last one used): they open like that
+    // the opening catalog has windows of its own (maybe not the last used): they open like that
     if !in_memory && let (Some(ui), Some(dir)) = (prefs.as_mut(), library_dir.as_deref()) {
         lcc_ui_egui::window_config::apply_at_launch(ui, dir);
     }

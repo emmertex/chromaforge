@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use lcc_catalog::PhotoId;
 use serde_json::json;
@@ -137,8 +136,8 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     });
 }
 
-/// The remembered objects the picker offers, or why it offers none. An unreadable concepts file is said, not shown as
-/// "nothing remembered yet" (and then overwritten).
+/// Remembered objects for the picker, or why there are none (unreadable concepts file is reported, not shown as empty
+/// and then overwritten).
 fn remembered_objects(session: &mut lcc_engine::Session) -> (Vec<String>, Option<String>) {
     match session.concept_store_checked() {
         Ok(s) => (s.concepts.iter().map(|c| c.name.clone()).collect(), None),
@@ -146,7 +145,7 @@ fn remembered_objects(session: &mut lcc_engine::Session) -> (Vec<String>, Option
     }
 }
 
-/// The Remembered picker: each remembered object, selected on this photo with a click.
+/// Remembered picker: click an object to select it on this photo.
 pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     if !app.ui.concept_pick {
         return;
@@ -208,8 +207,7 @@ pub fn remember_item(app: &mut LccApp, ui: &mut egui::Ui, mask: u32) {
 mod tests {
     use super::remembered_objects;
 
-    /// The picker says why when the concepts file can't be read, instead of listing nothing; a readable one lists its
-    /// objects, and no objects at all is not a problem.
+    /// Unreadable concepts file: reason reported, file untouched; readable: lists objects; none is not a problem.
     #[test]
     fn the_remembered_picker_reports_an_unreadable_file_instead_of_an_empty_list() {
         let dir = lcc_testkit::TempDir::new("lcc-ui-remembered-picker");

@@ -326,11 +326,11 @@ pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<
 
 static REPLACED: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
-/// A window whose device ran out of memory or was lost gets a new one instead of staying blank (issue: a 748-photo
-/// import ran the window's device out of memory and the window never drew again): egui-wgpu makes the device after a
-/// run of failed frames and uploads egui's textures again (`vendor/egui-wgpu/src/recover.rs`); the app is told by
-/// [`take_device_replaced`]. Not while the GPU renderer works on the window's device (it holds the old one, and its
-/// own recovery is a renderer-wide one): the window then ends the run as before ([`LossWatch`]).
+/// A window whose device ran out of memory or was lost gets a new one instead of staying blank (a 748-photo import ran
+/// the device out of memory and the window never drew again): egui-wgpu makes the device after a run of failed frames
+/// and re-uploads egui's textures (`vendor/egui-wgpu/src/recover.rs`); the app is told by [`take_device_replaced`].
+/// Not while the GPU renderer works on the window's device (it holds the old one; its recovery is renderer-wide): the
+/// window then ends the run as before ([`LossWatch`]).
 pub fn recover_window_device(options: &mut WgpuConfiguration) {
     options.replace_device = Some(std::sync::Arc::new(|adapter, desc| {
         if lcc_engine::gpu::on_window_device() {

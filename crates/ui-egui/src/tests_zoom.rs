@@ -135,7 +135,6 @@ fn zoomed_in_the_before_label_stays_in_view_and_clear_of_the_info_overlay() {
 fn a_crop_of_no_size_lays_out_at_a_finite_size() {
     let mut h = detail();
     for rect in [[0.5, 0.5, 0.5, 0.5], [0.0, 0.0, 1e-9, 1.0], [0.0, 0.3, 1.0, 0.3]] {
-
         edit(&mut h, |d| d.crop.geometry.rect = lcc_geom::Rect::new(rect[0], rect[1], rect[2], rect[3]));
         for zoom in ["view.zoomFit", "view.zoom100"] {
             let r = h.request("engine.execute", json!({"command": zoom}), T);

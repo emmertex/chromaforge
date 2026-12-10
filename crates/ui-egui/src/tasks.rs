@@ -118,7 +118,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             }
             Err(TryRecvError::Empty) => i += 1,
             Err(TryRecvError::Disconnected) => {
-
                 let t = app.tasks.running.remove(i);
                 app.toast_error(ctx, crate::i18n::tr_format!("{} failed", t.label));
             }
@@ -146,7 +145,6 @@ pub fn wait(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration)
     }
     #[cfg(target_arch = "wasm32")]
     {
-
         let _ = timeout;
         poll(app, ctx);
         app.tasks.is_empty()

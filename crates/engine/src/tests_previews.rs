@@ -218,7 +218,6 @@ fn preview_build_of_many_photos_counts_each_once() {
     assert_eq!(r["failed"], json!(0));
 }
 
-
 /// Wait (at most 30 s) until build `b` is over.
 fn wait_done(b: &crate::cmd::previews::PreviewBuild) -> bool {
     for _ in 0..1500 {

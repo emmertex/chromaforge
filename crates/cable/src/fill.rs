@@ -1,11 +1,12 @@
-//! Removing the line: a smooth membrane across the thin hole, then the photo's own grain put back. The grain is taken
-//! from pixels beside the line (offset across it) where the smooth tone is closest to the membrane's, so the filled
-//! line keeps the noise of the sky and the texture of bokeh around it.
+//! Line removal: a smooth membrane across the thin hole, then the photo's own grain put back. Grain comes from pixels
+//! beside the line (offset across it) whose smooth tone is closest to the membrane's, so the fill keeps the sky's
+//! noise and bokeh texture.
 
 use crate::detect::{kernels, sep};
 use crate::{Cable, resample, size_ok};
 
-/// The hole for `cables`: a disc of `1.25 × half_width + margin` pixels (a line's soft edge reaches past its half width) along each centre line.
+/// Hole for `cables`: a disc of `1.25 × half_width + margin` pixels (the soft edge reaches past half width) along each
+/// centre line.
 pub fn hole_mask(w: usize, h: usize, cables: &[Cable], margin: f32) -> Vec<bool> {
     let mut hole = vec![false; w.saturating_mul(h)];
     if w == 0 || h == 0 {
@@ -47,19 +48,18 @@ fn hash(x: u32, y: u32, seed: u64) -> u32 {
     (h >> 32) as u32
 }
 
-/// `rgb` (interleaved linear light, `w × h × 3`) with the `hole` rebuilt. A buffer or mask of the wrong size comes
-/// back unchanged.
+/// `rgb` (interleaved linear light, `w × h × 3`) with `hole` rebuilt; a wrong-size buffer or mask comes back unchanged.
 pub fn fill(w: usize, h: usize, rgb: &[f32], hole: &[bool], seed: u64) -> Vec<f32> {
     if !size_ok(w, h, hole.len()) || Some(rgb.len()) != hole.len().checked_mul(3) || !hole.iter().any(|b| *b) {
         return rgb.to_vec();
     }
-    // the square root of linear light, as the content-aware fill uses (differences closer to how they are seen)
+    // sqrt of linear light, as content-aware fill (differences closer to perception)
     let v: Vec<f32> = rgb.iter().map(|c| if c.is_finite() { c.max(0.0).sqrt() } else { 0.0 }).collect();
-    // one pixel more than drawn: the edge of the line never shows
+    // one pixel beyond drawn: the line edge never shows
     let drawn = hole;
     let hole = lcc_inpaint::dilate(w, h, hole, 1);
     let base = lcc_inpaint::membrane_fill(w, h, 3, &v, &hole);
-    // the smooth tone beside the line (a blur that leaves the hole out), and the grain left over after it
+    // smooth tone beside the line (blur excluding the hole) and the grain left after it
     let (g, _, _) = kernels(1.6);
     let n = hole.len();
     let mut known = vec![0.0f32; n * 3];
@@ -81,10 +81,10 @@ pub fn fill(w: usize, h: usize, rgb: &[f32], hole: &[bool], seed: u64) -> Vec<f3
             low[i * 3 + c] = if wb[i] > 1e-3 { b[i] / wb[i] } else { base[i * 3 + c] };
         }
     }
-    // where a donor may not come from: the hole and the pixels right beside it
+    // no donors from the hole and its immediate neighbours
     let near = lcc_inpaint::dilate(w, h, &hole, 3);
     let mut out = base.clone();
-    // grain is taken from as far as the line is thick, so a rope has donors clear of it and a hair has them close
+    // donor distance scales with line thickness: ropes get donors clear of them, hairs close ones
     let thick = thickness(w, h, drawn).max(3.0);
     let dist: Vec<f32> = [1.25f32, 2.0, 3.0, 4.25, 6.0].iter().map(|f| f * thick).collect();
     for y in 0..h {
@@ -93,7 +93,7 @@ pub fn fill(w: usize, h: usize, rgb: &[f32], hole: &[bool], seed: u64) -> Vec<f3
             if !hole[i] {
                 continue;
             }
-            // one choice of where to start per 3 × 3 cell: neighbouring pixels draw their grain from the same place
+            // one start choice per 3 × 3 cell: neighbours draw grain from the same place
             let hsh = hash((x / 3) as u32, (y / 3) as u32, seed);
             let (mut best, mut best_d) = (None, f32::MAX);
             for k in 0..40u32 {
@@ -133,8 +133,8 @@ pub fn fill(w: usize, h: usize, rgb: &[f32], hole: &[bool], seed: u64) -> Vec<f3
     res
 }
 
-/// How thick the hole is across: the 80th percentile, over its pixels, of the shorter of the horizontal and vertical
-/// runs through each. (A thin line, drawn at any angle, comes out close to its width.)
+/// Hole thickness across: 80th percentile over its pixels of the shorter of horizontal/vertical runs (a thin line at
+/// any angle comes out near its width).
 fn thickness(w: usize, h: usize, hole: &[bool]) -> f32 {
     let mut rx = vec![0u32; hole.len()];
     let mut ry = vec![0u32; hole.len()];

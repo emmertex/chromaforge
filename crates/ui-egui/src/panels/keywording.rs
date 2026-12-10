@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use lcc_catalog::{Catalog, PhotoId};
 use serde_json::json;

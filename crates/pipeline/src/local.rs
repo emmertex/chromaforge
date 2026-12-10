@@ -487,20 +487,18 @@ pub struct NrLum {
     pub sigma: f32,
     pub eps: f32,
     pub k: f32,
-    /// Noise Reduction's Contrast as a 0–1 weight ([`nr_contrast_weight`]): 0 smooths every change the filter
-    /// asks for, as V1–V10 do; above 0 a change larger than noise is left alone ([`nr_contrast_keep`]).
+    /// Contrast as a 0–1 weight ([`nr_contrast_weight`]): 0 smooths every change (V1–V10); above 0 changes larger
+    /// than noise are left alone ([`nr_contrast_keep`]).
     pub contrast: f32,
 }
 
-/// Log₂-luminance change (stops) where Contrast at 100 starts to hold back luminance noise reduction; at 2× it is
-/// held back entirely. Lower Contrast moves both out in proportion (`knee / contrast`), so the step from 0 is smooth:
-/// a slider near 0 holds back only changes of several stops, which noise reduction never makes. Sources: own design
-/// (a soft threshold on the filter's residual); the behaviour, keeping detail's contrast, follows Lightroom's slider
-/// and the idea of thresholding the residual comes from upstream #1259. Not yet fitted to Lightroom.
+/// Log₂-luminance change (stops) where Contrast 100 starts holding back luminance NR; fully held back at 2×. Lower
+/// Contrast scales both out (`knee / contrast`), so the step from 0 is smooth (near 0 only multi-stop changes, which NR
+/// never makes, are held). Sources: own design (soft threshold on the filter residual); behaviour follows Lightroom's
+/// slider; residual-thresholding idea from upstream #1259. Not yet fitted to Lightroom.
 pub const NR_CONTRAST_KNEE: f32 = 0.1;
 
-/// The Contrast slider as a 0–1 weight for luminance noise reduction: from process V11 on; 0 before it (the slider
-/// was stored and imported but read by no stage), and 0 for a value that isn't a number.
+/// Contrast slider as a 0–1 luminance-NR weight: V11 on; 0 before (stored/imported but read by no stage) and for NaN.
 pub fn nr_contrast_weight(s: &DevelopSettings) -> f32 {
     if s.process.process() < Process::V11 {
         return 0.0;
@@ -509,14 +507,13 @@ pub fn nr_contrast_weight(s: &DevelopSettings) -> f32 {
     if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
 }
 
-/// Where Contrast `contrast` (0–1) starts holding back luminance noise reduction ([`NR_CONTRAST_KNEE`]); 0 for none.
+/// Knee where `contrast` (0–1) starts holding back luminance NR ([`NR_CONTRAST_KNEE`]); 0 for none.
 pub fn nr_contrast_knee(contrast: f32) -> f32 {
     if contrast > 0.0 && contrast.is_finite() { NR_CONTRAST_KNEE / contrast.min(1.0) } else { 0.0 }
 }
 
-/// How much of a log-luminance change `delta` (the filter's result less the pixel's own, in stops) luminance noise
-/// reduction still applies, for the knee `knee` ([`nr_contrast_knee`]): all of it up to the knee, none past twice
-/// the knee, a smooth step between. A knee of 0 applies everything.
+/// Fraction of log-luminance change `delta` (filter result less the pixel's own, stops) luminance NR still applies
+/// for `knee` ([`nr_contrast_knee`]): all up to the knee, none past 2× knee, smooth between. Knee 0 applies all.
 pub fn nr_contrast_keep(delta: f32, knee: f32) -> f32 {
     if knee <= 0.0 {
         return 1.0;

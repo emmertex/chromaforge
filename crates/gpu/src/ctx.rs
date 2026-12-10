@@ -835,11 +835,9 @@ fn vec4_const(name: &str, v: [f32; 4]) -> String {
 fn constants() -> String {
     use lcc_pipeline::finish::{GRAIN_HASH, MASK_SUMS, MASK_TERMS, MASK_TONE, SRGB_LUT_N};
     use lcc_pipeline::tone::{CHROMA_N, LUT_MAX_EV, LUT_MIN_EV, LUT_N, RGB_CONTRAST_N};
-    // Every graphics card gives the same bits (#1938). Shader compilers choose which products to
-    // fuse into multiply-adds, and two cards choose differently (a Blackwell and an Ada card of
-    // one maker already do), so the same photo exported on the other card had different pixels.
-    // This constant asks the shader translator (`vendor/naga`) to leave float arithmetic unfused
-    // and to write dot products in a fixed order.
+    // Same bits on every GPU (#1938): compilers fuse multiply-adds differently per card (Blackwell vs Ada), so exports
+    // differed. This constant asks the translator (`vendor/naga`) to leave float math unfused and dot products in a
+    // fixed order.
     let mut s = String::from("const NO_CONTRACTION: bool = true;\n");
     let [to_lms, from_lms, to_lab, from_lab] = lcc_color::perceptual::oklab_matrices();
     for (name, m) in [("OK_TO_LMS", to_lms), ("OK_FROM_LMS", from_lms), ("OK_TO_LAB", to_lab), ("OK_FROM_LAB", from_lab)] {
@@ -2007,14 +2005,12 @@ fn window_frame_error(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Issue #1938: the develop kernels reach the driver with each float operation marked
-    /// `NoContraction` and no built-in sum of products, so a naga upgrade that loses the patch in
-    /// `vendor/naga` fails here, on a machine with one graphics card or none.
+    /// #1938: develop kernels reach the driver with every float op marked `NoContraction` and no built-in sum of
+    /// products; a naga upgrade losing the `vendor/naga` patch fails here (needs no GPU).
     #[test]
     fn develop_kernels_ask_for_unfused_math() {
         use naga::back::spv;
-        // SPIR-V opcodes: the float arithmetic, and the instructions the driver turns into sums
-        // of products itself (the matrix products, the dot product and the float remainder)
+        // SPIR-V opcodes: float arithmetic; and instructions the driver fuses itself (matrix products, dot, float rem)
         const ARITHMETIC: [u32; 7] = [127, 129, 131, 133, 136, 142, 143];
         const SUMS: [u32; 5] = [140, 144, 145, 146, 148];
         const DECORATE: u32 = 71;

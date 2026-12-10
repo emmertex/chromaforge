@@ -257,8 +257,8 @@ pub struct Headless {
     /// The limit egui was last told. Like a native host (egui-winit) it is reported once, not in
     /// every frame's input: code that reads the raw input sees `None` from then on (issue #652).
     reported_texture_side: Option<usize>,
-    /// The focus last reported to egui ([`Self::window_focused`]): a change is announced with
-    /// `Event::WindowFocused`, as a real host does.
+    /// Focus last reported to egui ([`Self::window_focused`]); changes are announced via `Event::WindowFocused`, as a
+    /// real host does.
     reported_focus: bool,
     /// Logical size (points) and scale.
     pub size: egui::Vec2,
@@ -497,8 +497,8 @@ impl Headless {
     }
 
     /// Presses (`pressed`) or releases the primary button over widget `id` as the user would (see
-    /// [`Self::click_as_user`]), and runs frames until the app has taken it, without settling: a
-    /// press and its release apart, at a time the test chooses. False when the widget isn't on screen.
+    /// [`Self::click_as_user`]) and runs frames until taken, without settling: press and release apart, timed by the
+    /// test. False when the widget isn't on screen.
     pub fn press_as_user(&mut self, id: &str, pressed: bool) -> bool {
         let Some(at) = self.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.center()) else { return false };
         let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
@@ -4846,8 +4846,8 @@ mod tests {
         }
     }
 
-    /// The app hands the sync engine a waker that repaints: an exchange thread queuing a job (here,
-    /// the waker called from another thread) asks for a frame, so the next pump ticks at once.
+    /// The sync engine gets a repainting waker: an exchange thread queuing a job (waker called from another thread)
+    /// requests a frame, so the next pump ticks at once.
     #[test]
     fn a_job_queued_by_an_exchange_thread_asks_for_a_frame() {
         let mut h = demo([1300.0, 900.0]);

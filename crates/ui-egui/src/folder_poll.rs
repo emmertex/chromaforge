@@ -15,7 +15,6 @@ use web_time::{Duration, Instant};
 use crate::LccApp;
 
 enum Msg {
-
     Polled(Polled),
 
     Scanned(FolderChanges),
@@ -106,7 +105,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     }
     let library = folder_watch::library_token(&app.session);
     let due = match &app.folder_poll.last {
-
         None => true,
         Some((_, l)) if !Arc::ptr_eq(l, &library) => true,
         Some((at, _)) => changed || came_forward || at.elapsed() >= Duration::from_secs(u64::from(prefs.interval_minutes) * 60),
@@ -114,7 +112,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     if due {
         start(app);
     } else {
-
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 }
@@ -294,7 +291,6 @@ fn os_tick(app: &mut LccApp, ctx: &egui::Context, on: bool) -> bool {
     match os.pending {
         Some(at) if at.elapsed() >= SETTLE_AFTER_CHANGE => {
             if app.folder_poll.task.is_some() {
-
                 return false;
             }
             os.pending = None;
@@ -305,7 +301,6 @@ fn os_tick(app: &mut LccApp, ctx: &egui::Context, on: bool) -> bool {
             false
         }
         None => {
-
             ctx.request_repaint_after(Duration::from_secs(1));
             false
         }

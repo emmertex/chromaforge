@@ -110,11 +110,10 @@ impl<'a> IntoIterator for &'a mut PresetList {
 }
 
 /// Add the user presets `user`, read from a settings file, to `list` (the built-ins, or what is listed already). One
-/// with the id of a preset already in `list` is left out, as before (how many were: the return value, for the caller
-/// to say, since the next save no longer writes them). Two of `user` under one id (an older build could hand a new
-/// preset an id in use once another was deleted) are both kept: the later gets an id that nothing in `list` or `user`
-/// has. A user entry marked built-in (a hand edit) is a user preset: the writer leaves built-in ones out, so it
-/// would be lost at the next save. Idea from upstream #4924.
+/// with the id of a preset already in `list` is left out (count returned, for the caller to report: the next save
+/// no longer writes them). Two of `user` under one id (older builds could reuse an id after a delete) are both kept:
+/// the later gets an id unused in `list` and `user`. A user entry marked built-in (hand edit) is treated as a user
+/// preset (the writer skips built-in ones; it would be lost at next save). Idea from upstream #4924.
 pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) -> usize {
     let mut left_out = 0;
     let listed: std::collections::HashSet<String> = list.iter().map(|p| p.id.clone()).collect();

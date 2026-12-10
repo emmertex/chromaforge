@@ -1,4 +1,3 @@
-
 use egui::Rect;
 use serde_json::json;
 
@@ -25,14 +24,12 @@ pub fn open_on_empty_library(app: &mut LccApp) {
     }
 }
 
-/// The command the Import Photos… button runs, and the one whose shortcut the hint shows: one
-/// constant, so the hint never names the key of another command (File ▸ Import…, `dialog.import`,
-/// is a different one: it opens the Import tab or dialog rather than asking for photos).
+/// Command the Import Photos… button runs and whose shortcut the hint shows: one constant, so the hint never names
+/// another command's key (File ▸ Import…, `dialog.import`, differs: it opens the Import tab/dialog, not a photo ask).
 const IMPORT_PHOTOS_COMMAND: &str = "file.addPhotos";
 
-/// The line under the buttons: dropping works anywhere in the window, and the shortcut is the
-/// one the Import Photos… button's command is bound to now (none, unless the user gave it one),
-/// written as menus write it.
+/// Line under the buttons: dropping works anywhere in the window; the shortcut is the Import Photos… command's current
+/// binding (none unless the user set one), written as menus write it.
 pub fn hint(keymap: &Keymap, mac: bool) -> String {
     let drop = if cfg!(target_arch = "wasm32") {
         crate::i18n::tr("or drop photos into this window")

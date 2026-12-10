@@ -464,9 +464,8 @@ pub(crate) struct CallContext<'a> {
     pub read_only: bool,
     /// The job this call is part of (`None`: not a job; the `job.*` calls are refused).
     pub job: Option<&'a dyn JobReporter>,
-    /// What stops a call that isn't a job ([`crate::PendingCall::run_stoppable`]: a background hook when the app
-    /// quits): once it reports cancelled, host calls fail as a stopped job's do and long waits end. The `job.*` calls
-    /// stay refused.
+    /// Stops a non-job call ([`crate::PendingCall::run_stoppable`]: a background hook at app quit): once cancelled,
+    /// host calls fail as a stopped job's do and long waits end. `job.*` calls stay refused.
     pub stop: Option<&'a dyn JobReporter>,
     /// What the user may be asked to allow: the manifest's request, less what no one may grant.
     pub askable: &'a Permissions,

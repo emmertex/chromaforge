@@ -11,45 +11,16 @@ use crate::state::{AppSettings, LaunchLibrary};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatalogDialog {
+    Welcome { parent: String, name: String, demo: bool, updates: bool, foreign: Vec<String> },
+    NewCatalog { parent: String, name: String },
+    Settings { settings: Value },
+    ExportCatalog { parent: String, name: String, scope: String, originals: bool, previews: bool },
 
-    Welcome {
-        parent: String,
-        name: String,
-        demo: bool,
-        updates: bool,
-        foreign: Vec<String>,
-    },
-    NewCatalog {
-        parent: String,
-        name: String,
-    },
-    Settings {
-        settings: Value,
-    },
-    ExportCatalog {
-        parent: String,
-        name: String,
-        scope: String,
-        originals: bool,
-        previews: bool,
-    },
+    ImportCatalog { path: String, plan: Result<Value, String>, rule: String },
 
-    ImportCatalog {
-        path: String,
-        plan: Result<Value, String>,
-        rule: String,
-    },
+    XmpConflict { command: String, ids: Vec<u64>, affected: usize },
 
-    XmpConflict {
-        command: String,
-        ids: Vec<u64>,
-        affected: usize,
-    },
-
-    Refine {
-        picks: usize,
-        unflagged: usize,
-    },
+    Refine { picks: usize, unflagged: usize },
 }
 
 #[derive(Default)]
@@ -74,7 +45,6 @@ pub fn welcome(app: &mut LccApp, foreign: Vec<String>) {
 
 #[derive(Debug, PartialEq)]
 pub enum CarryOver {
-
     Nothing,
 
     Carried { added: usize, ask: bool },
@@ -177,7 +147,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             Some(path) => {
                 let r = open_catalog(app, path, p);
                 if r.is_err() && !Path::new(path).exists() {
-
                     crate::panels::settings::forget_library(&mut app.ui.settings, path);
                     app.recent_checks.forget(path);
                 }
@@ -260,7 +229,6 @@ fn new_catalog(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     match (str_of(p, "parent"), str_of(p, "name")) {
         (Some(parent), Some(name)) => {
             let r = if p.get("demo").and_then(Value::as_bool).unwrap_or(false) {
-
                 let dir = lcc_catalog::library::create_folder(Path::new(parent), name).map_err(|e| e.to_string())?;
                 let mut r = open_dir(app, &dir, true, p)?;
                 *r.field_mut("entry") = json!(lcc_catalog::library::find_entry(&dir));
@@ -321,7 +289,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if welcoming {
-
         crate::panels::library_problem::dim(ctx);
     }
     let title = match &dlg {
@@ -445,7 +412,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.catalog_ui.dialog = None;
     }
     if let Some((cmd, params)) = action {
-
         let prev = app.catalog_ui.dialog.take();
         let r = app.run(&cmd, params);
 
@@ -692,7 +658,6 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
     combo(ui, "catalogDiscard", "Discard 1:1 previews", s.field_mut("previews").field_mut("discardFull"), DISCARD);
     combo(ui, "catalogAtImport", "Build at import", s.field_mut("previews").field_mut("atImport"), AT_IMPORT);
     if buttons(ui, "OK", "button:catalogSettingsOk", close) {
-
         if s["backupDir"] == s["defaultBackupDir"] {
             s["backupDir"] = json!("");
         }

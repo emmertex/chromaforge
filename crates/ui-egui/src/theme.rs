@@ -22,7 +22,6 @@ pub fn label_background(base: Color32, label: Option<lcc_catalog::ColorLabel>, s
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
-
     pub chrome: Color32,
 
     pub canvas: Color32,
@@ -40,7 +39,6 @@ pub struct Tokens {
     pub ring_selected: Color32,
     pub divider: Color32,
     /// The fill of a section header's band in the Compact layout (LAYOUT-DENSE, ported from
-
     pub section_band: Color32,
     pub inset: Color32,
     pub field: Color32,
@@ -78,14 +76,12 @@ pub struct Tokens {
     pub section_h: f32,
     pub film_h: f32,
     /// The Compact layout's dense look (LAYOUT-DENSE, ported from OneSlips): square-ish corners
-
     pub dense: bool,
 }
 
 pub const DENSE_RADIUS: f32 = 2.0;
 
 impl Tokens {
-
     pub fn radius(&self, classic: f32) -> f32 {
         if self.dense { classic.min(DENSE_RADIUS) } else { classic }
     }
@@ -177,7 +173,6 @@ impl Default for Tokens {
 }
 
 impl Tokens {
-
     pub fn for_kind(kind: ThemeKind) -> Tokens {
         let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let base = Tokens::default();
@@ -466,7 +461,6 @@ impl UiFontSize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderLayout {
-
     OneRow,
 
     TwoRows,
@@ -475,7 +469,6 @@ pub enum SliderLayout {
 }
 
 impl Default for SliderLayout {
-
     fn default() -> Self {
         if cfg!(target_os = "android") { SliderLayout::Pill } else { SliderLayout::OneRow }
     }
@@ -496,7 +489,6 @@ impl SliderLayout {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderText {
-
     #[default]
     Compact,
 
@@ -532,7 +524,6 @@ pub fn set_slider_text(ctx: &egui::Context, text: SliderText) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderControl {
-
     Absolute,
 
     AccelSlider,
@@ -712,7 +703,6 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
-
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
     ctx.options_mut(|o| {
@@ -768,7 +758,6 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     if compact(ctx) {
         apply_compact(ctx);
     } else {
-
         let d = egui::style::Spacing::default();
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             ctx.style_mut_of(theme, |s| {
@@ -950,7 +939,6 @@ mod tests {
 
     #[test]
     fn separate_web_chinese_face_is_available_in_every_ui_family() {
-
         if !crate::i18n::Locale::ZhHans.in_build() || !crate::i18n::Locale::Ja.in_build() {
             lcc_testkit::skip!(Fonts, "a single-language build cannot switch between Chinese and Japanese");
             return;
@@ -1031,7 +1019,6 @@ mod tests {
 
     #[test]
     fn strong_arabic_text_is_heavier_than_regular_with_a_variable_face() {
-
         if variable_arabic_face().is_none() {
             eprintln!("skipped: built without a variable-weight craft-fonts face for Arabic");
             return;
@@ -1048,7 +1035,6 @@ mod tests {
 
     #[test]
     fn regular_text_and_latin_are_unchanged_by_the_strong_variable_face() {
-
         let Some(arabic) = variable_arabic_face() else {
             eprintln!("skipped: built without a variable-weight craft-fonts face for Arabic");
             return;
@@ -1098,7 +1084,6 @@ mod tests {
 
     #[test]
     fn a_static_face_has_no_strong_twin() {
-
         static FACES: &[lcc_engine::CraftFont] = &[lcc_engine::CraftFont {
             family: "Static Sans",
             style: "Regular",
@@ -1107,7 +1092,6 @@ mod tests {
         }];
         set_language(Locale::En);
         for craft in [FACES, &[]] {
-
             let definitions = font_definitions(craft);
 
             assert!(definitions.font_data.values().all(|data| data.tweak.coords == egui::epaint::text::VariationCoords::default()));

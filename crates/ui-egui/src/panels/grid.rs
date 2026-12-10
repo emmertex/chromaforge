@@ -1029,7 +1029,8 @@ pub(crate) fn thumb_max(app: &LccApp) -> f32 {
 
 /// The Photo Grid's cut-off: the smallest size from which its rows stay as they are up to the largest size, apart from
 /// the last row of each group, which grows alone with the size. Above it only those rows would grow, so the keys and
-/// the slider stop there. Kept from the last frame while the width, the strip and the photos are unchanged, since each layout is a pass over every photo.
+/// the slider stop there. Cached from the last frame while width, strip and photos are unchanged (each layout is a
+/// pass over every photo).
 fn photo_cut(prev: Option<&GridStep>, shapes: &[f32], avail_w: f32, footer: f32, runs: &Arc<Vec<DateRun>>) -> f32 {
     if let Some(p) = prev
         && !p.square
@@ -1521,12 +1522,10 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
 #[allow(clippy::too_many_arguments)]
-/// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
-/// says "!" instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
-/// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
-/// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
-/// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
-/// `badge:loading:{id}`, the filmstrip's `film:badge:loading:{id}`).
+/// Quiet loading cue on a thumbnail placeholder (an unreadable one shows "!" instead): three small static dots in
+/// the icon color (3:1 on every theme's placeholder; nothing for Reduce motion to stop). Omitted on tiles too small:
+/// `tile` (placeholder cell) under 32 pt either way, or `rect` (placeholder) without room for the dots. Registered
+/// as `{prefix}{id}` (grid `badge:loading:{id}`, filmstrip `film:badge:loading:{id}`).
 pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect: Rect, prefix: &str, id: u64) {
     const RADIUS: f32 = 1.75;
     const GAP: f32 = 7.0;
@@ -2158,8 +2157,8 @@ pub fn toast_skipped(app: &mut LccApp, ctx: &egui::Context, r: &serde_json::Valu
     }
 }
 
-/// The photo menu's "Set Color Label" items, the label of the photo right-clicked checked (on a selected photo: of
-/// the active one, which the selection's label follows).
+/// The photo menu's "Set Color Label" items; checks the right-clicked photo's label (selected: the active one's,
+/// which the selection's label follows).
 pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
     let shown = if t.explicit { Some(t.clicked) } else { app.session.active() };
     let current = shown.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
@@ -2248,15 +2247,14 @@ pub fn toggle_stack(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
     }
 }
 
-/// Who the photo menu (Grid, Filmstrip, Loupe, Compare, Survey) acts on. A right-click leaves the selection and the
-/// active photo as they are: on a selected photo the menu acts on the selection, as the Photo menu does; on any other
-/// photo, on that photo alone (and, for a flag, rating or label, on all its photos when its stack is collapsed, as on a
-/// selected collapsed stack).
+/// Targets of the photo menu (Grid, Filmstrip, Loupe, Compare, Survey). A right-click leaves selection and active
+/// photo unchanged: on a selected photo the menu acts on the selection (as the Photo menu); on any other, on that
+/// photo alone (flag/rating/label: on all its photos if its stack is collapsed, as for a selected collapsed stack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuTargets {
-    /// The photo right-clicked.
+    /// Right-clicked photo.
     pub clicked: PhotoId,
-    /// Whether the menu names the clicked photo rather than the selection (it isn't selected).
+    /// The menu names the clicked photo, not the selection (it isn't selected).
     pub explicit: bool,
 }
 
@@ -2265,13 +2263,12 @@ impl MenuTargets {
         Self { clicked, explicit: !s.selected().contains(&clicked) }
     }
 
-    /// The photos the menu acts on.
+    /// Photos the menu acts on.
     pub fn photos(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
         if self.explicit { vec![self.clicked] } else { s.selected() }
     }
 
-    /// The photos a flag, rating or label from the menu marks (a collapsed stack stands for its photos), and Photo
-    /// Merge counts.
+    /// Photos a flag/rating/label marks (a collapsed stack stands for its photos); Photo Merge counts them.
     pub fn marked(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
         if !self.explicit {
             return s.selected_with_stacks();
@@ -2279,8 +2276,8 @@ impl MenuTargets {
         s.catalog.stack_of(self.clicked).filter(|st| st.collapsed).map_or_else(|| vec![self.clicked], |st| st.photos.clone())
     }
 
-    /// `params` with `key` naming `ids` when the menu doesn't act on the selection; else as given, and the command
-    /// takes the selection.
+    /// `params` with `key` = `ids` when the menu doesn't act on the selection; else as given (command takes the
+    /// selection).
     fn name(&self, mut p: serde_json::Value, key: &str, ids: serde_json::Value) -> serde_json::Value {
         if self.explicit
             && let Some(o) = p.as_object_mut()
@@ -2290,13 +2287,13 @@ impl MenuTargets {
         p
     }
 
-    /// `params` naming the clicked photo as `ids` (commands of several photos).
+    /// `params` with the clicked photo as `ids` (multi-photo commands).
     pub fn ids(&self, p: serde_json::Value) -> serde_json::Value {
         self.name(p, "ids", json!([self.clicked.0]))
     }
 
-    /// `params` naming the clicked photo as `id`, selected or not: commands of one photo, which otherwise take the
-    /// active one (the menu may be open on another photo of the selection).
+    /// `params` with the clicked photo as `id`, selected or not: single-photo commands, which otherwise take the active
+    /// one (the menu may be open on another selected photo).
     pub fn id(&self, mut p: serde_json::Value) -> serde_json::Value {
         if let Some(o) = p.as_object_mut() {
             o.insert("id".into(), json!(self.clicked.0));
@@ -2304,15 +2301,14 @@ impl MenuTargets {
         p
     }
 
-    /// `params` naming [`Self::marked`] as `ids`.
+    /// `params` with [`Self::marked`] as `ids`.
     pub fn marks(&self, s: &lcc_engine::Session, p: serde_json::Value) -> serde_json::Value {
         let ids: Vec<u64> = self.marked(s).iter().map(|i| i.0).collect();
         self.name(p, "ids", json!(ids))
     }
 
-    /// Before an item whose dialog (or confirmation) reads the selection when it closes: select the clicked photo
-    /// when it isn't selected, as a left-click does, so the dialog is about it. Only choosing such an item changes
-    /// the selection; the right-click didn't.
+    /// Call before an item whose dialog/confirmation reads the selection on close: selects the clicked photo if
+    /// unselected (as a left-click), so the dialog targets it. Only choosing such an item changes the selection.
     pub fn select_for_dialog(&self, app: &mut LccApp) {
         if self.explicit {
             let _ = app.run("library.select", json!({"ids": [self.clicked.0]}));
@@ -2320,9 +2316,8 @@ impl MenuTargets {
     }
 }
 
-/// A flag, rating or label from the photo menu: on the selection as the Photo menu runs it (culling views: the
-/// active photo; then auto-advance); on a photo that isn't selected, on it (its collapsed stack), and the active
-/// photo stays where it is.
+/// Flag/rating/label from the photo menu: on the selection as the Photo menu runs it (culling views: the active
+/// photo, then auto-advance); on an unselected photo, on it (its collapsed stack), active photo unchanged.
 fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) {
     if t.explicit {
         let p = t.marks(&app.session, params);
@@ -2332,27 +2327,25 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     }
 }
 
-/// A menu item, as widget `contextMenu:<name>` for the control channel.
+/// Menu item as widget `contextMenu:<name>` (control channel).
 fn item(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
     let r = ui.add_enabled(enabled, egui::Button::new(label));
     register(ui.ctx(), format!("contextMenu:{name}"), r.rect);
     r
 }
 
-/// A submenu of the photo menu, as widget `contextMenu:<name>`.
+/// Photo-menu submenu as widget `contextMenu:<name>`.
 fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui)) {
     let r = crate::widgets::menu_button(ui, label, add);
     register(ui.ctx(), format!("contextMenu:{name}"), r.response.rect);
 }
 
-/// The photo menu for photo `id` (right-click on a thumbnail, the loupe, a Compare or Survey tile). What each item
-/// acts on: [`MenuTargets`]. Items that run a command pass the clicked photo as `ids` / `id` when it isn't selected;
-/// items that open a dialog reading the selection select it first ([`MenuTargets::select_for_dialog`]); Open in
-/// Detail opens it.
+/// Photo menu for photo `id` (right-click on a thumbnail, loupe, Compare/Survey tile); targets: [`MenuTargets`].
+/// Command items pass the clicked photo as `ids`/`id` when unselected; dialog items reading the selection select it
+/// first ([`MenuTargets::select_for_dialog`]); Open in Detail opens it.
 pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = MenuTargets::of(&app.session, id);
-    // Open in Detail opens the photo right-clicked, as a double-click does: it becomes the active one (in a
-    // selection that holds it, the selection stays)
+    // Open in Detail: as a double-click, the photo becomes active (a selection holding it stays)
     if item(ui, "openInDetail", crate::i18n::tr("Open in Detail"), true).clicked() {
         if t.explicit {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
@@ -2371,8 +2364,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.toast_error(ui.ctx(), e);
     }
     // Photo ▸ Edit In: a copy with this photo's edits, opened in PhotoCraft or another editor
-    // (desktop only: the web can't start programs). Each asks first or hands the active photo
-    // over: the photo right-clicked is selected first.
+    // (desktop only: the web can't start programs). Each asks first or hands over the active photo: select the
+    // right-clicked photo first.
     let edit_in = app.services.open_with.is_some();
     ui.add_enabled_ui(edit_in, |ui| {
         submenu(ui, "editIn", crate::i18n::tr("Edit In"), |ui| {
@@ -2423,7 +2416,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         ui.separator();
-        // the dialog and the burst stacker work on the selection
+        // dialog and burst stacker work on the selection
         if item(ui, "cullDialog", crate::i18n::tr("Assisted Culling…"), true).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("dialog.cull", json!({}));
@@ -2435,7 +2428,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.close();
         }
     });
-    // the keyword shortcut (Set Keyword Shortcut…), given to the menu's photos
+    // keyword shortcut (Set Keyword Shortcut…), applied to the menu's photos
     let keywords = app.session.keyword_shortcut.clone();
     if !keywords.is_empty() {
         let names = keywords.iter().map(|k| k.replace('|', " › ")).collect::<Vec<_>>().join(", ");
@@ -2477,7 +2470,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
-            // in a (non-smart) album: take the menu's photos out of it, or make this photo its cover
+            // in a (non-smart) album: remove the menu's photos, or make this photo the cover
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
@@ -2492,7 +2485,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
     }
     submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
-        // (the new copy becomes the selection, as the Photo menu's does)
+        // (the new copy becomes the selection, as in the Photo menu)
         if item(ui, "virtualCopy", crate::i18n::tr("Create Virtual Copy"), true).clicked() {
             let _ = app.run("photo.virtualCopy", t.ids(json!({})));
         }
@@ -2551,8 +2544,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     submenu(ui, "photoMerge", crate::i18n::tr("Photo Merge"), |ui| {
-        // (the merge dialogs read the selection: the photo right-clicked is selected first; alone, with its
-        // collapsed stack's photos, it can be enough)
+        // (merge dialogs read the selection: select the right-clicked photo first; alone, with its collapsed stack's
+        // photos, it can suffice)
         let n = t.marked(&app.session).len();
         for (cmd, label) in [
             ("dialog.mergeHdr", "HDR…"),
@@ -2568,7 +2561,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         ui.separator();
-        // (a merged photo's sources: it asks first, about the active photo, so the one right-clicked is selected first)
+        // (merged photo's sources: asks first about the active photo, so select the right-clicked one first)
         let can_delete_sources = crate::menus::merge_sources_present(app, Some(id));
         if item(ui, "deleteMergeSources", crate::i18n::tr(crate::menus::DELETE_SOURCES_LABEL), can_delete_sources).clicked() {
             t.select_for_dialog(app);
@@ -2591,8 +2584,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
         if can_pick && ui.button(crate::i18n::tr("Move to Folder…")).clicked() {
-            // the folder dialog goes through the shared picker (off the UI thread where the host has
-            // one: then photo.moveToFolder runs when it closes, with the photos named here)
+            // folder dialog via the shared picker (off the UI thread where available); photo.moveToFolder then runs
+            // on close with the photos named here)
             let p = t.ids(json!({}));
             let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
             let picked =
@@ -2667,8 +2660,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     ui.separator();
-    // Recently Deleted's items for the menu's photos; Delete and Delete Permanently ask first, about the
-    // selection: the photo right-clicked is selected first
+    // Recently Deleted items for the menu's photos; Delete / Delete Permanently ask first about the selection, so
+    // select the right-clicked photo first
     let deleted = t.photos(&app.session).iter().any(|p| app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
     if deleted {
         if item(ui, "restore", crate::i18n::tr("Restore"), true).clicked() {
@@ -2688,8 +2681,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// Add to / Remove from Quick Collection (B), as Lightroom Classic's photo menu has it: the target
-/// album when one is set, labelled by whether the menu's photos are all in it already.
+/// Add to / Remove from Quick Collection (B), as Lightroom Classic's photo menu: the target album when set,
+/// labelled by whether the menu's photos are all in it already.
 fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
     let s = &app.session;
     let target = s.target_album.filter(|a| s.catalog.album(*a).is_some_and(|al| !al.is_smart() && !al.folder));
@@ -3172,7 +3165,7 @@ mod tests {
     /// read at a glance (the reject no longer a thin struck-through outline).
     #[test]
     fn compact_pick_and_reject_marks_differ_in_shape() {
-        // lit pixels of the mark drawn white at 40 points: the whole icon, and its lower right quarter (under the banner)
+        // lit pixels of the mark drawn white at 40 pt: whole icon, and lower-right quarter (under the banner)
         let ink = |icon: Icon| {
             let mut view = crate::headless::HeadlessView::new();
             let raw = crate::headless::HeadlessView::raw_input(vec2(40.0, 40.0), 1.0, 0.0, vec![]);

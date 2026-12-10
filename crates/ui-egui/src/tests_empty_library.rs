@@ -31,7 +31,6 @@ fn counting_picker(h: &mut Headless) -> Rc<Cell<usize>> {
 
 #[test]
 fn an_empty_library_opens_on_the_grid_with_the_sidebar() {
-
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     a.ui.left_panel = false;
@@ -81,7 +80,6 @@ fn the_empty_grid_offers_import_as_buttons() {
 
 #[test]
 fn the_empty_detail_view_offers_import_instead_of_the_grid() {
-
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     let mut h = Headless::new(a, [1300.0, 900.0], 1.0);
@@ -127,7 +125,6 @@ fn the_top_bar_imports_in_every_library() {
 
 #[test]
 fn a_folder_browsed_under_local_is_not_the_empty_library() {
-
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     a.session.source = lcc_engine::LibrarySource::Folder;
@@ -141,7 +138,6 @@ fn a_folder_browsed_under_local_is_not_the_empty_library() {
 
 #[test]
 fn recently_deleted_is_not_the_empty_library() {
-
     let mut s = lcc_engine::Session::with_demo();
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
     s.selection.ids = ids.clone();
@@ -153,7 +149,6 @@ fn recently_deleted_is_not_the_empty_library() {
 
 #[test]
 fn the_import_button_leaves_the_filter_and_appearance_icons_apart() {
-
     for (width, native_menu) in [900.0, 1600.0].into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let mut a = app(lcc_engine::Session::with_demo());
 
@@ -182,9 +177,9 @@ fn square_grid_stays_as_it_is_on_an_empty_library() {
     assert!(a.ui.left_panel, "the sidebar, where the way in is, still opens");
 }
 
-/// The hint's shortcut is the one of the command the Import Photos… button runs (`file.addPhotos`),
-/// not another's: by default that command is bound to nothing, and File ▸ Import… (`dialog.import`,
-/// ⇧⌘I, which opens the Import tab) is a different command whose key the hint must not claim.
+/// The hint's shortcut is that of the command the Import Photos… button runs (`file.addPhotos`), not another's: by
+/// default it is bound to nothing, and File ▸ Import… (`dialog.import`, ⇧⌘I, opens the Import tab) is a different
+/// command whose key the hint must not claim.
 #[test]
 fn the_hint_names_the_shortcut_of_the_command_the_button_runs() {
     let mut keymap = crate::shortcuts::Keymap::new();
@@ -228,8 +223,8 @@ fn the_import_photos_button_runs_the_command_the_hint_is_about() {
     assert_eq!(asked.get(), 1, "the button asks for photos, as the command the hint shows the key of does");
 }
 
-/// The touch (Modern) layout: no keyboard, so the buttons are Import Photos… and Import Folder…,
-/// with Camera Roll only where the platform has one; no Lightroom catalog button.
+/// Touch (Modern) layout: no keyboard, so buttons are Import Photos… and Import Folder…, Camera Roll only where the
+/// platform has one; no Lightroom catalog button.
 #[test]
 fn the_touch_layout_offers_the_ways_in_a_finger_has() {
     let roll = |present: bool| {

@@ -71,7 +71,6 @@ pub struct VideoFrameInfo {
 }
 
 impl VideoView {
-
     pub fn info(&self, id: PhotoId) -> Option<VideoFrameInfo> {
         let s = self.shown.as_ref().filter(|s| s.photo == id)?;
         Some(VideoFrameInfo {

@@ -13,7 +13,6 @@ use crate::widgets::register;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModernUi {
-
     pub enabled: bool,
 
     pub chrome: bool,
@@ -119,7 +118,6 @@ pub struct Insets {
 }
 
 impl Insets {
-
     const MAX: f32 = 400.0;
 
     pub fn from_px(px: [i32; 4], pixels_per_point: f32) -> Insets {
@@ -134,7 +132,6 @@ impl Insets {
 }
 
 impl ModernUi {
-
     pub(crate) fn gesture_busy(&self) -> bool {
         self.scroller.busy()
     }
@@ -197,7 +194,6 @@ pub enum Form {
 }
 
 impl Form {
-
     pub fn of(size: Vec2) -> Form {
         let phone = size.x.min(size.y) < 600.0;
         match (phone, size.x >= size.y) {
@@ -476,7 +472,6 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
         egui::Panel::right("modern-inset-right").exact_size(i.right).resizable(false).frame(fill).show(ui, |_| {});
     }
     if app.ui.modern.insets != Insets::default() {
-
         let t = Tokens::get(ctx);
         ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.viewport_rect(), 0.0, t.chrome);
     }
@@ -529,7 +524,6 @@ pub(crate) fn center(app: &mut LccApp, ui: &mut egui::Ui, m: &'static dyn module
         return;
     }
     if app.session.active().is_none() {
-
         develop_top(app, ui, area);
         return;
     }
@@ -609,7 +603,6 @@ fn library_bar(app: &mut LccApp, ui: &mut egui::Ui, form: Form) {
         let r = ui.max_rect();
         let y = r.center().y - BUTTON / 2.0;
         if app.ui.modern.selecting {
-
             let close = Rect::from_min_size(pos2(r.left() + 6.0, y), Vec2::splat(BUTTON));
             if round_button(ui, close, "modern:endSelect", Icon::Close, "Done Selecting", false, true).clicked() {
                 back(app);
@@ -628,7 +621,6 @@ fn library_bar(app: &mut LccApp, ui: &mut egui::Ui, form: Form) {
                 crate::modern_menu::toggle(app);
             }
             if app.ui.modern.menu.is_none() {
-
                 let at = if r.width() < 560.0 { Rect::from_min_size(pos2(menu.right() + 4.0, r.top()), vec2(170.0, r.height())) } else { r };
                 switch(app, ui, at);
             }
@@ -993,7 +985,6 @@ fn histogram(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
         app.ui.modern.histogram_at = [f(to.x, span.x), f(to.y, span.y)];
     }
     if released_drag {
-
         let [x, y] = app.ui.modern.histogram_at;
         let snap = |v: f32, s: f32| {
             if v * s < SNAP {
@@ -1274,7 +1265,6 @@ pub(crate) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"side": app.ui.modern.dock_side}))
         }
         "modern.menu" => {
-
             let open = p.get("on").and_then(Value::as_bool).unwrap_or(p.get("menu").is_some_and(Value::is_string) || app.ui.modern.menu.is_none());
             if !open {
                 app.ui.modern.menu = None;

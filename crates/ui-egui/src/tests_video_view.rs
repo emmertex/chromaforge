@@ -188,8 +188,8 @@ fn playing_frames_go_to_the_gpu_grade_and_fall_back_to_the_cpu() {
 
 // ------------------------------------------------------------------ the clip's keys (who holds them)
 
-/// A clip between two photos in the loupe (Develop, Edit panel), paused at the start, the player's
-/// clock held still (a playing clip doesn't move on by itself). Space and click zoom go straight to the ratio.
+/// A clip between two photos in the loupe (Develop, Edit panel), paused at the start, player clock held still (a
+/// playing clip doesn't advance). Space and click zoom go straight to the ratio.
 struct Keys {
     dir: lcc_testkit::TempDir,
     h: Headless,
@@ -210,7 +210,7 @@ fn clip_between_photos(name: &str) -> Keys {
     write_clip(&path, 128, 72, 60);
     let mut session = lcc_engine::Session::new().with_fs();
     session.video.clock = Box::new(|| 0.0);
-    // a photo before the clip and one after it (by file name), so ← and → both have somewhere to go
+    // a photo before and after the clip (by file name): ← and → both have a target
     for (id, name) in [(9_000_001, "a-still.jpg"), (9_000_100, "z-still.jpg")] {
         let p = lcc_catalog::Photo::new(lcc_catalog::PhotoId(id), lcc_catalog::Source::Demo { scene: 0 }, name, "JPEG", 64, 48, "");
         session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -261,11 +261,11 @@ impl Keys {
     fn zoomed(&self) -> bool {
         !matches!(self.h.app.ui.zoom, crate::state::Zoom::Fit)
     }
-    /// Whether the control bar draws (and reports) its focus ring: the clip holds the keys.
+    /// Control bar draws (and reports) its focus ring: the clip holds the keys.
     fn focused(&self) -> bool {
         self.h.app.widgets.iter().any(|(w, _)| w == "video:focus")
     }
-    /// The clip's frame: `n` clicks at a point of it (normalized image coordinates).
+    /// `n` clicks at a point of the clip's frame (normalized image coordinates).
     fn click_frame(&mut self, n: usize, x: f32, y: f32) {
         let events: Vec<Value> = (0..n).flat_map(|_| [json!({"kind": "down", "x": x, "y": y}), json!({"kind": "up", "x": x, "y": y})]).collect();
         let r = self.h.request("ui.pointer", json!({"events": events}), T);
@@ -288,8 +288,8 @@ impl Keys {
     }
 }
 
-/// Without the clip's focus, a clip in the loupe takes the keys as a photo does: → and ← change the
-/// photo whether the clip plays or not, and Space zooms instead of playing it.
+/// Without clip focus, a loupe clip takes keys as a photo does: → / ← change the photo (playing or not), Space zooms
+/// instead of playing.
 #[test]
 fn without_focus_the_arrows_and_space_act_as_on_a_photo() {
     let mut k = clip_between_photos("lcc-video-keys-unfocused");
@@ -311,9 +311,8 @@ fn without_focus_the_arrows_and_space_act_as_on_a_photo() {
     assert!(!k.playing(), "Space doesn't play the clip without its focus");
 }
 
-/// A click in the frame or on the scrubber gives the clip the keys, and the click that does so
-/// doesn't zoom. While the clip has them, a click (or a double-click) in the frame does nothing,
-/// and a drag still pans a zoomed frame.
+/// A click in the frame or on the scrubber gives the clip the keys, without zooming. While it has them, (double-)clicks
+/// in the frame do nothing; a drag still pans a zoomed frame.
 #[test]
 fn a_click_in_the_frame_or_on_the_scrubber_gives_the_clip_the_keys() {
     let mut k = clip_between_photos("lcc-video-keys-click");
@@ -332,7 +331,7 @@ fn a_click_in_the_frame_or_on_the_scrubber_gives_the_clip_the_keys() {
     k.click_frame(2, 0.6, 0.6);
     assert!(!k.zoomed() && !k.playing() && k.focused(), "a double-click with the keys does nothing");
     // a zoomed frame still pans under a drag
-    // (the test clip is small: zoomed in far enough to reach past the canvas)
+    // (small test clip: zoomed far enough to reach past the canvas)
     k.h.app.ui.zoom = crate::state::Zoom::Percent(1600.0);
     k.h.settle(T);
     assert!(crate::panels::detail::zoomed(k.h.app.image_rect.unwrap(), k.h.app.canvas_rect.unwrap()), "the frame reaches past the canvas");
@@ -350,7 +349,7 @@ fn a_click_in_the_frame_or_on_the_scrubber_gives_the_clip_the_keys() {
     assert_ne!(k.h.app.ui.pan, pan, "a drag pans the zoomed frame");
     assert!(k.zoomed() && k.focused(), "…and changes neither the zoom nor who has the keys");
     exec(&mut k.h, "view.zoomFit", json!({}));
-    // the scrubber: a click seeks and gives the keys
+    // scrubber: a click seeks and gives the keys
     k.key("Escape");
     assert!(!k.focused());
     k.click_widget("video:track", 0.5);
@@ -358,9 +357,8 @@ fn a_click_in_the_frame_or_on_the_scrubber_gives_the_clip_the_keys() {
     assert!((k.current() - 1.0).abs() < 0.1, "…and seeks: {}", k.current());
 }
 
-/// Return gives the clip the keys and takes them back; Esc takes them back and is used up, so the
-/// loupe stays; a second Esc leaves the loupe as before. With the Crop tool open, Return still
-/// commits the crop.
+/// Return gives and takes back the clip's keys; Esc takes them back and is consumed (loupe stays); a second Esc leaves
+/// the loupe as before. With the Crop tool open, Return still commits the crop.
 #[test]
 fn return_toggles_the_clips_keys_and_esc_gives_them_back() {
     let mut k = clip_between_photos("lcc-video-keys-return");
@@ -386,8 +384,8 @@ fn return_toggles_the_clips_keys_and_esc_gives_them_back() {
     assert!(!k.focused(), "…and doesn't give the clip the keys");
 }
 
-/// With the keys, Space plays and pauses, and ← / → step a frame while paused; while it plays they
-/// do nothing. They never change the photo.
+/// With the keys, Space plays/pauses and ← / → step a frame while paused (nothing while playing); never change the
+/// photo.
 #[test]
 fn with_the_keys_the_arrows_step_frames_while_paused_and_never_change_the_photo() {
     let mut k = clip_between_photos("lcc-video-keys-focused");
@@ -411,8 +409,8 @@ fn with_the_keys_the_arrows_step_frames_while_paused_and_never_change_the_photo(
     assert!(k.playing() && !k.zoomed());
 }
 
-/// The clip gives the keys back on a click outside the frame and the bar, and whenever another photo
-/// shows: a clip comes back without them.
+/// The clip gives the keys back on a click outside frame and bar, and when another photo shows (a clip returns
+/// without them).
 #[test]
 fn a_click_elsewhere_or_another_photo_takes_the_keys_back() {
     let mut k = clip_between_photos("lcc-video-keys-release");
@@ -432,8 +430,8 @@ fn a_click_elsewhere_or_another_photo_takes_the_keys_back() {
     assert!(!k.focused(), "a clip shown again starts without the keys");
 }
 
-/// A selected Develop slider keeps ↑ / ↓; a click in the clip's frame afterwards takes the keys from
-/// it, so the arrows and Space reach the clip and ↑ no longer nudges the slider.
+/// A selected Develop slider keeps ↑ / ↓; a later click in the clip's frame takes the keys from it (arrows and Space
+/// reach the clip; ↑ no longer nudges the slider).
 #[test]
 fn the_last_click_wins_between_a_slider_and_the_clip() {
     let mut k = clip_between_photos("lcc-video-keys-slider");
@@ -468,8 +466,8 @@ fn the_last_click_wins_between_a_slider_and_the_clip() {
     assert!(k.current() > t0, "→ steps the clip");
 }
 
-/// Slideshow, Print, Book and Web keep the Detail view of the module they came from: a clip left
-/// active there doesn't take their keys (Return plays the slideshow).
+/// Slideshow, Print, Book and Web keep the originating module's Detail view: a clip left active there doesn't take
+/// their keys (Return plays the slideshow).
 #[test]
 fn modules_over_the_loupe_keep_their_keys() {
     let mut k = clip_between_photos("lcc-video-keys-modules");
@@ -486,8 +484,8 @@ fn modules_over_the_loupe_keep_their_keys() {
     }
 }
 
-/// `video.focus` sets the clip's focus (`on`), or switches it without; it answers `{on}`, refuses a
-/// bad `on`, and is refused where no clip is in the loupe.
+/// `video.focus` sets the clip's focus (`on`) or toggles without it; answers `{on}`, refuses a bad `on` and where no
+/// clip is in the loupe.
 #[test]
 fn video_focus_is_a_command() {
     let mut k = clip_between_photos("lcc-video-keys-command");

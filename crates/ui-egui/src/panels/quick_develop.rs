@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use serde_json::json;
 
@@ -124,7 +123,7 @@ fn quick_set(app: &mut LccApp, ui: &egui::Ui, p: serde_json::Value) {
             if let Some(e) = r.field("errors").as_array().and_then(|a| a.first()).and_then(|e| e.as_str()) {
                 app.toast_error(ui.ctx(), e.to_string());
             }
-            // a preset applied without the masks this build can't compute is said so, as the Presets panel does
+            // say so when a preset skipped masks this build can't compute (as the Presets panel does)
             if let Some(m) = skipped_message(preset.as_deref().unwrap_or_default(), &r) {
                 app.toast(ui.ctx(), m);
             }
@@ -133,8 +132,8 @@ fn quick_set(app: &mut LccApp, ui: &egui::Ui, p: serde_json::Value) {
     }
 }
 
-/// The notice for a preset applied minus some masks: `quickSet`'s `skipped` names them. `None` when it
-/// left nothing out (or the reply has no such list). Reads as the Presets panel's own toast does.
+/// Toast for a preset applied minus some masks (`quickSet`'s `skipped`); `None` when nothing was skipped or the reply
+/// has no list. Same wording as the Presets panel.
 fn skipped_message(name: &str, reply: &serde_json::Value) -> Option<String> {
     let skipped: Vec<&str> = reply.get("skipped").and_then(serde_json::Value::as_array)?.iter().filter_map(serde_json::Value::as_str).collect();
     (!skipped.is_empty()).then(|| {
@@ -203,8 +202,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A preset applied minus some masks says which (as the Presets panel does); one that left nothing
-    /// out, or a reply with no list at all, says nothing.
+    /// A preset applied minus some masks names them; nothing skipped or no list says nothing.
     #[test]
     fn a_preset_applied_without_some_masks_names_them() {
         let said = skipped_message("Portrait", &json!({"changed": 2, "failed": 0, "skipped": ["Subject", "Sky"]})).unwrap_or_default();

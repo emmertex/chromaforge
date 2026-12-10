@@ -26,7 +26,6 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if now >= app.caches.ml_next_pump
         && let Ok(v) = app.session.execute("ml.pump", &json!({"pace": pace}))
     {
-
         let busy = v.field("orientBusy") == true
             || (v.field("active") == true && (v.field("pendingPhotos").as_u64().unwrap_or(0) > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0));
         app.caches.ml_next_pump = now + if busy { 0.05 } else { 1.0 };

@@ -15,7 +15,6 @@ const MASK_TOKENS: usize = 4;
 pub const LOW_RES: usize = 288;
 
 pub struct Features {
-
     pub image: Tensor,
 
     pub s0: Tensor,
@@ -89,7 +88,6 @@ impl TwoWayBlock {
 }
 
 pub struct Decoded {
-
     pub masks: Tensor,
 
     pub iou: Vec<f32>,
@@ -124,7 +122,6 @@ fn read_vec(vb: &VarBuilder, shape: (usize, usize), name: &str) -> Result<Vec<f3
 }
 
 impl Tracker {
-
     pub fn new(vb: VarBuilder) -> Result<Self> {
         Self::with_geometry(vb, IMAGE, GRID)
     }
@@ -213,7 +210,6 @@ impl Tracker {
         let points: Vec<(f32, f32, usize)> = corners.into_iter().chain(clicks.iter().map(|c| (c.x, c.y, usize::from(c.positive)))).collect();
         let mut rows = Vec::with_capacity((points.len() + 1) * HIDDEN);
         for (x, y, label) in &points {
-
             let side = self.image as f32;
             let (x, y) = ((x * side + 0.5) / side, (y * side + 0.5) / side);
             let e = self.point_pe.encode(x, y);

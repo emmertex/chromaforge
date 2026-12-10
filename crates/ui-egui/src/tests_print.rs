@@ -304,7 +304,6 @@ fn printing_shows_a_row_in_the_activity_stack_and_stops() {
 
 #[test]
 fn the_print_dialog_fits_the_window_with_its_buttons_on_screen() {
-
     let size = [1100.0, 760.0];
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
     let mut h = Headless::new(app, size, 1.0);
@@ -388,7 +387,6 @@ fn the_print_preview_does_not_rebuild_thumbnails_every_frame() {
     for style in ["contactSheet", "picturePackage", "singleImage"] {
         cmd(&mut h, "print.set", json!({"layout": {"style": style}}));
         if style == "picturePackage" {
-
             cmd(&mut h, "print.cell.add", json!({"width": 2.0, "height": 2.5}));
             cmd(&mut h, "print.cell.add", json!({"width": 5.0, "height": 7.0}));
         }

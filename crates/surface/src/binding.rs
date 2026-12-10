@@ -13,13 +13,17 @@ pub enum Modifier {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Binding {
-    Value { target: String },
+    Value {
+        target: String,
+    },
     Command {
         command: String,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         params: Value,
     },
-    Modifier { modifier: Modifier },
+    Modifier {
+        modifier: Modifier,
+    },
     PageNext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<PageGroup>,
@@ -28,8 +32,12 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<PageGroup>,
     },
-    Page { page: String },
-    Profile { profile: String },
+    Page {
+        page: String,
+    },
+    Profile {
+        profile: String,
+    },
     ProfileNext,
     Reset,
     ApplyToSelected,

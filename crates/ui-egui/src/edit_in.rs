@@ -167,7 +167,6 @@ pub struct WorkflowUi {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
-
     pub params: Value,
 
     pub mode: String,
@@ -259,7 +258,6 @@ pub(crate) fn ask_edit(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocr
     let file_editable = ids.iter().all(|id| lcc_engine::cmd::edit_in::file_editable(&app.session, *id));
     let remembered = app.ui.settings.edit_in_mode.mode();
     if let Some(mode) = remembered {
-
         let mode = if file_editable { mode } else { "copyWithAdjustments" };
         return Some(run_choice(app, ctx, &json!({}), Some(photocraft), mode, &ids));
     }
@@ -349,7 +347,6 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
         }
 
         if app.services.open_with.is_some() && !tool.is_empty() && (editor::is_photocraft(&tool) || args.iter().any(|a| a == "--wait")) {
-
             let start = match app.services.resolve_editor.as_ref() {
                 Some(f) => f(&tool),
                 None => Some(tool.clone()),
@@ -906,7 +903,6 @@ fn run_preset_inner(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         let r = app.session.execute("photo.editIn", &json!({"id": id.0, "preset": name, "mode": mode}));
         match r {
             Ok(r) => {
-
                 let path = r.field("path").as_str().unwrap_or_default().to_string();
                 let reload: Vec<u64> = r.field("openWith").field("reload").as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 match lcc_engine::open_path::openable(&path, "") {
@@ -1305,7 +1301,6 @@ mod tests {
                         line.clear();
                         writeln!(w, "{}", json!({"id": v["id"], "ok": true, "result": {}})).unwrap();
                         if v["method"] == "events.subscribe" {
-
                             let rel = go_rx.lock().unwrap().recv().unwrap();
                             writeln!(w, "{}", json!({"event": "document.saved", "params": {"path": rel, "format": "png", "docId": 1}})).unwrap();
                             std::thread::sleep(std::time::Duration::from_secs(2));

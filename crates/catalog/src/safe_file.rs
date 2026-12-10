@@ -123,9 +123,8 @@ impl Drop for SpoilGuard {
     }
 }
 
-/// Fault injection for tests (in any crate): while the returned guard lives, every folder sync this module makes
-/// ([`sync_dir`], [`try_sync_dir`]) **on the calling thread** fails as a volume whose directory `fsync` answers
-/// with an I/O error would (the write itself, and the rename, went through).
+/// Test fault injection (any crate): while the guard lives, every folder sync here ([`sync_dir`], [`try_sync_dir`])
+/// **on the calling thread** fails as an I/O error from directory `fsync` would (write and rename went through).
 #[doc(hidden)]
 pub fn fail_dir_syncs() -> DirSyncFaultGuard {
     FAIL_DIR_SYNC.with(|c| c.set(true));
@@ -188,31 +187,31 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Make a rename or a new name in `dir` durable (POSIX), saying nothing when that fails: [`try_sync_dir`] with its
-/// result dropped, for writes that don't report their own durability (the policy is in [`try_sync_dir`]; there is
-/// no second rule here). A write that does report it (the catalog's [`crate::Store`]) uses [`try_sync_dir`].
+/// Make a rename/new name in `dir` durable (POSIX); failure ignored: [`try_sync_dir`] with its result dropped, for
+/// writes that don't report durability (policy lives in [`try_sync_dir`]). Writes that do (the catalog's
+/// [`crate::Store`]) use [`try_sync_dir`].
 pub fn sync_dir(dir: &Path) {
     let _ = try_sync_dir(dir);
 }
 
-/// The two steps of making a folder durable, which decide what a failure means ([`dir_sync_outcome`]).
+/// The two folder-durability steps; which one failed decides what failure means ([`dir_sync_outcome`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirSyncStep {
-    /// Opening the folder to flush it.
+    /// Opening the folder.
     Open,
-    /// The flush itself (`fsync`, with the plain-`fsync` fallback of [`sync_file`]).
+    /// The flush (`fsync`, with [`sync_file`]'s plain-`fsync` fallback).
     Flush,
 }
 
-/// The one rule of which folder-sync failures are errors (the single source for [`try_sync_dir`] and [`sync_dir`]):
-/// - `Open` fails with `PermissionDenied`: a folder we may write and enter but not read (mode `0o300`) can't be opened
-///   to flush it; nothing can verify it, as on Windows. Not an error.
-/// - `Flush` fails with `Unsupported` or `InvalidInput` (ENOTSUP / EINVAL: a volume that can't flush a folder at all,
-///   which [`sync_file`]'s plain `fsync` fallback could not do either): nothing to verify. Not an error.
-/// - Everything else (the folder is gone, EIO, a share that dropped, ...) is an error: the rename may not survive a
-///   power cut, and the caller that reports its own durability must not say it did.
+/// The single rule for which folder-sync failures are errors ([`try_sync_dir`], [`sync_dir`]):
+/// - `Open` fails `PermissionDenied` (folder writable/enterable but unreadable, mode `0o300`): can't be flushed or
+///   verified, as on Windows. Not an error.
+/// - `Flush` fails `Unsupported`/`InvalidInput` (ENOTSUP/EINVAL: volume can't flush folders; [`sync_file`]'s fallback
+///   couldn't either): nothing to verify. Not an error.
+/// - Anything else (folder gone, EIO, dropped share, ...) is an error: the rename may not survive a power cut and a
+///   caller reporting durability must not claim it.
 ///
-/// Not run against a real SMB share or an external volume (only the kinds above, injected, and a removed folder).
+/// Untested against a real SMB share/external volume (only the kinds above injected, and a removed folder).
 fn dir_sync_outcome(step: DirSyncStep, r: io::Result<()>) -> io::Result<()> {
     match r {
         Err(e) if step == DirSyncStep::Open && e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
@@ -221,10 +220,9 @@ fn dir_sync_outcome(step: DirSyncStep, r: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// [`sync_dir`] that says when the directory could not be made durable, for a write that reports its own
-/// durability ([`crate::Store::write_atomic`]): a rename that may be lost in a power cut is not a success. What
-/// counts as "could not" is [`dir_sync_outcome`]'s rule; Windows opens no directory (NTFS journals the rename
-/// itself), so nothing is checked there.
+/// [`sync_dir`] that reports failure, for writes that report their own durability ([`crate::Store::write_atomic`]): a
+/// rename that may be lost in a power cut is not a success. "Failure" per [`dir_sync_outcome`]; Windows opens no
+/// directory (NTFS journals the rename), so nothing is checked there.
 pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
     if FAIL_DIR_SYNC.with(Cell::get) {
         return Err(io::Error::other("the folder could not be flushed (injected fault)"));
@@ -724,9 +722,8 @@ mod tests {
         v
     }
 
-    /// Which folder-sync failures are errors: the exemptions (a folder that can't be opened by permission, a volume
-    /// that can't flush a folder) on one side, everything else (and the same kinds at the other step) on the other.
-    /// Both sides of each match arm, with the error itself passed through untouched.
+    /// Exemptions (open refused by permission, volume can't flush folders) are Ok; everything else, and the same
+    /// kinds at the other step, is an error passed through untouched. Covers both sides of each match arm.
     #[test]
     fn a_folder_sync_failure_is_an_error_except_for_the_documented_exemptions() {
         use io::ErrorKind::*;
@@ -738,7 +735,7 @@ mod tests {
         assert!(dir_sync_outcome(DirSyncStep::Open, fail(PermissionDenied)).is_ok());
         assert!(dir_sync_outcome(DirSyncStep::Flush, fail(Unsupported)).is_ok());
         assert!(dir_sync_outcome(DirSyncStep::Flush, fail(InvalidInput)).is_ok());
-        // not exempt: the same kinds at the other step, and every other kind at either
+        // not exempt: same kinds at the other step, every other kind at either
         assert_eq!(dir_sync_outcome(DirSyncStep::Flush, fail(PermissionDenied)).unwrap_err().kind(), PermissionDenied);
         assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(Unsupported)).unwrap_err().kind(), Unsupported);
         assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(InvalidInput)).unwrap_err().kind(), InvalidInput);
@@ -750,9 +747,8 @@ mod tests {
         }
     }
 
-    /// The same rule on real folders: a folder that is gone is an error (not found), a present one is synced, and
-    /// the void [`sync_dir`] is the same function with the answer dropped: an injected failure fails
-    /// [`try_sync_dir`] and nothing else.
+    /// The rule on real folders: gone = error (not found), present = synced; void [`sync_dir`] is the same with the
+    /// answer dropped, so an injected failure fails [`try_sync_dir`] only.
     #[test]
     fn try_sync_dir_reports_a_missing_folder_and_the_injected_fault() {
         let d = temp("try-sync-dir");
@@ -769,8 +765,8 @@ mod tests {
         }
     }
 
-    /// A folder we can enter and write in but not read can't be opened to be flushed: not an error (nothing can
-    /// verify it; the old `sync_dir` swallowed it too). Skipped where the permission bits don't bind (root).
+    /// A folder we can enter/write but not read can't be flushed: not an error (unverifiable; old `sync_dir` swallowed
+    /// it too). Skipped where permission bits don't bind (root).
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_opened_for_lack_of_read_permission_is_not_an_error() {
@@ -787,8 +783,8 @@ mod tests {
         r.unwrap();
     }
 
-    /// [`NUMBERED_NAME_TRIES`] is the one limit of how many clashing names are tried: the name after the old hidden
-    /// 100,000 cap is found.
+    /// [`NUMBERED_NAME_TRIES`] is the sole limit on clashing names tried: the name past the old hidden 100,000 cap is
+    /// found.
     #[test]
     fn write_new_unique_tries_past_a_hundred_thousand_taken_names() {
         let d = temp("many-taken");

@@ -256,7 +256,7 @@ fn a_drag_dispatches_live_and_commits_on_the_release() {
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
 }
 
-/// Press on the Exposure zone and move a tenth of the plot, with no release: the drag is going.
+/// Press on the Exposure zone, move a tenth of the plot, no release: drag in progress.
 fn press_and_move(h: &mut Headless) -> (egui::Pos2, egui::Pos2) {
     let hist = rect(h, "histogram");
     let from = egui::pos2(hist.left() + hist.width() * 0.5, hist.top() + hist.height() * 0.5);
@@ -277,8 +277,8 @@ fn press_and_move(h: &mut Headless) -> (egui::Pos2, egui::Pos2) {
     (from, to)
 }
 
-/// Switching the histogram to a scope (no zones there) in the middle of a drag closes the drag's
-/// interaction: the edit is committed as one undo step, not left open for the next edit.
+/// Switching the histogram to a scope (no zones) mid-drag closes its interaction: committed as one undo step, not
+/// left open for the next edit.
 #[test]
 fn switching_to_a_scope_mid_drag_commits_the_drag() {
     let mut h = edit_panel();
@@ -292,14 +292,14 @@ fn switching_to_a_scope_mid_drag_commits_the_drag() {
     assert!(h.app.session.interaction.is_none(), "the interaction was closed");
     assert!(h.app.gesture.is_none() && h.app.ui.dragging_control.is_none(), "no drag state is left");
     assert_eq!(h.app.session.undo.len() - before, 1, "the edit was committed as one step");
-    // the late release changes nothing
+    // the late release is a no-op
     h.app.synthetic.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.settle(SETTLE);
     assert_eq!(h.app.session.undo.len() - before, 1);
 }
 
-/// A drag whose release never reached the histogram (no button is down and no stop was reported) is
-/// ended on the next frame: its interaction is committed, not left open.
+/// A drag whose release never reached the histogram (no button down, no stop reported) ends on the next frame:
+/// interaction committed, not left open.
 #[test]
 fn a_drag_with_no_button_down_is_ended_and_committed() {
     let mut h = edit_panel();

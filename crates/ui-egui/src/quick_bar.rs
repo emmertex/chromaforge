@@ -32,7 +32,6 @@ pub enum Glyph {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shows {
-
     pub on: bool,
 
     pub value: &'static str,
@@ -45,7 +44,6 @@ impl Shows {
 }
 
 pub struct Entry {
-
     pub id: &'static str,
 
     pub label: &'static str,
@@ -112,7 +110,6 @@ pub const COMMANDS: &[UiCommand] = &[
 
 #[derive(Debug, Default)]
 pub struct QuickBar {
-
     flash: Option<(String, f64)>,
 
     flash_pending: Option<String>,
@@ -121,7 +118,6 @@ pub struct QuickBar {
 }
 
 impl QuickBar {
-
     pub fn flashing(&self) -> Option<&str> {
         self.flash_pending.as_deref().or(self.flash.as_ref().map(|(id, _)| id.as_str()))
     }
@@ -142,11 +138,7 @@ pub fn flash(app: &mut LccApp, id: &str) {
 enum Item {
     BuiltIn(usize),
 
-    Plugin {
-        plugin: String,
-        command: String,
-        label: String,
-    },
+    Plugin { plugin: String, command: String, label: String },
 }
 
 impl Item {
@@ -266,7 +258,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, zone: Option<Rect>, hovered: bo
         let resp = ui.interact(r, egui::Id::new(("quick-setting", &id)), if a >= 0.5 { Sense::click() } else { Sense::hover() });
         crate::access::named(&resp, egui::WidgetType::Button, &label);
         if flashing.is_some() {
-
             p.rect_filled(r.expand(PAD), 6.0, t.inset.gamma_multiply(a));
             p.rect_stroke(r.expand(PAD), 6.0, Stroke::new(1.5, t.accent.gamma_multiply(a)), egui::StrokeKind::Inside);
         }
@@ -334,7 +325,6 @@ fn paint_glyph(p: &egui::Painter, r: Rect, glyph: Glyph, colour: Color32) {
     match glyph {
         Glyph::Icon(icon) => crate::icons::paint(p, r, icon, colour),
         Glyph::Clipping => {
-
             let s = Stroke::new(1.5, colour);
             let f = r.shrink(1.5);
             p.rect_stroke(f, 2.0, s, egui::StrokeKind::Middle);
@@ -348,7 +338,6 @@ fn paint_glyph(p: &egui::Painter, r: Rect, glyph: Glyph, colour: Color32) {
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r = match id {
         "view.quickSettings" => {
-
             if let Some(f) = p.get("flash") {
                 let Some(f) = f.as_str().filter(|f| items().iter().any(|i| i.id() == *f)) else {
                     return Some(Err(format!(
@@ -361,7 +350,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             Ok(state(app))
         }
         "view.changeOverlay" => {
-
             crate::surface::ensure_loaded(app);
             let on = match p.get("on") {
                 None | Some(Value::Null) => !crate::shortcuts::overlay_reports_changes(app),
@@ -376,7 +364,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             Ok(json!({"on": on}))
         }
         "view.dismissEyeFocus" => {
-
             app.set_eye_focus(false);
             flash(app, "eyes");
             Ok(json!({"on": false}))

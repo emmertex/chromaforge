@@ -1,20 +1,15 @@
 //! `presets.json` saved off the UI thread.
 //!
-//! A Lightroom collection imported whole is 10 000+ presets and ~40 MB of JSON. Every change to
-//! the preset list, the favourite profiles or the recently applied ones (each profile applied
-//! from the console or the browser) serialized, hashed and wrote all of it on the UI thread
-//! before the next frame: the app froze for the length of a 40 MB save (TEST-NOTES 2026-10-16,
-//! the 10 s frame). Now the session hands a snapshot (the list is shared copy-on-write: no copy)
-//! to one background thread, which writes the newest one it has (older ones still waiting are
-//! dropped) and skips a write whose bytes are those already on disk.
+//! A whole Lightroom collection import is 10 000+ presets / ~40 MB JSON; every preset-list, favourite-profile or
+//! recently-applied change used to serialize, hash and write all of it on the UI thread (10 s frame, TEST-NOTES
+//! 2026-10-16). Now the session hands a snapshot (list shared copy-on-write: no copy) to one background thread, which
+//! writes the newest (older waiting ones dropped) and skips a write whose bytes are already on disk.
 //!
-//! Only for stores that can be written from another thread ([`Store::background_writer`]) and
-//! sessions that ask for it ([`crate::Session::background_saves`], the desktop app); everything
-//! else saves as before, at once. Closing the library and dropping the session wait for the
-//! save in progress. A failed background save is reported to the next persist, which marks the
-//! presets unsaved (warning, backups refuse) and saves them again; the presets stay unsaved until
-//! the saver reports a write that landed ([`Saver::take_outcome`]), not merely a hand-off. A panic
-//! in the worker is a failed save too (it is caught; the worker goes on).
+//! Only for stores writable from another thread ([`Store::background_writer`]) and sessions that ask
+//! ([`crate::Session::background_saves`], desktop app); everything else saves at once. Closing the library/dropping
+//! the session waits for the save in progress. A failed background save is reported to the next persist, which marks
+//! presets unsaved (warning, backups refuse) and saves again; they stay unsaved until the saver reports a landed write
+//! ([`Saver::take_outcome`]), not merely a hand-off. A worker panic is a failed save too (caught; worker continues).
 //!
 //! Ported from OneSlips' fork (PERF-UI-STALL).
 
@@ -26,7 +21,7 @@ use lcc_catalog::Store;
 use lcc_develop::Preset;
 use serde::Serialize;
 
-/// What `presets.json` holds, as of a moment (cheap to take: the list is shared).
+/// What `presets.json` holds at a moment (cheap: the list is shared).
 pub(crate) struct Snapshot {
     items: Arc<Vec<Preset>>,
     folders: Vec<String>,
@@ -41,7 +36,7 @@ pub(crate) struct Snapshot {
     body_profiles: std::collections::BTreeMap<String, String>,
 }
 
-/// `presets.json`'s shape, borrowed (the same JSON as `library::PresetsFile`, field for field).
+/// `presets.json`'s shape, borrowed (same JSON as `library::PresetsFile`, field for field).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileRef<'a> {
@@ -83,7 +78,7 @@ impl Snapshot {
         }
     }
 
-    /// The file's text. An error is a save that must not happen: never an empty file in its place.
+    /// The file's text. An error means the save must not happen (never an empty file in its place).
     pub(crate) fn json(&self) -> Result<String, serde_json::Error> {
         let f = FileRef {
             user: self.items.iter().filter(|p| !p.builtin).collect(),
@@ -107,7 +102,7 @@ struct Job {
     snapshot: Snapshot,
     store: Box<dyn Store>,
     name: &'static str,
-    /// Where it goes (the store's place and the file's name): the last hash is kept per target.
+    /// Target (store place + file name); the last hash is kept per target.
     target: String,
 }
 
@@ -116,19 +111,19 @@ struct State {
     next: Option<Job>,
     busy: bool,
     stop: bool,
-    /// Hash of what each target holds (written by this saver, or known when it started).
+    /// Hash of what each target holds (written by this saver, or known at start).
     hashes: HashMap<String, u64>,
-    /// The first save that failed since the caller last looked (taken by [`Saver::take_outcome`]);
-    /// a write that lands after it clears it (what is on disk is then the newest).
+    /// First failure since the caller last looked ([`Saver::take_outcome`]); a later landed write clears it (disk is
+    /// then newest).
     error: Option<String>,
-    /// The newest save handed over is on disk and nothing is waiting (until taken).
+    /// Newest handed-over save is on disk, nothing waiting (until taken).
     confirmed: bool,
     /// Files written so far (tests).
     writes: u64,
 }
 
 impl State {
-    /// The newest save handed over is on disk and nothing is waiting or being written (the one rule for
+    /// Newest handed-over save is on disk and nothing is waiting or being written (the one rule for
     /// [`Saver::take_outcome`] and [`Saver::outcome_ready`]).
     fn settled(&self) -> bool {
         self.confirmed && !self.busy && self.next.is_none()
@@ -140,7 +135,7 @@ struct Shared {
     cv: Condvar,
 }
 
-/// The background saver (one per session, started on its first save).
+/// Background saver (one per session, started on first save).
 pub(crate) struct Saver {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -149,7 +144,7 @@ pub(crate) struct Saver {
 /// How long closing waits for a save in progress.
 const FLUSH_WAIT: Duration = Duration::from_secs(20);
 
-/// How long closing waits (tests shorten it on their own thread).
+/// Same, tests shorten it on their own thread.
 pub(crate) fn flush_wait() -> Duration {
     #[cfg(test)]
     if let Some(d) = tests::FLUSH_WAIT_OVERRIDE.with(std::cell::Cell::get) {
@@ -159,7 +154,7 @@ pub(crate) fn flush_wait() -> Duration {
 }
 
 impl Saver {
-    /// A saver with its thread, or `None` when no thread can start (the caller saves at once).
+    /// Saver with its thread, or `None` if none can start (caller saves at once).
     pub(crate) fn start() -> Option<Saver> {
         let shared = Arc::new(Shared { state: Mutex::new(State::default()), cv: Condvar::new() });
         let worker = {
@@ -173,10 +168,9 @@ impl Saver {
         self.shared.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Save `snapshot` as `name` through `store` (a handle a worker may write through); `known` is
-    /// the hash of what the file holds, when the caller knows it. Replaces a save still waiting. A
-    /// worker that is gone (it can only die by a panic outside a save) leaves the save to this
-    /// thread: it is written here, at once, and its outcome is reported like any other.
+    /// Save `snapshot` as `name` through `store` (a handle a worker may write through); `known` = hash of what the
+    /// file holds, if the caller knows. Replaces a still-waiting save. A dead worker (only by a panic outside a save)
+    /// leaves the save to this thread: written here at once, outcome reported as usual.
     pub(crate) fn save(&self, snapshot: Snapshot, store: Box<dyn Store>, name: &'static str, known: u64) {
         let target = format!("{}/{name}", store.describe());
         let mut st = self.lock();
@@ -197,9 +191,8 @@ impl Saver {
         self.shared.cv.notify_all();
     }
 
-    /// What became of the saves since the last call, once: `Failed` (the first reason), or `Saved`
-    /// when the newest handed over is on disk and nothing waits. `None`: nothing new (still
-    /// writing, or already reported). The caller keeps the presets unsaved until `Saved`.
+    /// Saves since the last call, once: `Failed` (first reason), or `Saved` when the newest handed over is on disk and
+    /// nothing waits; `None`: nothing new. The caller keeps presets unsaved until `Saved`.
     pub(crate) fn take_outcome(&self) -> Option<Outcome> {
         let mut st = self.lock();
         if let Some(e) = st.error.take() {
@@ -218,13 +211,13 @@ impl Saver {
         st.error.is_some() || st.settled()
     }
 
-    /// Forget what the files hold (a library closed, or the file was written some other way): the
-    /// next save is compared only against the `known` hash it brings, never a cached one.
+    /// Forget what files hold (library closed, or file written otherwise): the next save compares only against the
+    /// `known` hash it brings, never a cached one.
     pub(crate) fn forget_hashes(&self) {
         self.lock().hashes.clear();
     }
 
-    /// Wait (up to `timeout`) until nothing is waiting or being written. Whether that happened.
+    /// Waits up to `timeout` until nothing waits or is being written; whether that happened.
     pub(crate) fn flush(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
@@ -235,7 +228,7 @@ impl Saver {
         true
     }
 
-    /// How many targets' hashes are cached (tests).
+    /// Targets whose hashes are cached (tests).
     #[cfg(test)]
     pub(crate) fn cached_hashes(&self) -> usize {
         self.lock().hashes.len()
@@ -248,17 +241,17 @@ impl Saver {
     }
 }
 
-/// What the saves came to ([`Saver::take_outcome`]).
+/// Outcome of saves ([`Saver::take_outcome`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The newest save is on disk.
+    /// Newest save is on disk.
     Saved,
-    /// A save failed: why (the first reason since the caller last looked).
+    /// A save failed: the first reason since the caller last looked.
     Failed(String),
 }
 
-/// Records a reason if the saver's thread unwinds outside a save, and that it is no longer busy;
-/// `save` then writes on the caller's thread instead of queueing for a thread that is gone.
+/// Records a reason and clears busy if the saver's thread unwinds outside a save; `save` then writes on the caller's
+/// thread instead of queueing for a dead one.
 struct DeadGuard<'a>(&'a Shared);
 
 impl Drop for DeadGuard<'_> {
@@ -273,11 +266,11 @@ impl Drop for DeadGuard<'_> {
     }
 }
 
-/// Make `job`'s bytes, compare them with what the target holds, write them if they differ, and
-/// record the outcome. A panic (a store's writer, the serializer) is a failed save, caught here.
+/// Makes `job`'s bytes, compares with the target, writes if different, records the outcome. A panic (store writer,
+/// serializer) is a failed save, caught here.
 fn execute(shared: &Shared, job: Job) {
     let Job { snapshot, mut store, name, target } = job;
-    // (`guard::catch` logs the panic's message and words the failure: "<name>: the save failed unexpectedly: <message>")
+    // `guard::catch` logs the panic message and words the failure: "<name>: the save failed unexpectedly: <message>"
     let result = crate::guard::catch(&format!("{name}: the save"), || -> Result<(u64, bool), String> {
         let json = snapshot.json().map_err(|e| format!("{name}: not serialized: {e}"))?;
         drop(snapshot);
@@ -295,14 +288,14 @@ fn execute(shared: &Shared, job: Job) {
         Ok((hash, wrote)) => {
             st.hashes.insert(target, hash);
             st.writes += u64::from(wrote);
-            // the newest state is on disk: an earlier failure no longer matters
+            // newest state on disk: an earlier failure no longer matters
             st.error = None;
             st.confirmed = true;
         }
         Err(e) => {
             log::error!("presets: not saved: {e}");
             st.hashes.remove(&target);
-            // the first reason stays until it is taken (a second failure doesn't replace it)
+            // first reason stays until taken (a second failure doesn't replace it)
             st.error.get_or_insert(e);
             st.confirmed = false;
         }
@@ -390,8 +383,8 @@ pub(crate) mod tests {
         [(k.to_string(), v.to_string())].into()
     }
 
-    /// A store that can fail or panic on demand and shares its files with its clones (what a background
-    /// writer is), counting write attempts.
+    /// Store that fails or panics on demand and shares files with its clones (as a background writer does), counting
+    /// write attempts.
     #[derive(Clone, Default)]
     struct Faulty {
         files: MemStore,
@@ -430,10 +423,9 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    /// The borrowed form writes what the owned file type reads back: every one of the file's fields, filled in, goes
-    /// through [`Snapshot::json`] and comes back from [`PresetsFile`] unchanged. `PresetsFile` is built with every
-    /// field named (no `..Default`), so a field added to it stops this compiling until the fixture (and with it the
-    /// writer) covers it; the fixture check fails on a field left empty.
+    /// Borrowed form writes what the owned file type reads back: every filled field round-trips through
+    /// [`Snapshot::json`] and [`PresetsFile`] unchanged. `PresetsFile` names every field (no `..Default`), so an added
+    /// field breaks compilation until the fixture (and writer) covers it; the fixture check fails on an empty field.
     #[test]
     fn a_snapshot_writes_every_field_of_the_presets_file() {
         let file = PresetsFile {
@@ -461,7 +453,7 @@ pub(crate) mod tests {
             let empty = v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|o| o.is_empty());
             assert!(!empty, "the fixture leaves `{k}` empty: fill it so the writer is checked for it");
         }
-        // the session's view of the same file: the user's presets and the favourite built-in ones in one list
+        // session's view of the same file: user presets and favourite built-ins in one list
         let mut items = file.user.clone();
         items.push(Preset {
             id: "builtin.fav".into(),
@@ -497,7 +489,7 @@ pub(crate) mod tests {
         assert_eq!(written, expected, "the saver's file differs from the file type's own");
         let back: PresetsFile = serde_json::from_str(&text).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), expected, "what the saver wrote is not read back whole");
-        // the empty optional fields are left out, as the file type leaves them out
+        // empty optional fields are left out, as the file type leaves them out
         let bare = snapshot(1, &[]);
         let written: serde_json::Value = serde_json::from_str(&bare.json().unwrap()).unwrap();
         let bare_file: PresetsFile = serde_json::from_str(&bare.json().unwrap()).unwrap();
@@ -505,8 +497,7 @@ pub(crate) mod tests {
         assert!(written.get("profileEdits").is_none() && written.get("bodyProfiles").is_none() && written.get("hidden").is_none());
     }
 
-    /// Saves run on the worker, the newest wins, a save of the same bytes writes nothing, and the outcome is reported
-    /// once: saved.
+    /// Saves run on the worker, newest wins, same bytes write nothing, outcome reported once: saved.
     #[test]
     fn saves_happen_in_the_background_newest_first_and_skip_unchanged_bytes() {
         let mem = MemStore { background: true, ..Default::default() };
@@ -525,7 +516,7 @@ pub(crate) mod tests {
         assert_eq!(saver.take_outcome(), Some(Outcome::Saved), "(unchanged bytes are on disk too)");
     }
 
-    /// The hash the caller knows seeds the comparison: bytes the file already holds are not written.
+    /// The caller's known hash seeds the comparison: bytes the file already holds are not written.
     #[test]
     fn a_known_hash_skips_a_write_of_those_bytes_and_another_does_not() {
         let mem = MemStore { background: true, ..Default::default() };
@@ -536,7 +527,7 @@ pub(crate) mod tests {
         assert_eq!((saver.writes(), mem.get("presets.json")), (0, None), "the file is said to hold these bytes already");
         saver.save(snapshot(4, &["k"]), Box::new(mem.clone()), "presets.json", known ^ 1);
         assert!(saver.flush(WAIT));
-        // (the first hash told stays: the saver's own record wins over a later `known`)
+        // first hash told stays (saver's own record wins over a later `known`)
         assert_eq!(saver.writes(), 0);
         saver.save(snapshot(4, &["other"]), Box::new(mem.clone()), "presets.json", known);
         assert!(saver.flush(WAIT));
@@ -544,8 +535,8 @@ pub(crate) mod tests {
         assert!(mem.get("presets.json").is_some());
     }
 
-    /// A failed write is an outcome the caller sees (with its reason), leaves the file alone, is not a "same bytes"
-    /// skip when tried again, and a write that lands after it is `Saved`.
+    /// A failed write is a visible outcome (with reason), leaves the file alone, isn't a "same bytes" skip on retry;
+    /// a later landed write is `Saved`.
     #[test]
     fn a_failed_save_is_reported_and_the_retry_writes() {
         let store = Faulty::default();
@@ -566,8 +557,8 @@ pub(crate) mod tests {
         assert!(store.files.get("presets.json").is_some());
     }
 
-    /// Two failures before anyone looks: the first reason is the one kept. A later write that lands clears an
-    /// unreported failure (the newest state is on disk, nothing is left to retry).
+    /// Two failures before anyone looks: the first reason is kept; a later landed write clears an unreported failure
+    /// (newest state is on disk).
     #[test]
     fn the_first_failure_is_kept_and_a_later_write_clears_it() {
         let store = Faulty::default();
@@ -589,7 +580,7 @@ pub(crate) mod tests {
         assert_eq!(saver.take_outcome(), Some(Outcome::Saved), "the landed write replaces the failures nobody took");
     }
 
-    /// A panic in the writer is a failed save: reported, the worker is not left busy, and it saves the next one.
+    /// A writer panic is a failed save: reported, worker not left busy, saves the next one.
     #[test]
     fn a_panicking_writer_is_a_failed_save_and_the_worker_goes_on() {
         let store = Faulty::default();
@@ -605,7 +596,7 @@ pub(crate) mod tests {
         assert!(store.files.get("presets.json").is_some(), "the worker survived the panic");
     }
 
-    /// Without its thread the saver writes on the caller's thread, rather than queue for nobody.
+    /// Without its thread the saver writes on the caller's thread rather than queue for nobody.
     #[test]
     fn a_saver_whose_thread_is_gone_writes_on_the_calling_thread() {
         let store = Faulty::default();
@@ -625,8 +616,8 @@ pub(crate) mod tests {
         assert!(matches!(saver.take_outcome(), Some(Outcome::Failed(_))), "and a failure there is reported too");
     }
 
-    /// What the saver cached of a file is not trusted after `forget_hashes` (a library closed and another opened, the
-    /// file written another way): bytes equal to the stale hash are written when the file holds something else.
+    /// Cached file state is not trusted after `forget_hashes` (library switch, file written otherwise): bytes equal to
+    /// the stale hash are written when the file holds something else.
     #[test]
     fn forgetting_the_cached_hash_makes_the_next_save_compare_afresh() {
         let mem = MemStore { background: true, ..Default::default() };
@@ -634,7 +625,7 @@ pub(crate) mod tests {
         saver.save(snapshot(3, &["a"]), Box::new(mem.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT));
         assert_eq!(saver.writes(), 1);
-        // the file is changed behind the saver's back, and the same snapshot saved again is "unchanged" to it
+        // file changed behind the saver's back: the same snapshot saved again looks "unchanged" to it
         mem.set("presets.json", b"{}".to_vec());
         saver.save(snapshot(3, &["a"]), Box::new(mem.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT));
@@ -648,8 +639,8 @@ pub(crate) mod tests {
         assert_ne!(mem.get("presets.json").unwrap(), b"{}".to_vec());
     }
 
-    /// A thread that unwinds with the guard alive (outside a save, where `execute` catches) is no longer busy and left a
-    /// reason, and `save` then writes on the caller's thread; one that returns normally leaves the state alone.
+    /// A thread unwinding with the guard alive (outside a save, where `execute` catches) is no longer busy and left a
+    /// reason, so `save` writes on the caller's thread; a normal return leaves the state alone.
     #[test]
     fn a_worker_that_unwinds_outside_a_save_leaves_a_reason_and_is_not_busy() {
         let shared = Arc::new(Shared { state: Mutex::new(State { busy: true, ..Default::default() }), cv: Condvar::new() });

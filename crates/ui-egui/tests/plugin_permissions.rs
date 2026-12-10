@@ -15,7 +15,6 @@ fn turn() -> MutexGuard<'static, ()> {
 }
 
 fn app() -> Headless {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let services = Services { png: None, ..Default::default() };
     lcc_engine::scene_disk::use_build_dir();
@@ -45,14 +44,12 @@ fn has_widget(h: &mut Headless, id: &str) -> bool {
     w["result"].as_array().into_iter().flatten().any(|x| x["id"] == id)
 }
 
-/// How long the permission prompt is up before Allow takes a press (`ALLOW_AFTER` in
-/// `panels/plugins.rs`), in seconds. The held-press case relies on it plus a few frames staying
-/// under egui's `max_click_duration` (0.8 s): past that, egui drops the long press as a click by
-/// itself, and the case would pass for the wrong reason.
+/// Seconds the permission prompt is up before Allow takes a press (`ALLOW_AFTER` in `panels/plugins.rs`). The
+/// held-press case needs it plus a few frames to stay under egui's `max_click_duration` (0.8 s), else egui drops the
+/// long press as a click itself and the case passes for the wrong reason.
 const ALLOW_AFTER: f64 = 0.5;
 
-/// Runs frames until the permission prompt's Allow takes a press: [`ALLOW_AFTER`] from now, so
-/// from any moment the prompt came up.
+/// Runs frames until Allow takes a press: [`ALLOW_AFTER`] from now, so valid from any moment the prompt came up.
 fn wait_for_allow(h: &mut Headless) {
     let until = h.time() + ALLOW_AFTER + 0.05;
     assert!(h.step_until(T, |h| h.time() >= until), "time runs on");
@@ -305,7 +302,7 @@ fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     run(&mut h);
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "the prompt is up");
     assert!(painted(&h, "Asker asks to: Write photo metadata"), "it names the plug-in and the permission: {:?}", h.painted_text());
-    // (once Allow takes a press, so it's the agent's click that is refused, not an early one)
+    // (Allow takes presses by now: the agent's click is refused, not an early one)
     wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
@@ -349,7 +346,7 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
         exec(h, "plugin.log", json!({"id": id})).as_array().unwrap().iter().filter_map(|l| l["text"].as_str().map(str::to_string)).collect()
     };
     assert!(log(&mut h).last().is_some_and(|l| l.contains("permission `catalog` not granted")), "the prepare step was refused: {:?}", log(&mut h));
-    // (once Allow takes a press, so it's the agent's click that is refused, not an early one)
+    // (Allow takes presses by now: the agent's click is refused, not an early one)
     wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
@@ -365,9 +362,8 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A plug-in `id` asking for `catalog` whose command `go` reads the catalog: installed, and the
-/// command started as from its menu item; returns once its prompt is on screen (not settled), with
-/// the time it came up.
+/// Install plug-in `id` (asks `catalog`; command `go` reads it) and start `go` as from its menu item; returns the
+/// time its prompt came up (prompt on screen, not settled).
 fn prompt_for(h: &mut Headless, dir: &Path, id: &str) -> f64 {
     let path = module_file(dir, id, r#"{"method":"catalog.stats","params":{}}"#);
     exec(h, "plugin.install", json!({"path": path}));
@@ -376,9 +372,8 @@ fn prompt_for(h: &mut Headless, dir: &Path, id: &str) -> f64 {
     h.time()
 }
 
-/// Allow takes no press in the prompt's first half second: a click already on its way as the
-/// prompt appears allows nothing and isn't kept for later, nor is a press made then and released
-/// after; a click once it has been up that long allows. Deny is never held back.
+/// Allow takes no press in the prompt's first half second: a click arriving as it appears allows nothing and isn't
+/// kept, nor is a press made then and released later; a click after that allows. Deny is never held back.
 #[test]
 fn allow_takes_no_press_in_the_prompts_first_half_second() {
     let _turn = turn();

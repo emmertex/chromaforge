@@ -688,15 +688,15 @@ fn a_retouch_analysis_stored_before_the_frame_was_recorded_is_found_again_never_
     drop(dir);
 }
 
-// --- an import that brings Smooth Skin to hundreds of photos (6 Dec: 748 photos, 748 threads, 748 rows) ---------------
+// --- import bringing Smooth Skin to hundreds of photos (6 Dec: 748 photos, 748 threads, 748 rows) ----------------
 
-/// The flood tests share the gate and the counters: one at a time.
+/// Flood tests share the gate and counters: run one at a time.
 static FLOOD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static FLOOD_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FLOOD_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FLOOD_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// [`skin_stub`] held at a gate, counting how many analyses are inside it at once.
+/// [`skin_stub`] held at a gate, counting concurrent analyses.
 fn gated_skin_stub(rgb: &[u8], w: usize, h: usize, area: SkinArea, person: u32) -> crate::segment::SkinFound {
     use std::sync::atomic::Ordering;
     let now = FLOOD_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
@@ -709,13 +709,13 @@ fn gated_skin_stub(rgb: &[u8], w: usize, h: usize, area: SkinArea, person: u32) 
     skin_stub(rgb, w, h, area, person)
 }
 
-/// A session with `n` different face photos imported (the stand-in models in place of the real ones).
+/// Session with `n` distinct face photos imported (stand-in models).
 fn many_face_session(tag: &str, n: usize) -> (Session, Vec<PhotoId>, lcc_testkit::TempDir) {
     let dir = crate::tests_xmp::temp_dir(tag);
     let mut paths = Vec::new();
     for i in 0..n {
         let mut img = face_picture(200, 150, (70.0, 52.5, 75.0), &[], false);
-        // (a corner pixel of its own: the library skips a photo it already holds)
+        // (own corner pixel: the library skips duplicates)
         if let Some(p) = img.data.first_mut() {
             *p = [(i % 251) as u8, (i / 251) as u8, 7, 255];
         }
@@ -745,10 +745,10 @@ fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     assert!(done(), "{what}");
 }
 
-/// Importing hundreds of photos whose preset has Smooth Skin asks for one skin analysis per photo at once. They must
-/// wait in a queue behind ONE activity row (with the count) and run a few at a time: one thread, one row and one
-/// render each started 748 threads, listed "748 operations in progress…", and ran 748 renders and model runs on the
-/// two graphics cards together until the window's device ran out of memory.
+/// Importing hundreds of photos with Smooth Skin in the preset requests one skin analysis per photo at once; they
+/// must queue behind ONE activity row (with count) and run a few at a time. Regression: thread+row+render per photo
+/// started 748 threads, listed "748 operations in progress…" and ran 748 renders/model runs on both GPUs until the
+/// device ran out of memory.
 #[test]
 fn hundreds_of_skin_analyses_queue_behind_one_row_and_run_a_few_at_a_time() {
     let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -773,8 +773,8 @@ fn hundreds_of_skin_analyses_queue_behind_one_row_and_run_a_few_at_a_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A look change that asks again for a photo still waiting (another person, another area) replaces its request: the
-/// row does not count it twice, and the replaced one is answered as skipped so the photo can be asked again.
+/// A look change re-requesting a still-waiting photo (other person/area) replaces its request: the row doesn't
+/// count it twice; the replaced one is answered as skipped so the photo can be asked again.
 #[test]
 fn a_new_request_for_a_waiting_photo_replaces_the_old_one() {
     let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -788,7 +788,7 @@ fn a_new_request_for_a_waiting_photo_replaces_the_old_one() {
     for id in &ids {
         ask(&mut s, *id, 0);
     }
-    // the last photo still waits (two workers hold two photos): it asks again twice, for other people
+    // last photo still waits (two workers hold two photos): it re-asks twice, for other people
     let last = ids[ids.len() - 1];
     ask(&mut s, last, 1);
     ask(&mut s, last, 2);
@@ -805,9 +805,9 @@ fn a_new_request_for_a_waiting_photo_replaces_the_old_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Auto Sync with one slider dragged over hundreds of photos that have Smooth Skin on (6 Dec: 195 to 940 threads, the app
-/// frozen): every drag step is a `SetDevelop` over all of them. One row and two workers however many steps, and no new
-/// request for a photo that still waits.
+/// Auto Sync, one slider dragged over hundreds of Smooth Skin photos (6 Dec: 195 to 940 threads, app frozen): every
+/// drag step is a `SetDevelop` over all. One row and two workers however many steps; no new request for a waiting
+/// photo.
 #[test]
 fn dragging_a_slider_across_hundreds_of_photos_with_smooth_skin_queues_each_photo_once() {
     let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -822,7 +822,7 @@ fn dragging_a_slider_across_hundreds_of_photos_with_smooth_skin_queues_each_phot
         d.skin = SkinSmoothing::SUBTLE;
         s.set_develop(*id, d, "Smooth Skin").unwrap();
     }
-    // (the polls hand the asked-for analyses to the pool a few at a time, never all in one frame)
+    // (polls hand requested analyses to the pool a few at a time, never all in one frame)
     let mut polls = 0;
     while !s.segmenter.skin.queued.is_empty() {
         s.segment_poll();
@@ -830,7 +830,7 @@ fn dragging_a_slider_across_hundreds_of_photos_with_smooth_skin_queues_each_phot
         assert!(polls < 100_000, "the queue drains");
     }
     assert_eq!(skin_rows(&s).len(), 1, "one row for {N} photos");
-    // the drag: ten steps of one tone slider on every photo
+    // drag: ten steps of one tone slider on every photo
     for step in 1..=10 {
         for id in &ids {
             let mut d = (*s.develop_of(*id).unwrap()).clone();
@@ -850,8 +850,8 @@ fn dragging_a_slider_across_hundreds_of_photos_with_smooth_skin_queues_each_phot
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Stop all (`activity.cancel` with `all`): the queued analyses of an import finish are dropped within a second, each is
-/// answered as skipped, and the finish's plan is forgotten so a restart does not take it up again.
+/// Stop all (`activity.cancel` with `all`): an import finish's queued analyses drop within a second, each answered
+/// as skipped; the finish's plan is forgotten so a restart doesn't resume it.
 #[test]
 fn stop_all_empties_the_skin_queue_within_a_second() {
     let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -868,7 +868,7 @@ fn stop_all_empties_the_skin_queue_within_a_second() {
     let r = s.execute("activity.cancel", &json!({"all": true})).unwrap();
     assert!(t0.elapsed() < std::time::Duration::from_secs(1), "stopped within a second: {:?}", t0.elapsed());
     assert!(r["cancelled"].as_u64().unwrap_or(0) >= 1, "{r}");
-    // what waited is answered at once; the two that run finish their step
+    // waiting ones answered at once; the two running finish their step
     let (_, rx) = s.segmenter.skin.results.as_ref().unwrap();
     assert_eq!(rx.try_iter().filter(|d| d.result.as_ref().is_err_and(|e| e == crate::segment::SKIPPED)).count(), N - 2);
     FLOOD_GATE.store(true, Ordering::SeqCst);
@@ -885,8 +885,8 @@ fn gated_parts_stub(rgb: &[u8], w: usize, h: usize, parts: &[lcc_develop::PartRe
     parts_stub(rgb, w, h, parts)
 }
 
-/// Retouch's teeth finder starts a thread, a render and an activity row for every photo that asks. Smooth Skin doing
-/// the same took an import of 240 raws past 25 GB and the app died.
+/// Regression: Retouch's teeth finder started a thread, render and activity row per photo; Smooth Skin doing the
+/// same took a 240-raw import past 25 GB and killed the app.
 #[test]
 fn hundreds_of_teeth_analyses_queue_behind_one_row() {
     let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

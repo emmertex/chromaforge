@@ -53,7 +53,6 @@ const SECTIONS: &[Section] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presentation {
-
     Sheet,
 
     WindowLeft,
@@ -95,7 +94,6 @@ pub fn presentation(app: &LccApp, width: f32) -> Presentation {
 
 #[derive(Default)]
 pub struct SettingsScreen {
-
     pub wide: bool,
 
     pub search: String,
@@ -104,7 +102,6 @@ pub struct SettingsScreen {
 }
 
 fn shown(app: &LccApp, s: &Section) -> bool {
-
     if cfg!(target_arch = "wasm32") && matches!(s.key, "sync" | "controls" | "connections") {
         return false;
     }
@@ -264,7 +261,6 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if let Some(p) = picked {
-
         if let Some(Dialog::Settings { tab: now }) = &mut app.ui.dialog {
             *now = p.to_string();
         }
@@ -350,7 +346,6 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         && *now != tab
     {
         if crate::panels::settings::window_tab(now) != tab {
-
             app.ui.settings_section = None;
         }
         *now = tab.clone();
@@ -395,7 +390,6 @@ fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f3
     frame.spacing_mut().scroll.dormant_handle_opacity = 0.6;
     let shown = section_of(tab);
     egui::ScrollArea::both().id_salt(("settingsTab", shown)).auto_shrink([false, false]).show(&mut frame, |ui| {
-
         ui.set_max_width((ui.available_width() - 12.0).max(120.0));
         crate::dialog_frame::plain_form(ui, crate::panels::settings::LABEL_W, |ui| {
             crate::dialog_frame::group_begin(ui, None);
@@ -427,7 +421,6 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
             ui.add_space(8.0);
         }
         for s in SECTIONS.iter().filter(|s| shown(app, s)) {
-
             let matches = words.is_empty() || crate::settings_search::matches(ui.ctx(), s.key, crate::i18n::tr(s.label), &words).unwrap_or(true);
             if wide && !matches {
                 continue;
@@ -542,7 +535,6 @@ pub(crate) fn reveal(h: &mut crate::headless::Headless, id: &str) {
         let Some(rows) = find(h, "settings:rows") else { panic!("Settings' rows are not on screen") };
         let dy = match find(h, id) {
             Some(w) if w.top() >= rows.top() + 4.0 && w.bottom() <= rows.bottom() - 4.0 => {
-
                 let mut last = w;
                 for _ in 0..30 {
                     for _ in 0..3 {

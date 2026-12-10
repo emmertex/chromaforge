@@ -1,4 +1,3 @@
-
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::module::{ModuleId, PanelId};

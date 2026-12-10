@@ -477,8 +477,8 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
             }
         }
     }
-    // (an empty batch, with nothing held back to retry, merges nothing: when neither the catalogue nor
-    // anything sync shows has changed since the last `reconcile`, it would find the catalogue in line)
+    // an empty batch with nothing held back to retry merges nothing: if neither the catalogue nor anything sync shows
+    // changed since the last `reconcile`, it would find the catalogue in line
     let idle = earlier.is_empty() && batch.items.is_empty() && lib.reconciled == Some((s.catalog.revision, lib.generation));
     if !idle {
         reconcile(s, lib);
@@ -504,9 +504,9 @@ fn display_name(lib: &Lib, c: &Collection) -> String {
 }
 
 /// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its
-/// key in the name when that is taken. `listed` holds the files the catalogue's photos are at,
-/// built on first use and kept by the caller (so adopting a batch of photos looks the catalogue
-/// over once, not once per photo); the caller adds the path once its photo is in the catalogue.
+/// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its key in the name when
+/// taken. `listed` holds the files the catalogue's photos are at, built on first use and kept by the caller (a batch
+/// scans the catalogue once, not per photo); the caller adds the path once its photo is in the catalogue.
 pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<PathBuf>>, name: &str, key: &str) -> PathBuf {
     let dir = lib.dir.join("Synced");
     let plain = dir.join(name);
@@ -691,7 +691,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         if lib.base.contains_key(&id)
             && let Some(a) = s.catalog.album(AlbumId(album))
         {
-            // (an album left as it was has the keys it had a moment ago)
+            // an album left as it was has the keys it had a moment ago
             let now = if changed { album_keys(lib, a) } else { cur };
             lib.album_sig.insert(album, signature(a));
             lib.base.insert(id, now);

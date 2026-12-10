@@ -96,7 +96,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
     let mut clicked: Option<(String, Value)> = None;
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let drop = egui::Area::new(Id::new("modern-menu-drop")).fixed_pos(pos2(x, rect.bottom() + 6.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
-
         ui.style_mut().visuals.button_frame = false;
         ui.style_mut().wrap_mode = Some(if narrow { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend });
         if narrow {
@@ -114,7 +113,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
             .corner_radius(14.0)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
-
                 crate::menu_level::level(ui, 1, Some(rect.bottom() + 6.0), |ui| {
                     if open == SHORTCUTS {
                         shortcuts(app, ui, &t, &mut clicked);
@@ -150,7 +148,6 @@ pub(crate) fn menu_titles(app: &LccApp) -> Vec<String> {
 }
 
 fn shortcuts(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, clicked: &mut Option<(String, Value)>) {
-
     let hidden = app.ui.module != crate::module::ModuleId::Library && !crate::modern::histogram_shown(app);
     let extra = hidden.then_some(("histogram", "Show Histogram"));
     for (key, label) in SHORTCUT_ITEMS.into_iter().chain(extra) {

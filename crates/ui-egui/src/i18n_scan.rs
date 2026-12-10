@@ -26,7 +26,6 @@ pub fn sources() -> Vec<Source> {
     files
         .into_iter()
         .map(|path| {
-
             let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or_default().to_string();
             let file = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
@@ -48,7 +47,6 @@ pub fn literal(s: &str) -> Option<(String, usize)> {
                 '\\' => out.push('\\'),
                 '\'' => out.push('\''),
                 'u' => {
-
                     let rest = &s[i + 2..];
                     let end = rest.find('}')?;
                     let code = u32::from_str_radix(rest.get(1..end)?, 16).ok()?;
@@ -58,7 +56,6 @@ pub fn literal(s: &str) -> Option<(String, usize)> {
                     }
                 }
                 '\n' => {
-
                     while chars.clone().next().is_some_and(|(_, c)| c.is_whitespace()) {
                         chars.next();
                     }
@@ -80,7 +77,6 @@ fn args(s: &str) -> Vec<&str> {
             b'"' => match literal(&s[i + 1..]) {
                 Some((_, len)) => i += len,
                 None => {
-
                     let mut j = i + 1;
                     while j < bytes.len() && bytes[j] != b'"' {
                         j += if bytes[j] == b'\\' { 2 } else { 1 };
@@ -264,7 +260,6 @@ fn resolve<'h>(helpers: &'h [Helper], source: &Source, name: &str, at: usize) ->
         return named.filter(|h| h.method).collect();
     }
     if before.ends_with("::") {
-
         let path: Vec<&str> = before
             .trim_end_matches("::")
             .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
@@ -315,7 +310,6 @@ pub fn translated_texts() -> BTreeMap<String, BTreeSet<String>> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut add = |arg: &str, file: &str| {
         for text in literal_args(arg) {
-
             let sample = !text.contains(char::is_whitespace) && text.contains(['.', '/', ':']);
             if text.chars().any(char::is_alphabetic) && !sample {
                 found.entry(text).or_default().insert(file.to_string());

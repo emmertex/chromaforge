@@ -618,8 +618,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(modifiers) = orphan {
         ctx.input_mut(|i| i.events.push(egui::Event::Key { key: Key::V, physical_key: None, pressed: true, repeat: false, modifiers }));
     }
-    // a clip in the loupe: Return gives its playback controls Space and ←/→ (and takes them back,
-    // as Esc does), unless a tool panel's Done or a command the user gave Return takes the key
+    // a clip in the loupe: Return gives its playback controls Space and ←/→ (Esc takes them back), unless a tool
+    // panel's Done or a user-bound command takes Return
     set_active(app.ui.settings.keymap_set);
     let enter = (Modifiers::NONE, Key::Enter);
     let enter_free = !app.native_shortcuts.contains("Enter")

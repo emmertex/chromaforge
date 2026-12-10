@@ -1436,7 +1436,6 @@ fn several_pixel_shift_merges_of_one_series_each_get_their_own_file_photo_and_pl
     }
 }
 
-
 fn frame_captured(i: u8) -> String {
     format!("2030-05-06T07:08:09.{:03}+02:00", u32::from(i) * 6)
 }
@@ -1684,7 +1683,6 @@ fn delete_merge_sources_never_acts_on_a_photo_that_is_not_what_was_recorded() {
     assert_eq!(deleted, [false, false, false, true, false, true]);
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 /// Two merged DNGs of one series, each imported on its own, list the same frames: both restore all of them. The first
 /// Delete Merge Sources moves frames 2 to 16; the second finds them missing and acts on nothing, so the merges and frame 1

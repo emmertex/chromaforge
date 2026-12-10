@@ -1,4 +1,3 @@
-
 use egui::{Sense, vec2};
 use lcc_develop::Mask;
 use lcc_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect};

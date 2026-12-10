@@ -1,4 +1,3 @@
-
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_engine::slide::{Aspect, SlideSettings};
 use lcc_engine::slide_template::SlideLook;

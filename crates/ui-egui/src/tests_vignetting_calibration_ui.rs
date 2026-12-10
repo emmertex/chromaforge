@@ -3,7 +3,6 @@ use serde_json::json;
 use crate::tests_classic::{T, click, demo, has, run};
 
 fn raw_in_develop(h: &mut crate::headless::Headless, name: &str) -> lcc_catalog::PhotoId {
-
     h.app.session.vignetting_calibration_dir_override = Some(None);
     let id = h.app.session.catalog.alloc_photo_id();
     let mut p = lcc_catalog::Photo::new(id, lcc_catalog::Source::Demo { scene: 0 }, name, "NEF", 300, 200, "2026-01-01T10:00:00");
