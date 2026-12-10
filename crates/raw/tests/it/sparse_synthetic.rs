@@ -1623,3 +1623,31 @@ fn a_plain_cfa_tiffs_rgb_preview_is_read_by_the_header_plan() {
         assert!(lcc_raw::embedded_preview(&r.buf) == whole, "fill {fill:#x}: the preview read in part differs from the whole file's");
     }
 }
+
+/// A DNG whose preview JPEG is over the planner's bulk threshold (a Hasselblad L1D-20c's is 0.7 MB): the header plan reads it
+/// whole, as `embedded_preview` takes it, so a file read in part shows the whole file's preview (the nightly's
+/// coverage-3009.dng read zeros past the JPEG's first 64 KiB); the raw image is still held back.
+#[test]
+fn a_dngs_preview_over_the_threshold_is_read_by_the_header_plan() {
+    use lcc_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+    let (w, h) = (960u32, 640u32);
+    let mut n = noise(11);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|_| (n() >> 4) as u8).collect();
+    let big = encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 95, ChromaSubsampling::S444, &EncodeMeta::default()).expect("a JPEG");
+    assert!(big.len() as u64 > BULK, "the premise: the preview is over the threshold ({} bytes)", big.len());
+    let raw = noisy_mosaic(1536, 1024, 5);
+    let opts = DngWriteOptions {
+        compression: DngCompression::Uncompressed,
+        preview: Some(DngPreview { jpeg: big, color_space: None }),
+        ..Default::default()
+    };
+    let file = lcc_raw::write_dng(&raw, &opts).expect("a DNG");
+    let whole = observe(&file);
+    assert!(whole.preview.is_some_and(|(len, _)| len as u64 > BULK), "the premise: the big JPEG is the file's preview");
+    for fill in [0u8, 0xFF] {
+        let r = run(&file, 64 * KIB, fill);
+        assert_eq!(r.plan, HeaderPlan::Ready, "fill {fill:#x}");
+        assert!(r.loaded.total() < file.len() as u64, "fill {fill:#x}: the raw samples are held back");
+        assert_eq!(observe(&r.buf), whole, "fill {fill:#x}: the buffer differs from the file");
+    }
+}

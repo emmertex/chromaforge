@@ -416,7 +416,10 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
     let mut holes = Ranges::new();
     let mut spans = Vec::new();
+    // the holes in raw images (a header plan does not read a preview that is the raw image itself, a lossy DNG's one tile)
+    let mut raw_spans = Vec::new();
     for ifd in tiff.all_ifds() {
+        let mut is_raw = true;
         let chunks: Vec<(u64, u64)> = match ifd.image() {
             // a preview's strips are read when the preview is wanted: only the raw image is skipped
             Ok(info) if preview && !matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW) => continue,
@@ -426,6 +429,7 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
                 continue;
             }
             Ok(info) => {
+                is_raw = matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW);
                 // (a header probe that decodes sample data of this image; a preview reads none)
                 if !preview && let Some(why) = header_probe_reads_samples(format, Some(info.compression)) {
                     return HeaderPlan::Whole(why);
@@ -442,10 +446,14 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         if total < BULK {
             continue;
         }
-        spans.extend(chunks.iter().enumerate().map(|(i, &(offset, size))| {
+        for (i, &(offset, size)) in chunks.iter().enumerate() {
             let start = if i == 0 { offset.saturating_add(HEAD) } else { offset };
-            (start, offset.saturating_add(size).min(len))
-        }));
+            let end = offset.saturating_add(size).min(len);
+            spans.push((start, end));
+            if is_raw {
+                raw_spans.push((start, end));
+            }
+        }
     }
     holes.extend(spans);
     // A Panasonic RW2 keeps its raw data from `RawDataOffset` to the end, outside any TIFF image.
@@ -456,17 +464,23 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         holes.insert(off.saturating_add(HEAD), len);
     }
     // A preview plan reads what `embedded_preview` may take: a hole may not cut a source it would pick from, however raw the
-    // image it is stored as (a lossy DNG's picture is a DCT JPEG in a LinearRaw image).
-    let mut unread = Ranges::new();
-    if preview {
-        match previews_cut_by(&tiff, bytes, loaded, &holes, format) {
-            Ok(cut) => {
-                holes = holes.minus(&cut.keep);
-                unread = cut.unread;
-            }
-            Err(why) => return HeaderPlan::Whole(why),
+    // image it is stored as (a lossy DNG's picture is a DCT JPEG in a LinearRaw image). A header plan's caller shows the
+    // preview too, so it reads the preview images that are not the raw one (a Hasselblad L1D-20c DNG's 0.7 MB preview JPEG
+    // is over the bulk threshold: held back, it read as zeros); a raw image stays held back.
+    let unread = match previews_cut_by(&tiff, bytes, loaded, &holes, format) {
+        Ok(cut) => {
+            let keep = if preview {
+                cut.keep
+            } else {
+                let mut raw = Ranges::new();
+                raw.extend(raw_spans);
+                cut.keep.minus(&raw)
+            };
+            holes = holes.minus(&keep);
+            cut.unread
         }
-    }
+        Err(why) => return HeaderPlan::Whole(why),
+    };
     // (the format was probed above, from these bytes: a probe that reads samples has returned already)
     let plan = finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
         Some(HeaderProbe::Headers) => HeaderPlan::Ready,
