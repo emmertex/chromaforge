@@ -2,10 +2,11 @@
 //! thread go through [`lcc_surface::midi::Decoder`] into the surface engine, like a console's
 //! input; Settings ▸ Controls ▸ MIDI controllers picks the ports and learns controls. A hand-written
 //! `midi.toml` (`docs/midi.md`) still works and goes first: its messages never reach the surface.
+//! Values go back out to the controller ([`lcc_surface::feedback`]): motor faders, rings and lights.
 //! `docs/control-surfaces.md` → MIDI controllers.
 
-use std::collections::BTreeSet;
-use std::sync::mpsc::Receiver;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use lcc_surface as ls;
@@ -54,10 +55,25 @@ pub struct MidiHost {
     pub decoder: ls::midi::Decoder,
     /// The last control each port sent, for the editor (port, control id).
     pub last: Option<(String, String)>,
+    /// Which faders and knobs with ends have taken over their value ([`ls::pickup`]).
+    pub pickup: ls::pickup::Pickup,
+    /// Messages to the controllers: (port, bytes); the desktop app's output thread sends them.
+    pub out: Option<Sender<(String, Vec<u8>)>>,
+    /// What was sent back to each control ([`ls::feedback`]).
+    pub feedback: ls::feedback::Feedback,
+    /// The port each control last sent from (its feedback goes back there).
+    pub port_of: BTreeMap<String, String>,
+    /// When feedback last went out (ms), and the ports open then (a port that opens gets
+    /// everything again).
+    feedback_at: f64,
+    open_ports: Vec<String>,
 }
 
 /// At most this many messages are taken per frame (the rest wait for the next frame).
 const MAX_PER_FRAME: usize = 4096;
+/// Feedback goes out at most this often (ms): 25 times a second follows a fader smoothly without
+/// flooding a slow controller.
+const FEEDBACK_MS: f64 = 40.0;
 
 /// Which ports the surface wants now.
 fn wanted(app: &LccApp) -> BTreeSet<String> {
@@ -70,18 +86,119 @@ fn wanted(app: &LccApp) -> BTreeSet<String> {
 
 /// Every frame: tell the port thread which ports to hold, and feed what they sent to the engine.
 pub fn tick(app: &mut LccApp) {
+    add_layouts(app);
     let want = wanted(app);
     app.surface.midi.ports.set_wanted(want);
-    let Some(rx) = app.surface.midi.rx.take() else { return };
     let mut got = Vec::new();
-    while got.len() < MAX_PER_FRAME
-        && let Ok(m) = rx.try_recv()
-    {
-        got.push(m);
+    if let Some(rx) = app.surface.midi.rx.take() {
+        while got.len() < MAX_PER_FRAME
+            && let Ok(m) = rx.try_recv()
+        {
+            got.push(m);
+        }
+        app.surface.midi.rx = Some(rx);
     }
-    app.surface.midi.rx = Some(rx);
     for (port, bytes) in got {
         feed(app, &port, &bytes);
+    }
+    send_feedback(app);
+}
+
+/// A controller we know shows up for the first time: its built-in layout goes into the profile
+/// (its controls named, and bound where nothing is bound yet), and a message says so.
+fn add_layouts(app: &mut LccApp) {
+    let s = app.surface.settings();
+    if !s.enabled || !s.midi.enabled {
+        return;
+    }
+    let new: Vec<ls::midi_layouts::MidiLayout> = app
+        .surface
+        .midi
+        .ports
+        .found()
+        .iter()
+        .filter(|p| s.midi.wants_port(&p.name))
+        .filter_map(|p| ls::midi_layouts::for_port(&p.name))
+        .filter(|l| !s.midi.layouts.contains(l.id))
+        .collect();
+    for layout in new {
+        ls::midi_layouts::apply(app.surface.runtime.settings_mut(), &layout);
+        app.surface.changed();
+        app.surface.info = Some(crate::i18n::tr_format!("{name} is set up and ready to use.", name = layout.name));
+    }
+}
+
+/// `surface.midiLayout {layout}`: add a built-in layout again (its controls' names, and bindings
+/// for controls with nothing bound). `layout`: its id or name.
+pub fn layout_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let want = p.get("layout").and_then(Value::as_str).ok_or("surface.midiLayout: give `layout` (behringer.xTouchMini)")?;
+    let layout = ls::midi_layouts::layouts()
+        .into_iter()
+        .find(|l| l.id == want || l.name.eq_ignore_ascii_case(want))
+        .ok_or_else(|| format!("surface.midiLayout: no built-in layout `{}`", ls::protocol::clean(want)))?;
+    let added = ls::midi_layouts::apply(app.surface.runtime.settings_mut(), &layout);
+    app.surface.changed();
+    Ok(json!({"layout": layout.id, "added": added}))
+}
+
+/// What every MIDI control should show now: (control, message). The controls are those Settings
+/// lists and those the profile binds; each shows its value's place or whether its toggle is on.
+pub fn wanted_feedback(app: &LccApp) -> Vec<(String, Vec<u8>)> {
+    let s = app.surface.settings();
+    let Some(profile) = s.active_profile() else { return Vec::new() };
+    let mut ids: BTreeSet<&String> = s.midi.controls.keys().collect();
+    ids.extend(profile.base.keys().chain(profile.pages.iter().flat_map(|p| p.bindings.keys())).filter(|k| ls::midi::is_midi(k)));
+    ids.into_iter()
+        .take(ls::midi::MAX_CONTROLS)
+        .filter_map(|id| {
+            let binding = app.surface.runtime.binding(id, None)?;
+            let mode = s.midi.controls.get(id).map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(id)).unwrap_or_default();
+            let show = match &binding {
+                ls::Binding::Value { target } => {
+                    let spec = ls::targets::target_spec(target)?;
+                    ls::feedback::Show::Position(spec.position(crate::surface::value(app, target)?))
+                }
+                other => ls::feedback::Show::Lit(crate::surface::binding_state(app, other)?),
+            };
+            Some((id.clone(), ls::feedback::message(id, mode, show)?))
+        })
+        .collect()
+}
+
+/// Send the controllers what changed since the last time ([`ls::feedback::Feedback`]).
+fn send_feedback(app: &mut LccApp) {
+    let s = app.surface.settings();
+    if !s.enabled || !s.midi.enabled || !s.midi.feedback || app.surface.midi.out.is_none() {
+        return;
+    }
+    let now_ms = app.surface.now() * 1000.0;
+    let since = now_ms - app.surface.midi.feedback_at;
+    if (0.0..FEEDBACK_MS).contains(&since) {
+        return;
+    }
+    app.surface.midi.feedback_at = now_ms;
+    // a port that opened (plugged in again) gets everything again
+    let open: Vec<String> = app.surface.midi.ports.found().into_iter().filter(|p| p.open).map(|p| p.name).collect();
+    if open != app.surface.midi.open_ports {
+        app.surface.midi.open_ports = open;
+        app.surface.midi.feedback.reset();
+    }
+    let wanted = wanted_feedback(app);
+    let changes = app.surface.midi.feedback.changes(wanted, now_ms);
+    let all: Vec<String> = app.surface.midi.ports.wanted.read().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect();
+    let Some(out) = app.surface.midi.out.clone() else { return };
+    for (control, bytes) in changes {
+        let ports = match app.surface.midi.port_of.get(&control) {
+            Some(port) => std::slice::from_ref(port),
+            None => all.as_slice(),
+        };
+        for port in ports {
+            if out.send((port.clone(), bytes.clone())).is_err() {
+                // the output thread is gone: stop sending
+                app.surface.midi.out = None;
+                return;
+            }
+        }
     }
 }
 
@@ -94,11 +211,16 @@ pub fn feed(app: &mut LccApp, port: &str, bytes: &[u8]) -> usize {
     let Some((control, input)) = app.surface.midi.decoder.decode(bytes, &settings) else { return 0 };
     let learning = app.surface.runtime.learning();
     app.surface.midi.last = Some((port.to_string(), control.clone()));
+    let now_ms = app.surface.now() * 1000.0;
+    // the control in hand gets no feedback; its feedback goes back to the port it came from
+    app.surface.midi.feedback.touched(&control, now_ms);
+    if app.surface.midi.port_of.len() < ls::midi::MAX_CONTROLS || app.surface.midi.port_of.contains_key(&control) {
+        app.surface.midi.port_of.insert(control.clone(), port.to_string());
+    }
     // a control touched while Settings ▸ Controls learns is remembered, with how it seems to send
     if learning {
         remember(app, &control);
     }
-    let now_ms = app.surface.now() * 1000.0;
     let effects = app.surface.runtime.input(input, now_ms);
     let n = effects.len();
     crate::surface::run_effects(app, effects);
@@ -147,8 +269,11 @@ pub fn state(app: &LccApp) -> Value {
         .collect();
     json!({
         "enabled": s.enabled,
+        "pickup": s.pickup,
+        "feedback": s.feedback,
         "ports": ports,
         "controls": s.controls,
+        "layouts": ls::midi_layouts::layouts().iter().map(|l| json!({"id": l.id, "name": l.name, "added": s.layouts.contains(l.id)})).collect::<Vec<_>>(),
         "last": app.surface.midi.last.as_ref().map(|(port, control)| json!({"port": port, "control": control})),
     })
 }
@@ -162,6 +287,26 @@ pub fn port_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err("surface.midiPort: too many ports remembered; forget one first".into());
     }
     s.midi.ports.insert(port.to_string(), on);
+    app.surface.changed();
+    Ok(state(app))
+}
+
+/// `surface.midiPickup {on}`: faders and knobs with ends take over a value once they reach it
+/// (on), or set it from wherever they are (off).
+pub fn pickup_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let on = p.get("on").and_then(Value::as_bool).ok_or("surface.midiPickup: give `on: true|false`")?;
+    app.surface.runtime.settings_mut().midi.pickup = on;
+    app.surface.midi.pickup.clear();
+    app.surface.changed();
+    Ok(state(app))
+}
+
+/// `surface.midiFeedback {on}`: send values back to the controllers (motor faders, rings,
+/// lights), or not.
+pub fn feedback_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let on = p.get("on").and_then(Value::as_bool).ok_or("surface.midiFeedback: give `on: true|false`")?;
+    app.surface.runtime.settings_mut().midi.feedback = on;
+    app.surface.midi.feedback.reset();
     app.surface.changed();
     Ok(state(app))
 }
@@ -199,9 +344,12 @@ pub fn control_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 impl LccApp {
     /// MIDI controllers as a control surface: `rx` brings raw messages from the ports in
     /// `ports.wanted`; the port thread keeps `ports.found` current.
-    pub fn with_midi_surface(mut self, rx: Receiver<(String, Vec<u8>)>, ports: MidiPorts) -> Self {
+    /// MIDI controllers as a surface: what the ports send (`rx`), the ports, and where messages
+    /// to the controllers go (`out`: the output thread).
+    pub fn with_midi_surface(mut self, rx: Receiver<(String, Vec<u8>)>, ports: MidiPorts, out: Sender<(String, Vec<u8>)>) -> Self {
         self.surface.midi.rx = Some(rx);
         self.surface.midi.ports = ports;
+        self.surface.midi.out = Some(out);
         self
     }
 }

@@ -534,6 +534,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("surface.uninstallPlugin", "Remove the Surface Plugin", None, ""),
     ("surface.midi", "MIDI Controllers", None, ""),
     ("surface.midiPort", "Use a MIDI Port", None, ""),
+    ("surface.midiPickup", "MIDI Faders Take Over at the Value", None, ""),
+    ("surface.midiFeedback", "Send Values Back to MIDI Controllers", None, ""),
+    ("surface.midiLayout", "Add a MIDI Controller's Built-In Layout", None, ""),
     ("surface.midiControl", "Set Up a MIDI Control", None, ""),
     ("surface.midiInput", "MIDI Controller Input", None, ""),
     // the on-screen overlay (`panels::surface_osd`): its settings, for keys and agents

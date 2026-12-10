@@ -383,9 +383,17 @@ fn adjust(app: &mut LccApp, target: &str, delta: f64) {
 
 /// A fader or absolute knob put `target` at `position` of its range: moved by the difference, so
 /// it goes through the same path as a turn (one undo step, Auto Sync at the end).
-fn set_position(app: &mut LccApp, target: &str, position: f64) {
+fn set_position(app: &mut LccApp, control: &str, target: &str, position: f64) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
     let Some(now) = value(app, target) else { return };
+    // pickup: the control takes over once it reaches the value; until then the readout shows where it is
+    if app.surface.settings().midi.pickup {
+        let now_ms = app.surface.now() * 1000.0;
+        if app.surface.midi.pickup.take(control, target, position, spec.position(now), now_ms) == ls::pickup::Take::Wait {
+            app.surface.runtime.show_pickup(target, position, now_ms);
+            return;
+        }
+    }
     let to = spec.value_at(position);
     if (to - now).abs() > f64::EPSILON {
         adjust(app, target, to - now);
@@ -419,7 +427,7 @@ pub fn run_effects(app: &mut LccApp, effects: Vec<Effect>) {
             }
             Effect::Begin { target } => begin(app, &target),
             Effect::Adjust { target, delta } => adjust(app, &target, delta),
-            Effect::Set { target, position, .. } => set_position(app, &target, position),
+            Effect::Set { control, target, position } => set_position(app, &control, &target, position),
             Effect::End { apply_to_selected, .. } => end(app, apply_to_selected),
             Effect::Reset { target } => reset(app, &target),
             Effect::Changed { .. } => {}
@@ -506,6 +514,12 @@ pub fn preset_key_icon(app: &LccApp, b: &Binding) -> Option<&'static str> {
 // ------------------------------------------------------------------------------------- layout
 
 struct AppHost<'a>(&'a LccApp);
+
+/// Whether what `b` does is on now (a toggle, a mode, a rating), as a lit key shows it; none for a
+/// binding that is never lit.
+pub fn binding_state(app: &LccApp, b: &Binding) -> Option<bool> {
+    AppHost(app).state(b)
+}
 
 impl Host for AppHost<'_> {
     fn value(&self, target: &str) -> Option<f64> {
@@ -1092,6 +1106,9 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
         "surface.state" => Ok(state(app)),
         "surface.midi" => Ok(crate::surface_midi::state(app)),
         "surface.midiPort" => crate::surface_midi::port_command(app, p),
+        "surface.midiPickup" => crate::surface_midi::pickup_command(app, p),
+        "surface.midiFeedback" => crate::surface_midi::feedback_command(app, p),
+        "surface.midiLayout" => crate::surface_midi::layout_command(app, p),
         "surface.midiControl" => crate::surface_midi::control_command(app, p),
         "surface.midiInput" => crate::surface_midi::input_command(app, p),
         "surface.import" => import(app, p),
@@ -1177,6 +1194,7 @@ pub fn state(app: &LccApp) -> Value {
             ls::runtime::Shown::Value { target } => json!({"value": target, "text": value(app, target).and_then(|v| ls::targets::target_spec(target).map(|s| s.format(v)))}),
             ls::runtime::Shown::Command { label, .. } => json!({"command": label}),
             ls::runtime::Shown::Notice { text } => json!({"notice": text}),
+            ls::runtime::Shown::Pickup { target, at } => json!({"pickup": target, "at": at}),
         }),
         "loadError": app.surface.load_error,
         "saveError": app.surface.save_error,
