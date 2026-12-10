@@ -16,7 +16,8 @@
 #
 # Functions: brand_render IN OUT (fill a *.in template's {{key}} placeholders), stage_binaries DIR OUT
 # (copy the neutral `app` binary to its brand name, with the CLI a link to it), warn, copy_docs, sha256,
-# cp_clone (cp, with -c where clone_probe found it works), clone_probe DST SRC... (tests cp -c up front).
+# cp_clone (cp, with -c where clone_probe found it works, --reflink=auto where reflink_probe found it works),
+# clone_probe DST SRC... (tests cp -c up front), reflink_probe DST (tests cp --reflink=auto up front).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROOT
@@ -128,7 +129,8 @@ warn() {
 }
 
 # Copies that a package keeps and the source stays: `cp -c` (an APFS clone) where clone_probe found it works,
-# plain cp elsewhere. CP_CLONE is empty until clone_probe runs.
+# `cp --reflink=auto` where reflink_probe found it works, plain cp elsewhere. CP_CLONE is empty until one of the
+# probes runs.
 CP_CLONE=()
 cp_clone() { cp ${CP_CLONE[@]+"${CP_CLONE[@]}"} "$@"; }
 
@@ -152,6 +154,24 @@ clone_probe() {
   done
   rm -f "$probe"
   CP_CLONE=(-c)
+}
+
+# Linux and FreeBSD: `cp --reflink=auto` where this cp accepts the flag (GNU coreutils). The copy shares its blocks
+# with the source on a filesystem that can clone (btrfs, XFS) and is an ordinary copy elsewhere, so unlike cp -c it
+# never fails where plain cp works. macOS is left to clone_probe. Sets CP_CLONE to (--reflink=auto), or leaves it
+# empty when the flag is refused (BSD, busybox).
+# Usage: reflink_probe DST_DIR
+reflink_probe() {
+  local dst="$1" probe
+  [[ "$(uname -s)" = Darwin ]] && return 0
+  CP_CLONE=()
+  mkdir -p "$dst" || return 0
+  probe="$dst/.reflink-probe.$$"
+  printf 'x' 2>/dev/null >"$probe" || return 0
+  if cp --reflink=auto "$probe" "$probe.copy" 2>/dev/null; then
+    CP_CLONE=(--reflink=auto)
+  fi
+  rm -f "$probe" "$probe.copy"
 }
 
 # Copy licence and readme files that exist into a package directory (plus the craft-fonts licences

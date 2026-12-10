@@ -74,6 +74,7 @@ brand_render "$HERE/{app_id}.metainfo.xml.in" "$STAGE/usr/share/metainfo/$APP_ID
 brand_render "$HERE/70-{app_id}-ptp.rules.in" "$STAGE/usr/lib/udev/rules.d/70-$APP_ID-ptp.rules" # tethering: docs/tethering.md
 install_icons "$STAGE/usr/share/icons"
 mkdir -p "$STAGE/usr/share/doc/$APP"
+reflink_probe "$STAGE"
 copy_docs "$STAGE/usr/share/doc/$APP"
 
 if command -v desktop-file-validate >/dev/null; then

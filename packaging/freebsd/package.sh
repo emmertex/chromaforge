@@ -80,6 +80,7 @@ brand_render "$LINUX/{app_id}.desktop.in" "$STAGE/share/applications/$APP_ID.des
 brand_render "$LINUX/{app_id}.mime.xml.in" "$STAGE/share/mime/packages/$APP_ID.xml"
 brand_render "$LINUX/{app_id}.metainfo.xml.in" "$STAGE/share/metainfo/$APP_ID.metainfo.xml"
 install_icons "$STAGE/share/icons"
+reflink_probe "$STAGE"
 copy_docs "$STAGE/share/doc/$APP"
 
 for f in "bin/$APP" "bin/$CLI" "share/applications/$APP_ID.desktop" \
