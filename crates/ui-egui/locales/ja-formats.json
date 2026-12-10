@@ -367,5 +367,7 @@
   "Both charts are set to {light}; set the second to {other}.": "両方のチャートが{light}になっています。2枚目を{other}にしてください。",
   "Used by {n} photos; they will update.": "{n} 枚の写真が使用中です。更新されます。",
   "These charts come from two different camera bodies ({x}, {y})": "これらのチャートは2台の異なるボディで撮影されています（{x}、{y}）",
-  "Finding “{text}”…": "「{text}」を探しています…"
+  "Finding “{text}”…": "「{text}」を探しています…",
+  "Detected NVIDIA adapter: {name} · {platform}": "検出された NVIDIA アダプター: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "NVIDIA アダプター未検出 · {platform}"
 }

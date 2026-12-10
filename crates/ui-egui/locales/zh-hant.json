@@ -2710,5 +2710,6 @@
   "Linux": "Linux",
   "Other platform": "其他平台",
   "TensorRT downloads": "TensorRT 下載",
-  "TensorRT compatibility matrix": "TensorRT 相容性矩陣"
+  "TensorRT compatibility matrix": "TensorRT 相容性矩陣",
+  "Configure ONNX Runtime Library": "設定 ONNX Runtime 程式庫"
 }

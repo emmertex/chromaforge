@@ -2302,5 +2302,6 @@
   "Linux": "Linux",
   "Other platform": "nền tảng khác",
   "TensorRT downloads": "Tải xuống TensorRT",
-  "TensorRT compatibility matrix": "Ma trận tương thích TensorRT"
+  "TensorRT compatibility matrix": "Ma trận tương thích TensorRT",
+  "Configure ONNX Runtime Library": "Cấu hình thư viện ONNX Runtime"
 }

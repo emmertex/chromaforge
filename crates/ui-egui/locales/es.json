@@ -2907,5 +2907,6 @@
   "Linux": "Linux",
   "Other platform": "otra plataforma",
   "TensorRT downloads": "Descargas de TensorRT",
-  "TensorRT compatibility matrix": "Matriz de compatibilidad de TensorRT"
+  "TensorRT compatibility matrix": "Matriz de compatibilidad de TensorRT",
+  "Configure ONNX Runtime Library": "Configurar la biblioteca de ONNX Runtime"
 }

@@ -2396,5 +2396,6 @@
   "Linux": "Linux",
   "Other platform": "muu alusta",
   "TensorRT downloads": "TensorRT-lataukset",
-  "TensorRT compatibility matrix": "TensorRT-yhteensopivuustaulukko"
+  "TensorRT compatibility matrix": "TensorRT-yhteensopivuustaulukko",
+  "Configure ONNX Runtime Library": "Määritä ONNX Runtime -kirjasto"
 }

@@ -2408,5 +2408,6 @@
   "Linux": "Linux",
   "Other platform": "platform lain",
   "TensorRT downloads": "Unduhan TensorRT",
-  "TensorRT compatibility matrix": "Matriks kompatibilitas TensorRT"
+  "TensorRT compatibility matrix": "Matriks kompatibilitas TensorRT",
+  "Configure ONNX Runtime Library": "Konfigurasikan pustaka ONNX Runtime"
 }

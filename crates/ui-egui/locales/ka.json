@@ -2844,5 +2844,6 @@
   "Linux": "Linux",
   "Other platform": "სხვა პლატფორმა",
   "TensorRT downloads": "TensorRT-ის ჩამოტვირთვა",
-  "TensorRT compatibility matrix": "TensorRT თავსებადობის მატრიცა"
+  "TensorRT compatibility matrix": "TensorRT თავსებადობის მატრიცა",
+  "Configure ONNX Runtime Library": "ONNX Runtime ბიბლიოთეკის კონფიგურაცია"
 }

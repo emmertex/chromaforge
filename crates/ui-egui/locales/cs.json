@@ -2640,5 +2640,6 @@
   "Linux": "Linux",
   "Other platform": "jiná platforma",
   "TensorRT downloads": "Stažení TensorRT",
-  "TensorRT compatibility matrix": "Matice kompatibility TensorRT"
+  "TensorRT compatibility matrix": "Matice kompatibility TensorRT",
+  "Configure ONNX Runtime Library": "Konfigurovat knihovnu ONNX Runtime"
 }
