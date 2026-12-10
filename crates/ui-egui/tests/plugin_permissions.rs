@@ -51,6 +51,23 @@ fn has_widget(h: &mut Headless, id: &str) -> bool {
     w["result"].as_array().into_iter().flatten().any(|x| x["id"] == id)
 }
 
+/// How long the permission prompt is up before Allow takes a press (`ALLOW_AFTER` in
+/// `panels/plugins.rs`), in seconds. The held-press case relies on it plus a few frames staying
+/// under egui's `max_click_duration` (0.8 s): past that, egui drops the long press as a click by
+/// itself, and the case would pass for the wrong reason.
+const ALLOW_AFTER: f64 = 0.5;
+
+/// Runs frames until the permission prompt's Allow takes a press: [`ALLOW_AFTER`] from now, so
+/// from any moment the prompt came up.
+fn wait_for_allow(h: &mut Headless) {
+    let until = h.time() + ALLOW_AFTER + 0.05;
+    assert!(h.step_until(T, |h| h.time() >= until), "time runs on");
+}
+
+fn on_screen(h: &Headless, id: &str) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == id)
+}
+
 fn painted(h: &Headless, text: &str) -> bool {
     h.painted_text().iter().any(|t| t.contains(text))
 }
@@ -307,6 +324,8 @@ fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     run(&mut h);
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "the prompt is up");
     assert!(painted(&h, "Asker asks to: Write photo metadata"), "it names the plug-in and the permission: {:?}", h.painted_text());
+    // (once Allow takes a press, so it's the agent's click that is refused, not an early one)
+    wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
     assert_eq!(state(&mut h, id, "metadataWrite")["state"], "never", "and allows nothing");
@@ -351,6 +370,8 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
         exec(h, "plugin.log", json!({"id": id})).as_array().unwrap().iter().filter_map(|l| l["text"].as_str().map(str::to_string)).collect()
     };
     assert!(log(&mut h).last().is_some_and(|l| l.contains("permission `catalog` not granted")), "the prepare step was refused: {:?}", log(&mut h));
+    // (once Allow takes a press, so it's the agent's click that is refused, not an early one)
+    wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
     assert_eq!(state(&mut h, id, "catalog")["state"], "never");
@@ -362,5 +383,61 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
     let granted = after.iter().position(|l| l == "allowed catalog").expect("the grant is logged");
     assert!(after[granted..].iter().any(|l| l.contains("the answer must be")), "the prepare step ran again: {after:?}");
     exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plug-in `id` asking for `catalog` whose command `go` reads the catalog: installed, and the
+/// command started as from its menu item; returns once its prompt is on screen (not settled), with
+/// the time it came up.
+fn prompt_for(h: &mut Headless, dir: &Path, id: &str) -> f64 {
+    let path = module_file(dir, id, r#"{"method":"catalog.stats","params":{}}"#);
+    exec(h, "plugin.install", json!({"path": path}));
+    let _ = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": id, "command": "go"}}), T);
+    assert!(h.step_until(T, |h| on_screen(h, "button:pluginAskAllow")), "the prompt is up");
+    h.time()
+}
+
+/// Allow takes no press in the prompt's first half second: a click already on its way as the
+/// prompt appears allows nothing and isn't kept for later, nor is a press made then and released
+/// after; a click once it has been up that long allows. Deny is never held back.
+#[test]
+fn allow_takes_no_press_in_the_prompts_first_half_second() {
+    let _turn = turn();
+    let dir = folder("arming");
+    let mut h = app();
+    // Deny answers as the prompt appears
+    let no = "test.perm.no";
+    let shown = prompt_for(&mut h, &dir, no);
+    assert!(h.press_as_user("button:pluginAskDeny", true) && h.press_as_user("button:pluginAskDeny", false));
+    assert!(h.time() - shown < ALLOW_AFTER, "clicked {:.3} s after the prompt came up", h.time() - shown);
+    h.settle(T);
+    assert!(!has_widget(&mut h, "button:pluginAskDeny"), "Deny answers at once");
+    assert_eq!(state(&mut h, no, "catalog")["state"], "denied");
+    // a click on Allow as the prompt appears
+    let early = "test.perm.early";
+    let shown = prompt_for(&mut h, &dir, early);
+    assert!(h.press_as_user("button:pluginAskAllow", true) && h.press_as_user("button:pluginAskAllow", false));
+    assert!(h.time() - shown < ALLOW_AFTER, "clicked {:.3} s after the prompt came up", h.time() - shown);
+    wait_for_allow(&mut h);
+    h.settle(T);
+    assert!(has_widget(&mut h, "button:pluginAskAllow"), "the early click leaves the prompt up");
+    assert_eq!(state(&mut h, early, "catalog")["state"], "never", "and allows nothing, now or later");
+    assert!(h.click_as_user("button:pluginAskAllow"));
+    assert!(!has_widget(&mut h, "button:pluginAskAllow"), "a click once it's been up allows");
+    assert_eq!(state(&mut h, early, "catalog")["state"], "allowed");
+    // pressed as it appears, released once Allow would take a press
+    let held = "test.perm.held";
+    let shown = prompt_for(&mut h, &dir, held);
+    assert!(h.press_as_user("button:pluginAskAllow", true));
+    assert!(h.time() - shown < ALLOW_AFTER, "pressed {:.3} s after the prompt came up", h.time() - shown);
+    wait_for_allow(&mut h);
+    assert!(h.press_as_user("button:pluginAskAllow", false));
+    h.settle(T);
+    assert!(has_widget(&mut h, "button:pluginAskAllow"), "a release late for an early press leaves the prompt up");
+    assert_eq!(state(&mut h, held, "catalog")["state"], "never", "and allows nothing");
+    assert!(h.click_as_user("button:pluginAskDeny"));
+    for id in [no, early, held] {
+        exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

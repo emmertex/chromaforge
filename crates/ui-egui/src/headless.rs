@@ -257,6 +257,9 @@ pub struct Headless {
     /// The limit egui was last told. Like a native host (egui-winit) it is reported once, not in
     /// every frame's input: code that reads the raw input sees `None` from then on (issue #652).
     reported_texture_side: Option<usize>,
+    /// The focus last reported to egui ([`Self::window_focused`]): a change is announced with
+    /// `Event::WindowFocused`, as a real host does.
+    reported_focus: bool,
     /// Logical size (points) and scale.
     pub size: egui::Vec2,
     pub pixels_per_point: f32,
@@ -336,6 +339,7 @@ impl Headless {
             view: HeadlessView::new(),
             max_texture_side: 16384,
             reported_texture_side: None,
+            reported_focus: true,
             size,
             pixels_per_point,
             time: 0.0,
@@ -383,6 +387,10 @@ impl Headless {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         raw.focused = self.window_focused;
+        if self.reported_focus != self.window_focused {
+            self.reported_focus = self.window_focused;
+            raw.events.insert(0, egui::Event::WindowFocused(self.window_focused));
+        }
         {
             let info = raw.viewports.entry(ViewportId::ROOT).or_default();
             info.maximized = Some(self.window_maximized);
@@ -485,6 +493,19 @@ impl Headless {
             self.step();
         }
         self.settle(Duration::from_secs(5));
+        true
+    }
+
+    /// Presses (`pressed`) or releases the primary button over widget `id` as the user would (see
+    /// [`Self::click_as_user`]), and runs frames until the app has taken it, without settling: a
+    /// press and its release apart, at a time the test chooses. False when the widget isn't on screen.
+    pub fn press_as_user(&mut self, id: &str, pressed: bool) -> bool {
+        let Some(at) = self.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.center()) else { return false };
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        self.app.user_events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers });
+        while !self.app.user_events.is_empty() {
+            self.step();
+        }
         true
     }
 

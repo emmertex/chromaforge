@@ -3310,9 +3310,9 @@ impl LccApp {
     /// and (Modern layout) turn Back into `modern.back` and swipes into scrolling.
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
         modern::before_input(self, raw);
-        self.synthetic_input(raw);
+        let synthetic_pointer = self.synthetic_input(raw);
         // put back button releases the window integration dropped (OneSlips)
-        self.pointer_repair.repair(raw);
+        self.pointer_repair.repair(raw, synthetic_pointer);
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
@@ -3337,7 +3337,11 @@ impl LccApp {
         });
     }
 
-    fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
+    /// Returns how many events at the end of `raw.events` are a synthetic pointer event and what was
+    /// put with it (the move before it, the modifiers it carries; 0 for a frame of keys or none): the
+    /// window's own events come first, and
+    /// what runs next takes only Tab keys out ([`shell::defer_tabs`]).
+    fn synthetic_input(&mut self, raw: &mut egui::RawInput) -> usize {
         // the frame after a synthetic release / key: modifiers back up
         if std::mem::take(&mut self.synthetic_mods_release) && self.synthetic_mods != egui::Modifiers::NONE {
             self.synthetic_mods = egui::Modifiers::NONE;
@@ -3363,7 +3367,7 @@ impl LccApp {
                 raw.events.push(e);
             }
             shell::defer_tabs(self, raw);
-            return;
+            return 0;
         }
         let pointer =
             |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. });
@@ -3379,6 +3383,8 @@ impl LccApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
+        let pointer_batch = self.synthetic.first().is_some_and(pointer);
+        let before = raw.events.len();
         if let Some(egui::Event::PointerMoved(p) | egui::Event::PointerButton { pos: p, .. }) = self.synthetic.first() {
             raw.events.push(egui::Event::PointerMoved(*p));
         }
@@ -3398,7 +3404,9 @@ impl LccApp {
             self.synthetic_mods_release = ends;
         }
         raw.events.extend(self.synthetic.drain(..n));
+        let tail = if pointer_batch { raw.events.len().saturating_sub(before) } else { 0 };
         shell::defer_tabs(self, raw);
+        tail
     }
 
     /// Frame timings once layout is done (`t0`: when layout started).

@@ -66,7 +66,19 @@ struct Asking {
     ask: lcc_engine::cmd::plugins::PluginAsk,
     /// What it allows, as the Permissions tab words it.
     label: String,
+    /// When it came on screen, or the window last got the focus back while it was up (egui's input
+    /// time): **Allow** takes a press only from [`ALLOW_AFTER`] seconds later.
+    shown_at: f64,
+    /// The window had the focus in the last frame drawn: a change to focused counts as the focus
+    /// coming back even when the host's `WindowFocused` event went missing.
+    was_focused: bool,
 }
+
+/// How long the permission prompt is on screen, in a window that has the focus, before **Allow**
+/// takes a press, in seconds: a click already on its way as the prompt appears (the pointer resting
+/// where Allow comes up), or the click that brings the window back from behind another app, does
+/// nothing, so a permission is granted only by someone who could have read the prompt.
+const ALLOW_AFTER: f64 = 0.5;
 
 /// A command's dialog, as `plugin.prepare` gave it.
 #[derive(Clone)]
@@ -1349,7 +1361,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
 /// The prompt for a permission a command the user started needs and they were never asked about
 /// ([`lcc_engine::Session::plugin_asks`]), one at a time: **Allow** grants it and runs the command
 /// again (through the same path, so it may ask for the next one), **Deny** remembers the answer.
-/// Allow ignores a click the control channel made.
+/// Allow ignores a click the control channel made, and stays off for its first [`ALLOW_AFTER`]
+/// seconds on screen with the window focused (the count starts again each time the window gets the
+/// focus back): a press then lands on a disabled button, so neither it nor its release later counts
+/// (Deny is never held back: a no grants nothing).
 fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     if s.asking.is_none() && !app.session.plugin_asks.is_empty() {
         let ask = app.session.plugin_asks.remove(0);
@@ -1371,9 +1386,30 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             Some(r) => r.label(&Installs::new(), &ask.plugin),
             None => request_label(&want),
         };
-        s.asking = Some(Asking { ask, label });
+        s.asking = Some(Asking { ask, label, shown_at: ctx.input(|i| i.time), was_focused: true });
+    }
+    // in the background, or just back from it: the half second starts (again) now. (No frames may
+    // run while the window is in the background, so the frame that brings it back counts too.)
+    // (the window asked too: a focus event the host missed, as eframe can on Android when the
+    // focus comes before its window, would otherwise leave Allow off for good)
+    let (now, focused, refocused) = ctx.input(|i| {
+        let focused = i.focused || i.viewport().focused == Some(true);
+        (i.time, focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+    });
+    if let Some(a) = s.asking.as_mut() {
+        if !focused || refocused || !a.was_focused {
+            a.shown_at = now;
+        }
+        a.was_focused = focused;
     }
     let Some(asking) = s.asking.clone() else { return };
+    let waited = now - asking.shown_at;
+    let armed = focused && waited >= ALLOW_AFTER;
+    if focused && !armed {
+        // the frame that turns Allow on comes even if nothing moves (in the background, the focus
+        // coming back brings a frame)
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((ALLOW_AFTER - waited).clamp(0.0, ALLOW_AFTER)).unwrap_or_default());
+    }
     let window_id = key().with("ask");
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
@@ -1410,7 +1446,7 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     use crate::button::{Button, Kind};
-                    if Button::new("Allow").kind(Kind::Primary).widget("button:pluginAskAllow").show(ui).clicked() {
+                    if Button::new("Allow").kind(Kind::Primary).enabled(armed).widget("button:pluginAskAllow").show(ui).clicked() {
                         answer = Some(true);
                     }
                     if Button::new("Deny").widget("button:pluginAskDeny").show(ui).clicked() {
@@ -3036,7 +3072,10 @@ mod tests {
             ("the Plug-in Manager", State { open: true, ..State::default() }),
             ("an install to approve", State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() }),
             ("a plug-in's own dialog", State { dialog: Some(dialog), ..State::default() }),
-            ("a permission question", State { asking: Some(Asking { ask: ask(), label: "Catalog".into() }), ..State::default() }),
+            (
+                "a permission question",
+                State { asking: Some(Asking { ask: ask(), label: "Catalog".into(), shown_at: 0.0, was_focused: true }), ..State::default() },
+            ),
         ] {
             set_state(&ctx, s);
             assert!(modal_open(&app), "{name} takes the keyboard");
@@ -3045,6 +3084,72 @@ mod tests {
         }
         app.session.plugin_asks.push(ask());
         assert!(modal_open(&app), "a permission question waiting to be shown takes the keyboard");
+    }
+
+    /// The permission prompt's half second counts only while the window has the focus: the click
+    /// that brings the window back from another app, however long the prompt was up before, allows
+    /// nothing, nor does a prompt that came up meanwhile; once the window has had the focus that
+    /// long, Allow takes a click.
+    #[test]
+    fn allow_waits_half_a_second_after_the_window_gets_the_focus_back() {
+        let ask = |plugin: &str| lcc_engine::cmd::plugins::PluginAsk {
+            plugin: plugin.into(),
+            plugin_name: "P".into(),
+            request: lcc_plugins::Request { group: lcc_plugins::Group::Catalog, value: None },
+            rerun: json!({}),
+            prepare: false,
+        };
+        let app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        let wait = |h: &mut crate::headless::Headless| {
+            let until = h.time() + ALLOW_AFTER + 0.05;
+            while h.time() < until {
+                h.step();
+            }
+        };
+        let asking = |h: &crate::headless::Headless| state(&h.view.ctx).asking.map(|a| a.ask.plugin);
+        let click = |h: &mut crate::headless::Headless| {
+            assert!(h.press_as_user("button:pluginAskAllow", true) && h.press_as_user("button:pluginAskAllow", false), "Allow on screen");
+            for _ in 0..3 {
+                h.step();
+            }
+        };
+        // up and ready; then the user goes to another app, and nothing is drawn while they're away
+        h.app.session.plugin_asks.push(ask("a"));
+        h.step();
+        wait(&mut h);
+        h.window_focused = false;
+        h.step();
+        h.time += 10.0;
+        // a click just after the window is back (egui takes no press in the very frame the focus
+        // comes back, so a few frames later: what a click that brings the window forward meets next)
+        h.window_focused = true;
+        let back = h.time();
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert!(h.time() - back < ALLOW_AFTER, "clicked {:.3} s after the focus came back", h.time() - back);
+        assert_eq!(asking(&h).as_deref(), Some("a"), "a click just after the window is back allows nothing");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None, "once it has had the focus half a second, Allow answers");
+        // a prompt that comes up while the window is in the background, which then stays there a while
+        h.window_focused = false;
+        h.app.session.plugin_asks.push(ask("b"));
+        wait(&mut h);
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "a click while the window is in the background allows nothing");
+        h.window_focused = true;
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "nor a click just after it is back");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None);
     }
 
     /// Under test every test has a Plug-in Manager of its own: one opened on another test's thread
