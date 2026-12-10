@@ -618,8 +618,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(modifiers) = orphan {
         ctx.input_mut(|i| i.events.push(egui::Event::Key { key: Key::V, physical_key: None, pressed: true, repeat: false, modifiers }));
     }
-    // a video in the loupe: Space plays / pauses, ←/→ step frames while paused
-    crate::video_ui::handle_keys(app, ctx);
+    // a clip in the loupe: Return gives its playback controls Space and ←/→ (and takes them back,
+    // as Esc does), unless a tool panel's Done or a command the user gave Return takes the key
+    set_active(app.ui.settings.keymap_set);
+    let enter = (Modifiers::NONE, Key::Enter);
+    let enter_free = !app.native_shortcuts.contains("Enter")
+        && !crate::menus::tool_done_acts(app)
+        && !bindable().iter().any(|b| b.id != "tool.done" && binding(&app.ui.settings.keymap, b.id, b.default()).and_then(parse) == Some(enter));
+    crate::video_ui::handle_keys(app, ctx, enter_free);
     // a held speed-edit key (Develop) keeps its press until it's let go without adjusting anything
     crate::speed_edit::intercept(app, ctx);
     canvas_nudge(app, ctx);

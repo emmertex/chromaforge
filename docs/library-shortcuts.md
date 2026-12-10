@@ -22,7 +22,7 @@ Select photos in Photo Grid or Square Grid, then use:
 | ⌘⌥⇧C / Ctrl+Alt+Shift+C | Copy Metadata: copy the active photo's metadata |
 | ⌘⌥⇧V / Ctrl+Alt+Shift+V | Paste Metadata: paste the copied metadata on the selected photos |
 
-Enter opens the active photo without changing the selection. Text fields, dialogs and open popups keep the key; a custom Enter binding takes precedence. Enter has no additional action in Detail.
+Enter opens the active photo without changing the selection. Text fields, dialogs and open popups keep the key; a custom Enter binding takes precedence. In Detail, Enter is a tool's Done (Crop, Remove, Red Eye, Masking); on a video clip with no tool open it gives the clip's playback controls Space and the arrow keys, and takes them back ([video.md](video.md)).
 
 Select Only Active Photo (Edit menu) narrows the selection to the active photo. It does not change
 the photo, its edits or the last edit Undo step, and it works in any view that has an active photo.

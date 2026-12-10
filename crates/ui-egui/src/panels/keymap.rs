@@ -302,6 +302,17 @@ fn fixed_keys(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, needle: &s
     ] {
         fixed.push((sc.to_string(), label));
     }
+    // a clip in the loupe (`video_ui::handle_keys`): its playback controls take Space and the arrows
+    // only once given the keys (a click in the frame or on the scrubber, or Return)
+    for (sc, label) in [
+        ("Enter", "Video: the playback controls take the keys, or give them back"),
+        ("Escape", "Video: the playback controls give the keys back"),
+        ("Space", "Video, controls with the keys: play / pause"),
+        ("Left", "Video, controls with the keys: previous frame"),
+        ("Right", "Video, controls with the keys: next frame"),
+    ] {
+        fixed.push((sc.to_string(), label));
+    }
     let fixed: Vec<_> = fixed
         .into_iter()
         .filter(|(sc, label)| {

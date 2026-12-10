@@ -24,8 +24,11 @@ used as git dependencies pinned to one full revision of our fork [emmertex/filmc
 
 - **Import** clips like photos (MP4, MOV, MKV, WebM, MPEG-TS, MXF). The grid shows a poster frame; the Info panel
   shows duration, frame rate, codec, resolution, audio and trim. `video:yes` in the search bar finds clips.
-- **Play** in the loupe: <kbd>Space</kbd> plays and pauses, <kbd>←</kbd> / <kbd>→</kbd> step one frame, drag the
-  playhead to scrub. Clip sound plays on Linux and the BSDs (PulseAudio / PipeWire) in every build, on macOS/Windows only with `audio-out` (see [Audio](#audio-decode-always-sound-on-linuxbsd-elsewhere-with-audio-out)).
+- **Play** in the loupe: the bar's Play button, or drag the playhead to scrub. The keys go to a clip only once its
+  playback controls have them (a click in the frame or on the bar, <kbd>Return</kbd>, or `video.focus`; a ring
+  around the bar shows it): then <kbd>Space</kbd> plays and pauses and <kbd>←</kbd> / <kbd>→</kbd> step one frame
+  while paused. <kbd>Esc</kbd> or <kbd>Return</kbd>, a click outside, or another photo gives them back; until then
+  the keys zoom and change the photo as on a photo. Clip sound plays on Linux and the BSDs (PulseAudio / PipeWire) in every build, on macOS/Windows only with `audio-out` (see [Audio](#audio-decode-always-sound-on-linuxbsd-elsewhere-with-audio-out)).
 - **Trim**: drag the start and end handles on the bar; the drag is one undo step. Photo ▸ Video ▸ Reset Trim plays
   the whole clip again.
 - **Poster frame**: Set Poster Frame (bar button or Photo ▸ Video) uses the current frame for the grid.
