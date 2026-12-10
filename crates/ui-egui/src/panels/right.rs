@@ -623,12 +623,7 @@ pub(crate) const REMOVE_MODES: [(Icon, &str, &str, &str); 5] = [
         "remove",
         "Paint over a distraction and {app} decides what goes there: a click copies the best-matching area nearby and blends it in; a painted stroke is rebuilt from what surrounds it.",
     ),
-    (
-        Icon::Sparkle,
-        "Content-Aware",
-        "fill",
-        "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.",
-    ),
+    (Icon::Sparkle, "Content-Aware", "fill", "An AI model on your computer fills the painted area to match what surrounds it. For larger objects."),
     (
         Icon::Cloud,
         "Generative",
@@ -643,6 +638,32 @@ pub(crate) const REMOVE_MODES: [(Icon, &str, &str, &str); 5] = [
     ),
     (Icon::Stamp, "Clone", "clone", "Copies the source exactly as it is, colour and all, with a soft edge. Drag the source pin to choose the place."),
 ];
+
+/// Which AI model Content-Aware fills with. It is the Settings ▸ AI Models choice, so both always show the same one.
+fn fill_model_section(app: &mut LccApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let models = super::ai_models::FILL_MODELS;
+    let current = app.session.segmenter.fill_model().key();
+    let items: Vec<(&str, &str)> = models.iter().map(|(k, l)| (*l, *k)).collect();
+    let active = models.iter().position(|(k, _)| *k == current);
+    ui.label(egui::RichText::new(crate::i18n::tr("Model")).strong());
+    if let Some(i) = crate::widgets::segmented(ui, "removeFillModel", &items, active, items.len())
+        && let Some((k, _)) = models.get(i)
+        && let Err(e) = app.run("ai.models.setFillModel", json!({"model": k}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+    let waiting_for_lama = current == "lama" && app.session.segmenter.fill_model_in_use() != "lama";
+    let note = if waiting_for_lama {
+        crate::i18n::tr("Download LaMa to use it. MI-GAN fills until then.")
+    } else {
+        crate::i18n::tr("MI-GAN is faster. LaMa can fill big areas better.")
+    };
+    ui.label(egui::RichText::new(note).size(11.0).color(t.text_dim));
+    if waiting_for_lama && text_button(ui, "removeGetLama", crate::i18n::tr("Open AI Models"), false).clicked() {
+        let _ = app.run("app.settings", json!({"tab": "ai"}));
+    }
+}
 
 fn mode_segmented_bar(ui: &mut egui::Ui, id: &str, active_key: &str) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
@@ -946,6 +967,13 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     if generative || (sel.is_none() && app.ui.tool == "generate") {
         divider(ui);
         padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
+    }
+    // Content-Aware's model: for a Content-Aware spot, or with the Content-Aware tool
+    let content_aware = sel.as_ref().map_or(app.ui.tool == "fill", |(_, sp)| sp.mode == lcc_develop::SpotMode::Fill);
+    // (the web build has no fill models)
+    if content_aware && cfg!(not(target_arch = "wasm32")) {
+        divider(ui);
+        padded(ui, |ui| fill_model_section(app, ui));
     }
 
     // --- Dedicated Selected Spot Section ---

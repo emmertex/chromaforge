@@ -15,7 +15,7 @@ const OBJECT_MODELS: &[(&str, &str)] = &[("auto", "Automatic"), ("sam3", "SAM 3"
 const SCENE_MODELS: &[(&str, &str)] = &[("analysis", "Photo analysis"), ("eomt", "EoMT")];
 
 /// The Content-Aware fill choices: (command value, label).
-const FILL_MODELS: &[(&str, &str)] = &[("migan", "MI-GAN"), ("lama", "LaMa")];
+pub(crate) const FILL_MODELS: &[(&str, &str)] = &[("migan", "MI-GAN"), ("lama", "LaMa")];
 
 /// Settings ▸ AI Models: every AI model in one place, with its download, and where SAM 3 is kept.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {

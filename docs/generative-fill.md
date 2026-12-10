@@ -45,7 +45,7 @@ otherwise. Both give ONNX Runtime's pixels on the test picture (`cargo test -p l
 | Network | Licence | Size | Speed (a 512 window, CPU) | Use |
 |---|---|---|---|---|
 | **MI-GAN** (Picsart AI Research) | MIT (code and weights) | 28 MB | about 2 s | the default; fetched the first time Content-Aware is used |
-| **LaMa** (big-lama) | Apache-2.0 | 208 MB | about 2 s on ONNX Runtime, about 25 s without | optional: Settings > AI Models > "Content-Aware fill uses"; downloaded there like the other models |
+| **LaMa** (big-lama) | Apache-2.0 | 208 MB | about 2 s on ONNX Runtime, about 25 s without | optional: downloaded in Settings > AI Models, chosen there or under Content-Aware in the Remove panel |
 
 Until MI-GAN has arrived (an activity row shows the download) a spot is filled smoothly from its surroundings, so
 nothing waits. If LaMa is chosen but not downloaded, MI-GAN is used. Both networks were trained on Places2, a research
