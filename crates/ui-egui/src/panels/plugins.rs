@@ -1,5 +1,9 @@
 //! The Plug-in Manager window (File ▸ Plug-in Manager…, P4.3) and File ▸ Plug-in Extras.
 //!
+//! - The window has two tabs across its top: **Installed** (below) and **Marketplace**
+//!   ([`super::marketplace`], which draws into this window). Every opening starts on Installed;
+//!   `plugins.manager {tab}` and `plugins.marketplace` choose the tab, `plugins.page` shows
+//!   Installed.
 //! - The window lists what is installed on the left, plug-ins and pixel filters in sections of
 //!   their own, each with its icon ([`super::plugin_icon`]) and a mark: enabled, disabled or
 //!   didn't load. The selected one's page is on the right: a plug-in's has tabs (Settings, when it
@@ -129,6 +133,36 @@ impl Tab {
     }
 }
 
+/// The window's two tabs, across its top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outer {
+    #[default]
+    Installed,
+    Marketplace,
+}
+
+impl Outer {
+    const ALL: [Outer; 2] = [Outer::Installed, Outer::Marketplace];
+
+    fn key(self) -> &'static str {
+        match self {
+            Outer::Installed => "installed",
+            Outer::Marketplace => "marketplace",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Outer::Installed => "Installed",
+            Outer::Marketplace => "Marketplace",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Outer> {
+        Outer::ALL.into_iter().find(|t| t.key() == s)
+    }
+}
+
 /// The selected plug-in's Settings tab, as `plugin.settings` gave it.
 #[derive(Clone)]
 struct Page {
@@ -150,6 +184,8 @@ struct Page {
 #[derive(Clone, Default)]
 struct State {
     open: bool,
+    /// The tab showing: Installed whenever the window opens.
+    outer: Outer,
     pending: Option<Pending>,
     /// The command whose dialog is open.
     dialog: Option<Dialog>,
@@ -213,6 +249,10 @@ thread_local! {
 
 fn state(ctx: &egui::Context) -> State {
     let _ = ctx;
+    stored()
+}
+
+fn stored() -> State {
     #[cfg(not(test))]
     let s = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     #[cfg(test)]
@@ -222,6 +262,10 @@ fn state(ctx: &egui::Context) -> State {
 
 fn set_state(ctx: &egui::Context, s: State) {
     let _ = ctx;
+    store(s);
+}
+
+fn store(s: State) {
     #[cfg(not(test))]
     {
         *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s);
@@ -258,6 +302,25 @@ pub(crate) fn modal_open(app: &LccApp) -> bool {
     shown || !app.session.plugin_asks.is_empty()
 }
 
+/// Whether the window is open on its Marketplace tab.
+pub(crate) fn market_showing() -> bool {
+    let s = stored();
+    s.open && s.outer == Outer::Marketplace
+}
+
+/// `plugins.marketplace {open}`: opens the window on its Marketplace tab, or closes it when it
+/// shows that tab.
+pub(crate) fn show_market(open: bool) {
+    let mut s = stored();
+    if open {
+        s.open = true;
+        s.outer = Outer::Marketplace;
+    } else if s.outer == Outer::Marketplace {
+        s.open = false;
+    }
+    store(s);
+}
+
 #[cfg(test)]
 pub(crate) fn app_context(app: &LccApp) -> egui::Context {
     app_ctx(app)
@@ -267,7 +330,8 @@ fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
 
-/// UI commands: `plugins.manager {open?}` opens / closes the window; `plugins.install {path?}`
+/// UI commands: `plugins.manager {open?, tab?}` opens / closes the window, opening on `tab`
+/// (installed, the default, or marketplace); `plugins.install {path?}`
 /// inspects a module and opens the approval dialog (without `path`, the file picker asks for
 /// one; refused while another waits, and a module that is already installed selects its entry); `plugins.runItem {plugin, command}` runs a plug-in command from the menu (asking its
 /// dialog first, if it has one); `plugins.page {id, tab?, open?}` opens the window on a plug-in's
@@ -279,8 +343,18 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     let mut s = state(&ctx);
     let r = match id {
         "plugins.manager" => {
+            let tab = match p.get("tab").and_then(Value::as_str) {
+                Some(t) => match Outer::parse(t) {
+                    Some(t) => t,
+                    None => return Some(Err(format!("plugins.manager: no tab {t:?} (installed or marketplace)"))),
+                },
+                None => Outer::Installed,
+            };
             s.open = p.get("open").and_then(Value::as_bool).unwrap_or(!s.open);
-            Ok(json!({"open": s.open}))
+            if s.open {
+                s.outer = tab;
+            }
+            Ok(json!({"open": s.open, "tab": s.outer.key()}))
         }
         "plugins.install" => match p.get("path") {
             Some(path) => {
@@ -334,6 +408,7 @@ fn page_command(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, Str
         None => None,
     };
     select(app, s, id, tab)?;
+    s.outer = Outer::Installed;
     Ok(json!({"open": true, "id": id, "tab": s.tab.key()}))
 }
 
@@ -1078,17 +1153,27 @@ fn exec(app: &mut LccApp, id: &str, p: Value, msg: &mut String) -> Option<Value>
     }
 }
 
-/// The list's width and the height of the list and the page.
+/// The list's width, and the least height of the list and the page as the window is made smaller.
 const LIST_W: f32 = 250.0;
-const BODY_H: f32 = 400.0;
+const MIN_BODY_H: f32 = 200.0;
 /// The narrowest a page gets (the window's edge stops there).
 const MIN_PAGE_W: f32 = 360.0;
+/// Room under the list and the page for the footer (its separator, the line about formats and the
+/// folder's row) until the first frame has measured it ([`body_height`]).
+const FOOTER_H: f32 = 62.0;
+/// The window's size as it opens: the wider of the two tabs (the Marketplace's), tall enough for
+/// its list; and the least it gets, the larger of the two tabs' minimums.
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(super::marketplace::WIDTH, 640.0);
+const MIN_SIZE: egui::Vec2 = egui::vec2(super::marketplace::MIN_WIDTH, 420.0);
+const _: () = assert!(LIST_W + MIN_PAGE_W <= MIN_SIZE.x && LIST_W + 560.0 <= WINDOW_SIZE.x);
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state(ctx);
     ask_ui(app, ctx, &mut s);
     if !s.open {
         s.checked_open = false;
+        s.outer = Outer::Installed;
+        super::marketplace::closed();
     } else if !s.checked_open {
         // opening the window checks the feeds the user turned on, a day after the last check
         s.checked_open = true;
@@ -1126,20 +1211,31 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         if let Some(e) = selected {
             refresh_page(app, &mut s, e);
         }
-        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+        let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
+        // Esc answers the Marketplace's signer question first (its Cancel), and closes the window
+        // only with none up
+        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx) || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
             .id(key())
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
-            .default_width(LIST_W + 560.0)
+            .resizable(true)
+            .default_size(WINDOW_SIZE)
             // nothing on a page sets the window's width: its text wraps instead
-            .min_width(LIST_W + MIN_PAGE_W)
+            .min_size(MIN_SIZE)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
                     closed = true;
+                }
+                if let Some(t) = outer_tabs(ui, s.outer) {
+                    actions.push(("plugins.manager", json!({"open": true, "tab": t.key()})));
+                }
+                if s.outer == Outer::Marketplace {
+                    super::marketplace::body_ui(ui, &mut market);
+                    return;
                 }
                 button_row(ui, |ui| {
                     if Button::new("Install from File…").kind(Kind::Primary).widget("button:pluginInstallFile").show(ui).clicked() {
@@ -1161,33 +1257,36 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     );
                 }
                 ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_size(egui::vec2(LIST_W, BODY_H));
+                // the list and the page take the height the window has, down to the footer
+                let body_h = body_height(ui, "installed", FOOTER_H, MIN_BODY_H);
+                let body = ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_size(egui::vec2(LIST_W, body_h));
                         egui::ScrollArea::vertical()
                             .id_salt("plugin-list")
                             .auto_shrink([false, false])
-                            .max_height(BODY_H - 28.0)
+                            .max_height(body_h - 28.0)
                             .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
                         ui.weak(tr("Drop a .wasm file here to install it"));
                     });
                     // a line as tall as the list (a separator here would take the screen's height)
-                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, BODY_H), egui::Sense::hover());
+                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, body_h), egui::Sense::hover());
                     ui.painter().vline(line.center().x, line.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
                     // the page takes the width the window has and never asks for more (a minimum
                     // width here would hold the window at its widest)
                     let w = ui.available_width();
-                    ui.allocate_ui_with_layout(egui::vec2(w, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_height(BODY_H);
+                    ui.allocate_ui_with_layout(egui::vec2(w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_height(body_h);
                         ui.set_max_width(w);
                         if let Some(e) = selected {
-                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
                                 page_ui(ui, e, &mut s.tab, s.page.as_mut(), &mut s.removing, &installs, &mut actions);
                             });
                         }
                     });
                 });
                 ui.separator();
+                let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
                 if let Some(dir) = list.field("dir").as_str() {
                     // the button first, on the right: a long folder is shortened (whole on hover), never wider than the window
@@ -1201,12 +1300,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     });
                 }
+                let footer = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), footer_top..=ui.min_rect().bottom());
+                crate::widgets::register(ui.ctx(), "pluginsFooter", footer);
+                measure_under(ui, "installed", body.response.rect.bottom());
             });
         // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
         if let Some(w) = &shown {
             ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
         }
         s.open = open && !closed;
+        // the signer question over the window, and what was clicked on the Marketplace tab
+        match super::marketplace::finish(app, ctx, market) {
+            Some(super::marketplace::Then::OpenInstalled(id)) => match select(app, &mut s, &id, None) {
+                Ok(()) => s.outer = Outer::Installed,
+                Err(e) => {
+                    // no plug-in's log: the id isn't an installed one, so a notice says why
+                    s.message = e;
+                    s.message_plugin = None;
+                    deliver_message(app, &mut s);
+                }
+            },
+            None => {}
+        }
     }
     approval_ui(ctx, &mut s, &installs, &mut actions);
     dialog_ui(ctx, &mut s, &mut actions);
@@ -1224,6 +1339,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Ok(None) => {}
                 Err(e) => s.message = e,
             },
+            // a click on the tab strip
+            "plugins.manager" => s.outer = p.field("tab").as_str().and_then(Outer::parse).unwrap_or_default(),
             "plugins.select" => {
                 // the entry on screen keeps its page, and the values typed in it
                 let id = p.field("id").as_str().unwrap_or("");
@@ -1838,6 +1955,60 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
 
 /// A dialog's buttons, right-aligned on one row (a bare right-to-left layout takes the window's
 /// whole height and leaves the dialog tall and mostly empty).
+/// The height a tab's list and page get: what the window has left, less what is under them (the
+/// footer) as `tab` measured it last frame ([`measure_under`]; `fallback` before then), and never
+/// under `min`. Measured, the content fills the window exactly, so a resizable window never grows
+/// by itself: egui keeps a window as large as its content was.
+pub(crate) fn body_height(ui: &egui::Ui, tab: &str, fallback: f32, min: f32) -> f32 {
+    let under = ui.ctx().data(|d| d.get_temp::<f32>(key().with(("under", tab)))).unwrap_or(fallback);
+    (ui.available_height() - under).max(min)
+}
+
+/// Records how much of `tab` is under its list and page, which end at `body_bottom`: call it last.
+pub(crate) fn measure_under(ui: &egui::Ui, tab: &str, body_bottom: f32) {
+    let under = (ui.min_rect().bottom() - body_bottom).max(0.0);
+    ui.ctx().data_mut(|d| d.insert_temp(key().with(("under", tab)), under));
+}
+
+/// The window's tabs (`pluginsTab:<tab>`): a strip across the card's whole width, each tab an
+/// equal share of it, the chosen one raised and underlined in the accent. Heavier than a plug-in
+/// page's own tabs (a segmented row), so the two levels read apart. Returns the tab clicked.
+fn outer_tabs(ui: &mut egui::Ui, on: Outer) -> Option<Outer> {
+    const H: f32 = 34.0;
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let room = ui.available_width();
+    let (strip, _) = ui.allocate_exact_size(egui::vec2(room, H), egui::Sense::hover());
+    let painter = ui.painter_at(strip.expand2(egui::vec2(0.0, 1.0)));
+    painter.rect_filled(strip, t.radius(4.0), t.inset);
+    painter.hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0, t.divider));
+    let w = room / Outer::ALL.len() as f32;
+    let mut clicked = None;
+    for (i, tab) in Outer::ALL.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(strip.left() + w * i as f32, strip.top()), egui::vec2(w, H));
+        let resp = ui.interact(r, key().with(("tab", tab.key())), egui::Sense::click());
+        let label = tr(tab.label());
+        crate::widgets::announce_selected(&resp, label.to_string(), tab == on);
+        crate::widgets::register(ui.ctx(), format!("pluginsTab:{}", tab.key()), r);
+        let cell = r.shrink2(egui::vec2(3.0, 3.0));
+        if tab == on {
+            painter.rect_filled(cell, t.radius(4.0), t.pressed);
+        } else if resp.hovered() {
+            painter.rect_filled(cell, t.radius(4.0), t.hover);
+        }
+        let color = if tab == on { t.text } else { t.text_dim };
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, label, t.semibold(14.0), color);
+        if tab == on {
+            let line = egui::Rect::from_min_max(egui::pos2(r.left() + 10.0, r.bottom() - 3.0), egui::pos2(r.right() - 10.0, r.bottom()));
+            painter.rect_filled(line, 1.5, t.accent);
+        }
+        if resp.clicked() && tab != on {
+            clicked = Some(tab);
+        }
+    }
+    ui.add_space(4.0);
+    clicked
+}
+
 fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), add);
 }

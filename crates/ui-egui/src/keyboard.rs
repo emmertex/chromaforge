@@ -116,8 +116,9 @@ fn native_window_open(_: &LccApp) -> bool {
     false
 }
 
-/// The Plug-in Manager or one of the plug-ins' windows ([`crate::panels::plugins::modal_open`]), or
-/// the Plug-in Marketplace ([`crate::panels::marketplace::modal_open`]).
+/// The Plug-in Manager (with its Marketplace tab) or one of the plug-ins' windows
+/// ([`crate::panels::plugins::modal_open`]), or the Marketplace's signer question
+/// ([`crate::panels::marketplace::modal_open`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn plugin_window_open(app: &LccApp) -> bool {
     crate::panels::plugins::modal_open(app) || crate::panels::marketplace::modal_open()

@@ -1557,7 +1557,7 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::from",
+   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::Installed {name} {version}",
    "class": "result"
   },
   {

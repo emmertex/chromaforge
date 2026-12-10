@@ -1728,9 +1728,11 @@ nothing installed, when:
   ([Signing your plug-in](#signing-your-plug-in)): the window then names both signers and asks,
   and **Install Anyway** is the user's yes (a click the control channel made isn't one).
 
-**Update All** installs every update the list offers. **Remove** asks first and removes the
-plug-in with its data and settings; to keep those, remove it in the Plug-in Manager, which
-*Open in Plug-in Manager* opens on that plug-in's page.
+**Update All** installs every update the list offers. A new plug-in installed from the
+marketplace (by **Install**, or the signer question's **Install Anyway**) then shows on the Plug-in
+Manager's Installed tab, its page open; an update leaves the tab as it is. An installed entry's
+page has *Open installed plug-in*, which shows it there: its version, **Remove** and its settings
+are on that page, not in the marketplace.
 
 **Automatic updates** (*Update installed plug-ins automatically*, or *Update this one
 automatically* on an entry's page; both off by default). With it on for anything installed, the
@@ -1766,8 +1768,12 @@ Engine commands (they work headless too: the CLI, the control channel and MCP):
 | `marketplace.setAutoUpdate {on, id?}` | automatic updates for everything installed, or for one plug-in |
 | `marketplace.autoUpdate {refresh?}` | the automatic pass, run now |
 
-Removing is `plugin.uninstall`. The window's own commands: `plugins.marketplace {open?, query?,
-id?}` (toggles the window, optionally with a search typed and an entry selected) and
+The marketplace is the Plug-in Manager's Marketplace tab: the window opens on its Installed tab,
+and the list is fetched the first time the Marketplace tab shows in each opening. Removing is
+`plugin.uninstall`. The tab's own commands: `plugins.marketplace {open?, query?, id?}` (opens the
+Plug-in Manager on the Marketplace tab, or closes it when it shows that tab, optionally with a
+search typed and an entry selected), `plugins.manager {open?, tab?}` (`tab`: `installed`, the
+default, or `marketplace`) and
 `plugins.marketplaceLink {id?, link}` (opens an entry's `homepage`, `repository` or `changelog`,
 or without `id` the marketplace's own page, in the browser). `CHROMAFORGE_MARKETPLACE` names another
 `https://` index for one run, to try a fork of the marketplace.

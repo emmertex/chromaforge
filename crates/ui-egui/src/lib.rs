@@ -3697,8 +3697,6 @@ impl LccApp {
         plate::show_setup(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         panels::plugins::show(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::marketplace::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
         export_task::poll(self, &ctx);
