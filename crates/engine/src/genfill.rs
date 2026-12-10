@@ -1374,12 +1374,12 @@ mod migrate_tests {
         std::fs::write(old.join("genfill-consent.json"), br#"{"accepted":{"openai":"2026-10-15"}}"#).unwrap();
         // the new folder already has its own keys: kept
         std::fs::write(new.join("genfill-keys.json"), br#"{"openai":"new-key-654321"}"#).unwrap();
-        migrate_genfill_files(&new, &[old.clone()]);
+        migrate_genfill_files(&new, std::slice::from_ref(&old));
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("new-key"));
         assert!(std::fs::read_to_string(new.join("genfill-consent.json")).unwrap().contains("2026-10-15"));
         // with no keys yet, they are copied, and the old ones stay
         std::fs::remove_file(new.join("genfill-keys.json")).unwrap();
-        migrate_genfill_files(&new, &[old.clone()]);
+        migrate_genfill_files(&new, std::slice::from_ref(&old));
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("old-key"));
         assert!(old.join("genfill-keys.json").exists());
         let _ = std::fs::remove_dir_all(root);
