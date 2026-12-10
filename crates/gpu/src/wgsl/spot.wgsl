@@ -72,7 +72,8 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gi = gy * pu(SP_W) + gx;
     let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
     let outside = select(0.0, 1.0, alpha < SPOT_OUTSIDE_ALPHA);
-    var m = (t - s) * outside;
+    // (the Heal of V11 compares the whole box: it keeps what carries on past the stroke)
+    var m = (t - s) * select(outside, 1.0, pu(SP_HEAL) == 0u);
     if (pu(SP_FLAT) != 0u) {
         // Even Out: the target itself (its own smooth tone, once blurred) and the target outside the stroke
         sp[3u * i] = t.x;
