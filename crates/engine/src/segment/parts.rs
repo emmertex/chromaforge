@@ -148,7 +148,7 @@ impl Session {
             look = (look ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
         let edge = super::skin::INPUT_EDGE;
-        let job = self.preview_job(id, edge, edge, false, &d).ok_or("no such photo")?;
+        let job = self.model_input_job(id, edge, &d).ok_or("no such photo")?;
         Ok((job, look))
     }
 
@@ -174,7 +174,7 @@ impl Session {
             if let Some(m) = self.parts_cached(key, look) {
                 return Ok(m);
             }
-            let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+            let img = job.run_for_edits().rendered.map_err(crate::EngineError::Other)?.image;
             let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let masks = stub(&rgb, img.width, img.height, &key.parts);
             self.parts_keep(key.clone(), look, &masks);
@@ -187,7 +187,7 @@ impl Session {
         }
         #[cfg(feature = "sam")]
         {
-            let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+            let img = job.run_for_edits().rendered.map_err(crate::EngineError::Other)?.image;
             let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let scene = self.segmenter.scene_dir_in_use();
             let sam2 = self.segmenter.require_sam2().ok();
@@ -223,7 +223,7 @@ impl Session {
             let spawned = std::thread::Builder::new().name("retouch-parts".into()).spawn(move || {
                 let _task = task;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let img = job.run().rendered?.image;
+                    let img = job.run_for_edits().rendered?.image;
                     let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
                     analyse(&rgb, img.width, img.height, &key.parts, &people, &face, scene.as_deref(), sam2.as_deref())
                 }))
