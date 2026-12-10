@@ -6199,9 +6199,12 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
     // the spot under the pointer (its painted area or its source) shows its outline and both pins
     let pins_on = app.ui.spot_pins;
+    // (with the pins hidden, a drag keeps the spot it started on in hand once the pointer has left it)
+    let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !pins_on);
     let hot = resp
         .hover_pos()
         .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
+        .map(|h| pressed_at.unwrap_or(h))
         .and_then(|h| spot_at(d, map, long, h));
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;

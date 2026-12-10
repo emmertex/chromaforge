@@ -267,12 +267,12 @@ fn esc_deselects_spot_without_leaving_remove_tool() {
     let mut h = three_spots();
     assert_eq!(h.app.session.active_spot, Some(2));
     assert_eq!(h.app.ui.right, RightPanel::Remove);
-    assert_eq!(h.app.ui.tool, "remove");
+    assert_eq!(h.app.ui.tool, "heal", "the selected spot's tool is armed");
 
-    // First Esc deselects the spot (active_spot becomes None), but keeps the Remove tool active
+    // First Esc deselects the spot (active_spot becomes None), but keeps its tool armed
     exec(&mut h, "view.back", json!({}));
     assert_eq!(h.app.session.active_spot, None, "Esc deselects the spot");
-    assert_eq!(h.app.ui.tool, "remove", "Esc does not drop active Remove tool while a spot is selected");
+    assert_eq!(h.app.ui.tool, "heal", "Esc does not drop the armed tool while a spot is selected");
 
     // Second Esc drops the active tool mode
     exec(&mut h, "view.back", json!({}));
