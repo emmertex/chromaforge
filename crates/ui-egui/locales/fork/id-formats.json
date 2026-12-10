@@ -215,6 +215,7 @@
   "Remove {what} from the catalog for good?": "Keluarkan {what} dari katalog secara permanen?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} dipindahkan ke Baru Dihapus. Grup tersisa: {left}",
   "Removing dust from {n} photos": "Menghapus debu dari {n} foto",
+  "Removing {n} cable{}": "Menghapus {n} kabel{:.0}",
   "Rendered {ok} of {total} to DNG": "{ok} dari {total} dirender ke DNG",
   "Restore Built-in Looks ({n})": "Pulihkan Tampilan Bawaan ({n})",
   "Restore {} ignored face": "Pulihkan {} wajah yang diabaikan",

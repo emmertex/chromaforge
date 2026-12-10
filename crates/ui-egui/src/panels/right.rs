@@ -926,6 +926,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     lcc_develop::SpotMode::Fill => "Content-Aware",
                     lcc_develop::SpotMode::Generate => "Generative",
                     lcc_develop::SpotMode::Flat => "Even Out",
+                    lcc_develop::SpotMode::Cable => "Cable",
                 };
                 super::edit::sub_title(
                     ui,
@@ -950,6 +951,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 lcc_develop::SpotMode::Clone => "clone",
                 lcc_develop::SpotMode::Generate => "generate",
                 lcc_develop::SpotMode::Flat => "flat",
+                lcc_develop::SpotMode::Cable => "cable",
             };
             if let Some(new_mode) = mode_segmented_bar(ui, "selSpotMode", cur_mode) {
                 let _ = app.run("spot.update", json!({"index": i, "mode": new_mode}));
@@ -962,7 +964,10 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
 
                 // (Fill, Generative and Even Out spots, and a brushed Remove, have no source)
                 if sp.source_offset.is_some()
-                    && !matches!(sp.mode, lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat)
+                    && !matches!(
+                        sp.mode,
+                        lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat | lcc_develop::SpotMode::Cable
+                    )
                 {
                     let tip_ref = crate::widgets::command_tooltip(ui, "Refresh Source", Some("/"));
                     let r_ref = crate::widgets::icon_button_named(
@@ -1019,6 +1024,31 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     }
+    // Special: one click finds the wires, cables and cords and selects them as editable Cable spots
+    padded(ui, |ui| {
+        super::edit::sub_title(ui, crate::i18n::tr("Special"));
+        if text_button(ui, "cableRemover", crate::i18n::tr("Cable Remover"), false)
+            .on_hover_text(crate::i18n::tr(
+                "Find the wires, cables and cords in the photo and rebuild each line from its surroundings, with the photo's own grain",
+            ))
+            .clicked()
+        {
+            match app.run("spot.cableDetect", json!({})) {
+                Ok(r) => {
+                    let n = r.field("found").as_u64().unwrap_or(0);
+                    app.toast(ui.ctx(), crate::i18n::tr_format!("Removing {n} cable{}", if n == 1 { "" } else { "s" }, n = n));
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+        }
+        let on = app.ui.tool == "cable";
+        if text_button(ui, "cableBrush", crate::i18n::tr("Cable Brush"), on)
+            .on_hover_text(crate::i18n::tr("Brush along a cable: the stroke snaps onto the line and rebuilds it"))
+            .clicked()
+        {
+            app.ui.tool = if on { String::new() } else { "cable".into() };
+        }
+    });
     // Visualize Spots (A): a black/white high-pass view that makes dust and specks stand out
     padded(ui, |ui| {
         let mut v = app.ui.visualize_spots;

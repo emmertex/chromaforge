@@ -141,6 +141,7 @@ pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
             M::Fill => "fill",
             M::Flat => "flat",
             M::Generate => "generate",
+            M::Cable => "cable",
         };
         if !out.contains(&m) {
             out.push(m);

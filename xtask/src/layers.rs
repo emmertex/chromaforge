@@ -81,6 +81,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("develop", Class::Layer(1)),
     ("lensdb", Class::Layer(2)),
     ("inpaint", Class::Layer(1)),
+    ("cable", Class::Layer(1)),
     ("genfill", Class::Layer(1)),
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
@@ -153,6 +154,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
     &["denoise-core", "denoise"],
+    // the cable remover rebuilds a line with the content-aware fill's membrane and dilation helpers
+    &["inpaint", "cable"],
     // the MediaPipe models run on the face models' device program and accelerator (the GPU)
     &["faces", "tflite"],
     &["meta", "raw"],

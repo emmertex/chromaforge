@@ -5877,7 +5877,7 @@ fn spot_pin(p: &egui::Painter, c: Pos2, sel: bool, mode: lcc_develop::SpotMode, 
     let icon = match mode {
         lcc_develop::SpotMode::Heal | lcc_develop::SpotMode::Flat => crate::icons::Icon::Bandage,
         lcc_develop::SpotMode::Clone => crate::icons::Icon::Stamp,
-        lcc_develop::SpotMode::Remove => crate::icons::Icon::Eraser,
+        lcc_develop::SpotMode::Remove | lcc_develop::SpotMode::Cable => crate::icons::Icon::Eraser,
         lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate => crate::icons::Icon::Sparkle,
     };
     crate::icons::paint(p, icon_rect, icon, Color32::WHITE);
@@ -6466,6 +6466,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
+        // Special ▸ Cable Brush: the stroke snaps onto the cable it follows and becomes a Cable spot
+        if app.ui.tool == "cable" {
+            if pts.len() >= 2 {
+                let _ = app.run("spot.cableSnap", json!({"points": pts}));
+            }
+            return;
+        }
         // Remove Options ▸ Detect Objects: the stroke picks the object under it instead of being the area
         if app.ui.remove_detect_objects && matches!(mode, "remove" | "generate") {
             let mode = if mode == "generate" { "generate" } else { "fill" };

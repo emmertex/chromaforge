@@ -2709,6 +2709,9 @@ pub enum SpotMode {
     /// stored as a patch of the photo's own pixels ([`GenFill`]). Until it is generated (or when
     /// it was moved since, or its patch file is missing) it changes nothing: it only marks the area.
     Generate,
+    /// Cable remover: a thin line (a wire, a cord) rebuilt from both sides with the photo's own grain
+    /// (`lcc-cable`); the spot's dabs follow the cable. No source.
+    Cable,
 }
 
 /// A generative fill: which patches a [`SpotMode::Generate`] spot shows. The pixels are never in the

@@ -203,6 +203,7 @@
   "Remove {n} and Keep the Rest": "Удалить {n}, остальные оставить",
   "Remove {what} from the catalog for good?": "Окончательно удалить {what} из каталога?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} перемещено в «Недавно удалённые». Осталось групп: {left}",
+  "Removing {n} cable{}": "Удаляю кабели: {n}{:.0}",
   "Restore Built-in Looks ({n})": "Восстановить встроенные стили ({n})",
   "Restore {} ignored face": "Восстановить {} проигнорированное лицо",
   "Restore {} ignored faces": "Восстановить проигнорированные лица: {}",

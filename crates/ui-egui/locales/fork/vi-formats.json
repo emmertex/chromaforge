@@ -236,6 +236,7 @@
   "Remove {what} from the catalog for good?": "Gỡ vĩnh viễn {what} khỏi catalog?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "Đã chuyển {n} vào Đã xóa gần đây. Số nhóm còn lại: {left}",
   "Removing dust from {n} photos": "Đang xóa bụi khỏi {n} ảnh",
+  "Removing {n} cable{}": "Đang xóa {n} dây cáp{:.0}",
   "Renames {n} face{} across the catalog. The files are not changed.": "Đổi tên {n} khuôn mặt{:.0} trong toàn bộ catalog. Các tệp không bị thay đổi.",
   "Rendered {ok} of {total} to DNG": "Đã kết xuất {ok}/{total} sang DNG",
   "Restore Built-in Looks ({n})": "Khôi phục giao diện tích hợp ({n})",

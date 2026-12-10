@@ -1742,7 +1742,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 // a brushed Remove stroke is rebuilt from its surroundings (no single source fits it)
                 let synthesised = spot.mode == SpotMode::Remove && lcc_pipeline::spots::brushed(&spot);
-                if spot.source_offset.is_none() && !synthesised && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat) {
+                if spot.source_offset.is_none()
+                    && !synthesised
+                    && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat | SpotMode::Cable)
+                {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }

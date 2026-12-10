@@ -203,6 +203,7 @@
   "Remove {n} and Keep the Rest": "移除 {n} 张，保留其余",
   "Remove {what} from the catalog for good?": "要将{what}从目录中永久移除吗？",
   "Removed {n} to Recently Deleted. Groups left: {left}": "已将 {n} 张移到“最近删除”。剩余组数：{left}",
+  "Removing {n} cable{}": "正在移除 {n} 条线缆{:.0}",
   "Restore Built-in Looks ({n})": "恢复内置外观（{n}）",
   "Restore {} ignored face": "恢复 {} 张已忽略的人脸",
   "Restore {} ignored faces": "恢复 {} 张已忽略的人脸",
