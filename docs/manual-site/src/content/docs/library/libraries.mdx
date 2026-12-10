@@ -12,9 +12,9 @@ import { Aside } from '@astrojs/starlight/components';
 import Shot from '../../../components/Shot.astro';
 
 - A **library** is a folder holding the catalog; one library is open at a time, and a second program is refused with who has it.
-- **File ▸ Libraries ▸ New Library…** (name, then location), **Open Library…**, **Open Recent Library** (last eight; missing ones greyed).
+- **File ▸ New Catalog…** (name, then location), **Open Catalog…**, **Open Recent** (last eight; missing ones greyed). The actions on the open catalog (export, back up, test, optimize, rename) are under **File ▸ Catalog**.
 - **Settings ▸ General ▸ At launch**: reopen the last library or ask which. **Choose Library…** shows the chooser.
-- **Back Up Library…** and **Restore Library from Backup…**. **Test Library Integrity** and **Optimise** are in the same menu.
+- **Back Up Library…** and **Restore Library from Backup…**. **Test Library Integrity** and **Optimise** are in **File ▸ Catalog** too.
 - If some of the catalog's records can't be read when the library opens (for example after another version of the app wrote them), a notice says how many. The photos or collections they hold are left out, but the records stay in the catalog as they are: **Optimise** is refused for that library, and scheduled backups skip their optimise, because optimising would delete them. Open the library in the version that wrote them, or restore a backup.
 - If the catalog's list of recent changes (`catalog.log`) is damaged part-way, the library opens as it was before the damaged record, and a notice says so and names the file that keeps everything after it, `catalog.log.damaged-<number>` in the library folder, untouched. Keep that file; the changes in it are not in the library you see, and a backup made before the damage holds them.
 - **Test Integrity** (in Library Settings) also reports what a repair would change in the catalog as it was opened (a stack with fewer than two photos, a photo in two stacks, a collection folder loop, History beyond the limit). Nothing is changed for them: the library is used as stored. When there are any, the passed message says how many; an id counter that was behind is lifted in memory and isn't counted. A catalog with records that could not be read when it opened (of any kind: photos, collections, stacks) fails the test, and the message says how many and to restore it from a backup; Optimise refuses while such a record is in the store, so "back it up and optimize it" would not help.
@@ -29,5 +29,5 @@ import Shot from '../../../components/Shot.astro';
 - **Previews** (**Library ▸ Previews**): build standard or 1:1 previews of selected photos, discard 1:1 previews. A build asked for while another runs waits for its turn and starts by itself when it ends; **Stop Building Previews** stops the running one and drops the waiting ones.
 
 <Aside type="note" title="Modern layout">
-  **File ▸ Libraries** and **Edit ▸ Library Settings…** in the ☰ menu.
+  **File ▸ Catalog** and **Edit ▸ Library Settings…** in the ☰ menu.
 </Aside>
