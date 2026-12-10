@@ -113,7 +113,7 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
     // the feed declares crop but not metadataWrite
     let entry = json!({"id": ID, "version": "2.0.0", "url": "https://feed.test/ui-v2.wasm", "sha256": sha256(&v2),
         "permissions": ["catalog", "crop"], "changelog": "https://feed.test/CHANGELOG.md", "notes": "Writes <b>captions</b> now."});
-    served.0.lock().unwrap().insert(FEED.into(), json!({"ui-updates": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert(FEED.into(), json!({"format": 1, "ui-updates": entry}).to_string().into_bytes());
     served.0.lock().unwrap().insert("https://feed.test/ui-v2.wasm".into(), v2);
     // the manager is the process's: its fetcher goes back to the network however the test ends
     struct Restore;
@@ -183,7 +183,7 @@ fn the_page_says_when_the_last_check_ran() {
     let v1 = module("1.0.0", json!({"catalog": true}));
     let served = Arc::new(Served::default());
     let entry = json!({"id": ID, "version": "1.0.0", "url": "https://feed.test/ui-v1.wasm", "sha256": sha256(&v1)});
-    served.0.lock().unwrap().insert(FEED.into(), json!({"ui-updates": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert(FEED.into(), json!({"format": 1, "ui-updates": entry}).to_string().into_bytes());
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
