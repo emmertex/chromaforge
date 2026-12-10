@@ -1,3 +1,3 @@
 ## Import, export and formats
 
-- **Colour noise reduction exports the same every time:** an export now splits a photo into the same strips for colour noise reduction on every run, sized from the photo alone (#1938). The strips had followed whatever graphics memory was free, so with several photos rendering at once the same settings gave slightly different files: of 60 photos exported twice on an RTX 5070 and an RTX 4070 SUPER together, 35 differed; with fixed strips all 60 match, at the same speed.
+- **Colour noise reduction exports the same every time:** it now gives identical pixels however much graphics memory is free (#1938). It works through a photo in strips sized to that memory, and each strip size rounded a little differently, so the same settings could give slightly different files from one export to the next. An export short of memory now takes a narrow strip on the graphics card, two to four times quicker than the processor it used before (45 MP photo).

@@ -1,2 +1,2 @@
-### Exports repeat exactly with two graphics cards
-- Exporting the same photos again now gives the same files, also with two graphics cards working together.
+### Noise reduction exports the same every time
+- Colour noise reduction now comes out identical on every export, even while your graphics card is busy.
