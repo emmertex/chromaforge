@@ -526,11 +526,19 @@ fn previews_cut_by(tiff: &Tiff, bytes: &[u8], loaded: &Ranges, holes: &Ranges, f
         let end = end.min(len);
         unread.extend(loaded.gaps(start, end).spans().iter().copied());
     };
+    // The reads are listed in the order the reader makes them (the maker note's bytes, then where its parse went from them): one
+    // that is not loaded yet makes the reads after it and the note's sources guesses over unloaded bytes, so the plan asks for
+    // it alone and judges the rest with it. (A Pixel 4a DNG's note read over 0xFF pointed into the raw strips, over zeros it
+    // did not: the plan differed with what the skipped bytes held.)
     for &(start, end) in &found.reads {
         if holes.overlaps(start, end) {
             return Err("a preview source found in sample data");
         }
-        consult(start, end, &mut unread);
+        let gaps = loaded.gaps(start, end.min(len));
+        if !gaps.is_empty() {
+            cut.unread = gaps;
+            return Ok(cut);
+        }
     }
     for source in &found.sources {
         let (start, end) = (source.start, source.end);
