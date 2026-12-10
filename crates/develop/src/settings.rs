@@ -328,6 +328,9 @@ pub enum Process {
     /// instead of on the output's sRGB-encoded values; strong per-channel curves then act as in Lightroom
     /// and an edit no longer depends on the export colour space (fork issue #1142).
     V10,
+    /// Heal (and a Remove with a source) matches its tone from the pixels at the stroke's edge, spread smoothly
+    /// across the spot, instead of from a blur of everything around it, which let nearby things bleed into the patch.
+    V11,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -337,15 +340,26 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V10];
-    pub const LATEST: Process = Process::V10;
+    pub const ALL: [Process; 11] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V9,
+        Process::V10,
+        Process::V11,
+    ];
+    pub const LATEST: Process = Process::V11;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -359,6 +373,7 @@ impl Process {
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
             Process::V10 => ProcessVersion(10),
+            Process::V11 => ProcessVersion(11),
         }
     }
 }

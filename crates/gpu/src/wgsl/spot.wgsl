@@ -86,7 +86,7 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     wt[i] = outside;
 }
 
-// Blend the patch into the image (a healed one arrives already matched; df, wt: Even Out's blurred surroundings).
+// Blend the (healed) patch into the image (df, wt: the blurred difference and weights).
 @compute @workgroup_size(16, 16)
 fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bw = pu(SP_BW);
@@ -100,6 +100,10 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var v = vec3<f32>(sp[3u * i], sp[3u * i + 1u], sp[3u * i + 2u]);
+    if (pu(SP_HEAL) != 0u) {
+        let m = max(wt[i], SPOT_WEIGHT_FLOOR);
+        v = v + vec3<f32>(df[3u * i] / m, df[3u * i + 1u] / m, df[3u * i + 2u] / m);
+    }
     let gi = (pu(SP_BY) + gid.y) * pu(SP_W) + pu(SP_BX) + gid.x;
     let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
     if (pu(SP_FLAT) != 0u) {

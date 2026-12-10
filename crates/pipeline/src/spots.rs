@@ -12,7 +12,7 @@
 //!   structure is chosen at a scale set by the spot's size (the same at preview and export size).
 //!   Deterministic; the source offset is ignored.
 
-use lcc_develop::{Spot, SpotMode};
+use lcc_develop::{Process, Spot, SpotMode};
 use lcc_geom::{Point, Rect, Vec2};
 use lcc_raster::Rgb32f;
 
@@ -403,10 +403,28 @@ pub fn brushed(spot: &Spot) -> bool {
     spot.points.iter().any(|p| (p.x - first.x).hypot(p.y - first.y) > r)
 }
 
-/// A pixel whose stroke alpha is under this is outside the stroke: the surroundings that Heal ([`heal_patch`]) and
-/// Even Out read. With [`WEIGHT_FLOOR`], [`GAIN_RANGE`], [`GAIN_OWN_FLOOR`] and the two sigmas below, the numbers of
-/// Even Out, which the GPU kernels (`spot.wgsl`) are given by the GPU's `constants()` and the renderer's sigmas from
-/// the functions here: one recipe, `surround_field`.
+/// Whether Heal takes its tone from the stroke's edge ([`heal_patch`], from process V11) rather than from a blur of
+/// everything around the spot (`surround_field`, how V1–V10 edits keep rendering). The GPU renderer asks here too.
+pub fn heals_from_edge(process: Process) -> bool {
+    match process {
+        Process::V1
+        | Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10 => false,
+        Process::V11 => true,
+    }
+}
+
+/// A pixel whose stroke alpha is under this is outside the stroke: the surroundings the tone correction is read from.
+/// With [`WEIGHT_FLOOR`], [`GAIN_RANGE`], [`GAIN_OWN_FLOOR`] and the two sigmas below, the numbers of the Heal tone
+/// correction up to process V10 and of Even Out, which the GPU kernels (`spot.wgsl`) are given by the GPU's
+/// `constants()` and the renderer's sigmas from the functions here: one recipe, `surround_field`.
 pub const OUTSIDE_ALPHA: f32 = 0.02;
 /// The least a blurred weight counts as, where the stroke leaves no surroundings in reach.
 pub const WEIGHT_FLOOR: f32 = 1e-4;
@@ -1034,7 +1052,7 @@ fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u
 
 /// Apply all spots to `img` (output resolution). `ppl` = output pixels per long-edge unit.
 pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
-    apply_skipping(img, spots, frame, ppl, &[], &[]);
+    apply_skipping(img, spots, frame, ppl, &[], &[], Process::LATEST);
 }
 
 /// [`apply`], leaving out the spots marked in `skip` (generative spots whose patch was composited
@@ -1042,10 +1060,11 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
 /// since, or its file missing): it changes nothing, with no content-aware stand-in.
 /// Content-aware fills never copy from other spots or from `avoid` (`[x0, y0, x1, y1]` boxes in
 /// output pixels: faces).
-pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], avoid: &[[f32; 4]]) {
+pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], avoid: &[[f32; 4]], process: Process) {
     if spots.is_empty() {
         return;
     }
+    let from_edge = heals_from_edge(process);
     let (w, h) = (img.width, img.height);
     let to_out = frame.norm_to_out(w, h);
     // every spot's dabs in output pixels (for the exclusion of other spots' areas)
@@ -1177,7 +1196,18 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         // Heal: Texture transfer from source patch with tone/gradient separation matching target surroundings.
         // Remove: with a source, Heal from it; without one (a brushed stroke) it is a Fill ([`synthesises`]).
         // Fill: Direct content-aware patch-match completion.
-        if heal {
+        let low = if heal && !from_edge {
+            // Up to V10: tone correction from the spot's *surroundings* only: normalized convolution of
+            // (target − source) over pixels outside the stroke (a membrane-like interpolation).
+            let diff = |i: usize| {
+                let (t, s) = (tgt.get(i).copied().unwrap_or_default(), src.get(i).copied().unwrap_or_default());
+                [t[0] - s[0], t[1] - s[1], t[2] - s[2]]
+            };
+            Some(Rgb32f { width: bw, height: bh, data: surround_field(&alpha, bw, bh, r, diff) })
+        } else {
+            None
+        };
+        if heal && from_edge {
             heal_patch(&alpha, &tgt, &mut src, bw, bh, r);
         }
         let gain = if flat { Some(flat_gain(&tgt, &alpha, bw, bh, r)) } else { None };
@@ -1189,6 +1219,10 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                     continue;
                 }
                 let mut v = src[i];
+                if let Some(l) = &low {
+                    let d = l.data[i];
+                    v = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
+                }
                 if let Some(g) = gain.as_ref().and_then(|g| g.get(i)) {
                     v = [tgt[i][0] * g[0], tgt[i][1] * g[1], tgt[i][2] * g[2]];
                 }
@@ -1457,7 +1491,7 @@ mod tests {
         apply(&mut plain, std::slice::from_ref(&spot), &frame, frame.px_per_long(w));
         assert!(red_in_hole(&plain) > 0, "without exclusion the fill continues the red half");
         let mut avoided = make();
-        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[100.0, 0.0, 200.0, 160.0]]);
+        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[100.0, 0.0, 200.0, 160.0]], Process::LATEST);
         assert_eq!(red_in_hole(&avoided), 0, "a face box is never a source");
         // the same with the red half under another spot (applied after this one)
         let other = Spot {
@@ -1468,7 +1502,7 @@ mod tests {
             ..Default::default()
         };
         let mut spotted = make();
-        apply_skipping(&mut spotted, &[spot, other], &frame, frame.px_per_long(w), &[], &[]);
+        apply_skipping(&mut spotted, &[spot, other], &frame, frame.px_per_long(w), &[], &[], Process::LATEST);
         assert_eq!(red_in_hole(&spotted), 0, "another spot's area is never a source");
     }
 
@@ -1604,6 +1638,45 @@ mod tests {
         assert!(src.iter().flatten().all(|v| v.is_finite()), "{src:?}");
         heal_patch(&alpha, &tgt, &mut src, 7, 6, 40.0);
         heal_patch(&[], &[], &mut [], 0, 0, 0.0);
+    }
+
+    #[test]
+    fn heal_on_an_older_process_renders_as_it_did() {
+        // grainy shading with a white shape beside the spot, where the old and new Heal differ most
+        let img = Rgb32f::from_fn(200, 200, |x, y| {
+            let v = (0.1 + 0.002 * y as f32) * (1.0 + 0.3 * grain(x, y));
+            if x >= 119 { [0.9; 3] } else { [v, v * 0.8, v * 0.6] }
+        });
+        let frame = Frame::new(200, 200, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Heal,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.1,
+            feather: 50.0,
+            source_offset: Some(Point::new(-0.3, 0.0)),
+            ..Default::default()
+        };
+        let on = |process| {
+            let mut out = img.clone();
+            apply_skipping(&mut out, std::slice::from_ref(&spot), &frame, frame.px_per_long(200), &[], &[], process);
+            out
+        };
+        let old = on(Process::V10);
+        // recorded from the renderer as it was before V11
+        for (x, y, want) in [
+            (90, 100, [0.33492428, 0.2699336, 0.20494288]),
+            (100, 100, [0.48608214, 0.4287808, 0.3714795]),
+            (110, 100, [0.6585499, 0.6365824, 0.61461526]),
+            (100, 88, [0.2886092, 0.2569243, 0.22523947]),
+            (100, 112, [0.36757916, 0.31842336, 0.26926753]),
+            (114, 100, [0.6684674, 0.6337714, 0.59907544]),
+        ] {
+            let got = old.get(x, y);
+            assert!(got.iter().zip(want).all(|(g, w): (&f32, f32)| (g - w).abs() < 1e-4), "({x}, {y}): {got:?}, was {want:?}");
+        }
+        assert_eq!(on(Process::V1).data, old.data, "every earlier process shares the old Heal");
+        let new = on(Process::V11);
+        assert!(old.get(110, 100)[0] - new.get(110, 100)[0] > 0.3, "V11 keeps the white shape out: {:?}", new.get(110, 100));
     }
 
     #[test]
@@ -2211,7 +2284,15 @@ mod tests {
         assert!(spread(&row(&open)) > 0.3, "{:?}", row(&open));
         // the whole frame is a face to keep out: no patch to copy, so the membrane, which has no stripes in it
         let mut avoided = make();
-        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[0.0, 0.0, w as f32, h as f32]]);
+        apply_skipping(
+            &mut avoided,
+            std::slice::from_ref(&spot),
+            &frame,
+            frame.px_per_long(w),
+            &[],
+            &[[0.0, 0.0, w as f32, h as f32]],
+            Process::LATEST,
+        );
         assert!(spread(&row(&avoided)) < 0.25, "{:?}", row(&avoided));
         assert!(avoided.data.iter().flatten().all(|v| v.is_finite()));
     }

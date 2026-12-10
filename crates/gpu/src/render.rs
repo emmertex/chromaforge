@@ -1623,12 +1623,14 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         b.put("BW", &[l.bw as u32]).put("BH", &[l.bh as u32]).put("NPTS", &[l.pts.len() as u32]);
         b.put_f("R", &[l.r]).put_f("INNER", &[l.inner]).put_f("OPACITY", &[l.opacity]);
         b.put_f("OFFX", &[offset.0]).put_f("OFFY", &[offset.1]);
-        b.put("FLAT", &[l.flat as u32]);
+        // Heal as processes V1–V10 render it: the shader adds the blurred difference
+        let blur_heal = l.heal && !spots::heals_from_edge(plan.settings.process.process());
+        b.put("HEAL", &[blur_heal as u32]).put("FLAT", &[l.flat as u32]);
         let p = b.finish();
         let groups = groups2(l.bw, l.bh, [16, 16]);
         cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
-        // Heal: the patch takes the surroundings' tone on the CPU (`spots::heal_patch`, only this box is read back)
-        let sp = if l.heal {
+        // Heal from V11: the patch takes the edge's tone on the CPU (`spots::heal_patch`, only this box is read back)
+        let sp = if l.heal && !blur_heal {
             let alpha: Vec<f32> = cx.read(&al, nb);
             let patch: Vec<f32> = cx.read(&sp, 3 * nb);
             // outside the stroke `df` is target − patch, and Heal reads the target only there
@@ -1640,15 +1642,21 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         } else {
             sp
         };
+        // Heal up to V10: the tone correction is the masked difference's normalized blur
+        let blurred = blur_heal.then(|| {
+            let sigma = spots::surround_sigma(l.r);
+            (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
+        });
         // Even Out: the surroundings' and weights' blur, and the target's own finer one in place of the patch
         let flat = l.flat.then(|| {
             let sigma = spots::surround_sigma(l.r);
             let own = gaussian(cx, &sp, l.bw, l.bh, 3, spots::own_sigma(l.r));
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma), own)
         });
-        let (bd, bm, sp) = match &flat {
-            Some((d, m, o)) => (d, m, o),
-            None => (&df, &wt, &sp),
+        let (bd, bm, sp) = match (&blurred, &flat) {
+            (_, Some((d, m, o))) => (d, m, o),
+            (Some((d, m)), None) => (d, m, &sp),
+            (None, None) => (&df, &wt, &sp),
         };
         cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(sp), Some(bd), Some(bm)], groups);
     }
