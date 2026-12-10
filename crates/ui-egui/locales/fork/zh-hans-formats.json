@@ -263,7 +263,6 @@
   "Version {version}": "版本 {version}",
   "Version {version} is available": "版本 {version} 可用",
   "Version {version} is available.": "版本 {version} 已发布。",
-  "Version {version} is installed": "已安装版本 {version}",
   "Video clips were not rotated ({n}): their frames are shown as they were shot.": "视频片段未旋转（{n} 个）：其画面按拍摄时的方向显示。",
   "Video in {dir}": "视频位于 {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "{n} 张照片未应用暗角校准：没有其相机、镜头和光圈的参考照片",

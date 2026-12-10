@@ -271,7 +271,6 @@
   "Version {version}": "Verze {version}",
   "Version {version} is available": "Je k dispozici verze {version}",
   "Version {version} is available.": "Je k dispozici verze {version}.",
-  "Version {version} is installed": "Je nainstalována verze {version}",
   "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Videoklipy nebyly otočeny ({n}): jejich snímky se zobrazují tak, jak byly natočeny.",
   "Video in {dir}": "Video ve složce {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Kalibrace vinětace nepoužita u {n} fotografií: chybí reference pro jejich fotoaparát, objektiv a clonu",

@@ -263,7 +263,6 @@
   "Version {version}": "Version {version}",
   "Version {version} is available": "Version {version} ist verfügbar",
   "Version {version} is available.": "Version {version} ist verfügbar.",
-  "Version {version} is installed": "Version {version} ist installiert",
   "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Videoclips wurden nicht gedreht ({n}): Ihre Bilder werden so gezeigt, wie sie aufgenommen wurden.",
   "Video in {dir}": "Video in {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Vignettierungs-Kalibrierung bei {n} Fotos nicht angewendet: keine Referenz für Kamera, Objektiv und Blende",

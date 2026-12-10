@@ -1,10 +1,13 @@
-//! The Plug-in Marketplace window (File ▸ Plug-ins ▸ Plug-in Marketplace…): the plug-ins and pixel
-//! filters the marketplace lists, searched and filtered by tier, each with the platforms it
-//! supports and what it may ask for, and Install, Update, Remove and automatic updates.
+//! The Plug-in Manager's Marketplace tab (File ▸ Plug-ins ▸ Plug-in Marketplace…): the plug-ins and
+//! pixel filters the marketplace lists, searched and filtered by tier, each with the platforms it
+//! supports and what it may ask for, and Install, Update and automatic updates. An installed one's
+//! page leads to it on the Installed tab, where it is removed.
 //!
-//! The list is the engine's (`marketplace.list`); the window fetches it again every time it opens,
-//! so it always shows each plug-in's newest release. Everything that waits for the network runs
-//! on a worker with a row in the activity stack; installing runs here, where the session is.
+//! The window is the Plug-in Manager's ([`super::plugins`]): it draws this tab with [`begin`],
+//! [`body_ui`] and [`finish`], and the state here outlives it. The list is the engine's
+//! (`marketplace.list`); it is fetched again the first time the tab shows in each opening of the
+//! window, so it always shows each plug-in's newest release. Everything that waits for the network
+//! runs on a worker with a row in the activity stack; installing runs here, where the session is.
 
 use std::sync::Mutex;
 
@@ -25,21 +28,19 @@ struct SignerAsk {
 
 #[derive(Clone, Debug, Default)]
 struct State {
-    open: bool,
-    /// The list was fetched for this opening of the window.
+    /// The list was fetched for this opening of the Plug-in Manager.
     fetched_open: bool,
     query: String,
     selected: Option<String>,
     message: String,
     ask: Option<SignerAsk>,
-    /// The entry whose Remove is being confirmed.
-    removing: Option<String>,
     /// When the automatic pass last looked at whether it should run.
     auto_looked: Option<std::time::Instant>,
 }
 
-fn key() -> egui::Id {
-    egui::Id::new("plugin-marketplace")
+/// The signer question's window id: under the Plug-in Manager's, as its other questions are.
+fn signer_key() -> egui::Id {
+    egui::Id::new("plugin-manager").with("signer")
 }
 
 #[cfg(not(test))]
@@ -71,11 +72,12 @@ pub(crate) fn ask_signer() {
     set_state(s);
 }
 
-/// Whether the window is open, whether the signer question is up, and the text in the search field.
+/// Whether the Plug-in Manager shows the Marketplace tab, whether the signer question is up, and
+/// the text in the search field.
 #[cfg(test)]
 pub(crate) fn showing() -> (bool, bool, String) {
     let s = state();
-    (s.open, s.ask.is_some(), s.query)
+    (super::plugins::market_showing(), s.ask.is_some(), s.query)
 }
 
 fn live() -> bool {
@@ -102,35 +104,37 @@ fn set_state(s: State) {
     STATE.set(Some(s));
 }
 
-/// Whether the window is open (its signer question only comes up over it): the keyboard is its
+/// Whether the signer question is up (only ever over the Plug-in Manager): the keyboard is its
 /// ([`crate::keyboard::modal_open`]).
 pub(crate) fn modal_open() -> bool {
     #[cfg(not(test))]
-    return STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|s| s.open);
+    return STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|s| s.ask.is_some());
     #[cfg(test)]
-    STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.open))
+    STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.ask.is_some()))
 }
 
 fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
 
-/// UI commands: `plugins.marketplace {open?, query?, id?}` opens / closes the window, optionally
-/// with a search typed and an entry selected; `plugins.marketplaceLink {id?, link}` opens an
-/// entry's `homepage`, `repository` or `changelog`, or (no `id`) the marketplace's own page.
+/// UI commands: `plugins.marketplace {open?, query?, id?}` opens the Plug-in Manager on its
+/// Marketplace tab (or closes it, when it shows that tab), optionally with a search typed and an
+/// entry selected; `plugins.marketplaceLink {id?, link}` opens an entry's `homepage`, `repository`
+/// or `changelog`, or (no `id`) the marketplace's own page.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let ctx = app_ctx(app);
     let mut s = state();
     let r = match id {
         "plugins.marketplace" => {
-            s.open = p.get("open").and_then(Value::as_bool).unwrap_or(!s.open);
+            let open = p.get("open").and_then(Value::as_bool).unwrap_or(!super::plugins::market_showing());
+            super::plugins::show_market(open);
             if let Some(q) = p.get("query").and_then(Value::as_str) {
                 s.query = q.chars().take(200).collect();
             }
             if let Some(id) = p.get("id").and_then(Value::as_str) {
                 s.selected = Some(id.to_string());
             }
-            Ok(json!({"open": s.open, "query": s.query, "selected": s.selected}))
+            Ok(json!({"open": super::plugins::market_showing(), "query": s.query, "selected": s.selected}))
         }
         "plugins.marketplaceLink" => open_link(app, p),
         _ => return None,
@@ -302,13 +306,24 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Done::Downloaded { id, how, download: Ok(d) } => match market::install_downloaded(&mut app.session, &d, &how) {
             Ok(v) if is(&v, "installed") => {
                 let (name, version) = (d.entry.name.as_str(), d.entry.version.as_str());
+                let new = at(&v, "from").is_null();
                 app.toast(
                     ctx,
-                    match at(&v, "from").as_str() {
-                        Some(_) => tr_format!("Updated {name} to version {version}", name = name, version = version),
-                        None => tr_format!("Installed {name} {version}", name = name, version = version),
+                    if new {
+                        tr_format!("Installed {name} {version}", name = name, version = version)
+                    } else {
+                        tr_format!("Updated {name} to version {version}", name = name, version = version)
                     },
                 );
+                // a new plug-in (from Install, or the signer question's Install Anyway) shows on
+                // the Installed tab when the Marketplace tab is showing; an update leaves the tab
+                // as it is
+                if new
+                    && super::plugins::market_showing()
+                    && let Some(Err(e)) = super::plugins::run(app, "plugins.page", &json!({"id": id}))
+                {
+                    s.message = e;
+                }
             }
             Ok(v) => s.ask = Some(SignerAsk { id, name: d.entry.name.clone(), reason: at(&v, "reason").as_str().unwrap_or_default().to_string() }),
             Err(e) => s.message = e.to_string(),
@@ -333,133 +348,160 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 const LIST_W: f32 = 270.0;
-const BODY_H: f32 = 460.0;
+/// The least height of the list and the page as the window is made smaller.
+const MIN_BODY_H: f32 = 200.0;
 const MIN_PAGE_W: f32 = 380.0;
+/// The tab's width when the window opens, and the narrowest its page lets it get.
+pub(crate) const WIDTH: f32 = LIST_W + 580.0;
+pub(crate) const MIN_WIDTH: f32 = LIST_W + MIN_PAGE_W;
+/// Room under the list and the page for the footer (its separator and row), until measured.
+const FOOTER_H: f32 = 40.0;
 
-pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+/// The Marketplace tab for one frame of the Plug-in Manager: its state, the list when the tab
+/// shows, and what was clicked, for [`finish`].
+pub(crate) struct View {
+    s: State,
+    list: Option<Value>,
+    actions: Vec<(&'static str, Value)>,
+}
+
+/// What the Marketplace asks the Plug-in Manager to do once its frame is done.
+pub(crate) enum Then {
+    /// Show this installed plug-in on the Installed tab.
+    OpenInstalled(String),
+}
+
+/// Starts a frame of the open Plug-in Manager: `showing` when the Marketplace tab shows, which
+/// fetches the list the first time in each opening of the window.
+pub(crate) fn begin(showing: bool) -> View {
     let mut s = state();
-    if !s.open {
-        if s.fetched_open || s.ask.is_some() {
-            s.fetched_open = false;
-            s.ask = None;
-            set_state(s);
+    let mut actions = Vec::new();
+    let list = showing.then(|| {
+        if !s.fetched_open {
+            // every opening fetches the list as it is now: nothing is pinned
+            s.fetched_open = true;
+            if live() {
+                actions.push(("market.refresh", Value::Null));
+            }
         }
+        let list = market::listing(&json!({"query": s.query}));
+        let entries = at(&list, "entries").as_array().map(Vec::as_slice).unwrap_or_default();
+        if !entries.iter().any(|e| s.selected.as_deref() == at(e, "id").as_str()) {
+            s.selected = entries.first().and_then(|e| at(e, "id").as_str()).map(str::to_string);
+        }
+        list
+    });
+    View { s, list, actions }
+}
+
+/// Esc on the open Plug-in Manager: answers the signer question (its Cancel) when it is up, and
+/// says so; otherwise the window closes.
+pub(crate) fn esc_answers(v: &mut View) -> bool {
+    v.s.ask.take().is_some()
+}
+
+/// The Plug-in Manager is closed: the next opening fetches again, and no question waits.
+pub(crate) fn closed() {
+    let mut s = state();
+    if s.fetched_open || s.ask.is_some() {
+        s.fetched_open = false;
+        s.ask = None;
+        set_state(s);
+    }
+}
+
+/// The tab's contents, under the Plug-in Manager's header and tab strip: the list and the page
+/// fill the window's height down to the footer.
+pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
+    use crate::button::{Button, Kind};
+    let Some(list) = v.list.as_ref() else { return };
+    let (s, actions) = (&mut v.s, &mut v.actions);
+    if !is(list, "available") {
+        ui.label(tr("This build has no plug-in marketplace. Plug-ins install from files in the Plug-in Manager."));
         return;
     }
-    let mut actions: Vec<(&'static str, Value)> = Vec::new();
-    if !s.fetched_open {
-        // every opening fetches the list as it is now: nothing is pinned
-        s.fetched_open = true;
-        if live() {
-            actions.push(("market.refresh", Value::Null));
-        }
-    }
-    let list = market::listing(&json!({"query": s.query}));
-    let entries: Vec<&Value> = at(&list, "entries").as_array().into_iter().flatten().collect();
-    if !entries.iter().any(|e| s.selected.as_deref() == at(e, "id").as_str()) {
-        s.selected = entries.first().and_then(|e| at(e, "id").as_str()).map(str::to_string);
-        s.removing = None;
-    }
+    let entries: Vec<&Value> = at(list, "entries").as_array().into_iter().flatten().collect();
     let selected = entries.iter().find(|e| s.selected.as_deref() == at(e, "id").as_str()).copied();
     let busy = running();
-    // Esc answers the signer question first (its Cancel), and closes the window only with none up
-    let mut open = true;
-    if crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx) {
-        open = s.ask.take().is_some();
-    }
-    let mut closed = false;
-    let shown = egui::Window::new(tr("Plug-in Marketplace"))
-        .id(key())
-        .title_bar(false)
-        .frame(crate::dialog_frame::card_frame(ctx))
-        .collapsible(false)
-        .default_width(LIST_W + 580.0)
-        .min_width(LIST_W + MIN_PAGE_W)
-        .show(ctx, |ui| {
-            use crate::button::{Button, Kind};
-            if crate::dialog_frame::card_header(ui, tr("Plug-in Marketplace"), Some("plugin-marketplace:close")) {
-                closed = true;
+    ui.horizontal(|ui| {
+        let field = crate::text_field::TextField::singleline("marketplaceSearch", &mut s.query).hint(tr("Search plug-ins")).width(LIST_W - 8.0);
+        field.show(ui);
+        let updates = at(list, "updates").as_u64().unwrap_or(0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if Button::new("Refresh").busy(busy).enabled(!busy).widget("button:marketplaceRefresh").show(ui).clicked() {
+                actions.push(("market.refresh", Value::Null));
             }
-            if !is(&list, "available") {
-                ui.label(tr("This build has no plug-in marketplace. Plug-ins install from files in the Plug-in Manager."));
-                return;
+            if updates > 0 && Button::new("Update All").kind(Kind::Primary).enabled(!busy).widget("button:marketplaceUpdateAll").show(ui).clicked() {
+                actions.push(("market.updateAll", Value::Null));
             }
-            ui.horizontal(|ui| {
-                let field = crate::text_field::TextField::singleline("marketplaceSearch", &mut s.query).hint(tr("Search plug-ins")).width(LIST_W - 8.0);
-                field.show(ui);
-                let updates = at(&list, "updates").as_u64().unwrap_or(0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::new("Refresh").busy(busy).enabled(!busy).widget("button:marketplaceRefresh").show(ui).clicked() {
-                        actions.push(("market.refresh", Value::Null));
-                    }
-                    if updates > 0 && Button::new("Update All").kind(Kind::Primary).enabled(!busy).widget("button:marketplaceUpdateAll").show(ui).clicked() {
-                        actions.push(("market.updateAll", Value::Null));
-                    }
-                });
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mut community = at(&list, "community").as_bool().unwrap_or(false);
-                let c = ui.checkbox(&mut community, tr("Show community plug-ins (higher risk)"));
-                crate::widgets::register(ui.ctx(), "marketplaceCommunity", c.rect);
-                if c.changed() {
-                    actions.push(("marketplace.setCommunity", json!({"on": community})));
-                }
-                ui.add_space(12.0);
-                let mut auto = at(&list, "autoUpdate").as_bool().unwrap_or(false);
-                let a = ui.checkbox(&mut auto, tr("Update installed plug-ins automatically"));
-                crate::widgets::register(ui.ctx(), "marketplaceAutoUpdate", a.rect);
-                if a.changed() {
-                    actions.push(("marketplace.setAutoUpdate", json!({"on": auto})));
-                }
-            });
-            if is(&list, "community") {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    tr("Community plug-ins passed automatic checks only: nobody has reviewed what they do. Install one only if you trust its author."),
-                );
-            }
-            if !s.message.is_empty() {
-                ui.colored_label(ui.visuals().warn_fg_color, &s.message);
-            }
-            if let Some(err) = at(&list, "error").as_str() {
-                ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Couldn't fetch the marketplace: {error}", error = err));
-            }
-            ui.separator();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(egui::vec2(LIST_W, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_min_size(egui::vec2(LIST_W, BODY_H));
-                    egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
-                        list_ui(ui, &list, &entries, s.selected.as_deref(), busy, &mut actions);
-                    });
-                });
-                let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, BODY_H), egui::Sense::hover());
-                ui.painter().vline(line.center().x, line.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
-                let w = ui.available_width();
-                ui.allocate_ui_with_layout(egui::vec2(w, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_min_height(BODY_H);
-                    ui.set_max_width(w);
-                    if let Some(e) = selected {
-                        egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
-                            page_ui(ui, e, at(&list, "platform").as_str().unwrap_or(""), busy, &mut s.removing, &mut actions);
-                        });
-                    }
-                });
-            });
-            ui.separator();
-            footer_ui(ui, &list, &mut actions);
         });
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
-    if let Some(w) = &shown {
-        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    });
+    ui.horizontal_wrapped(|ui| {
+        let mut community = at(list, "community").as_bool().unwrap_or(false);
+        let c = ui.checkbox(&mut community, tr("Show community plug-ins (higher risk)"));
+        crate::widgets::register(ui.ctx(), "marketplaceCommunity", c.rect);
+        if c.changed() {
+            actions.push(("marketplace.setCommunity", json!({"on": community})));
+        }
+        ui.add_space(12.0);
+        let mut auto = at(list, "autoUpdate").as_bool().unwrap_or(false);
+        let a = ui.checkbox(&mut auto, tr("Update installed plug-ins automatically"));
+        crate::widgets::register(ui.ctx(), "marketplaceAutoUpdate", a.rect);
+        if a.changed() {
+            actions.push(("marketplace.setAutoUpdate", json!({"on": auto})));
+        }
+    });
+    if is(list, "community") {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            tr("Community plug-ins passed automatic checks only: nobody has reviewed what they do. Install one only if you trust its author."),
+        );
     }
-    s.open = open && !closed;
-    signer_ask_ui(ctx, &mut s, &mut actions);
-    for (id, p) in actions {
+    if !s.message.is_empty() {
+        ui.colored_label(ui.visuals().warn_fg_color, &s.message);
+    }
+    if let Some(err) = at(list, "error").as_str() {
+        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Couldn't fetch the marketplace: {error}", error = err));
+    }
+    ui.separator();
+    // the list and the page take the height the window has, down to the footer
+    let body_h = super::plugins::body_height(ui, "marketplace", FOOTER_H, MIN_BODY_H);
+    let body = ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_size(egui::vec2(LIST_W, body_h));
+            egui::ScrollArea::vertical().id_salt("marketplace-list").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                list_ui(ui, list, &entries, s.selected.as_deref(), busy, actions);
+            });
+        });
+        let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, body_h), egui::Sense::hover());
+        ui.painter().vline(line.center().x, line.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(egui::vec2(w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_height(body_h);
+            ui.set_max_width(w);
+            if let Some(e) = selected {
+                egui::ScrollArea::vertical().id_salt("marketplace-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                    page_ui(ui, e, at(list, "platform").as_str().unwrap_or(""), busy, actions);
+                });
+            }
+        });
+    });
+    ui.separator();
+    footer_ui(ui, list, actions);
+    super::plugins::measure_under(ui, "marketplace", body.response.rect.bottom());
+}
+
+/// Ends the frame: the signer question over the window, then what was clicked. Returns what the
+/// Plug-in Manager is to do next (it applies that to its own state, which it holds this frame).
+pub(crate) fn finish(app: &mut LccApp, ctx: &egui::Context, v: View) -> Option<Then> {
+    let View { mut s, actions: mut queued, .. } = v;
+    signer_ask_ui(ctx, &mut s, &mut queued);
+    let mut then = None;
+    for (id, p) in queued {
         s.message.clear();
         let r: Result<(), String> = match id {
             "market.select" => {
                 s.selected = at(&p, "id").as_str().map(str::to_string);
-                s.removing = None;
                 Ok(())
             }
             "market.refresh" => start_refresh(app, ctx),
@@ -472,13 +514,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             "market.updateAll" => {
                 start(app, ctx, "Downloading plug-in updates", || Done::Updates { auto: false, downloads: market::download_updates(false) })
             }
-            "market.askRemove" => {
-                s.removing = at(&p, "id").as_str().map(str::to_string);
+            "market.openInstalled" => {
+                then = at(&p, "id").as_str().map(|id| Then::OpenInstalled(id.to_string()));
                 Ok(())
             }
-            "market.manager" => crate::panels::plugins::run(app, "plugins.page", &json!({"id": at(&p, "id")})).unwrap_or(Ok(Value::Null)).map(|_| ()),
-            // a UI command: the engine doesn't know it, so it goes to the plug-in window's handler
-            "plugins.manager" => crate::panels::plugins::run(app, id, &p).unwrap_or(Ok(Value::Null)).map(|_| ()),
             "market.link" => open_link(app, &p).map(|_| ()),
             _ => app.session.execute(id, &p).map(|_| ()).map_err(|e| e.to_string()),
         };
@@ -487,6 +526,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     set_state(s);
+    then
 }
 
 fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option<&str>, busy: bool, actions: &mut Vec<(&'static str, Value)>) {
@@ -637,7 +677,7 @@ fn asks(e: &Value) -> Vec<String> {
 }
 
 /// The selected entry's page.
-fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, removing: &mut Option<String>, actions: &mut Vec<(&'static str, Value)>) {
+fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::{Button, Kind};
     let t = crate::theme::Tokens::get(ui.ctx());
     let text = |key: &str| e[key].as_str().unwrap_or("");
@@ -708,14 +748,9 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, removing: &
             }
             (Some(_), false) => {}
         }
-        if let Some(have) = installed {
-            if Button::new("Remove").enabled(!busy).widget(format!("button:marketplaceRemove:{id}")).show(ui).clicked() {
-                actions.push(("market.askRemove", json!({"id": id})));
-            }
-            if Button::new("Open in Plug-in Manager").widget(format!("button:marketplaceManage:{id}")).show(ui).clicked() {
-                actions.push(("market.manager", json!({"id": id})));
-            }
-            ui.weak(tr_format!("Version {version} is installed", version = have));
+        // its version, Remove and the rest are on its page on the Installed tab
+        if installed.is_some() && Button::new("Open installed plug-in").widget(format!("button:marketplaceOpenInstalled:{id}")).show(ui).clicked() {
+            actions.push(("market.openInstalled", json!({"id": id})));
         }
     });
     if installed.is_some() {
@@ -724,30 +759,6 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, removing: &
         crate::widgets::register(ui.ctx(), format!("marketplaceAuto:{id}"), r.rect);
         if r.changed() {
             actions.push(("marketplace.setAutoUpdate", json!({"id": id, "on": auto})));
-        }
-    }
-    if removing.as_deref() == Some(id) {
-        let mut done = false;
-        egui::Frame::NONE.fill(t.inset).stroke(egui::Stroke::new(1.0, t.caution.gamma_multiply(0.7))).corner_radius(4.0).inner_margin(8).show(
-            ui,
-            |ui| {
-                ui.label(tr_format!("Remove {name}?", name = name));
-                if !filter {
-                    ui.weak(tr("Its data and settings are removed too. To keep them, remove it in the Plug-in Manager."));
-                }
-                ui.horizontal(|ui| {
-                    if Button::new("Remove").kind(Kind::Primary).widget(format!("button:marketplaceRemoveConfirm:{id}")).show(ui).clicked() {
-                        actions.push(("plugin.uninstall", json!({"id": id})));
-                        done = true;
-                    }
-                    if Button::new("Cancel").widget(format!("button:marketplaceRemoveCancel:{id}")).show(ui).clicked() {
-                        done = true;
-                    }
-                });
-            },
-        );
-        if done {
-            *removing = None;
         }
     }
     ui.add_space(8.0);
@@ -836,10 +847,7 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, removing: &
 
 fn footer_ui(ui: &mut egui::Ui, list: &Value, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::Button;
-    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if Button::new("Plug-in Manager…").small().widget("button:marketplaceOpenManager").show(ui).clicked() {
-            actions.push(("plugins.manager", json!({"open": true})));
-        }
+    let row = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if at(list, "source").is_string() && Button::new("Marketplace Website").small().widget("button:marketplaceWebsite").show(ui).clicked() {
             actions.push(("market.link", json!({})));
         }
@@ -851,6 +859,7 @@ fn footer_ui(ui: &mut egui::Ui, list: &Value, actions: &mut Vec<(&'static str, V
             ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
         });
     });
+    crate::widgets::register(ui.ctx(), "pluginsFooter", row.response.rect);
 }
 
 /// The question a file not signed by the key pinned for the installed plug-in asks: why, then
@@ -861,7 +870,7 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
     let Some(ask) = s.ask.clone() else { return };
     let mut keep = true;
     let shown = egui::Window::new(tr("A different signer"))
-        .id(key().with("signer"))
+        .id(signer_key())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
@@ -882,7 +891,7 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
                 }
             });
         });
-    // drawn over the Marketplace, so its layer wins over the Marketplace's
+    // drawn over the Plug-in Manager, so its layer wins over the manager's
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
