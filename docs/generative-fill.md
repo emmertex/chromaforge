@@ -35,21 +35,26 @@ that cover it; the mask itself is removed (undo brings it back).
 
 ## Content-Aware (Fill)
 
-`crates/inpaint` runs an inpainting network on this computer. There is no ONNX Runtime or other C++ library: a
-small pure-Rust interpreter (`crates/inpaint/src/nn`) reads the model's ONNX file and runs it on the CPU's threads
-(matrix products through candle's `gemm`). It checks every size in the file, and a damaged file is an error, never a
-crash. Both networks reproduce ONNX Runtime's pixels on the test picture (`cargo test -p lcc-inpaint`, with
+`crates/inpaint` runs an inpainting network on this computer. A small pure-Rust interpreter
+(`crates/inpaint/src/nn`) reads the model's ONNX file and runs it on the CPU's threads (matrix products through
+candle's `gemm`). It checks every size in the file, and a damaged file is an error, never a crash. LaMa, the heavier
+network, runs on [ONNX Runtime](onnxruntime.md) when the build and the computer have it, and in the interpreter
+otherwise. Both give ONNX Runtime's pixels on the test picture (`cargo test -p lcc-inpaint`, with
 `LCC_TEST_MIGAN_ONNX` and `LCC_TEST_LAMA_ONNX` naming the files).
 
 | Network | Licence | Size | Speed (a 512 window, CPU) | Use |
 |---|---|---|---|---|
-| **MI-GAN** (Picsart AI Research) | MIT (code and weights) | 28 MB | 2-3 s | the default; fetched the first time Content-Aware is used |
-| **LaMa** (big-lama) | Apache-2.0 | 208 MB | 30 s or more | optional: Settings > AI Models > "Content-Aware fill uses"; downloaded there like the other models |
+| **MI-GAN** (Picsart AI Research) | MIT (code and weights) | 28 MB | about 2 s | the default; fetched the first time Content-Aware is used |
+| **LaMa** (big-lama) | Apache-2.0 | 208 MB | about 2 s on ONNX Runtime, about 25 s without | optional: Settings > AI Models > "Content-Aware fill uses"; downloaded there like the other models |
 
 Until MI-GAN has arrived (an activity row shows the download) a spot is filled smoothly from its surroundings, so
 nothing waits. If LaMa is chosen but not downloaded, MI-GAN is used. Both networks were trained on Places2, a research
 dataset: check its terms before a release.
 
+- **One run for one fix.** The renders of a photo (the loupe, its 100 % view at each size it takes, drafts) ask for
+  the same fill with differences too small to see, so a run is kept and answers every later render that shows the
+  network all but the same picture and hole. A zoomed view is drawn in pieces, and each piece holds the whole window the network sees, so the
+  pieces fill a spot alike.
 - **Native size.** The network sees a square window of the photo around the spot: at least 512 photo pixels (the
   texture stays native) and at least three times the hole's longer side (a hole takes at most a third of what the
   network sees; MI-GAN returns black for the middle of a hole that fills more than half of its window), shrunk to the

@@ -1,5 +1,6 @@
 //! `cargo run --release -p lcc-inpaint --example ca_check -- <migan|lama> <model.onnx>`: runs the model on a synthetic
-//! 512 × 512 picture and prints a few pixels and the time (compared with ONNX Runtime's answer in the notes).
+//! 512 × 512 picture and prints a few pixels and the time (compared with ONNX Runtime's answer in the notes). With
+//! `--features lcc-onnxrt/ort` and `CHROMAFORGE_ONNXRUNTIME` naming the library, LaMa runs on ONNX Runtime.
 use std::path::Path;
 
 use lcc_inpaint::ai::{Kind, Runner, SIZE};
@@ -10,10 +11,13 @@ fn main() {
         eprintln!("usage: ca_check <migan|lama> <model.onnx>");
         return;
     };
+    let t = std::time::Instant::now();
     let runner = match Runner::load(kind, Path::new(path)) {
         Ok(r) => r,
         Err(e) => return eprintln!("load: {e}"),
     };
+    let on = if runner.on_onnx_runtime() { "ONNX Runtime" } else { "the built-in runner" };
+    eprintln!("loaded on {on} in {} ms", t.elapsed().as_millis());
     let mut rgb = vec![[0.0f32; 3]; SIZE * SIZE];
     let mut hole = vec![false; SIZE * SIZE];
     for y in 0..SIZE {

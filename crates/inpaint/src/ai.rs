@@ -1,5 +1,6 @@
 //! Content-Aware fill by a local neural network: MI-GAN (MIT, shipped as the default) or LaMa (Apache-2.0, an optional
-//! download), run by the small pure-Rust ONNX runner in [`crate::nn`].
+//! download), run by the small pure-Rust ONNX runner in [`crate::nn`]. LaMa runs on ONNX Runtime ([`lcc_onnxrt`]) when
+//! the build and the machine have it, many times faster; the built-in runner takes over when they do not.
 //!
 //! Both networks work at 512 × 512. A fill takes a square window of the photo around the hole (at least 512
 //! photo pixels on a side, so the texture it sees is the photo's own; larger when the hole needs more room, shrunk
@@ -10,7 +11,8 @@
 //! The engine tells this module where the model files are ([`set_model_file`]) and which one is chosen ([`set_choice`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::nn::{Model, Value};
 
@@ -47,17 +49,104 @@ impl Kind {
 #[derive(Debug)]
 pub struct Runner {
     pub kind: Kind,
-    model: Model,
+    path: PathBuf,
+    /// ONNX Runtime's session for this network, when it can run it ([`runtime_session`]).
+    runtime: Option<lcc_onnxrt::Session>,
+    /// The built-in runner: read at load when there is no `runtime`, else only if that ever fails.
+    builtin: OnceLock<Result<Model, crate::nn::Error>>,
+    /// Tells this load from every other, for [`PAST_RUNS`].
+    serial: usize,
+}
+
+/// Whether these are an inpainting network's inputs.
+fn takes_image_and_mask(inputs: &[String]) -> bool {
+    inputs.len() == 2 && ["image", "mask"].iter().all(|w| inputs.iter().any(|n| n == w))
+}
+
+fn load_builtin(path: &Path) -> Result<Model, crate::nn::Error> {
+    let model = Model::load(path)?;
+    if !takes_image_and_mask(model.inputs()) {
+        return Err(crate::nn::Error("this is not an inpainting model (it has no image and mask inputs)".into()));
+    }
+    Ok(model)
+}
+
+/// LaMa in ONNX Runtime, on its CPU kernels. `None` when this build or machine has no ONNX Runtime, or it will not
+/// take the file. MI-GAN stays on the built-in runner: it takes bytes, which [`lcc_onnxrt`] has no tensors for.
+fn runtime_session(kind: Kind, path: &Path) -> Option<lcc_onnxrt::Session> {
+    // (asked first: `load` reads the whole file before it looks for the library)
+    if kind != Kind::Lama || lcc_onnxrt::runtime().is_err() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    // the shape fixes the batch size at 1: left open, ONNX Runtime spends most of a minute planning LaMa's memory
+    match lcc_onnxrt::Session::load_for_shape(path, lcc_onnxrt::Want::Cpu { threads: 0 }, &[1, 3, SIZE, SIZE]) {
+        Ok(s) if takes_image_and_mask(s.inputs()) && s.outputs().len() == 1 => {
+            log::info!("Content-Aware: {} loaded in {} in {:.1} s", kind.key(), s.describe(), started.elapsed().as_secs_f32());
+            Some(s)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("ONNX Runtime cannot load the {} model ({e}); the built-in runner takes it", kind.key());
+            None
+        }
+    }
 }
 
 impl Runner {
     pub fn load(kind: Kind, path: &Path) -> Result<Self, crate::nn::Error> {
-        let model = Model::load(path)?;
-        let want = ["image", "mask"];
-        if model.inputs().len() != 2 || !want.iter().all(|w| model.inputs().iter().any(|n| n == w)) {
-            return Err(crate::nn::Error("this is not an inpainting model (it has no image and mask inputs)".into()));
+        let runner = Self { kind, path: path.to_path_buf(), runtime: runtime_session(kind, path), builtin: OnceLock::new(), serial: next_serial() };
+        if runner.runtime.is_none() {
+            runner.builtin()?;
         }
-        Ok(Self { kind, model })
+        Ok(runner)
+    }
+
+    fn builtin(&self) -> Result<&Model, crate::nn::Error> {
+        self.builtin.get_or_init(|| load_builtin(&self.path)).as_ref().map_err(Clone::clone)
+    }
+
+    /// Whether fills run on ONNX Runtime (else on the built-in runner).
+    pub fn on_onnx_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    /// The network's answer for planar `image` (3 × 512 × 512) and `mask` (512 × 512), from ONNX Runtime when it is
+    /// there and the built-in runner when it is not, or fails.
+    fn infer(&self, image: Vec<f32>, mask: Vec<f32>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Vec<f32>, crate::nn::Error> {
+        if stop() {
+            return Err(crate::nn::Error("cancelled".into()));
+        }
+        let started = std::time::Instant::now();
+        let ran = |on: String| log::info!("Content-Aware: {} ran in {:.1} s on {on}", self.kind.key(), started.elapsed().as_secs_f32());
+        if let Some(session) = &self.runtime {
+            let inputs: Result<Vec<_>, _> = session
+                .inputs()
+                .iter()
+                .map(|name| match name.as_str() {
+                    "image" => lcc_onnxrt::Tensor::new(vec![1, 3, SIZE, SIZE], image.clone()),
+                    _ => lcc_onnxrt::Tensor::new(vec![1, 1, SIZE, SIZE], mask.clone()),
+                })
+                .collect();
+            match inputs.and_then(|i| session.run(&i)) {
+                Ok(out) => match out.into_iter().next() {
+                    Some(t) if t.shape == [1, 3, SIZE, SIZE] => {
+                        ran(session.describe());
+                        return Ok(t.data);
+                    }
+                    other => log::warn!("ONNX Runtime made a picture of shape {:?}; using the built-in runner", other.map(|t| t.shape)),
+                },
+                Err(e) => log::warn!("ONNX Runtime could not run the {} model ({e}); using the built-in runner", self.kind.key()),
+            }
+        }
+        let feeds = vec![("image", Value::f(vec![1, 3, SIZE, SIZE], image)?), ("mask", Value::f(vec![1, 1, SIZE, SIZE], mask)?)];
+        let out = self.builtin()?.run(feeds, stop)?;
+        ran("the built-in runner".to_string());
+        let first = out.into_iter().next().ok_or_else(|| crate::nn::Error("the network made no picture".into()))?;
+        if first.shape != [1, 3, SIZE, SIZE] {
+            return Err(crate::nn::Error(format!("the network made a picture of shape {:?}", first.shape)));
+        }
+        first.into_f()
     }
 
     /// Fill the `hole` of a 512 × 512 picture. `rgb` and the result are display-referred (0 to 1), interleaved.
@@ -67,7 +156,6 @@ impl Runner {
             return Err(crate::nn::Error("the network takes 512 × 512".into()));
         }
         let plane = |c: usize, scale: f32| -> Vec<f32> { rgb.iter().map(|p| p[c] * scale).collect() };
-        let shape = vec![1, 3, SIZE, SIZE];
         let (image, mask) = match self.kind {
             // uint8 image, uint8 mask where 255 is the known part
             Kind::MiGan => {
@@ -87,14 +175,11 @@ impl Runner {
                 (img, hole.iter().map(|&h| if h { 1.0 } else { 0.0 }).collect::<Vec<f32>>())
             }
         };
-        let feeds = vec![("image", Value::f(shape, image)?), ("mask", Value::f(vec![1, 1, SIZE, SIZE], mask)?)];
-        let _one_at_a_time = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = self.model.run(feeds, stop)?;
-        let first = out.into_iter().next().ok_or_else(|| crate::nn::Error("the network made no picture".into()))?;
-        if first.shape != [1, 3, SIZE, SIZE] {
-            return Err(crate::nn::Error(format!("the network made a picture of shape {:?}", first.shape)));
+        let _one_at_a_time = turn(&RUNNING);
+        let v = self.infer(image, mask, stop)?;
+        if v.len() != 3 * n {
+            return Err(crate::nn::Error("the network made a picture of the wrong size".into()));
         }
-        let v = first.into_f()?;
         let scale = match self.kind {
             Kind::MiGan | Kind::Lama => 1.0 / 255.0,
         };
@@ -104,6 +189,103 @@ impl Runner {
 
 /// Only one network runs at a time: each already uses every core.
 static RUNNING: Mutex<()> = Mutex::new(());
+
+/// A turn at `lock`, which is held while a network runs. A rayon worker does not wait for one: the network running now
+/// may need that very worker to finish.
+fn turn(lock: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
+    if rayon::current_thread_index().is_some() {
+        return None;
+    }
+    Some(lock.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn next_serial() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+// ---------- one run for the same picture ----------
+
+/// The blocks a [`Sight`] is averaged over, along each side.
+const BLOCKS: usize = SIZE / 8;
+
+/// What a run saw, coarsely: the picture averaged over 8 × 8 pixel blocks, and how much of each block the hole covers.
+struct Sight {
+    colour: Vec<[f32; 3]>,
+    hole: Vec<f32>,
+}
+
+impl Sight {
+    /// Of a `SIZE × SIZE` picture and hole.
+    fn of(rgb: &[[f32; 3]], hole: &[bool]) -> Self {
+        let mut colour = vec![[0.0f32; 3]; BLOCKS * BLOCKS];
+        let mut covered = vec![0.0f32; BLOCKS * BLOCKS];
+        for (i, (p, h)) in rgb.iter().zip(hole).enumerate().take(SIZE * SIZE) {
+            let block = (i / SIZE / 8) * BLOCKS + (i % SIZE) / 8;
+            if let (Some(c), Some(n)) = (colour.get_mut(block), covered.get_mut(block)) {
+                for (sum, v) in c.iter_mut().zip(p) {
+                    *sum += v / 64.0;
+                }
+                *n += if *h { 1.0 / 64.0 } else { 0.0 };
+            }
+        }
+        Self { colour, hole: covered }
+    }
+
+    /// Whether the two differ too little to tell their fills apart: the same hole, and a picture within 2 levels of
+    /// 255 on average and 24 in any block (resampling noise, or a window cut a pixel to one side; an edit that shows
+    /// is more).
+    fn matches(&self, other: &Self) -> bool {
+        if self.hole.iter().zip(&other.hole).any(|(a, b)| (a - b).abs() > 0.15) {
+            return false;
+        }
+        let (mut total, mut worst) = (0.0f32, 0.0f32);
+        for (a, b) in self.colour.iter().zip(&other.colour) {
+            for (a, b) in a.iter().zip(b) {
+                let d = (a - b).abs();
+                total += d;
+                worst = worst.max(d);
+            }
+        }
+        total / (3 * BLOCKS * BLOCKS) as f32 <= 2.0 / 255.0 && worst <= 24.0 / 255.0
+    }
+}
+
+/// A run already made: which load of a network, what it saw and what it answered.
+struct PastRun {
+    serial: usize,
+    sight: Sight,
+    out: Arc<Vec<[f32; 3]>>,
+}
+
+/// The last few runs (3 MB each), newest last.
+static PAST_RUNS: Mutex<Vec<PastRun>> = Mutex::new(Vec::new());
+const KEPT_RUNS: usize = 12;
+
+impl Runner {
+    /// [`Runner::run`], unless this network has just been shown all but the same picture and hole. The renders of one
+    /// photo (the loupe at 100 % at each size it takes, its drafts) cut the same window out with differences too small
+    /// to see, and one run serves them all.
+    fn run_or_recall(&self, rgb: &[[f32; 3]], hole: &[bool], stop: &(dyn Fn() -> bool + Sync)) -> Option<Arc<Vec<[f32; 3]>>> {
+        static ASKING: Mutex<()> = Mutex::new(());
+        let sight = Sight::of(rgb, hole);
+        let past = || PAST_RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+        let recall = || past().iter().find(|r| r.serial == self.serial && r.sight.matches(&sight)).map(|r| r.out.clone());
+        // renders that ask while a run is being made wait their turn, then find its answer
+        let _turn = turn(&ASKING);
+        if let Some(out) = recall() {
+            return Some(out);
+        }
+        let out = Arc::new(self.run(rgb, hole, stop).ok()?);
+        let mut kept = past();
+        if kept.len() >= KEPT_RUNS {
+            kept.remove(0);
+        }
+        kept.push(PastRun { serial: self.serial, sight, out: out.clone() });
+        drop(kept);
+        Some(out)
+    }
+}
 
 // ---------- which model is used ----------
 
@@ -178,12 +360,24 @@ fn failed(kind: Kind) -> bool {
     FAILED.lock().unwrap_or_else(PoisonError::into_inner).contains(&kind)
 }
 
+/// Held while a model is read: the renders of a photo ask for it at once, and one load serves them all.
+static LOADING: Mutex<()> = Mutex::new(());
+
 /// The loaded runner for the model in use, loading it on first use.
 pub fn active() -> Option<Arc<Runner>> {
     let kind = active_kind()?;
     let path = file_for(&state(), kind)?;
-    if let Some((_, _, r)) = state().loaded.iter().find(|(k, p, _)| *k == kind && *p == path) {
-        return Some(r.clone());
+    let loaded = || state().loaded.iter().find(|(k, p, _)| *k == kind && *p == path).map(|(_, _, r)| r.clone());
+    if let Some(r) = loaded() {
+        return Some(r);
+    }
+    let _loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+    // (another thread may have loaded it, or found it unreadable, while this one waited)
+    if let Some(r) = loaded() {
+        return Some(r);
+    }
+    if failed(kind) {
+        return None;
     }
     match Runner::load(kind, &path) {
         Ok(r) => {
@@ -370,7 +564,8 @@ pub fn fill_box(
     let hole512: Vec<bool> = m512.iter().map(|m| m[0] > 0.0).collect();
     let grow = 3usize;
     let hole512 = crate::mask::dilate(SIZE, SIZE, &hole512, grow);
-    let out = runner.run(&enc, &hole512, stop).ok()?;
+    log::info!("Content-Aware: {} on a {side} px window of a {w} × {h} picture", runner.kind.key());
+    let out = runner.run_or_recall(&enc, &hole512, stop)?;
     let lin: Vec<[f32; 3]> = out.iter().map(|p| p.map(|c| decode(c) * peak)).collect();
     // back to the window's resolution; only the hole's pixels are taken
     let back = resample(&lin, SIZE, (0, 0, SIZE, SIZE), side, side);
@@ -525,6 +720,34 @@ mod tests {
         let ramp: Vec<[f32; 1]> = (0..8).map(|i| [i as f32]).collect();
         let half = resample(&ramp, 8, (0, 0, 8, 1), 4, 1);
         assert_eq!(half, vec![[0.5], [2.5], [4.5], [6.5]]);
+    }
+
+    #[test]
+    fn a_run_serves_pictures_that_look_the_same_and_no_others() {
+        let (rgb, hole) = test_picture();
+        let seen = Sight::of(&rgb, &hole);
+        // resampling noise
+        let noisy: Vec<[f32; 3]> = rgb.iter().enumerate().map(|(i, p)| p.map(|c| c + if i % 2 == 0 { 0.003 } else { -0.003 })).collect();
+        assert!(seen.matches(&Sight::of(&noisy, &hole)));
+        // a brighter picture
+        let brighter: Vec<[f32; 3]> = rgb.iter().map(|p| p.map(|c| c + 0.02)).collect();
+        assert!(!seen.matches(&Sight::of(&brighter, &hole)));
+        // something else changed in one small part of it
+        let mut patched = rgb.clone();
+        for y in 40..72 {
+            for x in 40..72 {
+                patched[y * SIZE + x] = [1.0, 0.0, 1.0];
+            }
+        }
+        assert!(!seen.matches(&Sight::of(&patched, &hole)));
+        // another hole
+        let mut wider = hole.clone();
+        for y in 400..440 {
+            for x in 400..440 {
+                wider[y * SIZE + x] = true;
+            }
+        }
+        assert!(!seen.matches(&Sight::of(&rgb, &wider)));
     }
 
     #[test]

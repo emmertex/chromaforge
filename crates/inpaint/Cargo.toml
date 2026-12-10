@@ -14,6 +14,8 @@ workspace = true
 rayon = { workspace = true }
 # matrix products (gemm, threaded and SIMD) for the networks
 candle-core = { workspace = true }
+# LaMa on ONNX Runtime when the build (feature `onnxruntime`) and the machine have it
+lcc-onnxrt = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]

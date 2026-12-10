@@ -233,8 +233,9 @@ pub fn window_for_reads_with(
 /// source box is the target box moved by the source offset [`layout`] gives (a spot that rebuilds or evens out its own
 /// pixels has offset zero, so reads nothing outside its box); a spot that picks its own source reads every
 /// candidate ([`source_reach`] radii out, taking in the patch around each) and the rings [`score`] compares
-/// around the first point ([`score_radii`] out from each candidate). `None` for a spot that works on no pixel, or
-/// whose source offset is not a number.
+/// around the first point ([`score_radii`] out from each candidate). A Content-Aware fill also reads the window of the
+/// photo its network sees ([`network_view`]). `None` for a spot that works on no pixel, or whose source offset is not a
+/// number.
 pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<(Rect, Rect)> {
     let l = layout(spot, frame, w, h, ppl)?;
     let target = Rect::new(l.bx as f64, l.by as f64, (l.bx + l.bw) as f64, (l.by + l.bh) as f64).inflate(1.0, 1.0);
@@ -248,8 +249,32 @@ pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> O
             target.inflate(search, search).union(&Rect::from_center(first, 2.0 * scored, 2.0 * scored))
         }
     };
+    // (Generate draws a stored patch, not a network fill)
+    let source = match network_view(&l, w, h) {
+        Some(seen) if l.fill && spot.mode != SpotMode::Generate => source.union(&seen),
+        _ => source,
+    };
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
     (finite(&target) && finite(&source)).then_some((target, source))
+}
+
+/// The part of a `w × h` output a network sees to fill the spot laid out as `l`, with a few pixels to spare. A zoomed
+/// view is drawn in pieces: each that holds this shows the network the same surroundings, so they fill the spot alike
+/// (and one run of it serves them all).
+fn network_view(l: &SpotLayout, w: usize, h: usize) -> Option<Rect> {
+    // the stroke's pixels, and the one more [`fill_box`] takes
+    let reach = l.reach + 1.5;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in &l.pts {
+        x0 = x0.min(p.0 - reach);
+        y0 = y0.min(p.1 - reach);
+        x1 = x1.max(p.0 + reach);
+        y1 = y1.max(p.1 + reach);
+    }
+    let low = |v: f32| v.max(0.0).floor() as usize;
+    let high = |v: f32, edge: usize| (v.max(0.0).ceil() as usize).min(edge);
+    let (x, y, side) = model::view(w, h, (low(x0), low(y0), high(x1, w), high(y1, h)))?;
+    Some(Rect::new(x as f64, y as f64, x.saturating_add(side) as f64, y.saturating_add(side) as f64).inflate(4.0, 4.0))
 }
 
 /// What an Auto Mask dab reaches beyond its own radius, in radii: the surroundings the stroke weighs each dab against
@@ -597,6 +622,11 @@ mod model {
         lcc_inpaint::ai::fill_box(&runner, &img.data, (img.width, img.height), rect, hole, &|| false)
     }
 
+    /// The square `(x, y, side)` of a `w × h` picture a network sees around a hole bounded by `[x0, x1) × [y0, y1)`.
+    pub fn view(w: usize, h: usize, hole: (usize, usize, usize, usize)) -> Option<(usize, usize, usize)> {
+        lcc_inpaint::ai::choose_window(w, h, hole).map(|v| (v.x0, v.y0, v.side))
+    }
+
     /// What a network fill depends on besides the box's pixels (see [`lcc_inpaint::ai::context_key`]).
     pub fn context(img: &Rgb32f, rect: (usize, usize, usize, usize), hole: &[bool]) -> u128 {
         lcc_inpaint::ai::context_key(&img.data, (img.width, img.height), rect, hole)
@@ -613,6 +643,10 @@ mod model {
     use lcc_raster::Rgb32f;
 
     pub fn fill(_: &Rgb32f, _: (usize, usize, usize, usize), _: &[bool]) -> Option<Vec<[f32; 3]>> {
+        None
+    }
+
+    pub fn view(_: usize, _: usize, _: (usize, usize, usize, usize)) -> Option<(usize, usize, usize)> {
         None
     }
 
@@ -1354,9 +1388,10 @@ mod tests {
         assert!((source_reach() - 4.2).abs() < 1e-6);
     }
 
-    /// A Fill, Generate, Even Out or brushed Remove reads no source: its window is its own box, not the search a
-    /// Heal makes (a Flat dust spot is far the commonest; growing every loupe window by a search it never makes
-    /// was PIPE1-61), and a stored source offset on a Fill or Even Out is not read either.
+    /// A Fill, Generate, Even Out or brushed Remove reads no source: its window is its own box (and, filled by a
+    /// network, the 512 pixels square the network sees), not the search a Heal makes (a Flat dust spot is far the
+    /// commonest; growing every loupe window by a search it never makes was PIPE1-61), and a stored source offset on a
+    /// Fill or Even Out is not read either.
     #[test]
     fn a_window_does_not_search_for_a_source_a_spot_never_reads() {
         let search = (source_reach() as f64 + 1.0) * R;
@@ -1368,9 +1403,12 @@ mod tests {
             (SpotMode::Generate, Some(Point::new(0.1, 0.0))),
             (SpotMode::Remove, None),
         ] {
-            let g = grown(mode_spot(mode, offset), AT);
-            assert!(g.x as f64 > 2000.0 - search && ((g.x + g.w) as f64) < 2000.0 + search, "{mode:?} {offset:?}: {g:?}");
-            assert!(g.y as f64 > 1500.0 - search && ((g.y + g.h) as f64) < 1500.0 + search, "{mode:?} {offset:?}: {g:?}");
+            let spot = mode_spot(mode, offset);
+            // (half of what the network sees, and the few pixels to spare)
+            let reach = if synthesises(&spot) && mode != SpotMode::Generate { 256.0 + 8.0 } else { search };
+            let g = grown(spot, AT);
+            assert!(g.x as f64 > 2000.0 - reach && ((g.x + g.w) as f64) < 2000.0 + reach, "{mode:?} {offset:?}: {g:?}");
+            assert!(g.y as f64 > 1500.0 - reach && ((g.y + g.h) as f64) < 1500.0 + reach, "{mode:?} {offset:?}: {g:?}");
         }
     }
 
@@ -1740,6 +1778,26 @@ mod tests {
         let mut c = striped_with_blot(w, h, 9);
         apply(&mut c, &[Spot { size: 0.07, ..spot(100.0, 0.0) }], &frame, frame.px_per_long(w));
         assert!(solved() > first);
+    }
+
+    /// However small the zoomed view and whichever side of the spot it is on, it is drawn with all that the network sees
+    /// around a Content-Aware spot: 512 pixels square for a small one.
+    #[test]
+    fn a_zoomed_view_holds_all_the_network_sees_around_a_fill() {
+        let (w, h) = (4000, 3000);
+        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.005, ..Default::default() };
+        let s = DevelopSettings { spots: vec![spot], ..Default::default() };
+        let frame = Frame::new(w, h, &s, true);
+        let ppl = frame.px_per_long(w);
+        let l = layout(&s.spots[0], &frame, w, h, ppl).unwrap();
+        assert!(l.bw < 200 && l.bh < 200, "the spot's own box is far smaller than what the network sees: {} x {}", l.bw, l.bh);
+        let before = crate::PixelWindow { x: l.bx - 90, y: l.by, w: 100, h: 50 };
+        let after = crate::PixelWindow { x: l.bx + l.bw - 10, y: l.by + l.bh - 10, w: 100, h: 100 };
+        for view in [before, after] {
+            let held = window_for_reads(&s, &frame, w, h, ppl, view);
+            assert!(held.x <= 2000 - 256 && held.x + held.w >= 2000 + 256, "{view:?} is drawn as {held:?}");
+            assert!(held.y <= 1500 - 256 && held.y + held.h >= 1500 + 256, "{view:?} is drawn as {held:?}");
+        }
     }
 
     /// The one recipe both Heal's tone correction and Even Out read their surroundings with: the field is made of the
