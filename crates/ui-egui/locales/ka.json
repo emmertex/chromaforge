@@ -2819,5 +2819,9 @@
   "Add to the Remove Selection": "წასაშლელ მონიშვნაში დამატება",
   "Clear the Remove Selection": "წასაშლელი მონიშვნის გასუფთავება",
   "Undo Remove Selection Step": "წასაშლელი მონიშვნის ნაბიჯის გაუქმება",
-  "Describe what to paint, or use Remove to erase.": "აღწერეთ, რა დაიხატოს, ან წასაშლელად გამოიყენეთ „წაშლა“."
+  "Describe what to paint, or use Remove to erase.": "აღწერეთ, რა დაიხატოს, ან წასაშლელად გამოიყენეთ „წაშლა“.",
+  "Show Spot Pins": "ლაქების ნიშნულების ჩვენება",
+  "Show Spot Pins (H)": "ლაქების ნიშნულების ჩვენება (H)",
+  "+ New": "+ ახალი",
+  "Start another Remove": "კიდევ ერთი წაშლის დაწყება"
 }

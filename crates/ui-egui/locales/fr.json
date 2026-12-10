@@ -4053,5 +4053,9 @@
   "Add to the Remove Selection": "Ajouter à la sélection à retirer",
   "Clear the Remove Selection": "Effacer la sélection à retirer",
   "Undo Remove Selection Step": "Annuler l’étape de la sélection à retirer",
-  "Describe what to paint, or use Remove to erase.": "Décrivez ce qu’il faut peindre, ou utilisez Retirer pour effacer."
+  "Describe what to paint, or use Remove to erase.": "Décrivez ce qu’il faut peindre, ou utilisez Retirer pour effacer.",
+  "Show Spot Pins": "Afficher les repères de retouche",
+  "Show Spot Pins (H)": "Afficher les repères de retouche (H)",
+  "+ New": "+ Nouveau",
+  "Start another Remove": "Commencer une autre suppression"
 }

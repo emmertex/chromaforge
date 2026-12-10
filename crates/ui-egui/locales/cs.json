@@ -2615,5 +2615,9 @@
   "Add to the Remove Selection": "Přidat do výběru k odstranění",
   "Clear the Remove Selection": "Vymazat výběr k odstranění",
   "Undo Remove Selection Step": "Vrátit krok výběru k odstranění",
-  "Describe what to paint, or use Remove to erase.": "Popište, co se má namalovat, nebo k vymazání použijte Odebrat."
+  "Describe what to paint, or use Remove to erase.": "Popište, co se má namalovat, nebo k vymazání použijte Odebrat.",
+  "Show Spot Pins": "Zobrazit špendlíky bodů",
+  "Show Spot Pins (H)": "Zobrazit špendlíky bodů (H)",
+  "+ New": "+ Nový",
+  "Start another Remove": "Začít další odstranění"
 }

@@ -2728,5 +2728,9 @@
   "Add to the Remove Selection": "添加到移除选区",
   "Clear the Remove Selection": "清除移除选区",
   "Undo Remove Selection Step": "撤销移除选区步骤",
-  "Describe what to paint, or use Remove to erase.": "描述要绘制的内容，或使用“移除”来擦除。"
+  "Describe what to paint, or use Remove to erase.": "描述要绘制的内容，或使用“移除”来擦除。",
+  "Show Spot Pins": "显示污点标记",
+  "Show Spot Pins (H)": "显示污点标记 (H)",
+  "+ New": "+ 新建",
+  "Start another Remove": "开始另一处移除"
 }

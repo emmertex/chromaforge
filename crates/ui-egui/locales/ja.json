@@ -2879,5 +2879,9 @@
   "Add to the Remove Selection": "削除の選択範囲に追加",
   "Clear the Remove Selection": "削除の選択範囲を消去",
   "Undo Remove Selection Step": "削除の選択範囲の操作を取り消す",
-  "Describe what to paint, or use Remove to erase.": "描く内容を説明してください。消す場合は「削除」を使います。"
+  "Describe what to paint, or use Remove to erase.": "描く内容を説明してください。消す場合は「削除」を使います。",
+  "Show Spot Pins": "スポットのピンを表示",
+  "Show Spot Pins (H)": "スポットのピンを表示 (H)",
+  "+ New": "+ 新規",
+  "Start another Remove": "別の削除を始める"
 }

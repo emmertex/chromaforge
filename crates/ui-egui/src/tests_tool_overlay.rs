@@ -33,6 +33,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 fn three_spots() -> Headless {
     let mut h = detail("panel.remove");
     assert_eq!(h.app.ui.right, RightPanel::Remove);
+    h.app.ui.spot_pins = true;
     for (x, y) in [(0.25, 0.3), (0.5, 0.6), (0.75, 0.3)] {
         exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, y]], "size": 0.03}));
     }
@@ -340,4 +341,47 @@ fn auto_hides_the_spots_while_the_pointer_is_on_the_remove_panel() {
     h.app.ui.dragging_control = None;
     h.step();
     assert_eq!(spot_pins(&h), Vec::<String>::new());
+}
+
+/// Spot pins are hidden until H shows them. Hidden, the spot under the pointer shows its pin.
+#[test]
+fn spot_pins_are_hidden_until_h_and_show_under_the_pointer() {
+    let mut h = detail("panel.remove");
+    exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.25, 0.3]], "size": 0.03}));
+    assert!(!h.app.ui.spot_pins, "hidden by default");
+    hover(&mut h, true);
+    assert!(spot_pins(&h).is_empty(), "nothing over the photo: {:?}", spot_pins(&h));
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.25, "y": 0.3}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(spot_pins(&h), vec!["spotPin:0".to_string()], "the hovered spot");
+    let r = h.request("ui.key", json!({"key": "H"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.ui.spot_pins, "H shows them");
+    assert_eq!(h.app.ui.right, RightPanel::Remove, "and the panel stays");
+}
+
+/// With a Remove spot selected a stroke adds to its selection; after + New (nothing selected) a stroke is a new spot.
+#[test]
+fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
+    let mut h = detail("panel.remove");
+    exec(&mut h, "spot.add", json!({"mode": "fill", "points": [[0.25, 0.3]], "size": 0.03}));
+    h.settle(Duration::from_secs(120));
+    let spots = |h: &Headless| {
+        let id = h.app.session.active().expect("active photo");
+        h.app.session.develop_of(id).unwrap_or_default().spots.clone()
+    };
+    let stroke = |h: &mut Headless, x: f64| {
+        let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": x, "y": 0.7}, {"kind": "drag", "x": x + 0.05, "y": 0.7}, {"kind": "up", "x": x + 0.05, "y": 0.7}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(Duration::from_secs(120));
+    };
+    stroke(&mut h, 0.6);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "added to the selected spot");
+    assert_eq!(s[0].selection.as_ref().map(|s| s.parts.len()), Some(2), "the painted stroke and the new one");
+    exec(&mut h, "spot.select", json!({"index": null}));
+    stroke(&mut h, 0.3);
+    assert_eq!(spots(&h).len(), 2);
 }

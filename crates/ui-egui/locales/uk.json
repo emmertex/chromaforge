@@ -2878,5 +2878,9 @@
   "Add to the Remove Selection": "Додати до виділення для видалення",
   "Clear the Remove Selection": "Очистити виділення для видалення",
   "Undo Remove Selection Step": "Скасувати крок виділення для видалення",
-  "Describe what to paint, or use Remove to erase.": "Опишіть, що намалювати, або зітріть за допомогою «Видалити»."
+  "Describe what to paint, or use Remove to erase.": "Опишіть, що намалювати, або зітріть за допомогою «Видалити».",
+  "Show Spot Pins": "Показувати мітки точок",
+  "Show Spot Pins (H)": "Показувати мітки точок (H)",
+  "+ New": "+ Нове",
+  "Start another Remove": "Почати ще одне видалення"
 }

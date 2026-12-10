@@ -754,6 +754,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
+    // the same in the Remove panel, for its spot pins
+    if h_press
+        && tool_panel(app) == crate::state::RightPanel::Remove
+        && !app.ui.fullscreen
+        && crate::docking::exposed(app, crate::docking::Panel::Tools)
+    {
+        let _ = app.run("view.spotPins", json!({}));
+        fire.retain(|f| f != "panel.remove");
+    }
     use crate::panels::compare;
     // rating/flag/label keys: in Compare/Survey they act on the active photo only; Shift+key or
     // Auto Advance then moves on (next candidate in Compare, next photo elsewhere)

@@ -2371,5 +2371,9 @@
   "Add to the Remove Selection": "Lisää poistovalintaan",
   "Clear the Remove Selection": "Tyhjennä poistovalinta",
   "Undo Remove Selection Step": "Kumoa poistovalinnan vaihe",
-  "Describe what to paint, or use Remove to erase.": "Kuvaile, mitä maalataan, tai pyyhi Poista-toiminnolla."
+  "Describe what to paint, or use Remove to erase.": "Kuvaile, mitä maalataan, tai pyyhi Poista-toiminnolla.",
+  "Show Spot Pins": "Näytä kohtien merkit",
+  "Show Spot Pins (H)": "Näytä kohtien merkit (H)",
+  "+ New": "+ Uusi",
+  "Start another Remove": "Aloita uusi poisto"
 }

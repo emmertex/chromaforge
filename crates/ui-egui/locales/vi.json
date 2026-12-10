@@ -2277,5 +2277,9 @@
   "Add to the Remove Selection": "Thêm vào vùng chọn cần xóa",
   "Clear the Remove Selection": "Bỏ vùng chọn cần xóa",
   "Undo Remove Selection Step": "Hoàn tác bước chọn vùng cần xóa",
-  "Describe what to paint, or use Remove to erase.": "Mô tả nội dung cần vẽ, hoặc dùng Xóa để tẩy bỏ."
+  "Describe what to paint, or use Remove to erase.": "Mô tả nội dung cần vẽ, hoặc dùng Xóa để tẩy bỏ.",
+  "Show Spot Pins": "Hiện ghim điểm",
+  "Show Spot Pins (H)": "Hiện ghim điểm (H)",
+  "+ New": "+ Mới",
+  "Start another Remove": "Bắt đầu một lần xóa khác"
 }

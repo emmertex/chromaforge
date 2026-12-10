@@ -2882,5 +2882,9 @@
   "Add to the Remove Selection": "Añadir a la selección para quitar",
   "Clear the Remove Selection": "Borrar la selección para quitar",
   "Undo Remove Selection Step": "Deshacer paso de la selección para quitar",
-  "Describe what to paint, or use Remove to erase.": "Describe qué pintar o usa Quitar para borrar."
+  "Describe what to paint, or use Remove to erase.": "Describe qué pintar o usa Quitar para borrar.",
+  "Show Spot Pins": "Mostrar marcadores de puntos",
+  "Show Spot Pins (H)": "Mostrar marcadores de puntos (H)",
+  "+ New": "+ Nuevo",
+  "Start another Remove": "Empezar otra eliminación"
 }

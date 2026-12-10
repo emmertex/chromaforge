@@ -3080,5 +3080,9 @@
   "Add to the Remove Selection": "Добавить в выделение для удаления",
   "Clear the Remove Selection": "Очистить выделение для удаления",
   "Undo Remove Selection Step": "Отменить шаг выделения для удаления",
-  "Describe what to paint, or use Remove to erase.": "Опишите, что нарисовать, или сотрите с помощью «Удалить»."
+  "Describe what to paint, or use Remove to erase.": "Опишите, что нарисовать, или сотрите с помощью «Удалить».",
+  "Show Spot Pins": "Показывать метки точек",
+  "Show Spot Pins (H)": "Показывать метки точек (H)",
+  "+ New": "+ Новое",
+  "Start another Remove": "Начать ещё одно удаление"
 }

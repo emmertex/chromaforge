@@ -1572,6 +1572,10 @@ pub struct UiState {
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
+    /// The Remove tool's pins and outlines on the photo (H in the Remove panel). Off, a spot shows while the pointer is
+    /// on it.
+    #[serde(default)]
+    pub spot_pins: bool,
     /// Whether unselected mask pins are shown (Alt+V / Option+V).
     #[serde(default = "yes")]
     pub mask_unselected_pins: bool,
@@ -3122,6 +3126,7 @@ impl Default for UiState {
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
             mask_pins: true,
+            spot_pins: false,
             mask_unselected_pins: true,
             mask_overlay_auto: true,
             tool_overlay: ToolOverlay::Auto,

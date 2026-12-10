@@ -6169,10 +6169,16 @@ fn draw_tinted_outline(p: &egui::Painter, loops: &[Vec<Pos2>], offset: egui::Vec
     }
 }
 
+/// The selected spot, when it is one a selection works on (Remove, Content-Aware, Generative).
+fn selection_target(app: &LccApp, d: &DevelopSettings) -> Option<usize> {
+    use lcc_develop::SpotMode;
+    app.session.active_spot.filter(|i| d.spots.get(*i).is_some_and(|s| matches!(s.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate)))
+}
+
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
 /// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one.
-/// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
-/// click there adds a new one.
+/// Pins are hidden until H shows them (then the Tool Overlay mode, Shift+H, says which). Hidden, a spot shows its
+/// outline while the pointer is on it, and a click there selects it.
 fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
     // sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = f64::from(map.per_long());
@@ -6192,13 +6198,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     // (spot, is source, screen centre, radius) of everything that can be grabbed
     let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
     // the spot under the pointer (its painted area or its source) shows its outline and both pins
-    let hot =
-        resp.hover_pos().filter(|_| !painting && matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)).and_then(|h| spot_at(d, map, long, h));
+    let pins_on = app.ui.spot_pins;
+    let hot = resp
+        .hover_pos()
+        .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
+        .and_then(|h| spot_at(d, map, long, h));
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
         let sel = Some(i) == active;
         let hot = hot == Some(i);
-        if !mode.shows(sel, live) && !hot {
+        if !(pins_on && mode.shows(sel, live)) && !hot {
             continue;
         }
         let p = &pins;
@@ -6299,6 +6308,8 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         return;
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
+    // a stroke that takes away starts inside the selection: only a pin grabs then
+    let carving = app.ui.remove_sel_subtract && selection_target(app, d).is_some();
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
         let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
@@ -6322,12 +6333,15 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         {
             return Some(pin);
         }
+        if carving {
+            return None;
+        }
         if let Some(near) = nearest(&|g| g.3.max(12.0)) {
             return Some(near);
         }
         for (i, s) in d.spots.iter().enumerate() {
             let sel = Some(i) == active;
-            if !mode.shows(sel, live) {
+            if !(pins_on && mode.shows(sel, live)) {
                 continue;
             }
             let r = (s.size * long) as f32;
@@ -6440,15 +6454,22 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
-        // an armed selection tool takes the stroke or click: it adds to (or subtracts from) the spot's own selection
-        if let Some(tool) = app.ui.remove_sel_tool.clone() {
+        // The selection row's tool takes the stroke or click: Object and Colour key always select; the brush adds to
+        // (or subtracts from) the selected spot, and starts a new spot when none is selected (+ New). Heal and Clone
+        // make a spot of every stroke.
+        let target = selection_target(app, d);
+        let tool = app.ui.remove_sel_tool.clone().or_else(|| target.map(|_| "brush".to_string()));
+        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate") || target.is_some()) {
             let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
             let first = pts.first().copied().unwrap_or([0.5, 0.5]);
-            let params = match tool.as_str() {
+            let mut params = match tool.as_str() {
                 "brush" => json!({"kind": "brush", "op": op, "points": pts, "size": app.ui.remove_size}),
                 "object" => json!({"kind": "object", "op": op, "at": first}),
                 _ => json!({"kind": "colour", "op": op, "at": first, "tolerance": app.ui.remove_sel_tolerance}),
             };
+            if let Some(o) = params.as_object_mut().filter(|_| target.is_none()) {
+                o.insert("mode".into(), json!(mode));
+            }
             if let Err(e) = app.run_typed("spot.selection", params) {
                 app.ai_error(ui.ctx(), e, None);
             }

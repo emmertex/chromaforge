@@ -774,14 +774,56 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.ui.film_dust_view = 0;
     }
 
+    // One tool row: it shows the selected spot's tool and changes it; with no spot selected it arms the next one.
+    use lcc_develop::SpotMode;
+    let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
+    let spot_tool = sel.as_ref().map(|(_, sp)| match sp.mode {
+        SpotMode::Remove => "remove",
+        SpotMode::Fill => "fill",
+        SpotMode::Heal => "heal",
+        SpotMode::Clone => "clone",
+        SpotMode::Generate => "generate",
+        SpotMode::Flat => "flat",
+    });
+    let armed = spot_tool.map(str::to_string).unwrap_or_else(|| app.ui.tool.clone());
     padded(ui, |ui| {
-        // Mode icon segmented bar
-        if let Some(tool) = mode_segmented_bar(ui, "removeMode", &app.ui.tool) {
+        if let Some(tool) = mode_segmented_bar(ui, "removeMode", &armed) {
             app.ui.tool = tool.into();
             app.ui.remove_tool = tool.into();
+            if let Some((i, _)) = sel.as_ref().filter(|_| spot_tool != Some(tool)) {
+                let _ = app.run("spot.update", json!({"index": i, "mode": tool}));
+            }
         }
+    });
+    // The selection row (Heal and Clone have none: every stroke is a spot with its own source)
+    let selectable = match sel.as_ref() {
+        Some((_, sp)) => matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate),
+        None => matches!(app.ui.remove_tool.as_str(), "remove" | "fill" | "generate"),
+    };
+    padded(ui, |ui| {
         ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if selectable {
+                ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = text_button(ui, "removeNew", crate::i18n::tr("+ New"), false).on_hover_text(crate::i18n::tr("Start another Remove"));
+                if r.clicked() {
+                    app.ui.remove_sel_subtract = false;
+                    if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
+                        app.ui.tool = tool.into();
+                        app.ui.remove_tool = tool.into();
+                    }
+                    let _ = app.run("spot.select", json!({"index": null}));
+                }
+            });
+        });
+        if selectable {
+            remove_selection_section(app, ui, sel.as_ref().map(|(i, sp)| (*i, sp)));
+        }
+    });
 
+    padded(ui, |ui| {
         // Status row: spot count on left, Find Dust on right
         ui.horizontal(|ui| {
             let count_str = crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len());
@@ -895,17 +937,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         divider(ui);
         padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
     }
-    // Remove's own selection (never a mask: masks are shown and managed in the Masking panel)
-    // Heal and Clone keep their own tools: the selection is for Remove, Content-Aware and Generate
-    use lcc_develop::SpotMode;
-    let selectable = match sel.as_ref() {
-        Some((_, sp)) => matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate),
-        None => matches!(app.ui.remove_tool.as_str(), "remove" | "fill" | "generate"),
-    };
-    if selectable {
-        divider(ui);
-        padded(ui, |ui| remove_selection_section(app, ui, sel.as_ref().map(|(i, sp)| (*i, sp))));
-    }
 
     // --- Dedicated Selected Spot Section ---
     if let Some((i, sp)) = sel {
@@ -935,18 +966,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     }
                 });
             });
-            ui.add_space(4.0);
-            let cur_mode = match sp.mode {
-                lcc_develop::SpotMode::Remove => "remove",
-                lcc_develop::SpotMode::Fill => "fill",
-                lcc_develop::SpotMode::Heal => "heal",
-                lcc_develop::SpotMode::Clone => "clone",
-                lcc_develop::SpotMode::Generate => "generate",
-                lcc_develop::SpotMode::Flat => "flat",
-            };
-            if let Some(new_mode) = mode_segmented_bar(ui, "selSpotMode", cur_mode) {
-                let _ = app.run("spot.update", json!({"index": i, "mode": new_mode}));
-            }
         });
 
         padded(ui, |ui| {
@@ -1036,6 +1055,12 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.ui.spots_threshold = v as f32;
     }
     padded(ui, |ui| {
+        let mut pins = app.ui.spot_pins;
+        let r = ui.checkbox(&mut pins, crate::i18n::tr("Show Spot Pins (H)"));
+        register(ui.ctx(), "checkbox:spotPins", r.rect);
+        if r.changed() {
+            let _ = app.run("view.spotPins", json!({"show": pins}));
+        }
         tool_overlay_options(app, ui);
         ui.add_space(4.0);
         if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() {
@@ -1845,7 +1870,6 @@ mod tests {
 /// The selection tools of the Remove panel. They write into the selected spot's own selection (a new spot when none is
 /// selected) and never touch the mask list.
 fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(usize, &lcc_develop::Spot)>) {
-    ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
     let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
     ui.horizontal_wrapped(|ui| {
         if text_button(ui, "removeSelAdd", crate::i18n::tr("Add"), !app.ui.remove_sel_subtract).clicked() {
@@ -1857,10 +1881,13 @@ fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(us
     });
     // tools that wait for a stroke or a click on the photo
     ui.horizontal_wrapped(|ui| {
-        for (key, id, label) in [("brush", "removeSelBrush", "Brush"), ("object", "removeSelObject", "Object"), ("colour", "removeSelColour", "Colour key")] {
-            let on = app.ui.remove_sel_tool.as_deref() == Some(key);
+        // the brush is the one in use unless another is picked
+        for (key, id, label) in
+            [(None, "removeSelBrush", "Brush"), (Some("object"), "removeSelObject", "Object"), (Some("colour"), "removeSelColour", "Colour key")]
+        {
+            let on = app.ui.remove_sel_tool.as_deref().filter(|t| *t != "brush") == key;
             if text_button(ui, id, crate::i18n::tr(label), on).clicked() {
-                app.ui.remove_sel_tool = if on { None } else { Some(key.to_string()) };
+                app.ui.remove_sel_tool = key.map(str::to_string);
             }
         }
     });

@@ -3957,5 +3957,9 @@
   "Add to the Remove Selection": "Zur Entfernen-Auswahl hinzufügen",
   "Clear the Remove Selection": "Entfernen-Auswahl löschen",
   "Undo Remove Selection Step": "Schritt der Entfernen-Auswahl rückgängig machen",
-  "Describe what to paint, or use Remove to erase.": "Beschreibe, was gemalt werden soll, oder nutze zum Löschen „Entfernen“."
+  "Describe what to paint, or use Remove to erase.": "Beschreibe, was gemalt werden soll, oder nutze zum Löschen „Entfernen“.",
+  "Show Spot Pins": "Fleckmarker anzeigen",
+  "Show Spot Pins (H)": "Fleckmarker anzeigen (H)",
+  "+ New": "+ Neu",
+  "Start another Remove": "Weiteres Entfernen beginnen"
 }
