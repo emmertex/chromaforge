@@ -2683,6 +2683,8 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
+        // solved Content-Aware fills are kept in the library's own folder (the wedding's), not the system drive
+        lcc_pipeline::spots::set_fill_cache_dir(self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("fills")));
         let p = self.rendered_photo_of(id)?;
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
         // a clip's poster is graded and cropped like its frames (`lcc_pipeline::grade::video_develop`)

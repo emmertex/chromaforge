@@ -242,6 +242,7 @@ fn make_spot(img: &Rgb32f, ctx: &PhotoContext, x: f64, y: f64, radius: f64, auto
         }),
         generated: None,
         auto: Some(auto),
+        selection: None,
     })
 }
 

@@ -9,6 +9,7 @@ pub mod levels_curve;
 mod levels_table;
 pub mod presets;
 pub mod recipe;
+pub mod remove_selection;
 pub mod retouch;
 pub mod segmask;
 pub mod settings;
@@ -17,6 +18,7 @@ pub mod vignetting_calibration;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Shade, Track};
 pub use presets::{Preset, SettingItem, SettingsGroup, SettingsPick, apply_partial, extract_groups, try_apply_partial};
+pub use remove_selection::{RemoveSelection, SelOp, SelPart};
 pub use retouch::{MAX_RETOUCH_MASKS, PartRequest, Retouch, RetouchAnalysis, RetouchMask, RetouchPart, RetouchTeeth};
 pub use segmask::SegMask;
 pub use settings::*;

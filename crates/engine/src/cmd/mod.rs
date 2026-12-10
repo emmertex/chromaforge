@@ -44,7 +44,7 @@ pub mod filters;
 mod focus;
 pub mod folder_metadata;
 pub mod folders;
-mod genfill;
+pub(crate) mod genfill;
 pub mod geocode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod immich;
@@ -70,6 +70,7 @@ pub(crate) mod organize;
 mod people_recognize;
 mod people_roles;
 pub mod profile_manager;
+pub(crate) mod remove_sel;
 pub(crate) mod retouch;
 mod source_colour;
 pub mod vignetting_calibration;
@@ -337,6 +338,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(lens_blur::specs());
         v.extend(genfill::specs());
         v.extend(expand::specs());
+        v.extend(remove_sel::specs());
         v.extend(concepts::specs());
         v.extend(people_roles::specs());
         v.extend(people_recognize::specs());

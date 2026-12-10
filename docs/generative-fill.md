@@ -127,3 +127,19 @@ of the long edge) is unchanged.
   instruction; Chromaforge keeps only pixels inside the selection. Side-by-side live test, same prompt: full apple tree
   with FLUX.2 [pro] and OpenAI, two small apples with FLUX.1 Fill [pro], so FLUX.1 Fill is no longer used. Erase with
   no text stays on FLUX Erase (`/v1/flux-tools/erase-v1`, built on FLUX.2 Klein 9B, which has a real mask).
+
+## Remove's own selection
+
+Stored on the spot (`Spot.selection`), never a mask (not in the mask list; mask sync/copy/paste never see it). A list of
+parts, each adding or subtracting an area (one undo step each):
+
+| Command | Params | What it does |
+|---|---|---|
+| `spot.selection` | `{index?, op: add\|subtract, kind: brush\|subject\|sky\|background\|clothing\|people\|object\|colour, points?, size?, at?, box?, rgb?, tolerance?}` | adds a part; makes a spot when none is selected. Subject/Sky/Clothing/People/Object/Background run Masking's models into the selection; `colour` keys a green, blue or grey screen (`at` or `rgb`, `tolerance` 0..100) |
+| `spot.selection.undo` | `{index?}` | takes the last part back |
+| `spot.selection.clear` | `{index?, keepSpot?}` | drops the selection |
+
+Compiled into the spot's fill strokes (≤ 900 dabs), so Content-Aware, Heal and Clone read one thing. Remove/Generate on
+it follow `mode` as above (`spot.generate` `mode: remove|fill`; never an instruction prefix in the prompt).
+`spot.generate` with more than one paid request needs `confirm: true`; `all: true` also generates the photo's other
+Generate areas without a fill, one after another (a failed area is noted, Cancel drops the rest).

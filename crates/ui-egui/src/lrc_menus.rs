@@ -691,6 +691,7 @@ const SUB: &[(&str, &str, &[&str])] = &[
             "view.maskUnselectedPins",
             "---",
             "view.maskPins",
+            "view.spotPins",
             "view.maskOverlayAll",
             "view.visualizeSpots",
         ],

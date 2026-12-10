@@ -323,6 +323,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::ConfirmPurge { all: true, .. } => "Empty Recently Deleted",
         Dialog::ConfirmPurge { .. } => "Delete Permanently",
+        Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
@@ -2025,6 +2026,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                     );
                 }
+                Dialog::ConfirmRemoval { question, .. } => {
+                    ui.label(question.as_str());
+                }
                 Dialog::MovePhotos { ids, name, dont_ask, .. } => {
                     let n = ids.len();
                     ui.label(crate::i18n::tr_format!("Move {n} photo{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
@@ -2368,6 +2372,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
                     Dialog::ConfirmPurge { all: true, .. } => "Empty",
                     Dialog::ConfirmPurge { .. } => "Delete Permanently",
+                    Dialog::ConfirmRemoval { .. } => "Remove",
                     Dialog::SaveEffect { .. } => "Create",
                     Dialog::MovePhotos { .. } => "Move",
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
@@ -3680,6 +3685,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::ConfirmPurge { all: true, .. } => app.run("library.emptyRecentlyDeleted", json!({})),
         Dialog::ConfirmPurge { .. } => app.run("photo.deletePermanently", json!({})),
+        Dialog::ConfirmRemoval { mask, mode, .. } => app.run("spot.fromMask", json!({"mask": mask, "mode": mode, "confirm": true})),
         Dialog::MovePhotos { ids, folder, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there
@@ -5827,6 +5833,7 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         Dialog::ConfirmDelete { .. }
         | Dialog::ConfirmDeleteSources { .. }
         | Dialog::ConfirmPurge { .. }
+        | Dialog::ConfirmRemoval { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::RemoveFolder { .. }
