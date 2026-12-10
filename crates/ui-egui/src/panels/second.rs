@@ -198,19 +198,135 @@ fn run(app: &mut LccApp, ctx: &egui::Context, command: &str, params: Value) {
     app.report(ctx, r);
 }
 
+/// The Secondary Display's window between frames: what it was built with, and how its frame is
+/// followed to be remembered (`UiState::second_display`).
+#[derive(Debug)]
+pub struct Host {
+    /// What the open window was built with, kept as it was while it is open: egui moves and
+    /// resizes a window whenever its builder differs from the last, so a builder made from each
+    /// frame's place would fight a drag. Made again, from the place remembered, each time the
+    /// window is shown (it is destroyed when hidden).
+    builder: Option<egui::ViewportBuilder>,
+    /// It has drawn a frame (it is built hidden and shown after it, so it never flashes empty).
+    painted: bool,
+    /// It was then asked to show.
+    shown: bool,
+    /// It had the keyboard focus at its last frame.
+    focused: bool,
+    /// It was reopened by a restore (launch, a catalog switch), not by the person: once it shows,
+    /// the focus goes back to the Primary, whose shortcuts they are about to use.
+    pub(crate) restored: bool,
+    watch: crate::window_place::WindowWatch,
+    /// Where another catalog left it, to move the open window to.
+    pub(crate) move_to: Option<crate::window_place::WindowPlace>,
+    /// Until when (its clock) its frame is not taken: it was just moved there.
+    hold_until: Option<f64>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Host { builder: None, painted: false, shown: false, focused: false, restored: false, watch: second_watch(), move_to: None, hold_until: None }
+    }
+}
+
+fn second_watch() -> crate::window_place::WindowWatch {
+    crate::window_place::WindowWatch::default().at_least(crate::window_place::SECOND_MIN_SIZE)
+}
+
+/// The Secondary Display is about to be reopened by a restore, not by the person: it gives the
+/// focus back to the Primary once it shows. Nothing changes when its window is already open.
+pub fn restoring(app: &mut LccApp) {
+    if app.ui.second_window && app.second_host.builder.is_none() {
+        app.second_host.restored = true;
+    }
+}
+
+/// Whether the Secondary Display's window has the focus (the app is in front, though the Primary
+/// is not the window in front).
+pub fn focused(app: &LccApp) -> bool {
+    app.ui.second_window && app.second_host.focused
+}
+
+/// How long a window sent to another catalog's place is given to get there.
+const MOVE_SETTLE_SECONDS: f64 = 1.0;
+
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if !app.ui.second_window {
+        // (closed: the next one is built from the place remembered)
+        app.second_host = Host::default();
         return;
     }
     let vid = egui::ViewportId::from_hash_of("app-second-window");
-    let builder = egui::ViewportBuilder::default().with_title(crate::i18n::tr("{app}: Second Window").to_string()).with_inner_size([960.0, 640.0]);
+    let place = app.ui.second_display;
+    // (a builder's sizes and place are taken as the interface's points, which the zoom scales;
+    // the remembered frame is in the system's)
+    let zoom = Some(ctx.zoom_factor()).filter(|z| z.is_finite() && *z > 0.0).unwrap_or(1.0);
+    let points = |v: [f32; 2]| [v[0] / zoom, v[1] / zoom];
+    let builder = app.second_host.builder.get_or_insert_with(|| {
+        let b = egui::ViewportBuilder::default()
+            .with_inner_size(place.map_or([960.0, 640.0], |p| points(p.size)))
+            .with_min_inner_size(points(crate::window_place::SECOND_MIN_SIZE))
+            .with_visible(false);
+        let b = match place.and_then(|p| p.position) {
+            Some(at) => b.with_position(points(at)),
+            None => b,
+        };
+        if place.is_some_and(|p| p.zoomed) { b.with_maximized(true) } else { b }
+    });
+    // (only the title follows the interface while it is open: it is the language's, and a title
+    // changed moves nothing)
+    builder.title = Some(crate::i18n::tr("{app}: Second Window").to_string());
+    let builder = builder.clone();
     ctx.show_viewport_immediate(vid, builder, |ctx, class| {
         // (without native windows — web, headless — egui wraps this in a floating window)
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| body(app, ui));
-        if class != egui::ViewportClass::EmbeddedWindow && ctx.input(|i| i.viewport().close_requested()) {
-            app.ui.second_window = false;
+        if class != egui::ViewportClass::EmbeddedWindow {
+            follow(app, ctx);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                app.ui.second_window = false;
+            }
         }
     });
+}
+
+/// The open window, each frame: shown once it has drawn, moved where another catalog left it,
+/// and otherwise its frame noted to be remembered.
+fn follow(app: &mut LccApp, ctx: &egui::Context) {
+    let host = &mut app.second_host;
+    host.focused = ctx.input(|i| i.viewport().focused) == Some(true);
+    if !std::mem::replace(&mut host.painted, true) {
+        // (its first frame is drawn hidden: shown with the next, and its frame taken from then on)
+        ctx.request_repaint();
+        return;
+    }
+    if !std::mem::replace(&mut host.shown, true) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.request_repaint();
+        return;
+    }
+    if std::mem::take(&mut host.restored) {
+        // (shown in the frame before, and taking the focus as a new window does)
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
+    let zoom = ctx.zoom_factor();
+    let (now, seen) = ctx.input(|i| (i.time, crate::window_place::Seen::of(i.viewport(), i.content_rect(), zoom)));
+    if let Some(place) = host.move_to.take() {
+        for command in crate::window_place::moved_to(place, seen.zoomed, zoom) {
+            ctx.send_viewport_cmd(command);
+        }
+        host.watch = second_watch();
+        host.hold_until = Some(now + MOVE_SETTLE_SECONDS);
+    }
+    if host.hold_until.is_some_and(|until| now < until) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
+    host.hold_until = None;
+    let remembered = app.ui.second_display.and_then(|p| p.checked_at_least(crate::window_place::SECOND_MIN_SIZE));
+    app.ui.second_display = host.watch.note(remembered, &seen, now);
+    if let Some(wait) = host.watch.waits(now) {
+        ctx.request_repaint_after(wait);
+    }
 }
 
 /// The mode switcher's entries: (command, label, mode).

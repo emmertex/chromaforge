@@ -719,6 +719,13 @@ pub struct CatalogSettings {
     /// photo id (plug-in data), apart from other libraries' (photo ids are only unique within one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_id: Option<String>,
+    /// How this catalog's windows were last left (the Primary's and the Secondary Display's size,
+    /// place and screen mode), to open them like that again. Owned by the interface; kept opaque
+    /// here (any JSON reads, so a value of another shape never costs the other settings). Kept
+    /// here rather than in the library's `prefs.json`, which [`Journal::backup_mark`] reads: a
+    /// window moved is not a change to back up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<serde_json::Value>,
 }
 
 impl Default for CatalogSettings {
@@ -744,6 +751,7 @@ impl CatalogSettings {
             previews: None,
             library_id: None,
             raw_jpeg_companions: false,
+            windows: None,
         }
     }
 
