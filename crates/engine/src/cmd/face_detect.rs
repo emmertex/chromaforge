@@ -574,7 +574,10 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let precision_choice = st.effective_precision();
     let onnx_backend_choice = st.effective_onnx_backend();
     let mut recognition = recognition_gpu_state(s);
+    #[cfg(not(target_arch = "wasm32"))]
     let tensorrt_active = s.faces.embedder.as_ref().is_some_and(|(_, embedder)| embedder.tensorrt_active());
+    #[cfg(target_arch = "wasm32")]
+    let tensorrt_active = false;
     if tensorrt_active {
         recognition = GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() };
     } else if recognition.device.as_deref() == Some("TensorRT (ONNX Runtime)") {
