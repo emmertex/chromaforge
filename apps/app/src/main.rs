@@ -172,7 +172,7 @@ impl eframe::App for App {
             if gone > 0 {
                 self.0.renderer.forget_all();
             }
-            self.0.toast(ctx, "The window started a fresh graphics device and carries on.");
+            self.0.toast(ctx, lcc_ui_egui::i18n::tr("The window started a fresh graphics device and carries on."));
         }
         #[cfg(target_os = "macos")]
         if let Some(m) = self.3.as_mut()

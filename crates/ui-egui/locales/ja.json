@@ -1371,6 +1371,7 @@
   "Text": "文字",
   "Texture": "テクスチャ",
   "That key can't be used as a shortcut": "そのキーはショートカットに使えません",
+  "The window started a fresh graphics device and carries on.": "ウィンドウは新しいグラフィックデバイスを開始し、動作を続けています。",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "SAM 3モデルはインストール済みです。オブジェクトマスクと説明マスクを使用できます",
   "The download didn't work:": "ダウンロードに失敗しました：",
   "The number at the end of the original name (IMG_0042 → 0042)": "元の名前の末尾の番号（IMG_0042 → 0042）",
