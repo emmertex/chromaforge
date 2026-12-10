@@ -190,6 +190,40 @@ fn quit_anyway_stops_waiting_for_a_job_past_its_window() {
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uilate").unwrap();
 }
 
+/// The quit prompt names a plug-in's queued work once however many items it has, says what is still queued is lost,
+/// and counts a running background hook (no ✕) with the plug-ins Quit tells, not with the tasks that can't be
+/// stopped. Work that ends while it asks leaves the list at once.
+#[test]
+fn quit_names_queued_work_once_and_a_running_background_hook_with_the_plugins() {
+    use lcc_engine::activity::{Activity, Cancel};
+    let a = Activity::default();
+    let item = || {
+        let g = a.start_batch("pluginJob", "{command} ({plugin})", Cancel::Yes);
+        g.name("command", "Spin");
+        g.name("plugin", "Spawn Test");
+        g.name("queued", "Spawn Test");
+        g
+    };
+    let (first, second) = (item(), item());
+    let hook = a.start("pluginBackground", "Running a timer ({plugin})", Cancel::Yes);
+    hook.name("plugin", "Ticker");
+    hook.stop_only_for_quit();
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.contains("2 plug-ins are still working: queued work of Spawn Test, Running a timer (Ticker)."), "{text}");
+    assert_eq!(text.matches("Spawn Test").count(), 1, "the queue is named once: {text}");
+    assert!(text.contains("Queued work that hasn't started yet is lost."), "{text}");
+    assert!(!text.contains("can't be stopped"), "the running hook is told of the quit: {text}");
+    drop(hook);
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.starts_with("1 plug-in is still working: queued work of Spawn Test."), "the ended hook left the list: {text}");
+    drop(second);
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.contains("queued work of Spawn Test"), "{text}");
+    assert!(!text.contains("hasn't started yet"), "with only the running item left, nothing queued is lost: {text}");
+    drop(first);
+    assert_eq!(crate::panels::notices::tasks_question(&a), None, "nothing left to ask about");
+}
+
 /// Opens the Plug-in Manager window and drops `path` on it.
 fn drop_on_manager(h: &mut Headless, path: &str) {
     assert_eq!(h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true}}), T)["ok"], true);

@@ -2791,6 +2791,7 @@
   "Quality: not scanned": "品質：未掃描",
   "Quality: rejected": "品質：不合格",
   "Quality: to review": "品質：待複核",
+  "Queued work that hasn't started yet is lost.": "尚未開始的排隊工作將會遺失。",
   "Queued: it starts when the running preview build finishes": "已排入佇列：目前的預視建置完成後即開始",
   "Quick Collection and target album (B in the grid), keyword sets (⌥1–⌥9), colour-label sets.": "快速集合和目標相簿（格線中按 B）、關鍵字集（⌥1–⌥9）、顏色標籤集。",
   "Quick Develop Settings": "快速編輯相片設定",

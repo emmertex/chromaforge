@@ -281,6 +281,7 @@
   "denied on {date}": "於 {date} 拒絕",
   "its manifest has no {link} link": "其資訊清單沒有 {link} 連結",
   "on {calibration}": "基於 {calibration}",
+  "queued work of {plugin}": "{plugin} 排隊中的工作",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} 目前還無法解碼這種 RAW 變體（{}）。你正在編輯相機內嵌的 JPEG 預覽，其中已包含相機的相片風格（例如單色）與白平衡。",
   "{app} could not open its window: {e}": "{app} 無法開啟視窗：{e}",
   "{app} could not open its window: {e}\n\nThe log file has the details: {path}": "{app} 無法開啟視窗：{e}\n\n詳細資訊請見記錄檔：{path}",

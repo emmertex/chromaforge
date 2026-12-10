@@ -290,6 +290,7 @@
   "denied on {date}": "odmówiono {date}",
   "its manifest has no {link} link": "jego manifest nie ma łącza {link}",
   "on {calibration}": "dla {calibration}",
+  "queued work of {plugin}": "praca w kolejce wtyczki {plugin}",
   "{app} stopped unexpectedly: {e}": "Nieoczekiwane zatrzymanie aplikacji {app}: {e}",
   "{app} stopped unexpectedly: {e}\n\nThe log file has the details: {path}": "Nieoczekiwane zatrzymanie aplikacji {app}: {e}\n\nSzczegóły znajdują się w pliku dziennika: {path}",
   "{app} will upload a crop of this photo to {name}, using your API key. This is the first time you use {name}.": "{app} wyśle wycinek tego zdjęcia do {name}, używając Twojego klucza API. To pierwsze użycie {name}.",

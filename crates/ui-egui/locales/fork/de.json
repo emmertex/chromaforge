@@ -2610,6 +2610,7 @@
   "Quality: not scanned": "Qualität: nicht bewertet",
   "Quality: rejected": "Qualität: abgelehnt",
   "Quality: to review": "Qualität: zu prüfen",
+  "Queued work that hasn't started yet is lost.": "Arbeit in der Warteschlange, die noch nicht begonnen hat, geht verloren.",
   "Queued: it starts when the running preview build finishes": "Warteschlange: beginnt, wenn die laufende Vorschau-Erstellung abgeschlossen ist",
   "Quick Develop Settings": "Ad-hoc-Entwicklungseinstellungen",
   "Quick Settings": "Schnelleinstellungen",

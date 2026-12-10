@@ -2969,6 +2969,7 @@
   "Quality: not scanned": "ხარისხი: არ არის სკანირებული",
   "Quality: rejected": "ხარისხი: უარყოფილი",
   "Quality: to review": "ხარისხი: გადასახედი",
+  "Queued work that hasn't started yet is lost.": "რიგში მყოფი სამუშაო, რომელიც ჯერ არ დაწყებულა, დაიკარგება.",
   "Queued: it starts when the running preview build finishes": "რიგშია: დაიწყება, როცა მიმდინარე გადახედვების აგება დასრულდება",
   "Quick Develop Settings": "სწრაფი დამუშავების პარამეტრები",
   "Quick Settings": "სწრაფი პარამეტრები",

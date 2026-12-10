@@ -36,6 +36,8 @@ const BUSY_WAIT: Duration = Duration::from_secs(600);
 
 /// Why a background hook didn't run: it was stopped (its row's ✕, Quit) while it waited for the plug-in.
 pub(crate) const HOOK_STOPPED: &str = "stopped before the plug-in was free to run it";
+/// Why a background hook didn't start: the app is quitting.
+pub(crate) const HOOK_QUITTING: &str = "not started: the app is quitting";
 
 /// How long a relayed catalog request waits for the session's thread.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -131,7 +133,7 @@ struct HookHost(RelayHost, Option<TaskHandle>);
 impl HookHost {
     fn reachable(&self) -> Result<(), String> {
         if self.1.as_ref().is_some_and(TaskHandle::is_abandoned) {
-            return Err("shutting down: the app stopped waiting for program.end".into());
+            return Err("shutting down: the app stopped waiting for this call".into());
         }
         if ANSWERED.load(Ordering::Relaxed) { Ok(()) } else { Err("the catalog can't be reached from a program's end in this session".into()) }
     }
@@ -285,6 +287,13 @@ pub(super) fn hook_host(relay: RelayHost) -> impl HostApi {
     HookHost(relay, None)
 }
 
+/// Calls plug-in `plugin`'s `program.end` (status `quit`) for a run in `dir`, with `task` as its row and `relay` as
+/// its host, as a run's watcher does (tests).
+#[cfg(test)]
+pub(super) fn end_hook(library: &str, relay: RelayHost, plugin: &str, dir: &std::path::Path, task: &TaskHandle) {
+    call_end(library, plugin, "run-1", "bg", (EndStatus::Quit, None), dir, HookHost(relay, Some(task.clone())), task);
+}
+
 /// Starts and watches a run for the session `s` (see the module docs). An error means nothing is
 /// running, and dropping `run` has deleted its folder.
 pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
@@ -371,10 +380,20 @@ fn call_end(
     task: &TaskHandle,
 ) {
     let started = std::time::Instant::now();
+    // whether it has looked for the plug-in once: a hook the app gave up on before then still runs (its relayed
+    // requests are refused), as it would have if it had found the plug-in free
+    let mut looked = false;
     let mut pending = loop {
         // a slice of the plug-in's queued work is waited for, and gives way at its end
         let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
-        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| m.program_end_call(plugin, run, program, status, code, dir));
+        // (asked on every look while a slice runs: once the app has given up on it while it waited, it never runs)
+        let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| {
+            if looked && task.is_abandoned() {
+                return Err(lcc_plugins::Error::Failed("the app stopped waiting for it after Quit Anyway".into()));
+            }
+            looked = true;
+            m.program_end_call(plugin, run, program, status, code, dir)
+        });
         match r {
             Ok(p) => break p,
             Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT && !task.is_abandoned() => {
@@ -421,36 +440,66 @@ impl BackgroundTo {
     /// row in the activity stack while it runs; waits while the plug-in is busy (a slice of its
     /// queued work, another hook), up to [`BUSY_WAIT`]. Failures go to its log (the manager logs a
     /// failed hook), and come back for the service's own log. The row's ✕ (and Quit) stops it while it waits
-    /// ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses its ✕ and Quit waits for it.
+    /// ([`HOOK_STOPPED`]); once the call runs it can't be interrupted, so the row loses its ✕. Quit Anyway still
+    /// reaches it: its host calls fail with "shutting down" from then on, it gets the plug-in window
+    /// ([`crate::activity::PLUGIN_QUIT_WINDOW`]), and past it the app stops waiting; the plug-in's log and the app's
+    /// say which. Once the app is quitting, no hook starts ([`HOOK_QUITTING`]).
     pub(crate) fn deliver(&self, plugin: &str, plugin_name: &str, event: &crate::plugin_background::Event) -> Result<(), String> {
         use crate::plugin_background::Event;
-        let label = match event {
+        if self.quitting() {
+            return Err(HOOK_QUITTING.into());
+        }
+        let (label, what) = match event {
             // the plug-in's name isn't translated, the text around it is
-            Event::Watch { .. } => "Handling new files ({plugin})",
-            Event::Timer { .. } => "Running a timer ({plugin})",
+            Event::Watch { id, .. } => ("Handling new files ({plugin})", format!("watch hook ({id})")),
+            Event::Timer { id } => ("Running a timer ({plugin})", format!("timer hook ({id})")),
         };
         let guard = self.activity.start("pluginBackground", label, Cancel::Yes);
         guard.name("plugin", plugin_name);
+        {
+            let (library, plugin, what, window) = (self.library.clone(), plugin.to_string(), what.clone(), self.activity.plugin_window());
+            guard.wind_down(move || {
+                super::plugin_jobs::quit_log(
+                    &library,
+                    &plugin,
+                    format!("quit: the {what} didn't end within {window:?} of the app shutting down; the app stopped waiting for it"),
+                );
+            });
+        }
         HOOKS.fetch_add(1, Ordering::Relaxed);
         // the window draws its row, and looks for the hook's requests from now on
         wake();
-        let r = self.deliver_now(plugin, event, &|| guard.is_cancelled(), &|| guard.set_cancellable(false));
+        let task = guard.handle();
+        let r = self.deliver_now(plugin, event, &|| guard.is_cancelled(), &|| guard.stop_only_for_quit(), Some(&task));
         HOOKS.fetch_sub(1, Ordering::Relaxed);
+        let in_time = guard.finish_in_time();
+        if guard.stop_reason() == Some(StopReason::Shutdown) && r.as_ref().err().is_none_or(|e| e != HOOK_STOPPED) {
+            let how = if in_time { "ended within its window" } else { "ended after its window" };
+            super::plugin_jobs::quit_log(&self.library, plugin, format!("quit: the {what} {how}"));
+        }
         drop(guard);
         r
     }
 
+    /// The app is quitting (Quit Anyway): no hook starts.
+    pub(crate) fn quitting(&self) -> bool {
+        self.activity.shutting_down()
+    }
+
     /// `stopped()`: the wait for the plug-in ends; `running()`: called as the hook starts, when it
-    /// can no longer be stopped (`stopped()` is asked once more after it, for a stop that came just before).
+    /// can no longer be stopped by the user (`stopped()` is asked once more after it, for a stop that came just
+    /// before). `task`: the hook's row; once it is stopped (Quit Anyway) the running hook's host calls fail, and once
+    /// the app has given up on it its relayed requests are refused.
     pub(crate) fn deliver_now(
         &self,
         plugin: &str,
         event: &crate::plugin_background::Event,
         stopped: &dyn Fn() -> bool,
         running: &dyn Fn(),
+        task: Option<&TaskHandle>,
     ) -> Result<(), String> {
         use crate::plugin_background::Event;
-        let mut host = HookHost(self.host.clone(), None);
+        let mut host = HookHost(self.host.clone(), task.cloned());
         let started = std::time::Instant::now();
         let mut pending = loop {
             let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;
@@ -471,15 +520,36 @@ impl BackgroundTo {
                 Err(e) => return Err(e.to_string()),
             }
         };
-        // a call that has started can't be interrupted: the row loses its ✕, and Quit waits for it
+        // a call that has started can't be interrupted by ✕: the row loses it, while Quit Anyway still reaches the
+        // call (its host calls fail, through `HookStop`) and waits for it within the plug-in window
         running();
         // a ✕ that came in before the row lost it: the call is handed back unrun
         if stopped() {
             let _ = manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, None);
             return Err(HOOK_STOPPED.into());
         }
-        let outcome = pending.run(&mut host);
+        let outcome = match task {
+            Some(t) => pending.run_stoppable(&mut host, &HookStop(t.clone())),
+            None => pending.run(&mut host),
+        };
         manager_for(&self.library).get_or_insert_with(Manager::in_memory).end(pending, Some(outcome)).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// What stops a running background hook ([`lcc_plugins::PendingCall::run_stoppable`]): its row, once Quit Anyway
+/// has asked it to stop. A hook reports no progress.
+struct HookStop(TaskHandle);
+
+impl lcc_plugins::JobReporter for HookStop {
+    fn progress(&self, _: u64, _: u64, _: lcc_plugins::JobUnit) {}
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    fn shutting_down(&self) -> bool {
+        self.0.stop_reason() == Some(StopReason::Shutdown)
     }
 }
 

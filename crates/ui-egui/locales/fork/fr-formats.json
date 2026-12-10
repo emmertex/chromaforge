@@ -273,6 +273,7 @@
   "denied on {date}": "refusé le {date}",
   "its manifest has no {link} link": "son manifeste n'a pas de lien {link}",
   "on {calibration}": "sur {calibration}",
+  "queued work of {plugin}": "travail en file d'attente de {plugin}",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} ne peut pas encore décoder cette variante RAW ({}). Vous modifiez l’aperçu JPEG intégré de l’appareil photo, qui inclut déjà le style d’image (par ex. monochrome) et la balance des blancs de l’appareil.",
   "{app} could not open its window: {e}": "{app} n’a pas pu ouvrir sa fenêtre : {e}",
   "{app} could not open its window: {e}\n\nThe log file has the details: {path}": "{app} n’a pas pu ouvrir sa fenêtre : {e}\n\nConsultez le fichier journal pour plus de détails : {path}",

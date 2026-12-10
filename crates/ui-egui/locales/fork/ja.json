@@ -2793,6 +2793,7 @@
   "Quality: not scanned": "品質：未スキャン",
   "Quality: rejected": "品質：不合格",
   "Quality: to review": "品質：要確認",
+  "Queued work that hasn't started yet is lost.": "まだ始まっていないキューの作業は失われます。",
   "Queued: it starts when the running preview build finishes": "待機中：実行中のプレビュー作成が終わると開始します",
   "Quick Collection and target album (B in the grid), keyword sets (⌥1–⌥9), colour-label sets.": "クイックコレクションとターゲットアルバム(グリッドで B)、キーワードセット(⌥1–⌥9)、カラーラベルセット。",
   "Quick Develop Settings": "クイック現像設定",

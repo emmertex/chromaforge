@@ -281,6 +281,7 @@
   "denied on {date}": "отклонено {date}",
   "its manifest has no {link} link": "в его манифесте нет ссылки {link}",
   "on {calibration}": "на {calibration}",
+  "queued work of {plugin}": "работа в очереди плагина {plugin}",
   "{:.1} MB": "{:.1} МБ",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} пока не умеет декодировать этот вариант RAW ({}). Вы редактируете встроенный в файл JPEG-просмотр камеры, в котором уже применены стиль изображения камеры (например, «Монохром») и баланс белого.",
   "{app} could not open its window: {e}": "{app} не удалось открыть окно: {e}",

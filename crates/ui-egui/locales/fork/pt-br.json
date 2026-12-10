@@ -2792,6 +2792,7 @@
   "Quality: not scanned": "Qualidade: não verificada",
   "Quality: rejected": "Qualidade: rejeitada",
   "Quality: to review": "Qualidade: a revisar",
+  "Queued work that hasn't started yet is lost.": "O trabalho na fila que ainda não começou será perdido.",
   "Queued: it starts when the running preview build finishes": "Na fila: começa quando a geração de visualizações em andamento terminar",
   "Quick Collection and target album (B in the grid), keyword sets (⌥1–⌥9), colour-label sets.": "Coleção rápida e álbum de destino (B na grade), conjuntos de palavras-chave (⌥1–⌥9), conjuntos de rótulos de cor.",
   "Quick Develop Settings": "Configurações de revelação rápida",

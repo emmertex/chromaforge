@@ -2786,6 +2786,7 @@
   "Quality: not scanned": "Качество: не оценено",
   "Quality: rejected": "Качество: отклонено",
   "Quality: to review": "Качество: на проверку",
+  "Queued work that hasn't started yet is lost.": "Работа в очереди, которая ещё не началась, будет потеряна.",
   "Queued: it starts when the running preview build finishes": "В очереди: начнётся, когда завершится текущая сборка превью",
   "Quick Collection and target album (B in the grid), keyword sets (⌥1–⌥9), colour-label sets.": "Быстрая коллекция и целевой альбом (B в сетке), наборы ключевых слов (⌥1–⌥9), наборы цветовых меток.",
   "Quick Develop Settings": "Настройки быстрой обработки",

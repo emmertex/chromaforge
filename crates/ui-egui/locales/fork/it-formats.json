@@ -291,6 +291,7 @@
   "denied on {date}": "negato il {date}",
   "its manifest has no {link} link": "il suo manifest non ha il collegamento {link}",
   "on {calibration}": "su {calibration}",
+  "queued work of {plugin}": "lavoro in coda di {plugin}",
   "{app} stopped unexpectedly: {e}": "{app} si è interrotto in modo imprevisto: {e}",
   "{app} stopped unexpectedly: {e}\n\nThe log file has the details: {path}": "{app} si è interrotto in modo imprevisto: {e}\n\nI dettagli sono nel file di log: {path}",
   "{app} will upload a crop of this photo to {name}, using your API key. This is the first time you use {name}.": "{app} caricherà un ritaglio di questa foto su {name}, usando la tua chiave API. È la prima volta che usi {name}.",

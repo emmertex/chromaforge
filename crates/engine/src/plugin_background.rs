@@ -467,7 +467,9 @@ fn serve() {
             planned = Some((generation, now));
             service.plan(&background_plan(), now);
         }
-        let due = service.due(now);
+        // once the app is quitting nothing new starts (what is due stays due, for nobody)
+        let quitting = TO.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(BackgroundTo::quitting);
+        let due = if quitting { Vec::new() } else { service.due(now) };
         if !due.is_empty() {
             let to = TO.lock().unwrap_or_else(PoisonError::into_inner).clone();
             for d in due {
