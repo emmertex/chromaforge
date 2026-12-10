@@ -230,32 +230,35 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"master": master.0}))
             }
         ),
-        cmd!(
-            "photo.virtualCopy",
-            "Create Virtual Copy",
-            ["Photo"],
-            Some("Cmd+'"),
-            "{ids?, name?} → {ids: [new photo ids]}: a new catalog entry sharing the original file, with independent settings; stacked with its original and named `name` or \"Copy N\"",
-            has_selection,
-            |s, p| {
-                let targets = s.targets(p)?;
-                let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
-                let names = virtual_copy_names(s, &targets, name.as_deref())?;
-                let mut made = Vec::new();
-                for (t, name) in targets.into_iter().zip(names) {
-                    if let Some(name) = name
-                        && let Some(id) = virtual_copy(s, t, &name)?
-                    {
-                        made.push(id);
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.virtualCopy",
+                "Create Virtual Copy",
+                ["Photo"],
+                Some("Cmd+'"),
+                "{ids?, name?} → {ids: [new photo ids]}: a new catalog entry sharing the original file, with independent settings; stacked with its original and named `name` or \"Copy N\"",
+                has_selection,
+                |s, p| {
+                    let targets = s.targets(p)?;
+                    let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
+                    let names = virtual_copy_names(s, &targets, name.as_deref())?;
+                    let mut made = Vec::new();
+                    for (t, name) in targets.into_iter().zip(names) {
+                        if let Some(name) = name
+                            && let Some(id) = virtual_copy(s, t, &name)?
+                        {
+                            made.push(id);
+                        }
                     }
+                    s.merge_undo(made.len(), "Create Virtual Copy");
+                    if let Some(last) = made.last() {
+                        s.selection = Selection { ids: made.clone(), active: Some(*last) };
+                    }
+                    Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
                 }
-                s.merge_undo(made.len(), "Create Virtual Copy");
-                if let Some(last) = made.last() {
-                    s.selection = Selection { ids: made.clone(), active: Some(*last) };
-                }
-                Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
-            }
-        ),
+            )
+        },
         cmd!(
             "stack.group",
             "Group into Stack",
@@ -282,42 +285,68 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"stack": st.0, "count": st.1}))
             }
         ),
-        cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
-            let ops = s.catalog.ungroup_ops(&s.targets(p)?);
-            Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))
-        }),
-        cmd!("stack.remove", "Remove from Stack", ["Photo", "Stack"], None, "{ids?}", in_stack, |s, p| {
-            let ops = s.catalog.remove_from_stacks_ops(&s.targets(p)?);
-            Ok(json!({"changed": commit_ops(s, "Remove from Stack", ops)?}))
-        }),
-        cmd!("stack.setTop", "Set as Top of Stack", ["Photo", "Stack"], Some("Shift+S"), "{id?} (default: the active photo)", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.setTop")?;
-            let op = s.catalog.set_top_ops(id);
-            Ok(json!({"changed": commit_ops(s, "Set Top of Stack", op.into_iter().collect())?}))
-        }),
-        cmd!("stack.moveUp", "Move Up in Stack", ["Photo", "Stack"], None, "{id?}: one place towards the top", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.moveUp")?;
-            let op = s.catalog.move_in_stack_ops(id, -1);
-            Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
-        }),
-        cmd!("stack.moveDown", "Move Down in Stack", ["Photo", "Stack"], None, "{id?}: one place away from the top", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.moveDown")?;
-            let op = s.catalog.move_in_stack_ops(id, 1);
-            Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
-        }),
-        cmd!(
-            "stack.split",
-            "Split Stack",
-            ["Photo", "Stack"],
-            None,
-            "{id?}: this photo and the ones after it become their own stack",
-            in_stack,
-            |s, p| {
-                let id = s.photo_or_active(p, "stack.split")?;
-                let op = s.catalog.split_stack_ops(id).ok_or_else(|| bad("stack.split", "pick a photo below the top of a stack"))?;
-                Ok(json!({"changed": commit_ops(s, "Split Stack", vec![op])?}))
-            }
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
+                let ops = s.catalog.ungroup_ops(&s.targets(p)?);
+                Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.remove", "Remove from Stack", ["Photo", "Stack"], None, "{ids?}", in_stack, |s, p| {
+                let ops = s.catalog.remove_from_stacks_ops(&s.targets(p)?);
+                Ok(json!({"changed": commit_ops(s, "Remove from Stack", ops)?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "stack.setTop",
+                "Set as Top of Stack",
+                ["Photo", "Stack"],
+                Some("Shift+S"),
+                "{id?} (default: the active photo)",
+                in_stack,
+                |s, p| {
+                    let id = s.photo_or_active(p, "stack.setTop")?;
+                    let op = s.catalog.set_top_ops(id);
+                    Ok(json!({"changed": commit_ops(s, "Set Top of Stack", op.into_iter().collect())?}))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.moveUp", "Move Up in Stack", ["Photo", "Stack"], None, "{id?}: one place towards the top", in_stack, |s, p| {
+                let id = s.photo_or_active(p, "stack.moveUp")?;
+                let op = s.catalog.move_in_stack_ops(id, -1);
+                Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.moveDown", "Move Down in Stack", ["Photo", "Stack"], None, "{id?}: one place away from the top", in_stack, |s, p| {
+                let id = s.photo_or_active(p, "stack.moveDown")?;
+                let op = s.catalog.move_in_stack_ops(id, 1);
+                Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "stack.split",
+                "Split Stack",
+                ["Photo", "Stack"],
+                None,
+                "{id?}: this photo and the ones after it become their own stack",
+                in_stack,
+                |s, p| {
+                    let id = s.photo_or_active(p, "stack.split")?;
+                    let op = s.catalog.split_stack_ops(id).ok_or_else(|| bad("stack.split", "pick a photo below the top of a stack"))?;
+                    Ok(json!({"changed": commit_ops(s, "Split Stack", vec![op])?}))
+                }
+            )
+        },
         // `ids` names the stacks' photos without selecting them (a click on a stack badge)
         CommandSpec {
             explicit_targets: true,

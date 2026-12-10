@@ -230,6 +230,8 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
+mod tests_context_targets;
+#[cfg(test)]
 mod tests_copy_paste_dialogs;
 #[cfg(test)]
 mod tests_crop_aspects;

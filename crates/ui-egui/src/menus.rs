@@ -3962,6 +3962,27 @@ pub(crate) fn tool_done_acts(app: &LccApp) -> bool {
     app.ui.dialog.is_none() && (matches!(app.ui.right, Crop | Remove | RedEye | Masking) || (app.ui.right == Edit && app.ui.tool == "guidedUpright"))
 }
 
+/// Whether Photo Merge ▸ Delete Sources has sources to delete for photo `id` (the active one when `None`).
+pub fn merge_sources_present(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    id.or(app.session.active()).and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
+}
+
+/// Whether Open Original in Other Editor can hand photo `id` (the active one when `None`) over: only a file type the
+/// app reads (#2135); the extension alone decides, so no disk or share is touched while a menu is drawn.
+pub fn opens_original(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    app.services.open_with.is_some()
+        && id.or(app.session.active()).and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
+            lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
+            _ => false,
+        })
+}
+
+/// Whether Show in Finder can show any of `ids`' files.
+pub fn can_reveal(app: &LccApp, ids: &[lcc_catalog::PhotoId]) -> bool {
+    (app.services.reveal.is_some() || app.services.reveal_many.is_some())
+        && ids.iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
+}
+
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
     if crate::video_ui::blocked(app, id) {
         return false;
@@ -3974,9 +3995,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         return language.in_build();
     }
     match id {
-        "merge.deleteSourcesNow" => {
-            app.session.active().and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
-        }
+        "merge.deleteSourcesNow" => merge_sources_present(app, None),
         "library.selectOnlyActive" => app.session.active().is_some(),
         "view.loupeToggle" => app.session.active().is_some() || app.ui.view == ViewMode::Detail,
         "dialog.newDiskFolder" | "dialog.synchronizeFolder" => chosen_library_folder(app).is_ok(),
@@ -4012,23 +4031,8 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             master.is_some_and(|m| app.session.catalog.photos().any(|p| !p.deleted && p.id != id && (p.id == m || p.copy_of == Some(m))))
         }),
         "dialog.syncSnapshots" => app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| !p.versions.is_empty()),
-        "photo.openOriginalInExternal" => {
-            // only a file type the app reads can be handed over (#2135); the extension alone
-            // decides, so no disk or share is touched while a menu is drawn
-            app.services.open_with.is_some()
-                && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
-                    lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
-                    _ => false,
-                })
-        }
-        "app.showInFinder" => {
-            (app.services.reveal.is_some() || app.services.reveal_many.is_some())
-                && app
-                    .session
-                    .selected()
-                    .iter()
-                    .any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
-        }
+        "photo.openOriginalInExternal" => opens_original(app, None),
+        "app.showInFinder" => can_reveal(app, &app.session.selected()),
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
         "dialog.aiModels" => lcc_engine::segment::Segmenter::AVAILABLE,

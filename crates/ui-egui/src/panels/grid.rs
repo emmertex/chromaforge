@@ -2158,11 +2158,13 @@ pub fn toast_skipped(app: &mut LccApp, ctx: &egui::Context, r: &serde_json::Valu
     }
 }
 
-/// "Set Color Label" items for the active photo, shared by context menus.
-pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    let current = app.session.active().and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
+/// The photo menu's "Set Color Label" items, the label of the photo right-clicked checked (on a selected photo: of
+/// the active one, which the selection's label follows).
+pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
+    let shown = if t.explicit { Some(t.clicked) } else { app.session.active() };
+    let current = shown.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
     if let Some(l) = label_items(app, ui, current, "photoLabel") {
-        let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
+        mark(app, t, "photo.label", json!({"label": label_param(l)}));
         ui.close();
     }
 }
@@ -2246,11 +2248,118 @@ pub fn toggle_stack(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
     }
 }
 
-pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    if !app.session.selection.contains(id) {
-        let _ = app.run("library.select", json!({"ids": [id.0]}));
+/// Who the photo menu (Grid, Filmstrip, Loupe, Compare, Survey) acts on. A right-click leaves the selection and the
+/// active photo as they are: on a selected photo the menu acts on the selection, as the Photo menu does; on any other
+/// photo, on that photo alone (and, for a flag, rating or label, on all its photos when its stack is collapsed, as on a
+/// selected collapsed stack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuTargets {
+    /// The photo right-clicked.
+    pub clicked: PhotoId,
+    /// Whether the menu names the clicked photo rather than the selection (it isn't selected).
+    pub explicit: bool,
+}
+
+impl MenuTargets {
+    pub fn of(s: &lcc_engine::Session, clicked: PhotoId) -> Self {
+        Self { clicked, explicit: !s.selected().contains(&clicked) }
     }
-    if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
+
+    /// The photos the menu acts on.
+    pub fn photos(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
+        if self.explicit { vec![self.clicked] } else { s.selected() }
+    }
+
+    /// The photos a flag, rating or label from the menu marks (a collapsed stack stands for its photos), and Photo
+    /// Merge counts.
+    pub fn marked(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
+        if !self.explicit {
+            return s.selected_with_stacks();
+        }
+        s.catalog.stack_of(self.clicked).filter(|st| st.collapsed).map_or_else(|| vec![self.clicked], |st| st.photos.clone())
+    }
+
+    /// `params` with `key` naming `ids` when the menu doesn't act on the selection; else as given, and the command
+    /// takes the selection.
+    fn name(&self, mut p: serde_json::Value, key: &str, ids: serde_json::Value) -> serde_json::Value {
+        if self.explicit
+            && let Some(o) = p.as_object_mut()
+        {
+            o.insert(key.into(), ids);
+        }
+        p
+    }
+
+    /// `params` naming the clicked photo as `ids` (commands of several photos).
+    pub fn ids(&self, p: serde_json::Value) -> serde_json::Value {
+        self.name(p, "ids", json!([self.clicked.0]))
+    }
+
+    /// `params` naming the clicked photo as `id`, selected or not: commands of one photo, which otherwise take the
+    /// active one (the menu may be open on another photo of the selection).
+    pub fn id(&self, mut p: serde_json::Value) -> serde_json::Value {
+        if let Some(o) = p.as_object_mut() {
+            o.insert("id".into(), json!(self.clicked.0));
+        }
+        p
+    }
+
+    /// `params` naming [`Self::marked`] as `ids`.
+    pub fn marks(&self, s: &lcc_engine::Session, p: serde_json::Value) -> serde_json::Value {
+        let ids: Vec<u64> = self.marked(s).iter().map(|i| i.0).collect();
+        self.name(p, "ids", json!(ids))
+    }
+
+    /// Before an item whose dialog (or confirmation) reads the selection when it closes: select the clicked photo
+    /// when it isn't selected, as a left-click does, so the dialog is about it. Only choosing such an item changes
+    /// the selection; the right-click didn't.
+    pub fn select_for_dialog(&self, app: &mut LccApp) {
+        if self.explicit {
+            let _ = app.run("library.select", json!({"ids": [self.clicked.0]}));
+        }
+    }
+}
+
+/// A flag, rating or label from the photo menu: on the selection as the Photo menu runs it (culling views: the
+/// active photo; then auto-advance); on a photo that isn't selected, on it (its collapsed stack), and the active
+/// photo stays where it is.
+fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) {
+    if t.explicit {
+        let p = t.marks(&app.session, params);
+        let _ = app.run(cmd, p);
+    } else {
+        let _ = crate::menubar::run_item(app, cmd, params);
+    }
+}
+
+/// A menu item, as widget `contextMenu:<name>` for the control channel.
+fn item(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
+    let r = ui.add_enabled(enabled, egui::Button::new(label));
+    register(ui.ctx(), format!("contextMenu:{name}"), r.rect);
+    r
+}
+
+/// A submenu of the photo menu, as widget `contextMenu:<name>`.
+fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui)) {
+    let r = crate::widgets::menu_button(ui, label, add);
+    register(ui.ctx(), format!("contextMenu:{name}"), r.response.rect);
+}
+
+/// The photo menu for photo `id` (right-click on a thumbnail, the loupe, a Compare or Survey tile). What each item
+/// acts on: [`MenuTargets`]. Items that run a command pass the clicked photo as `ids` / `id` when it isn't selected;
+/// items that open a dialog reading the selection select it first ([`MenuTargets::select_for_dialog`]); Open in
+/// Detail opens it.
+pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = MenuTargets::of(&app.session, id);
+    // Open in Detail opens the photo right-clicked, as a double-click does: it becomes the active one (in a
+    // selection that holds it, the selection stays)
+    if item(ui, "openInDetail", crate::i18n::tr("Open in Detail"), true).clicked() {
+        if t.explicit {
+            let _ = app.run("library.select", json!({"ids": [id.0]}));
+        } else if app.session.active() != Some(id) {
+            let ids: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
+            let _ = app.run("library.select", json!({"ids": ids, "active": id.0}));
+        }
         let _ = app.run("view.detail", json!({}));
     }
     // a photo that doesn't work: the frames around it in its folder, imported or not
@@ -2262,87 +2371,84 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.toast_error(ui.ctx(), e);
     }
     // Photo ▸ Edit In: a copy with this photo's edits, opened in PhotoCraft or another editor
-    // (desktop only: the web can't start programs)
-    ui.add_enabled_ui(crate::menus::ui_enabled(app, "photo.editInPhotoCraft"), |ui| {
-        crate::widgets::menu_button(ui, crate::i18n::tr("Edit In"), |ui| {
-            if ui.button(crate::i18n::tr("Edit in PhotoCraft")).clicked() {
-                let _ = app.run("photo.editInPhotoCraft", json!({}));
-            }
-            if ui.button(crate::i18n::tr("Edit in Other Editor")).clicked() {
-                let _ = app.run("photo.editInExternal", json!({}));
-            }
-            if ui.button(crate::i18n::tr("Edit in Default Editor")).clicked() {
-                let _ = app.run("photo.editInDefault", json!({}));
+    // (desktop only: the web can't start programs). Each asks first or hands the active photo
+    // over: the photo right-clicked is selected first.
+    let edit_in = app.services.open_with.is_some();
+    ui.add_enabled_ui(edit_in, |ui| {
+        submenu(ui, "editIn", crate::i18n::tr("Edit In"), |ui| {
+            for (name, cmd, label) in [
+                ("editInPhotoCraft", "photo.editInPhotoCraft", "Edit in PhotoCraft"),
+                ("editInExternal", "photo.editInExternal", "Edit in Other Editor"),
+                ("editInDefault", "photo.editInDefault", "Edit in Default Editor"),
+            ] {
+                if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                    t.select_for_dialog(app);
+                    let _ = app.run(cmd, json!({}));
+                }
             }
             // the raw itself, unrendered: for a raw developer set as the other editor
-            if ui
-                .add_enabled(
-                    crate::menus::ui_enabled(app, "photo.openOriginalInExternal"),
-                    egui::Button::new(crate::i18n::tr("Open Original in Other Editor (RAW, no copy)")),
-                )
-                .clicked()
-            {
+            let raw = crate::menus::opens_original(app, Some(id));
+            if item(ui, "openOriginalInExternal", crate::i18n::tr("Open Original in Other Editor (RAW, no copy)"), raw).clicked() {
+                t.select_for_dialog(app);
                 let _ = app.run("photo.openOriginalInExternal", json!({}));
             }
         });
     });
     ui.separator();
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Flag"), |ui| {
+    submenu(ui, "setFlag", crate::i18n::tr("Set Flag"), |ui| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
-            if ui.button(crate::i18n::tr(l)).clicked() {
-                let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
+            if item(ui, &format!("flag:{f}"), crate::i18n::tr(l), true).clicked() {
+                mark(app, t, "photo.flag", json!({"flag": f}));
             }
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Rating"), |ui| {
+    submenu(ui, "setRating", crate::i18n::tr("Set Rating"), |ui| {
         for r in 0..=5 {
-            if ui.button(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }).clicked() {
-                let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
+            if item(ui, &format!("rating:{r}"), if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }, true).clicked() {
+                mark(app, t, "photo.rate", json!({"rating": r}));
             }
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| label_menu(app, ui));
-    crate::widgets::menu_button(ui, crate::i18n::tr("Assisted Culling"), |ui| {
-        if ui.button(crate::i18n::tr("Mark as Select")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "select"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Mark as Reject")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "reject"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Clear Badge")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "clear"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Restore Automatic Badge")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "auto"}));
-            ui.close();
+    submenu(ui, "setLabel", crate::i18n::tr("Set Color Label"), |ui| label_menu(app, ui, t));
+    submenu(ui, "assistedCulling", crate::i18n::tr("Assisted Culling"), |ui| {
+        for (name, label, badge) in [
+            ("badge:select", "Mark as Select", "select"),
+            ("badge:reject", "Mark as Reject", "reject"),
+            ("badge:clear", "Clear Badge", "clear"),
+            ("badge:auto", "Restore Automatic Badge", "auto"),
+        ] {
+            if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                let _ = app.run("cull.setBadge", t.ids(json!({"badge": badge})));
+                ui.close();
+            }
         }
         ui.separator();
-        if ui.button(crate::i18n::tr("Assisted Culling…")).clicked() {
+        // the dialog and the burst stacker work on the selection
+        if item(ui, "cullDialog", crate::i18n::tr("Assisted Culling…"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.cull", json!({}));
             ui.close();
         }
-        if ui.button(crate::i18n::tr("Stack Similar Bursts")).clicked() {
+        if item(ui, "stackBursts", crate::i18n::tr("Stack Similar Bursts"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("cull.stackBursts", json!({}));
             ui.close();
         }
     });
-    // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
+    // the keyword shortcut (Set Keyword Shortcut…), given to the menu's photos
     let keywords = app.session.keyword_shortcut.clone();
     if !keywords.is_empty() {
         let names = keywords.iter().map(|k| k.replace('|', " › ")).collect::<Vec<_>>().join(", ");
         let add = ui.button(crate::i18n::tr_format!("Add Keyword “{keywords}”", keywords = names));
         register(ui.ctx(), "button:contextAddKeywordShortcut", add.rect);
         if add.clicked() {
-            let _ = app.run("photo.setMeta", json!({"addKeywords": keywords}));
+            let _ = app.run("photo.setMeta", t.ids(json!({"addKeywords": keywords})));
             ui.close();
         }
     }
     ui.separator();
-    quick_collection_item(app, ui);
-    if local_only(app, &app.session.selected()) {
+    quick_collection_item(app, ui, t);
+    if local_only(app, &t.photos(&app.session)) {
         // albums hold library photos (issue #684): nothing here to add until they join My Photos
         let add = ui.add_enabled(false, egui::Button::new(crate::i18n::tr("Add to Collection"))).on_disabled_hover_text(albums_hint());
         register(ui.ctx(), "button:contextAddToAlbum", add.rect);
@@ -2354,7 +2460,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let b = ui.button(name);
                 register(ui.ctx(), format!("button:contextAlbum:{aid}"), b.rect);
                 if b.clicked() {
-                    match app.run("album.addPhotos", json!({"id": aid})) {
+                    match app.run("album.addPhotos", t.ids(json!({"id": aid}))) {
                         Ok(r) => toast_skipped(app, ui.ctx(), &r),
                         Err(e) => app.toast_error(ui.ctx(), e),
                     }
@@ -2368,14 +2474,15 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let new = ui.button(crate::i18n::tr("New Collection…"));
             register(ui.ctx(), "button:contextNewAlbum", new.rect);
             if new.clicked() {
+                t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
-            // in a (non-smart) album: take the selection out of it, or make this photo its cover
+            // in a (non-smart) album: take the menu's photos out of it, or make this photo its cover
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
-                if ui.button(crate::i18n::tr("Remove from Collection")).clicked() {
-                    let _ = app.run("album.removePhotos", json!({"id": aid.0}));
+                if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
+                    let _ = app.run("album.removePhotos", t.ids(json!({"id": aid.0})));
                 }
                 if ui.button(crate::i18n::tr("Set as Collection Cover")).clicked() {
                     let _ = app.run("album.setCover", json!({"id": aid.0, "photo": id.0}));
@@ -2384,49 +2491,54 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
     }
-    crate::widgets::menu_button(ui, crate::i18n::tr("Virtual Copy & Version"), |ui| {
-        if ui.button(crate::i18n::tr("Create Virtual Copy")).clicked() {
-            let _ = app.run("photo.virtualCopy", json!({}));
+    submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
+        // (the new copy becomes the selection, as the Photo menu's does)
+        if item(ui, "virtualCopy", crate::i18n::tr("Create Virtual Copy"), true).clicked() {
+            let _ = app.run("photo.virtualCopy", t.ids(json!({})));
         }
-        if ui.button(crate::i18n::tr("Create Version")).clicked() {
-            let _ = app.run("version.create", json!({}));
+        if item(ui, "createVersion", crate::i18n::tr("Create Version"), true).clicked() {
+            let _ = app.run("version.create", t.id(json!({})));
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Stack"), |ui| {
+    submenu(ui, "stack", crate::i18n::tr("Stack"), |ui| {
         let stacked = app.session.catalog.stack_of(id).is_some();
-        let several = app.session.selection.ids.len() > 1;
-        for (label, cmd, on) in [
-            ("Group into Stack", "stack.group", several),
-            ("Ungroup Stack", "stack.ungroup", stacked),
-            ("Remove from Stack", "stack.remove", stacked),
-            ("Set as Top of Stack", "stack.setTop", stacked),
-            ("Move Up in Stack", "stack.moveUp", stacked),
-            ("Move Down in Stack", "stack.moveDown", stacked),
-            ("Split Stack", "stack.split", stacked),
-            ("Expand/Collapse Stack", "stack.toggle", stacked),
+        // grouping needs several photos: only the selection has them
+        let several = !t.explicit && app.session.selection.ids.len() > 1;
+        for (name, label, cmd, on, one) in [
+            ("stackGroup", "Group into Stack", "stack.group", several, false),
+            ("stackUngroup", "Ungroup Stack", "stack.ungroup", stacked, false),
+            ("stackRemove", "Remove from Stack", "stack.remove", stacked, false),
+            ("stackSetTop", "Set as Top of Stack", "stack.setTop", stacked, true),
+            ("stackMoveUp", "Move Up in Stack", "stack.moveUp", stacked, true),
+            ("stackMoveDown", "Move Down in Stack", "stack.moveDown", stacked, true),
+            ("stackSplit", "Split Stack", "stack.split", stacked, true),
+            ("stackToggle", "Expand/Collapse Stack", "stack.toggle", stacked, false),
         ] {
-            if ui.add_enabled(on, egui::Button::new(crate::i18n::tr(label))).clicked() {
-                let _ = app.run(cmd, json!({}));
+            if item(ui, name, crate::i18n::tr(label), on).clicked() {
+                let p = if one { t.id(json!({})) } else { t.ids(json!({})) };
+                let _ = app.run(cmd, p);
             }
         }
         ui.separator();
         if ui.button(crate::i18n::tr("Auto-Stack by Capture Time…")).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.autoStack", json!({}));
         }
     });
     ui.separator();
-    if ui.button(crate::i18n::tr("Copy Edit Settings")).clicked() {
-        let _ = app.run("develop.copy", json!({}));
+    if item(ui, "copySettings", crate::i18n::tr("Copy Edit Settings"), true).clicked() {
+        let _ = app.run("develop.copy", t.id(json!({})));
     }
-    if ui.add_enabled(app.session.clipboard.is_some(), egui::Button::new(crate::i18n::tr("Paste Edit Settings"))).clicked() {
-        let _ = app.run("develop.paste", json!({}));
+    if item(ui, "pasteSettings", crate::i18n::tr("Paste Edit Settings"), app.session.clipboard.is_some()).clicked() {
+        let _ = app.run("develop.paste", t.ids(json!({})));
     }
-    crate::widgets::menu_button(ui, crate::i18n::tr("Develop Settings"), |ui| {
+    submenu(ui, "developSettings", crate::i18n::tr("Develop Settings"), |ui| {
         if ui.add_enabled(app.session.clipboard.is_some(), egui::Button::new(crate::i18n::tr("Paste Selected Settings…"))).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.pasteSettings", json!({}));
         }
-        if ui.button(crate::i18n::tr("Reset Edits")).clicked() {
-            let _ = app.run("develop.reset", json!({}));
+        if item(ui, "resetEdits", crate::i18n::tr("Reset Edits"), true).clicked() {
+            let _ = app.run("develop.reset", t.ids(json!({})));
         }
         let live = super::compare::live(app, id);
         let set_reference = ui
@@ -2438,9 +2550,11 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             app.toast_error(ui.ctx(), e);
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Photo Merge"), |ui| {
-        let n = app.session.selected_with_stacks().len();
-        for (id, label) in [
+    submenu(ui, "photoMerge", crate::i18n::tr("Photo Merge"), |ui| {
+        // (the merge dialogs read the selection: the photo right-clicked is selected first; alone, with its
+        // collapsed stack's photos, it can be enough)
+        let n = t.marked(&app.session).len();
+        for (cmd, label) in [
             ("dialog.mergeHdr", "HDR…"),
             ("dialog.mergePanorama", "Panorama…"),
             ("dialog.mergeHdrPanorama", "HDR Panorama…"),
@@ -2448,49 +2562,58 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             (crate::menus::PIXEL_SHIFT_ID, crate::menus::PIXEL_SHIFT_LABEL),
             (crate::menus::PIXEL_SHIFT_PLAIN_ID, crate::menus::PIXEL_SHIFT_PLAIN_LABEL),
         ] {
-            if ui.add_enabled(n >= 2, egui::Button::new(crate::i18n::tr(label))).clicked() {
-                let _ = app.run(id, json!({}));
+            if item(ui, cmd, crate::i18n::tr(label), n >= 2).clicked() {
+                t.select_for_dialog(app);
+                let _ = app.run(cmd, json!({}));
             }
         }
         ui.separator();
-        let can_delete_sources = crate::menus::ui_enabled(app, crate::menus::DELETE_SOURCES_ID);
-        if ui.add_enabled(can_delete_sources, egui::Button::new(crate::i18n::tr(crate::menus::DELETE_SOURCES_LABEL))).clicked() {
+        // (a merged photo's sources: it asks first, about the active photo, so the one right-clicked is selected first)
+        let can_delete_sources = crate::menus::merge_sources_present(app, Some(id));
+        if item(ui, "deleteMergeSources", crate::i18n::tr(crate::menus::DELETE_SOURCES_LABEL), can_delete_sources).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run(crate::menus::DELETE_SOURCES_ID, json!({}));
         }
     });
     ui.separator();
-    crate::widgets::menu_button(ui, crate::i18n::tr("Rotate"), |ui| {
-        if ui.button(crate::i18n::tr("Rotate Left")).clicked() {
-            let _ = app.run("photo.rotateLeft", json!({}));
+    submenu(ui, "rotate", crate::i18n::tr("Rotate"), |ui| {
+        if item(ui, "rotateLeft", crate::i18n::tr("Rotate Left"), true).clicked() {
+            let _ = app.run("photo.rotateLeft", t.ids(json!({})));
         }
-        if ui.button(crate::i18n::tr("Rotate Right")).clicked() {
-            let _ = app.run("photo.rotateRight", json!({}));
+        if item(ui, "rotateRight", crate::i18n::tr("Rotate Right"), true).clicked() {
+            let _ = app.run("photo.rotateRight", t.ids(json!({})));
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("File"), |ui| {
-        if ui.button(crate::i18n::tr("Rename…")).clicked() {
+    submenu(ui, "file", crate::i18n::tr("File"), |ui| {
+        if item(ui, "rename", crate::i18n::tr("Rename…"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.rename", json!({}));
         }
         let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
         if can_pick && ui.button(crate::i18n::tr("Move to Folder…")).clicked() {
             // the folder dialog goes through the shared picker (off the UI thread where the host has
-            // one: then photo.moveToFolder runs when it closes)
+            // one: then photo.moveToFolder runs when it closes, with the photos named here)
+            let p = t.ids(json!({}));
             let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
             let picked =
-                crate::pick::ask(app, "photo.moveToFolder", &json!({}), "folder", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
+                crate::pick::ask(app, "photo.moveToFolder", &p, "folder", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
             if let crate::pick::Picked::Now(v) = picked
                 && let Some(into) = v.into_iter().next()
             {
-                match app.run("photo.moveToFolder", json!({"folder": into})) {
+                let mut p = p;
+                if let Some(o) = p.as_object_mut() {
+                    o.insert("folder".into(), json!(into));
+                }
+                match app.run("photo.moveToFolder", p) {
                     Ok(r) if r.field("moved").as_u64().unwrap_or(0) == 0 => app.toast(ui.ctx(), crate::i18n::tr_format!("Moved {} photo(s)", 0)),
                     Ok(_) => {}
                     Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
         }
-        if ui.button(crate::i18n::tr("Reload from Disk")).clicked() {
+        if item(ui, "reload", crate::i18n::tr("Reload from Disk"), true).clicked() {
             // the files are read in the background (activity row `reload`)
-            if let Err(e) = app.run("photo.reload", json!({})) {
+            if let Err(e) = app.run("photo.reload", t.ids(json!({}))) {
                 app.toast_error(ui.ctx(), e);
             }
         }
@@ -2498,13 +2621,12 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         // (a cached answer, checked off the UI thread)
         let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
         if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("photo.locate", json!({}));
         }
-        if ui
-            .add_enabled(crate::menus::ui_enabled(app, "app.showInFinder"), egui::Button::new(crate::i18n::tr(crate::menus::reveal_label())))
-            .clicked()
-        {
-            let _ = app.run("app.showInFinder", json!({}));
+        let reveal = crate::menus::can_reveal(app, &t.photos(&app.session));
+        if item(ui, "showInFinder", crate::i18n::tr(crate::menus::reveal_label()), reveal).clicked() {
+            let _ = app.run("app.showInFinder", t.ids(json!({})));
         }
         // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
         // (the photo right-clicked, which a multi-selection may leave other than the active one)
@@ -2526,13 +2648,14 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     }
     ui.separator();
-    if ui.button(crate::i18n::tr("Export…")).clicked() {
+    if item(ui, "export", crate::i18n::tr("Export…"), true).clicked() {
+        t.select_for_dialog(app);
         let _ = app.run("file.export", json!({}));
     }
     crate::widgets::menu_button(ui, crate::i18n::tr("Export with Preset"), |ui| {
         for (p, _) in app.session.all_export_presets() {
             if ui.button(&p.name).clicked() {
-                match app.run("app.export", json!({"preset": p.name, "background": true})) {
+                match app.run("app.export", t.ids(json!({"preset": p.name, "background": true}))) {
                     Ok(r) if r.get("background").is_some() => {}
                     Ok(r) => {
                         let n = r.field("files").as_array().map_or(0, Vec::len);
@@ -2544,30 +2667,35 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     ui.separator();
-    if crate::menubar::selection_deleted(app) {
-        if ui.button(crate::i18n::tr("Restore")).clicked() {
-            let _ = app.run("photo.restore", json!({}));
+    // Recently Deleted's items for the menu's photos; Delete and Delete Permanently ask first, about the
+    // selection: the photo right-clicked is selected first
+    let deleted = t.photos(&app.session).iter().any(|p| app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
+    if deleted {
+        if item(ui, "restore", crate::i18n::tr("Restore"), true).clicked() {
+            let _ = app.run("photo.restore", t.ids(json!({})));
         }
-        if ui.button(crate::i18n::tr("Delete Permanently")).clicked() {
+        if item(ui, "deletePermanently", crate::i18n::tr("Delete Permanently"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = crate::menubar::run_item(app, "photo.deletePermanently", json!({}));
         }
     } else {
         let delete = ui.button(crate::i18n::tr("Delete Photo"));
         register(ui.ctx(), "button:contextDeletePhoto", delete.rect);
         if delete.clicked() {
+            t.select_for_dialog(app);
             let _ = crate::menubar::run_item(app, "photo.delete", json!({}));
         }
     }
 }
 
 /// Add to / Remove from Quick Collection (B), as Lightroom Classic's photo menu has it: the target
-/// album when one is set, labelled by whether the whole selection is already in it.
-fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
+/// album when one is set, labelled by whether the menu's photos are all in it already.
+fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
     let s = &app.session;
     let target = s.target_album.filter(|a| s.catalog.album(*a).is_some_and(|al| !al.is_smart() && !al.folder));
     let quick = target.is_none();
     let album = target.or_else(|| s.catalog.quick_collection()).and_then(|a| s.catalog.album(a));
-    let sel = s.selected();
+    let sel = t.photos(s);
     let all_in = !sel.is_empty() && album.is_some_and(|al| sel.iter().all(|t| al.photos.contains(t)));
     let text = match (all_in, quick) {
         (false, true) => "Add to Quick Collection",
@@ -2580,10 +2708,11 @@ fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
     if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "album.toggleTarget") {
         b = b.shortcut_text(crate::menubar::shortcut_text(sc, mac));
     }
-    let r = ui.add_enabled(crate::menus::ui_enabled(app, "album.toggleTarget"), b);
+    let on = if t.explicit { !local_only(app, &[t.clicked]) } else { crate::menus::ui_enabled(app, "album.toggleTarget") };
+    let r = ui.add_enabled(on, b);
     register(ui.ctx(), "button:contextQuickCollection", r.rect);
     if r.clicked() {
-        match app.run("album.toggleTarget", json!({})) {
+        match app.run("album.toggleTarget", t.ids(json!({}))) {
             Ok(r) => toast_skipped(app, ui.ctx(), &r),
             Err(e) => app.toast_error(ui.ctx(), e),
         }
