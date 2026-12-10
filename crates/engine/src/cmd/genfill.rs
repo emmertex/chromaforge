@@ -338,15 +338,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 let (spot, share) = spot_from_mask(s, id, mid, mode).map_err(|e| bad(c, e))?;
                 // a removal the user did not ask for by name, or one that takes a big part of the photo, is confirmed first
-                if !bool_or(p, "confirm", false) {
-                    if let Some(why) = large_removal(&mask_name, share, named.is_some()) {
-                        s.genfill.pending_removal = Some(crate::genfill::PendingRemoval {
-                            mask: mid,
-                            mode: str_param(p, "mode").unwrap_or("fill").to_string(),
-                            question: why.clone(),
-                        });
-                        return Err(bad(c, why));
-                    }
+                if !bool_or(p, "confirm", false)
+                    && let Some(why) = large_removal(&mask_name, share, named.is_some())
+                {
+                    s.genfill.pending_removal = Some(crate::genfill::PendingRemoval {
+                        mask: mid,
+                        mode: str_param(p, "mode").unwrap_or("fill").to_string(),
+                        question: why.clone(),
+                    });
+                    return Err(bad(c, why));
                 }
                 let mut d = (*d).clone();
                 if bool_or(p, "deleteMask", true) {
