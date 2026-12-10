@@ -320,7 +320,6 @@ mod tests {
         let tall = aliased(2000);
         assert!(tall.len() < 8 * 2000 * 3);
         assert_eq!(rgb_preview(&Tiff::parse(&tall).unwrap(), &tall), None);
-        // short preview strip gives none
         // A preview strip cut short by a truncated file gives no preview, not a partial picture.
         {
             let mut ifd0 = rgb_ifd();

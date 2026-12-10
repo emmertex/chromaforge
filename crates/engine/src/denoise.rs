@@ -41,7 +41,6 @@ use crate::merge::ByteReader;
 use crate::model_download::Downloads;
 use crate::{Selection, Session};
 
-/// Extension of a product file.
 pub const EXT: &str = "lcdn";
 /// Where the products of a library are kept, inside the library's folder (safe to delete, like `thumbs/`).
 pub const DIR: &str = "denoise";
@@ -60,7 +59,6 @@ const SETTINGS_TTL: Duration = Duration::from_secs(2);
 /// Stack of the threads that run the model (the runtime recurses through its graph).
 pub(crate) const STACK: usize = 16 << 20;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the model
 
 /// Where the model runs (Settings ▸ AI Denoise ▸ Speed; `denoise.settings {runOn}`).
@@ -340,7 +338,6 @@ struct CardSide {
     gpu: OnceLock<Result<GpuSide, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -857,7 +854,6 @@ impl Model for Network {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the built-in denoiser on the graphics card
 
 /// The noise the check tile is made with and the built-in denoiser is told for it (variance = a · signal + b).
@@ -965,7 +961,6 @@ struct BuiltinSide {
     gpu: OnceLock<Result<BuiltinGpu, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -1015,7 +1010,6 @@ pub(crate) fn builtin_marker(onnx: &Path) -> PathBuf {
 
 #[cfg(feature = "denoise")]
 impl BuiltinCard {
-    /// The side at `i` ([`lcc_gpu::nn::CARDS`]' order).
     fn side(&self, i: usize) -> Option<&BuiltinSide> {
         self.sides.get(i)
     }
@@ -1129,7 +1123,6 @@ impl BuiltinCard {
         Some(v)
     }
 
-    /// Where the tiles run (see [`Model::device`]).
     fn device(&self, run_on: RunOn) -> Value {
         if run_on != RunOn::Cpu && self.sides.iter().any(|s| s.gpu.get().is_none()) {
             return json!({"kind": "pending"});
@@ -1149,7 +1142,6 @@ struct CardRunner {
     gpu: lcc_gpu::bm3d::BuiltinRunner,
     cpu: lcc_denoise::builtin::Builtin,
     card: Arc<BuiltinCard>,
-    /// The leased side ([`BuiltinCard::lease`]).
     side: usize,
 }
 
@@ -1263,7 +1255,6 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
 /// A model that is loaded on first use and kept, shared by the background job and the exports.
 pub(crate) type ModelSlot = Arc<Mutex<Option<Arc<dyn Model>>>>;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // settings and installed models
 
 /// `settings.json` in the models folder.
@@ -1422,7 +1413,6 @@ pub(crate) struct Active {
     pub model: ModelSlot,
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // products
 
 /// Which kind of model photo `p` takes: a raw developed from its sensor data takes a Bayer model, a finished picture
@@ -1506,7 +1496,6 @@ impl Drop for Slot {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // making a product
 
 /// Everything a thread needs to make one product, detached from the session.
@@ -1798,7 +1787,6 @@ fn make_rgb_product(spec: &JobSpec, bytes: Vec<u8>, progress: Option<&Progress>,
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the session's state
 
 /// How hard the background work may go (the app picks it from what the user is doing, like the face scan).
@@ -1846,7 +1834,6 @@ pub enum PhotoState {
     /// Its picture is made: the Amount slider works.
     Ready,
     Queued {
-        /// Photos ahead of it (0 = next).
         ahead: usize,
     },
     Running {
@@ -1913,7 +1900,6 @@ pub(crate) struct State {
     failed: HashMap<PhotoId, Failure>,
     /// Counts every change of what is ready, so the interface knows to draw again.
     pub generation: u64,
-    /// Photos made since the session started.
     made: u64,
     /// AI Denoise's batch row in the activity stack, while a photo is being made or waits its
     /// turn: the photos done and failed since the queue was last idle, and the time left.
@@ -2731,7 +2717,6 @@ mod gpu_tests {
         two_cards(Err(lcc_gpu::nn::NO_SECOND_CARD.into()), editing)
     }
 
-    /// The two cards' sides, set up as given.
     fn two_cards(second: Result<GpuSide, String>, editing: Result<GpuSide, String>) -> [CardSide; 2] {
         use lcc_gpu::nn::Card;
         let side = |card, g| {

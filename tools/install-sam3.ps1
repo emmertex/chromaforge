@@ -1,9 +1,7 @@
-# Install the SAM 3 model for the app's Object and Describe masks on Windows
-# (see docs/ai-masks.md; tools/install-sam3.sh is the macOS/Linux version). The desktop app
-# offers to download the model itself when an AI mask first needs it; this is for developers.
-#
-# facebook/sam3 is gated: accept the SAM License at https://huggingface.co/facebook/sam3, wait
-# for approval, then:   $env:HF_TOKEN = "hf_..." ; .\tools\install-sam3.ps1
+# Install the SAM 3 model for the app's Object and Describe masks on Windows (docs/ai-masks.md;
+# tools/install-sam3.sh is the macOS/Linux version). The app downloads it on demand; this is for
+# developers. facebook/sam3 is gated: accept the SAM License at
+# https://huggingface.co/facebook/sam3, wait for approval, then: $env:HF_TOKEN = "hf_..." ; .\tools\install-sam3.ps1
 param(
     [string]$Dir = "",
     [string]$Repo = "facebook/sam3",
@@ -40,8 +38,8 @@ if ($Token) { $Headers["Authorization"] = "Bearer $Token" }
 $Base = "https://huggingface.co/$Repo/resolve/main"
 foreach ($f in $Files + "model.safetensors") {
     Write-Host "fetching $f"
-    # into a .part file, moved into place only when complete (and, for the weights, verified):
-    # a failed or damaged download never ends up under the real name
+    # download to .part, moved into place only when complete (weights: SHA-256 verified): a failed
+    # or damaged download never ends up under the real name
     $final = Join-Path $Dir $f
     $part = "$final.part"
     Remove-Item -Force -ErrorAction SilentlyContinue $part

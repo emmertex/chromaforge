@@ -412,7 +412,6 @@ pub(crate) fn library_id(dir: &Path) -> String {
     }
 }
 
-/// The folder stamps of the last poll ([`crate::folder_watch`]).
 const FOLDER_STAMPS: &str = "folder-stamps.json";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -424,19 +423,14 @@ struct PrefsFile {
     last_export: Option<serde_json::Value>,
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
-    /// The user's export presets.
     export_presets: Vec<crate::export::ExportPreset>,
-    /// Print templates.
     print_templates: Vec<crate::print::template::PrintTemplate>,
     /// Print Template Browser folders, empty ones included.
     print_template_folders: Vec<String>,
-    /// Metadata presets.
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
-    /// Filter presets.
     filter_presets: Vec<crate::cmd::filters::FilterPreset>,
-    /// Point-curve presets.
     curve_presets: Vec<crate::cmd::curves::CurvePreset>,
     /// The crop tool's saved and hidden aspect ratios.
     crop_aspects: crate::cmd::crop_aspects::CropAspects,
@@ -448,7 +442,6 @@ struct PrefsFile {
     label_sets: Vec<crate::cmd::manage::LabelSet>,
     /// File-name templates saved by name (Rename Photos, Export).
     naming_presets: Vec<crate::cmd::manage::NamingPreset>,
-    /// Imported LUT profiles.
     lut_profiles: Vec<crate::cmd::lut_profiles::LutProfile>,
     /// Keyword sets, the one in use, recent keywords.
     keyword_sets: Vec<crate::cmd::keywords::KeywordSet>,
@@ -457,7 +450,6 @@ struct PrefsFile {
     /// The single keyword shortcut of older libraries; read, written empty.
     keyword_shortcut: Option<String>,
     keyword_shortcuts: Vec<String>,
-    /// Develop defaults for imported photos.
     import: crate::import::ImportDefaults,
     /// The default camera profile per camera model (`""` = every camera; issue #723).
     camera_profile_defaults: std::collections::BTreeMap<String, String>,
@@ -481,9 +473,7 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    /// Slideshow playback settings.
     slideshow: crate::slideshow::PlaybackSettings,
-    /// Slideshow slide layout (margins, options, backdrop).
     slide_layout: crate::slide::SlideSettings,
     /// Slideshow overlays.
     slide_overlays: crate::slide_overlay::OverlaySettings,
@@ -536,7 +526,6 @@ fn poll_compaction(lib: &mut Library) {
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `a` and `b` name the same directory.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,

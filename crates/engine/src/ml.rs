@@ -53,7 +53,6 @@ fn row_controls(paused: bool) -> crate::activity::Controls {
 /// Staging folder inside `ml_models_dir` for in-progress model downloads.
 pub const STAGING_DIR: &str = ".downloads";
 
-/// Settings file inside `ml_models_dir` recording the chosen models.
 const SETTINGS_FILE: &str = "settings.json";
 
 /// Long edge of the preview decoded for CLIP embedding (more than 2× the 224 px input).
@@ -421,14 +420,11 @@ pub(crate) struct State {
     paused_row: Option<TaskGuard>,
     /// Bumped whenever the library or active model changes so stale in-flight results are ignored.
     pub epoch: u64,
-    /// Current pace set by `ml.pump`.
     pace: Arc<AtomicU8>,
-    /// Active or completed model downloads.
     pub downloads: Downloads,
     /// Loaded encoder (`(tag, encoder)`).
     #[cfg(not(target_arch = "wasm32"))]
     encoder: Option<(String, Arc<dyn Encoder>)>,
-    /// Active model's embedding store.
     pub store: Option<Store>,
     /// Path to `ml-embeddings-<id>.bin` when the library is on disk.
     pub store_path: Option<PathBuf>,

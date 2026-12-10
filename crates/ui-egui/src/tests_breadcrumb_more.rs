@@ -1,6 +1,3 @@
-//! The folder view's breadcrumb collapses the folders above the last few into "…": a click on it
-//! lists those folders, and each one opens.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -19,7 +16,7 @@ fn the_breadcrumb_dots_list_the_hidden_folders_and_each_opens() {
     let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
     std::fs::write(deep.join("a.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    // the grid's folder view (with the Import tab, a browsed folder shows there instead)
+
     app.ui.settings.import_as_tab = false;
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let r = h.request("engine.execute", json!({"command": "library.browse", "params": {"path": deep.to_string_lossy()}}), T);
@@ -28,7 +25,7 @@ fn the_breadcrumb_dots_list_the_hidden_folders_and_each_opens() {
     h.settle(T);
     let names: Vec<&String> = h.app.widgets.iter().map(|(w, _)| w).filter(|w| w.starts_with("crumb:")).collect();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "crumb:more"), "a deep folder collapses its ancestors into …: {names:?} in {:?}", h.app.ui.view);
-    // the first folder of the path is hidden behind "…" until the menu opens
+
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "crumb:0"));
     assert_eq!(h.request("ui.clickWidget", json!({"id": "crumb:more"}), T)["ok"], true);
     h.step();

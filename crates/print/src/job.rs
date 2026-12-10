@@ -1,15 +1,4 @@
-//! Print job settings and how they become a [`Document`] of pages.
-//!
-//! The three layout styles of a print module:
-//! * **Single Image / Contact Sheet**: a [`Grid`] of equal cells, photos in order, pages repeated
-//!   until every photo is placed (or one photo repeated in every cell, one page per photo);
-//! * **Picture Package**: fixed cell sizes (e.g. one 5×7 and four 2.5×3.5 in) laid out
-//!   automatically, the same photo in every cell, one package per photo;
-//! * **Custom Package**: free cells placed by the user on one or more pages; photos fill the empty
-//!   cells in order, and cells that already name a photo keep it.
-//!
-//! Page options (photo info, page numbers, page info, identity plate) become text cells on each
-//! page, so the preview, JPEG and PDF all draw them through the same path.
+//! Print job settings and layout builder (`Single Image/Contact Sheet`, `Picture Package`, `Custom Package`).
 
 use lcc_layout::grid::Grid;
 use lcc_layout::{Align, Cell, CellKind, Color, CreationKind, Document, Fit, Insets, Page, PageLayout, Rect, Size, Stroke, TextCell, TextStyle};

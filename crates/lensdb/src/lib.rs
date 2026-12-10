@@ -1,19 +1,12 @@
-//! Lens correction profiles: distortion, transverse chromatic aberration (TCA) and vignetting.
+//! Lens correction profiles: distortion, transverse chromatic aberration (TCA) and vignetting, read from
+//! lensfun-format XML databases. The lensfun database is CC-BY-SA: read at run time only, never bundled.
 //!
-//! - [`model`]: the radial models (distortion poly3 / poly5 / PTLens, TCA linear / poly3, vignetting `pa`), and the
-//!   least-squares conversion to the DNG opcode polynomials (`WarpRectilinear`, `FixVignetteRadial`) the pipeline
-//!   already applies in its single geometry resample.
-//! - [`LensDb`]: profiles read from lensfun-format XML files in a directory the user supplies. The lensfun database
-//!   is CC-BY-SA; it is never bundled with the code or the binary, only read at run time from where the user put it.
-//! - [`LensDb::find_camera`] / [`LensDb::find_lens`]: identification from EXIF make / model / lens model strings,
-//!   with mount and crop-factor handling.
-//! - [`Profile::correction`]: the profile at a shot's focal length (and aperture / distance for vignetting),
-//!   interpolated between calibrated points, expressed as [`lcc_develop::EmbeddedLens`] for a given image.
+//! [`LensDb::find_camera`] / [`LensDb::find_lens`] identify by EXIF strings; [`Profile::correction`] interpolates
+//! at the shot's focal length (aperture / distance for vignetting) into the DNG opcode polynomials
+//! (`WarpRectilinear`, `FixVignetteRadial`) the pipeline applies in its single geometry resample.
 //!
-//! Sources: the lensfun database format and model formulas as described in lensfun's published documentation
-//! (database file format and lens calibration pages; no lensfun code was read), Panorama Tools' distortion model
-//! (a, b, c) as documented by the PanoTools wiki, Adobe DNG specification 1.6 (opcodes `WarpRectilinear`,
-//! `FixVignetteRadial`). Interpolation and fitting: own design.
+//! Sources: lensfun's published database-format and lens-calibration docs (no lensfun code read); PanoTools
+//! distortion model (PanoTools wiki); Adobe DNG 1.6. Interpolation and fitting: own design.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -26,14 +19,13 @@ use lcc_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp};
 use lcc_geom::Point;
 pub use model::{Distortion, Tca, Vignetting};
 
-/// Largest database file read (lensfun's biggest file is well under 1 MB).
+/// Largest database file read (lensfun's largest is far smaller).
 const MAX_FILE_BYTES: u64 = 16 << 20;
 /// Most files read from one directory.
 const MAX_FILES: usize = 2000;
-/// Most bytes of lens names that profiles may copy per parsed document (each calibration owns a copy): a real
-/// database copies about a megabyte.
+/// Most bytes of lens names a parsed document may copy: a real database needs about a megabyte.
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
-/// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
+/// Per copied name, besides its bytes: the `String` slot plus allocator header/rounding.
 const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
 /// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
 pub const MAX_WARP_ERROR: f64 = 0.001;
@@ -59,13 +51,13 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A camera body: what is needed to pick lenses (mount) and scale profiles (crop factor).
+/// A camera body: mount picks lenses, crop factor scales profiles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
     pub maker: String,
     pub model: String,
     pub mount: String,
-    /// Sensor crop relative to 35 mm; missing or invalid XML remains unknown.
+    /// Crop relative to 35 mm; missing/invalid XML stays unknown.
     pub crop_factor: Option<f64>,
 }
 
@@ -74,23 +66,23 @@ pub struct Camera {
 pub struct VignettingPoint {
     pub focal: f64,
     pub aperture: f64,
-    /// Focus distance, metres (lensfun uses 1000 for infinity).
+    /// Focus distance, metres (1000 = infinity).
     pub distance: f64,
     pub model: Vignetting,
 }
 
-/// A lens profile: names, mounts, the calibration frame and the calibrated points.
+/// A lens profile: names, mounts, calibration frame, calibrated points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub maker: String,
     /// Every name the lens goes by (EXIF variants, translations).
     pub models: Vec<String>,
     pub mounts: Vec<String>,
-    /// Crop factor of the calibration frame; missing or invalid XML remains unknown.
+    /// Calibration-frame crop factor; missing/invalid XML stays unknown.
     pub crop_factor: Option<f64>,
     /// Long / short side of the calibration frame.
     pub aspect_ratio: f64,
-    /// False for fisheye and other non-rectilinear projections: distortion is then not applied.
+    /// False for fisheye and other non-rectilinear projections: no distortion applied.
     pub rectilinear: bool,
     /// Sorted by focal length.
     pub distortion: Vec<(f64, Distortion)>,
@@ -106,10 +98,9 @@ pub struct Shot {
     pub aperture: Option<f64>,
     /// Focus distance, metres.
     pub distance: Option<f64>,
-    /// Crop factor of the recorded frame: the camera's (from [`LensDb::find_camera`]), or larger when the camera
-    /// recorded a crop of its sensor; the profile's own when unknown.
+    /// Recorded-frame crop factor: the camera's (or larger when the camera cropped), the profile's when unknown.
     pub crop_factor: Option<f64>,
-    /// Image size in pixels (the frame the correction is expressed for; the optical centre is its centre).
+    /// Frame size in pixels (the optical centre is its centre).
     pub width: f64,
     pub height: f64,
 }
@@ -122,8 +113,7 @@ pub struct LensDb {
 }
 
 impl LensDb {
-    /// Read every `*.xml` file in `dir` (lensfun database format). Unreadable or invalid files are skipped and
-    /// reported in the second value; only a directory that can't be listed is an error.
+    /// Reads every `*.xml` in `dir`. Bad files are skipped and reported; only an unlistable directory errors.
     pub fn load_dir(dir: &Path) -> Result<(LensDb, Vec<(String, Error)>), Error> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
@@ -180,8 +170,8 @@ impl LensDb {
         })
     }
 
-    /// The best profile for an EXIF lens model (and lens make, when the file has one), preferring lenses for the
-    /// camera's mount. `None` when no name is a convincing match.
+    /// Best profile for an EXIF lens name (and make, when available), preferring the camera's mount; `None`
+    /// without a convincing match.
     pub fn find_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>) -> Option<&Profile> {
         let by_name = self.best_lens(lens_make, lens_model, camera, |_| true);
         // a compact camera's built-in lens is named after the camera ("fixed lens"), not the EXIF focal range
@@ -197,20 +187,17 @@ impl LensDb {
         }
     }
 
-    /// [`find_lens`](Self::find_lens) among the profiles one of whose names is exactly `name`
-    /// ([`Profile::names_exactly`]), for names that carry no maker, such as [`spec_name`]s: another maker's lens with
-    /// the same specification scores as high, and must neither win nor, by coming first, hide the profile named so.
+    /// [`find_lens`](Self::find_lens) restricted to profiles one of whose names is exactly `name`
+    /// ([`Profile::names_exactly`]): for maker-less names ([`spec_name`]) a same-spec lens ties, and must
+    /// neither win nor, coming first, hide the profile named so.
     pub fn find_lens_named(&self, lens_make: Option<&str>, name: &str, camera: Option<&Camera>) -> Option<&Profile> {
         self.best_lens(lens_make, name, camera, |l| l.names_exactly(name))
     }
 
-    /// The profile of `camera`'s built-in lens for EXIF lens text such as a [`spec_name`] ("6-72mm f/2.7-3.5"), or
-    /// none for a file that names no lens: only profiles for the camera's own mount are considered, so another maker's
-    /// lens with the same specification can't win (as it could in [`find_lens`](Self::find_lens)'s match by name).
-    /// With several profiles on the mount (the lens alone, the lens with a converter) the focal range picks one, and
-    /// without it only a sole profile is taken. `None` for a body whose lens can be changed, since any lens of its
-    /// mount could be on it: the database starts the mount name of a camera with a fixed lens with a lower-case letter
-    /// ("canonG7X"), a body's with a capital ("Canon EF").
+    /// `camera`'s built-in-lens profile for EXIF text such as a [`spec_name`] ("6-72mm f/2.7-3.5"): only the
+    /// camera's own mount is considered, the focal range picks among several profiles, and only a sole profile
+    /// is taken without it. `None` on an interchangeable-lens body: a fixed-lens camera's mount name starts
+    /// lower-case ("canonG7X"), a body's with a capital ("Canon EF").
     pub fn find_built_in_lens(&self, lens_model: &str, camera: &Camera) -> Option<&Profile> {
         if !camera.mount.starts_with(char::is_lowercase) {
             return None;
@@ -219,8 +206,7 @@ impl LensDb {
     }
 
     fn best_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>, eligible: impl Fn(&Profile) -> bool) -> Option<&Profile> {
-        // designation codes ([`is_designation`]) are dropped on both sides: the database names carry them
-        // ("Macro B016"), a quoted full name may too, and EXIF alone never does
+        // designation codes ([`is_designation`]) are dropped both sides: database names carry them, EXIF never does
         let exif = db_name_tokens(lens_model);
         if exif.is_empty() {
             return None;
@@ -246,9 +232,8 @@ impl LensDb {
         best.map(|(_, l)| l)
     }
 
-    /// Compact cameras with a built-in lens: lensfun names the lens after the camera and gives it the camera's own
-    /// mount, while EXIF reports only a focal / aperture range ("6.0-72.0 mm f/2.7-3.5"). Match by mount, then by
-    /// how much of the calibrated focal range lies inside the EXIF focal range.
+    /// Compact-camera built-in lenses: lensfun names the lens after the camera with the camera's mount, while
+    /// EXIF reports only a focal/aperture range. Match by mount, then by calibrated focals inside the EXIF range.
     fn find_fixed_lens(&self, exif: &[String], cam: &Camera) -> Option<&Profile> {
         if cam.mount.is_empty() {
             return None;
@@ -259,7 +244,7 @@ impl LensDb {
             .filter(|l| l.mounts.iter().any(|m| m.eq_ignore_ascii_case(&cam.mount)))
             .filter(|l| !l.models.iter().any(|m| tokens(m).iter().any(|t| t == "mm")))
             .collect();
-        // an interchangeable mount has many lenses; a built-in lens has one or a few profiles
+        // an interchangeable mount has many lenses; a built-in one has one or a few
         if cands.is_empty() || cands.len() > MAX_FIXED_CANDIDATES {
             return None;
         }
@@ -289,14 +274,14 @@ impl LensDb {
 /// Most profiles a camera's mount may have for it to count as a built-in-lens mount.
 const MAX_FIXED_CANDIDATES: usize = 4;
 
-/// Drop the maker's words from a model name ("Canon PowerShot S5 IS" → "powershot s5 is").
+/// Drop the maker's first word from a model name ("Canon PowerShot S5 IS" → "powershot s5 is").
 fn strip_maker(model: Vec<String>, maker: &[String]) -> Vec<String> {
     let first = maker.first();
     let stripped: Vec<String> = model.iter().filter(|t| Some(*t) != first).cloned().collect();
     if stripped.is_empty() { model } else { stripped }
 }
 
-/// The numbers before the first "mm" in tokenised EXIF lens text: (shortest, longest) focal length.
+/// (Shortest, longest) focal before the first "mm" token in tokenised EXIF lens text.
 fn exif_focal_range(exif: &[String]) -> Option<(f64, f64)> {
     let end = exif.iter().position(|t| t == "mm")?;
     let nums: Vec<f64> = exif.get(..end)?.iter().filter_map(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).collect();
@@ -308,8 +293,7 @@ fn exif_focal_range(exif: &[String]) -> Option<(f64, f64)> {
 fn read_capped(path: &Path) -> Result<String, Error> {
     use std::io::Read;
     let io = |e: std::io::Error| Error::Io(e.to_string());
-    // the pathname is checked before opening (opening a FIFO for reading blocks until a writer appears), then the
-    // opened file again: a link or FIFO swapped in after the pathname check is refused too
+    // check the path before opening (a FIFO open blocks) and the opened file again, against a swap-in
     if !std::fs::metadata(path).map_err(io)?.is_file() {
         return Err(Error::Io(format!("{}: not a regular file", path.display())));
     }
@@ -329,7 +313,7 @@ fn read_capped(path: &Path) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Lower-case word tokens; letters and digits are split ("24-105mm" → 24, 105, mm), decimals kept ("2.8").
+/// Lower-case word tokens; letters/digits split ("24-105mm" → 24, 105, mm), decimals kept.
 fn tokens(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -367,7 +351,7 @@ fn is_number(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Makers match when one's first word appears in the other ("NIKON CORPORATION" / "Nikon").
+/// Makers match when one's first word appears in the other ("NIKON CORPORATION"/"Nikon").
 fn maker_matches(a: &[String], b: &[String]) -> bool {
     match (a.first(), b.first()) {
         (Some(x), Some(y)) => b.contains(x) || a.contains(y),
@@ -375,10 +359,8 @@ fn maker_matches(a: &[String], b: &[String]) -> bool {
     }
 }
 
-/// A model-name word that is a maker's internal designation code ("B016", "(A037)", "A20", "B016E"): a few
-/// letters followed by 2–4 digits, optionally one trailing letter or closing parenthesis. EXIF never reports
-/// these codes, and their digits ("016" of "B016") must not fail the number match (issue #671: a Tamron
-/// 16-300mm … Macro B016 had no effect when EXIF reported the name without the code).
+/// A maker designation code ("B016", "(A037)", "A20"): letters + 2–4 digits + optional trailing letter/paren.
+/// EXIF never reports them, and their digits must not fail the number match (issue #671).
 fn is_designation(word: &str) -> bool {
     let w = word.trim_matches(|c| c == '(' || c == ')');
     let mut it = w.chars();
@@ -388,16 +370,13 @@ fn is_designation(word: &str) -> bool {
     (1..=3).contains(&letters) && (2..=4).contains(&digits) && rest <= 1
 }
 
-/// Tokenise a database model name for matching: designation codes ([`is_designation`]) are dropped, so their
-/// digits don't fail the number check and their absence in the EXIF name doesn't lower the score.
+/// Database-name tokens, designation codes dropped so their digits don't fail the number check.
 fn db_name_tokens(model: &str) -> Vec<String> {
     model.split_whitespace().filter(|w| !is_designation(w)).flat_map(tokens).collect()
 }
 
-/// How well a database name matches the EXIF name, 0..1: twice the common tokens over both names' lengths
-/// (the Dice coefficient). Every number in the EXIF name (focal lengths, apertures) must appear in the
-/// database name, and every database number outside a designation code in the EXIF name; the maker's words
-/// are ignored on both sides (EXIF often omits them).
+/// How well a database name matches the EXIF name, 0..1 (Dice coefficient). Every EXIF number must appear in
+/// the database name and vice versa (outside designation codes); maker words ignored both sides.
 fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
     let db: Vec<&String> = db.iter().filter(|t| !maker.contains(t)).collect();
     let exif: Vec<&String> = exif.iter().filter(|t| !maker.contains(t)).collect();
@@ -407,8 +386,7 @@ fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
     if db.iter().any(|t| is_number(t) && !exif.contains(t)) || exif.iter().any(|t| is_number(t) && !db.contains(t)) {
         return 0.0;
     }
-    // A teleconverter combo is a different optical system from the bare lens: reject it whichever side
-    // carries the marker, whatever tokens the names drop or add.
+    // a converter combo is a different optical system: reject either way
     if db.iter().any(|t| is_teleconverter_marker(t)) != exif.iter().any(|t| is_teleconverter_marker(t)) {
         return 0.0;
     }
@@ -416,9 +394,8 @@ fn name_score(db: &[String], exif: &[String], maker: &[String]) -> f64 {
     2.0 * common / (db.len() + exif.len()) as f64
 }
 
-/// Teleconverter markers in a lens name. A name carrying one names a different optical system than the bare
-/// lens. Converter factors such as `1.4x` tokenise into a number the base profile lacks, so the numeric check
-/// in `name_score` already rejects them.
+/// Teleconverter name markers: a name carrying one is not the bare profile (the `1.4x` factor already fails
+/// `name_score`'s number check).
 fn is_teleconverter_marker(t: &str) -> bool {
     t == "tc" || t == "teleconverter"
 }
@@ -450,7 +427,7 @@ fn positive(v: Option<f64>) -> Option<f64> {
     v.filter(|v| *v > 0.0 && *v < 1e6)
 }
 
-/// One `<lens>` element → one profile per `<calibration>` (newer files give each its own crop factor and aspect).
+/// One `<lens>` → one profile per `<calibration>` (each may carry its own crop/aspect).
 fn lens(n: &xml::Node, copy_budget: &mut usize) -> Vec<Profile> {
     let Some(maker) = n.kid_text("maker") else { return Vec::new() };
     let models: Vec<String> = n.kids("model").map(|m| m.text.trim().to_string()).filter(|m| !m.is_empty()).collect();
@@ -461,8 +438,8 @@ fn lens(n: &xml::Node, copy_budget: &mut usize) -> Vec<Profile> {
     let aspect = aspect_of(n.kid_text("aspect-ratio")).unwrap_or(1.5);
     let rectilinear = n.kid_text("type").is_none_or(|t| t.eq_ignore_ascii_case("rectilinear"));
     let mounts = n.kids("mount").map(|m| m.text.trim().to_string()).filter(|m| !m.is_empty()).collect::<Vec<_>>();
-    // every kept calibration owns a copy of the lens's names, charged to the document's shared copy budget (the
-    // strings' own allocations count, not only their bytes): when it can't cover another copy, the rest are left out
+    // each kept calibration copies the names against the document's copy budget (allocations count, not only
+    // bytes); exhaustion stops the rest
     let meta_bytes = std::mem::size_of::<Profile>()
         + NAME_ALLOCATION
         + maker.len()
@@ -550,9 +527,8 @@ fn by_focal<T: Copy>(points: &[(f64, T)], focal: f64, eval: impl Fn(&T) -> f64) 
     Some(a + (b - a) * t)
 }
 
-/// A lens name built from a lens specification (min / max focal length, f-number at each), for files that name
-/// no lens model, only its specification (Nikon DSLRs' maker note): "24-70mm f/2.8", "18-55mm f/3.5-5.6",
-/// "85mm f/1.8". Such a name says nothing about the maker, so [`Profile::names_exactly`] must confirm a match.
+/// A lens name built from a specification ("24-70mm f/2.8", "85mm f/1.8") for files naming no model. Says
+/// nothing about the maker, so [`Profile::names_exactly`] must confirm a match.
 pub fn spec_name(spec: [f64; 4]) -> String {
     fn num(v: f64) -> String {
         let t = format!("{v:.1}");
@@ -565,10 +541,9 @@ pub fn spec_name(spec: [f64; 4]) -> String {
 }
 
 impl Profile {
-    /// Whether one of the profile's names is exactly `name` (same words and numbers, ignoring case and
-    /// punctuation): the check for names that carry no maker, such as [`spec_name`]s, where the best partial match
-    /// could be another maker's lens with the same focal range. The maker's words count too, so "Samyang 85mm f/1.4"
-    /// is not "85mm f/1.4"; only a name given for the purpose (a user's alias) matches.
+    /// Whether one of the profile's names equals `name` (words+numbers, ignoring case/punctuation): for
+    /// maker-less names ([`spec_name`]) where a partial match could be another maker's lens. Maker words count
+    /// ("Samyang 85mm f/1.4" isn't "85mm f/1.4"), so only an intended alias matches.
     pub fn names_exactly(&self, name: &str) -> bool {
         let want = tokens(name);
         !want.is_empty() && self.models.iter().any(|m| tokens(m) == want)
@@ -587,8 +562,8 @@ impl Profile {
         by_focal(&self.tca, focal, |t| t.ratio(ch, r)).unwrap_or(1.0)
     }
 
-    /// Vignetting attenuation at radius `r` (half-diagonal units): linear in focal length, in stops of aperture and
-    /// in 1 / distance between the calibrated points.
+    /// Vignetting attenuation at radius `r` (half-diagonal units): linear in focal length, in aperture stops
+    /// and in 1/distance between calibrated points.
     pub fn vignetting_attenuation(&self, focal: f64, aperture: Option<f64>, distance: Option<f64>, r: f64) -> Option<f64> {
         let mut focals: Vec<f64> = self.vignetting.iter().map(|v| v.focal).collect();
         focals.sort_by(f64::total_cmp);
@@ -613,10 +588,9 @@ impl Profile {
         Some(a + (b - a) * t)
     }
 
-    /// The correction for `shot`, as the DNG opcode polynomials the pipeline applies, centred on the image.
-    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`]) or that would fold the image is left out.
-    /// An unknown or invalid calibration crop factor cannot be converted.
+    /// The correction for `shot` as DNG opcode polynomials, centred on the image. Distortion and TCA combine
+    /// per plane (R, G, B); a model the polynomial can't follow ([`MAX_WARP_ERROR`], [`MAX_VIGNETTE_ERROR`])
+    /// or that would fold is left out; an unknown/invalid calibration crop cannot convert.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
         let (w, h) = (shot.width, shot.height);
         if !(w >= 2.0 && h >= 2.0 && w.is_finite() && h.is_finite() && shot.focal.is_finite() && shot.focal > 0.0) {

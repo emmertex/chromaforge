@@ -5,11 +5,9 @@ use std::collections::BTreeSet;
 use lcc_catalog::{AlbumId, Catalog, Photo, PhotoId, RemoteIdentity};
 use serde::Serialize;
 
-/// A photo's publish state in one collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PhotoState {
-    /// In the collection, never published.
     New,
     /// Published, changed since (develop settings or metadata).
     Modified,
@@ -29,7 +27,6 @@ pub struct Status {
 }
 
 impl Status {
-    /// Something to send or remove.
     pub fn pending(&self) -> usize {
         self.new.len() + self.modified.len() + self.to_remove.len()
     }
@@ -67,7 +64,6 @@ pub fn fingerprint(p: &Photo) -> String {
     lcc_hash::sha1_bytes(&bytes).to_hex()
 }
 
-/// The links of one collection.
 pub fn links<'a>(cat: &'a Catalog, service: &str, album: AlbumId) -> impl Iterator<Item = &'a RemoteIdentity> {
     let acct = account_id(service, album);
     cat.remote_links().iter().filter(move |r| r.service == crate::SERVICE && r.account_id == acct)

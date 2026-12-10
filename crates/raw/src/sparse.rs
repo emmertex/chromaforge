@@ -513,12 +513,10 @@ fn previews_cut_by(tiff: &Tiff, bytes: &[u8], loaded: &Ranges, holes: &Ranges, f
         let end = end.min(len);
         unread.extend(loaded.gaps(start, end).spans().iter().copied());
     };
-    // The reads are listed in the order the reader makes them: the maker note's bytes (their extent is the Exif entry's, judged
-    // from loaded bytes), then where the note's parse went from them, a directory's table before its values and its children.
-    // Where one of the later reads is not loaded yet, its extent and the reads after it may have been judged from the skipped
-    // bytes (a directory's count, or the entries its table runs into: a Pixel 4a DNG's note read over 0xFF ran into the raw
-    // strips, over zeros it did not). So the plan asks for a fixed window at the first byte it lacks, whatever the read's
-    // extent, and judges the rest with it in the next round: the same plan whatever the skipped bytes hold.
+    // Reads run in reader order: the maker note's bytes, then what its parse reached from them. A later read's extent may be
+    // judged from skipped bytes (a directory count, or entries its table runs into — a Pixel 4a DNG's note read over 0xFF hit
+    // the raw strips, over 0 it did not), so past the first read we ask for a fixed window at the first missing byte and
+    // re-judge next round: the plan is the same whatever the skipped bytes hold.
     const READ_WINDOW: u64 = 4 * 1024;
     for (i, &(start, end)) in found.reads.iter().enumerate() {
         let end = end.min(len);

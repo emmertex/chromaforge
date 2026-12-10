@@ -1,6 +1,3 @@
-//! Headless tests of mask effect presets: the Effect menu (groups, search, keys, hover preview,
-//! right-click actions), the New Effect Preset dialog and the Manage Effect Presets window.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -42,7 +39,6 @@ fn mask(h: &Headless) -> lcc_develop::Mask {
     d.masks.iter().find(|m| Some(m.id) == h.app.session.active_mask).cloned().expect("a selected mask")
 }
 
-/// Three effects in two groups, one starred; a radial mask selected.
 fn setup() -> Headless {
     let mut h = detail();
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
@@ -74,13 +70,13 @@ fn effect_menu_groups_searches_and_applies_with_keys() {
     {
         assert!(ids.iter().any(|x| x == id), "{id} in {ids:?}");
     }
-    // the pointer resting on an effect previews it on the photo
+
     req(&mut h, "ui.hoverWidget", json!({"id": "maskEffect:12 Sky"}));
     h.step();
     let preview = h.app.hover_preview.as_ref().expect("a hover preview");
     assert_eq!(preview.settings.masks.last().map(|m| m.adjust.highlights), Some(-60.0));
     assert_eq!(mask(&h).adjust.highlights, 0.0, "only previewed");
-    // typing filters; ↓ and Return apply the first match
+
     req(&mut h, "ui.text", json!({"text": "skin"}));
     h.step();
     let widgets = h.request("ui.widgets", json!({}), T);
@@ -94,7 +90,7 @@ fn effect_menu_groups_searches_and_applies_with_keys() {
     h.step();
     assert_eq!(mask(&h).adjust.clarity, -40.0);
     assert_eq!(exec(&mut h, "mask.effects", json!({}))["current"], "21 Skin");
-    // a new radial mask doesn't start with it: an effect on an existing mask stays on it
+
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
     assert_eq!(mask(&h).adjust.clarity, 0.0);
 }
@@ -104,7 +100,7 @@ fn effect_menu_right_click_and_delete_asks_first() {
     let mut h = setup();
     click(&mut h, "dropdown:maskEffect");
     h.step();
-    // the row's actions are commands; delete goes through a confirmation
+
     h.app.ui.dialog = Some(Dialog::DeleteEffects { names: vec!["01 Dodge".into()] });
     h.step();
     assert_eq!(h.app.session.mask_effects.len(), 3, "nothing deleted before confirming");
@@ -114,7 +110,7 @@ fn effect_menu_right_click_and_delete_asks_first() {
     h.step();
     req(&mut h, "ui.dialog.confirm", json!({}));
     assert_eq!(h.app.session.mask_effects.len(), 2);
-    // Reset Sliders zeroes the mask and forgets the tool's effect
+
     exec(&mut h, "mask.applyEffect", json!({"name": "12 Sky"}));
     h.step();
     click(&mut h, "dropdown:maskEffect");
@@ -135,7 +131,7 @@ fn save_dialog_picks_sliders_amount_and_brush() {
     click(&mut h, "maskEffectMenu:save");
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(Dialog::SaveEffect { .. })), "{:?}", h.app.ui.dialog);
-    // nothing named: an error, the dialog stays
+
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     click(&mut h, "effectInclude:changed");
@@ -159,7 +155,7 @@ fn manage_window_renames_groups_stars_duplicates_and_deletes() {
     exec(&mut h, "dialog.manageMaskEffects", json!({}));
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(Dialog::ManageEffects { .. })));
-    // select and rename inline
+
     click(&mut h, "effectRow:12 Sky");
     h.step();
     click(&mut h, "button:effectRename");
@@ -174,7 +170,7 @@ fn manage_window_renames_groups_stars_duplicates_and_deletes() {
         "{:?}",
         h.app.session.mask_effects.iter().map(|e| &e.name).collect::<Vec<_>>()
     );
-    // duplicate selects the copy; star it; apply it to the mask
+
     click(&mut h, "button:effectDuplicate");
     h.step();
     let Some(Dialog::ManageEffects { selected, .. }) = &h.app.ui.dialog else { panic!() };
@@ -185,7 +181,7 @@ fn manage_window_renames_groups_stars_duplicates_and_deletes() {
     click(&mut h, "button:effectApply");
     h.step();
     assert_eq!(mask(&h).adjust.highlights, -60.0);
-    // search narrows the list; a group heading selects the group
+
     req(&mut h, "ui.clickWidget", json!({"id": "field:effectSearch"}));
     req(&mut h, "ui.text", json!({"text": "retouch"}));
     h.step();
@@ -193,7 +189,7 @@ fn manage_window_renames_groups_stars_duplicates_and_deletes() {
     h.step();
     let Some(Dialog::ManageEffects { selected, .. }) = &h.app.ui.dialog else { panic!() };
     assert_eq!(selected, &vec!["21 Skin".to_string()]);
-    // delete asks first, inside the window
+
     click(&mut h, "button:effectDelete");
     h.step();
     assert_eq!(h.app.session.mask_effects.len(), 4);
@@ -203,8 +199,6 @@ fn manage_window_renames_groups_stars_duplicates_and_deletes() {
     assert!(matches!(h.app.ui.dialog, Some(Dialog::ManageEffects { .. })), "stays open");
 }
 
-/// Style Brush under Create New Mask: choosing an effect makes a Brush mask with it, selected, the
-/// brush armed on it and the effect's brush settings taken.
 #[test]
 fn style_brush_menu_starts_a_brush_mask() {
     let mut h = setup();

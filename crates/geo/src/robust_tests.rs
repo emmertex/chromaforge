@@ -1,6 +1,4 @@
-//! Never-crash harnesses (P6.2) for every untrusted input this crate parses: GPX / KML / GeoJSON
-//! tracks, the GeoNames dump (zip + TSV), Nominatim answers and map tiles. Seeded mutation loops
-//! from `lcc-fuzzkit`, so they run in plain `cargo test`.
+//! Never-crash fuzz harnesses (P6.2) for untrusted geo inputs.
 
 use crate::geocode::{GeoNames, parse_nominatim, parse_search};
 use crate::mercator::LatLon;
@@ -74,7 +72,6 @@ fn tiles_never_panic() {
     });
 }
 
-/// Map view math with whatever a damaged `map.json`, a photo's GPS tags or a window size give it.
 #[test]
 fn map_math_never_panics() {
     use crate::mercator::{self, TileKey};

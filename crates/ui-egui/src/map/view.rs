@@ -1,5 +1,3 @@
-//! The map canvas: tiles, tracks, saved-location circles, pins and clusters, attribution; pan,
-//! zoom, pin hover / click / drag, and drops of photos dragged from the filmstrip or grid.
 
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -14,10 +12,8 @@ use crate::module::{Edge, edge_visible};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Height of the filter / search bar.
 const BAR_H: f32 = 34.0;
 
-/// Screen position of a place (the copy of the world nearest the centre).
 pub fn geo_to_screen(m: &MapUi, r: Rect, p: LatLon) -> Pos2 {
     let world = world_px(m.prefs.zoom);
     let (cx, cy) = project(m.centre());
@@ -33,7 +29,6 @@ pub fn screen_to_geo(m: &MapUi, r: Rect, s: Pos2) -> LatLon {
     unproject(cx + f64::from(s.x - r.center().x) / world, cy + f64::from(s.y - r.center().y) / world)
 }
 
-/// The Map module's centre: filter bar, map canvas, side panel; the filmstrip below.
 pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     app.map.start(app.headless_host);
     let mut area = ui.available_rect_before_wrap();
@@ -63,8 +58,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let ctx = ui.ctx().clone();
     app.map.canvas = Some(r);
     register(&ctx, "map:canvas", r);
-    // fork #741: a filmstrip selection whose pins lie off screen brings the map to them (pan only).
-    // The first frame only records the selection, so entering the module never jumps.
     let sel: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     if super::glide_step(&mut app.map, ui.input(|i| i.time)) {
         ctx.request_repaint();
@@ -81,7 +74,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0.0, Color32::from_rgb(0xaa, 0xd3, 0xdf));
 
-    // ---- input: pan, zoom (pointer-anchored), double-click zoom
     let hover = resp.hover_pos();
     let pointer_in_map = hover.or_else(|| ui.input(|i| i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())).filter(|p| r.contains(*p)));
     if resp.dragged() && app.map.dragging_pin.is_none() && app.map.dragging_location.is_none() {
@@ -109,7 +101,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         app.map.save();
     }
 
-    // ---- tiles: integer zoom level, scaled by the fraction
     let server = app.map.server();
     let zf = app.map.prefs.zoom;
     let z = zf.floor().clamp(0.0, f64::from(server.max_zoom)) as u8;
@@ -127,7 +118,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             painter.image(tex, tr.expand(0.25), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             continue;
         }
-        // a coarser tile already loaded stands in while this one loads
         let mut drawn = false;
         let (mut pk, mut uv) = (*k, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
         for _ in 0..4 {
@@ -150,7 +140,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
-    // ---- tracks
     for tr in app.map.tracks.iter().filter(|t| t.shown) {
         for seg in &tr.track.segments {
             let step = (seg.len() / 4000).max(1);
@@ -164,12 +153,10 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         }
     }
 
-    // ---- saved locations: circles, and the centre handles of the ones not active (under the pins)
     let mpp = lcc_geo::mercator::metres_per_px(app.map.prefs.lat, zf);
     location_drag_follow(app, ui, r);
     locations(app, ui, &painter, r, mpp, false);
 
-    // ---- pins
     let pins = app.map.pins(&mut app.session);
     let selected: std::collections::HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     app.map.drawn.clear();
@@ -207,7 +194,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             app.map.dragging_pin = Some(c.items.clone());
         }
     }
-    // a pin being moved: follow the pointer; drop = new position for its photos
     if let Some(ids) = app.map.dragging_pin.clone() {
         let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
         if let Some(p) = pos {
@@ -215,7 +201,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             if released {
                 if r.contains(p) {
                     let at = screen_to_geo(&app.map, r, p);
-                    // the overlay says what changed; only a refusal is a toast
                     if let Err(e) = app.run("map.geotag", json!({"ids": ids, "lat": at.lat, "lon": at.lon})) {
                         app.toast_error(&ctx, e);
                     }
@@ -226,7 +211,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             app.map.dragging_pin = None;
         }
     }
-    // photos dragged from the filmstrip or the grid: drop to geotag
     if let Some(ids) = app.ui.dragging_photos.clone() {
         let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
         if let Some(p) = pos.filter(|p| r.contains(*p)) {
@@ -241,9 +225,7 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             }
         }
     }
-    // the active saved location's handles (centre and radius) and the Edit Location panel's draft: above the pins
     locations(app, ui, &painter, r, mpp, true);
-    // the hover card: opened by a hovered pin, kept while the pointer is on the pin or the card
     let busy = app.map.dragging_pin.is_some()
         || app.map.dragging_location.is_some()
         || app.ui.dragging_photos.is_some()
@@ -255,9 +237,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         hover_card(app, ui, r);
     }
 
-    // ---- context menu
-    // the place right-clicked (or long-pressed on a touch screen: egui counts that as a secondary click), kept while
-    // the menu is open: the pointer leaves the map for the menu
     if resp.secondary_clicked() {
         app.map.menu_at = resp.interact_pointer_pos().or(hover).map(|p| screen_to_geo(&app.map, r, p));
     }
@@ -288,7 +267,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         }
     });
 
-    // ---- the corner boxes View ▸ Show Map Info / Show Map Key turn on
     let (info, key) = super::info::paint(&mut app.map, &painter, &t, r);
     if let Some(b) = info {
         register(&ctx, "map:info", b);
@@ -297,7 +275,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         register(&ctx, "map:key", b);
     }
 
-    // ---- attribution (always on screen) and zoom buttons
     let attribution = format!("{}{}", server.attribution, app.map.tiles.last_error.as_ref().map(|e| format!("  ·  {e}")).unwrap_or_default());
     let g = painter.layout_no_wrap(attribution, t.font(10.0), Color32::from_gray(40));
     let ar = Rect::from_min_size(pos2(r.right() - g.size().x - 10.0, r.bottom() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
@@ -323,7 +300,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             app.map.save();
         }
     }
-    // scale bar
     let metres = mpp * 100.0;
     let nice = [1.0, 2.0, 5.0].iter().flat_map(|m| (0..8).map(move |e| m * 10f64.powi(e))).filter(|v| *v <= metres).fold(1.0, f64::max);
     let px = (nice / mpp.max(1e-9)) as f32;
@@ -335,21 +311,14 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     location_editor(app, &ctx, r);
 }
 
-// ---------- saved locations
 
-/// A saved location's circle as drawn this frame: the library's, the one being dragged (where the
-/// pointer has it), or the Edit Location panel's draft.
 struct Circle {
-    /// The library name (`None`: the panel's draft of a new location).
     name: Option<String>,
     centre: LatLon,
     radius: f64,
     private: bool,
-    /// Shows the radius handle and sits above the pins.
     active: bool,
-    /// Drawn by the Edit Location panel (its changes wait for Save).
     draft: bool,
-    /// The name shown above the circle (the panel's draft shows the name being typed).
     label: String,
 }
 
@@ -396,7 +365,6 @@ fn circles(app: &LccApp) -> Vec<Circle> {
     out
 }
 
-/// The widget id of a circle's handle (`centre` / `radius`), for scripts and tests.
 fn handle_widget(c: &Circle, what: &str) -> String {
     match (&c.name, c.draft) {
         (Some(n), false) => format!("map:location:{n}:{what}"),
@@ -408,11 +376,6 @@ fn label_text(c: &Circle) -> String {
     if c.private { format!("🔒 {}", c.label) } else { c.label.clone() }
 }
 
-/// Where each circle's name goes (its top-left and its laid-out text), or `None` where it would
-/// overlap a name already placed: when zoomed out, nearby locations' names would otherwise pile up
-/// into an unreadable smear. The active circle (or the Edit Location panel's draft) places first,
-/// then the others, largest on screen first, so a town's name wins over the houses inside it.
-/// Names off the map are not placed and take no room.
 fn place_labels(
     app: &LccApp,
     painter: &egui::Painter,
@@ -431,7 +394,6 @@ fn place_labels(
         let galley = painter.layout_no_wrap(label_text(c), t.semibold(11.0), col);
         let at = geo_to_screen(&app.map, r, c.centre);
         let px = (rad(c) as f32).clamp(3.0, 20_000.0);
-        // the active circle's name sits clear of its radius handle
         let centre = at + vec2(0.0, -px - if c.active { 20.0 } else { 8.0 });
         let rect = Rect::from_center_size(centre, galley.size());
         if !r.intersects(rect) {
@@ -448,23 +410,18 @@ fn place_labels(
     out
 }
 
-/// Paint the saved locations. `top = false`: every circle and the centre handles of the inactive
-/// ones (drawn before the pins, so a pin wins where they overlap); `top = true`: the active one's
-/// centre and radius handles, above the pins.
 fn locations(app: &mut LccApp, ui: &mut egui::Ui, painter: &egui::Painter, r: Rect, mpp: f64, top: bool) {
     let t = Tokens::get(ui.ctx());
     let locked = app.map.prefs.lock_markers;
     let all = circles(app);
     let labels = if top { Vec::new() } else { place_labels(app, painter, r, mpp, &all, &t) };
     for (i, c) in all.into_iter().enumerate() {
-        // an active circle is drawn with the others (under the pins); only its handles go on top
         if top && !c.active {
             continue;
         }
         let at = geo_to_screen(&app.map, r, c.centre);
         let rad = (c.radius / mpp.max(1e-9)).clamp(3.0, 20_000.0) as f32;
         let col = if c.private { super::info::SAVED_PRIVATE } else { super::info::SAVED };
-        // a name left out for want of room shows when the centre handle is hovered
         let mut hidden_label = None;
         if !top {
             let (fill, width) = if c.active { (0.22, 2.5) } else { (0.15, 1.5) };
@@ -485,7 +442,6 @@ fn locations(app: &mut LccApp, ui: &mut egui::Ui, painter: &egui::Painter, r: Re
         if !r.expand(10.0).contains(at) {
             continue;
         }
-        // centre handle
         let dot = if c.active { 6.0 } else { 4.5 };
         let hit = Rect::from_center_size(at, vec2(18.0, 18.0));
         let wid = handle_widget(&c, "centre");
@@ -521,7 +477,6 @@ fn locations(app: &mut LccApp, ui: &mut egui::Ui, painter: &egui::Painter, r: Re
                 radius: c.radius,
             });
         }
-        // radius handle: on the circle's top edge, for the active circle drawn large enough to grab
         if !c.active || rad < 14.0 {
             continue;
         }
@@ -557,9 +512,6 @@ fn locations(app: &mut LccApp, ui: &mut egui::Ui, painter: &egui::Painter, r: Re
     }
 }
 
-/// A saved-location handle being dragged: follow the pointer; on release outside the map cancel,
-/// else save the new centre or radius (one undo step), or hand it to the Edit Location panel when
-/// it is the panel's circle.
 fn location_drag_follow(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let Some(mut d) = app.map.dragging_location.clone() else { return };
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
@@ -612,9 +564,6 @@ fn d_is_centre(m: &MapUi) -> bool {
     m.dragging_location.as_ref().is_some_and(|d| d.handle == super::LocationHandle::Centre)
 }
 
-/// The Edit Location panel, over the map's top-left corner: name, radius, private; Save, Cancel and
-/// (for a saved location) Delete. Not modal: the map stays usable, so the circle can be dragged
-/// while the panel is open.
 fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
     let Some(mut ed) = app.map.editor.clone() else { return };
     let title = if ed.original.is_some() { crate::i18n::tr("Edit Location") } else { crate::i18n::tr("New Location") };
@@ -698,7 +647,6 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
     if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         action = action.or(Some("cancel"));
     }
-    // the fields typed this frame go to the panel (a drag of its circle may have moved it meanwhile)
     if let Some(e) = app.map.editor.as_mut() {
         e.name = ed.name;
         e.radius = ed.radius;
@@ -724,7 +672,6 @@ fn zoom_at(app: &mut LccApp, r: Rect, at: Pos2, dz: f64) {
     let c = app.map.centre();
     let z = app.map.prefs.zoom + dz;
     app.map.set_view(c, z);
-    // keep the place under the pointer where it was
     let after = screen_to_geo(&app.map, r, at);
     let (bx, by) = project(before);
     let (ax, ay) = project(after);
@@ -733,8 +680,6 @@ fn zoom_at(app: &mut LccApp, r: Rect, at: Pos2, dz: f64) {
     app.map.set_view(unproject(cx + (bx - ax), cy + (by - ay)), zz);
 }
 
-/// The hover card after this frame: a hovered pin opens it (or keeps it, on the photo it shows);
-/// otherwise it stays while the pointer is on the card or on its pin, which may have moved.
 pub(super) fn next_hover_card(
     card: Option<super::HoverCard>,
     hovered: Option<(Pos2, Vec<u64>)>,
@@ -749,15 +694,11 @@ pub(super) fn next_hover_card(
     }
     let mut c = card?;
     c.anchor = drawn.iter().find(|(_, ids)| *ids == c.ids)?.0;
-    // the pin, the card and the gap between them: the pointer crosses it to reach the arrows
     let zone =
         c.rect.map_or_else(|| Rect::from_center_size(c.anchor, vec2(28.0, 28.0)), |r| r.union(Rect::from_center_size(c.anchor, vec2(28.0, 28.0))));
     pointer.is_some_and(|p| zone.contains(p)).then_some(c)
 }
 
-/// Lightroom Classic's card over a hovered pin: the photo, its file name, capture time and
-/// exposure, and for a pin of several photos "2 of 5" with arrows to step through them. A click on
-/// the photo selects it.
 fn hover_card(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let Some(card) = app.map.hover_card.clone() else { return };
     let n = card.ids.len();
@@ -823,7 +764,6 @@ fn hover_card(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if let Some(c) = app.map.hover_card.as_mut() {
         c.rect = Some(shown.response.rect);
         c.index = match step {
-            // the arrows wrap round at both ends
             Some(d) => (index as isize + d).rem_euclid(n.max(1) as isize) as usize,
             None => index,
         };

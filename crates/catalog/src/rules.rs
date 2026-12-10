@@ -1,8 +1,5 @@
-//! Smart-album rules: a list of conditions matched all / any / none, with nested groups.
-//!
-//! Each [`Rule`] is `{field, op, value}`; [`FIELDS`] lists the fields with their kind, which
-//! decides the operators ([`ops_for`]). Text compares case-insensitively; dates are ISO strings
-//! compared by prefix; "in the last N days/weeks/months/years" is relative to [`now`].
+//! Smart-album rule engine: `{field, op, value}` conditions with nested `all`/`any`/`none` groups.
+//! Text is case-insensitive; dates are ISO prefixes; relative dates ("last N ...") use [`now`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,7 +26,6 @@ pub struct RuleSet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Rule {
-    /// A nested group with its own match mode.
     Group { group: RuleSet },
     Field {
         field: String,
@@ -39,26 +35,20 @@ pub enum Rule {
     },
 }
 
-/// How a field's value is compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
-    /// A list of names (keywords, people): text ops over each name (any name matches; `isEmpty` =
-    /// none).
+    /// List of names (keywords, people); text ops match any element.
     Keywords,
     Number,
     Date,
-    /// An album or a smart album (not a folder), by id: in it or not.
     Album,
-    /// One of a fixed set: (id, label). Rules store the id; people see the label.
+    /// `(id, label)` pairs; rules store `id`.
     Choice(&'static [(&'static str, &'static str)]),
     Bool,
 }
 
-/// The AI edits a photo's own settings can carry ([`ai_edits`]).
 pub const AI_EDITS: &[(&str, &str)] = &[("denoise", "Denoise"), ("generativeFill", "Generative Fill"), ("none", "None")];
-
-/// The mask types a photo can have ([`mask_types`]).
 pub const MASK_TYPES: &[(&str, &str)] = &[
     ("subject", "Subject"),
     ("sky", "Sky"),
@@ -76,8 +66,6 @@ pub const MASK_TYPES: &[(&str, &str)] = &[
     ("depthRange", "Depth Range"),
     ("none", "None"),
 ];
-
-/// The modes of a photo's retouch spots ([`remove_modes`]).
 pub const REMOVE_MODES: &[(&str, &str)] = &[
     ("remove", "Remove"),
     ("heal", "Heal"),
@@ -87,9 +75,6 @@ pub const REMOVE_MODES: &[(&str, &str)] = &[
     ("generate", "Generative"),
     ("none", "None"),
 ];
-
-/// The AI edits in a photo's settings: a denoise that is on, and a generative fill whose patches were made. Raw Details
-/// and Super Resolution make a separate file and mark nothing here.
 pub fn ai_edits(p: &Photo) -> Vec<&'static str> {
     let mut out = Vec::new();
     if p.develop.enhance.denoise_enabled() {
@@ -100,8 +85,6 @@ pub fn ai_edits(p: &Photo) -> Vec<&'static str> {
     }
     out
 }
-
-/// The kinds of mask a photo has, each once.
 pub fn mask_types(p: &Photo) -> Vec<&'static str> {
     use lcc_develop::MaskShape as S;
     let mut out: Vec<&'static str> = Vec::new();
@@ -128,8 +111,6 @@ pub fn mask_types(p: &Photo) -> Vec<&'static str> {
     }
     out
 }
-
-/// The modes of a photo's retouch spots, each once.
 pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
     use lcc_develop::SpotMode as M;
     let mut out: Vec<&'static str> = Vec::new();
@@ -148,9 +129,6 @@ pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
     }
     out
 }
-
-/// The fields rules can test: (id, label, kind), in field-menu order ([`TOP_LEVEL_FIELDS`], then
-/// each of [`FIELD_GROUPS`]).
 pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("rating", "Rating", Kind::Number),
     ("flag", "Pick Flag", Kind::Choice(&[("pick", "Picked"), ("reject", "Rejected"), ("none", "Unflagged")])),
@@ -295,11 +273,8 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("qualityVerdict", "Quality Verdict", Kind::Choice(&[("accepted", "Accepted"), ("pending", "Pending"), ("rejected", "Rejected")])),
 ];
 
-/// The fields the field menu shows at its top level, before the groups.
 pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
 
-/// The field menu's submenus: (label, fields), in order. Every field of [`FIELDS`] is either here
-/// once or in [`TOP_LEVEL_FIELDS`].
 pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Source", &["album", "virtualCopy", "copyName", "stacked", "immich", "publishedVia", "publishCollection"]),
     (
@@ -401,34 +376,26 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
 
-/// The field-menu group `field` sits in; `None` for a top-level or unknown field.
 pub fn field_group(field: &str) -> Option<&'static str> {
     FIELD_GROUPS.iter().find(|g| g.1.contains(&field)).map(|g| g.0)
 }
 
-/// A rule that can't mean anything ([`RuleSet::check`]): where it is, what is wrong in English
-/// (for agents and logs), and the field and kind of issue, so the editor can say it in any language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
-    /// Positions from the top rule list down: `[1, 0]` is the first rule of the second rule's group.
+    /// 0-based indices into nested `RuleSet`s (`[]` for top-level filter issues).
     pub path: Vec<usize>,
-    /// The rule's field; `None` for a group.
     pub field: Option<String>,
     pub issue: Issue,
     pub message: String,
 }
 
 impl std::fmt::Display for Problem {
-    /// `rule 2.1: no rating 0–5 is 9` (counting from 1, as people do).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let at: Vec<String> = self.path.iter().map(|i| (i.saturating_add(1)).to_string()).collect();
-        // a problem with the filter around the rules (its album field) has no rule to point at
         if at.is_empty() { write!(f, "{}", self.message) } else { write!(f, "rule {}: {}", at.join("."), self.message) }
     }
 }
 
-/// What kind of thing is wrong with a rule ([`Problem`]); [`Issue::text`] says it after the
-/// field's name ("Title: needs something to look for").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Issue {
     UnknownField,
@@ -444,7 +411,6 @@ pub enum Issue {
     NotAChoice,
     NeedsTextOrEmpty,
     NeedsTextOrNotEmpty,
-    /// Keywords and People: their operators say "are empty".
     NeedsNamesOrEmpty,
     NeedsNamesOrNotEmpty,
     NeedsText,
@@ -490,7 +456,6 @@ impl Issue {
         Issue::BadMemoriesDay,
     ];
 
-    /// The issue in a few words, to follow the field's name; a message for translation catalogs.
     pub fn text(self) -> &'static str {
         match self {
             Issue::UnknownField => "isn't a field rules know",
@@ -521,10 +486,8 @@ impl Issue {
     }
 }
 
-/// An issue with its English message, or nothing wrong.
 type Found = Option<(Issue, String)>;
 
-/// What is wrong with one rule, if anything ([`RuleSet::check`]).
 fn field_problem(field: &str, op: &str, value: &Value, cat: &Catalog, owner: Option<crate::AlbumId>) -> Found {
     let Some(kind) = field_kind(field) else { return Some((Issue::UnknownField, format!("unknown field `{field}`"))) };
     if !ops_for(kind).iter().any(|o| o.0 == op) {

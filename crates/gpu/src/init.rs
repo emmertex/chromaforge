@@ -1,28 +1,13 @@
-//! A time limit on creating a GPU device (issue #3068).
+//! Timeout-guarded GPU device creation (#3068).
 //!
-//! Creating the wgpu instance, adapter and device, and compiling the kernels after it, are calls
-//! into the graphics driver, and on Linux the driver may talk to the display server first. With an
-//! unresponsive one (a crash-looping WSLg compositor, a socket that accepts and never answers)
-//! those calls never return, and wgpu's native calls are synchronous (`pollster::block_on` gets an
-//! already-finished future), so there is nothing to time out from the calling thread.
+//! Native `wgpu` calls into the graphics driver are synchronous; on Linux an unresponsive display
+//! server can hang them forever. Each device is created on a dedicated thread via [`create`],
+//! waiting up to [`limit`] (`<PREFIX>_GPU_INIT_TIMEOUT`) without [`Progress`] (or
+//! `limit * PROGRESS_CAP` total). On timeout, [`create`] caches `Err` process-wide and abandons
+//! the worker thread (which holds its [`Gate`] and [`InitMarker`] until the driver unblocks, then
+//! leaks the late device rather than dropping it into a hung driver).
 //!
-//! So every device (rendering, denoise, faces) is made by [`create`] on a thread of its own, and
-//! the caller waits until [`limit`] (`<PREFIX>_GPU_INIT_TIMEOUT`) passes with no [`Progress`]: each
-//! kernel built counts, so a first start that compiles every kernel slowly (an empty driver shader
-//! cache after an install or a driver update: 30 s on an RTX 4070 SUPER and an RTX 5070 under DX12)
-//! still ends on the GPU, while a driver call that never returns is given up on after the limit as
-//! before (and any creation after [`limit`] times [`PROGRESS_CAP`] in all). Past it the caller gets an
-//! `Err` that it caches like any other creation failure — the GPU is unavailable for the process —
-//! and the blocked thread is left behind. That thread keeps what has to last as long as the driver
-//! work does: its share of the GPU work in flight (`exit.rs`: a quit then reports the GPU busy
-//! instead of tearing the driver down under it) and the crash sentinel (`backend.rs`: a quit
-//! leaves the marker, so the next launch starts on the CPU). While one is left behind, later creations (another kind
-//! of device) fail at once with the same reason instead of leaving another thread behind; should
-//! the driver come back, the late device is leaked (never dropped into a driver that just hung)
-//! and creations are tried again.
-//!
-//! The error scopes popped after creation (`scope.pop()`) need no limit: on native wgpu they
-//! resolve at once, and they are thread-local, so they could not move to another thread anyway.
+//! `scope.pop()` needs no timeout: on native wgpu it resolves immediately and is thread-local.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -32,20 +17,15 @@ use std::time::{Duration, Instant};
 use crate::backend::InitMarker;
 use crate::exit::Gate;
 
-/// The environment variable that changes [`DEFAULT_LIMIT`] (whole seconds).
 pub(crate) fn limit_env() -> String {
     lcc_brand::env_var("GPU_INIT_TIMEOUT")
 }
-/// How long device creation may go without [`Progress`] by default. Normally well under a second
-/// in all, but a first run compiles every kernel with the driver's compiler (DX12's FXC): generous.
+/// Default stall timeout (generous for first-run DX12 FXC kernel compilation).
 pub(crate) const DEFAULT_LIMIT: Duration = Duration::from_secs(30);
-/// How many times [`limit`] a creation that keeps making [`Progress`] may take in all (5 minutes by
-/// default): a first start that compiles every kernel took 30 s on two current graphics cards.
+/// Max `limit` multiples allowed when `Progress` keeps ticking.
 const PROGRESS_CAP: u32 = 10;
-/// The longest limit [`limit_env`] can ask for (an hour).
 const MAX_LIMIT_SECS: u64 = 3600;
 
-/// How long a device creation may take: [`limit_env`], else [`DEFAULT_LIMIT`]. Read once.
 pub(crate) fn limit() -> Duration {
     static LIMIT: OnceLock<Duration> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -62,8 +42,7 @@ pub(crate) fn limit() -> Duration {
     })
 }
 
-/// The limit `v` (whole seconds, at most [`MAX_LIMIT_SECS`]) asks for; unset or blank is the
-/// default; `None` when it is not a number of seconds ≥ 1.
+/// Parses whole seconds in `[1, MAX_LIMIT_SECS]`; unset/blank -> `DEFAULT_LIMIT`, invalid -> `None`.
 fn parse_limit(v: Option<&str>) -> Option<Duration> {
     let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(DEFAULT_LIMIT) };
     match v.parse::<u64>() {
@@ -74,13 +53,10 @@ fn parse_limit(v: Option<&str>) -> Option<Duration> {
     }
 }
 
-/// `d` for a message: "30 s", or "250 ms" under a second.
 fn show(d: Duration) -> String {
     if d >= Duration::from_secs(1) { format!("{} s", d.as_secs()) } else { format!("{} ms", d.as_millis()) }
 }
 
-/// Device creations that are still inside the driver past their limit, and why the first was
-/// given up on.
 pub(crate) struct Stuck(Mutex<StuckState>);
 
 struct StuckState {
@@ -97,41 +73,34 @@ impl Stuck {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Why device creation is not tried now (one is still stuck), or `None`.
     fn reason(&self) -> Option<String> {
         let s = self.lock();
         if s.threads > 0 { s.reason.clone() } else { None }
     }
 }
 
-/// The process's stuck device creations (every kind of device: they share the driver).
+/// Process-wide stuck device creations (shared across device kinds since they share the driver).
 static STUCK: Stuck = Stuck::new();
 
-/// An attempt's state, changed only under the [`Stuck`] lock.
+/// Attempt state, mutated only under the [`Stuck`] lock.
 const WAITING: u8 = 0;
-/// The worker finished in time; its result is (being) sent.
 const DONE: u8 = 1;
-/// The caller gave up waiting; the worker leaks its result.
+/// Caller timed out; worker leaks its result.
 const ABANDONED: u8 = 2;
 
 thread_local! {
-    /// The progress counter of the device creation running on this thread ([`create`]'s thread).
     static PROGRESS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
 }
 
-/// What the device creation on the current thread reports to [`create`]'s caller as it goes: each
-/// [`Self::tick`] (a kernel built) restarts the wait. Taken on the creation thread and handed to the
-/// threads it starts; does nothing outside a creation.
+/// Progress handle for the current creation thread; each [`Self::tick`] resets the stall timer.
 #[derive(Clone, Default)]
 pub(crate) struct Progress(Option<Arc<AtomicU64>>);
 
 impl Progress {
-    /// The current thread's creation's progress.
     pub(crate) fn current() -> Progress {
         Progress(PROGRESS.with(|p| p.borrow().clone()))
     }
 
-    /// One more step done.
     pub(crate) fn tick(&self) {
         if let Some(p) = &self.0 {
             p.fetch_add(1, Ordering::Relaxed);
@@ -139,31 +108,23 @@ impl Progress {
     }
 }
 
-/// What a creation thread carries besides the work: the stuck-state it reports to, the shutdown
-/// gate it counts as GPU work on, and the crash sentinel it runs under.
 struct Scope {
     stuck: &'static Stuck,
     gate: &'static Gate,
     marker: InitMarker,
 }
 
-/// Create a device on `backends` with `make` on a thread of its own and wait for it until [`limit`]
-/// passes with no [`Progress`], at most [`PROGRESS_CAP`] times the limit in all. A panic in it, or a
-/// deadline that passes, is an `Err` saying so.
+/// Creates a device on a dedicated thread, waiting up to [`limit`] without [`Progress`]
+/// (at most `limit * PROGRESS_CAP` total).
 ///
-/// The thread, not the caller, holds what must last as long as the driver work does: it counts as
-/// GPU work in flight ([`crate::wait_idle`] is not idle until it ends, issue #620) and runs under
-/// the crash sentinel ([`crate::backend::set_init_marker`]). So a creation left behind past its
-/// limit keeps both: a quit meanwhile reports the GPU busy, and leaves the marker for the next
-/// launch, which then starts on the CPU. A creation that finishes in time leaves the gate before
-/// its result is handed over: once `create` returns, its thread is no longer in flight.
+/// The worker thread holds the [`Gate`] (issue #620) and [`InitMarker`] for the lifetime of the
+/// driver call; on success it leaves the gate before sending the result.
 pub(crate) fn create<T: Send + 'static>(backends: wgpu::Backends, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let scope = Scope { stuck: &STUCK, gate: crate::exit::gate(), marker: InitMarker::current() };
     create_on(scope, limit(), backends, make)
 }
 
-/// [`create`] with an explicit limit and scope (the tests use their own, so that a test's stuck
-/// creation cannot stop the real devices, or hold up the shutdown, of other tests in the process).
+/// [`create`] with explicit limit and scope (isolated for tests).
 fn create_on<T: Send + 'static>(
     scope: Scope,
     limit: Duration,

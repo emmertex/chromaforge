@@ -1,6 +1,3 @@
-//! The Classic Collections panel's own parts: the target collection line under the tree and
-//! collection definition export / import. The tree itself (collection sets, collections, smart
-//! collections, drag and drop) is `left::albums_body`.
 
 use crate::json_ext::JsonExt as _;
 use egui::{Align2, Sense, pos2, vec2};
@@ -10,8 +7,6 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Below the collection tree: which collection B adds to (`collectionsTarget`); a click on × goes
-/// back to the Quick Collection.
 pub fn footer(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let target = app.session.target_album.and_then(|a| app.session.catalog.album(a)).map(|a| a.name.clone());
@@ -39,7 +34,6 @@ pub fn footer(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The + menu's import entry.
 pub fn import_item(app: &mut LccApp, ui: &mut egui::Ui, parent: Option<u64>) {
     if app.services.pick_list_file.is_some() && ui.button(crate::i18n::tr("Import Collection Definition…")).clicked() {
         let picked = app.services.pick_list_file.as_mut().map(|f| f()).unwrap_or_default();
@@ -56,7 +50,6 @@ pub fn import_item(app: &mut LccApp, ui: &mut egui::Ui, parent: Option<u64>) {
     }
 }
 
-/// A collection row's export entry.
 pub fn export_item(app: &mut LccApp, ui: &mut egui::Ui, id: u64, name: &str) {
     if app.services.save_list_file.is_some() && ui.button(crate::i18n::tr("Export Collection Definition…")).clicked() {
         let suggested = format!("{}.json", name.replace(['/', '\\', ':'], "-"));

@@ -1,6 +1,3 @@
-//! Headless test of Photo ▸ Enhance…: the dialog opens on the selection, previews each method with an estimate,
-//! zooms on a click, and its Enhance button runs the command (a new photo stacked with its source).
-
 use std::time::Duration;
 
 use serde_json::json;

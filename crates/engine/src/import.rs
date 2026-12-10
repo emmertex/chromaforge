@@ -623,7 +623,6 @@ pub struct AutoImportOptions {
     pub preset: Option<String>,
     /// Metadata preset applied to arriving photos, by name.
     pub metadata_preset: Option<String>,
-    /// Keywords added to arriving photos.
     pub keywords: Vec<String>,
 }
 
@@ -655,7 +654,6 @@ impl ImportDefaults {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CameraDefault {
-    /// Make + model (`Meta::camera`).
     pub camera: String,
     /// Preset id; `None` = the the app default for this camera.
     pub preset: Option<String>,
@@ -1033,7 +1031,6 @@ pub(crate) struct ProbeError {
     pub(crate) message: String,
     /// The cause outside the file, if it was one.
     pub(crate) why: Option<Interruption>,
-    /// The drive that stopped responding ([`Interruption::VolumeNotResponding`]).
     pub(crate) volume: Option<String>,
 }
 
@@ -1623,7 +1620,6 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0 }
 }
 
-/// Import files/folders. See the module docs.
 pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Result<ImportReport> {
     import_with(s, paths, &ImportOptions { mode, ..Default::default() })
 }
@@ -2650,7 +2646,6 @@ impl Known<&str> {
     }
 }
 
-/// A file sorted before anything is read ([`ImportJob::sort_file`]).
 enum Sorted {
     Item(PreparedItem),
     Todo(String),

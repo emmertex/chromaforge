@@ -1,10 +1,3 @@
-//! Design tokens (colours, sizes, fonts). Values measured from black-box observation of the
-//! reference app's dark theme (see plan/lightroom/10-observed-ui.md); everything is our own code.
-//!
-//! Themes come in two families, picked by the Appearance Mode setting (Settings ▸ Interface):
-//! - dark: **Charcoal** (the default, the observed dark look) and **Midnight** (near black);
-//! - light: **Silver** (light grey chrome) and **Paper** (near white).
-
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
@@ -12,7 +5,6 @@ use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
 pub const FONT_SEMIBOLD: &str = "semibold";
 const WEB_CHINESE_FONT: &str = "web Noto Sans CJK SC";
 
-/// Shared colour-label palette for badges, thumbnail surrounds and feedback.
 pub fn label_color(label: lcc_catalog::ColorLabel) -> Color32 {
     use lcc_catalog::ColorLabel;
     match label {
@@ -24,36 +16,31 @@ pub fn label_color(label: lcc_catalog::ColorLabel) -> Color32 {
     }
 }
 
-/// A translucent label colour over thumbnail chrome; selection remains brighter.
 pub fn label_background(base: Color32, label: Option<lcc_catalog::ColorLabel>, selected: bool) -> Color32 {
     label.map_or(base, |l| base.lerp_to_gamma(label_color(l), if selected { 0.32 } else { 0.22 }))
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
-    /// Top bar, side panels, bottom bar, tool strip.
+
     pub chrome: Color32,
-    /// Photo canvas (detail view) and filmstrip.
+
     pub canvas: Color32,
-    /// Grid background behind the cells.
+
     pub grid_bg: Color32,
     pub cell: Color32,
     pub cell_selected: Color32,
-    /// A thumbnail's place while its picture is still being made: static, apart from the grid, the
-    /// cells and the canvas in every theme.
+
     pub skeleton: Color32,
-    /// The ring round the active photo (outer line, 3 pt): 3:1 or more against the grid and the
-    /// square grid's cells. The photo itself is parted from it by [`Tokens::ring_inner`].
+
     pub ring_active: Color32,
-    /// The thin line (1 pt) between the active photo and its ring: the ring's opposite, so the ring
-    /// reads on a photo of any brightness.
+
     pub ring_inner: Color32,
-    /// The ring round the other selected photos (1.5 pt, against the active one's 3 pt): 3:1 or
-    /// more against the grid.
+
     pub ring_selected: Color32,
     pub divider: Color32,
     /// The fill of a section header's band in the Compact layout (LAYOUT-DENSE, ported from
-    /// OneSlips): a shade off the chrome, so the sections read as the panel's loudest rows.
+
     pub section_band: Color32,
     pub inset: Color32,
     pub field: Color32,
@@ -67,23 +54,22 @@ pub struct Tokens {
     pub text_label: Color32,
     pub text_dim: Color32,
     pub text_disabled: Color32,
-    /// Icon glyphs in the chrome.
+
     pub icon: Color32,
     pub track: Color32,
     pub thumb: Color32,
     pub thumb_hover: Color32,
     pub accent: Color32,
-    /// A search match in text (Settings search): a translucent fill over the text, and the line round it.
-    /// Warm in every theme, so it stands apart from the cool accent that selection uses.
+
     pub find: Color32,
     pub find_edge: Color32,
     pub star: Color32,
     pub pick: Color32,
     pub reject: Color32,
-    /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
+
     pub caution: Color32,
     pub mask_overlay: Color32,
-    // metrics (points)
+
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
     pub panel_w: f32,
@@ -92,23 +78,19 @@ pub struct Tokens {
     pub section_h: f32,
     pub film_h: f32,
     /// The Compact layout's dense look (LAYOUT-DENSE, ported from OneSlips): square-ish corners
-    /// ([`DENSE_RADIUS`]) on pills, segments, buttons and cards, and form groups as flat bands
-    /// under a thin header. False in Classic, which keeps its rounded look.
+
     pub dense: bool,
 }
 
-/// The largest corner radius (points) anything has in the Compact layout.
 pub const DENSE_RADIUS: f32 = 2.0;
 
 impl Tokens {
-    /// The corner radius of a shape Classic rounds by `classic` (a pill: half its height): the
-    /// same in Classic, at most [`DENSE_RADIUS`] in Compact.
+
     pub fn radius(&self, classic: f32) -> f32 {
         if self.dense { classic.min(DENSE_RADIUS) } else { classic }
     }
 }
 
-/// An interface theme. Each belongs to the dark or the light family.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeKind {
     #[default]
@@ -125,7 +107,6 @@ impl ThemeKind {
         matches!(self, ThemeKind::Charcoal | ThemeKind::Midnight)
     }
 
-    /// The theme's id (settings value and command suffix).
     pub fn id(self) -> &'static str {
         match self {
             ThemeKind::Charcoal => "charcoal",
@@ -135,7 +116,6 @@ impl ThemeKind {
         }
     }
 
-    /// The English display name.
     pub fn label(self) -> &'static str {
         match self {
             ThemeKind::Charcoal => "Charcoal",
@@ -197,7 +177,7 @@ impl Default for Tokens {
 }
 
 impl Tokens {
-    /// The tokens of `kind`. Metrics are shared; only colours change.
+
     pub fn for_kind(kind: ThemeKind) -> Tokens {
         let rgb = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let base = Tokens::default();
@@ -314,7 +294,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     install_fonts_with_chinese(ctx, None);
 }
 
-/// Install the browser's separately downloaded Chinese face alongside the embedded faces.
 pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<FontData>>) {
     let base = font_definitions_with_chinese(lcc_engine::craft_fonts(), chinese);
     let size = ui_font_size(ctx);
@@ -330,20 +309,15 @@ pub fn install_fonts_with_chinese(ctx: &egui::Context, chinese: Option<&Arc<Font
     }
 }
 
-/// Inter remains the default UI face. Egui's default faces and craft-fonts cover other scripts;
-/// the browser's separate Chinese face precedes Japanese faces within the CJK fallback list.
-/// Without craft-fonts or that separate face, CJK text shows boxes.
 pub fn font_definitions(craft: &'static [lcc_engine::CraftFont]) -> FontDefinitions {
     font_definitions_with_chinese(craft, None)
 }
 
-/// The web build keeps the large Simplified Chinese face outside the size-limited WASM module.
-/// Prefer it for Chinese UI text, including Traditional Chinese until it has its own face.
 pub fn font_definitions_with_chinese(craft: &'static [lcc_engine::CraftFont], chinese: Option<&Arc<FontData>>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert("Inter".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Regular.ttf"))));
     fonts.font_data.insert("Inter-SemiBold".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"))));
-    // Craft-fonts faces in preference order for a family drawn in `style`.
+
     let fallback = |style: &str| {
         lcc_engine::fonts::ui_fallback(craft, crate::i18n::language().script(), style).into_iter().map(craft_font_name).collect::<Vec<String>>()
     };
@@ -353,8 +327,7 @@ pub fn font_definitions_with_chinese(craft: &'static [lcc_engine::CraftFont], ch
             fonts.font_data.insert(name.clone(), Arc::new(FontData::from_static(font.bytes)));
         }
     }
-    // A variable face holds every weight in its one file: strong text draws it heavier, from the
-    // same bytes. A face with one fixed weight stays as it is.
+
     for name in &mut bold {
         let Some(font) = craft.iter().find(|font| &craft_font_name(font) == name) else { continue };
         let Some(heavier) = strong_weight(font.bytes) else { continue };
@@ -395,12 +368,8 @@ pub fn font_definitions_with_chinese(craft: &'static [lcc_engine::CraftFont], ch
     fonts
 }
 
-/// Faces the platform supplies at run time (Android's `/system/fonts`), last in every family.
 static SYSTEM_FALLBACKS: std::sync::OnceLock<Vec<(String, Arc<FontData>)>> = std::sync::OnceLock::new();
 
-/// Sets the platform's fallback faces (name, data), which every font definition made afterwards
-/// lists after all of its own faces: they only draw characters nothing else has. Only the first
-/// call counts. The host reads them (Android: from the device); none is bundled.
 pub fn set_system_fallbacks(faces: Vec<(String, Arc<FontData>)>) {
     let _ = SYSTEM_FALLBACKS.set(faces);
 }
@@ -417,7 +386,6 @@ fn add_system_fallbacks(fonts: &mut FontDefinitions) {
     }
 }
 
-/// The font families used by this app instance, including the browser's separately loaded face.
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
     for f in lcc_engine::craft_fonts() {
@@ -431,11 +399,8 @@ pub fn font_credits(chinese_loaded: bool) -> String {
     families.join(" / ")
 }
 
-/// The weight of strong text in a variable face, to go with Inter SemiBold.
 const STRONG_WEIGHT: f32 = 600.0;
 
-/// `bytes` as a face drawn at [`STRONG_WEIGHT`], when it is a variable font whose weight axis goes
-/// heavier than the weight it draws at by default. The bytes are borrowed, not copied.
 fn strong_weight(bytes: &'static [u8]) -> Option<FontData> {
     let face = FontData::from_static(bytes);
     let axis = face.variation_axes().into_iter().find(|axis| axis.tag.to_be_bytes() == *b"wght")?;
@@ -451,18 +416,12 @@ fn craft_font_name(f: &lcc_engine::CraftFont) -> String {
     format!("craft-fonts {} {}", f.family, f.style)
 }
 
-/// Points one mouse-wheel notch (a line) scrolls.
 pub const WHEEL_LINE_POINTS: f32 = 100.0;
 
-/// Share of its visible size one mouse-wheel notch scrolls the photo grid and the filmstrip (Lightroom
-/// Classic: three notches move a photo from one edge to the other, at any window size).
 pub const WHEEL_STRIP_SHARE: f32 = 1.0 / 3.0;
 
-/// Zoom per wheel point (`exp(speed × points)`): egui's 1/200 at its stock 40-point notch, rescaled so
-/// one notch still zooms the same amount now that it scrolls [`WHEEL_LINE_POINTS`].
 pub const WHEEL_ZOOM_PER_POINT: f32 = 40.0 / 200.0 / WHEEL_LINE_POINTS;
 
-/// Interface font size (Settings ▸ Interface).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UiFontSize {
@@ -504,20 +463,19 @@ impl UiFontSize {
     }
 }
 
-/// How a panel slider is laid out (Settings ▸ Interface, issue #346).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderLayout {
-    /// Name, track and value on one line, as in Lightroom Classic.
+
     OneRow,
-    /// Name and value on a line, the track across the panel under them, as in Camera Raw.
+
     TwoRows,
-    /// One rounded bar with the name and value inside it, dragged anywhere (the Modern layout's).
+
     Pill,
 }
 
 impl Default for SliderLayout {
-    /// Pills on Android, where a finger wants the whole bar; one row elsewhere.
+
     fn default() -> Self {
         if cfg!(target_os = "android") { SliderLayout::Pill } else { SliderLayout::OneRow }
     }
@@ -535,14 +493,13 @@ impl SliderLayout {
     }
 }
 
-/// How large a panel slider's name and value are (Settings ▸ Interface).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderText {
-    /// Small text, so long names fit beside the track.
+
     #[default]
     Compact,
-    /// The size of the interface's regular text.
+
     FullSize,
 }
 
@@ -561,12 +518,10 @@ fn slider_text_id() -> egui::Id {
     egui::Id::new("app-slider-text")
 }
 
-/// The slider text size `ctx` uses.
 pub fn slider_text(ctx: &egui::Context) -> SliderText {
     ctx.data(|d| d.get_temp::<SliderText>(slider_text_id())).unwrap_or_default()
 }
 
-/// Size panel sliders' names and values as `text` says from the next frame on.
 pub fn set_slider_text(ctx: &egui::Context, text: SliderText) {
     if slider_text(ctx) != text {
         ctx.data_mut(|d| d.insert_temp(slider_text_id(), text));
@@ -574,26 +529,23 @@ pub fn set_slider_text(ctx: &egui::Context, text: SliderText) {
     }
 }
 
-/// How dragging a slider's thumb and scrubbing its value follow the pointer (Settings ▸ Interface).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SliderControl {
-    /// The thumb stays under the pointer and the value moves with the pointer's travel.
+
     Absolute,
-    /// The thumb follows the pointer with acceleration (slow movement moves it less, issue #346);
-    /// the value moves with the pointer's travel.
+
     AccelSlider,
-    /// The thumb stays under the pointer; scrubbing the value accelerates.
+
     #[default]
     AccelNumber,
-    /// Both accelerate.
+
     Accel,
 }
 
 impl SliderControl {
     pub const ALL: [SliderControl; 4] = [SliderControl::Absolute, SliderControl::AccelSlider, SliderControl::AccelNumber, SliderControl::Accel];
 
-    /// Its name in Settings.
     pub fn label(self) -> &'static str {
         match self {
             SliderControl::Absolute => "Absolute",
@@ -603,12 +555,10 @@ impl SliderControl {
         }
     }
 
-    /// Dragging the thumb accelerates.
     pub fn on_slider(self) -> bool {
         matches!(self, SliderControl::AccelSlider | SliderControl::Accel)
     }
 
-    /// Scrubbing the value accelerates.
     pub fn on_number(self) -> bool {
         matches!(self, SliderControl::AccelNumber | SliderControl::Accel)
     }
@@ -618,12 +568,10 @@ fn slider_control_id() -> egui::Id {
     egui::Id::new("app-slider-control")
 }
 
-/// How sliders follow the pointer in `ctx`.
 pub fn slider_control(ctx: &egui::Context) -> SliderControl {
     ctx.data(|d| d.get_temp::<SliderControl>(slider_control_id())).unwrap_or_default()
 }
 
-/// Make sliders follow the pointer as `control` says from the next frame on.
 pub fn set_slider_control(ctx: &egui::Context, control: SliderControl) {
     if slider_control(ctx) != control {
         ctx.data_mut(|d| d.insert_temp(slider_control_id(), control));
@@ -634,12 +582,10 @@ fn compact_id() -> egui::Id {
     egui::Id::new("app-compact-layout")
 }
 
-/// Whether `ctx` draws the Compact layout (denser panels; Classic otherwise).
 pub fn compact(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false)
 }
 
-/// Draw the Compact layout (`on`) or Classic from the next frame on; a change restyles `ctx`.
 pub fn set_compact(ctx: &egui::Context, on: bool) {
     if compact(ctx) != on {
         ctx.data_mut(|d| d.insert_temp(compact_id(), on));
@@ -648,9 +594,6 @@ pub fn set_compact(ctx: &egui::Context, on: bool) {
     }
 }
 
-/// The Compact layout's style over the theme's: tighter spacing, shorter controls, sharper
-/// corners ([`DENSE_RADIUS`] on controls, cards, menus and windows). Only called when Compact is
-/// on, so Classic's style is untouched.
 fn apply_compact(ctx: &egui::Context) {
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         ctx.style_mut_of(theme, |s| {
@@ -664,7 +607,7 @@ fn apply_compact(ctx: &egui::Context) {
             s.spacing.item_spacing = egui::vec2(4.0, 2.0);
             s.spacing.button_padding = egui::vec2(6.0, 2.0);
             s.spacing.interact_size.y = 18.0;
-            // smaller checkboxes and radio buttons
+
             s.spacing.icon_width = 12.0;
             s.spacing.icon_width_inner = 7.0;
             s.spacing.icon_spacing = 4.0;
@@ -672,21 +615,18 @@ fn apply_compact(ctx: &egui::Context) {
     }
 }
 
-/// A panel slider row's height in the Compact layout.
 pub const COMPACT_SLIDER_ROW_H: f32 = 19.0;
-/// A panel section header's height in the Compact layout (Classic: 40).
+
 pub const COMPACT_SECTION_H: f32 = 26.0;
 
 fn slider_layout_id() -> egui::Id {
     egui::Id::new("app-slider-layout")
 }
 
-/// The slider layout `ctx` uses.
 pub fn slider_layout(ctx: &egui::Context) -> SliderLayout {
     ctx.data(|d| d.get_temp::<SliderLayout>(slider_layout_id())).unwrap_or_default()
 }
 
-/// Lay panel sliders out as `layout` from the next frame on.
 pub fn set_slider_layout(ctx: &egui::Context, layout: SliderLayout) {
     if slider_layout(ctx) != layout {
         ctx.data_mut(|d| d.insert_temp(slider_layout_id(), layout));
@@ -703,7 +643,6 @@ fn ui_fonts_id() -> egui::Id {
     egui::Id::new("app-ui-fonts")
 }
 
-/// The UI font size `ctx` uses.
 pub fn ui_font_size(ctx: &egui::Context) -> UiFontSize {
     ctx.data(|d| d.get_temp::<UiFontSize>(ui_fonts_id())).unwrap_or_default()
 }
@@ -718,11 +657,6 @@ fn scaled_fonts(base: &FontDefinitions, size: UiFontSize) -> FontDefinitions {
     fonts
 }
 
-/// Set the UI font size for `ctx`.
-///
-/// Updates [`FontData::tweak`] scales on the installed UI fonts after the current frame finishes
-/// so egui rebuilds its glyph atlas at the beginning of the next frame instead of resetting the
-/// active font collection mid-pass.
 pub fn set_ui_font_size(ctx: &egui::Context, size: UiFontSize) {
     if ui_font_size(ctx) == size {
         return;
@@ -756,17 +690,10 @@ fn theme_id() -> egui::Id {
     egui::Id::new("app-theme")
 }
 
-/// The theme `ctx` is styled with (none before the first [`apply_kind`]).
 pub fn current(ctx: &egui::Context) -> Option<ThemeKind> {
     ctx.data(|d| d.get_temp::<ThemeKind>(theme_id()))
 }
 
-/// Windows only: tell the window its theme again, the first time it has focus. A first theme that
-/// reaches a focused window as it comes up changes the title's colour but not the caption's, so
-/// with the app dark on a light system the title is white on a light caption (it looks blank),
-/// and light on dark is dark on dark, until focus next moves (upstream #3381). The same command
-/// repaints the caption once the window is up. A window that opens without focus shows the right
-/// colours from the start.
 pub fn refresh_window_on_first_focus(ctx: &egui::Context) {
     let done = egui::Id::new("window-theme-refreshed");
     if !cfg!(target_os = "windows") || !ctx.input(|i| i.focused) || ctx.data(|d| d.get_temp::<bool>(done)).is_some() {
@@ -780,20 +707,14 @@ pub fn refresh_window_on_first_focus(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
 }
 
-/// Style `ctx` with the default theme.
 pub fn apply(ctx: &egui::Context) {
     apply_kind(ctx, ThemeKind::default());
 }
 
-/// Style `ctx` with `kind`. The visuals go to both of egui's styles, so egui following the
-/// system's dark/light setting on its own never swaps in its stock look.
 pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
-    // Keep photo zoom shortcuts from resizing egui itself.
+
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    // A mouse wheel notch scrolls 100 points (egui's default 40 took 50+ notches through an open
-    // Edit panel; Lightroom moves about this much per notch). Trackpads report points and are
-    // unaffected.
-    // A modifier-wheel (and the loupe's plain-wheel) zoom notch stays about 1.22x, as it was at 40 points.
+
     ctx.options_mut(|o| {
         o.input_options.line_scroll_speed = WHEEL_LINE_POINTS;
         o.input_options.scroll_zoom_speed = WHEEL_ZOOM_PER_POINT;
@@ -810,7 +731,7 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     v.extreme_bg_color = t.field;
     v.faint_bg_color = t.inset;
     v.window_stroke = Stroke::new(1.0, t.button_border);
-    // cards: every window and dialog, and its popups and menus, softly rounded
+
     v.window_corner_radius = CornerRadius::same(14);
     v.menu_corner_radius = CornerRadius::same(10);
     v.selection.bg_fill = t.accent.gamma_multiply(0.6);
@@ -827,7 +748,7 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     );
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.divider);
     w.inactive.bg_stroke = Stroke::new(1.0, t.button_border);
-    // egui's own buttons, fields and combo boxes: softly rounded, as the app's buttons and cards
+
     for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         state.corner_radius = CornerRadius::same(7);
     }
@@ -847,7 +768,7 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
     if compact(ctx) {
         apply_compact(ctx);
     } else {
-        // what Compact shrinks and the theme above doesn't set: back to egui's own
+
         let d = egui::style::Spacing::default();
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             ctx.style_mut_of(theme, |s| {
@@ -865,8 +786,6 @@ mod tests {
     use crate::button::contrast;
     use crate::i18n::{Locale, set_language};
 
-    /// LAYOUT-DENSE: Compact's corner radii are at most 2 everywhere (tokens and egui's widgets,
-    /// menus and windows); Classic keeps its rounded shapes.
     #[test]
     fn compact_corner_radius_tokens() {
         let ctx = egui::Context::default();
@@ -895,9 +814,6 @@ mod tests {
         assert_eq!(ctx.style_of(egui::Theme::Dark).visuals.window_corner_radius, CornerRadius::same(14));
     }
 
-    /// The selection ring is a mark on the grid: 3:1 or more against what it is drawn over, in
-    /// every theme. The active photo's ring reads on the grid and on a selected or unselected
-    /// square-grid cell; the other selected photos' ring on the grid.
     #[test]
     fn selection_rings_stand_out_from_the_grid_in_every_theme() {
         for kind in ThemeKind::ALL {
@@ -905,7 +821,7 @@ mod tests {
             for (what, surface) in [("grid", t.grid_bg), ("cell", t.cell), ("selected cell", t.cell_selected)] {
                 assert!(contrast(t.ring_active, surface) >= 3.0, "{kind:?}: active ring on the {what}: {:.2}", contrast(t.ring_active, surface));
             }
-            // the selected ring also sits on a selected cell (square grid, filmstrip), label-tinted or not
+
             let mut selected_cells = vec![("grid", t.grid_bg), ("selected cell", t.cell_selected)];
             for label in lcc_catalog::ColorLabel::ALL {
                 selected_cells.push(("labelled selected cell", label_background(t.cell_selected, Some(label), true)));
@@ -917,24 +833,22 @@ mod tests {
                     contrast(t.ring_selected, surface)
                 );
             }
-            // the thin inner line of the active ring is the ring's opposite: it parts the ring from the photo's edge
+
             assert!(contrast(t.ring_inner, t.ring_active) >= 3.0, "{kind:?}: inner line against the active ring");
         }
     }
 
-    /// A search match in text (Settings search) shows in every theme: its outline reads against the
-    /// field and the panel (3:1), and its fill tints the panel enough to see by itself.
     #[test]
     fn a_search_match_is_easy_to_see_in_every_theme() {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
             for (what, surface) in [("panel", t.chrome), ("field", t.field), ("inset", t.inset)] {
                 assert!(contrast(t.find_edge, surface) >= 3.0, "{kind:?}: outline on the {what}: {:.2}", contrast(t.find_edge, surface));
-                // the fill is a colour, not a shade: judged by how far it moves the surface, not by luminance
+
                 let moved =
                     |a: Color32, b: Color32| u32::from(a.r().abs_diff(b.r())) + u32::from(a.g().abs_diff(b.g())) + u32::from(a.b().abs_diff(b.b()));
                 assert!(moved(surface.blend(t.find), surface) >= 60, "{kind:?}: fill on the {what}: {}", moved(surface.blend(t.find), surface));
-                // and the text stays readable through the fill
+
                 assert!(
                     contrast(t.text, surface.blend(t.find)) >= 4.5,
                     "{kind:?}: text through the fill on the {what}: {:.2}",
@@ -944,9 +858,6 @@ mod tests {
         }
     }
 
-    /// Every theme scrolls 100 points a wheel notch, and a zoom notch stays egui's stock ~1.22x
-    /// #122: a button must not read as a text field. In every theme its fill stands apart from a
-    /// field's and the panel's; in the dark themes it is raised (lighter than the chrome).
     #[test]
     fn buttons_are_raised_and_distinct_from_fields() {
         let luma = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
@@ -962,19 +873,12 @@ mod tests {
         }
     }
 
-    /// #736, #1915: Thai and Hebrew folder names drew as boxes. The release input carries their
-    /// faces (not silently skipped with an older pin), and every egui family reaches them: the
-    /// reported Thai folder name; Hebrew letters, final forms, maqaf, geresh and gershayim, niqqud.
-    /// No ₪ here: Inter and Hack draw it before the Hebrew face, and Hack also holds monospace's
-    /// replacement glyph, where `has_glyph` answers false (the engine test checks ₪ in the face).
     #[test]
     fn thai_and_hebrew_folder_names_have_glyphs_in_every_ui_family() {
         folder_name_has_glyphs_in_every_ui_family("Thai", "Studio34 ถ่ายภาพงานแต่งงาน");
         folder_name_has_glyphs_in_every_ui_family("Hebr", "תמונות טנזניה 2024 ךםןףץ ־ ׳ ״ שָׁלוֹם");
     }
 
-    /// The craft-fonts face for `script` is in every UI family and draws the non-ASCII
-    /// characters of `name` in each of them.
     fn folder_name_has_glyphs_in_every_ui_family(script: &str, name: &str) {
         if lcc_engine::craft_fonts().is_empty() {
             lcc_testkit::skip!(Fonts, "built without CRAFT_FONTS_DIR: no craft-fonts to check");
@@ -989,7 +893,7 @@ mod tests {
         let definitions = font_definitions(lcc_engine::craft_fonts());
         let face_name = craft_font_name(face);
         assert!(definitions.font_data.contains_key(&face_name));
-        // (The strong family has the face's heavier twin instead when it is a variable font.)
+
         let strong = format!("{face_name} strong");
         for family in [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace] {
             let names = definitions.families.get(&family).expect("UI font family");
@@ -1002,8 +906,7 @@ mod tests {
         ctx.fonts_mut(|fonts| {
             for family in [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace] {
                 let id = FontId::new(13.0, family);
-                // Check the non-ASCII portion; egui 0.36's has_glyph reports false for characters
-                // in the replacement glyph's own face (including normal monospace Latin).
+
                 for ch in name.chars().filter(|ch| !ch.is_ascii()) {
                     assert!(fonts.has_glyph(&id, ch), "{id:?} has {ch} (U+{:04X})", ch as u32);
                 }
@@ -1047,13 +950,12 @@ mod tests {
 
     #[test]
     fn separate_web_chinese_face_is_available_in_every_ui_family() {
-        // it switches to Chinese and then to Japanese, so both must be in the build
+
         if !crate::i18n::Locale::ZhHans.in_build() || !crate::i18n::Locale::Ja.in_build() {
             lcc_testkit::skip!(Fonts, "a single-language build cannot switch between Chinese and Japanese");
             return;
         }
-        // Simulate the WASM build, which embeds only the Japanese face. The Chinese face arrives
-        // as a separate file and must precede that face when the UI uses Chinese.
+
         static JAPANESE: &[lcc_engine::CraftFont] = &[lcc_engine::CraftFont {
             family: "BIZ UDPGothic",
             style: "Regular",
@@ -1101,8 +1003,6 @@ mod tests {
         FontFamily::Name(FONT_SEMIBOLD.into())
     }
 
-    /// The width of `text` in `family` at the body size, and the ink its glyphs put in the font
-    /// atlas (summed coverage), with `definitions` installed.
     fn width_and_ink(definitions: FontDefinitions, text: &str, family: FontFamily) -> (f32, u64) {
         let ctx = egui::Context::default();
         ctx.set_fonts(definitions);
@@ -1124,45 +1024,39 @@ mod tests {
         })
     }
 
-    /// The craft-fonts face for Arabic, when it is a variable font with a weight axis.
     fn variable_arabic_face() -> Option<&'static lcc_engine::CraftFont> {
         let face = lcc_engine::craft_fonts().iter().find(|font| font.covers("Arab"))?;
         FontData::from_static(face.bytes).variation_axes().iter().any(|axis| axis.tag.to_be_bytes() == *b"wght").then_some(face)
     }
 
-    /// Strong text in a script whose fallback face is a variable font is really heavier: an Arabic
-    /// tab name used to be drawn at regular weight beside a bold Latin one.
     #[test]
     fn strong_arabic_text_is_heavier_than_regular_with_a_variable_face() {
-        // Given a build with craft-fonts whose Arabic face has a weight axis
+
         if variable_arabic_face().is_none() {
             eprintln!("skipped: built without a variable-weight craft-fonts face for Arabic");
             return;
         }
         set_language(Locale::En);
-        // When an Arabic word is laid out regular and strong at the same size
+
         let (regular_width, regular_ink) = width_and_ink(font_definitions(lcc_engine::craft_fonts()), ARABIC_WORD, FontFamily::Proportional);
         let (strong_width, strong_ink) = width_and_ink(font_definitions(lcc_engine::craft_fonts()), ARABIC_WORD, semibold_family());
         eprintln!("{ARABIC_WORD}: regular {regular_width} px, ink {regular_ink}; strong {strong_width} px, ink {strong_ink}");
-        // Then the strong one is wider and puts down more ink
+
         assert!(strong_width > regular_width, "strong Arabic is wider than regular: strong {strong_width} px, regular {regular_width} px");
         assert!(strong_ink as f64 > regular_ink as f64 * 1.05, "strong Arabic has more ink than regular: strong {strong_ink}, regular {regular_ink}");
     }
 
-    /// The heavier face is for strong text only: regular and monospace text keep the face as the
-    /// font file has it, and Latin text keeps Inter in both weights.
     #[test]
     fn regular_text_and_latin_are_unchanged_by_the_strong_variable_face() {
-        // Given a build with craft-fonts whose Arabic face has a weight axis
+
         let Some(arabic) = variable_arabic_face() else {
             eprintln!("skipped: built without a variable-weight craft-fonts face for Arabic");
             return;
         };
         set_language(Locale::En);
-        // When the UI builds its fonts
+
         let definitions = font_definitions(lcc_engine::craft_fonts());
-        // Then the regular Arabic face is the font file untouched, and the only Arabic face of
-        // the regular and monospace families
+
         let name = craft_font_name(arabic);
         assert_eq!(definitions.font_data.get(&name).map(|data| &data.tweak), Some(&egui::FontTweak::default()));
         let plain_weight = egui::epaint::text::VariationCoords::default();
@@ -1174,14 +1068,14 @@ mod tests {
                 assert_eq!(coords, plain_weight, "{family:?}: {other} is drawn at the weight its file has");
             }
         }
-        // And regular Arabic text is as wide as with that face alone after Inter
+
         let mut plain = FontDefinitions::default();
         plain.font_data.insert("Inter".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Regular.ttf"))));
         plain.font_data.insert("Arabic".into(), Arc::new(FontData::from_static(arabic.bytes)));
         plain.families.insert(FontFamily::Proportional, vec!["Inter".into(), "Arabic".into()]);
         let (width, ink) = width_and_ink(definitions.clone(), ARABIC_WORD, FontFamily::Proportional);
         assert_eq!((width, ink), width_and_ink(plain, ARABIC_WORD, FontFamily::Proportional));
-        // And Latin text, strong and regular, is as it is without craft-fonts
+
         for family in [FontFamily::Proportional, semibold_family()] {
             assert_eq!(
                 width_and_ink(definitions.clone(), "Library", family.clone()),
@@ -1194,8 +1088,6 @@ mod tests {
         assert!(strong > regular, "strong Latin stays wider than regular: {strong} px, {regular} px");
     }
 
-    /// A Latin-only build (`CRAFT_FONTS_LANGUAGE=en`) embeds no craft-fonts. Text in a script
-    /// with no face still lays out and paints Inter's missing-glyph boxes, and never panics.
     #[test]
     fn text_in_a_script_without_a_face_paints_boxes_and_never_panics() {
         for text in ["日本語の文字", "简体中文字", "繁體中文字"] {
@@ -1204,11 +1096,9 @@ mod tests {
         }
     }
 
-    /// A face with one fixed weight is registered once: nothing heavier can be asked of it. Without
-    /// craft-fonts there is nothing to register at all.
     #[test]
     fn a_static_face_has_no_strong_twin() {
-        // Given a face without a weight axis for another script
+
         static FACES: &[lcc_engine::CraftFont] = &[lcc_engine::CraftFont {
             family: "Static Sans",
             style: "Regular",
@@ -1217,10 +1107,9 @@ mod tests {
         }];
         set_language(Locale::En);
         for craft in [FACES, &[]] {
-            // When the UI builds its fonts
+
             let definitions = font_definitions(craft);
-            // Then no face is drawn at another weight than its file has, and the strong family
-            // holds what the regular one does after Inter
+
             assert!(definitions.font_data.values().all(|data| data.tweak.coords == egui::epaint::text::VariationCoords::default()));
             let regular = definitions.families.get(&FontFamily::Proportional).expect("regular family");
             let strong = definitions.families.get(&semibold_family()).expect("strong family");
@@ -1288,11 +1177,6 @@ mod tests {
     }
 }
 
-/// The shade behind the photo in the loupe (and Compare/Survey/Reference) or behind the filmstrip
-/// (Settings ▸ Interface, Window ▸ Appearance, the loupe's right-click Background menu,
-/// `view.loupeBackground` / `view.filmstripBackground`). `Theme` keeps the theme's own canvas; the
-/// greys are fixed sRGB levels so a photo can be judged against a neutral surround (issue #1295:
-/// a 50 % grey round the photo in dark mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CanvasShade {
@@ -1320,7 +1204,6 @@ impl CanvasShade {
         }
     }
 
-    /// The untranslated menu label (pass through `tr`).
     pub fn label(self) -> &'static str {
         match self {
             CanvasShade::Theme => "Theme Default",
@@ -1336,13 +1219,11 @@ impl CanvasShade {
         CanvasShade::ALL.into_iter().find(|s| s.id() == id)
     }
 
-    /// The next shade in [`CanvasShade::ALL`], wrapping.
     pub fn next(self) -> CanvasShade {
         let i = CanvasShade::ALL.iter().position(|s| *s == self).unwrap_or(0);
         CanvasShade::ALL.get(i + 1).copied().unwrap_or(CanvasShade::Theme)
     }
 
-    /// The fill, `theme` for [`CanvasShade::Theme`]. Medium Gray is sRGB 128 (50 % grey).
     pub fn color(self, theme: Color32) -> Color32 {
         match self {
             CanvasShade::Theme => theme,
@@ -1359,17 +1240,14 @@ fn shade_id(filmstrip: bool) -> egui::Id {
     egui::Id::new(("app-canvas-shade", filmstrip))
 }
 
-/// The loupe's background shade `ctx` paints with.
 pub fn loupe_shade(ctx: &egui::Context) -> CanvasShade {
     ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(false))).unwrap_or_default()
 }
 
-/// The filmstrip's background shade `ctx` paints with.
 pub fn filmstrip_shade(ctx: &egui::Context) -> CanvasShade {
     ctx.data(|d| d.get_temp::<CanvasShade>(shade_id(true))).unwrap_or_default()
 }
 
-/// Paint the loupe and the filmstrip with these shades from the next frame on.
 pub fn set_canvas_shades(ctx: &egui::Context, loupe: CanvasShade, filmstrip: CanvasShade) {
     if loupe_shade(ctx) != loupe || filmstrip_shade(ctx) != filmstrip {
         ctx.data_mut(|d| {

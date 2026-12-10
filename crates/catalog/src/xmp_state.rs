@@ -1,35 +1,18 @@
-//! Metadata vs XMP: is a photo's sidecar in step with the catalog?
-//!
-//! Whenever the app reads metadata from a photo's XMP or writes it there, it records an
-//! [`XmpStamp`] ([`crate::Op::SetXmpStamp`]): the fingerprint of the photo's XMP-relevant state
-//! (rating, flag, label, descriptive metadata, develop settings) and the sidecar's modification
-//! time and size at that moment. Comparing both with now gives the badge:
-//! - **changed in catalog**: the fingerprint moved (edited in the app since, not saved to file);
-//! - **changed on disk**: the sidecar's time or size moved (another app wrote it);
-//! - **conflict**: both — the "Read Metadata from File / Save to File" dialog asks.
-//!
-//! An import that puts another catalog's values over what a photo's sidecar said (a Lightroom catalog import) compares
-//! the two and, where the sidecar says something else, records the stamp with [`XmpStamp::disagrees`]: the photo
-//! starts as a conflict, as Lightroom Classic flags a sidecar that disagrees with its catalog and lets the user choose
-//! (issue #1312). Not "changed on disk": that is read automatically, and the import must not take the sidecar's
-//! values on its own.
+//! XMP sidecar sync state (`XmpStamp` vs current `xmp_fingerprint()` + `SidecarStat`).
+//! `disagrees` flags an unresolved catalog-vs-sidecar mismatch from import (#1312) as `Conflict`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Photo;
 
-/// The state at the last read from / write to the sidecar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XmpStamp {
-    /// [`Photo::xmp_fingerprint`] then.
     pub fingerprint: u64,
-    /// The sidecar's modification time (seconds since the Unix epoch) and size then; `None` = no
-    /// sidecar existed.
+    /// `None` = no sidecar existed at stamp time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<SidecarStat>,
-    /// The sidecar said something other than the library when this was recorded, and neither was chosen: a conflict
-    /// until the next read from or write to the sidecar records a new stamp.
+    /// Unresolved catalog-vs-sidecar mismatch (#1312); cleared on next read/write.
     #[serde(default, skip_serializing_if = "is_false")]
     pub disagrees: bool,
 }
@@ -38,18 +21,15 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// What the file system says about a sidecar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarStat {
     pub mtime: i64,
     pub size: u64,
 }
 
-/// The badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum XmpStatus {
-    /// Never read from or written to a sidecar.
     Unknown,
     InSync,
     ChangedInCatalog,
@@ -57,7 +37,6 @@ pub enum XmpStatus {
     Conflict,
 }
 
-/// FNV-1a over the bytes written to it.
 pub(crate) struct Fnv(pub u64);
 
 impl Fnv {
@@ -80,23 +59,17 @@ impl std::io::Write for Fnv {
 }
 
 impl Photo {
-    /// Fingerprint of what XMP carries: rating, flag, label, descriptive metadata and develop
-    /// settings (not the catalog-only fields).
     pub fn xmp_fingerprint(&self) -> u64 {
         let mut h = Fnv::new();
         let r = serde_json::to_writer(&mut h, &(self.rating, self.flag, self.label, &self.meta, &self.develop));
         if r.is_err() { 0 } else { h.0 }
     }
 
-    /// The stamp to record right after reading from / writing to the sidecar (`file`: its stat
-    /// after the write, `None` if there is none).
     pub fn xmp_stamp_now(&self, file: Option<SidecarStat>) -> XmpStamp {
         XmpStamp { fingerprint: self.xmp_fingerprint(), file, disagrees: false }
     }
 
-    /// The badge, given the sidecar's stat now (`None`: no sidecar). A virtual copy has no sidecar of its own (the
-    /// file next to the original is the original's), so it has none: a write of the original's sidecar is no news
-    /// for the copy, and reading that sidecar would put the original's metadata on it.
+    /// Virtual copies have no own sidecar, so always `Unknown`.
     pub fn xmp_status(&self, file_now: Option<SidecarStat>) -> XmpStatus {
         if self.copy_of.is_some() {
             return XmpStatus::Unknown;

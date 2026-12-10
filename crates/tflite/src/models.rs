@@ -1,32 +1,16 @@
-//! The official MediaPipe model files this interpreter runs, pinned by size and SHA-256, with
-//! where Google publishes them and their licence. Plain data: the engine's model download
-//! (Settings ▸ AI models) turns these into fetch specs, and nothing is downloaded unless the user
-//! asks for it.
-//!
-//! Licences checked on Google's model cards on 2026-11-03: every card says "Licensed under
 //! Apache License, Version 2.0" (Selfie Multiclass, FaceMesh V2, BlazeFace short and full range).
-//! Download locations are Google's own `storage.googleapis.com/mediapipe-models` and
-//! `mediapipe-assets` buckets, the ones MediaPipe's documentation links.
 
-/// One file of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelFile {
-    /// File name in the model's folder.
     pub name: &'static str,
-    /// Exact size in bytes.
     pub size: u64,
-    /// SHA-256 of the file, lower-case hex.
     pub sha256: &'static str,
-    /// Where Google publishes it.
     pub url: &'static str,
 }
 
-/// A MediaPipe model the People masks and Faces can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaPipeModel {
-    /// Stable key (`ai.models.*` ids, settings).
     pub key: &'static str,
-    /// Its folder inside the models folder.
     pub dir_name: &'static str,
     pub files: &'static [ModelFile],
     pub license_name: &'static str,
@@ -34,7 +18,6 @@ pub struct MediaPipeModel {
     pub page_url: &'static str,
 }
 
-/// Selfie Multiclass 256 (float32, v1): hair, face skin, body skin, clothes.
 pub const PEOPLE: MediaPipeModel = MediaPipeModel {
     key: "people",
     dir_name: "mediapipe-selfie-multiclass",
@@ -49,8 +32,6 @@ pub const PEOPLE: MediaPipeModel = MediaPipeModel {
     page_url: "https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter",
 };
 
-/// Face Landmarker bundle (float16, v1: BlazeFace short range + FaceMesh-V2, read with
-/// [`crate::zip`]) and BlazeFace full range for the small faces of group photos.
 pub const FACE: MediaPipeModel = MediaPipeModel {
     key: "face",
     dir_name: "mediapipe-face-landmarker",
@@ -73,7 +54,6 @@ pub const FACE: MediaPipeModel = MediaPipeModel {
     page_url: "https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker",
 };
 
-/// Every MediaPipe model, in the order the app lists them.
 pub const MODELS: &[MediaPipeModel] = &[PEOPLE, FACE];
 
 #[cfg(test)]

@@ -332,17 +332,14 @@ mod tests {
         let t = st.load_tensor("w", &[2, 3], &CandleDevice::Cpu).unwrap();
         assert_eq!(t.dims(), &[2, 3]);
 
-        // Shape mismatch
         assert!(matches!(st.load_tensor("w", &[3, 2], &CandleDevice::Cpu), Err(WeightsError::ShapeMismatch { .. })));
 
-        // NaN weight rejection
         let nan_path = dir.join("nan.safetensors");
         let nan_bytes = encode_f32_safetensors(&[("w", &[2], &[1.0, f32::NAN])]);
         std::fs::write(&nan_path, &nan_bytes).unwrap();
         let mut st_nan = SafetensorsFile::open(&nan_path).unwrap();
         assert!(matches!(st_nan.load_tensor("w", &[2], &CandleDevice::Cpu), Err(WeightsError::NonFiniteWeights { .. })));
 
-        // Huge header length rejection
         let bad_path = dir.join("huge.safetensors");
         std::fs::write(&bad_path, (u64::MAX).to_le_bytes()).unwrap();
         assert!(matches!(SafetensorsFile::open(&bad_path), Err(WeightsError::InvalidHeaderLength(_))));

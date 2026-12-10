@@ -1,27 +1,3 @@
-//! The slideshow (View ▸ Slideshow, ⌥⌘↩): the photos in view, full screen, played with the
-//! library's Playback settings (`slideshow.playback`: slide and fade durations, fade colour,
-//! random order, repeat, preparing previews in advance, manual slideshow).
-//!
-//! The timeline is [`lcc_engine::slideshow::Playback`] (no egui, tested on its own); this
-//! module renders the slides, draws the frame it asks for and the playback controls.
-//!
-//! Smooth transitions: every slide is rendered into its own texture ([`Slot::Slide`]) off the UI
-//! thread. With "prepare previews" on, the next [`AHEAD`] slides are requested as soon as a slide
-//! comes up, so they are ready long before they are due; a fade then only draws two textures
-//! that already exist (no render, no upload inside the fade). The timeline does not start a
-//! transition until the next slide's texture exists ([`ready`]): the current slide is held
-//! instead of flashing a stand-in. With it off, a slide is rendered when it is due.
-//!
-//! Which picture a slide shows comes from one place, [`slide_job`]: the photo itself with the
-//! plain layout, else the slide composed with the library's layout (`slideshow.layout`: margins,
-//! zoom to fill, stroke, shadow, backdrop) by `lcc-slideshow` on the render worker. A
-//! composed slide is a screen-sized texture; the playback (fades, controls) is the same.
-//!
-//! Title screens (`slideshow.titles`: the intro before the first photo, the ending after the last
-//! one) are slides of the same timeline ([`Item::Title`]): composed at the screen's pixels on a
-//! render worker ([`crate::render::Renderer::request_title`]), prepared ahead, waited for and
-//! faded like photo slides. They never move the selection, and the controls show "Intro" / "End"
-//! in place of "n / N" while one is up (titles aren't photos, so N stays the number of photos).
 
 use egui::{Align2, Color32, Pos2, Rect, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -34,30 +10,17 @@ use crate::icons::Icon;
 use crate::render::Slot;
 use crate::widgets::{icon_button, register};
 
-/// Slides prepared ahead of the one up.
 pub const AHEAD: usize = 2;
-/// Seconds the playback controls stay after the pointer last moved.
 pub const CONTROLS_SECS: f64 = 2.5;
 
-/// A running slideshow.
 #[derive(Clone, Debug)]
 pub struct Run {
     pub play: Playback,
-    /// The playback controls show until this time (egui time).
     pub controls_until: f64,
-    /// Where the pointer was last frame (the controls appear when it moves).
     pub pointer: Option<Pos2>,
-    /// Slides no render can be made for (gone from the catalog, nothing to read): shown with
-    /// whatever stand-in there is, never waited for.
     pub unrenderable: Vec<Item>,
 }
 
-/// `view.slideshow {interval?, seed?, slideDuration?, fadeDuration?, fadeColor?, randomOrder?,
-/// repeat?, preparePreviews?, manual?}`: play the photos in view from the selected one with the library's
-/// playback settings; the keys given change them for this run only (`interval` = slideDuration,
-/// `seed` fixes the random order). The intro and ending screens that are on (`slideshow.titles`)
-/// play before the first photo and after the last one. With no photos in view there is nothing
-/// to show (titles alone don't make a slideshow).
 pub fn start(app: &mut LccApp, p: &Value, now: f64) -> Result<Value, String> {
     let mut overrides = p.as_object().cloned().unwrap_or_default();
     if let Some(i) = overrides.remove("interval") {
@@ -89,14 +52,12 @@ pub fn start(app: &mut LccApp, p: &Value, now: f64) -> Result<Value, String> {
     Ok(out)
 }
 
-/// End the slideshow (back to the view it started from, on the last photo shown).
 pub fn end(app: &mut LccApp) {
     app.ui.slideshow = None;
     app.ui.fullscreen = false;
     app.renderer.release_slides(&[]);
 }
 
-/// The slideshow's own commands (the playback controls and their keys).
 pub fn command(app: &mut LccApp, id: &str, now: f64) -> Result<Value, String> {
     let Some(run) = app.ui.slideshow.as_mut() else { return Err("no slideshow is playing".into()) };
     let t = match id {
@@ -115,7 +76,6 @@ pub fn command(app: &mut LccApp, id: &str, now: f64) -> Result<Value, String> {
     Ok(app.ui.slideshow.as_ref().map(|r| state(&r.play, now)).unwrap_or(json!({"ended": true})))
 }
 
-/// What the slideshow is doing (for `slideshow.*` replies and tests).
 pub fn state(play: &Playback, now: f64) -> Value {
     let (n, of) = play.position();
     let f = play.frame(now);
@@ -128,13 +88,11 @@ pub fn state(play: &Playback, now: f64) -> Value {
         "fading": f.from.is_some(),
         "progress": f.progress,
         "waitingFor": play.waiting_for().map(|i| i.photo().map_or_else(|| json!(i.title().map(Title::id)), |p| json!(p.0))),
-        // (null in a manual slideshow: no slide is ever due)
         "remaining": play.remaining(now),
         "manual": play.settings().manual,
     })
 }
 
-/// Act on what the timeline did: follow the slide with the selection, or end.
 fn after(app: &mut LccApp, t: Tick) {
     match t {
         Tick::Advanced(Item::Photo(id)) if app.session.active() != Some(id) => {
@@ -145,8 +103,6 @@ fn after(app: &mut LccApp, t: Tick) {
     }
 }
 
-/// Can `item` be shown as a slide now: its texture exists (or it can't be rendered at all, and
-/// its stand-in is all there will be: playback goes on rather than waiting forever).
 pub fn ready(app: &LccApp, item: Item) -> bool {
     let slot = Slot::Slide(item);
     let rendered = match item {
@@ -156,7 +112,6 @@ pub fn ready(app: &LccApp, item: Item) -> bool {
     rendered || app.renderer.failure(slot).is_some() || app.ui.slideshow.as_ref().is_some_and(|r| r.unrenderable.contains(&item))
 }
 
-/// Advance a running slideshow (every frame, before drawing).
 pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let Some(run) = app.ui.slideshow.as_ref() else {
         app.renderer.release_slides(&[]);
@@ -176,7 +131,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let Some(run) = app.ui.slideshow.as_ref() else { return };
     let f = run.play.frame(now);
     if f.from.is_some() {
-        ctx.request_repaint(); // a fade draws every frame
+        ctx.request_repaint();
     } else if !run.play.is_paused() && !run.play.settings().manual {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(run.play.remaining(now).clamp(0.016, 120.0)));
     }
@@ -185,15 +140,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The render that shows slide `id` in `area` (logical points at `ppp`). The one place that
-/// decides what a slide's picture is:
-/// - with the plain layout (no margins, border, shadow or backdrop: [`SlideSettings::is_plain`])
-///   the photo as developed, fitted to the screen (drawn over black);
-/// - otherwise the slide composed with the library's layout (`slideshow.layout`) at the screen's
-///   pixels: the photo rendered at its image cell's size, then composed on the render worker, so
-///   a slide is ready (and fades) like any other texture.
-///
-/// [`SlideSettings::is_plain`]: lcc_engine::slide::SlideSettings::is_plain
 fn slide_job(app: &mut LccApp, id: PhotoId, area: Rect, ppp: f32, texture_side: usize) -> Option<lcc_engine::RenderJob> {
     let photo = app.session.catalog.photo(id)?.clone();
     let frame =
@@ -213,8 +159,6 @@ fn slide_job(app: &mut LccApp, id: PhotoId, area: Rect, ppp: f32, texture_side: 
     app.session.loupe_job(id, w.max(8), h.max(8), true)
 }
 
-/// A composed slide's size in pixels: `area` at `ppp`, its long side at most the texture side
-/// (and the composer's limit), at least 16 × 16.
 pub fn slide_px(area: Rect, ppp: f32, texture_side: usize) -> (usize, usize) {
     let px = |v: f32| if v.is_finite() { (v * ppp).round().max(16.0) as usize } else { 16 };
     let (w, h) = (px(area.width()), px(area.height()));
@@ -227,7 +171,6 @@ pub fn slide_px(area: Rect, ppp: f32, texture_side: usize) -> (usize, usize) {
     (((w as f64 * k).round() as usize).max(16), ((h as f64 * k).round() as usize).max(16))
 }
 
-/// The slides to keep rendered now, most wanted first, with their render priority.
 fn wanted(play: &Playback, now: f64) -> Vec<(Item, u32)> {
     let f = play.frame(now);
     let mut v = vec![(f.current, 100)];
@@ -251,9 +194,6 @@ fn wanted(play: &Playback, now: f64) -> Vec<(Item, u32)> {
     v
 }
 
-/// The texture to draw for slide `item`: its own render, else (a photo) the loupe's or a
-/// thumbnail (a slide stepped to with ←/→ shows at once, sharp when its render lands). A title
-/// screen has nothing to stand in for it: the black canvas shows until it lands.
 fn texture(app: &LccApp, item: Item) -> Option<&crate::render::Tex> {
     let Item::Photo(id) = item else { return app.renderer.textures.get(&Slot::Slide(item)) };
     app.renderer
@@ -268,7 +208,6 @@ fn full_uv() -> Rect {
     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
 }
 
-/// The parts of `outer` outside `inner` (up to four bands).
 fn outside(outer: Rect, inner: Rect) -> Vec<Rect> {
     let i = inner.intersect(outer);
     if !i.is_positive() {
@@ -290,11 +229,9 @@ fn outside(outer: Rect, inner: Rect) -> Vec<Rect> {
     v
 }
 
-/// Draw the slideshow (full screen) and its controls.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let canvas = ui.max_rect();
     app.canvas_rect = Some(canvas);
-    // (`ui.pointer` positions are relative to it)
     app.image_rect = Some(canvas);
     let Some(run) = app.ui.slideshow.as_ref() else { return };
     let now = ui.input(|i| i.time);
@@ -336,7 +273,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     };
     let k = frame.progress.clamp(0.0, 1.0);
     match (frame.from, frame.fade_color) {
-        // fade through a colour: out to it, then in from it
         (Some(from), Some(c)) => {
             let veil = if k < 0.5 {
                 draw(from, 1.0);
@@ -347,8 +283,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             };
             p.rect_filled(canvas, 0.0, Color32::from_rgb(c[0], c[1], c[2]).gamma_multiply(veil.clamp(0.0, 1.0)));
         }
-        // crossfade: where the slides overlap the new one goes over the old at `k`; where only
-        // the old one is, it fades to the backdrop
         (Some(from), None) => {
             let new_rect = texture(app, frame.current).map(rect_of);
             if let Some(t) = texture(app, from) {
@@ -375,8 +309,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     controls(app, ui, canvas, now);
 }
 
-/// The playback controls: previous, play / pause, next, slide n of N, end. They appear when the
-/// pointer moves and fade out [`CONTROLS_SECS`] after it stops (or stay while it is over them).
 fn controls(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, now: f64) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let pos = ui.input(|i| i.pointer.latest_pos());
@@ -396,7 +328,6 @@ fn controls(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, now: f64) {
     let paused = run.play.is_paused();
     let (n, of) = run.play.position();
     let title = run.play.title();
-    // fade out over the last half second
     let alpha = (left / 0.5).clamp(0.0, 1.0) as f32;
     let p = ui.painter_at(canvas);
     p.rect_filled(bar, 10.0, Color32::from_black_alpha((200.0 * alpha) as u8));

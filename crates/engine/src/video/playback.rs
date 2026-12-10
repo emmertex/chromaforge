@@ -1,20 +1,4 @@
-//! Frames for the loupe while a clip plays or sits paused (M14.4).
-//!
-//! - [`Playback`]: a decode-ahead worker for one playing clip. It decodes sequentially
-//!   ([`VideoBackend::frames_from`]) at display size, grades every frame through a
-//!   [`GradeLut`] baked from `video_settings(develop)` (rebaked only when the settings change),
-//!   and hands frames over a bounded queue ([`QUEUE`] frames), so it runs at most that far ahead.
-//!   Frames already behind the playhead the host reports ([`Playback::set_target`]) are skipped
-//!   before grading, which holds real time on a slow decoder. The worker never blocks its host:
-//!   the host polls with [`Playback::poll`].
-//!   With [`Playback::start_linear`] the worker skips that grade and hands over the decoded
-//!   linear frame with the LUT ([`FramePixels::Linear`]) for the host to grade on the GPU
-//!   (`lcc_gpu::video_lut`), which takes the per-frame LUT cost off the CPU.
-//! - [`spawn_still`]: one full-quality graded frame (the real pipeline, `grade_frame`) for a
-//!   paused or scrubbed clip, on a thread of its own.
-//!
-//! Both are long-lived interactive work, not activity rows; decode errors are logged and reported
-//! once to the host. Sources: own design.
+//! Decode-ahead playback worker ([`Playback`]) and paused still-frame renderer ([`spawn_still`]).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,23 +12,17 @@ use lcc_raster::{Rgb32f, Rgba8};
 
 use super::VideoBackend;
 
-/// Most frames the worker decodes ahead of the screen.
 pub const QUEUE: usize = 8;
-/// Longest side of a frame decoded for playback.
 pub const PLAY_MAX_SIDE: u32 = 960;
 
-/// A frame's pixels.
 #[derive(Clone, Debug)]
 pub enum FramePixels {
-    /// Graded, display-encoded sRGB.
     Graded(Arc<Rgba8>),
-    /// Decoded but not graded ([`Playback::start_linear`]): linear RGB, to be graded with `lut`
-    /// (whose identity is `key`: the same key, the same table).
+    /// Ungraded linear RGB + LUT (`key` identifies the baked LUT).
     Linear { image: Arc<Rgb32f>, lut: Arc<GradeLut>, key: u64 },
 }
 
 impl FramePixels {
-    /// The frame graded on the CPU (a linear frame is graded through its LUT here).
     pub fn graded(&self) -> Arc<Rgba8> {
         match self {
             FramePixels::Graded(g) => g.clone(),
@@ -53,31 +31,24 @@ impl FramePixels {
     }
 }
 
-/// A frame ready to show.
 #[derive(Clone, Debug)]
 pub struct ShownFrame {
-    /// Presentation time, seconds.
     pub time: f64,
     pub pixels: FramePixels,
-    /// Rendered by the full pipeline (paused) rather than the playback LUT.
+    /// True when rendered by the full pipeline (paused) rather than playback LUT.
     pub full: bool,
 }
 
-/// What the worker sends.
 enum Msg {
     Frame(ShownFrame),
     End,
     Error(String),
 }
 
-/// What [`Playback::poll`] reports.
 #[derive(Debug, Default)]
 pub struct Poll {
-    /// The newest frame due at the playhead (earlier due frames were dropped as late).
     pub frame: Option<ShownFrame>,
-    /// The worker reached the clip's end.
     pub ended: bool,
-    /// Decoding failed; the worker has stopped.
     pub error: Option<String>,
 }
 
@@ -87,17 +58,14 @@ struct Shared {
     stop: AtomicBool,
 }
 
-/// The decode-ahead worker of one playing clip. Dropping it stops the worker.
+/// Decode-ahead worker; dropping stops it.
 pub struct Playback {
     rx: Receiver<Msg>,
     shared: Arc<Shared>,
-    /// A frame received but not yet due.
     ahead: Option<ShownFrame>,
-    /// Where it started decoding (seconds).
     pub start: f64,
     pub path: PathBuf,
     ended: bool,
-    /// Frames come ungraded ([`Playback::start_linear`]).
     pub linear: bool,
 }
 
@@ -112,12 +80,11 @@ fn settings_key(d: &DevelopSettings) -> u64 {
 }
 
 impl Playback {
-    /// Start decoding `path` from `start` at most `max_side` px, graded with `develop`.
     pub fn start(backend: Arc<dyn VideoBackend>, path: PathBuf, start: f64, max_side: u32, develop: &DevelopSettings) -> Result<Playback, String> {
         Playback::start_mode(backend, path, start, max_side, develop, false)
     }
 
-    /// [`Playback::start`], but frames come ungraded ([`FramePixels::Linear`]) for a GPU grade.
+    /// Like [`Playback::start`], but emits [`FramePixels::Linear`] for GPU grading.
     pub fn start_linear(
         backend: Arc<dyn VideoBackend>,
         path: PathBuf,
@@ -151,7 +118,6 @@ impl Playback {
         Ok(Playback { rx, shared, ahead: None, start, path, ended: false, linear })
     }
 
-    /// New develop settings: the worker rebakes its LUT when the video grade changed.
     pub fn set_settings(&self, develop: &DevelopSettings) {
         let key = settings_key(develop);
         let mut g = self.shared.settings.lock().unwrap_or_else(PoisonError::into_inner);
@@ -160,12 +126,12 @@ impl Playback {
         }
     }
 
-    /// The playhead now: frames before it (by more than `slack`) aren't graded.
+    /// Playhead hint: frames further behind than one interval are skipped before grading.
     pub fn set_target(&self, t: f64) {
         *self.shared.target.lock().unwrap_or_else(PoisonError::into_inner) = t;
     }
 
-    /// Take what has arrived: the newest frame whose time is at or before `now + slack`.
+    /// Returns the newest frame due at or before `now + slack`.
     pub fn poll(&mut self, now: f64, slack: f64) -> Poll {
         let mut out = Poll::default();
         loop {
@@ -200,7 +166,6 @@ impl Playback {
         out
     }
 
-    /// The time of the next frame waiting (not yet due), if any.
     pub fn next_time(&self) -> Option<f64> {
         self.ahead.as_ref().map(|f| f.time)
     }
@@ -258,8 +223,7 @@ fn worker(backend: Arc<dyn VideoBackend>, path: PathBuf, start: f64, side: u32, 
     let _ = tx.send(Msg::End);
 }
 
-/// A full-quality graded frame at `t` (longest side ≤ `max_side`), rendered on its own thread.
-/// The receiver gets exactly one answer.
+/// Renders a single full-quality graded frame at `t` on a background thread.
 pub fn spawn_still(
     backend: Arc<dyn VideoBackend>,
     path: PathBuf,
@@ -287,14 +251,9 @@ pub fn spawn_still(
     rx
 }
 
-/// Most seconds of sound decoded ahead of the sound card.
 const AUDIO_AHEAD_SECS: usize = 1;
 
-/// A playing clip's sound (only with the `audio-out` feature; see
-/// [`VideoBackend::can_play_audio`]): a feeder thread decodes from `t` with
-/// `lcc_video::AudioReader`, resamples to the device rate, downmixes to stereo, and the
-/// `lcc-audio-out` stream drains it. Follow its [`lcc_audio_out::AudioClock`] with
-/// `VideoState::follow_audio_clock` so the picture keeps to the sound. Dropping it stops both.
+/// Streams decoded, resampled stereo audio from `t`; dropping stops playback.
 pub struct AudioPlayback {
     _out: lcc_audio_out::Output,
     stop: Arc<AtomicBool>,
@@ -313,7 +272,6 @@ impl Drop for AudioPlayback {
 }
 
 impl AudioPlayback {
-    /// Start the clip's sound at `t` seconds. Returns the playback and its clock.
     pub fn start(path: PathBuf, t: f64) -> Result<(AudioPlayback, lcc_audio_out::AudioClock), String> {
         let rate = lcc_audio_out::default_rate().ok_or("no audio output device")?;
         let mut reader = lcc_video::AudioReader::open(&path).map_err(|e| e.to_string())?;

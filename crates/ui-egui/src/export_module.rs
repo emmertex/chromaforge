@@ -1,13 +1,3 @@
-//! The Export module: the far-right entry of the module picker. The centre shows the
-//! photos the export will write (the selection in grid order, else the active photo), like the Web
-//! module's preview; every setting of the Export dialog sits in a right column the user can drag
-//! wider or narrower, with the Export button at its foot.
-//!
-//! The settings are the Export dialog's own (`panels::dialogs::export_settings`), started from the
-//! same place (`dialog.export`: the last export's settings), so the two never disagree. Touch
-//! layouts (Modern on a phone or tablet) have no room for the column: there the module opens the
-//! Export dialog instead and goes back to the module it came from.
-
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
@@ -21,15 +11,13 @@ pub struct ExportModule;
 
 pub static EXPORT: ExportModule = ExportModule;
 
-/// Most thumbnails the preview draws.
 const PREVIEW_MAX: usize = 200;
 const COLUMN_DEFAULT_W: f32 = 500.0;
 const COLUMN_MIN_W: f32 = 320.0;
-/// The column never takes more than this share of the module's width.
+
 const COLUMN_MAX_SHARE: f32 = 0.7;
 const FOOTER_H: f32 = 48.0;
 
-/// The module's form: the Export dialog's fields, kept while the app runs.
 #[derive(Clone)]
 struct Form {
     opts: lcc_engine::export::ExportOptions,
@@ -48,8 +36,6 @@ fn width_id() -> egui::Id {
     egui::Id::new("export-module-column-w")
 }
 
-/// The form as `dialog.export` would open it (the last export's settings), without showing the
-/// dialog.
 fn fresh_form(app: &mut LccApp) -> Option<Form> {
     let before = app.ui.dialog.take();
     let opened = app.run("dialog.export", json!({})).ok().and(app.ui.dialog.take());
@@ -62,7 +48,6 @@ fn fresh_form(app: &mut LccApp) -> Option<Form> {
     }
 }
 
-/// The photos the export writes, in the order it writes them (as `app.export` picks them).
 pub(crate) fn targets(app: &mut LccApp) -> Vec<lcc_catalog::PhotoId> {
     if app.session.selection.ids.is_empty() {
         return app.session.active().into_iter().collect();
@@ -86,7 +71,7 @@ impl Module for ExportModule {
     }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
-        // touch layouts keep the dialog: no room for a settings column there
+
         if crate::modern::on(app) {
             let back = app.ui.previous_module.filter(|m| *m != ModuleId::Export).unwrap_or(ModuleId::Library);
             let _ = app.run(back.command(), json!({}));
@@ -110,7 +95,6 @@ impl Module for ExportModule {
             return;
         };
 
-        // the column, resizable from its left edge
         let max_w = (area.width() * COLUMN_MAX_SHARE).max(COLUMN_MIN_W.min(area.width()));
         let mut col_w = ui.data_mut(|d| d.get_persisted::<f32>(width_id())).unwrap_or(COLUMN_DEFAULT_W);
         col_w = col_w.clamp(COLUMN_MIN_W.min(max_w), max_w);
@@ -152,7 +136,6 @@ impl Module for ExportModule {
             });
         });
 
-        // footer: what is exported, and the button
         ui.painter().hline(foot.x_range(), foot.top(), Stroke::new(1.0, t.divider));
         let n = ids.len();
         let mut foot_ui = ui.new_child(
@@ -168,9 +151,9 @@ impl Module for ExportModule {
         if busy {
             foot_ui.label(egui::RichText::new(crate::i18n::tr("Exporting…")).color(t.text_dim));
         }
-        // (Return in one of the settings' text fields starts the export too)
+
         if b.clicked() || (n > 0 && !busy && crate::panels::dialogs::field_returned(ui.ctx())) {
-            // the photos the preview shows now
+
             let ids = targets(app);
             match crate::panels::dialogs::start_export(
                 app,
@@ -200,7 +183,6 @@ impl Module for ExportModule {
     }
 }
 
-/// The photos to export as a grid of thumbnails, with a caption saying how many.
 fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], rect: Rect) {
     let t = Tokens::get(ui.ctx());
     register(ui.ctx(), "view:export:preview", rect);
@@ -220,7 +202,7 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
     if n == 0 {
         return;
     }
-    // big cells for a few photos, smaller as there are more (at least ~120 pt)
+
     let target = if n <= 1 {
         inner_w.min(rect.bottom() - top - pad)
     } else if n <= 4 {
@@ -242,13 +224,8 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
     }
 }
 
-/// The photo's picture fitted into `r` (a placeholder until it is rendered). `full`: the preview's
-/// single photo, drawn from the loupe's own render — the thumbnail ladder stops at 512 px, and a
-/// photo that fills the module's centre is soft beside Develop and the Library loupe — with the
-/// thumbnail standing in until the render arrives.
 fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect, full: bool) {
-    // the cell, not a fixed size: a single photo fills the whole preview area, and a 256-px
-    // thumbnail scaled up to it is the blurry preview the module used to show
+
     let ppp = p.ctx().pixels_per_point();
     let size = (r.width().max(r.height()).max(120.0) * ppp) as usize;
     crate::panels::grid::request_thumb(app, id, size, 8);
@@ -260,7 +237,7 @@ fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: 
             app.renderer.request(crate::render::Slot::Main, job, 60);
         }
     }
-    // the loupe's render of this photo when it has arrived; the thumbnail otherwise
+
     let shown: Option<(egui::TextureId, [usize; 2])> = if full {
         app.renderer.textures.get(&crate::render::Slot::Main).filter(|t| t.photo == id && t.quick.is_none()).map(|t| (t.id(), t.size))
     } else {

@@ -1,15 +1,3 @@
-//! The window's focus and visibility changes, timed (issue #1188: a spinning cursor on macOS
-//! when the app is brought back to the front, even while idle).
-//!
-//! Each frame in which the window gains or loses the keyboard focus, or is hidden (occluded,
-//! minimized) or shown again, is named in the frame's log (so a slow frame says it was one), and
-//! its time on the UI thread is logged at debug level; with `<PREFIX>_PROFILE` set it is also
-//! printed to stderr, so a macOS user can confirm where a stall on re-activation is spent.
-//!
-//! What runs on such a frame must stay cheap: the work a regained focus starts (the folder poll,
-//! the camera-roll watch, the recent-library checks) runs on worker threads under a `TaskGuard`.
-
-/// What the window is, as the host reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowState {
     pub focused: bool,
@@ -17,32 +5,27 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    /// The root viewport's state this frame (a host that reports nothing counts as focused and
-    /// visible).
+
     pub fn of(ctx: &egui::Context) -> Self {
         ctx.input(|i| WindowState { focused: i.focused, visible: i.viewport().visible().unwrap_or(true) })
     }
 }
 
-/// Watches [`WindowState`] from frame to frame.
 #[derive(Debug, Default)]
 pub struct FocusWatch {
     last: Option<WindowState>,
-    /// The change seen at the start of this frame, reported at its end.
+
     pending: Option<&'static str>,
-    /// The change of the previous frame, whose host time (painting and presenting, where a GPU
-    /// surface reconfigure would show) is only known on the next frame.
+
     follow: Option<&'static str>,
-    /// Changes seen since start (the first frame is not one).
+
     pub changes: u64,
-    /// The UI-thread time of the last frame with a change.
+
     pub last_ms: Option<f64>,
-    /// The slowest such frame.
+
     pub worst_ms: f64,
 }
 
-/// The name of the change from `before` to `now` (`None`: no change). A frame that both shows and
-/// focuses the window is named by its focus.
 pub fn change(before: WindowState, now: WindowState) -> Option<&'static str> {
     match (before.focused, now.focused, before.visible, now.visible) {
         (false, true, ..) => Some("window focus gained"),
@@ -54,9 +37,7 @@ pub fn change(before: WindowState, now: WindowState) -> Option<&'static str> {
 }
 
 impl FocusWatch {
-    /// Note this frame's state (at the start of the frame's logic); the change it makes, if any.
-    /// `host_prev_ms` is the host's time for the previous frame, painting included (`None`
-    /// headless): logged for the frame of a change, as the time `finish` cannot see.
+
     pub fn observe(&mut self, now: WindowState, host_prev_ms: Option<f64>) -> Option<&'static str> {
         if let (Some(what), Some(ms)) = (self.follow.take(), host_prev_ms.filter(|m| m.is_finite())) {
             log::debug!("{what}: {ms:.1} ms host frame (painting and presenting included)");
@@ -72,7 +53,6 @@ impl FocusWatch {
         self.pending
     }
 
-    /// The frame ended after `logic_ms` + `layout_ms` on the UI thread: log a change seen in it.
     pub fn finish(&mut self, logic_ms: f64, layout_ms: f64) {
         let Some(what) = self.pending.take() else { return };
         self.follow = Some(what);

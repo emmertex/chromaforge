@@ -1,12 +1,10 @@
-//! Saved locations: a named circle on the map. A **private** location hides the position of every
-//! photo inside it on export (GPS and the location fields are left out).
+//! Saved locations: named circles on the map; `private` omits photo GPS/location on export.
 
 use serde::{Deserialize, Serialize};
 
 use crate::GeoError;
 use crate::mercator::{LatLon, distance_m};
 
-/// Smallest and largest radius (m).
 pub const MIN_RADIUS_M: f64 = 1.0;
 pub const MAX_RADIUS_M: f64 = 1_000_000.0;
 
@@ -16,14 +14,12 @@ pub struct SavedLocation {
     pub name: String,
     pub lat: f64,
     pub lon: f64,
-    /// Metres.
     pub radius: f64,
     #[serde(default)]
     pub private: bool,
 }
 
 impl SavedLocation {
-    /// A checked location (name not empty, a position on Earth, a sane radius).
     pub fn new(name: &str, lat: f64, lon: f64, radius: f64, private: bool) -> Result<SavedLocation, GeoError> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 200 {
@@ -42,13 +38,11 @@ impl SavedLocation {
         LatLon::new(self.lat, self.lon)
     }
 
-    /// Is the position inside the circle?
     pub fn contains(&self, p: LatLon) -> bool {
         p.is_valid() && distance_m(self.centre(), p) <= self.radius
     }
 }
 
-/// Is `p` inside any private location?
 pub fn is_private(locations: &[SavedLocation], p: LatLon) -> bool {
     locations.iter().any(|l| l.private && l.contains(p))
 }

@@ -115,7 +115,6 @@ pub fn install_once() {
     });
 }
 
-/// The warnings of the last scan.
 pub fn warnings() -> Vec<String> {
     last_warnings().lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -126,7 +125,6 @@ pub struct Listed {
     pub id: String,
     /// The file stem (the id without its prefix).
     pub stem: String,
-    /// The file's own `name`, or the stem.
     pub name: String,
     /// Why this build cannot render it, if it cannot.
     pub unsupported: Option<&'static str>,

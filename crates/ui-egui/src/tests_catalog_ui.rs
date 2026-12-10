@@ -1,6 +1,3 @@
-//! Library UI commands (P1.5, the `catalog.*` ids): New / Open / Open Recent, the one recent list
-//! and startup choice (issue #871), the library dialogs, and the Read Metadata conflict question.
-
 use serde_json::json;
 
 use crate::catalog_ui::CatalogDialog;
@@ -19,7 +16,6 @@ fn app_in(dir: &std::path::Path) -> LccApp {
     LccApp::new(s, Services::default())
 }
 
-/// The first item of File ▸ Open Recent: the recent library listed first.
 fn first_in_file_libraries(app: &LccApp) -> Option<String> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);
@@ -46,7 +42,6 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     let photos = app.session.catalog.len();
     assert!(photos > 0);
 
-    // New Library… without a name opens the dialog; with one, creates and opens it
     app.run("catalog.new", json!({})).unwrap();
     assert!(matches!(app.catalog_ui.dialog, Some(CatalogDialog::NewCatalog { .. })));
     let r = app.run("catalog.new", json!({"parent": root.to_string_lossy(), "name": "Second"})).unwrap();
@@ -55,7 +50,6 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     assert!(app.catalog_ui.dialog.is_none());
     assert_eq!(app.session.catalog_dir(), Some(root.join("Second").as_path()));
 
-    // Open Recent lists both, newest first, from the one recent list, and opens the first one
     let recent = app.run("catalog.openRecent", json!({})).unwrap();
     let recent: Vec<&str> = recent["recent"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert_eq!(recent.len(), 2, "{recent:?}");
@@ -64,7 +58,6 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     assert_eq!(app.session.catalog.len(), photos);
     assert!(same(&app.ui.settings.recent_libraries[0], &first), "{:?}", app.ui.settings.recent_libraries);
 
-    // a folder that is no library is refused (not silently made into an empty one)
     let plain = root.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("x.txt"), b"x").unwrap();
@@ -73,7 +66,6 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     app.run("catalog.open", json!({"path": root.join("Second").to_string_lossy()})).unwrap();
     assert!(app.session.catalog.is_empty());
 
-    // a library gone from where Open Recent remembers it is said so and forgotten
     std::fs::remove_dir_all(&first).unwrap();
     assert!(app.run("catalog.openRecent", json!({"path": first.to_string_lossy()})).is_err());
     assert!(!app.ui.settings.recent_libraries.iter().any(|r| same(r, &first)), "{:?}", app.ui.settings.recent_libraries);
@@ -81,7 +73,6 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Issue #871 (AC-1): however a library is opened, it heads File ▸ Libraries and `app.recentLibraries`.
 #[test]
 fn every_way_of_opening_a_library_puts_it_first_in_file_libraries() {
     let root = temp("one-list");
@@ -107,9 +98,6 @@ fn every_way_of_opening_a_library_puts_it_first_in_file_libraries() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Issue #871 (AC-2): the recent list of older versions (`recent-catalogs.json`) joins the one
-/// recent list once, with its "always show" choice, and is set aside once the settings are saved; a
-/// damaged one is skipped and set aside.
 #[test]
 fn the_old_recent_catalogs_list_is_carried_over_once() {
     use crate::catalog_ui::{CarryOver, carry_over_recent_catalogs, set_aside_recent_catalogs};
@@ -133,20 +121,17 @@ fn the_old_recent_catalogs_list_is_carried_over_once() {
     assert_eq!(launch_plan(false, None, None, Some(&settings), None), Launch::Ask, "the launch asks");
     assert!(file.exists(), "kept until the settings are saved");
 
-    // a start that ended before the save carries it over again, adding nothing twice
     assert_eq!(carry_over_recent_catalogs(&mut settings, &file), CarryOver::Carried { added: 0, ask: true });
     assert_eq!(settings.recent_libraries.len(), 2, "{:?}", settings.recent_libraries);
     set_aside_recent_catalogs(&file);
     assert!(!file.exists(), "set aside");
 
-    // once: a library removed from the list meanwhile doesn't come back
     settings.recent_libraries.truncate(1);
     settings.at_launch = LaunchLibrary::Last;
     assert_eq!(carry_over_recent_catalogs(&mut settings, &file), CarryOver::Nothing);
     assert_eq!(settings.recent_libraries.len(), 1);
     assert_eq!(settings.at_launch, LaunchLibrary::Last);
 
-    // a damaged file: skipped, the settings unchanged, and set aside (not read again)
     std::fs::write(&file, b"{not json").unwrap();
     let before = settings.clone();
     assert!(matches!(carry_over_recent_catalogs(&mut settings, &file), CarryOver::Skipped(_)));
@@ -156,7 +141,6 @@ fn the_old_recent_catalogs_list_is_carried_over_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Issue #871 (AC-3): `catalog.promptAtStartup` is Settings ▸ General ▸ At launch.
 #[test]
 fn prompt_at_startup_sets_at_launch() {
     use crate::panels::library_problem::{Launch, launch_plan};
@@ -169,16 +153,13 @@ fn prompt_at_startup_sets_at_launch() {
     assert_eq!(launch_plan(false, None, None, Some(&app.ui.settings), None), Launch::Ask);
     app.run("catalog.promptAtStartup", json!({"on": false})).unwrap();
     assert_eq!(app.ui.settings.at_launch, LaunchLibrary::Last);
-    // no `on`: switches it
+
     assert_eq!(app.run("catalog.promptAtStartup", json!({})).unwrap()["promptAtStartup"], true);
     assert_eq!(app.ui.settings.at_launch, LaunchLibrary::Ask);
     app.session.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Issue #871 (AC-4): `catalog.chooser` opens the launch list over the library open now, as Alt held
-/// at launch does; never over the window of a library that couldn't be opened, or over a temporary
-/// session (Continue Without Saving), which goes on saving nothing.
 #[test]
 fn choose_library_opens_the_launch_list() {
     let root = temp("chooser");
@@ -204,12 +185,11 @@ fn choose_library_opens_the_launch_list() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The command ids of File's catalog items (Open Recent's included).
 fn file_libraries_ids(app: &LccApp) -> Vec<String> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);
     let file = &bar.iter().find(|(t, _)| t == "File").unwrap().1;
-    // (File's catalog group: its items, and Open Recent's)
+
     let recent = file.iter().find_map(|n| match n {
         MenuNode::Submenu { label, children } if label == "Open Recent" => Some(children.clone()),
         _ => None,
@@ -218,8 +198,6 @@ fn file_libraries_ids(app: &LccApp) -> Vec<String> {
     file.iter().chain(&recent).filter_map(|n| if let MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }).collect()
 }
 
-/// Issue #871 (AC-5): the desktop's File ▸ Libraries backs the library up (into its backup folder)
-/// and says where; a host with a backup of its own (the web build) shows only that one.
 #[test]
 fn file_libraries_backs_up_the_library_on_the_desktop() {
     let root = temp("backup");
@@ -276,7 +254,7 @@ fn read_metadata_asks_before_overwriting_catalog_changes() {
     app.run("library.import", json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
     let id = app.session.catalog.photos().next().unwrap().id.0;
     app.run("photo.saveMetadataToFile", json!({"ids": [id]})).unwrap();
-    // in step: no question
+
     app.run("photo.readMetadataFromFile", json!({"ids": [id]})).unwrap();
     assert!(app.catalog_ui.dialog.is_none());
     app.run("photo.rate", json!({"ids": [id], "rating": 5})).unwrap();
@@ -290,8 +268,6 @@ fn read_metadata_asks_before_overwriting_catalog_changes() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// First start (maintainer report): the welcome dialog creates a catalog — with the sample photos
-/// only when asked for — and opens it.
 #[test]
 fn welcome_creates_a_catalog_with_or_without_samples() {
     let root = temp("welcome");
@@ -308,14 +284,12 @@ fn welcome_creates_a_catalog_with_or_without_samples() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The problem window says "damaged" only for a catalog that failed its integrity check; another
-/// app's catalog, a locked, newer, missing or forbidden one get their own words.
 #[test]
 fn library_problems_are_worded_by_their_cause() {
     use crate::panels::library_problem::{LibraryProblem, ProblemKind};
     let root = temp("problems");
     let here = root.to_string_lossy().to_string();
-    // another app's catalog (e.g. the upstream app's): the report's case, opened for real
+
     let foreign = root.join("Upstream Library");
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::write(foreign.join("catalog.snap"), "{\"format\":\"upstream-catalog\",\"version\":6,\"seq\":0,\"catalog\":{}}\n").unwrap();
@@ -340,7 +314,6 @@ fn library_problems_are_worded_by_their_cause() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Refine Photos asks first (nothing changes yet); confirming applies it.
 #[test]
 fn refine_photos_asks_before_changing_flags() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());

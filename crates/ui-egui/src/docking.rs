@@ -1,6 +1,3 @@
-//! Application panel identities and persistence around the shared docking renderer.
-//! Document contents remain owned by their existing view implementations.
-
 use craft_ui::docking::{
     Action, DockArea, DockCommand, DockError, DockOperation, DockStyle, FloatSpace, Layout, Node, PanelLimits, PanelState, Permissions, Placement,
     UiDock, Zone,
@@ -47,7 +44,7 @@ impl Panel {
 }
 
 fn permissions(panel: &Panel) -> Permissions {
-    // Panels open and split beside the photo view, but never join it as tabs.
+
     if *panel == Panel::Canvas { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
 }
 
@@ -59,7 +56,6 @@ fn split(axis: SplitAxis, size: SplitSize, first: Node<Panel>, second: Node<Pane
     Node::Split { axis, size, first: Box::new(first), second: Box::new(second) }
 }
 
-/// The saved arrangement. Closed panels keep their last group, side, size or floating rect.
 pub type Workspace = craft_ui::docking::Workspace<Panel>;
 
 pub fn default_workspace() -> Workspace {
@@ -83,8 +79,6 @@ fn error(error: DockError) -> String {
     error.to_string()
 }
 
-/// The shared checks plus the app's own: saved settings cannot float, hide, share or
-/// collapse the photo view, nor send a hidden panel back onto it.
 pub fn validate(workspace: &Workspace) -> Result<(), String> {
     workspace.validate().map_err(error)?;
     let mut nodes: Vec<_> = workspace.layout.root.iter().collect();
@@ -118,8 +112,6 @@ fn apply(workspace: &mut Workspace, action: Action<Panel>) -> Result<(), String>
     Ok(())
 }
 
-/// Shows a panel at its recorded place, else beside the photo on its usual side. A panel that
-/// already has the asked visibility keeps its tab selection.
 fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result<(), String> {
     if workspace.layout.contains(&panel) == visible {
         return Ok(());
@@ -128,12 +120,10 @@ fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result
         return apply(workspace, Action::Close { panel });
     }
     validate(workspace)?;
-    // Without a recorded place craft-ui opens the panel at the right edge; the app puts it
-    // beside the photo instead.
+
     if workspace.hidden.iter().any(|(hidden, _)| *hidden == panel) {
         let mut next = workspace.clone();
-        // A saved place that can't be rebuilt falls back to joining the fallback's tabs. The
-        // photo view takes no tabs, so that is refused and the panel opens beside it below.
+
         if next.set_visible(panel, true, Some(Panel::Canvas), permissions).is_ok() && validate(&next).is_ok() {
             *workspace = next;
             return Ok(());
@@ -142,13 +132,11 @@ fn set_visible(workspace: &mut Workspace, panel: Panel, visible: bool) -> Result
     apply(workspace, Action::OpenAt { panel, anchor: Panel::Canvas, placement: Placement::Split(panel.default_side()) })
 }
 
-/// Membership is passive state; an explicit command also exposes the panel's body.
 fn reveal(workspace: &mut Workspace, panel: Panel) -> Result<(), String> {
     set_visible(workspace, panel, true)?;
     apply(workspace, Action::Activate { panel })?;
     if workspace.layout.panel_state(&panel) != PanelState::Front {
-        // A minimized window or group opens again; where nothing is minimized the action is
-        // refused and the layout stays as it is.
+
         let _ = apply(workspace, Action::SetMinimized { panel, minimized: false });
     }
     Ok(())
@@ -158,7 +146,6 @@ pub fn exposed_in(workspace: &Workspace, panel: Panel) -> bool {
     workspace.layout.panel_state(&panel) == PanelState::Front
 }
 
-/// `ui.dock` params, parsed by the shared command vocabulary.
 fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
     validate(workspace)?;
     let mut tagged = params.clone();
@@ -169,7 +156,7 @@ fn run(workspace: &mut Workspace, params: &Value) -> Result<(), String> {
         return reveal(workspace, panel);
     }
     let mut next = workspace.clone();
-    // `ui.dock` operations carry their own rects; only `window.panel.float` reads the space.
+
     command.apply(&mut next, false, &FloatSpace::new(egui::Rect::ZERO), permissions).map_err(error)?;
     validate(&next)?;
     *workspace = next;
@@ -190,8 +177,7 @@ fn from_ui(app: &crate::LccApp) -> Workspace {
 fn sync(workspace: &mut Workspace, app: &crate::LccApp) -> Result<(), String> {
     set_visible(workspace, Panel::Library, app.ui.left_panel)?;
     set_visible(workspace, Panel::Tools, app.ui.right != crate::state::RightPanel::None)?;
-    // the presets are a panel of Develop's left column, never a dock panel of their own: a
-    // workspace that had one (an older ui.json, a script) loses it here
+
     set_visible(workspace, Panel::Presets, false)
 }
 
@@ -212,7 +198,7 @@ fn publish_visibility(app: &mut crate::LccApp, workspace: &Workspace) {
             (Some([_, _, width, _]), _, _)
             | (None, Placement::Split(Zone::Left), Some(SplitSize::FixedFirst(width)))
             | (None, Placement::Split(Zone::Right), Some(SplitSize::FixedSecond(width))) => Some(width),
-            // A vertical split stores height, and the opposite fixed side sizes a sibling.
+
             _ => None,
         };
         if let Some(value) = value {
@@ -227,8 +213,7 @@ pub(crate) fn exposed(app: &crate::LccApp, panel: Panel) -> bool {
 
 pub(crate) fn reveal_command(app: &mut crate::LccApp, id: &str) -> Result<(), String> {
     let panel = if id == "app.showInFolders" || id == "panel.presets" && crate::panels::presets::shown(app) {
-        // the sidebar it scrolls (and the one the presets are a panel of), also when it is a tab
-        // behind another panel
+
         Some(Panel::Library)
     } else if (id.starts_with("panel.") && id != "panel.close" && id != "panel.presets"
         || id.starts_with("section.")
@@ -249,13 +234,10 @@ pub(crate) fn reveal_command(app: &mut crate::LccApp, id: &str) -> Result<(), St
     Ok(())
 }
 
-/// Check the target's actual egui layer even while a different widget owns the drag.
 pub(crate) fn drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
     pointer.is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()))
 }
 
-/// Explicit host commands replace the snapshot before rendering. Cancel only their old
-/// gestures; actions returned by the renderer must keep continuous resizing alive.
 pub(crate) fn cancel_replaced_gesture(app: &crate::LccApp, workspace: Option<&Workspace>) {
     let replaced = match (app.ui.docking.as_ref(), workspace) {
         (Some(old), Some(next)) => old.layout != next.layout || old.hidden != next.hidden,
@@ -275,7 +257,7 @@ fn command_impl(app: &mut crate::LccApp, reset: bool, params: &Value, renderer_a
     let mut workspace = app.ui.docking.clone().unwrap_or_else(|| from_ui(app));
     if reset {
         workspace = default_workspace();
-        // The usual starting workspace shows its current tool beside the photo.
+
         set_visible(&mut workspace, Panel::Library, false)?;
         set_visible(&mut workspace, Panel::Presets, false)?;
     } else {
@@ -298,13 +280,13 @@ pub fn show(app: &mut crate::LccApp, ui: &mut egui::Ui) {
         workspace = from_ui(app);
         let _ = sync(&mut workspace, app);
     }
-    // Legacy visibility commands may replace the layout before this render starts.
+
     cancel_replaced_gesture(app, Some(&workspace));
-    // Tool/Canvas callbacks dispatch app commands and must see the real workspace.
+
     app.ui.docking = Some(workspace.clone());
     let mut style = DockStyle::from_ui(ui);
     style.min_pane = 96.0;
-    // The side panels are frames whose widths the app tracks; dock columns are not offered.
+
     style.new_dock_zones = false;
     style.float_label = crate::i18n::tr("Float panel").into();
     style.close_label = crate::i18n::tr("Close panel").into();
@@ -330,7 +312,7 @@ pub fn show(app: &mut crate::LccApp, ui: &mut egui::Ui) {
     style.border = egui::Stroke::new(1.0, t.divider);
     style.accent = t.accent;
     style.font = t.font(12.0);
-    // Tool and preset panels publish hover previews before the photo consumes them.
+
     let mut canvas = None;
     let output = DockArea::new(egui::Id::new("app-docking")).locked(workspace.locked).show_with_limits(
         ui,
@@ -343,7 +325,7 @@ pub fn show(app: &mut crate::LccApp, ui: &mut egui::Ui) {
             Panel::Canvas => {
                 canvas = Some(ui.new_child(egui::UiBuilder::new().id_salt("photo-view").max_rect(ui.max_rect())));
             }
-            // (each panel is lapped: a slow frame's log names the one that cost it)
+
             Panel::Library => {
                 let mut lap = crate::now_ms();
                 crate::widgets::register(ui.ctx(), "panel:left_panel", ui.max_rect());
@@ -414,7 +396,6 @@ pub fn show(app: &mut crate::LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Keep the established ui.set width controls connected to the panel's current parent split.
 pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(), String> {
     state.left_width = crate::state::LEFT_WIDTH.clamp(state.left_width);
     state.right_width = crate::state::RIGHT_WIDTH.clamp(state.right_width);
@@ -433,7 +414,7 @@ pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(
             match location.placement {
                 Placement::Split(Zone::Left) => location.size = Some(SplitSize::FixedFirst(width)),
                 Placement::Split(Zone::Right) => location.size = Some(SplitSize::FixedSecond(width)),
-                _ => {} // Width controls do not rewrite a saved vertical split's height.
+                _ => {}
             }
             continue;
         }
@@ -573,8 +554,6 @@ mod tests {
         assert_eq!(state.docking.as_ref().unwrap().hidden.iter().find(|(panel, _)| *panel == Panel::Tools).unwrap().1.size, height);
     }
 
-    /// Settings written before workspaces had a version: `{layout, hidden}`, a floating
-    /// window as one group, hidden locations without dock state.
     #[test]
     fn version_one_workspace_file_loads_and_reopens_its_hidden_panel() {
         let v1 = json!({
@@ -626,7 +605,7 @@ mod tests {
     fn a_panel_whose_saved_place_is_gone_opens_beside_the_photo_on_its_side() {
         let root = split(SplitAxis::Horizontal, SplitSize::FixedSecond(300.0), tabs(Panel::Canvas), tabs(Panel::Tools));
         let mut workspace = Workspace::new(Layout { root: Some(root), floating: Vec::new() });
-        // Presets, the panel Library went back beside, is neither shown nor hidden.
+
         let location: craft_ui::docking::Location<Panel> = serde_json::from_value(json!({
             "floating": null,
             "anchor": "presets",

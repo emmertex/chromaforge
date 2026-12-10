@@ -1,6 +1,3 @@
-//! A failed save is visible: the command reports the error, a toast says the change is only in
-//! memory, and the top bar shows a warning until a later save succeeds.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +11,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// Appends fail while `fail` is set.
 #[derive(Clone, Default)]
 struct Flaky {
     files: MemStore,
@@ -70,7 +66,6 @@ fn failed_save_is_reported_and_shown_until_a_save_succeeds() {
     let inspect = h.request("ui.inspect", json!({}), T);
     assert_eq!(inspect["result"]["unsaved"]["ops"], 1, "{inspect}");
 
-    // the disk comes back: the next command writes the queue, the warning goes away
     store.fail.store(false, Ordering::SeqCst);
     let r = h.request("engine.execute", json!({"command": "library.info"}), T);
     assert_eq!(r["ok"], true, "{r}");

@@ -1,29 +1,4 @@
-//! Example plug-in: large files, folder and host settings, and secrets. Build: `cargo build
-//! --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/archive_tools.wasm` from the Plug-in Manager. Needs the
-//! `fsFiles`, `folderSettings` and `secrets` hosts.
-//!
-//! Its manifest names no folder and no server: the user picks them on the plug-in's Settings tab,
-//! and what they pick is granted for as long as it stays picked.
-//!
-//! - **Settings**: *Photos folder* (a `folder` setting, read: the originals below it can be
-//!   copied), *Archive folder* (a `folder` setting with `write`), *Server* (a `host` setting) and
-//!   *API token* (a `secret` setting, kept in the app's secret store, never in `settings.get`).
-//! - **Copy to Archive** (menu command): copies the selected photos' originals to
-//!   `<archive>/<year>/<file name>` with `host::copy`, which the host makes without the bytes
-//!   passing through the plug-in, synced and checked against each photo's `content_hash`. It
-//!   checks the free space first (`host::free_space`), makes the year folders (`host::mkdir`),
-//!   skips a photo already archived at the same size (`host::stat`), keeps the previous index as
-//!   `index.prev.txt` (`host::rename`) and writes the new `index.txt` in pieces
-//!   (`host::write_begin` / `write_chunk` / `write_end`). A plain command, so its copies must end
-//!   within the call's time limit; copying more than that is a job's work (`job-tools` shows how
-//!   one goes on with `{continue}`, and there each copy's time doesn't count).
-//! - **Verify Archive** (menu command): reads `index.txt` 64 KiB at a time (`host::read`, as one
-//!   would a file of any size) and checks that each file it lists is there at its size.
-//! - **Server Status** (menu command): says which server is chosen and whether a token is kept,
-//!   never the token itself (`host::chosen_host`, `host::secret`). A session it derives from the
-//!   token is kept under a name of the plug-in's own (`host::secret_set`), as a refreshed token
-//!   would be; **Forget Session** deletes it (`host::secret_delete`).
+//! Example: archive-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host};
@@ -51,9 +26,7 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// The secret this plug-in keeps of its own (next to the user's `token`).
 const SESSION: &str = "session";
-/// How much of the index `verify` reads per call.
 const READ_CHUNK: u64 = 64 << 10;
 
 fn handle(req: &Request) -> Result<Value, String> {
@@ -66,18 +39,15 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// `folder/name`, with the separator the folder already uses.
 fn join(folder: &str, name: &str) -> String {
     let sep = if folder.contains('\\') && !folder.contains('/') { '\\' } else { '/' };
     format!("{}{sep}{name}", folder.trim_end_matches(['/', '\\']))
 }
 
-/// The last part of a path.
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// One photo to copy, from `photo.inspect`.
 struct Original {
     path: String,
     size: u64,
@@ -92,7 +62,6 @@ fn original(id: &str) -> Result<Original, String> {
     Ok(Original { path, size: v["file_size"].as_u64().unwrap_or(0), hash: v["content_hash"].as_str().map(str::to_string), year: year.to_string() })
 }
 
-/// Reads a whole file in [`READ_CHUNK`] pieces; empty when there is none.
 fn read_all(path: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     if host::stat(path)?.is_none() {
@@ -155,7 +124,6 @@ fn archive(req: &Request) -> Result<Value, String> {
         }
     }
     if copied > 0 {
-        // the previous index stays beside the new one
         if host::stat(&index)?.is_some() {
             host::rename(&index, &join(&archive, "index.prev.txt"), true)?;
         }
@@ -200,8 +168,6 @@ fn status() -> Result<Value, String> {
     let Some(token) = host::secret("token")? else {
         return Ok(json!({"message": format!("Server {server}: no API token kept.")}));
     };
-    // a real plug-in would sign in here (`host::http` to the chosen server, which is granted) and
-    // keep the session it gets; this one only derives a stand-in
     let session = match host::secret(SESSION)? {
         Some(s) => s,
         None => {

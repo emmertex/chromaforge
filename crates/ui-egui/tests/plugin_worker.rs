@@ -1,11 +1,5 @@
-//! G19: plug-in export hooks run on a worker with an activity row. A test binary of its own: the
-//! plug-in manager and the running hooks are process-wide, so the slow hook installed here would
-//! otherwise run after other tests' exports (and add its row to their activity stacks).
-
 use serde_json::json;
 
-/// An export-hook plug-in that spins for `spins` loop turns before answering `{seen: true}`
-/// (a stand-in for a slow upload).
 fn slow_hook(id: &str, spins: u32) -> Vec<u8> {
     let manifest = format!(r#"{{"id":"{id}","name":"Slow","version":"1.0.0","hooks":{{"export":true}}}}"#);
     let reply = r#"{"ok":{"seen":true}}"#;
@@ -28,12 +22,9 @@ fn slow_hook(id: &str, spins: u32) -> Vec<u8> {
     wat::parse_str(&src).unwrap()
 }
 
-/// G19: a slow export hook runs on a worker: its row is in the activity stack, the window keeps
-/// drawing frames while it runs, and its result reaches the export's result when it's done.
 #[test]
 fn export_hooks_run_off_the_ui_thread_with_an_activity_row() {
-    // install into memory, never into the real user's settings folder (a failed run left the test
-    // plug-in installed there)
+
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let dir = lcc_testkit::TempDir::new("plugin-worker");
     std::fs::create_dir_all(&dir).unwrap();
@@ -53,9 +44,7 @@ fn export_hooks_run_off_the_ui_thread_with_an_activity_row() {
     let row = h.app.session.activity.list().into_iter().find(|r| r.kind == "plugins").expect("an activity row");
     assert_eq!(row.label, "Running plug-in export hooks");
     assert!(row.cancellable);
-    // The UI isn't blocked: `after_export` returned at once (above) and frames keep coming while the
-    // hook runs. How many fit depends on the machine (a fast desktop finishes the spin loop within a
-    // couple of frames, the first of which is slow), so the test asks for one, not a frame count.
+
     let (frames, mut while_running) = (h.frames(), 0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while lcc_ui_egui::panels::plugins::export_hooks_running() && std::time::Instant::now() < deadline {

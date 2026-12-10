@@ -2,7 +2,6 @@ use super::*;
 use crate::model::{CollectionKind, Grant, Mode, Take};
 use serde_json::json;
 
-/// A device: its replica and a stand-in catalogue (photo key → field → value).
 struct Dev {
     r: Replica,
     cat: HashMap<String, BTreeMap<String, Value>>,
@@ -17,7 +16,6 @@ impl Dev {
         self.now += 10;
         self.now
     }
-    /// The catalogue's photo as the replica is told of it.
     fn scan(&mut self, key: &str) {
         let now = self.tick();
         let fields: Vec<(String, u64, bool)> = self.cat[key].iter().map(|(n, v)| (n.clone(), crate::digest(v), v.is_null())).collect();
@@ -37,17 +35,14 @@ impl Dev {
     }
 }
 
-/// Sends everything `from` has for `to`, as an exchange would, and returns how many items went.
 fn send(from: &mut Dev, to: &mut Dev) -> usize {
     let (a, b) = (from.r.device.clone(), to.r.device.clone());
-    // (an exchange only starts between clocks within the allowed skew)
     let now = to.now.max(from.now);
     let mut sent = 0;
     loop {
         let out = from.r.outgoing(&b, 3);
         for r in &out.refs {
             let item = from.r.item(r, |k| from.cat.get(k).map(|f| (json!({"name": k}), f.clone()))).unwrap();
-            // through JSON, as on the wire
             let item: Item = serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
             match item {
                 Item::Group(g) => {
@@ -87,8 +82,6 @@ fn both(a: &mut Dev, b: &mut Dev) {
     send(b, a);
 }
 
-/// `a` starts a group and `others` join it; `a` owns collection `c` holding photo `p`, which
-/// every device has in its catalogue.
 fn group(mode: Mode, grant: Grant, a: &mut Dev, others: &mut [&mut Dev]) {
     let now = a.tick();
     a.r.start_group("g", mode, Some(a.r.device.clone()), "A", now).unwrap();
@@ -100,7 +93,6 @@ fn group(mode: Mode, grant: Grant, a: &mut Dev, others: &mut [&mut Dev]) {
         let g = a.r.group.clone().unwrap();
         d.r.join_group(&g, &format!("D{i}"), now).unwrap();
         d.import("p");
-        // the joiner's own group item reaches the starter, and the starter's collection the joiner
         both(d, a);
         both(a, d);
     }
@@ -114,7 +106,6 @@ fn an_edit_travels_down_a_chain_and_settles() {
         let now = d.tick();
         d.r.set_take("c", Take::FullSync, now).unwrap();
     }
-    // A and C never talk: everything goes through B
     for _ in 0..3 {
         both(&mut a, &mut b);
         both(&mut b, &mut c);
@@ -129,7 +120,6 @@ fn an_edit_travels_down_a_chain_and_settles() {
         assert_eq!(d.value("p", "rating"), json!(4), "{}", d.r.device);
         assert_eq!(d.value("p", "develop"), json!({"exposure": 1.0}), "{}", d.r.device);
     }
-    // an edit made while another device's edit of the same photo is on its way in is not lost
     a.edit("p", "rating", json!(1));
     c.edit("p", "develop", json!({"exposure": 2.0}));
     both(&mut b, &mut c);
@@ -139,10 +129,8 @@ fn an_edit_travels_down_a_chain_and_settles() {
     for d in [&a, &b, &c] {
         assert_eq!((d.value("p", "rating"), d.value("p", "develop")), (json!(1), json!({"exposure": 2.0})), "{}", d.r.device);
     }
-    // settled: nothing more to send in any direction, and nothing shows as ahead
     assert_eq!(send(&mut a, &mut b) + send(&mut b, &mut a) + send(&mut b, &mut c) + send(&mut c, &mut b), 0);
     assert!(!b.r.photo_ahead("p"));
-    // A and C met once (when C joined) and not since: each still owes the other directly
     assert!(a.r.photo_ahead("p") && c.r.photo_ahead("p"));
     both(&mut a, &mut c);
     assert!(!a.r.photo_ahead("p") && !c.r.photo_ahead("p"));
@@ -164,7 +152,6 @@ fn edits_of_the_same_field_on_two_devices_end_as_the_later_one_everywhere() {
     both(&mut a, &mut b);
     both(&mut a, &mut b);
     assert_eq!((a.value("p", "rating"), b.value("p", "rating")), (json!(5), json!(5)));
-    // an edit made with a clock that runs behind still counts as later than what it has seen
     a.now = 100;
     a.edit("p", "rating", json!(2));
     both(&mut a, &mut b);
@@ -179,14 +166,12 @@ fn a_device_is_told_only_what_its_owner_allows_and_it_takes() {
     both(&mut a, &mut b);
     assert!(b.r.collection("c").is_none(), "an unshared collection isn't even listed in collections mode");
     assert_eq!(b.value("p", "rating"), Value::Null);
-    // allowed, but not taken: listed, nothing more
     let now = a.tick();
     a.r.set_grant("c", Grant::Preview, now).unwrap();
     both(&mut a, &mut b);
     assert_eq!(b.r.collection("c").map(|c| c.grant.v), Some(Grant::Preview));
     assert_eq!(b.r.members_of("c").count(), 0);
     assert_eq!(b.value("p", "rating"), Value::Null);
-    // more than allowed is refused; what is allowed brings the photos and their records
     let now = b.tick();
     assert_eq!(b.r.set_take("c", Take::FullQuality, now), Err(Refused::NotAllowed));
     assert_eq!(b.r.set_grant("c", Grant::Sync, now), Err(Refused::NotOwner));
@@ -198,7 +183,6 @@ fn a_device_is_told_only_what_its_owner_allows_and_it_takes() {
     assert_eq!(b.r.depth_wanted("p"), Depth::Preview);
     assert!(a.r.may_fetch("b", "p", Depth::Preview) && !a.r.may_fetch("b", "p", Depth::Full));
     assert!(!a.r.may_fetch("stranger", "p", Depth::Preview));
-    // the owner stops sharing: later edits stay home
     let now = a.tick();
     a.r.set_grant("c", Grant::None, now).unwrap();
     both(&mut a, &mut b);
@@ -216,7 +200,6 @@ fn a_photo_put_into_a_shared_collection_later_brings_its_record() {
     b.r.set_take("c", Take::FullSync, now).unwrap();
     both(&mut b, &mut a);
     both(&mut a, &mut b);
-    // an old photo of A's, edited long before it is put into the collection
     a.import("q");
     a.edit("q", "rating", json!(5));
     both(&mut a, &mut b);
@@ -224,12 +207,10 @@ fn a_photo_put_into_a_shared_collection_later_brings_its_record() {
     let now = a.tick();
     a.r.set_member("c", "q", true, now);
     both(&mut a, &mut b);
-    // B doesn't hold it: kept with its facts and record until B's catalogue takes it
     let ghost = b.r.photos.get("q").and_then(|e| e.ghost.clone()).expect("told as a photo to fetch");
     assert_eq!(ghost.info, json!({"name": "q"}));
     assert_eq!(ghost.values.get("rating"), Some(&json!(5)));
     assert_eq!(b.r.depth_wanted("q"), Depth::Full);
-    // and B adds one of its own, which the owner is told
     b.import("r");
     let now = b.tick();
     b.r.set_member("c", "r", true, now);
@@ -251,7 +232,6 @@ fn what_is_still_to_send_survives_saving_and_loading() {
     let mut loaded: Replica = serde_json::from_str(&serde_json::to_string(&a.r).unwrap()).unwrap();
     loaded.rebuild();
     assert_eq!(loaded.outgoing("b", 100), before);
-    // and new changes get numbers past the old ones
     let now = a.tick();
     assert!(loaded.set_member("c", "z", true, now));
     assert!(loaded.outgoing("b", 100).upto > before.upto);
@@ -271,14 +251,11 @@ fn hostile_items_change_nothing_and_never_panic() {
     c.id = "ok".into();
     c.owner = String::new();
     assert!(!a.r.merge_collection(&c, "b", now));
-    // a group with another id is not this group
     let other = Group { id: "other".into(), mode: Mode::Catalogue, keeper: None, devices: BTreeMap::new() };
     assert!(!a.r.merge_group(&other, "b", now));
-    // a record with far too many fields is cut, not kept whole
     let fields: BTreeMap<String, Lww<Value>> = (0..500).map(|i| (format!("f{i}"), Lww::new(json!(i), Stamp { t: 9, c: 0, d: 0 }))).collect();
     a.r.merge_ghost("k", &json!({}), &fields, "b", now);
     assert!(a.r.photos["k"].fields.len() <= 32);
-    // nothing of a device outside the group is ever told or served
     assert!(a.r.outgoing("stranger", 10).refs.is_empty());
     assert!(!a.r.may_fetch("stranger", "k", Depth::Preview));
 }
@@ -294,7 +271,6 @@ fn a_second_group_is_refused_and_names_are_unique() {
     b.r.join_group(&g, "Tablet", 5).unwrap();
     both(&mut b, &mut a);
     assert_eq!(a.r.rename_me("TABLET", 9000), Err(Refused::NameTaken("TABLET".into())));
-    // joined elsewhere: another group's invitation is refused until this one is left
     let other = Group { id: "g9".into(), mode: Mode::Catalogue, keeper: None, devices: BTreeMap::new() };
     assert_eq!(b.r.join_group(&other, "Tablet", 6), Err(Refused::AlreadyInGroup));
     b.r.leave("b", 7000).unwrap();
@@ -313,23 +289,19 @@ fn a_photo_rekeyed_to_its_sha1_keeps_its_record_and_collections() {
     both(&mut b, &mut a);
     a.edit("p", "rating", json!(3));
     both(&mut a, &mut b);
-    // A learns the original's SHA-1 first: its key moves; B still uses the old one
     let row = a.cat.remove("p").unwrap();
     a.cat.insert("sha1:x".into(), row);
     assert!(a.r.rekey("p", "sha1:x"));
     assert!(!a.r.photos.contains_key("p") && a.r.members_of("c").any(|k| k == "sha1:x"));
     assert_eq!(a.r.collections_of("sha1:x").count(), 1);
-    // B edits under the old key meanwhile, and is told of the new key before it rekeys
     b.edit("p", "develop", json!({"exposure": 1.0}));
     send(&mut a, &mut b);
     assert!(b.r.photos.get("sha1:x").is_some_and(|e| e.ghost.is_some()));
     let row = b.cat.remove("p").unwrap();
     b.cat.insert("sha1:x".into(), row);
     assert!(b.r.rekey("p", "sha1:x"));
-    // B's own later edit isn't overwritten by what it was told
     let g = b.r.photos["sha1:x"].ghost.clone().unwrap();
     assert!(!g.values.contains_key("develop"));
-    // the catalogue takes what it was told that is later (as the engine's adopt does)
     for (f, v) in &g.values {
         b.cat.get_mut("sha1:x").unwrap().insert(f.clone(), v.clone());
     }
@@ -345,7 +317,6 @@ fn a_photo_rekeyed_to_its_sha1_keeps_its_record_and_collections() {
     assert!(!a.r.has_outgoing("b") && !b.r.has_outgoing("a"), "settled");
     assert!(!a.r.photos.contains_key("p") && !b.r.photos.contains_key("p"));
     assert!(b.r.members_of("c").any(|k| k == "sha1:x") && !b.r.members_of("c").any(|k| k == "p"));
-    // a rekey to nothing, to itself or of an unknown key changes nothing
     assert!(!a.r.rekey("sha1:x", "sha1:x") && !a.r.rekey("nope", "sha1:y") && !a.r.rekey("sha1:x", ""));
     assert!(!a.r.rekey("sha1:x", &"k".repeat(500)));
 }
@@ -354,7 +325,6 @@ fn a_photo_rekeyed_to_its_sha1_keeps_its_record_and_collections() {
 fn immich_albums_are_collections_every_device_shares_but_members_come_from_the_server() {
     let (mut a, mut b) = (Dev::new("a"), Dev::new("b"));
     group(Mode::Collections, Grant::None, &mut a, &mut [&mut b]);
-    // both devices see the same album on the server: the same ids, one collection
     for d in [&mut a, &mut b] {
         let now = d.tick();
         assert!(d.r.immich_collection("immich:u1", "u1", None, "Immich", None, now));
@@ -365,11 +335,9 @@ fn immich_albums_are_collections_every_device_shares_but_members_come_from_the_s
     let c = b.r.collection("immich:u1:al1").unwrap().clone();
     assert!(c.is_immich() && c.grant.v == Grant::Sync && c.kind == CollectionKind::Album);
     assert!(b.r.collection("immich:u1").is_some_and(|c| c.kind == CollectionKind::Set));
-    // takes: none, previews or full quality; never full sync
     let now = b.tick();
     assert_eq!(b.r.set_take("immich:u1:al1", Take::FullSync, now), Err(Refused::NotAllowed));
     b.r.set_take("immich:u1:al1", Take::Previews, now).unwrap();
-    // A's membership (from its own listing) isn't told; the photo's record is, and no file is served
     let now = a.tick();
     a.r.set_member("immich:u1:al1", "p", true, now);
     both(&mut a, &mut b);
@@ -377,14 +345,12 @@ fn immich_albums_are_collections_every_device_shares_but_members_come_from_the_s
     assert!(a.r.tells("b", &Ref::Photo("p".into())), "the record travels to a device that takes it");
     assert!(!a.r.may_fetch("b", "p", Depth::Preview), "files come from Immich");
     assert_eq!(a.r.depth_from_peers("p"), Depth::Full, "p is also in A's own collection c");
-    // a private connection's collections are never told
     a.r.private_immich.insert("u1".into());
     let now = a.tick();
     a.r.immich_collection("immich:u1:al2", "u1", Some("al2"), "Secret", Some("immich:u1".into()), now);
     both(&mut a, &mut b);
     assert!(b.r.collection("immich:u1:al2").is_none());
     assert!(!a.r.tells("b", &Ref::Coll("immich:u1:al1".into())));
-    // hostile ids change nothing
     assert!(!a.r.immich_collection("", "u1", None, "x", None, now));
     assert!(!a.r.immich_collection(&"x".repeat(500), "u1", None, "x", None, now));
     assert!(!a.r.immich_collection("immich:x", "u\u{0}", None, "x", None, now));
@@ -402,7 +368,6 @@ fn far_future_fields_are_held_back_one_by_one_and_taken_once_due() {
         here: Depth::default(),
     };
     assert_eq!(photo.ahead_of(now).map(|s| s.t), Some(day));
-    // the valid field goes ahead, only the future one is held
     let (ready, late) = photo.split_ahead(now);
     let Some(Item::Photo { fields: ok, info, .. }) = ready else { panic!("{ready:?}") };
     assert_eq!(ok.keys().collect::<Vec<_>>(), ["rating"]);
@@ -410,10 +375,8 @@ fn far_future_fields_are_held_back_one_by_one_and_taken_once_due() {
     let Some(late @ Item::Photo { .. }) = late else { panic!("{late:?}") };
     let Item::Photo { fields: held, .. } = &late else { panic!("a photo") };
     assert_eq!(held.keys().collect::<Vec<_>>(), ["flag"]);
-    // nothing ahead: whole
     assert_eq!(photo.split_ahead(day), (Some(photo.clone()), None));
 
-    // the replica refuses each future stamp on its own and never lets its clock jump
     let mut r = Replica::new("a");
     r.start_group("g", Mode::Collections, None, "A", now).unwrap();
     let Item::Photo { fields, .. } = &photo else { panic!("a photo") };
@@ -428,13 +391,11 @@ fn far_future_fields_are_held_back_one_by_one_and_taken_once_due() {
     assert!(!r.merge_collection(&c, "b", now));
     assert!(r.clock.last().t < day, "the clock never takes a future stamp: {:?}", r.clock.last());
 
-    // held, kept across a save, and handed back for the next try
     assert_eq!(r.hold("b", late.clone()), 0);
     let mut back: Replica = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
     back.rebuild();
     assert_eq!(back.take_held("b"), vec![late.clone()]);
     assert!(back.take_held("b").is_empty());
-    // once due, it merges
     let Item::Photo { fields, .. } = &late else { panic!("a photo") };
     assert!(back.merge_ghost("k", &json!({}), fields, "b", day));
     assert!(back.photos["k"].fields.contains_key("flag"));
@@ -450,14 +411,10 @@ fn held_items_are_capped() {
     }
     assert_eq!(dropped, 10);
     assert_eq!(r.held.values().map(Vec::len).sum::<usize>(), MAX_HELD);
-    // a hostile device id is not kept, and the caller is told it was dropped
     assert_eq!(r.hold("\u{0}", item.clone()), 1);
     assert!(!r.held.contains_key("\u{0}"));
 }
 
-/// A desktop and a phone a patch release apart (#1294: 26.47.2 on a Mac, a store build behind on
-/// the phone) say hello, the desktop invites the phone into its group, and edits from either side
-/// reach the other, every message through the wire format.
 #[test]
 fn a_desktop_and_a_phone_a_patch_apart_pair_and_sync_both_ways() {
     use crate::proto::{self, Hello, Msg};
@@ -477,13 +434,11 @@ fn a_desktop_and_a_phone_a_patch_apart_pair_and_sync_both_ways() {
             other => panic!("{other:?}"),
         }
     };
-    // the desktop starts a group sharing its catalogue, with one photo in an album
     let now = mac.tick();
     mac.r.start_group("g", Mode::Catalogue, Some("mac".into()), "Mac", now).unwrap();
     mac.r.add_collection("c", CollectionKind::Album, "Trip", None, Grant::Sync, Some(1), now);
     mac.import("p");
     mac.r.set_member("c", "p", true, now);
-    // hellos: the invitation travels in the desktop's; neither side refuses the other
     let from_mac = wire(hello(&mac, "26.47.2", mac.r.group.clone()));
     let from_phone = wire(hello(&phone, "26.47.1", None));
     assert_eq!(proto::check(&from_phone, &from_mac), Ok(()));
@@ -497,7 +452,6 @@ fn a_desktop_and_a_phone_a_patch_apart_pair_and_sync_both_ways() {
     let now = phone.tick();
     phone.r.set_take("c", Take::FullSync, now).unwrap();
     both(&mut phone, &mut mac);
-    // an edit on each side reaches the other
     mac.edit("p", "rating", json!(5));
     both(&mut mac, &mut phone);
     phone.edit("p", "develop", json!({"exposure": 0.5}));
@@ -506,7 +460,6 @@ fn a_desktop_and_a_phone_a_patch_apart_pair_and_sync_both_ways() {
         assert_eq!((d.value("p", "rating"), d.value("p", "develop")), (json!(5), json!({"exposure": 0.5})), "{}", d.r.device);
     }
     assert_eq!(send(&mut mac, &mut phone) + send(&mut phone, &mut mac), 0, "settled");
-    // a phone on another release line is refused with its version named, not dropped silently
     let old = wire(hello(&phone, "26.46.1", None));
     assert_eq!(proto::check(&from_mac, &old), Err(proto::Refusal::Version("26.46.1".into())));
 }

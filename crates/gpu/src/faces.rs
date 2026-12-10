@@ -1,16 +1,5 @@
-//! Face networks on the GPU: an [`lcc_faces::net::Accelerator`] that runs face detection (MediaPipe BlazeFace +
-//! FaceMesh-V2 via `lcc-tflite`) and recognition (SFace, AuraFace, user ONNX via `lcc-faces`) with WGSL compute
-//! kernels:
-//! - Mixed-precision FP16 (`wgsl/faces_conv_f16.wgsl`, `wgsl/faces_ops_f16.wgsl`, `enable f16;`): stores weights,
-//!   activations and workgroup tiles in IEEE-754 `f16` while accumulating in `f32`, halving VRAM footprint and memory
-//!   bandwidth on Tensor/FP16-capable GPUs (`Features::SHADER_F16`).
-//! - FP32 fallback (`wgsl/faces_conv.wgsl`, `wgsl/faces_ops.wgsl`): used automatically when the adapter lacks
-//!   `SHADER_F16`, when a model exceeds `f16` range/tolerance, or when requested by settings.
-//! - Batched `[B, C, H, W]` execution: runs all faces or detector windows in a batch through a single command pass per
-//!   layer so weight tiles in workgroup memory are shared across the batch.
-//! - Persistent on-disk plan cache: remembers verified adapter/driver/precision benchmarks across sessions to skip
-//!   startup CPU-vs-GPU re-benchmarking, plus reusable scratch buffer pooling across batches.
-//! - Dedicated NVIDIA (`0x10de`) / discrete GPU preference and explicit adapter selection (`AdapterKey`).
+//! GPU face detection/recognition [`lcc_faces::net::Accelerator`] (`wgsl/faces_*.wgsl`).
+//! Uses `SHADER_F16` mixed-precision (`f16` storage, `f32` accum) with automatic `f32` fallback, batched `[B,C,H,W]` execution, and a persistent benchmark plan cache.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

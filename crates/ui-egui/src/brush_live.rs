@@ -1,59 +1,45 @@
-//! The brush stroke being painted, drawn on the photo while the button is held (issue #517).
-//!
-//! The committed stroke is rasterized by the pipeline ([`lcc_pipeline::masks::brush_dabs`]
-//! and friends): dabs a quarter radius apart along the path, each with a hard core and a smooth
-//! feather, flow accumulating up to density. The live stroke places and paints its dabs with the
-//! same functions, at screen resolution, so letting go of the button doesn't change what's
-//! covered. It's incremental: each frame stamps only the dabs of the samples added since the last
-//! one and uploads only the rectangle they touched.
-
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, pos2};
 use lcc_geom::Point;
 use lcc_pipeline::masks::{
     DAB_SPACING, DabWalk, accumulate, dab_alpha, lrc_dab_alpha, pressure_flow, pressure_radius, push_dabs_counted, push_pressures, walk_dabs,
 };
 
-/// The largest live-stroke buffer edge (pixels); a bigger canvas is painted at a lower resolution.
 const MAX_SIDE: usize = 4096;
 
-/// What a stroke is painted with; a change (a new canvas size, zoom, brush) repaints it from its
-/// first sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LiveParams {
-    /// The area the stroke may cover (screen points): the canvas.
+
     pub clip: Rect,
-    /// Buffer pixels per screen point.
+
     pub scale: f32,
-    /// Brush radius (screen points) and its hard core (no feather), as the pipeline computes them.
+
     pub r: f32,
     pub hard: f32,
-    /// Lightroom's brush model (`masks::BrushDabs::lrc`): the dab profile's `a` (screen points) and
-    /// `p`, with `r` where the halo ends; `None`, the legacy brush (`hard`).
+
     pub lrc: Option<(f32, f32)>,
-    /// Flow and density, 0..1.
+
     pub flow: f32,
     pub density: f32,
-    /// Overlay colour and its opacity (0..1) at full coverage.
+
     pub color: [u8; 3],
     pub opacity: f32,
 }
 
-/// An in-progress stroke's coverage at screen resolution and the texture showing it.
 pub struct LiveStroke {
     params: LiveParams,
     w: usize,
     h: usize,
     alpha: Vec<f32>,
-    /// Samples stamped so far, and the last one (buffer pixels).
+
     placed: usize,
-    /// Total dabs emitted across every stamp, including the first sample.
+
     emitted: usize,
     last: Option<Point>,
-    /// Where a Lightroom-model stroke's dab walk is (`masks::walk_dabs`).
+
     walk: DabWalk,
-    /// The pen pressure of the last stamped sample.
+
     last_pressure: f32,
-    /// Buffer pixels painted since the last upload: (x0, y0, x1, y1), exclusive ends.
+
     dirty: Option<(usize, usize, usize, usize)>,
     texture: Option<TextureHandle>,
 }
@@ -78,7 +64,6 @@ impl LiveStroke {
         }
     }
 
-    /// Stroke coverage (0..1) at buffer pixel `(x, y)`; 0 outside.
     pub fn coverage(&self, x: usize, y: usize) -> f32 {
         if x >= self.w {
             return 0.0;
@@ -86,14 +71,10 @@ impl LiveStroke {
         y.checked_mul(self.w).and_then(|i| i.checked_add(x)).and_then(|i| self.alpha.get(i)).copied().unwrap_or(0.0)
     }
 
-    /// Buffer size (pixels) and pixels per screen point.
     pub fn size(&self) -> ([usize; 2], f32) {
         ([self.w, self.h], self.params.scale)
     }
 
-    /// Stamp the dabs of `points` (screen positions of the stroke's samples so far) not yet
-    /// painted, at the pen pressures `pressure` (one per point; empty: full pressure), as the
-    /// pipeline scales them. Returns `true` when anything new was painted.
     pub fn stamp(&mut self, points: &[Pos2], pressure: &[f32]) -> bool {
         let Some(new) = points.get(self.placed..) else { return false };
         if new.is_empty() {
@@ -112,7 +93,7 @@ impl LiveStroke {
             let pq = pressure.get(first + k).or(pressure.last()).copied().unwrap_or(1.0);
             let from = if self.last.is_some() { self.last_pressure } else { pq };
             let taken = if lrc.is_some() {
-                // the committed stroke's dab walk (`masks::brush_dabs`)
+
                 ts.clear();
                 let taken = walk_dabs(&mut dabs, &mut self.emitted, &mut self.walk, q, DAB_SPACING * r, &mut ts);
                 pressures.extend(ts.iter().map(|t| from + (pq - from) * *t as f32));
@@ -167,7 +148,6 @@ impl LiveStroke {
         true
     }
 
-    /// The overlay colour of coverage `a`.
     fn pixel(&self, a: f32) -> Color32 {
         let [r, g, b] = self.params.color;
         let alpha = (a * self.params.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -184,7 +164,6 @@ impl LiveStroke {
         ColorImage::new([x1 - x0, y1 - y0], px)
     }
 
-    /// Bring the texture up to date (the whole buffer the first time, then only what changed).
     fn upload(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
         match (&mut self.texture, self.dirty.take()) {
             (None, _) => {
@@ -202,10 +181,9 @@ impl LiveStroke {
         self.texture.as_ref()
     }
 
-    /// Paint the uploaded stroke texture at its exact canvas rectangle.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter) {
         let clip = self.params.clip;
-        // the buffer's pixels may overhang the canvas by a fraction of a pixel: map them exactly
+
         let (w, h, scale) = (self.w as f32, self.h as f32, self.params.scale);
         let rect = Rect::from_min_size(clip.min, egui::vec2(w / scale, h / scale));
         if let Some(t) = self.upload(ctx) {
@@ -214,8 +192,6 @@ impl LiveStroke {
     }
 }
 
-/// Pixels per screen point of a buffer covering `clip`: `want`, lowered so no edge exceeds
-/// [`MAX_SIDE`].
 fn buffer_scale(clip: Rect, want: f32) -> f32 {
     let want = if want.is_finite() && want > 0.0 { want } else { 1.0 };
     let long = clip.width().max(clip.height());
@@ -230,12 +206,10 @@ fn buffer_size(clip: Rect, scale: f32) -> (usize, usize) {
     (side(clip.width()), side(clip.height()))
 }
 
-/// Paint the live stroke whose samples so far are `points` (screen positions) into `painter`,
-/// keeping its buffer in `slot` (a new stroke, or new parameters, start it afresh).
 pub fn paint(slot: &mut Option<LiveStroke>, ctx: &egui::Context, painter: &egui::Painter, params: LiveParams, points: &[Pos2], pressure: &[f32]) {
     let fresh = match slot {
         Some(s) => {
-            // the same stroke when painted with the same parameters (at the scale it settled on)
+
             let same = s.params == LiveParams { scale: buffer_scale(params.clip, params.scale), ..params };
             !same || points.len() < s.placed
         }
@@ -268,8 +242,6 @@ mod tests {
         }
     }
 
-    /// Issue #517: two samples far apart (a fast stroke) paint a continuous band between them,
-    /// not two separate dabs.
     #[test]
     fn a_fast_segment_is_painted_continuously() {
         let mut s = LiveStroke::new(params());
@@ -278,14 +250,12 @@ mod tests {
         for x in 20..380 {
             assert!(s.coverage(x, 100) > 0.99, "a gap at x = {x}: {}", s.coverage(x, 100));
         }
-        // the feather: full inside the core, fading to nothing at the radius
+
         assert!(s.coverage(200, 104) > 0.99);
         assert!((0.01..0.99).contains(&s.coverage(200, 108)), "{}", s.coverage(200, 108));
         assert_eq!(s.coverage(200, 111), 0.0);
     }
 
-    /// Painting the samples one frame at a time gives the same coverage as all at once (what the
-    /// committed stroke does).
     #[test]
     fn incremental_stamping_matches_painting_the_whole_path() {
         let pts = [pos2(30.0, 40.0), pos2(200.0, 150.0), pos2(210.0, 152.0), pos2(390.0, 20.0)];
@@ -298,7 +268,6 @@ mod tests {
         assert_eq!(once.alpha, steps.alpha);
     }
 
-    /// Crossing the budget in separate frames must match one stamp, including pressure state.
     #[test]
     fn incremental_stamping_respects_the_whole_stroke_budget() {
         use lcc_pipeline::masks::MAX_STROKE_DABS;
@@ -336,13 +305,11 @@ mod tests {
         let mut s = LiveStroke::new(params());
         s.stamp(&[pos2(f32::NAN, 3.0), pos2(f32::INFINITY, -1e30), pos2(-5000.0, 9000.0)], &[]);
         assert!(s.alpha.iter().all(|a| *a == 0.0));
-        // an enormous canvas is painted at a capped resolution
+
         let big = LiveStroke::new(LiveParams { clip: Rect::from_min_size(Pos2::ZERO, vec2(1e6, 10.0)), scale: 2.0, ..params() });
         assert!(big.w <= MAX_SIDE && big.h >= 1);
     }
 
-    /// The live stroke scales its dabs by pen pressure as the committed one does: a light touch paints a thinner,
-    /// fainter line, and a pressure list shorter than the points (or hostile values) is handled.
     #[test]
     fn pen_pressure_thins_and_fades_the_live_stroke() {
         let pts = [pos2(20.0, 100.0), pos2(380.0, 100.0)];

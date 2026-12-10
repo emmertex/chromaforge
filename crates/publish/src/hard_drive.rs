@@ -83,7 +83,6 @@ impl HardDrive {
         self
     }
 
-    /// The sidecars recorded as written with the published file `name`.
     fn recorded_sidecars(&self, name: &str) -> &[String] {
         self.recorded.get(name).map_or(&[], Vec::as_slice)
     }
@@ -96,7 +95,6 @@ impl HardDrive {
         }
     }
 
-    /// The collection's folder.
     pub fn folder(&self) -> &Path {
         &self.folder
     }
@@ -171,7 +169,6 @@ fn remove_file(path: &Path) -> Result<(), PublishError> {
     }
 }
 
-/// `name` with its extension replaced by `ext` (a sidecar's name).
 pub fn with_ext(name: &str, ext: &str) -> String {
     let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
     format!("{stem}.{ext}")

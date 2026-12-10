@@ -1,8 +1,3 @@
-//! The Plug-in Marketplace window: opening it fetches the list; community entries show only when
-//! asked for, with a warning; a page says which platforms an entry supports and offers nothing
-//! where it doesn't; Install, Update and Remove work from the page; the automatic pass updates an
-//! installed plug-in by itself only when it is turned on.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +13,6 @@ const TOOLS: &str = "test.uimarket.tools";
 const LOOK: &str = "test.uimarket.look";
 const ELSEWHERE: &str = "test.uimarket.elsewhere";
 
-/// A plug-in module `id` at `version` that answers every call with `{}`.
 fn plugin(id: &str, version: &str) -> Vec<u8> {
     let manifest =
         json!({"id": id, "name": "Market Tools", "version": version, "permissions": {"catalog": true, "network": ["api.example.org"]}}).to_string();
@@ -57,8 +51,6 @@ impl Market {
     }
 }
 
-/// Puts the manager's fetcher back on the network and removes what the test installed, however
-/// it ends.
 struct Restore;
 
 impl Drop for Restore {
@@ -85,7 +77,6 @@ fn version() -> Option<String> {
     Some(m.as_ref()?.get(TOOLS)?.plugin.manifest().version.clone())
 }
 
-/// Runs frames until the marketplace's worker is done and its result is on screen.
 fn finish(h: &mut Headless) {
     assert!(h.step_until(T, |_| !window::running()), "the marketplace worker finished");
     h.settle(T);
@@ -125,7 +116,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
     h.settle(T);
 
-    // opening fetches the list; only the vetted entry shows, and the page says who reviewed it
     open(&mut h, true, None);
     assert!(has(&h, &format!("marketplaceEntry:{TOOLS}")) && !has(&h, &format!("marketplaceEntry:{LOOK}")), "{:?}", h.painted_text());
     assert!(shown(&h, "2 community plug-ins aren't shown."), "{:?}", h.painted_text());
@@ -135,7 +125,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
         assert!(has(&h, &format!("marketplacePlatform:{TOOLS}:{p}:yes")), "{p}");
     }
 
-    // community entries on request, with a warning; one for another platform can't be installed
     assert!(h.click_as_user("marketplaceCommunity"));
     assert!(has(&h, &format!("marketplaceEntry:{LOOK}")) && shown(&h, "Community plug-ins passed automatic checks only"), "{:?}", h.painted_text());
     assert!(h.click_as_user(&format!("marketplaceEntry:{ELSEWHERE}")));
@@ -146,7 +135,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     finish(&mut h);
     assert!(lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(ELSEWHERE).is_none(), "the button is off there");
 
-    // search narrows the list
     let r = h.request("engine.execute", json!({"command": "plugins.marketplace", "params": {"open": true, "query": "uimarket.tools"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);
@@ -154,7 +142,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     let _ = h.request("engine.execute", json!({"command": "plugins.marketplace", "params": {"open": true, "query": ""}}), T);
     h.settle(T);
 
-    // Install: downloaded on the worker, installed with nothing granted
     assert!(h.click_as_user(&format!("marketplaceEntry:{TOOLS}")));
     assert!(h.click_as_user(&format!("button:marketplaceInstall:{TOOLS}")));
     finish(&mut h);
@@ -163,7 +150,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     assert!(granted.is_empty(), "installing grants nothing: {granted:?}");
     assert!(shown(&h, "Version 1.0.0 is installed") && has(&h, &format!("button:marketplaceRemove:{TOOLS}")), "{:?}", h.painted_text());
 
-    // a new release is listed: the next opening offers it, and nothing installs by itself
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     open(&mut h, false, None);
     open(&mut h, true, Some(TOOLS));
@@ -174,7 +160,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     assert_eq!(version().as_deref(), Some("1.1.0"));
     assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")));
 
-    // automatic updates: off, a newer release waits; on, the pass installs it by itself
     market.list(TOOLS, "1.2.0", "vetted", &plugin(TOOLS, "1.2.0"), json!({}));
     open(&mut h, false, None);
     window::look_again();
@@ -189,7 +174,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
 
-    // Remove asks first
     open(&mut h, true, Some(TOOLS));
     assert!(h.click_as_user(&format!("button:marketplaceRemove:{TOOLS}")));
     assert!(shown(&h, "Remove Name of test.uimarket.tools?"), "{:?}", h.painted_text());
@@ -200,8 +184,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     assert!(has(&h, &format!("button:marketplaceInstall:{TOOLS}")));
 }
 
-/// The footer's Plug-in Manager… button opens the manager (a UI command, not the engine's) and
-/// leaves no "unknown command" behind.
 #[test]
 fn the_footer_button_opens_the_plug_in_manager() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

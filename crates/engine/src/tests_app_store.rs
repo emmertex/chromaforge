@@ -376,7 +376,6 @@ fn a_damaged_older_install_store_is_reported_never_a_panic() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// --- an older install's camera profiles (OLDER-PROFILES) ---------------------------------------
 
 /// A matrix-only camera profile, made here (no real profile is kept in the repository).
 fn tiny_dcp(model: &str, name: &str, k: f64) -> Vec<u8> {

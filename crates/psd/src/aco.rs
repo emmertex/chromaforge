@@ -1,17 +1,9 @@
-//! Photoshop Color Swatches files (`.aco`), versions 1 and 2.
+//! Photoshop Color Swatches (`.aco`), v1 and v2.
 //!
-//! Layout from Adobe's public "Photoshop File Formats Specification" (Color Swatches): a
-//! version 1 section (`u16` version = 1, `u16` count, then `count` colour records of a `u16`
-//! colour space id and four `u16` values), usually followed by a version 2 section with the
-//! same colours plus a name each (a `u32` UTF-16 code-unit count that includes the trailing
-//! null, then the big-endian units). Files that start with the version 2 section are read too.
-//!
-//! Colour encodings (spec, "Color structure"): RGB and HSB are full 16-bit values; CMYK stores
-//! 0 for 100 % ink; Lab stores L* × 100 (0..=10000) and signed a*, b* × 100; grayscale stores a
-//! gray level 0..=10000 where 0 is black (public notes on the format convert it with
-//! `level / 39.0625` to 0..255). Colours are kept at their 16-bit precision in the space they
-//! were stored in; any other colour space (colour books, wide CMYK, …) is kept verbatim so a
-//! read → write round trip never loses it. Converting colours is the caller's job.
+//! v1: `u16` version=1, `u16` count, `count` × (`u16` space, 4×`u16`). v2 adds `u32` UTF-16 unit
+//! count (incl. NUL) + BE UTF-16 name per entry. Files starting with v2 are also accepted.
+//! CMYK: 0 = 100% ink; Lab: L*×100 (0..=10000), signed a*/b*×100; Gray: 0..=10000 (0 = black).
+//! Unknown color spaces are preserved verbatim for round-trip.
 
 use crate::error::{PsdError, Result};
 use crate::io::{Reader, WriteExt};

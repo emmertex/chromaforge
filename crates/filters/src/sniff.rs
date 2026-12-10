@@ -1,6 +1,5 @@
-//! A cheap look at a module's export section, without compiling it.
+//! Fast WASM export-section sniffer (no compilation).
 
-/// Reads an unsigned LEB128 `u32` at `*pos`.
 fn leb(b: &[u8], pos: &mut usize) -> Option<u32> {
     let mut out: u32 = 0;
     for shift in (0..35).step_by(7) {
@@ -34,8 +33,8 @@ fn export_names(bytes: &[u8]) -> Option<Vec<&[u8]>> {
                 let len = leb(body, &mut p)? as usize;
                 let e = p.checked_add(len)?;
                 names.push(body.get(p..e)?);
-                p = e.checked_add(1)?; // kind
-                leb(body, &mut p)?; // index
+                p = e.checked_add(1)?;
+                leb(body, &mut p)?;
             }
             return Some(names);
         }
@@ -46,7 +45,7 @@ fn export_names(bytes: &[u8]) -> Option<Vec<&[u8]>> {
 
 /// True when `bytes` looks like a PhotoCraft ABI pixel filter: a WebAssembly binary exporting
 /// `pc_abi_version`, `pc_manifest`, `pc_alloc` and `pc_filter`. Only the export section is read;
-/// [`crate::Filter::load`] does the full validation.
+/// [`crate::Filter::load`] validates fully.
 pub fn is_filter_module(bytes: &[u8]) -> bool {
     export_names(bytes)
         .is_some_and(|names| ["pc_abi_version", "pc_manifest", "pc_alloc", "pc_filter"].iter().all(|want| names.contains(&want.as_bytes())))

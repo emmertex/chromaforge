@@ -1,6 +1,6 @@
 use super::*;
 
-/// A little-endian TIFF with one IFD: a single strip of `len` bytes at offset 64.
+/// Little-endian TIFF with 1 IFD: single strip of `len` bytes at offset 64.
 fn tiff(len: u32) -> Vec<u8> {
     let mut b = vec![0u8; 64];
     b[0..2].copy_from_slice(b"II");
@@ -28,9 +28,7 @@ fn a_complete_raw_is_not_flagged_and_a_truncated_one_is() {
     assert!(declared_end_past(head, head.len() as u64), "a truncated raw is still being written");
 }
 
-/// A complete Panasonic RW2 that gives its strip offset as 0xFFFFFFFF and the real one in tag 0x0118 is not taken for a
-/// file still being copied (a copy of one made in the last ten minutes was refused: "not a readable photo"); a short
-/// one still is.
+/// Panasonic RW2 with 0xFFFFFFFF strip offset uses tag 0x0118 for real offset.
 #[test]
 fn a_panasonic_raw_with_a_placeholder_strip_offset_is_complete() {
     let mut b = vec![0u8; 64];
@@ -51,13 +49,11 @@ fn a_panasonic_raw_with_a_placeholder_strip_offset_is_complete() {
     assert_eq!(declared_end(&b), Some(1064));
     assert!(!declared_end_past(&b, b.len() as u64));
     assert!(declared_end_past(&b[..500], 500));
-    // in a plain TIFF, 0x0118 is MinSampleValue: a placeholder offset there gives no end, and 0x0118 is not an offset
+    // plain TIFF: 0x0118 is MinSampleValue, not an offset
     b[2..4].copy_from_slice(&42u16.to_le_bytes());
     assert_eq!(declared_end(&b), None);
 }
 
-/// Whatever the format, a strip that would end past what a TIFF's 32-bit offsets can address (a maker's placeholder
-/// offset or count) says nothing about the file being complete: no file is taken for one still being copied by it.
 #[test]
 fn an_impossible_strip_end_never_marks_a_file_as_being_copied() {
     for (offset, count) in [(u32::MAX, 1000), (0xFFFF_FF00, 0x1000), (64, u32::MAX)] {
@@ -73,7 +69,7 @@ fn an_impossible_strip_end_never_marks_a_file_as_being_copied() {
 fn hostile_headers_never_panic() {
     let base = tiff(16);
     let mut cases: Vec<Vec<u8>> = vec![vec![], b"II".to_vec(), b"MM\0*".to_vec(), b"II*\0\xff\xff\xff\xff".to_vec()];
-    // every single-byte corruption and every truncation of a valid header
+    // single-byte corruptions + truncations
     for i in 0..base.len() {
         for v in [0u8, 0xff, 0x80] {
             let mut c = base.clone();
@@ -82,7 +78,7 @@ fn hostile_headers_never_panic() {
         }
         cases.push(base[..i].to_vec());
     }
-    // an IFD whose next-IFD link points at itself, and a huge value count
+    // self-looping IFD + huge value count
     let mut looped = base.clone();
     looped[34..38].copy_from_slice(&8u32.to_le_bytes());
     cases.push(looped);
@@ -114,8 +110,7 @@ fn a_closed_file_is_not_being_written() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Windows sees an open writer on a local disk too; macOS / BSD only on network shares, which a
-/// test can't count on.
+/// Windows detects open writers on local disks; macOS/BSD only on network shares.
 #[cfg(windows)]
 #[test]
 fn an_open_writer_is_seen() {

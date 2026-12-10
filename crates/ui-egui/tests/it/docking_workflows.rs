@@ -1,4 +1,3 @@
-//! Real library/tool panel moves preserve the selected tool and saved arrangement.
 use egui::vec2;
 use egui_kittest::Harness;
 use lcc_ui_egui::{LccApp, Services, UiState, state::RightPanel};

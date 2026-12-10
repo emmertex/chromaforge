@@ -34,7 +34,6 @@ impl<W: Write> Pdf<W> {
         self.pos
     }
 
-    /// Pages added so far.
     pub(crate) fn pages(&self) -> usize {
         self.pages.len()
     }

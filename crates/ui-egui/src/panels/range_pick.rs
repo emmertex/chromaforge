@@ -1,12 +1,3 @@
-//! The Colour Range and Luminance Range pickers on the photo (the Masking panel's Color / Luminance
-//! tools), as Lightroom Classic has them:
-//!
-//! - a click samples the colour (or tone) there and replaces what was picked; ⇧-click adds to it
-//!   (a colour range keeps up to five colours); ⌥-click removes the nearest colour pin;
-//! - a drag samples an area: up to three of its main colours (`mask.sampleColor {rect}`), or its
-//!   tones (`mask.sampleLuminance {rect}`);
-//! - each picked place of a colour range has a pin (a dashed box for an area): drag it to sample
-//!   somewhere else, ⌥-click it to remove it.
 
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use lcc_develop::{DevelopSettings, MaskShape};
@@ -17,18 +8,14 @@ use super::detail::{CanvasMap, Gesture};
 use crate::LccApp;
 use crate::widgets::register;
 
-/// How close (points) the pointer must be to a pin to grab it.
 const PIN_REACH: f32 = 9.0;
 
-/// One pin on the photo: which picked place (`mask.colorPin`'s index), where (normalized area),
-/// its first colour.
 struct Pin {
     index: usize,
     area: [f64; 4],
     color: Option<[f64; 3]>,
 }
 
-/// The selected mask's colour range: its component and pins.
 fn pins(app: &LccApp, d: &DevelopSettings) -> Option<(usize, Vec<Pin>)> {
     let m = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)?;
     let (k, c) = m.components.iter().enumerate().find(|(_, c)| matches!(c.shape, MaskShape::ColorRange { .. }))?;
@@ -41,7 +28,6 @@ fn pins(app: &LccApp, d: &DevelopSettings) -> Option<(usize, Vec<Pin>)> {
     Some((k, list))
 }
 
-/// A sample's colour on screen (OkLab → sRGB).
 pub(crate) fn oklab_color(lab: [f64; 3]) -> Color32 {
     let lin = lcc_color::perceptual::oklab_to_2020([lab[0] as f32, lab[1] as f32, lab[2] as f32]);
     let s = lcc_color::REC2020.to_space(&lcc_color::SRGB).apply_f32(lin);
@@ -53,7 +39,6 @@ fn centre(area: [f64; 4]) -> Point {
     Point::new((area[0] + area[2]) / 2.0, (area[1] + area[3]) / 2.0)
 }
 
-/// Draw a pin: a dashed box for an area, then a dot in the sampled colour with a white ring.
 fn draw_pin(p: &egui::Painter, map: &CanvasMap, pin: &Pin, at: Pos2, hot: bool) {
     if pin.area[0] != pin.area[2] || pin.area[1] != pin.area[3] {
         let (a, b) = (map.screen(Point::new(pin.area[0], pin.area[1])), map.screen(Point::new(pin.area[2], pin.area[3])));
@@ -67,19 +52,16 @@ fn draw_pin(p: &egui::Painter, map: &CanvasMap, pin: &Pin, at: Pos2, hot: bool) 
     p.circle_stroke(at, 7.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
 }
 
-/// The rubber band of an area being dragged.
 fn draw_band(p: &egui::Painter, a: Pos2, b: Pos2) {
     let r = Rect::from_two_pos(a, b);
     p.rect_filled(r, 0.0, Color32::from_white_alpha(18));
     p.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Middle);
 }
 
-/// Is a press at `a` and release at `b` (screen) a drag over an area, not a click?
 fn is_area(a: Pos2, b: Pos2) -> bool {
     (a.x - b.x).abs() >= 4.0 && (a.y - b.y).abs() >= 4.0
 }
 
-/// The Colour Range picker on the photo (the selected mask's colour range).
 pub(crate) fn color_tool(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings, p: &egui::Painter) {
     let (comp, list) = pins(app, d).unwrap_or((0, Vec::new()));
     let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
@@ -89,7 +71,6 @@ pub(crate) fn color_tool(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response,
             .filter(|pin| map.screen(centre(pin.area)).distance(q) < PIN_REACH)
             .min_by(|a, b| map.screen(centre(a.area)).distance(q).total_cmp(&map.screen(centre(b.area)).distance(q)))
     };
-    // the pins (the one dragged follows the pointer)
     let dragging = match &app.gesture {
         Some(Gesture::ColorPin { index, .. }) => Some(*index),
         _ => None,
@@ -148,7 +129,6 @@ pub(crate) fn color_tool(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response,
         && let Some(q) = resp.interact_pointer_pos()
     {
         if alt {
-            // ⌥-click: the pin there, or else the nearest one, goes
             let pin = near(q)
                 .or_else(|| list.iter().min_by(|a, b| map.screen(centre(a.area)).distance(q).total_cmp(&map.screen(centre(b.area)).distance(q))));
             if let Some(pin) = pin {
@@ -161,8 +141,6 @@ pub(crate) fn color_tool(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response,
     }
 }
 
-/// The Luminance Range picker on the photo: a click selects the tones round the one there, a drag
-/// the tones of the area; ⇧ widens the range to take them in.
 pub(crate) fn luminance_tool(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap, p: &egui::Painter) {
     let shift = ui.input(|i| i.modifiers.shift);
     if resp.hovered() {
@@ -217,10 +195,8 @@ mod tests {
 
     #[test]
     fn sample_colours_show_in_srgb() {
-        // OkLab white and black
         assert_eq!(oklab_color([1.0, 0.0, 0.0]), Color32::from_rgb(255, 255, 255));
         assert_eq!(oklab_color([0.0, 0.0, 0.0]), Color32::from_rgb(0, 0, 0));
-        // hostile values never panic
         let _ = oklab_color([f64::NAN, f64::INFINITY, -1e300]);
     }
 }

@@ -1,7 +1,3 @@
-//! Headless tests of the speed-edit keys (plan item 5.10): hold a key in Develop and scroll or
-//! drag on the photo to move its slider, one history step per gesture, while a tap still runs
-//! the key's own shortcut.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -21,7 +17,7 @@ fn develop_loupe() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    // an edit before the test's own, so the photo's history already has its Import step
+
     ask(&mut h, "engine.execute", json!({"command": "develop.set", "params": {"control": "color.vibrance", "value": 5.0}}));
     h
 }
@@ -99,7 +95,7 @@ fn hold_c_and_drag_moves_contrast_without_panning() {
 #[test]
 fn a_tap_still_runs_the_keys_shortcut_and_changes_nothing() {
     let mut h = develop_loupe();
-    // give the key a shortcut whose effect is easy to see, and the speed edit
+
     ask(&mut h, "engine.execute", json!({"command": "app.setShortcut", "params": {"id": "app.shortcuts", "shortcut": "Q"}}));
     ask(&mut h, "engine.execute", json!({"command": "app.setSpeedKey", "params": {"key": "Q", "control": "light.shadows"}}));
     let (before, steps) = (value(&h, "light.shadows"), history_len(&h));
@@ -122,7 +118,7 @@ fn remapped_and_removed_keys_follow_the_users_map() {
     ask(&mut h, "ui.key", json!({"key": "E", "action": "up"}));
     assert!(value(&h, "wb.temp") < temp, "E now lowers temperature on a scroll down");
     assert_eq!(value(&h, "light.exposure"), exposure);
-    // removed: E is an ordinary key again and the scroll is the loupe's
+
     ask(&mut h, "engine.execute", json!({"command": "app.setSpeedKey", "params": {"key": "E", "control": null}}));
     ask(&mut h, "ui.key", json!({"key": "E", "action": "down"}));
     assert!(h.app.speed_edit.is_none());

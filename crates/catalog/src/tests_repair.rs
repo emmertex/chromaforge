@@ -1,5 +1,4 @@
-//! A damaged or hand-edited snapshot that still parses is made to hold together on load
-//! ([`Catalog::repair`]): found by fuzzing snapshots of a real library.
+//! `Catalog::repair` on damaged/hand-edited snapshots (fuzz-derived invariants).
 
 use crate::journal::SNAPSHOT;
 use crate::*;
@@ -20,7 +19,6 @@ fn album(id: u64, parent: Option<u64>, folder: bool, photos: Vec<PhotoId>) -> Al
     }
 }
 
-/// A catalog of four photos, a stack of two, a folder with an album in it.
 fn sound() -> (Catalog, Vec<PhotoId>) {
     let mut c = Catalog::new();
     let mut ids = Vec::new();
@@ -40,7 +38,6 @@ fn sound() -> (Catalog, Vec<PhotoId>) {
     (c, ids)
 }
 
-/// The snapshot file of `c` with `edit` applied to its JSON, loaded through the journal.
 fn load_edited(c: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> (Catalog, LoadReport) {
     let m = MemStore::new();
     let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
@@ -53,8 +50,7 @@ fn load_edited(c: &Catalog, edit: impl FnOnce(&mut serde_json::Value)) -> (Catal
     (c, report)
 }
 
-/// A stack whose `id` differs from the key it is filed under made `arrange_stacks` index the map
-/// with an id it doesn't hold, which panics: the grid of any library with such a stack.
+/// Regression: mismatched stack key/id caused panic in `arrange_stacks`.
 #[test]
 fn a_stack_filed_under_another_id_is_arranged() {
     let (c, ids) = sound();
@@ -67,8 +63,6 @@ fn a_stack_filed_under_another_id_is_arranged() {
     assert!(c.stacks().all(|s| c.stack_of(s.photos[0]).is_some_and(|t| t.id == s.id)));
 }
 
-/// Stacks of missing, repeated or too few photos (or one photo in two stacks) are put right: a
-/// stack of none had no top (`photos[0]`).
 #[test]
 fn stacks_keep_only_photos_in_the_catalog() {
     let (c, ids) = sound();
@@ -85,8 +79,6 @@ fn stacks_keep_only_photos_in_the_catalog() {
     assert!(!c.arrange_stacks(&ids).is_empty());
 }
 
-/// Folders inside each other (a loop), or under an album or a missing folder, move to the top
-/// level: walking up from them never ends otherwise, and moving any folder there hung.
 #[test]
 fn folder_loops_and_missing_parents_move_to_the_top() {
     let (c, _) = sound();
@@ -110,8 +102,6 @@ fn folder_loops_and_missing_parents_move_to_the_top() {
     let _ = c.apply(Op::MoveAlbum { id: AlbumId(11), parent: Some(AlbumId(10)) });
 }
 
-/// Id counters left at the top (or behind the ids in use) by a damaged file: allocating no longer
-/// overflows (a panic in debug builds) and never hands out an id already in use.
 #[test]
 fn id_counters_are_moved_past_the_ids_in_use() {
     let (c, ids) = sound();
@@ -129,8 +119,7 @@ fn id_counters_are_moved_past_the_ids_in_use() {
     assert!(c.apply(Op::AddPhoto { photo: Box::new(p) }).is_err(), "refused, not overflowed");
 }
 
-/// History was bounded only where an edit adds a step, so a snapshot holding more steps kept
-/// every one in memory on each load (#2579). The newest are kept and the cursor stays on its step.
+/// #2579: trim excess history on load, keeping newest steps and cursor.
 #[test]
 fn history_beyond_the_limit_is_trimmed_on_load() {
     let (mut c, ids) = sound();
@@ -156,7 +145,6 @@ fn history_beyond_the_limit_is_trimmed_on_load() {
     assert_eq!(report.repaired.len(), 1, "{:?}", report.repaired);
 }
 
-/// A sound catalog loads unchanged.
 #[test]
 fn a_sound_snapshot_needs_no_repair() {
     let (c, _) = sound();
@@ -165,9 +153,7 @@ fn a_sound_snapshot_needs_no_repair() {
     assert_eq!(loaded.to_snapshot(), c.to_snapshot());
 }
 
-/// Found by fuzzing: an album filed under one id but naming another (here: the folder's) put
-/// itself inside itself, and listing the folder tree overflowed the stack (an abort, which no
-/// panic guard catches, every time the library opened).
+/// Fuzz regression: album filed under folder's id caused infinite recursion / stack overflow.
 #[test]
 fn an_album_filed_under_another_id_gets_its_own() {
     let (c, _) = sound();

@@ -109,7 +109,6 @@ impl TextRenderer for PlaceholderText {
     }
 }
 
-/// Render settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderOptions {
     /// Pixels per inch.

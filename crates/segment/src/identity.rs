@@ -1,51 +1,32 @@
-//! Telling people apart by how they look, with the open (Tier A) MediaPipe models only: no face
-//! recognition network. Every face BlazeFace and FaceMesh find gets an appearance [`Signature`]:
-//!
-//! - the colours of the person's clothes, hair and face skin (Selfie Multiclass, inside the part
-//!   of the photo that belongs to that face);
-//! - the face's proportions (24 FaceMesh landmarks, eyes level, scaled by the eye distance);
-//! - a coarse colour layout of the face box (glasses, beard, make-up).
-//!
-//! Within one shoot this separates the bride (white dress) from the groom (dark suit) and the
-//! guests well; across shoots clothes change and it doesn't, which is why matching only ever
-//! suggests and the photographer confirms. An identity embedding from a face-recognition model
-//! the user installed can be attached ([`Signature::embedding`]) and then dominates the score.
-//!
 //! Ported from OneSlips' fork (own design there).
 
 use serde::{Deserialize, Serialize};
 
 use crate::people::{Face, PeopleMap};
 
-/// FaceMesh landmarks used for the face's proportions: eye corners, brows, nose, mouth, chin, jaw,
-/// forehead.
 const GEOMETRY: [usize; 24] = [33, 133, 362, 263, 70, 105, 300, 334, 168, 6, 1, 2, 98, 327, 61, 291, 0, 17, 152, 234, 454, 172, 397, 10];
 
-/// Cells of the face box's colour layout per side.
 const LAYOUT: usize = 4;
 
-/// A face's appearance (all parts optional: a profile has no landmarks, a head shot no clothes).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Signature {
-    /// Landmark positions (x, y pairs) in eye-distance units around the eyes' midpoint.
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub geometry: Vec<f32>,
-    /// Mean colour (opponent L, a, b; 0..1-ish) of the clothes, hair and face skin.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clothes: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hair: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin: Option<[f32; 3]>,
-    /// The face box's colour layout ([`LAYOUT`]² cells × a, b, relative L).
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout: Vec<f32>,
-    /// An identity embedding from an optional face-recognition model (L2-normalized).
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
-    /// SAM 2.1 image features pooled over the person (body: their part of the photo where Selfie
-    /// Multiclass sees a person; face: the face box), L2-normalized: appearance beyond colour
-    /// (cut, fabric, beard, hair style).
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,9 +38,6 @@ fn unit(v: Vec<f32>) -> Option<Vec<f32>> {
     (n.is_finite() && n > 1e-9).then(|| v.into_iter().map(|x| x / n).collect())
 }
 
-/// Pool a channel-last image embedding (`side² × dim` over the stretched photo) over
-/// `faces[index]`'s body and face: `(body, face)` features for [`Signature::body`] /
-/// [`Signature::face`]. `w × h` are the photo's pixels the faces are in.
 pub fn features(
     emb: &[f32],
     side: usize,
@@ -87,7 +65,7 @@ pub fn features(
             fac.iter_mut().zip(cell).for_each(|(a, b)| *a += b / n);
             nf += 1;
         }
-        // the body: below the face, the person's own part of the photo, a person per the map
+
         let below = v > fy1 && v < fy1 + 5.0 * (fy1 - fy0) && (u - (fx0 + fx1) / 2.0).abs() < 2.5 * (fx1 - fx0);
         let person = map.map_or(below, |m| m.at(&[1, 2, 3, 4, 5], u, v) > 0.5);
         if below && person && owner(faces, w, h, u, v) == Some(index) {
@@ -107,7 +85,6 @@ fn cosine(a: &Option<Vec<f32>>, b: &Option<Vec<f32>>) -> Option<f32> {
     }
 }
 
-/// sRGB 8-bit to a simple opponent space: lightness, red–green, yellow–blue (0..1-ish).
 fn opponent(r: f32, g: f32, b: f32) -> [f32; 3] {
     let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
     [(r + g + b) / 3.0, r - g, (r + g) / 2.0 - b]
@@ -124,8 +101,6 @@ fn pixel(rgb: &[u8], w: usize, h: usize, u: f32, v: f32) -> Option<[f32; 3]> {
     Some(opponent(f32::from(p[0]), f32::from(p[1]), f32::from(p[2])))
 }
 
-/// Which face (index into `faces`) owns normalized point `(u, v)`: the nearest by its centre, in
-/// photo proportions (the same rule People masks use).
 pub fn owner(faces: &[Face], w: usize, h: usize, u: f32, v: f32) -> Option<usize> {
     if w == 0 || h == 0 {
         return None;
@@ -159,16 +134,13 @@ fn geometry(lm: &[[f32; 2]]) -> Vec<f32> {
     for i in GEOMETRY {
         let Some(q) = p(i) else { return Vec::new() };
         let (x, y) = (q[0] - mid[0], q[1] - mid[1]);
-        // rotate so the eyes are level, scale by their distance
+
         out.push((x * c + y * s) / d);
         out.push((-x * s + y * c) / d);
     }
     out
 }
 
-/// The appearance signature of `faces[index]` in an 8-bit RGB photo `w × h` (the faces in photo
-/// pixels, as [`crate::people::FaceModel::faces`] gives them), with the photo's Selfie Multiclass
-/// map when there is one. `None` for an index out of range.
 pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u8], w: usize, h: usize) -> Option<Signature> {
     let face = faces.get(index)?;
     if w == 0 || h == 0 {
@@ -180,8 +152,8 @@ pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u
     let (cx, cy) = (cx / w as f32, cy / h as f32);
     let mut sig = Signature { geometry: face.landmarks.as_deref().map(geometry).unwrap_or_default(), ..Default::default() };
     if let Some(map) = map {
-        // weighted mean colour per class over the person's part of the photo, near the face
-        let mut acc = [[0f32; 4]; 3]; // clothes, hair, skin: sum L, a, b, weight
+
+        let mut acc = [[0f32; 4]; 3];
         let classes = [4usize, 1, 3];
         let step = 1.0 / map.side.max(1) as f32;
         let (x0, x1) = ((cx - 2.5 * fw).max(0.0), (cx + 2.5 * fw).min(1.0));
@@ -194,7 +166,7 @@ pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u
                     && let Some(px) = pixel(rgb, w, h, u, v)
                 {
                     for (k, c) in classes.iter().enumerate() {
-                        // clothes only below the face; hair and skin around it
+
                         if k == 0 && v < cy + 0.6 * fh {
                             continue;
                         }
@@ -214,13 +186,13 @@ pub fn signature(faces: &[Face], index: usize, map: Option<&PeopleMap>, rgb: &[u
             v += step;
         }
         let mean = |a: [f32; 4], min: f32| (a[3] > min).then(|| [a[0] / a[3], a[1] / a[3], a[2] / a[3]]);
-        // at least a few cells' worth, so a sliver of a sleeve doesn't count as the clothes
+
         let cells = |n: f32| n * (map.side as f32 / 256.0).powi(2);
         sig.clothes = mean(acc[0], cells(12.0));
         sig.hair = mean(acc[1], cells(4.0));
         sig.skin = mean(acc[2], cells(4.0));
     }
-    // the face box's layout: mean colour per cell, lightness relative to the face's
+
     let mut cells = vec![[0f32; 4]; LAYOUT * LAYOUT];
     let samples = 6;
     for (k, cell) in cells.iter_mut().enumerate() {
@@ -253,13 +225,8 @@ fn rms(a: &[f32], b: &[f32]) -> Option<f32> {
     (a.len() == b.len() && !a.is_empty()).then(|| (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / a.len() as f32).sqrt())
 }
 
-/// How alike two signatures are, 0..1 (1: the same look). With identity embeddings on both, their
-/// cosine similarity carries most of the weight.
 pub fn similarity(a: &Signature, b: &Signature) -> f32 {
-    // A logistic model over the cues' distances, fitted on pairs of faces from three weddings
-    // (same person or not, within one shoot): (distance, weight, mean, spread). The colours of the
-    // clothes and hair and SAM 2.1's features of the body carry it; face proportions, skin colour
-    // and the face's own features hardly told people apart there and are left out.
+
     let mut z = -0.84f32;
     let mut any = false;
     let mut add = |d: Option<f32>, w: f32, mean: f32, spread: f32| {
@@ -280,7 +247,7 @@ pub fn similarity(a: &Signature, b: &Signature) -> f32 {
     match (&a.embedding, &b.embedding) {
         (Some(x), Some(y)) if x.len() == y.len() && !x.is_empty() => {
             let cos: f32 = x.iter().zip(y).map(|(p, q)| p * q).sum();
-            // cosine 0.3..0.7 is the usual "maybe"..."same person" band of face embedders
+
             let id = ((cos - 0.25) / 0.45).clamp(0.0, 1.0);
             0.75 * id + 0.25 * look
         }
@@ -288,14 +255,12 @@ pub fn similarity(a: &Signature, b: &Signature) -> f32 {
     }
 }
 
-/// The best match for `probe` among `known` (label, signatures): `(index into known, score)`
-/// when it scores at least `threshold` and leads the runner-up label by `margin`.
 pub fn best_match(probe: &Signature, known: &[(String, Vec<Signature>)], threshold: f32, margin: f32) -> Option<(usize, f32)> {
     let mut scores: Vec<(usize, f32)> = known
         .iter()
         .enumerate()
         .filter_map(|(i, (_, sigs))| {
-            // a person's score: the mean of their two closest examples (robust to one odd photo)
+
             let mut s: Vec<f32> = sigs.iter().map(|q| similarity(probe, q)).collect();
             s.sort_by(|a, b| b.total_cmp(a));
             let top: Vec<f32> = s.into_iter().take(2).collect();
@@ -308,16 +273,12 @@ pub fn best_match(probe: &Signature, known: &[(String, Vec<Signature>)], thresho
     (first.1 >= threshold && first.1 - second >= margin).then_some(first)
 }
 
-/// Most faces [`cluster`] groups at once (its cost grows with the cube of the count).
 pub const MAX_CLUSTERED: usize = 400;
 
-/// Group signatures into clusters of the same look (average linkage, merging while the two closest
-/// clusters' mean similarity is at least `threshold`). Returns clusters of indices, largest first.
-/// At most [`MAX_CLUSTERED`] signatures are clustered (the rest are left out).
 pub fn cluster(sigs: &[Signature], threshold: f32) -> Vec<Vec<usize>> {
     let n = sigs.len().min(MAX_CLUSTERED);
     let mut clusters: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    // pairwise similarities
+
     let sim: Vec<f32> = (0..n * n)
         .map(|k| match (sigs.get(k / n), sigs.get(k % n)) {
             _ if k / n == k % n => 1.0,
@@ -366,7 +327,6 @@ mod tests {
         Face { detection: Detection { x0: x - 5.0, y0: 10.0, x1: x + 5.0, y1: 20.0, score: 1.0, keypoints: [[0.0; 2]; 6] }, landmarks: None }
     }
 
-    /// 100 × 100: left half white (dress), right half navy (suit); hair dark everywhere at the top.
     fn photo() -> (Vec<u8>, PeopleMap) {
         let (w, h) = (100usize, 100usize);
         let mut rgb = vec![0u8; w * h * 3];

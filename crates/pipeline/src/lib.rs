@@ -1,25 +1,6 @@
-//! The develop pipeline (CPU reference implementation).
-//!
-//! Input: a scene-referred, linear Rec.2020 source image (already EXIF-oriented) at any resolution
-//! (full size or a proxy), plus [`DevelopSettings`]. Output: a display-encoded sRGB image at the
-//! requested size, and its histogram.
-//!
-//! Stage order (see `docs/pipeline.md`):
-//! 1. geometry — user orientation, lens corrections (distortion, CA, vignetting), perspective, crop +
-//!    straighten, flips; one resample at output resolution; then defringe
-//! 2. scene-linear — white balance, spot removal, noise reduction, Smooth Skin ([`skin`]), then
-//!    the Tone Equalizer ([`tone_eq`]), exposure, dehaze, local tone (highlights/shadows), texture, clarity, local adjustments (masks)
-//! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
-//! 4. colour — vibrance, saturation, colour mixer, colour grading, B&W (OkLCh)
-//! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
-//!
-//! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
-//! 60 MP export look alike.
-//!
-//! Exposure is a gain, so the spatial stages run on the un-exposed image and the per-pixel stage
-//! applies it (filters on log luminance are shift-equivariant: identical result). With
-//! [`render_cached`] each stage's output is reused while its inputs are unchanged ([`StageCache`]):
-//! dragging a tone, colour or exposure slider re-runs only the per-pixel stage.
+//! CPU develop pipeline: linear Rec.2020 (EXIF-oriented) + [`DevelopSettings`] -> display sRGB + histogram.
+//! Stages: 1. geometry (lens, perspective, crop, resample, defringe) -> 2. scene-linear (WB, spots, NR, skin, tone_eq, exposure, dehaze, local tone, texture, clarity, masks) -> 3. tone map -> 4. colour (OkLCh) -> 5. display (gamut map, encode, tone curves, vignette, grain).
+//! Spatial params are relative to long edge. Exposure gain is applied per-pixel after spatial stages (shift-equivariant in log luminance) so [`render_cached`] reuses [`StageCache`] on tone/colour/exposure edits.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -85,98 +66,63 @@ use lcc_raster::{Coverage, Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
 pub use tone::ToneMap;
 
-/// A raw source's own colour model, for white balance: like Lightroom, a white balance
-/// re-evaluates the camera's colour matrices at the chosen white (camera-space white balance, DNG
-/// spec ch. 6) instead of adapting the as-shot rendering ([`local::wb_matrix_for`]).
+/// Camera-space WB model (DNG spec ch. 6); re-evaluates camera matrices at the chosen white ([`local::wb_matrix_for`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraColor {
-    /// The file's colour tags (its profile look left out: it is applied at load).
+    /// File colour tags (profile look excluded; applied at load).
     pub tags: lcc_raw::ColorData,
-    /// The white the source pixels were developed for.
     pub developed_for: lcc_color::Xy,
 }
 
-/// Which photo a source shows ([`SourceInfo::identity`]), whatever size it was decoded at.
+/// Photo identity across decode sizes ([`SourceInfo::identity`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceIdentity {
-    /// The original's file and content.
     pub key: u64,
-    /// The original's size (px, either orientation; `[0, 0]` unknown): the shape every decode of
-    /// it describes its framing on, so decodes whose sizes round differently (a 683- and a
-    /// 684-px-wide preview of one photo) share the photo's analyses.
+    /// Original size (px, either orientation; `[0, 0]` unknown) for sharing analyses across rounded preview sizes.
     pub size: [usize; 2],
 }
 
-/// Facts about the source the settings are interpreted against.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceInfo {
-    /// Lens corrections embedded in the file (DNG opcodes), relative to the EXIF-oriented source.
+    /// Embedded DNG opcodes relative to EXIF-oriented source.
     pub lens: Option<lcc_develop::EmbeddedLens>,
-    /// `lens` is the file's own correction (a DNG's opcodes, a converted camera correction), not a database profile
-    /// matched by the lens name: the decode read it from the file, so the catalog's copy can be brought up to date.
+    /// True if `lens` came from the file rather than a database profile.
     pub lens_from_file: bool,
-    /// Raw sources use absolute Kelvin white balance; rendered sources use a relative scale around
-    /// their as-shot white.
+    /// Raw uses absolute Kelvin WB; rendered uses relative scale around as-shot white.
     pub raw: bool,
     pub as_shot_temp: f64,
     pub as_shot_tint: f64,
-    /// No measured camera illuminant: WB adjustments are relative to the camera's rendered look.
+    /// No measured illuminant: WB is relative to rendered look.
     pub relative_wb: bool,
-    /// The Kelvin scale comes from matrices measured for the camera model, not from the file: before those were
-    /// used for white balance, this source was edited on the relative scale (6500 K / 0 = as shot), so settings
-    /// without a [`lcc_develop::WbScale`] are read that way ([`local::legacy_to_kelvin`]).
+    /// True if edited on relative scale before measured matrices were used ([`local::legacy_to_kelvin`]).
     pub legacy_relative_wb: bool,
-    /// The camera's colour model (raw files with a colour matrix); `None`: white balance adapts
-    /// the developed pixels (Bradford, linear Rec.2020).
+    /// `None` adapts developed pixels via Bradford in linear Rec.2020.
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
-    /// Raw sources: what a white-balanced neutral pixel at the sensor's white reads as scene-linear luminance after
-    /// the colour model (matrix, fitted look gain, baseline exposure): 1.0 when the model keeps white at 1. A base curve
-    /// divides the scene value by it, so the curve sees sensor white as 1.0 whatever gain the colour model carries
-    /// (`tone::ToneMap::film`). `None`: not known (a smart preview, which keeps the pixels but not the colour model; the engine works it out from the original when a base curve needs it), read as 1.
+    /// Scene-linear luminance of sensor white after colour model; base curves divide by it (`tone::ToneMap::film`). `None` -> 1.0.
     pub white_scale: Option<f32>,
-    /// Raw sources: the green row of the inverse of the colour model's development (look gain, matrix, white-balance
-    /// multipliers): the raw green a developed pixel stands for is `probe · pixel`. A base curve reads it to anchor its
-    /// input on the sensor's green, so a neutral meets the curve at the same input at any white balance ([`local::film_white_scale`]). `None`: not
-    /// known (as `white_scale`), the as-shot `white_scale` is used.
+    /// Green row of inverse colour model (`probe · pixel` = raw green); anchors base curve input across WB ([`local::film_white_scale`]).
     pub green_probe: Option<[f32; 3]>,
-    /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
+    /// DNG semantic segmentation mattes for AI masks.
     pub mattes: Option<Arc<masks::Mattes>>,
-    /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
-    /// photo's Profile option asks for it ([`local_tone`]).
+    /// DNG `ProfileGainTableMap` ([`local_tone`]).
     pub local_tone: Option<Arc<local_tone::LocalTone>>,
-    /// Where pixel-filter plug-ins come from; `None`: the process default
-    /// ([`plugin_filters::set_default_host`]).
+    /// `None` uses process default ([`plugin_filters::set_default_host`]).
     pub filters: Option<plugin_filters::FilterHostRef>,
-    /// Long edge (px) of the original photo, when the source handed to the renderer is a smaller
-    /// copy of it (the app's thumbnail and preview levels); `None`: the source is the original.
-    /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), and
-    /// pixel-scale plug-in filters run at that scale ([`source_stage`]), so a preview looks like
-    /// the full-size render scaled down (issue #960).
+    /// Original long edge (px) when source is a smaller preview; scales NR ([`Plan::detail_scale`]) and pixel-scale plug-ins ([`source_stage`]).
     pub native_long: Option<usize>,
-    /// The raw has no colour matrices of its own, but its camera model has matrices from measured
-    /// spectral sensitivities, so the photo's Profile option can start from them instead of the
-    /// look fitted to its JPEG (`lcc_develop::CameraColour`).
+    /// True if raw lacks file matrices but has measured spectral matrices (`lcc_develop::CameraColour`).
     pub colorimetric: bool,
-    /// A DNG whose "camera" is a linear RGB space (Photo Merge, Render to DNG; `lcc_raw::color::is_rendered_rgb`):
-    /// no camera profile applies to it.
+    /// DNG in linear RGB space (Photo Merge / Render to DNG); no camera profile applies.
     pub rendered_rgb: bool,
-    /// The source's straight alpha (0..1), EXIF-oriented and the size of the source buffer, when it
-    /// has transparency. The pixels handed to the renderer are flattened onto white in linear light
-    /// (`lcc_codecs::to_working`, issue #1212); an export that keeps transparency recovers
-    /// their colour (`lcc_codecs::unflatten`) and carries this plane through the geometry
-    /// beside the render ([`render_alpha`], issue #2976).
+    /// Straight alpha (0..1), EXIF-oriented; pixels are flattened onto white in linear light and unflattened on export ([`render_alpha`]).
     pub alpha: Option<Arc<Plane>>,
-    /// A film scanner's infrared pass ([`lcc_codecs::Decoded::infrared`]), the source's size and
-    /// orientation: dark under dust, hairs and scratches. Never rendered; Find Film Dust reads it
-    /// through the geometry ([`render_plane`]).
+    /// Film scanner IR pass ([`lcc_codecs::Decoded::infrared`]), dark under dust/scratches; read via [`render_plane`], never rendered.
     pub infrared: Option<Arc<Plane>>,
-    /// The photo's generative fill patches ([`genpatch`]), read from the library by the engine.
     pub generated: Option<genpatch::GenStore>,
-    /// Areas content-aware fill never copies from (faces): `[x0, y0, x1, y1]` normalized to the
-    /// EXIF-oriented source.
+    /// Normalized `[x0, y0, x1, y1]` (EXIF-oriented) regions content-aware fill must avoid (faces).
     pub avoid: Option<Arc<Vec<[f64; 4]>>>,
-    /// Raw sources: what was done about hot, dead and stuck pixels before demosaic (`None`: not a raw).
+    /// Pre-demosaic hot/dead/stuck pixel repair (`None` if not raw).
     pub pixels: Option<PixelRepair>,
     /// The original's identity (its file and content), the same at every size it is decoded at:
     /// per-photo analyses that take seconds (the Subject and scene models' selections,

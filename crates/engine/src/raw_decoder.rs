@@ -45,7 +45,6 @@ pub enum Decoder {
 impl Decoder {
     pub const ALL: [Decoder; 4] = [Decoder::Auto, Decoder::Lcc, Decoder::Libraw, Decoder::Dnglab];
 
-    /// The id commands and `prefs.json` use.
     pub fn id(self) -> &'static str {
         match self {
             Decoder::Auto => "auto",
@@ -78,7 +77,6 @@ pub struct Frame {
     pub data: Vec<u16>,
     /// The colour filter pattern anchored at sample (0, 0); `None` for a monochrome sensor.
     pub cfa: Option<lcc_raw::Cfa>,
-    /// Significant bits of the samples.
     pub bits: u32,
     /// Black level, anchored at the active area's top-left corner (LibRaw `black` + `cblack`).
     pub black: lcc_raw::BlackLevel,

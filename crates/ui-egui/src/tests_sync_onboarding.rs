@@ -1,7 +1,3 @@
-//! Sync onboarding on a phone (fork-owned): the camera roll's review offers to keep adding new
-//! photos and adds them in place; the Modern library's title lists the collections to show; the
-//! Sync tab's collections fit a phone's width and tell each device's unfiled photos apart.
-
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,7 +27,6 @@ fn click(h: &mut Headless, id: &str) {
     h.settle(SETTLE);
 }
 
-/// With `<PREFIX>_TEST_SHOTS=<dir>`, a picture of the screen as `<dir>/<name>.png` (to look at).
 fn shot(h: &mut Headless, name: &str) {
     let Some(dir) = lcc_brand::env_os("TEST_SHOTS") else { return };
     h.app.services.png = Some(Box::new(|img: &lcc_raster::Rgba8| {
@@ -50,9 +45,6 @@ fn phone(app: LccApp) -> Headless {
     h
 }
 
-// Scenario: the camera roll is imported from the empty library's Camera Roll; the review adds the
-// photos where they are (no Copy or Move), and offers to keep adding new ones, which turns the
-// roll's watch on
 #[test]
 fn the_camera_roll_review_adds_in_place_and_offers_the_watch() {
     let dir = lcc_testkit::TempDir::new("lcc-sync-onboarding-roll");
@@ -66,7 +58,7 @@ fn the_camera_roll_review_adds_in_place_and_offers_the_watch() {
     let a = answer.clone();
     let services = Services {
         png: None,
-        // (a folder picker: Copy and Move would be offered for any other source)
+
         pick_folder: Some(Box::new(|| None)),
         camera_roll: Some(Box::new(move || {
             let (tx, rx) = channel();
@@ -94,8 +86,6 @@ fn the_camera_roll_review_adds_in_place_and_offers_the_watch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Scenario: on a phone (Modern layout) the person taps the library's title, sees the collections
-// (one inside a set) and taps one: the grid shows it, and the list goes away
 #[test]
 fn the_modern_title_lists_the_collections_and_shows_one() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -103,7 +93,7 @@ fn the_modern_title_lists_the_collections_and_shows_one() {
     let wedding = app.session.execute("album.create", &json!({"name": "Wedding", "parent": set})).unwrap()["id"].as_u64().unwrap();
     app.ui.modern.enabled = true;
     let mut h = phone(app);
-    // (the demo opens in Develop)
+
     click(&mut h, "modern:mode:library");
     assert!(has(&h, "button:modernSources"), "the title is a button");
     click(&mut h, "button:modernSources");
@@ -117,15 +107,12 @@ fn the_modern_title_lists_the_collections_and_shows_one() {
     assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(lcc_catalog::AlbumId(wedding)));
     assert!(!has(&h, "panel:modernSources"), "choosing closes the list");
     assert!(matches!(h.app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid), "the taps stay in the Library");
-    // and back to everything
+
     click(&mut h, "button:modernSources");
     click(&mut h, "button:modernSource-all");
     assert_eq!(h.app.session.source, lcc_engine::LibrarySource::All);
 }
 
-// Scenario: two devices sync the whole catalog, with a few Immich albums; on a phone-wide Settings
-// ▸ Sync every collection's choice stays on screen, the two devices' unfiled rows read apart, and
-// the Immich albums fold under one line
 #[test]
 fn the_sync_collections_fit_a_phone_and_read_apart() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -160,7 +147,7 @@ fn the_sync_collections_fit_a_phone_and_read_apart() {
     let names: Vec<String> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("text:syncCollection-unfiled")).map(|(w, _)| w.clone()).collect();
     assert_eq!(names.len(), 2, "both devices' unfiled rows: {names:?}");
     assert_eq!(crate::panels::peer_sync::unfiled_name("Fold7"), crate::i18n::tr_format!("Not in a collection on {device}", device = "Fold7"));
-    // the albums are folded until asked for
+
     crate::settings_screen::reveal(&mut h, "text:syncImmichGroup");
     assert!(has(&h, "text:syncImmichGroup"));
     assert!(!has(&h, "combo:syncPick-immich:u:1"), "the albums start folded");

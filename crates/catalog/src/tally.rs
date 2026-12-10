@@ -1,10 +1,5 @@
-//! How many photos each album shows, kept up to date from what the latest ops touched.
-//!
-//! A smart album's count asks every photo whether its rules hold. Asked again after every edit, that is a pass over
-//! the library for each smart album each time a keyword is given. [`AlbumTally`] remembers which photos each smart
-//! album holds, and after a small edit asks only the photos the edit touched ([`Catalog::touched_since`]). An op
-//! that changes more than photos of its own (an album's rules or photos, a stack) has to be counted whole again
-//! ([`AlbumTally::of`]): the caller decides where (the app does it off the UI thread).
+//! Incremental smart-album & filter membership counts (`AlbumTally`, `FilterTally`).
+//! Tracks touched photos up to `MAX_FOLLOWED`; larger/structural edits fall back to full recount.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,18 +7,13 @@ use crate::query::Filter;
 use crate::rules::{AlbumPass, MAX_ALBUM_DEPTH};
 use crate::{Album, AlbumId, Aspects, Catalog, PhotoId};
 
-/// The most photos an edit may touch for the counts to follow it photo by photo.
 const MAX_FOLLOWED: usize = 256;
-/// Bits are kept while they cost no more than this many words a photo held, and these to start with. Past that
-/// (photo ids far apart: a library whose ids don't count up from 1) a set is kept instead, so what an album
-/// remembers is always in proportion to the photos it holds, never to the largest id in the library.
+/// Bitset threshold: switch to `HashSet` when `words > len * WORDS_A_MEMBER + WORDS_TO_START`.
 const WORDS_A_MEMBER: usize = 4;
 const WORDS_TO_START: usize = 1024;
 
-/// The photos a smart album holds.
 #[derive(Clone, Debug)]
 pub(crate) enum Members {
-    /// One bit a photo id, and how many are set.
     Bits {
         words: Vec<u64>,
         len: usize,
@@ -36,9 +26,6 @@ impl Members {
         Members::Bits { words: Vec::new(), len: 0 }
     }
 
-    /// The photos `ids` (in any order, each once), as bits when the largest id is in proportion to how many there
-    /// are, as a set when not. Setting them one by one in a list's order (a sort order is not an id order) would
-    /// start with a far-off id and turn into a set at once.
     fn of_ids(ids: &[PhotoId]) -> Members {
         let Some(top) = ids.iter().map(|id| id.0).max() else { return Members::none() };
         match usize::try_from(top / 64 + 1) {
@@ -76,7 +63,6 @@ impl Members {
         }
     }
 
-    /// Put `id` in or take it out.
     fn set(&mut self, id: PhotoId, held: bool) {
         if let Members::Bits { words, len } = self {
             let bit = 1u64 << (id.0 % 64);
@@ -97,9 +83,7 @@ impl Members {
                     }
                     return;
                 }
-                // (past the end: not held, so there is nothing to take out)
                 _ if !held => return,
-                // room for it, as long as the bits stay in proportion to the photos held
                 Ok(at) if at < len.saturating_mul(WORDS_A_MEMBER).saturating_add(WORDS_TO_START) => {
                     words.resize(at + 1, 0);
                     if let Some(word) = words.get_mut(at) {
@@ -108,7 +92,6 @@ impl Members {
                     }
                     return;
                 }
-                // ids too far apart for bits: a set from here on
                 _ => {
                     let ids = words
                         .iter()
@@ -128,27 +111,18 @@ impl Members {
     }
 }
 
-/// [`Catalog::album_count`] of every album that is not a collection set, as of one revision of the catalog. (A set's
-/// count works its smart collections out again and goes stale when one of them changes without an op on the set:
-/// the sidebar shows none, so none is kept; ask [`Catalog::album_count`].)
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
     /// The plug-in number fields' setting the counts were made under ([`crate::rules::numeric_fields_generation`]).
     generation: u64,
     counts: HashMap<AlbumId, usize>,
-    /// The smart albums' photos.
     members: HashMap<AlbumId, Members>,
 }
 
 impl AlbumTally {
-    /// Counted from every photo.
-    ///
-    /// A smart album that tests another (`album is #14`) reads that album's photos, counted once for the whole
-    /// pass, instead of working its rules out again for every photo: albums are counted shortest chain first.
-    /// The photos are kept only until this function returns, so they can't be older than the catalog counted.
-    /// An album whose rules lead into a loop, or through a chain too deep to be sure of, is counted by its rules
-    /// as before: the pass ends before the first of them (they sort last), so nothing they evaluate reads it.
+    /// Count all albums; smart albums are evaluated shortest dependency chain first via `AlbumPass`
+    /// (cyclic or > `MAX_ALBUM_DEPTH` chains fall back to direct evaluation).
     pub fn of(cat: &Catalog) -> AlbumTally {
         let heights = chain_heights(cat);
         let height_of = |id: AlbumId| heights.get(&id).copied().flatten().filter(|h| *h <= MAX_ALBUM_DEPTH);
@@ -187,23 +161,15 @@ impl AlbumTally {
         AlbumTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), counts, members }
     }
 
-    /// The count of each album.
     pub fn counts(&self) -> &HashMap<AlbumId, usize> {
         &self.counts
     }
 
-    /// The catalog's revision the counts are of.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Bring the counts up to `cat` as it is now from the photos the ops since touched. `true` when that was done (or
-    /// nothing had changed); `false` when it can't be, and every photo has to be asked again ([`AlbumTally::of`]):
-    /// the counts are then left as they were.
-    ///
-    /// `cat` has to be the catalog the counts were made of, further along. Another catalog is told apart only by
-    /// its revisions: a library that is loaded takes a range of its own (and then nothing is followed), but two
-    /// catalogs both counting from 0 look like one.
+    /// Incremental update for `cat` if <= `MAX_FOLLOWED` photos changed; returns `false` if full `of()` needed.
     pub fn update(&mut self, cat: &Catalog) -> bool {
         // (rules on a plug-in field are read another way once the engine says it holds numbers, with no op: not followed)
         if self.generation != crate::rules::numeric_fields_generation() {
@@ -221,9 +187,6 @@ impl AlbumTally {
         }
     }
 
-    /// The counts after ops that touched only `touched`: each smart album asks those photos again; an album of
-    /// chosen photos counts again only when a photo came, went or was deleted (who is in it did not change: that
-    /// is an op on the album, and not followed).
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
             let holds = cat.album_test(*album);
@@ -241,11 +204,7 @@ impl AlbumTally {
     }
 }
 
-/// How many photos match one [`Filter`], as of one revision of the catalog, kept up to date the way [`AlbumTally`] keeps
-/// an album's count: after a small edit only the photos the edit touched are asked the filter again. The filter has to
-/// be one whose answer for a photo depends on that photo alone (and on albums and rules that only an op on the
-/// album changes, which is not followed): not one that reaches over the library (Recently Added's cut-off) or the
-/// clock ("in the last…" rules).
+/// Incremental count for a single `Filter` (must depend only on per-photo state, not library-wide cutoffs or clock).
 #[derive(Clone, Debug)]
 pub struct FilterTally {
     revision: u64,
@@ -255,7 +214,6 @@ pub struct FilterTally {
 }
 
 impl FilterTally {
-    /// Counted from every photo.
     pub fn of(cat: &Catalog, filter: &Filter) -> FilterTally {
         let prepared = filter.prepare(cat);
         let mut members = Members::none();
@@ -265,31 +223,23 @@ impl FilterTally {
         FilterTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), members }
     }
 
-    /// What a pass that already listed the photos matching the filter at `revision` knows: those photos, not asked
-    /// again. `matching` has to be every photo `filter` matches at that revision, each once, and no other, in any order.
     pub fn from_matching(revision: u64, matching: &[PhotoId]) -> FilterTally {
         FilterTally { revision, generation: crate::rules::numeric_fields_generation(), members: Members::of_ids(matching) }
     }
 
-    /// How many photos match.
     pub fn len(&self) -> usize {
         self.members.len()
     }
 
-    /// Whether no photo matches.
     pub fn is_empty(&self) -> bool {
         self.members.len() == 0
     }
 
-    /// The catalog's revision the count is of.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Bring the count up to `cat` as it is now, for the same `filter`. `true` when that was done from the photos the
-    /// ops since touched (or nothing had changed), `false` when it could not be: the edit touched more than
-    /// [`MAX_FOLLOWED`] photos or more than photos, or is not remembered. The count is then untouched and to be made
-    /// again with [`FilterTally::of`]. `cat` has to be the catalog counted, further along (see [`AlbumTally::update`]).
+    /// Incremental update for `cat` if <= `MAX_FOLLOWED` photos changed; returns `false` if full `of()` needed.
     pub fn update(&mut self, cat: &Catalog, filter: &Filter) -> bool {
         if self.generation != crate::rules::numeric_fields_generation() {
             return false;
@@ -307,8 +257,7 @@ impl FilterTally {
     }
 }
 
-/// For each smart album, the most smart albums in a chain its rules lead through (itself included), or `None`
-/// when a loop is reachable from it (its answer may then depend on which albums are being evaluated around it).
+/// Max smart-album dependency chain length, or `None` if cyclic.
 fn chain_heights(cat: &Catalog) -> HashMap<AlbumId, Option<usize>> {
     struct Frame {
         id: AlbumId,

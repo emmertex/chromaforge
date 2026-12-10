@@ -1,11 +1,3 @@
-//! Library's and Develop's Classic left columns (fork-owned). Library draws Navigator, Catalog,
-//! Folders, Collections and Publish Services; Develop draws Classic's Develop column — Navigator,
-//! Presets, Versions (Classic's Snapshots), History and Collections — with upstream's My Photos
-//! sidebar offered there as a panel of its own (hidden by default, so a pull from upstream stays
-//! mechanical), and it pins the Navigator above the scroll area, where Lightroom Classic keeps it.
-//! Kept out of the shared `left.rs` (U.5): `left::show` hands the module's side to
-//! [`show`], and the sidebar layout calls [`catalog_section`]. A child module of `left`, so it
-//! uses that file's private helpers without widening them.
 
 use egui::{Rect, pos2, vec2};
 use lcc_catalog::AlbumId;
@@ -17,12 +9,7 @@ use crate::icons::Icon;
 use crate::module::PanelId;
 use crate::widgets::icon_button;
 
-/// A module's Classic left column: the panels of `side` in the user's order, each under its
-/// collapsible header, in a scroll area as wide as its widest row.
 pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
-    // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
-    // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
-    // …and the column scrolls to its row (cleared once the panels are drawn)
     if side.contains(&PanelId::Folders)
         && let Some(path) = app.ui.reveal_folder.take()
     {
@@ -34,14 +21,9 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     }
     let counts = app.caches.counts(&app.session.catalog);
     let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
-    // The Navigator stays at the top of the column and the panels below it scroll under it, as in
-    // Lightroom Classic (issue #76): the loupe's level and the way back to it are always in reach,
-    // wherever the column was left scrolled. It is not a panel of the scroll: `columns` skips it.
     if !app.ui.hidden_panels.contains(&PanelId::Navigator) {
         pinned_navigator(app, ui);
     }
-    // Lightroom Classic's two buttons under the column (issue #118): Import… / Export… in
-    // Library, Copy… / Paste in Develop. Outside the scroll area, so they never scroll away.
     let full = ui.available_rect_before_wrap();
     let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - BOTTOM_BAR_H), full.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| bottom_bar(app, ui, bar));
@@ -49,10 +31,8 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| scrolled_columns(app, ui, side, total, picks, deleted));
 }
 
-/// Height of the Import… / Export… (Copy… / Paste) bar at the foot of the left column.
 const BOTTOM_BAR_H: f32 = 46.0;
 
-/// The buttons of the bar at the foot of the left column, by module: (widget id, label, command).
 pub(crate) fn bottom_bar_buttons(module: crate::module::ModuleId) -> [(&'static str, &'static str, &'static str); 2] {
     match module {
         crate::module::ModuleId::Develop => [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")],
@@ -60,7 +40,6 @@ pub(crate) fn bottom_bar_buttons(module: crate::module::ModuleId) -> [(&'static 
     }
 }
 
-/// Lightroom Classic's bar under the left column: two buttons sharing its width.
 fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -98,33 +77,26 @@ fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     }
 }
 
-/// The column's panels under the pinned Navigator, in their scroll area.
 fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total: usize, picks: usize, deleted: usize) {
     egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
         super::drag_auto_scroll(app, ui);
-        // rows are as wide as the widest one needs (last frame), at least the panel
         let wide = viewport.width().max(super::content_width(ui.ctx()));
         ui.set_min_width(wide);
         ui.set_max_width(wide);
         ui.data_mut(|d| {
             d.insert_temp(egui::Id::new("left-content-width-next"), 0.0f32);
             d.insert_temp(egui::Id::new("left-deepest-indent-next"), 0.0f32);
-            // where the visible part of the content ends (screen x), for what stays at the edge
             d.insert_temp(egui::Id::new("left-visible-right"), ui.cursor().left() + viewport.max.x);
-            // where it starts (screen y): what a section pinned at the top is measured against
             d.insert_temp(egui::Id::new("left-view-top"), ui.cursor().top() + viewport.min.y);
         });
         columns(app, ui, viewport, side, total, picks, deleted);
         ui.data_mut(|d| d.remove::<String>(egui::Id::new(super::SCROLL_TO_ROW)));
         crate::widgets::follow_focus(ui);
-        // what the rows asked for becomes next frame's width
         let next = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-content-width-next"))).unwrap_or(0.0);
         if (next - super::content_width(ui.ctx())).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(egui::Id::new("left-content-width"), next));
             ui.ctx().request_repaint();
         }
-        // …and the deepest row drawn (or passed over out of sight) sets next frame's indent step,
-        // so a deep library path narrows the nesting before it cuts the names
         let deepest = ui.data(|d| d.get_temp::<f32>(egui::Id::new("left-deepest-indent-next"))).unwrap_or(0.0);
         let step = narrowed_step(viewport.width(), deepest, next, super::indent_step(ui.ctx()));
         if step != super::indent_step(ui.ctx()) {
@@ -134,11 +106,6 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
     });
 }
 
-/// The indent step for next frame: [`super::step_for`]'s, narrowed by a band at a time while the
-/// widest row (`content`, drawn at step `current`) would still not fit the panel `panel_w` wide —
-/// the Classic column's rows carry longer names than `step_for` leaves room for. A wider step is
-/// taken only when the content would fit at it (as if every level of the deepest row widened), so
-/// the step settles instead of flipping between two bands.
 fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32) -> f32 {
     let levels = deepest / super::INDENT_STEP;
     let mut step = super::step_for(panel_w, deepest);
@@ -151,24 +118,15 @@ fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32) -> f32 
     step.max(super::MIN_INDENT_STEP)
 }
 
-/// The Navigator, pinned at the top of the column above the scroll area; the panels below scroll
-/// under it, so the loupe's level (and the way back to the photo) never leaves the panel. Drawn at
-/// the panel's width — it does not travel sideways with the rows below — and its own header folds
-/// it, so a folded Navigator is just its header row.
 fn pinned_navigator(app: &mut LccApp, ui: &mut egui::Ui) {
     let (w, avail) = (ui.available_width(), ui.available_height());
     ui.data_mut(|d| d.insert_temp(egui::Id::new("left-visible-right"), ui.cursor().left() + w));
-    // the navigator's own height is what comes back, so the scroll area starts under it
     ui.allocate_ui_with_layout(vec2(w, avail), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         crate::panels::navigator::show(app, ui);
     });
 }
 
-/// The panels of one side, in the user's order: Library's Classic column (Catalog, Folders,
-/// Collections, Publish Services) or Develop's (Presets, Versions, History, Collections, and My
-/// Photos when it is shown). The Navigator is not among them: [`pinned_navigator`] draws it above
-/// the scroll area, where it stays.
 fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId], total: usize, picks: usize, deleted: usize) {
     for p in crate::panels::classic::ordered(app, side) {
         match p {
@@ -187,8 +145,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                     folders_body(app, ui);
                 }
             }
-            // the fork's own: folders on disk shown in place, not in the catalog (Lightroom Classic has no such panel,
-            // so it comes last, under its own header)
             PanelId::Local => {
                 if crate::panels::classic::header(app, ui, p, side).1 {
                     super::local_body(app, ui);
@@ -196,7 +152,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
             }
             PanelId::Collections => {
                 let (r, open) = crate::panels::classic::header(app, ui, p, side);
-                // left of the header's disclosure triangle
                 let mut vp = viewport;
                 vp.max.x -= 26.0;
                 collections_plus(app, ui, Rect::from_min_max(r.min, pos2(r.right() - 26.0, r.bottom())), vp);
@@ -206,11 +161,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                     crate::panels::collections::footer(app, ui);
                 }
             }
-            // Develop's own panels: the presets, the photo's versions and its history.
-            // The presets are given a share of the column, as Lightroom's Presets panel has: left
-            // to itself it takes all of it, and the panels below would be pushed out of sight. Its
-            // own Classic header folds it (issue #75): folded it takes only that header, and the
-            // panels below get the room back. This is the one place the presets are drawn.
             PanelId::Presets => {
                 let avail = ui.available_height();
                 let open = crate::panels::classic::is_open_with_key(app, crate::panels::presets::IN_COLUMN_KEY);
@@ -238,11 +188,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                     ui.add_space(6.0);
                 }
             }
-            // upstream's My Photos sidebar (hidden until it is asked for): the whole column as
-            // upstream draws it — its title row (the open library's name, the sections' menu) and
-            // its own pinned headers — as one panel of this column. Self-headered, like the
-            // Navigator: it is folded and moved by its own list rather than by a Classic header,
-            // and another panel's menu (or `panel.show`) hides it.
             PanelId::Sources => {
                 super::my_photos_title(app, ui);
                 super::my_photos(app, ui, ui.clip_rect().top());
@@ -255,11 +200,9 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
     ui.add_space(10.0);
 }
 
-/// The Versions or History rows of the photo being edited; with no photo, a line saying so (`label:noPhoto:{panel}`).
 fn versions_or_history(app: &mut LccApp, ui: &mut egui::Ui, panel: &str, rows: fn(&mut LccApp, &mut egui::Ui, lcc_catalog::PhotoId)) {
     match app.session.active() {
         Some(id) => rows(app, ui, id),
-        // in the rows' own margins, not against the column's edge (issue #1385)
         None => crate::panels::right::padded(ui, |ui| {
             let t = crate::theme::Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr("No photo selected")).color(t.text_dim));
@@ -268,8 +211,6 @@ fn versions_or_history(app: &mut LccApp, ui: &mut egui::Ui, panel: &str, rows: f
     }
 }
 
-/// All Photographs (Lightroom Classic's name), Quick Collection, Previous Import, Recently Added,
-/// Picks, Missing (and, in the Classic Catalog panel, Recently Deleted).
 pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize, picks: usize, deleted: usize, with_deleted: bool) {
     let src = app.session.source;
     let quick = app.session.catalog.quick_collection().map(|q| app.session.catalog.album_count(q)).unwrap_or(0);
@@ -285,8 +226,6 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
             let _ = app.run("library.source", json!({"kind": id}));
         }
     }
-    // photos whose files can't be found (checked every few seconds, not every frame)
-    // the last export's photos (once something was exported, like Lightroom's set)
     if (!app.session.previous_export.is_empty() || src == LibrarySource::PreviousExport)
         && super::row(app, ui, "previousExport", Icon::Clock, "Previous Export", None, src == LibrarySource::PreviousExport, 0.0).clicked()
     {
@@ -318,13 +257,10 @@ fn recently_deleted_row(app: &mut LccApp, ui: &mut egui::Ui, deleted: usize) {
     });
 }
 
-/// By Date: year → month → day rows.
 fn dates_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    // By date
     let (_, dates_open) = super::sidebar_section_header(app, ui, "byDate", "By Date");
     let groups = if dates_open { app.caches.date_groups(&app.session.catalog) } else { Default::default() };
     for g in groups.iter() {
-        // year → month → day; a click filters by that prefix, the triangle opens a level
         if super::date_row(app, ui, &g.year, &crate::i18n::date_group_label(&g.year, true), g.count, 0.0) {
             for (m, n) in &g.months {
                 let label = crate::i18n::date_group_label(m, true);
@@ -339,9 +275,7 @@ fn dates_section(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The + menu at the right end of an albums / collections header.
 fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rect) {
-    // the + stays at the visible edge when the sidebar is scrolled sideways
     let plus_right = (ar.left() + viewport.max.x).min(ar.right());
     let mut hdr = ui.new_child(
         egui::UiBuilder::new()
@@ -369,7 +303,6 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
             app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
         }
         crate::panels::collections::import_item(app, ui, None);
-        // only once the albums were put in an order by hand
         if app.session.catalog.album_children_are_ordered(None) {
             ui.separator();
             if ui.button(crate::i18n::tr("Sort Collections A–Z")).on_hover_text(crate::i18n::tr("Go back to listing them by name")).clicked() {
@@ -379,9 +312,7 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
     });
 }
 
-/// The album tree (opening the folders down to an album just made).
 fn albums_body(app: &mut LccApp, ui: &mut egui::Ui) {
-    // the album just made: the folders down to it open, once (also when the section is shut)
     let reveal = app.ui.reveal_album.take();
     {
         let kids: super::AlbumKids =
@@ -397,10 +328,6 @@ fn albums_body(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The Classic Folders panel, as Lightroom Classic lays it out: a bar per disk the library's photos are on, with
-/// that disk's folders below it (a click on the bar folds them; it doesn't choose the disk, as in Lightroom). Folders
-/// not on a disk of their own are listed as they are. Only the folders the library's photos were
-/// imported from are listed, with their subfolders — no empty folders off the disk.
 fn folders_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let tree = app.caches.folder_tree(&app.session.catalog);
     super::reveal_chosen(app, ui, &tree);
@@ -423,7 +350,6 @@ fn folders_body(app: &mut LccApp, ui: &mut egui::Ui) {
             continue;
         }
         if n.own > 0 && n.selectable {
-            // photos right at the disk's top: the disk is a folder of its own too, holding them and the rest
             super::folder_rows(app, ui, std::slice::from_ref(n), 0.0);
         } else {
             super::folder_rows(app, ui, &n.children, 0.0);

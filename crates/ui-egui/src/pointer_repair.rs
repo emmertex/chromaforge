@@ -1,41 +1,18 @@
-//! Restores mouse-button releases that egui-winit drops.
+//! Restores mouse-button releases dropped by egui-winit after `PointerGone`.
 //!
-//! egui-winit forwards a button event only while it knows where the pointer is, and it forgets
-//! that when the cursor leaves the window (`CursorLeft` → `PointerGone`). A release that comes
-//! after the cursor left, with no move in between, is dropped. Ending a slider drag just past the
-//! window's edge is enough. egui then believes the button is still down: the slider stays
-//! captured, follows the cursor when it comes back, and takes every later press, so clicks on the
-//! photo stop working.
-//!
-//! [`PointerRepair::repair`] runs over each frame's raw events before egui sees them and puts the
-//! release back:
-//! - **Back inside:** a pointer that left during a press and comes back inside the window without
-//!   having moved outside was released out there (while the button is held the window keeps
-//!   receiving moves outside it), so it is released where it left.
-//! - **Press while down:** a press of a button egui still believes is down gets its missing
-//!   release first.
-//!
-//! A touch the system takes away is different: Android cancels it (`ACTION_CANCEL`, e.g. when
-//! gesture navigation recognises its Back swipe from a screen edge, or the notification shade is
-//! pulled), and egui-winit turns that into `Touch { phase: Cancel }` and `PointerGone`, with no
-//! release. That is not a pointer leaving the window: [`PointerRepair::repair`] forgets the press
-//! (a release made up at the next touch would be a click there: it would land on whatever is under
-//! the edge then, such as a photo in the grid Back went to, and open it), and [`TouchCancel`],
-//! run on the events egui is about to get, ends it at once with a release that is no click.
+//! `PointerRepair::repair` synthesizes a release at `left_at` when the pointer re-enters
+//! without an outside move, or before a new press while still marked down.
+//! Android `TouchPhase::Cancel` clears state instead (synthesizing at next touch would click);
+//! `TouchCancel` ends cancelled touches immediately via a `DETOUR` move so egui 0.36 does not
+//! treat the release as a click.
 
-/// The pointer buttons egui knows (`egui::PointerButton` as an index).
 const BUTTONS: usize = egui::NUM_POINTER_BUTTONS;
 
-/// What [`PointerRepair::repair`] remembers between frames.
 #[derive(Debug, Default)]
 pub struct PointerRepair {
-    /// Buttons down as far as egui knows (pressed, no release seen).
     down: [bool; BUTTONS],
-    /// Where the pointer was last seen.
     last: Option<egui::Pos2>,
-    /// Where the pointer left the window while a button was down (`PointerGone`).
     left_at: Option<egui::Pos2>,
-    /// The window's area in points (the last one the integration announced).
     screen: Option<egui::Rect>,
 }
 
@@ -62,7 +39,6 @@ fn button(i: usize) -> Option<egui::PointerButton> {
 }
 
 impl PointerRepair {
-    /// Puts back the releases egui-winit dropped in `raw` (see the module docs).
     pub fn repair(&mut self, raw: &mut egui::RawInput) {
         if let Some(r) = raw.screen_rect {
             self.screen = Some(r);
@@ -105,8 +81,7 @@ impl PointerRepair {
                     self.last = Some(pos);
                     out.push(e);
                 }
-                // the system took the touch away (see the module docs): its press ends there, by
-                // `TouchCancel`'s release, not later where the next touch comes
+                // System cancelled touch: ended by `TouchCancel`, not at next touch.
                 e @ egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
                     self.down = [false; BUTTONS];
                     self.left_at = None;
@@ -130,28 +105,20 @@ impl PointerRepair {
     }
 }
 
-/// Ends a press whose touch the system cancelled (see the module docs), on the events egui is
-/// about to get (after the Modern layout's touch scroller, which holds presses back: only a press
-/// egui got needs ending).
+/// Ends a cancelled touch's press after the touch scroller, before egui.
 ///
-/// egui 0.36 has no release that is not a click: a release is a click unless the pointer moved
-/// more than `max_click_dist` from the press, or the press was held longer than
-/// `max_click_duration`. So the release follows a move far off and back again, in the same frame:
-/// egui reads it as a press that moved too far to be a click, while every widget sees the pointer
-/// where it was (egui takes a frame's last position; a drag ends where it was, without a jump).
+/// Detours `DETOUR` points and back in one frame so egui 0.36 sees `> max_click_dist` (no click)
+/// while widgets see the final position.
 #[derive(Debug, Default)]
 pub struct TouchCancel {
-    /// The primary button is down as far as egui knows.
     down: bool,
-    /// Where egui last saw the pointer.
     last: Option<egui::Pos2>,
 }
 
-/// How far off the release's detour goes (points): beyond any click distance.
+/// Detour distance in points (> `max_click_dist`).
 const DETOUR: f32 = 10_000.0;
 
 impl TouchCancel {
-    /// Puts the release of a cancelled touch's press into `raw` (see the type's docs).
     pub fn end(&mut self, raw: &mut egui::RawInput) {
         if !raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::Touch { .. })) {
             return;

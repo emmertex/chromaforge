@@ -1,7 +1,3 @@
-//! Headless tests of the editable keymap (Help ▸ Keyboard Shortcuts): a changed shortcut fires
-//! its command and not the old one's, the editor records a key press without running it, Esc
-//! cancels recording without closing the dialog, and the keymap survives a save/load of `ui.json`.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -16,7 +12,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn demo() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut session = lcc_engine::Session::with_demo();
-    // newest first, the newest photo open: written around it
+
     session.execute("library.sort", &json!({"ascending": false})).unwrap();
     session.selection = lcc_engine::Selection::single(session.visible_cloned()[0]);
     let app = LccApp::new(session, services);
@@ -46,15 +42,15 @@ fn rebound_shortcut_fires_and_the_old_key_does_not() {
     let mut h = demo();
     let r = h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "Shift+K"})).unwrap();
     assert_eq!(r["shortcut"], "Shift+K", "{r}");
-    // the old key (N) no longer opens Survey…
+
     key(&mut h, "N", false);
     assert_eq!(h.app.ui.view, ViewMode::Detail);
-    // …the new one does, and menus show it
+
     key(&mut h, "K", true);
     assert_eq!(h.app.ui.view, ViewMode::Survey);
     let entry = crate::menus::menu_entries(&h.app).into_iter().find(|e| e.id == "view.survey").unwrap();
     assert_eq!(entry.shortcut.as_deref(), Some("Shift+K"));
-    // the keymap is saved with the UI state
+
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap();
     assert_eq!(back.settings.keymap.get("view.survey").map(String::as_str), Some("Shift+K"));
@@ -67,12 +63,12 @@ fn the_editor_records_a_key_and_esc_cancels_without_closing() {
     h.app.run("app.shortcuts", json!({})).unwrap();
     h.step();
     h.step();
-    // the list is longer than the dialog: narrow it so the row is on screen
+
     click(&mut h, "field:shortcutsSearch");
     assert_eq!(h.request("ui.text", json!({"text": "compare"}), T)["ok"], true);
     h.step();
     h.step();
-    // record Shift+J for Compare: the key press is taken, not run
+
     click(&mut h, "button:shortcut-view.compare");
     assert_eq!(h.app.recording_shortcut.as_deref(), Some("view.compare"));
     key(&mut h, "J", true);
@@ -80,18 +76,18 @@ fn the_editor_records_a_key_and_esc_cancels_without_closing() {
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.compare"), Some("Shift+J"));
     assert_eq!(h.app.ui.view, ViewMode::Detail);
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Shortcuts)));
-    // Esc while recording cancels; the dialog stays open and nothing changes
+
     click(&mut h, "button:shortcut-view.compare");
     key(&mut h, "Escape", false);
     assert_eq!(h.app.recording_shortcut, None);
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Shortcuts)));
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.compare"), Some("Shift+J"));
-    // the next Esc closes it; the new key works
+
     key(&mut h, "Escape", false);
     assert!(h.app.ui.dialog.is_none());
     key(&mut h, "J", true);
     assert_eq!(h.app.ui.view, ViewMode::Compare);
-    // Reset All restores the declared keys
+
     h.app.run("app.resetShortcuts", json!({})).unwrap();
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.compare"), Some("Shift+C"));
 }
@@ -100,7 +96,7 @@ fn the_editor_records_a_key_and_esc_cancels_without_closing() {
 fn a_key_given_to_a_command_overrides_a_fixed_key() {
     let mut h = demo();
     let before = h.app.session.active().and_then(|id| h.app.session.catalog.photo(id)).map(|p| p.rating);
-    // 3 (rate ★★★) now opens Survey instead
+
     h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "3"})).unwrap();
     key(&mut h, "3", false);
     assert_eq!(h.app.ui.view, ViewMode::Survey);
@@ -108,7 +104,6 @@ fn a_key_given_to_a_command_overrides_a_fixed_key() {
     assert_eq!(before, after, "the rating key must not fire too");
 }
 
-/// A declared key that yields to another command's saved key can be taken back with ↺.
 #[test]
 fn restore_takes_back_a_declared_key_another_command_holds() {
     use crate::shortcuts::shortcut_of;
@@ -129,7 +124,6 @@ fn restore_takes_back_a_declared_key_another_command_holds() {
     assert!(h.app.ui.settings.keymap.is_empty(), "{:?}", h.app.ui.settings.keymap);
 }
 
-/// Open the editor, filtered to `search`, and start recording for `id`.
 fn record(h: &mut Headless, search: &str, id: &str) {
     if h.app.ui.dialog.is_none() {
         h.app.run("app.shortcuts", json!({})).unwrap();
@@ -144,8 +138,6 @@ fn record(h: &mut Headless, search: &str, id: &str) {
     assert_eq!(h.app.recording_shortcut.as_deref(), Some(id));
 }
 
-/// Pressing ⌘ (a key event of its own) before S used to record `Cmd+SuperLeft`, so no ⌘ shortcut
-/// could be set; ⌘C/⌘X/⌘V arrive as copy/cut/paste events, not keys, and were ignored.
 #[test]
 fn modifiers_wait_for_their_key_and_clipboard_keys_record() {
     let mut h = demo();
@@ -161,7 +153,7 @@ fn modifiers_wait_for_their_key_and_clipboard_keys_record() {
     h.step();
     assert_eq!(h.app.recording_shortcut, None);
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.survey"), Some("Cmd+Shift+K"));
-    // ⌘⌥C: the windowing layer sends a Copy event with the modifiers held
+
     record(&mut h, "survey", "view.survey");
     let m = egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND };
     h.app.synthetic.push(egui::Event::Key { key: egui::Key::AltLeft, physical_key: None, pressed: true, repeat: false, modifiers: m });
@@ -169,14 +161,10 @@ fn modifiers_wait_for_their_key_and_clipboard_keys_record() {
     h.step();
     h.step();
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.survey"), Some("Cmd+Alt+C"));
-    // a saved modifier-only shortcut (from the bug) means no shortcut
+
     assert_eq!(crate::shortcuts::parse("Cmd+SuperLeft"), None);
 }
 
-// ----------------------------------------------------------------------------------- Classic set (P1.3)
-
-/// In the Classic set no two commands share a key (except the declared contextual partners), and
-/// every Classic entry names a bindable command and parses.
 #[test]
 fn classic_keys_parse_and_do_not_conflict() {
     use crate::shortcuts::{CLASSIC, CONTEXTUAL, KeymapSet, bindable, default_in, find_bindable, parse};
@@ -221,21 +209,21 @@ fn no_two_commands_share_a_key_in_either_set() {
 fn classic_keys_switch_modules_views_and_panels() {
     let mut h = demo();
     assert_eq!(h.app.ui.settings.keymap_set, crate::shortcuts::KeymapSet::Classic, "Classic is the default");
-    // G grid, E loupe (Library), D Develop
+
     key(&mut h, "G", false);
     assert!(matches!(h.app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid));
     key(&mut h, "E", false);
     assert_eq!((h.app.ui.view, h.app.ui.module), (ViewMode::Detail, crate::module::ModuleId::Library));
     key(&mut h, "D", false);
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
-    // R crop, Q remove, ⇧W masking
+
     key(&mut h, "R", false);
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop);
     key(&mut h, "Q", false);
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Remove);
     key(&mut h, "W", true);
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Masking);
-    // ⌘⌥1…7 and ⌘⌥↑
+
     let r = h.request("ui.key", json!({"key": "3", "cmd": true, "alt": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -245,7 +233,7 @@ fn classic_keys_switch_modules_views_and_panels() {
     h.step();
     h.step();
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
-    // Tab hides both side panels, F5 the module bar, T the toolbar, L lights out
+
     key(&mut h, "Tab", false);
     assert!(!h.app.ui.left_panel && !h.app.ui.right_edge);
     key(&mut h, "F5", false);
@@ -256,7 +244,7 @@ fn classic_keys_switch_modules_views_and_panels() {
     assert_eq!(h.app.ui.lights_out, crate::module::LightsOut::Dim);
     key(&mut h, "Tab", true);
     assert!(h.app.ui.left_panel && h.app.ui.right_edge && h.app.ui.module_bar, "⇧Tab shows all");
-    // G: the Library grid; [ / ] rate there, ` toggles the flag
+
     key(&mut h, "G", false);
     let id = h.app.session.active().unwrap();
     h.app.run("photo.rate", json!({"rating": 2})).unwrap();
@@ -269,7 +257,7 @@ fn classic_keys_switch_modules_views_and_panels() {
     assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lcc_catalog::Flag::Pick);
     key(&mut h, "C", false);
     assert_eq!(h.app.ui.view, ViewMode::Compare);
-    // ⇧E: the secondary window's loupe (not Export)
+
     key(&mut h, "E", true);
     assert!(h.app.ui.second_window && h.app.ui.dialog.is_none());
 }
@@ -284,7 +272,7 @@ fn the_alternative_set_restores_the_previous_keys_and_keymaps_round_trip() {
     h.app.run("app.keymapSet", json!({"set": "classic"})).unwrap();
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "panel.crop"), Some("R"));
     assert!(h.app.run("app.keymapSet", json!({"set": "emacs"})).is_err());
-    // export / import a keymap file
+
     h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "Cmd+Shift+K"})).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("keys.json");
@@ -294,7 +282,7 @@ fn the_alternative_set_restores_the_previous_keys_and_keymaps_round_trip() {
     let r = h.app.run("app.keymapImport", json!({"path": path.to_str().unwrap()})).unwrap();
     assert_eq!(r["set"], "classic");
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "view.survey"), Some("Cmd+Shift+K"));
-    // hostile files are errors that change nothing (no half-applied set or keymap), never panics
+
     let before = (h.app.ui.settings.keymap_set, h.app.ui.settings.keymap.clone(), crate::shortcuts::active_set());
     let unchanged = |h: &Headless| (h.app.ui.settings.keymap_set, h.app.ui.settings.keymap.clone(), crate::shortcuts::active_set()) == before;
     std::fs::write(
@@ -313,18 +301,16 @@ fn the_alternative_set_restores_the_previous_keys_and_keymaps_round_trip() {
     std::fs::write(&path, b"[1,2]").unwrap();
     assert!(h.app.run("app.keymapImport", json!({"path": path.to_str().unwrap()})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
-    // the set survives a save/load of ui.json
+
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap();
     assert_eq!(back.settings.keymap_set, h.app.ui.settings.keymap_set);
 }
 
-/// Classic's module keys (KEYC-COMPARE / KEYC-DEVELOP): backslash is the filter bar in the Library
-/// grid and Show Original in a loupe; `=` / `-` thumbnail size; Home / End; ⌘U / ⇧⌘U in Develop.
 #[test]
 fn module_keys_are_scoped_by_module_and_view() {
     let mut h = demo();
-    // (the Filter bar starts shown, as Lightroom Classic's: hidden here to see \ show it)
+
     h.app.ui.filter_bar = false;
     let press = |h: &mut Headless, k: &str, cmd: bool, shift: bool| {
         let r = h.request("ui.key", json!({"key": k, "cmd": cmd, "shift": shift}), T);
@@ -332,29 +318,29 @@ fn module_keys_are_scoped_by_module_and_view() {
         h.step();
         h.step();
     };
-    // Library loupe: backslash shows the original, the filter bar stays off
+
     assert_eq!(h.app.ui.view, ViewMode::Detail);
     press(&mut h, "Backslash", false, false);
     assert!(!h.app.ui.filter_bar);
     assert_eq!(h.app.ui.view, ViewMode::Detail);
-    // grid: backslash toggles the filter bar
+
     key(&mut h, "G", false);
     press(&mut h, "Backslash", false, false);
     assert!(h.app.ui.filter_bar);
-    // thumbnail size
+
     let size = h.app.ui.thumb_size;
     press(&mut h, "Equals", false, false);
     assert!(h.app.ui.thumb_size > size);
     press(&mut h, "Minus", false, false);
     press(&mut h, "Minus", false, false);
     assert!(h.app.ui.thumb_size < size);
-    // Home / End
+
     let vis = h.app.session.visible_cloned();
     press(&mut h, "End", false, false);
     assert_eq!(h.app.session.active(), vis.last().copied());
     press(&mut h, "Home", false, false);
     assert_eq!(h.app.session.active(), vis.first().copied());
-    // Develop: ⇧⌘U sets Auto white balance, ⌘U runs Auto (an undo step)
+
     key(&mut h, "D", false);
     h.settle(SETTLE);
     let undo = h.app.session.undo.len();
@@ -363,8 +349,6 @@ fn module_keys_are_scoped_by_module_and_view() {
     assert_eq!(h.app.session.develop_of(id).unwrap().wb.mode, lcc_develop::WbMode::Auto);
     press(&mut h, "U", true, false);
     assert!(h.app.session.undo.len() >= undo + 2, "both keys made an edit");
-    // ⇧Q arms a Luminance Range mask (the first click on the photo makes it, twice makes none); ⌥⇧Q (spot mode
-    // cycling) without a spot is a no-op, not a crash
     let masks = h.app.session.develop_of(id).map(|d| d.masks.len()).unwrap_or(0);
     press(&mut h, "Q", false, true);
     press(&mut h, "Q", false, true);
@@ -378,7 +362,6 @@ fn module_keys_are_scoped_by_module_and_view() {
     assert!(h.app.run("spot.cycleMode", json!({})).is_err());
 }
 
-/// ⌘/ lists the current module's keys only, unless a search looks through everything.
 #[test]
 fn the_shortcuts_list_shows_the_current_modules_keys() {
     use crate::module::ModuleId;
@@ -389,16 +372,12 @@ fn the_shortcuts_list_shows_the_current_modules_keys() {
     assert!(in_module(ModuleId::Library, "album.toggleTarget"));
 }
 
-/// The Alternative set's edit-settings keys (Ctrl+C / Ctrl+V, ⇧Ctrl+V for Paste Selected).
 fn alternative() -> Headless {
     let mut h = demo();
     h.app.ui.settings.keymap_set = crate::shortcuts::KeymapSet::Alternative;
     h
 }
 
-/// On Windows and Linux the windowing layer turns Ctrl+C / Ctrl+V into clipboard events, not key
-/// presses: outside a text field they still copy the edit settings, and with ⇧ open Paste Selected
-/// Settings (Alternative set; Classic's keys are below).
 #[test]
 fn clipboard_events_run_the_copy_and_paste_shortcuts() {
     let mut h = alternative();
@@ -412,9 +391,6 @@ fn clipboard_events_run_the_copy_and_paste_shortcuts() {
     assert!(matches!(h.app.ui.dialog, Some(Dialog::PasteSettings { .. })), "⇧Ctrl+V: {:?}", h.app.ui.dialog);
 }
 
-/// With no text on the system clipboard (empty, a screenshot) the windowing layer drops Ctrl+V's
-/// press and sends only its release; the paste shortcuts still paste (Ctrl+V) and open Paste
-/// Selected Settings (⇧Ctrl+V) (Alternative set).
 #[test]
 fn paste_shortcuts_work_with_no_text_on_the_clipboard() {
     let mut h = alternative();
@@ -430,7 +406,7 @@ fn paste_shortcuts_work_with_no_text_on_the_clipboard() {
     h.events.extend([egui::Event::ModifiersChanged(shift_cmd), release(shift_cmd)]);
     h.settle(SETTLE);
     assert!(matches!(h.app.ui.dialog, Some(Dialog::PasteSettings { .. })), "⇧Ctrl+V: {:?}", h.app.ui.dialog);
-    // a normal paste (press seen, then release) runs once, not twice
+
     h.app.ui.dialog = None;
     let undo = h.app.session.undo.len();
     h.events.extend([egui::Event::ModifiersChanged(egui::Modifiers::COMMAND), egui::Event::Paste("text".into())]);
@@ -440,8 +416,6 @@ fn paste_shortcuts_work_with_no_text_on_the_clipboard() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one paste");
 }
 
-/// Windows also pastes with ⇧Insert and cuts with ⇧Delete: the clipboard events they become are
-/// the plain Paste / Cut, not ⇧Ctrl+V (Paste Selected Settings).
 #[test]
 fn shift_insert_pastes_plainly() {
     let mut h = alternative();
@@ -454,9 +428,6 @@ fn shift_insert_pastes_plainly() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "the settings were pasted");
 }
 
-/// Classic's edit-settings keys reach their commands as clipboard events too: ⇧Ctrl+C opens Copy
-/// Settings…, ⇧Ctrl+V pastes the settings (also when the windowing layer sends only the release),
-/// and plain Ctrl+C / Ctrl+V leave the edit alone, as in Lightroom Classic.
 #[test]
 fn classic_clipboard_events_copy_and_paste_settings() {
     let mut h = demo();
@@ -469,7 +440,7 @@ fn classic_clipboard_events_copy_and_paste_settings() {
     assert!(matches!(h.app.ui.dialog, Some(Dialog::CopySettings { .. })), "⇧Ctrl+C: {:?}", h.app.ui.dialog);
     h.app.ui.dialog = None;
     h.app.run("develop.copy", json!({})).unwrap();
-    // with no text on the clipboard the windowing layer sends only ⇧Ctrl+V's release: it pastes too
+
     let undo = h.app.session.undo.len();
     let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: shift_cmd };
     h.events.extend([egui::Event::ModifiersChanged(shift_cmd), release]);
@@ -485,9 +456,6 @@ fn classic_clipboard_events_copy_and_paste_settings() {
     assert_eq!(h.app.ui.dialog, None);
 }
 
-/// ⌘⌥⇧C / ⌘⌥⇧V (Ctrl+Alt+Shift+C / V) copy and paste metadata, as in Lightroom Classic's Library,
-/// both as key presses and as the clipboard events Windows and Linux turn them into; the edit
-/// settings clipboard is left alone.
 #[test]
 fn cmd_alt_shift_c_and_v_copy_and_paste_metadata() {
     let mut h = demo();
@@ -529,7 +497,7 @@ fn cmd_alt_shift_c_and_v_copy_and_paste_metadata() {
     assert!(h.app.session.clipboard.is_none(), "no edit settings were copied");
     assert_eq!(h.app.ui.dialog, None, "no Paste Selected Settings");
 }
-/// The opening release can carry both physical shortcut keys and the replacement text.
+
 #[test]
 fn opening_numeric_release_keeps_keys_in_the_editor() {
     use egui::{Event, Key, Modifiers, PointerButton};
@@ -567,7 +535,7 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
             Event::Key { key: terminal, physical_key: Some(terminal), pressed: true, repeat: false, modifiers: Modifiers::NONE },
         ]);
         h.step();
-        // Observe the consuming frame directly, then exactly one empty frame: no request drains.
+
         for next_frame in [false, true] {
             if next_frame {
                 assert!(h.events.is_empty() && h.app.synthetic.is_empty());
@@ -591,7 +559,6 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
     }
 }
 
-/// Press `key` with the named modifiers held (`cmd`, `shift`, `alt`, `ctrl`).
 fn press(h: &mut Headless, key: &str, mods: &[&str]) {
     let mut p = json!({ "key": key });
     for m in mods {
@@ -607,13 +574,11 @@ fn view(h: &mut Headless, p: serde_json::Value) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
-/// Make `id` the only selected, active photo.
 fn select(h: &mut Headless, id: lcc_catalog::PhotoId) {
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
     assert_eq!(r["ok"], true, "{r}");
 }
 
-/// The demo library in Photo Grid with its middle photo selected: the photos in view, and that one.
 fn grid_demo() -> (Headless, Vec<lcc_catalog::PhotoId>, lcc_catalog::PhotoId) {
     let mut h = demo();
     view(&mut h, json!({ "view": "photoGrid" }));
@@ -624,7 +589,6 @@ fn grid_demo() -> (Headless, Vec<lcc_catalog::PhotoId>, lcc_catalog::PhotoId) {
     (h, vis, middle)
 }
 
-/// Count how often the folder picker is asked for; every ask is cancelled.
 fn count_folder_picks(h: &mut Headless) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = calls.clone();
@@ -635,8 +599,6 @@ fn count_folder_picks(h: &mut Headless) -> std::sync::Arc<std::sync::atomic::Ato
     calls
 }
 
-/// Opening a library uses the same folder picker as File > Open Library. Cancelling it
-/// leaves the current photo and library intact.
 #[test]
 fn cmd_o_opens_the_library_picker_once() {
     let mut h = demo();
@@ -649,8 +611,6 @@ fn cmd_o_opens_the_library_picker_once() {
     assert_eq!(h.app.session.catalog.len(), photos);
 }
 
-/// Home / End make the first / last photo of the view the active one, only in the library grids,
-/// and yield to a key the user gave to another command.
 #[test]
 fn home_and_end_select_the_ends_of_the_grid() {
     let (mut h, vis, _) = grid_demo();
@@ -667,8 +627,6 @@ fn home_and_end_select_the_ends_of_the_grid() {
     press(&mut h, "Home", &[]);
     assert_eq!(h.app.session.active(), Some(first), "the Square Grid has the keys too");
 
-    // in the Classic set Home / End are Library module keys (`library.first` / `library.last`), so
-    // the Library loupe has them too, as in Lightroom Classic
     select(&mut h, last);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Home", &[]);
@@ -683,8 +641,6 @@ fn home_and_end_select_the_ends_of_the_grid() {
     assert_eq!(h.app.session.active(), Some(last), "the grid key stayed out of the way");
 }
 
-/// Shift+Left / Shift+Right in a grid add the previous / next photo of the view to the selection and
-/// make it active, stop at either end, stay out of the loupe and yield to the user's keymap.
 #[test]
 fn shift_arrows_extend_the_grid_selection() {
     let (mut h, vis, middle) = grid_demo();
@@ -694,7 +650,7 @@ fn shift_arrows_extend_the_grid_selection() {
     press(&mut h, "Right", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![middle, next], "Shift+Right adds the next photo");
     assert_eq!(h.app.session.active(), Some(next), "the added photo becomes active");
-    // Shift+Left steps back onto a photo that is already selected: the selection stays, the active moves
+
     press(&mut h, "Left", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![middle, next]);
     assert_eq!(h.app.session.active(), Some(middle));
@@ -702,7 +658,6 @@ fn shift_arrows_extend_the_grid_selection() {
     assert_eq!(h.app.session.selection.ids, vec![middle, next, previous], "Shift+Left adds the previous photo");
     assert_eq!(h.app.session.active(), Some(previous));
 
-    // the ends of the view do nothing
     select(&mut h, vis[0]);
     press(&mut h, "Left", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![vis[0]], "Shift+Left on the first photo is a no-op");
@@ -711,13 +666,11 @@ fn shift_arrows_extend_the_grid_selection() {
     press(&mut h, "Right", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![last], "Shift+Right on the last photo is a no-op");
 
-    // outside a grid it is not the extension key
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Right", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
 
-    // a key the user gave to a command wins
     view(&mut h, json!({ "view": "photoGrid" }));
     h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "Shift+Right"})).unwrap();
     press(&mut h, "Right", &["shift"]);
@@ -725,7 +678,6 @@ fn shift_arrows_extend_the_grid_selection() {
     assert_eq!(h.app.session.selection.ids, vec![middle], "the grid key stayed out of the way");
 }
 
-/// A text field with the keyboard focus keeps every one of these keys.
 #[test]
 fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     let (mut h, vis, middle) = grid_demo();
@@ -733,7 +685,6 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     let picks = || calls.load(std::sync::atomic::Ordering::SeqCst);
     let keys: [(&str, &[&str]); 6] = [("Home", &[]), ("End", &[]), ("Right", &["shift"]), ("Left", &["shift"]), ("O", &["cmd"]), ("H", &["shift"])];
 
-    // with no text field focused, each of them acts
     press(&mut h, "Home", &[]);
     assert_eq!(h.app.session.active(), Some(vis[0]));
     press(&mut h, "End", &[]);
@@ -745,7 +696,6 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     assert_eq!(picks(), 1, "Cmd+O asks for a folder");
     select(&mut h, middle);
 
-    // with the search box focused, none does
     let r = h.request("ui.clickWidget", json!({"id": "field:search"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -760,9 +710,6 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     assert!(h.app.ui.dialog.is_none());
 }
 
-/// Shift+Up / Shift+Down in a grid add every photo from the active one to the cell above / below it
-/// (the cell plain Up / Down move to) and make that cell active; the top and bottom rows do nothing,
-/// and the loupe has no such key.
 #[test]
 fn shift_up_down_extend_the_grid_selection_by_a_row() {
     let (mut h, vis, middle) = grid_demo();
@@ -778,7 +725,6 @@ fn shift_up_down_extend_the_grid_selection_by_a_row() {
     want.sort_by_key(|p| p.0);
     assert_eq!(got, want, "everything from the active photo to the cell below is selected");
 
-    // Shift+Up from there reaches the row the selection began on again: nothing is deselected
     let before = h.app.session.selection.ids.len();
     press(&mut h, "Up", &["shift"]);
     assert!(h.app.session.selection.ids.len() >= before, "Shift+Up never removes photos");
@@ -786,7 +732,6 @@ fn shift_up_down_extend_the_grid_selection_by_a_row() {
         assert!(h.app.session.selection.contains(*p), "{p:?} stays selected");
     }
 
-    // the first row has no row above, the last none below: the selection stays as it is
     select(&mut h, vis[0]);
     press(&mut h, "Up", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![vis[0]], "Shift+Up in the first row is a no-op");
@@ -795,15 +740,12 @@ fn shift_up_down_extend_the_grid_selection_by_a_row() {
     press(&mut h, "Down", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![last], "Shift+Down in the last row is a no-op");
 
-    // outside a grid it is not the extension key
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Down", &["shift"]);
     assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
 }
 
-/// Ctrl+Shift+arrows extend the grid selection like Shift+arrows and keep a scattered selection:
-/// the photos selected earlier stay, wherever they are.
 #[test]
 fn ctrl_shift_arrows_extend_the_grid_selection_and_keep_the_rest() {
     let (mut h, vis, middle) = grid_demo();
@@ -817,7 +759,6 @@ fn ctrl_shift_arrows_extend_the_grid_selection_and_keep_the_rest() {
     press(&mut h, "Left", &["cmd", "shift"]);
     assert_eq!(h.app.session.selection.ids, vec![middle, next, previous], "Ctrl+Shift+Left adds the previous photo");
 
-    // a photo far away, selected earlier, stays selected
     let far = vis[0];
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [far.0], "mode": "add"}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -825,7 +766,6 @@ fn ctrl_shift_arrows_extend_the_grid_selection_and_keep_the_rest() {
     assert!(h.app.session.selection.contains(far), "the photo selected earlier stays");
     assert!(h.app.session.selection.contains(middle) && h.app.session.selection.contains(next));
 
-    // downwards it adds the row, as Shift+Down does
     select(&mut h, middle);
     press(&mut h, "Down", &["cmd", "shift"]);
     let reached = h.app.session.active().unwrap();
@@ -834,9 +774,6 @@ fn ctrl_shift_arrows_extend_the_grid_selection_and_keep_the_rest() {
     assert!(h.app.session.selection.ids.len() >= 2);
 }
 
-/// Shift+Left / Shift+Right belong to the grid: while the full-screen preview covers it they leave
-/// the selection alone. (Home / End are Library module keys in the Classic set and step to the
-/// first / last photo there too.)
 #[test]
 fn grid_navigation_keys_do_nothing_in_the_full_screen_preview() {
     let (mut h, vis, middle) = grid_demo();
@@ -848,14 +785,13 @@ fn grid_navigation_keys_do_nothing_in_the_full_screen_preview() {
         assert_eq!(h.app.session.active(), Some(middle), "{mods:?}+{key} moved the active photo in the full-screen preview");
         assert_eq!(h.app.session.selection.ids, vec![middle], "{mods:?}+{key} changed the selection in the full-screen preview");
     }
-    // back in the grid the keys work again
+
     h.app.run("view.fullScreenPreview", json!({})).unwrap();
     assert!(!h.app.ui.fullscreen);
     press(&mut h, "Home", &[]);
     assert_eq!(h.app.session.active(), Some(vis[0]));
 }
 
-/// A dialog owns the keyboard: Cmd+O does not ask for a folder behind it.
 #[test]
 fn cmd_o_does_not_fire_while_a_dialog_is_open() {
     let mut h = demo();
@@ -867,14 +803,12 @@ fn cmd_o_does_not_fire_while_a_dialog_is_open() {
     press(&mut h, "O", &["cmd"]);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "Cmd+O reached the shortcuts behind a dialog");
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Shortcuts)));
-    // with the dialog closed the same key asks for a folder
+
     h.app.ui.dialog = None;
     press(&mut h, "O", &["cmd"]);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// The dialog's header controls don't overlap: Reset All used to be squeezed onto the filter row
-/// and drawn over "Only Library keys" (issue #154).
 #[test]
 fn shortcuts_header_controls_do_not_overlap() {
     let mut h = demo();
@@ -892,8 +826,6 @@ fn shortcuts_header_controls_do_not_overlap() {
     }
 }
 
-/// X in the crop tool swaps the crop's orientation once: it fired both Reject's crop alias and
-/// Rotate Crop Aspect, so the frame turned twice and looked unchanged (issue #293).
 #[test]
 fn x_in_the_crop_tool_swaps_the_crop_orientation() {
     let mut h = demo();
@@ -911,8 +843,6 @@ fn x_in_the_crop_tool_swaps_the_crop_orientation() {
     assert_eq!(h.app.session.catalog.photo(id).map(|p| p.flag), flag, "X does not reject while cropping");
 }
 
-/// `app.keymapExport` never replaces a catalogued original or its sidecar (the path can come from
-/// MCP or the control channel); a free path still exports.
 #[test]
 fn keymap_export_refuses_to_overwrite_an_original_or_its_sidecar() {
     let dir = lcc_testkit::TempDir::new("keymap-guard");
@@ -933,10 +863,6 @@ fn keymap_export_refuses_to_overwrite_an_original_or_its_sidecar() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A is the aspect lock while the Crop panel is open — Visualize Spots, the other A, must not take
-/// the panel or turn its view on — and outside the panel A opens Visualize Spots as usual. The lock
-/// is the tool's own (a fresh photo starts locked to its shape and the toggle may only record
-/// "free", leaving the raw develop aspect untouched), so the test reads `crop_tool_aspect`.
 #[test]
 fn a_is_the_aspect_lock_under_crop_and_visualize_spots_elsewhere() {
     use crate::state::RightPanel;
@@ -954,7 +880,7 @@ fn a_is_the_aspect_lock_under_crop_and_visualize_spots_elsewhere() {
     assert_ne!(aspect(&h), before, "A toggles the aspect lock");
     key(&mut h, "A", false);
     assert_eq!(aspect(&h), before, "A toggles it back");
-    // outside the panel the same key is Visualize Spots again
+
     h.app.ui.right = RightPanel::None;
     key(&mut h, "A", false);
     assert_eq!(h.app.ui.right, RightPanel::Remove, "A opens Remove with the visualization");
@@ -962,9 +888,6 @@ fn a_is_the_aspect_lock_under_crop_and_visualize_spots_elsewhere() {
     assert_eq!(aspect(&h), before, "and the aspect is untouched");
 }
 
-/// An installed filter plug-in with a `shortcut` in its manifest is a bindable *Add <name>*: its
-/// key puts the filter on the selected photos and opens the Plug-in Filters section; the user
-/// can rebind it like any shortcut.
 #[test]
 fn a_filter_plugins_declared_key_adds_it_to_the_selection() {
     let manifest = r#"{"id":"test.keymap.neg","name":"Neg","kind":"filter","shortcut":"Ctrl+Alt+N"}"#;
@@ -982,14 +905,13 @@ fn a_filter_plugins_declared_key_adds_it_to_the_selection() {
     lcc_engine::filter_plugins::install_in_memory(&wat::parse_str(&src).unwrap()).unwrap();
     let id = format!("{}test.keymap.neg", crate::shortcuts::PLUGIN_ADD);
     let b = crate::shortcuts::find_bindable(&id).expect("an installed filter is bindable");
-    // New Smart Collection has Cmd+Alt+N: the same press as Ctrl+Alt+N except on macOS, where the
-    // declared key is free; elsewhere the filter starts without one and the user gives it the key
+
     let mac = cfg!(target_os = "macos");
     assert_eq!((b.label, b.default()), ("Add Neg", if mac { Some("Ctrl+Alt+N") } else { None }));
 
     let mut h = demo();
     if !mac {
-        // given the key, the filter takes it from New Smart Collection
+
         let r = h.app.run("app.setShortcut", json!({"id": id, "shortcut": "Ctrl+Alt+N"})).unwrap();
         assert!(r["removedFrom"].as_array().is_some_and(|l| l.iter().any(|c| c == "dialog.newSmartAlbum")), "{r}");
     }
@@ -1007,7 +929,7 @@ fn a_filter_plugins_declared_key_adds_it_to_the_selection() {
         assert_eq!(d.plugin_filters[0].plugin, "test.keymap.neg");
     }
     assert!(h.app.ui.section_open(lcc_develop::PLUGIN_FILTERS_SECTION));
-    // rebound: the new key adds, the old one no longer does
+
     h.app.run("app.setShortcut", json!({"id": id, "shortcut": "Cmd+Alt+Shift+N"})).unwrap();
     let r = h.request("ui.key", json!({"key": "N", "ctrl": true, "alt": true}), Duration::from_secs(20));
     assert_eq!(r["ok"], true, "{r}");

@@ -31,7 +31,7 @@ fn every_provider_round_trips_through_the_mock() {
                     assert_eq!((img.width, img.height), (1536, 1024), "OpenAI answers in the requested size");
                 } else {
                     assert_eq!((img.width, img.height), (96, 64));
-                    // the hole was filled (the mean of the kept pixels), the rest kept
+                    // hole filled (mean of kept pixels), rest kept
                     let c = (32 * 96 + 48) * 3;
                     assert_ne!(img.rgb[c..c + 3], r.rgb[c..c + 3]);
                     assert_eq!(img.rgb[..3], r.rgb[..3]);
@@ -114,8 +114,8 @@ fn posts(mock: &MockServer) -> usize {
     mock.seen().iter().filter(|s| s.method == "POST").count()
 }
 
-/// A connection that breaks while the result is asked for is followed by a new one: the generation still
-/// arrives, and the provider was asked (and paid) once.
+/// A connection breaking while fetching the result is retried on a new one: the generation still
+/// arrives, paid once.
 #[test]
 fn a_broken_connection_while_polling_is_tried_again() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
@@ -128,8 +128,8 @@ fn a_broken_connection_while_polling_is_tried_again() {
     assert!(mock.seen().iter().filter(|s| s.path == "/v1/get_result").count() >= 3);
 }
 
-/// When fetching a paid result fails for good, the generation the provider accepted is kept: trying again
-/// fetches it instead of paying for a new one (Black Forest Labs and fal answer with an address to ask).
+/// A paid result fetch failing for good keeps the accepted generation: retry fetches it instead of
+/// paying again (BFL/fal hand back an address to ask).
 #[test]
 fn a_paid_generation_is_fetched_again_not_bought_again() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
@@ -143,15 +143,15 @@ fn a_paid_generation_is_fetched_again_not_bought_again() {
         let e = generate(p, KEY, &at, &request(64, 64, "", 1), &c).unwrap_err();
         assert!(matches!(&e, GenError::Network(m) if m.contains("tried 3 times")), "{p:?}: {e}");
         assert_eq!((posts(&mock) - before, accepted.len()), (1, 1), "{p:?}: paid once, kept");
-        // Retry: the same accepted generation is fetched
+        // Retry fetches the same accepted generation
         let out = generate(p, KEY, &at, &request(64, 64, "", 1), &c).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(posts(&mock) - before, 1, "{p:?}: not paid for again");
     }
 }
 
-/// A paid request whose connection broke after it reached the provider is not sent again by itself (it may
-/// have been accepted and billed); the user decides with Retry.
+/// A paid request whose connection broke after delivery is not resent by itself (may have been
+/// accepted and billed); the user decides via Retry.
 #[test]
 fn a_request_that_reached_the_provider_is_not_sent_twice() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();

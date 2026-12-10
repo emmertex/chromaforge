@@ -1,7 +1,3 @@
-//! Headless playback in the loupe (M14.4) on a synthetic H.264 clip made in-test: play advances
-//! the shown frame with the (simulated) player clock, pause shows a full-quality frame, a trim
-//! handle drag sets the trim, seek moves the still, and playing stops at the trim end.
-
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -17,7 +13,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(30);
 
-/// A `w × h` 30 fps clip of `frames` flat frames, frame k's luma `16 + 3k`.
 fn write_clip(path: &Path, w: u32, h: u32, frames: usize) {
     let mut cfg = EncoderConfig::new(w, h, 30, 1);
     cfg.format = PacketFormat::LengthPrefixed;
@@ -68,10 +63,10 @@ fn loupe_plays_pauses_trims_seeks_and_stops_at_the_trim_end() {
     let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
     exec(&mut h, "library.select", json!({"ids": [id.0], "active": id.0}));
     h.app.ui.view = ViewMode::Detail;
-    // paused at the start: a full-quality frame
+
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| i.full)), "a still at the start");
     assert_eq!(h.app.loupe_shown.map(|s| s.1), Some("video-still"));
-    // play: the shown frame follows the clock
+
     exec(&mut h, "video.play", json!({}));
     let mut last = -1.0;
     for tick in 1..=5 {
@@ -86,18 +81,18 @@ fn loupe_plays_pauses_trims_seeks_and_stops_at_the_trim_end() {
         assert!(i.playing && i.time > last && i.time <= tick as f64 * 0.2 + 0.02, "{i:?}");
         last = i.time;
     }
-    // pause: a full-quality frame at the playhead
+
     let st = exec(&mut h, "video.pause", json!({}));
     let at = st["current"].as_f64().unwrap();
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| i.full && (i.time - at).abs() < 0.04)), "{:?}", h.app.video_view.info(id));
-    // a develop edit while paused re-renders the frame (brighter)
+
     let tex_before = h.app.video_view.texture_id(id);
     exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 1.0}));
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| i.full) && h.app.video_view.texture_id(id) != tex_before));
-    // seek: the still moves
+
     exec(&mut h, "video.seek", json!({"time": 1.5}));
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| i.full && (i.time - 1.5).abs() < 0.04)));
-    // drag the trim-in handle to the middle of the track: one setTrim on release
+
     h.step();
     let rect = |h: &Headless, k: &str| h.app.widgets.iter().find(|(n, _)| n == k).map(|(_, r)| *r).unwrap();
     let (hin, track) = (rect(&h, "video:trimIn"), rect(&h, "video:track"));
@@ -123,7 +118,7 @@ fn loupe_plays_pauses_trims_seeks_and_stops_at_the_trim_end() {
     let st = exec(&mut h, "video.get", json!({}));
     assert!((st["trimIn"].as_f64().unwrap() - 0.5).abs() < 0.1, "{st}");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step per drag");
-    // end of the trim: playing stops at trim out
+
     exec(&mut h, "video.setTrim", json!({"in": 0.5, "out": 1.0}));
     exec(&mut h, "video.seek", json!({"time": 0.8}));
     exec(&mut h, "video.play", json!({}));
@@ -139,7 +134,6 @@ fn loupe_plays_pauses_trims_seeks_and_stops_at_the_trim_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Stands in for the window GPU: answers a fixed texture id, or fails when told to.
 struct FakeGpu {
     calls: Arc<Mutex<usize>>,
     fail: Arc<Mutex<bool>>,
@@ -181,7 +175,7 @@ fn playing_frames_go_to_the_gpu_grade_and_fall_back_to_the_cpu() {
     *clock.lock().unwrap() = 0.3;
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| !i.full && i.gpu)), "{:?}", h.app.video_view.info(id));
     assert_eq!(h.app.video_view.texture_id(id), Some(egui::TextureId::User(77)));
-    // the GPU fails: that frame and the rest are graded on the CPU, and playing goes on
+
     *fail.lock().unwrap() = true;
     *clock.lock().unwrap() = 0.8;
     assert!(h.step_until(T, |h| h.app.video_view.info(id).is_some_and(|i| !i.full && !i.gpu && i.time > 0.6)), "{:?}", h.app.video_view.info(id));

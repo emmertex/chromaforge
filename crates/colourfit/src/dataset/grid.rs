@@ -36,14 +36,14 @@ impl<T: Copy + Default> Grid<T> {
     }
 }
 
-/// Integer source span `[a, b)` of output cell `o` of `n_out` over `n_in` (never empty when `n_in > 0`).
+/// Source span `[a, b)` for output cell `o` of `n_out` over `n_in` (non-empty when `n_in > 0`).
 fn span(o: usize, n_out: usize, n_in: usize) -> (usize, usize) {
     let a = o.saturating_mul(n_in) / n_out.max(1);
     let b = (o.saturating_add(1).saturating_mul(n_in) / n_out.max(1)).max(a.saturating_add(1)).min(n_in);
     (a.min(n_in.saturating_sub(1)), b)
 }
 
-/// Area-average `src` to `w × h`; also the per-cell maximum of `key` over the source pixels.
+/// Area-average `src` to `w × h`, returning per-cell max of `key`.
 pub fn reduce_rgb(src: &Grid<[f32; 3]>, w: usize, h: usize, key: impl Fn([f32; 3]) -> f32) -> (Grid<[f32; 3]>, Grid<f32>) {
     let mut out = Grid::filled(w, h, [0.0f32; 3]);
     let mut mx = Grid::filled(w, h, 0.0f32);
@@ -85,7 +85,7 @@ pub fn fit_long(sw: usize, sh: usize, long: usize) -> (usize, usize) {
     }
 }
 
-/// Bilinear sample at continuous coordinates (pixel centres at +0.5); `None` outside the grid.
+/// Bilinear sample (pixel centres at +0.5); `None` out of bounds.
 #[inline]
 pub fn bilinear<T: Copy + Default + Lerp>(g: &Grid<T>, x: f32, y: f32) -> Option<T> {
     if !(x.is_finite() && y.is_finite()) || x < 0.0 || y < 0.0 || x > g.w as f32 || y > g.h as f32 || g.w == 0 || g.h == 0 {
@@ -122,7 +122,7 @@ impl Lerp for [f32; 3] {
     }
 }
 
-/// Box blur of radius `r` (clamped window) via a summed-area table.
+/// Box blur of radius `r` (clamped) via summed-area table.
 pub fn box_blur(g: &Grid<f32>, r: usize) -> Grid<f32> {
     let (w, h) = (g.w, g.h);
     let mut sat = vec![0.0f64; (w + 1).saturating_mul(h + 1)];

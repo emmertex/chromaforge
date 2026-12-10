@@ -1,20 +1,13 @@
-//! Presentation-only localization. Command ids, user names and catalog data remain unchanged.
+//! Presentation-only localization. Command ids, user names, and catalog data remain unchanged.
 //!
-//! A language is one entry in [`language_table!`] below: its BCP-47 code, the endonym shown in the
-//! Language menus, the ISO 15924 script its text needs (which picks the CJK font fallback), and its
-//! message catalog (`locales/<code>.json`, embedded at build time). Adding a language is that entry
-//! plus its catalogs and the corresponding language command in `menus.rs`. Settings read the
-//! locale table, while menus and the control channel share the command mapping.
+//! Languages are declared in [`language_table!`] (BCP-47 code, endonym, ISO 15924 script for
+//! CJK font fallback, embedded `locales/<code>.json`), plus matching language commands in `menus.rs`.
 
 use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The language table.
-///
-/// The source language comes first and alone: it is the text the UI is authored in, which every
-/// other language translates. `name` is written in the language itself (an endonym, so a user who
-/// cannot read the current UI language can still find their own).
+/// Source language comes first; `name` is an endonym.
 macro_rules! language_table {
     ($source:ident, $source_code:literal; $( $variant:ident, $code:literal, $name:literal, $script:literal, $catalog:expr );* $(;)?) => {
         /// A UI language.

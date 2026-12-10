@@ -1,23 +1,3 @@
-//! The Print module: template browser (left), page canvas with rulers and guides (centre),
-//! layout, image, page and print-job panels (right), filmstrip (bottom).
-//!
-//! The settings are a [`lcc_print::PrintSettings`]; the pages come from
-//! [`lcc_print::PrintSettings::build`] over the selected photos (all photos in the filmstrip when
-//! none is selected… as Print One prints just the active photo). The canvas draws the same
-//! layout from thumbnails; Print renders every photo with the export pipeline at the print
-//! resolution on a worker thread and writes a PDF or JPEG files, or sends the PDF to an IPP/CUPS
-//! printer.
-//!
-//! Commands (`printui.*`, listed with the module shell's): `printui.template {name}`,
-//! `printui.set {settings}` (merged into the current settings), `printui.pageSetup {paper,
-//! landscape}`, `printui.page {page | delta}`, `printui.guides {...}`, `printui.print {destination,
-//! path, printer}`, `printui.printOne`, `printui.printers {server}`, `printui.saveTemplate {name}`,
-//! `printui.state`, `printui.saveCreation {name}` (a Saved Print: a collection holding the photos,
-//! the page layout and these settings), `printui.openCreation {id}`, `printui.driver {mediaType,
-//! mediaSource, printQuality, sides}` (the printer's own options; `null` leaves one to the
-//! printer), `printui.trustCertificate {fingerprint?, uri?}` (an `ipps://` printer's certificate)
-//! and `printui.trustOnFirstUse {on}`.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -34,13 +14,11 @@ use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Most photos one print job takes from the filmstrip.
 const MAX_JOB_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 const RULER: f32 = 18.0;
-/// The selected custom cell's resize handle, screen points.
+
 const RESIZE_HANDLE: f32 = 10.0;
 
-/// A user template: `{name, folder, settings}`; `folder` `None` is "User Templates".
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserTemplate {
     pub name: String,
@@ -60,26 +38,25 @@ impl lcc_engine::template_folders::Foldered for UserTemplate {
     }
 }
 
-/// The module's state (lives in [`LccApp::print`]).
 #[derive(Clone, Debug)]
 pub struct PrintUi {
     pub settings: PrintSettings,
-    /// The template last applied.
+
     pub template: Option<String>,
-    /// User templates, saved with `printui.saveTemplate`.
+
     pub user_templates: Vec<UserTemplate>,
-    /// The Template Browser's folders besides "User Templates" (empty ones too), sorted by name.
+
     pub template_folders: Vec<String>,
-    /// Preview page (0-based).
+
     pub page: usize,
-    /// Master switch for the guides (margins, image cells, bleed, dimensions); the rulers have their own.
+
     pub show: bool,
     pub rulers: bool,
     pub margins: bool,
     pub cells: bool,
     pub bleed: bool,
     pub dimensions: bool,
-    /// View ▸ Show Info Overlay: paper, printer, page and resolution in a corner box (saved in print.json).
+
     pub info_overlay: bool,
     pub printer_uri: String,
     pub cups_server: String,
@@ -87,33 +64,33 @@ pub struct PrintUi {
     pub output_path: String,
     pub busy: bool,
     pub last: Option<Value>,
-    /// The Saved Print (collection) last saved or opened.
+
     pub creation: Option<u64>,
-    /// Paper sizes the chosen printer reports (IPP `media-col-database` / `media-supported`).
+
     pub media: Vec<lcc_print::ipp::Media>,
-    /// `<config>/print.json` has been read.
+
     pub loaded: bool,
-    /// What was last written to (or read from) `print.json`, to save only on change.
+
     pub stored: Option<Value>,
-    /// The contents whose write to `print.json` failed, and how many attempts were made.
+
     pub save_failed: Option<(Value, u32)>,
-    /// The printer profile's description (Color Management ▸ Profile).
+
     pub profile_name: Option<String>,
-    /// The options the chosen printer offers (paper type, tray, quality, two-sided).
+
     pub options: lcc_print::ipp::PrinterOptions,
-    /// An `ipps://` printer whose certificate was refused: (`host:port`, SHA-256 fingerprint).
+
     pub untrusted: Option<(String, String)>,
-    /// Printer certificates trusted by fingerprint (`host:port`, fingerprint), saved in print.json.
+
     pub trusted_certs: Vec<(String, String)>,
-    /// Trust an `ipps://` printer's certificate the first time it is seen.
+
     pub trust_on_first_use: bool,
-    /// Unit of the rulers, cell dimensions and size fields (saved in print.json).
+
     pub units: Unit,
-    /// Custom Package: the cell chosen on the page, whose size and place the panel edits.
+
     pub selected: Option<usize>,
-    /// Size of the next custom cell, points.
+
     pub new_cell: (f32, f32),
-    /// Page Setup… was chosen: open the paper choice on the next frame (`dialog.pageSetup`).
+
     pub open_paper: bool,
 }
 
@@ -157,7 +134,6 @@ impl Default for PrintUi {
     }
 }
 
-/// UI commands: (id, label, shortcut, menu).
 pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.template", "Apply Print Template", None, ""),
     ("printui.set", "Print Settings", None, ""),
@@ -187,25 +163,20 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.cell", "Print Cell Size", None, ""),
 ];
 
-/// Push the trusted printer certificates and the first-use setting to the IPP client.
 fn apply_trust(pu: &PrintUi) {
     lcc_print::ipp::set_trusted_certificates(&pu.trusted_certs);
     lcc_print::ipp::set_trust_on_first_use(pu.trust_on_first_use);
 }
 
-/// Take in certificates the IPP client trusted on first use (so they are saved).
 fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
-/// The photos a print takes: the filmstrip's selection when it has one, else every photo in the
-/// filmstrip (Print One: the active photo).
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
     }
-    // the photos the filmstrip selects are what prints (Lightroom's Print module works on the
-    // filmstrip selection); only with nothing selected does the job fall back to the whole view
+
     let sel = app.session.selection.ids.clone();
     if !sel.is_empty() {
         return sel.into_iter().take(MAX_JOB_PHOTOS).collect();
@@ -217,19 +188,16 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
     ids.iter().map(|i| i.0.to_string()).collect()
 }
 
-/// Token values of a catalog photo.
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
 
-/// The document for the current settings and photos.
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
     let ids = job_photos(app, false);
     let doc = app.print.settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     Ok((doc, ids))
 }
 
-/// Deep merge of `b` into `a`.
 fn merge(a: &mut Value, b: &Value) {
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => {
@@ -246,7 +214,6 @@ fn merge(a: &mut Value, b: &Value) {
     }
 }
 
-/// Is `id` one of ours, and is it enabled?
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -257,7 +224,6 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     })
 }
 
-/// Run one of our commands; `None`: not one.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -270,15 +236,11 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(r)
 }
 
-// ---------------------------------------------------------------- persistence
-
-/// `<config>/print.json`: the user templates, the current settings and template, the printer.
 #[cfg(not(target_arch = "wasm32"))]
 fn store_path(app: &LccApp) -> Option<std::path::PathBuf> {
     app.session.remote.connections_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("print.json"))
 }
 
-/// The web build keeps print settings for the session only.
 #[cfg(target_arch = "wasm32")]
 fn store_path(_app: &LccApp) -> Option<std::path::PathBuf> {
     None
@@ -305,7 +267,6 @@ fn stored_json(pu: &PrintUi) -> Value {
     })
 }
 
-/// Apply a stored `print.json`; anything unreadable is skipped (a damaged file never stops the module).
 fn apply_stored(pu: &mut PrintUi, v: &Value) {
     let settings = |x: &Value| PrintSettings::from_json(&x.to_string()).ok().filter(|s| s.validate().is_ok());
     if let Some(s) = v.get("settings").and_then(settings) {
@@ -331,8 +292,7 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) {
     if let Some(list) = v.get("templateFolders").and_then(Value::as_array) {
         pu.template_folders = list.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
     }
-    // folders and templates agree: bad or repeated folder names dropped, a template in an unlisted
-    // folder gets it listed (or goes to User Templates)
+
     lcc_engine::template_folders::tidy_folders(&mut pu.template_folders, &mut pu.user_templates);
     if let Some(u) = v.get("printerUri").and_then(Value::as_str) {
         pu.printer_uri = u.to_string();
@@ -359,7 +319,6 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) {
     }
 }
 
-/// Read `print.json` once per session.
 pub fn ensure_loaded(app: &mut LccApp) {
     if app.print.loaded {
         return;
@@ -378,12 +337,8 @@ pub fn ensure_loaded(app: &mut LccApp) {
     app.print.stored = Some(stored_json(&app.print));
 }
 
-/// Attempts to write the same `print.json` contents before waiting for the next change.
 const SAVE_ATTEMPTS: u32 = 3;
 
-/// Write `print.json` when the settings, templates or printer changed since the last successful
-/// write. A failed write is retried (up to [`SAVE_ATTEMPTS`] times for the same contents, then
-/// again on the next change); every failure is returned so the caller can report it.
 pub fn persist(app: &mut LccApp) -> Result<(), String> {
     let now = stored_json(&app.print);
     if app.print.stored.as_ref() == Some(&now) {
@@ -416,7 +371,6 @@ pub fn persist(app: &mut LccApp) -> Result<(), String> {
     }
 }
 
-/// [`persist`], logging a failure and telling the user once the retries for it are used up.
 fn persist_reported(app: &mut LccApp, ctx: Option<&egui::Context>) {
     if let Err(e) = persist(app) {
         log::warn!("print settings not saved: {e}");
@@ -465,23 +419,19 @@ fn state_json(app: &mut LccApp) -> Value {
     })
 }
 
-/// Smallest and largest cell side, points (0.1 in and 30 in).
 const MIN_CELL_PT: f32 = 7.2;
 const MAX_CELL_PT: f32 = 2160.0;
-/// Most cells a package holds.
+
 const MAX_CELLS: usize = 64;
 
-/// Points in one `unit`.
 fn pt_per(unit: Unit) -> f32 {
     (72.0 / unit.per_inch()) as f32
 }
 
-/// A length in points shown in `unit`, e.g. "12.70 cm".
 fn fmt_len(pt: f32, unit: Unit) -> String {
     format!("{} {}", fmt_num(pt, unit), unit.label())
 }
 
-/// A length in points as a number in `unit`, without its label.
 fn fmt_num(pt: f32, unit: Unit) -> String {
     let d = match unit {
         Unit::Inches | Unit::Centimeters => 2,
@@ -491,7 +441,6 @@ fn fmt_num(pt: f32, unit: Unit) -> String {
     if v.contains('.') { v.trim_end_matches('0').trim_end_matches('.').to_string() } else { v }
 }
 
-/// Typed text ("12.5", "12,5", "12.5 cm") as points; a unit typed after the number wins over `unit`.
 fn parse_len(text: &str, unit: Unit) -> Option<f32> {
     let t = text.trim().replace(',', ".");
     let split = t.find(|c: char| c.is_ascii_alphabetic() || c == '"').unwrap_or(t.len());
@@ -508,7 +457,6 @@ fn parse_len(text: &str, unit: Unit) -> Option<f32> {
     (v.is_finite() && v > 0.0).then(|| v * pt_per(unit))
 }
 
-/// A `printui.cell` number in `unit`, as points.
 fn len_param(p: &Value, key: &str, unit: Unit) -> Result<Option<f32>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -527,8 +475,6 @@ fn check_side(key: &str, pt: f32, unit: Unit) -> Result<f32, String> {
     }
 }
 
-/// `printui.cell`: add (no `index`), resize or move (`index` with `w`, `h`, `x`, `y`), or remove
-/// (`index`, `remove: true`) a Picture Package or Custom Package cell; lengths are in `unit`.
 fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, String> {
     let index = match p.get("index") {
         None | Some(Value::Null) => None,
@@ -577,7 +523,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                 pages.push(lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() });
             }
             let Some(pg) = pages.first_mut() else { return Err("no page".into()) };
-            // keep a cell on the paper
+
             let place = |r: &mut lcc_layout::Rect| {
                 r.w = r.w.min(size.w);
                 r.h = r.h.min(size.h);
@@ -620,7 +566,6 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
     Ok(json!({"index": index, "cells": cells, "unit": unit}))
 }
 
-/// "Custom size: [w] × [h] unit [Add]": true when Add was clicked (the size is in `cell`).
 fn new_cell_row(ui: &mut egui::Ui, ctx: &egui::Context, cell: &mut (f32, f32), unit: Unit) -> bool {
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Custom Size"));
@@ -639,7 +584,6 @@ fn new_cell_row(ui: &mut egui::Ui, ctx: &egui::Context, cell: &mut (f32, f32), u
     .inner
 }
 
-/// A position field in the print unit (0 allowed): the new position in points once committed.
 fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
@@ -658,7 +602,6 @@ fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     out
 }
 
-/// A length field in the print unit: the new length in points once an edit is committed.
 fn len_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
@@ -705,11 +648,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             };
             let s = &mut app.print.settings;
             s.set_paper(size, landscape);
-            // the printer's own paper: keep the layout inside what it can print
+
             if let Some(m) = margins {
                 s.fit_printer_margins(m);
             }
-            // grids and packages adapt; custom cells keep their places
+
             s.validate().map_err(|e| e.to_string())?;
         }
         "printui.page" => {
@@ -760,7 +703,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let settings = app.print.settings.clone();
             let given = crate::template_browser::folder_param(&app.print.template_folders, p)?;
-            // a template saved over its own name stays in its folder unless the call names another
+
             let kept = app.print.user_templates.iter().find(|t| t.name == name).and_then(|t| t.folder.clone());
             let folder = given.unwrap_or(kept);
             app.print.user_templates.retain(|t| t.name != name);
@@ -826,7 +769,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err("printing is not available in the browser".into());
         }
         "printui.driver" => {
-            // each given key sets that option; null or "" leaves it to the printer
+
             let mut d = app.print.settings.job.driver.clone();
             let keyword = |k: &str| -> Result<Option<Option<String>>, String> {
                 match p.get(k) {
@@ -885,7 +828,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             apply_trust(&app.print);
         }
         "printui.profile" => {
-            // {path: "…icc"} picks a printer profile, {path: null} = Managed by Printer, {} asks
+
             let path = match p.get("path") {
                 Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -943,7 +886,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             doc.settings = Some(serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?);
             let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
-            // the Saved Print open keeps its collection when saved under its own name again
+
             let same = app.print.creation.filter(|c| {
                 app.session
                     .catalog
@@ -969,8 +912,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             if r.field("kind") != "print" {
                 return Err("not a Saved Print".into());
             }
-            // a print saved from this module carries its settings; one made from a template (MCP)
-            // keeps the current settings
+
             if let Some(st) = r.field("document").get("settings").filter(|v| v.is_object()) {
                 app.print.settings = PrintSettings::from_json(&st.to_string()).map_err(|e| e.to_string())?;
                 app.print.template = None;
@@ -983,7 +925,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(state_json(app))
 }
 
-/// Starts a print: renders photos on a worker thread, then writes the file(s) or sends the job.
 fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
@@ -1035,9 +976,9 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         app.session.check_write_target(&path)?;
     }
     let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
-    // draft mode prints from preview-sized renders
+
     let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
-    // Color Management: read the printer profile now so a bad one is refused before rendering
+
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
     let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
         lcc_pipeline::OutputDepth::U16
@@ -1160,11 +1101,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(json!({"background": true, "pages": pages, "photos": ids.len()}))
 }
 
-// ------------------------------------------------------------------------------------------- UI
-
 pub struct PrintModule;
 
-/// Print: `⌘P`-style keys are the global ones; ← → turn preview pages.
 const PRINT_KEYS: &[ModuleKey] =
     &[("Left", "printui.page", r#"{"delta": -1}"#), ("Right", "printui.page", r#"{"delta": 1}"#), crate::help_overlay::KEY];
 
@@ -1284,7 +1222,6 @@ fn heading(ui: &mut egui::Ui, title: &str) {
     ui.separator();
 }
 
-/// The commands the Template Browser runs.
 const TEMPLATE_CMDS: crate::template_browser::Cmds = crate::template_browser::Cmds {
     apply: "printui.template",
     delete: "printui.deleteTemplate",
@@ -1511,7 +1448,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                                 r.h = v.min(size.h);
                             }
                             ui.end_row();
-                            // positions may be 0: parsed without the cell-size limits
+
                             ui.label(crate::i18n::tr("X"));
                             if let Some(v) = pos_field(ui, "print:selX", r.x, unit) {
                                 r.x = v.clamp(0.0, (size.w - r.w).max(0.0));
@@ -1651,7 +1588,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
             for pr in printers {
                 if ui.pick_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
                     app.print.printer_uri = pr.uri.clone();
-                    // offer its paper sizes in Page Setup
+
                     cmd(app, &ctx, "printui.media", json!({"uri": pr.uri}));
                 }
             }
@@ -1676,14 +1613,12 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
     });
     app.print.selected = selected;
     app.print.new_cell = new_cell;
-    // keep only valid edits (sliders can't produce invalid ones, but stay safe)
+
     if app.print.settings != before && app.print.settings.validate().is_err() {
         app.print.settings = before;
     }
 }
 
-/// An `ipps://` printer whose certificate was refused: its fingerprint and Trust Certificate;
-/// and the first-use setting.
 fn printer_trust(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     if let Some((printer, fp)) = app.print.untrusted.clone() {
@@ -1713,7 +1648,6 @@ fn printer_trust(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The printer's own options (once its attributes are read): paper type, tray, quality, two-sided.
 fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     let o = app.print.options.clone();
     let d = app.print.settings.job.driver.clone();
@@ -1772,9 +1706,6 @@ fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Page Setup sits above the page: paper and orientation.
-/// Print Job ▸ 16 Bit Output, Color Management (profile, intent, black point compensation) and
-/// Print Adjustment.
 fn color_management(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     use lcc_print::PrintIntent;
     if app.print.settings.destination != Destination::Jpeg {
@@ -1876,7 +1807,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
         }
     });
     register(&ctx, "print:paper", resp.response.rect);
-    // File ▸ Page Setup…: the paper choice, open
+
     if std::mem::take(&mut app.print.open_paper) {
         egui::Popup::open_id(&ctx, resp.response.id.with("popup"));
         ctx.request_repaint();
@@ -1920,7 +1851,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let to = |x: f32, y: f32| pos2(sheet.left() + x * k, sheet.top() + y * k);
     let rect = |r: &lcc_layout::Rect| Rect::from_min_size(to(r.x, r.y), vec2(r.w * k, r.h * k));
     register(ui.ctx(), "print:page", sheet);
-    // shadow + paper
+
     p.rect_filled(sheet.translate(vec2(3.0, 4.0)), 0.0, Color32::from_black_alpha(90));
     let bg = page.background;
     p.rect_filled(sheet, 0.0, Color32::from_rgb(bg[0], bg[1], bg[2]));
@@ -1968,7 +1899,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
-                    // too small to read: a bar like a print preview shows
+
                     p.rect_filled(
                         Rect::from_center_size(r.center(), vec2((s.chars().count() as f32 * size * 0.5).min(r.width()), size)),
                         0.0,
@@ -2012,7 +1943,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
         custom_drag(ui, app, sheet, k);
     }
-    // page numbers under the sheet
+
     p.text(
         pos2(sheet.center().x, sheet.bottom() + 12.0),
         Align2::CENTER_CENTER,
@@ -2028,7 +1959,6 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     }
 }
 
-/// The paper's name when it is one of Page Setup's, else its size in the ruler unit.
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
     let near = |a: f32, b: f32| (a - b).abs() < 0.6;
     if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
@@ -2039,7 +1969,6 @@ fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
     format!("{:.2} × {:.2} {}", size.w * per, size.h * per, unit.label())
 }
 
-/// The info overlay's rows: paper, printer, page `page` (0-based) of `pages`, and the resolution.
 pub fn info_rows(pu: &PrintUi, size: lcc_layout::Size, page: usize, pages: usize) -> Vec<crate::overlay::Row> {
     use crate::overlay::Row;
     let printer = if pu.printer_uri.trim().is_empty() {
@@ -2055,7 +1984,6 @@ pub fn info_rows(pu: &PrintUi, size: lcc_layout::Size, page: usize, pages: usize
     ]
 }
 
-/// The photo's thumbnail placed in its cell as the print will place it.
 fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_layout::PhotoCell) {
     let Some(tex) = app.renderer.thumb(id) else {
         p.rect_filled(r, 0.0, Color32::from_gray(120));
@@ -2080,7 +2008,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     if vis.width() <= 0.0 || vis.height() <= 0.0 {
         return;
     }
-    // displayed (u', v') in [0, 1] → texture uv, by quarter turns clockwise
+
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
         match turns {
@@ -2113,7 +2041,7 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
         p.rect_filled(r, 0.0, t.chrome);
     }
     let col = t.text_dim;
-    // (labelled step in points, ticks per step, label value per step)
+
     let (major, subs, per) = match unit {
         Unit::Inches | Unit::Points => (72.0, 4u32, 1u32),
         Unit::Centimeters => (pt_per(Unit::Centimeters), 2, 1),
@@ -2152,8 +2080,6 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
     }
 }
 
-/// Custom Package: click a cell to select it, drag it to move it and drag its bottom-right
-/// corner to resize it (both snapped to page, margins and other cells).
 fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
     let page = app.print.settings.page.clone();
     let mut selected = app.print.selected;
@@ -2193,7 +2119,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
     }
-    // the selected cell: outline and a corner handle, on top of every cell
+
     if let Some(i) = selected
         && let Some(c) = pg.cells.get(i)
     {
@@ -2254,9 +2180,6 @@ mod tests {
         assert_eq!(a, json!({"page": {"size": {"w": 5, "h": 2}}, "job": {"dpi": 300}}));
     }
 
-    /// The Print module's own templates: folders (empty ones too) are made through the menu's
-    /// prompt, templates move in and out, everything survives a new session, and deleting a folder
-    /// keeps its templates.
     #[test]
     fn template_folders_group_user_templates_and_persist() {
         let dir = lcc_testkit::TempDir::new("lcc-print-folders");
@@ -2268,7 +2191,7 @@ mod tests {
             LccApp::new(s, crate::Services::default())
         };
         let mut app = open();
-        // New Template Folder asks for a name first
+
         app.run(
             "ui.prompt",
             json!({"title": "New Template Folder", "hint": "Folder name", "command": "printui.createTemplateFolder", "key": "name"}),
@@ -2281,7 +2204,7 @@ mod tests {
         app.run("printui.createTemplateFolder", json!({"name": "Proofs"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Sheet", "folder": "weddings"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Plain"})).unwrap();
-        // saving over a name keeps its folder; a move changes only the folder
+
         app.run("printui.saveTemplate", json!({"name": "Sheet"})).unwrap();
         assert_eq!(app.print.user_templates.iter().find(|t| t.name == "Sheet").and_then(|t| t.folder.clone()).as_deref(), Some("Weddings"));
         let r = app.run("printui.moveTemplate", json!({"name": "Plain", "folder": "Proofs"})).unwrap();
@@ -2296,7 +2219,7 @@ mod tests {
         ] {
             assert!(app.run(id, p.clone()).is_err(), "{id} {p}");
         }
-        // a new session finds the folders and where each template is
+
         let mut again = open();
         let st = again.run("printui.state", json!({})).unwrap();
         assert_eq!(st["templateFolders"]["folders"].as_array().unwrap().len(), 3, "{st}");
@@ -2307,13 +2230,13 @@ mod tests {
             .map(|t| (t["name"].as_str().unwrap().into(), t["folder"].as_str().unwrap().into()))
             .collect();
         assert!(places.contains(&("Sheet".into(), "Weddings".into())) && places.contains(&("Plain".into(), "Proofs".into())), "{places:?}");
-        // a folder's rename follows its templates; its deletion keeps them
+
         let r = again.run("printui.renameTemplateFolder", json!({"name": "proofs", "to": "Contact Sheets"})).unwrap();
         assert!(r["templates"].as_array().unwrap().iter().any(|t| t["name"] == "Plain" && t["folder"] == "Contact Sheets"));
         let r = again.run("printui.deleteTemplateFolder", json!({"name": "Contact Sheets"})).unwrap();
         assert!(r["templates"].as_array().unwrap().iter().any(|t| t["name"] == "Plain" && t["folder"] == "User Templates"));
         assert_eq!(r["moved"], 1);
-        // a damaged print.json is ignored, and a stored template in an unlisted or hostile folder is tidied
+
         let hostile = json!({"userTemplates": [
             {"name": "Odd", "folder": "a\nb", "settings": serde_json::to_value(PrintSettings::default()).unwrap()},
             {"name": "Kept", "folder": " family ", "settings": serde_json::to_value(PrintSettings::default()).unwrap()},
@@ -2343,20 +2266,20 @@ mod tests {
         assert_eq!(app.print.template, None);
         app.run("printui.saveTemplate", json!({"name": "Mine"})).unwrap();
         assert!(app.run("printui.deleteTemplate", json!({"name": "Gone"})).is_err());
-        // a printer's PWG media name sets the page size (A5: 148 × 210 mm)
+
         app.run("printui.pageSetup", json!({"media": "iso_a5_148x210mm", "landscape": false})).unwrap();
         assert!((app.print.settings.page.size.w - 148.0 * 72.0 / 25.4).abs() < 0.1);
         assert!(app.run("printui.pageSetup", json!({"media": "bogus"})).is_err());
         assert!(app.run("printui.media", json!({"uri": ""})).is_err(), "no printer");
         assert!(dir.join("print.json").is_file());
-        // a new session finds them again
+
         let mut again = open();
         let st = again.run("printui.state", json!({})).unwrap();
         assert_eq!(st["userTemplates"], json!(["Mine"]));
         assert_eq!(st["template"], "Mine");
         assert_eq!(st["settings"]["job"]["dpi"].as_f64(), Some(200.0));
         assert!((again.print.settings.page.size.w - 148.0 * 72.0 / 25.4).abs() < 0.1);
-        // a damaged file is ignored, never a crash
+
         std::fs::write(dir.join("print.json"), b"{not json").unwrap();
         let mut broken = open();
         assert!(broken.run("printui.state", json!({})).unwrap()["userTemplates"].as_array().unwrap().is_empty());
@@ -2395,7 +2318,7 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lcc-print-retry");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // the config "directory" is a file, so print.json cannot be written
+
         let cfg = dir.join("cfg");
         std::fs::write(&cfg, b"").unwrap();
         let mut s = lcc_engine::Session::with_demo();
@@ -2407,10 +2330,10 @@ mod tests {
             assert!(persist(&mut app).is_err());
             assert_eq!(app.print.save_failed.as_ref().map(|f| f.1), Some(n));
         }
-        // bounded: the same contents are not retried forever
+
         assert!(persist(&mut app).is_ok());
         assert_eq!(app.print.save_failed.as_ref().map(|f| f.1), Some(SAVE_ATTEMPTS));
-        // once the directory is usable, the next change is saved
+
         std::fs::remove_file(&cfg).unwrap();
         std::fs::create_dir_all(&cfg).unwrap();
         app.print.settings.job.dpi = 300.0;
@@ -2451,7 +2374,7 @@ mod tests {
         let last = h.app.print.last.clone().unwrap();
         assert!(last.get("error").is_none(), "{last}");
         assert!(bytes.lock().unwrap().starts_with(b"%PDF-"));
-        // printer destination without a printer is refused up front
+
         assert!(h.app.run("printui.print", json!({"destination": "printer"})).is_err());
     }
 
@@ -2482,12 +2405,11 @@ mod tests {
             json!({"settings": {"job": {"dpi": 72, "color": {"intent": "relative", "adjust": true, "brightness": 20, "bit16": true}}}}),
         )
         .unwrap();
-        // one photo: every demo photo is a full-size procedural render (~3 CPU-minutes for the
-        // whole library in a debug build), which on a loaded CI runner outlasted any deadline
+
         app.run("printui.printOne", json!({"path": "Print.pdf"})).unwrap();
         let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        // until the job has reported: under load it may not be busy yet on the first frame
+
         while (h.app.print.busy || h.app.print.last.is_none()) && std::time::Instant::now() < deadline {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2538,8 +2460,6 @@ mod tests {
         assert!(jobs[0].document.starts_with(b"%PDF-"));
     }
 
-    /// The printer's own options come with its paper sizes, show in the Print Job panel, and go
-    /// out with the job; a bad choice is refused.
     #[test]
     fn printer_options_are_offered_drawn_and_sent() {
         use lcc_print::testprinter::{TestPrinter, TestPrinterConfig};
@@ -2579,7 +2499,7 @@ mod tests {
             (j.media_type.as_deref(), j.media_source.as_deref(), j.print_quality, j.sides.as_deref()),
             (Some("photographic-matte"), Some("photo"), Some(5), None)
         );
-        // trust settings: a bad fingerprint is refused, a good one is kept for saving
+
         assert!(h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "zz"})).is_err());
         h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "AB".repeat(32)})).unwrap();
         assert!(stored_json(&h.app.print)["trustedCertificates"][0]["printer"] == "printer.local:631");

@@ -1,39 +1,23 @@
-//! One star rating for the whole interface: the clickable row of five stars ([`Rating`]) and the
-//! painter-only helpers for stars drawn onto photos and captions ([`paint_rating`], [`paint_star`]).
-//! It replaces `widgets::stars` and the private star-painting loops of the grid badge, the film
-//! badges, the compare caption and the filter bar.
-//!
-//! ```ignore
-//! if let Some(r) = Rating::new("bottom", photo.rating).show(ui) { … }
-//! paint_rating(ui.painter(), pos, 3, RatingSize::Small, color);
-//! ```
-//!
-//! Hovering a star previews the rating a click would set; clicking the current rating clears it.
-//! The row is one Tab stop (the star of the current rating, or the first when unrated); inside it, ← and →
-//! lower and raise the rating (0 to 5) and the focus follows.
-
 use egui::{Color32, Key, Modifiers, Painter, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{announce_selected, register};
 
-/// Number of stars in a rating.
 const STARS: u8 = 5;
 
-/// How big a rating is drawn. Each size matches one of the renderers it replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatingSize {
-    /// Film badges: 8 px stars every 9 px.
+
     Small,
-    /// Grid badges and compare captions: 12 px stars every 13 px.
+
     Medium,
-    /// The clickable row (bottom bar, Info panel, filter bar): 14 px stars in 19 px cells.
+
     Large,
 }
 
 impl RatingSize {
-    /// Side of one painted star.
+
     pub fn icon(self) -> f32 {
         match self {
             Self::Small => 8.0,
@@ -42,7 +26,6 @@ impl RatingSize {
         }
     }
 
-    /// Distance from one painted star to the next in [`paint_rating`].
     pub fn step(self) -> f32 {
         match self {
             Self::Small => 9.0,
@@ -51,19 +34,15 @@ impl RatingSize {
         }
     }
 
-    /// Side of one clickable cell in a [`Rating`] row.
     fn cell(self) -> f32 {
         self.step() + 2.0
     }
 }
 
-/// Paint one star (outline or filled) centred in `rect`.
 pub fn paint_star(painter: &Painter, rect: Rect, filled: bool, color: Color32) {
     paint(painter, rect, if filled { Icon::StarFilled } else { Icon::Star }, color);
 }
 
-/// Paint `rating` filled stars in a row, the first one's left edge at `pos.x` and its vertical centre
-/// at `pos.y`. Returns the width the row takes (0 for no stars), so the caller can lay out what follows.
 pub fn paint_rating(painter: &Painter, pos: Pos2, rating: u8, size: RatingSize, color: Color32) -> f32 {
     let n = rating.min(STARS);
     let side = size.icon();
@@ -74,18 +53,14 @@ pub fn paint_rating(painter: &Painter, pos: Pos2, rating: u8, size: RatingSize, 
     f32::from(n) * size.step()
 }
 
-/// What the stars show once hovering is taken into account: the hovered star's rating previews over
-/// the current one.
 fn star_lit(i: u8, rating: u8, hover: Option<u8>) -> bool {
     i < hover.unwrap_or(rating)
 }
 
-/// The rating a click on star `n` (1 to 5) sets: clicking the current rating clears it.
 fn clicked_rating(current: u8, n: u8) -> u8 {
     if current == n { 0 } else { n }
 }
 
-/// The rating the arrow keys move to from `current`, if any.
 fn nudged_rating(current: u8, left: bool, right: bool) -> Option<u8> {
     match (left, right) {
         (true, false) if current > 0 => Some(current - 1),
@@ -94,7 +69,6 @@ fn nudged_rating(current: u8, left: bool, right: bool) -> Option<u8> {
     }
 }
 
-/// A row of five stars. Build it, then [`Rating::show`].
 pub struct Rating {
     id: String,
     rating: u8,
@@ -102,13 +76,11 @@ pub struct Rating {
 }
 
 impl Rating {
-    /// A rating of `rating` (0 to 5) whose stars are reachable as `star:{id}:{n}`.
+
     pub fn new(id: impl Into<String>, rating: u8) -> Self {
         Self { id: id.into(), rating: rating.min(STARS), ids_prefix: None }
     }
 
-    /// Register the stars under `{prefix}{n}` instead of `star:{id}:{n}`, for rows that already have
-    /// published automation ids (the filter bar's `filter:star3`).
     pub fn automation_ids(mut self, prefix: impl Into<String>) -> Self {
         self.ids_prefix = Some(prefix.into());
         self
@@ -125,7 +97,6 @@ impl Rating {
         ui.id().with(("rating-star", &self.id, i))
     }
 
-    /// Draw the row. Returns the new rating when a click or an arrow key changed it.
     pub fn show(self, ui: &mut Ui) -> Option<u8> {
         let t = Tokens::get(ui.ctx());
         let cell = RatingSize::Large.cell();
@@ -133,8 +104,7 @@ impl Rating {
         let mut hover_n = None;
         let mut focused_at = None;
         let mut cells = [Rect::NOTHING; STARS as usize];
-        // One Tab stop for the row, like a radio group: the star of the current rating (the first when
-        // unrated), plus whichever star already has the focus so it keeps it
+
         let stop = self.rating.max(1) - 1;
         for (i, slot) in (0..STARS).zip(cells.iter_mut()) {
             let id = self.star_id(ui, i);
@@ -152,7 +122,7 @@ impl Rating {
             }
             if resp.has_focus() {
                 focused_at = Some(i);
-                // ← and → step the rating instead of moving the focus to the neighbouring widget
+
                 ui.memory_mut(|m| {
                     m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() });
                 });
@@ -164,23 +134,21 @@ impl Rating {
         if focused && out.is_none() {
             let (left, right) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowLeft), i.consume_key(Modifiers::NONE, Key::ArrowRight)));
             if left || right {
-                // egui picked the neighbour to focus from this same key before the lock above could apply (the
-                // first arrow after Tab): cancel that move
+
                 ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
             out = nudged_rating(self.rating, left, right);
             if let Some(n) = out {
-                // keep the focus on the star that is now the row's Tab stop
+
                 let to = self.star_id(ui, n.max(1) - 1);
                 ui.memory_mut(|m| m.request_focus(to));
             } else if focused_at != Some(stop) {
-                // the rating changed from outside (undo, a shortcut, another photo): the focus follows the Tab stop
+
                 let to = self.star_id(ui, stop);
                 ui.memory_mut(|m| m.request_focus(to));
             }
         }
-        // The hovered star also gets the icon-button hover square, so hovering the current rating (where
-        // the preview looks the same) still shows feedback.
+
         let side = RatingSize::Large.icon();
         for (i, r) in (0..STARS).zip(cells) {
             if hover_n == Some(i + 1) {
@@ -193,14 +161,12 @@ impl Rating {
     }
 }
 
-/// A frameless star toggle for favourites: filled when `favorite`, named `name` for screen readers and as
-/// its tooltip, reachable as `widget` (a full automation id). A square one line tall.
 pub fn favorite_button(ui: &mut Ui, widget: String, favorite: bool, name: &str) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let side = ui.spacing().interact_size.y;
     let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     announce_selected(&resp, name, favorite);
-    // (rows scrolled out of view can't be clicked)
+
     if ui.is_rect_visible(r) {
         register(ui.ctx(), widget, r);
     }
