@@ -731,7 +731,7 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     if let Some(q) = p.analysis.and_then(|a| a.quality) {
         quality_card(ui, &q);
     }
-    if p.cull_report.is_some() || p.analysis.is_some() {
+    if has_scan_results(p) {
         let clear = text_button(ui, "clearAnalysis", crate::i18n::tr("Clear Analysis Results"), false);
         register(ui.ctx(), "button:clearAnalysis", clear.rect);
         if clear.clicked() {
@@ -934,7 +934,17 @@ fn cull_bar_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value_text: &str, fr
 /// Whether an analysis holds Assisted Culling's measures (not only an Image Quality Scanner result, whose sharpness the
 /// quality card already shows).
 fn has_cull_measures(a: &lcc_catalog::Analysis) -> bool {
-    a.cull_score.is_some() || a.suggested.is_some() || a.aesthetic.is_some() || a.group.is_some() || a.eyes_open.is_some() || a.quality.is_none()
+    a.cull_score.is_some()
+        || a.suggested.is_some()
+        || a.aesthetic.is_some()
+        || a.group.is_some()
+        || a.eyes_open.is_some()
+        || (a.quality.is_none() && (a.sharpness > 0.0 || a.clipped > 0.0))
+}
+
+/// Whether a photo holds results Clear Analysis Results removes (not only the AI aesthetic score, which it keeps).
+fn has_scan_results(p: &Photo) -> bool {
+    p.cull_report.is_some() || p.analysis.is_some_and(|a| a.quality.is_some() || has_cull_measures(&a))
 }
 
 /// The stars a culling run suggested as text, ★ filled and ☆ empty.
