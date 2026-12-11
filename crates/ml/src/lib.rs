@@ -10,6 +10,7 @@
 //!   the catalogue of known open-weights checkpoints (`laion/CLIP-ViT-B-32-laion2B-s34B-b79K`).
 //! - [`encoder`], [`tokenizer`], [`weights`] and [`clip`]: clean-room MIT CLIP ViT + BPE text transformer encoder on
 //!   `candle-core`.
+//! - [`tags`]: AI keywords (#1945): zero-shot CLIP keywords over a vocabulary of words.
 //! - [`aesthetic`]: the AI aesthetic score (#488), a linear head on CLIP embeddings (zero-shot from captions, or fitted
 //!   to the user's ratings).
 //! - [`store`]: versioned binary embedding cache (`ml-embeddings-<id>.bin`) with atomic writes and torn-tail recovery.
@@ -34,6 +35,7 @@ pub mod onnx;
 pub mod orient;
 pub mod queue;
 pub mod store;
+pub mod tags;
 pub mod tokenizer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod weights;

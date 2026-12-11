@@ -247,8 +247,9 @@ fn op_variants_are_versioned() {
     /// `Photo.companion_jpeg` (the raw's companion JPEG, issue #1692); v25: `Meta.source_colour` (the source file's bits
     /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996); v27:
     /// `Analysis.ai_aesthetic` (the AI aesthetic score, issue #488); v28: no new field, the v4 store's
-    /// records carry checksums (`crate::sealed`, issue #1903).
-    const NEWEST_FIELDS: u32 = 28;
+    /// records carry checksums (`crate::sealed`, issue #1903); v29:
+    /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000).
+    const NEWEST_FIELDS: u32 = 29;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
     let _vignetting = since(&Op::AddVignettingMap {

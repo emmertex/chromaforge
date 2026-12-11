@@ -244,6 +244,8 @@ const METADATA: &[&str] = &[
     "file.importKeywords",
     "file.exportKeywords",
     "keyword.purgeUnused",
+    "---",
+    "photo.aiKeywords",
 ];
 
 const VIEW: &[&str] = &[
@@ -290,6 +292,7 @@ const WINDOW: &[&str] = &[
     "view.slideshow=Impromptu Slideshow",
     "---",
     "@Panels",
+    "@Second Histogram",
     "@Screen Mode",
     "@Lights Out",
     "@Secondary Display",

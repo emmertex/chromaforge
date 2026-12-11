@@ -35,6 +35,14 @@ Shared queue/device/model backend (`crates/ml`, `lcc-ml`, L3) for semantic searc
   - `ml.orientation.fit {ids?, out?, steps?, wait?}`: full-batch softmax regression on upright library photos; 1-in-5 hash holdout picks lowest threshold achieving 98% accuracy, then refits all; saves `<models>/orientation-<model id>.json` (matched by exact `embedder` tag). `wait: false` runs async under `mlOrient` (Settings ▸ AI Models ▸ Orientation classifier).
   - `ml.orientation.clear`, `ml.orientation.status`; `lcc_ml::orient::builtin` slot exists (none bundled yet).
 
+## AI keywords (#1945)
+
+- **`lcc_ml::tags`:** zero-shot keywords from CLIP. Each vocabulary word is embedded as `"a photo of <word>"` by the text tower; a photo's search embedding is compared with each by cosine, and `pick` keeps words with cosine ≥ `minScore` (0.20) **and** ≥ `minZ` (2.0) standard deviations above the photo's mean over the vocabulary, best first, at most `maxKeywords` (8). Built-in vocabulary `BUILTIN` (~330 original everyday subjects); user `extra` and `banned` lists; `vocabulary_key` fingerprints a list.
+- **Engine (`crates/engine/src/ml_tags.rs`):** `photo.aiKeywords {ids?, skipTagged?: true, apply?: true, writeFiles?, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?}`: words job `aikw:words` (vectors cached per model tag + list), photos not yet in the search index queued at interactive priority, then one `"AI Keywords"` `SetMeta` batch. Skips photos that already have keywords. Sidecars written with `writeFiles` or XMP auto-write. Activity row `mlKeywords` (`"Finding keywords · n of m"`); background runs finish in `ml.pump` (`keywordsBusy`, `keywordsDone`).
+- **`ml.keywords.settings {builtin?, extra?, banned?, maxKeywords?, minScore?, minZ?, parent?, reset?}`** → saved as `<models>/ai-keywords.json` (read capped, out-of-range values reset).
+- **UI:** Metadata ▸ Find Keywords with AI; toast on finish; missing CLIP offers Settings ▸ AI Models.
+- **Next:** Florence-2-base captions via ONNX Runtime (desktop), written to `meta.caption`.
+
 ## AI aesthetic score (#488)
 
 - **Head (`crates/ml/src/aesthetic.rs`):** `score = 1 + 9·sigmoid(w·e + b)` on the unit-length CLIP embedding the store already holds. **Prompts** head (zero-shot): mean good-caption minus mean bad-caption text embedding (`aesthetic::PROMPTS`, 5 pairs) × CLIP's logit scale 100, so `sigmoid` is the two-way softmax CLIP gives each pair (CLIP-IQA idea, Wang et al. 2023, reference only). **Fitted** head: ridge regression in logit space on the library's ratings (stars 1–5 → 2–10, reject → 1), pulled towards the prompts head (`λ·n·‖w − w0‖²`), λ chosen from a grid on a 1-in-5 hash holdout, exact Cholesky in `f64`, refitted on all; report: held-out Spearman, the prompts head's Spearman, MAE. ≥ 20 rated indexed photos, ≤ 20 000 sampled. JSON `aesthetic-<model id>.json` beside the models (version/shape/finite/embedder-tag checked, 1 MiB cap).

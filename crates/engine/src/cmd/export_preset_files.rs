@@ -232,20 +232,6 @@ fn canon(key: &str) -> String {
 /// Most settings with no counterpart here one preset's report names; the rest are counted.
 pub const MAX_UNREAD_LISTED: usize = 50;
 
-/// What the report says of a Lightroom key that has no counterpart here and needs more than its
-/// name said (keyed by [`canon`]). The person-name settings are privacy settings: the files may
-/// carry names the preset meant to leave out.
-const UNREAD_NOTES: &[(&str, &str)] = &[
-    (
-        "includefacetagsaskeywords",
-        "person names as keywords: not carried over; turn on Remove Person Info in the Export dialog to keep names out of the files",
-    ),
-    (
-        "includefacetagsiniptc",
-        "person names in IPTC: not carried over; turn on Remove Person Info in the Export dialog to keep names out of the files",
-    ),
-];
-
 /// A Lightroom preset's settings table that remembers which keys were looked at, so the keys
 /// nothing looked at can be reported by name (FX-222) instead of dropped.
 struct Src<'a> {
@@ -312,10 +298,7 @@ impl<'a> Src<'a> {
             total += 1;
             if rows.len() < MAX_UNREAD_LISTED {
                 let name: String = key.chars().take(64).collect();
-                let what = match UNREAD_NOTES.iter().find(|(k, _)| *k == c) {
-                    Some((_, note)) => (*note).to_string(),
-                    None => "no counterpart here".to_string(),
-                };
+                let what = "no counterpart here";
                 let value = match value {
                     Lua::Bool(b) => format!(" = {b}"),
                     Lua::Num(n) if n.is_finite() => format!(" = {n}"),
@@ -747,6 +730,26 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
             unmapped.push("remove person info (not readable as on or off: person info is removed)".into());
         }
         None => {}
+    }
+    // Lightroom's person-name switches: off means the files must not name people, which only Remove Person Info does
+    // here, so off (or a value that can't be read) turns it on (#1817, as an unreadable privacy value does, FX-142);
+    // on is named, since the person keywords then go out as keywords and face regions are never written
+    for (key, what) in [("includeFaceTagsAsKeywords", "person names as keywords"), ("includeFaceTagsInIptc", "person names in IPTC")] {
+        let Some((name, value)) = lfind(src.v, key).filter(|(_, v)| !matches!(v, Lua::Nil)) else { continue };
+        let _ = src.get(key);
+        let name: String = name.chars().take(64).collect();
+        match bool_of(value) {
+            Some(true) => unmapped.push(format!(
+                "setting `{name}` = true ({what}: not carried over; turn on Remove Person Info in the Export dialog to keep names out of the files)"
+            )),
+            off => {
+                o.insert("removePersonInfo".into(), json!(true));
+                let value = if off.is_some() { " = false" } else { "" };
+                unmapped.push(format!(
+                    "setting `{name}`{value} ({what} left out: Remove Person Info is turned on, which keeps person keywords out of the files)"
+                ));
+            }
+        }
     }
     let no_videos = src.bool("includeVideoFiles") == Some(false);
     if src.str("export_videoFileHandling").is_some_and(|s| s.eq_ignore_ascii_case("exclude")) || no_videos {

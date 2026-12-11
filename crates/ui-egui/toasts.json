@@ -234,6 +234,14 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast_error::<text>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fitted to {n} rated photos",
    "class": "result"
   },
@@ -1487,6 +1495,15 @@
    "key": "crates/ui-egui/src/panels/left.rs::folder_drop_target::toast::<why>",
    "class": "refusal",
    "note": "a drop that is not allowed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_onto_folder::toast::<why>",
+   "class": "refusal",
+   "note": "a folder drop that is not allowed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_onto_folder::toast_error::<e>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::say_nothing_moved::toast::Already in “{}”",

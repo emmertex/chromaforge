@@ -322,6 +322,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::ConfirmPurge { .. } => "Delete Permanently",
         Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
         Dialog::MovePhotos { .. } => "Move Photos",
+        Dialog::MoveFolder { .. } => "Move Folder",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
             "Import Capture One Catalog"
@@ -2048,6 +2049,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
                     c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
                 }
+                Dialog::MoveFolder { name, into_name, dont_ask, .. } => {
+                    ui.label(crate::i18n::tr_format!("Move the folder “{}” into “{}”?", name, into_name));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Everything in it moves on disk and its photos follow. Edit → Undo moves it back."))
+                            .color(t.text_dim),
+                    );
+                    ui.add_space(4.0);
+                    let c = crate::dialog_frame::checkbox(ui, dont_ask, crate::i18n::tr("Don't ask again"));
+                    crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
+                    c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
+                }
                 d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
                 Dialog::LightroomCatalog { folder, catalog } => {
                     ui.label(crate::i18n::tr("This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"));
@@ -2382,7 +2395,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ConfirmPurge { .. } => "Delete Permanently",
                     Dialog::ConfirmRemoval { .. } => "Remove",
                     Dialog::SaveEffect { .. } => "Create",
-                    Dialog::MovePhotos { .. } => "Move",
+                    Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } => "Move",
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
                     Dialog::MoveKeyword { .. } => "Merge Keywords",
                     Dialog::KeywordSet { .. } => "Save",
@@ -2633,8 +2646,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 close = true;
             }
+            // a folder made or renamed is shown in Folders, in its place (issue #2000)
+            Ok(r) if matches!(&dlg, Dialog::TextPrompt { command, .. } if command == "folder.create" || command == "folder.rename") => {
+                if let Some(path) = r.field("path").as_str() {
+                    crate::panels::left::show_folder(app, path);
+                }
+                close = true;
+            }
             // a prompt (Rename Folder, …) that is refused closes and says why
-            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::TextPrompt { .. }) => {
+            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } | Dialog::TextPrompt { .. }) => {
                 app.toast_error(ctx, e);
                 close = true;
             }
@@ -3724,6 +3744,14 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 app.ui.settings.ask_before_move = false;
             }
             Ok(json!({"moved": moved}))
+        }
+        Dialog::MoveFolder { path, into, dont_ask, .. } => {
+            let r = crate::panels::left::move_folder(app, path, into)?;
+            // only a move that happened turns the question off
+            if *dont_ask {
+                app.ui.settings.ask_before_move = false;
+            }
+            Ok(r)
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom or Capture One Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {
@@ -5377,7 +5405,8 @@ const SIZE_MP: ControlSpec = ControlSpec { decimals: 1, ..spec("export.sizeMp", 
 const SIZE_PCT: ControlSpec = spec("export.sizePercent", "Percent", 1.0, 400.0, 50.0, 1.0);
 // the accepted ranges are the engine's (`lcc_engine::export::*_RANGE`, FX-238): the start number takes all of them (typed;
 // 0 names from 1 as 1 does), the sliders of the other options span the part of theirs a drag can use (a test keeps
-// them inside, so the dialog never writes what `app.export` refuses)
+// them inside, so the dialog never writes what `app.export` refuses); a value typed in ppi, file-size limit or pixels
+// may go past its slider up to the accepted range (`widgets::typed_range`, #1817)
 const START_NUMBER: ControlSpec = spec(
     "export.startNumber",
     "Start number",
@@ -6296,6 +6325,18 @@ mod export_range_tests {
         for s in [&SIZE_PX, &SIZE_W, &SIZE_H, &SIZE_MP, &SIZE_PCT] {
             inside(s, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1);
         }
+        // a value typed in a field may go past the slider, as far as the export accepts (#1817), and still passes
+        for (key, spec, typed, want) in
+            [("ppi", &PPI, "2400", 2400.0), ("ppi", &PPI, "99999", f64::from(PPI_RANGE.1)), ("limitKb", &LIMIT_KB, "50000", 50_000.0)]
+        {
+            let got = crate::widgets::typed_value(spec, typed);
+            assert_eq!(got, Some(want), "{key} typed {typed}");
+            let params = serde_json::json!({ key: want as u64 });
+            assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {want}");
+        }
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "40000"), Some(40_000.0));
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "3"), Some(16.0), "never below the slider's least");
+        assert_eq!(crate::widgets::typed_value(&QUALITY, "150"), Some(100.0), "other fields keep their sliders' range");
         // and what the dialog can write at either end passes the validator
         for (key, spec) in [("ppi", &PPI), ("limitKb", &LIMIT_KB), ("startNumber", &START_NUMBER)] {
             for v in [spec.min, spec.default, spec.max] {

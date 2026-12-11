@@ -2233,12 +2233,17 @@ impl Embedded {
 
 /// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
 /// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
-/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+/// OpenEXR holds only its standard header attributes ([`lcc_meta::exr_leaves_out`], #1806). `None` for other formats,
+/// or when nothing was left out.
 fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
     let meta = meta?;
     let (left, format, keep) = match o.format {
         ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
-        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        ExportFormat::Exr => (
+            lcc_meta::exr_leaves_out(meta),
+            "OpenEXR files hold only owner, caption, capture date, GPS position and exposure",
+            "a 32-bit float TIFF (which keeps the HDR values)",
+        ),
         _ => return None,
     };
     (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
@@ -2684,7 +2689,8 @@ fn encode_deep_with_alpha(
             let lin: Vec<f32> =
                 v.as_chunks::<3>().0.iter().flat_map(|p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2])).collect();
             let opts = lcc_codecs::ExrOptions { half: o.bit_depth != Some(32), primaries };
-            return lcc_codecs::encode_exr(w, h, 3, &lin, &opts).map_err(|e| e.to_string());
+            let header = meta_src.map(exr_metadata);
+            return lcc_codecs::encode_exr_with_metadata(w, h, 3, &lin, &opts, header.as_ref()).map_err(|e| e.to_string());
         }
         (ExportFormat::Avif, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
             lcc_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())
@@ -2695,6 +2701,26 @@ fn encode_deep_with_alpha(
         (f, _) => return Err(format!("{f:?} export is 8-bit only")),
     };
     r.map_err(|e| e.to_string())
+}
+
+/// The OpenEXR header attributes for `meta`: the part [`lcc_meta::exr_carries`] picks (#1806), the copyright notice
+/// (or the creator) as `owner`, the caption as `comments`, the capture time as local `capDate` and `utcOffset`
+/// (seconds, UTC = local + offset), the position, and the exposure time, f-number and ISO.
+fn exr_metadata(meta: &Metadata) -> lcc_codecs::ExrMetadata {
+    let m = lcc_meta::exr_carries(meta);
+    let date = m.capture_time.map(|t| format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second));
+    lcc_codecs::ExrMetadata {
+        owner: m.copyright.or(m.artist),
+        comments: m.caption,
+        capture_date: date,
+        utc_offset: m.capture_time.and_then(|t| t.offset_minutes).map(|o| -(f32::from(o) * 60.0)),
+        latitude: m.gps.map(|g| g.latitude as f32),
+        longitude: m.gps.map(|g| g.longitude as f32),
+        altitude: m.gps.and_then(|g| g.altitude).map(|a| a as f32),
+        exposure: m.exposure_time.map(|v| v as f32),
+        aperture: m.f_number.map(|v| v as f32),
+        iso_speed: m.iso.map(|v| v as f32),
+    }
 }
 
 /// Whether the export of `photo` under `o` leaves out its location (GPS and place names).
@@ -2998,6 +3024,13 @@ pub fn prepare_export(session: &mut crate::Session, id: lcc_catalog::PhotoId, o:
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     prepare_batch_guarded(session, ids, o, &guard)
+}
+
+/// [`prepare_batch`] of still images: a video clip gives its poster frame ([`prepare_still`]), not a movie (Email Photo's
+/// attachments, #1800).
+pub fn prepare_batch_stills(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    ids.iter().enumerate().map(|(i, id)| prepare_as(session, *id, o, i + 1, guard.clone(), false)).collect()
 }
 
 /// [`prepare_batch`] against a `guard` the caller shares with other batches (a run of several presets prepares one batch
@@ -6232,7 +6265,8 @@ mod tests {
         p.meta.keywords = vec!["Places|Lisbon".into(), "travel|Italy".into(), "draft".into()];
         let m = export_metadata(&p, &c, &ExportOptions::default()).unwrap();
         assert_eq!(m.keywords, ["Lisbon", "Italy", "travel"]);
-        assert_eq!(m.hierarchical_keywords, ["Places|Lisbon", "travel|Italy"]);
+        // `Places` is left out of export: it isn't a level of `Lisbon`'s path either (#1783)
+        assert_eq!(m.hierarchical_keywords, ["Lisbon", "travel|Italy"]);
         let jpg = encode_with_metadata(&test_image(), &ExportOptions::default(), Some(&m)).unwrap();
         let back = lcc_meta::extract(&jpg);
         assert_eq!((back.keywords, back.hierarchical_keywords), (m.keywords.clone(), m.hierarchical_keywords.clone()));

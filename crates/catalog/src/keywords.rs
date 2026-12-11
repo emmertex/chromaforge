@@ -473,8 +473,8 @@ impl Catalog {
     }
 
     /// What exported files carry for a photo with these keywords (Lightroom Classic's keyword tag
-    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere; otherwise its name
-    /// and full path, the keywords containing it that are exported themselves (unless "export
+    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere, not even as a level of
+    /// another keyword's path; otherwise its name and its path (the levels that are exported), the keywords containing it that are exported themselves (unless "export
     /// containing keywords" is off) and synonyms (unless "export synonyms" is off). Each name once,
     /// whatever its case.
     pub fn export_keywords(&self, keywords: &[String]) -> ExportKeywords {
@@ -515,6 +515,17 @@ impl Catalog {
                 }
             };
             names(levels.len().saturating_sub(1), me);
+            // the containing keywords that go out: a keyword left out of export goes nowhere, also not as a level of
+            // another keyword's hierarchical path (`Places|Lisbon` with `Places` left out is written `Lisbon`, #1783)
+            let mut kept: Vec<&str> = Vec::with_capacity(levels.len());
+            for at in 0..levels.len().saturating_sub(1) {
+                let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
+                if !left_out(info(&parent))
+                    && let Some(name) = levels.get(at)
+                {
+                    kept.push(name);
+                }
+            }
             if me.export_containing {
                 for at in (0..levels.len().saturating_sub(1)).rev() {
                     let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
@@ -524,7 +535,10 @@ impl Catalog {
                     }
                 }
             }
-            push(&mut out.hierarchical, &mut paths_seen, &path);
+            if let Some(leaf) = levels.last() {
+                kept.push(leaf);
+            }
+            push(&mut out.hierarchical, &mut paths_seen, &kept.join("|"));
         }
         out
     }
@@ -1624,7 +1638,8 @@ mod tests {
     }
 
     /// A keyword not included on export is left out, path and all; a parent left out (a keyword that
-    /// only organizes others) isn't exported as a containing keyword, but its children are.
+    /// only organizes others) isn't exported as a containing keyword, nor as a level of its children's
+    /// paths (#1783), but its children are.
     #[test]
     fn keywords_left_out_of_export_stay_out() {
         let mut c = Catalog::new();
@@ -1633,7 +1648,13 @@ mod tests {
         c.apply(Op::SetKeyword { path: "draft".into(), info: Some(out) }).unwrap();
         let (flat, paths) = exported(&c, &["Places|Lisbon", "draft"]);
         assert_eq!(flat, ["Lisbon"]);
-        assert_eq!(paths, ["Places|Lisbon"]);
+        assert_eq!(paths, ["Lisbon"]);
+        // a level in the middle leaves the path; the ones around it stay
+        c.apply(Op::SetKeyword { path: "travel|Italy".into(), info: Some(KeywordInfo { include_on_export: false, ..KeywordInfo::default() }) })
+            .unwrap();
+        let (flat, paths) = exported(&c, &["travel|Italy|Rome"]);
+        assert_eq!(flat, ["Rome", "travel"]);
+        assert_eq!(paths, ["travel|Rome"]);
     }
 
     /// Without "export containing keywords" only the keyword's own name goes out flat; synonyms go

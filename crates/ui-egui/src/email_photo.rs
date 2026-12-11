@@ -67,15 +67,14 @@ fn number(p: &Value, key: &str, default: u64, range: (u64, u64)) -> Result<u64, 
     }
 }
 
-/// The export the copies are made with: sRGB JPEGs of at most `edge` pixels on the long side, no location. A video clip
-/// in the selection is a movie, not a JPEG, so the same limit sizes it (`videoMaxSide`; it never upscales): without it
-/// the whole clip would be transcoded at full size and attached (FX-197).
+/// The export the copies are made with: sRGB JPEGs of at most `edge` pixels on the long side, never enlarged, no
+/// location. A video clip in the selection is attached as its poster frame, a JPEG like the rest ([`start`], #1800): a
+/// movie, even a small one, is more than most mail providers take.
 fn options(edge: u64, quality: u64) -> Result<lcc_engine::export::ExportOptions, String> {
     lcc_engine::export::ExportOptions::from_params(&json!({
         "format": "jpeg",
         "quality": quality,
         "longEdge": edge,
-        "videoMaxSide": edge,
         "colorSpace": "srgb",
         "removeLocation": true,
     }))
@@ -101,7 +100,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
     let opts = options(edge, quality)?;
     let after = app.session.after_export(&opts)?;
-    let items = lcc_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+    let items = lcc_engine::export::prepare_batch_stills(&mut app.session, &ids, &opts)?;
     let dir = email::temp_dir(lcc_brand::BINARY)?;
     let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None, ..Default::default() };
     let desktop = app.session.desktop.clone();
@@ -210,13 +209,10 @@ mod tests {
         assert!(note(&json!({"folder": "/tmp/x", "why": "no mail program"})).contains("/tmp/x"));
     }
 
-    /// FX-197: the long-edge limit sizes a video clip's movie too, at, below and above the clip's size (it never upscales).
+    /// #1800: a video clip is attached as its poster frame, a JPEG held to the long edge like a still (never enlarged),
+    /// not as a movie (FX-197 sent a smaller movie).
     #[test]
-    fn the_long_edge_also_limits_a_video_clips_movie() {
-        for edge in [u64::from(EDGE_RANGE.0), 640, u64::from(EDGE_RANGE.1)] {
-            let o = options(edge, 80).unwrap();
-            assert_eq!(o.video_max_side, Some(edge as u32), "longEdge {edge}");
-        }
+    fn a_video_clip_is_attached_as_its_poster_frame() {
         let dir = lcc_testkit::TempDir::new("lcc-email-clip");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -234,15 +230,17 @@ mod tests {
             finish(&mut app);
             let result = app.last_export_result.clone().expect("the batch reports");
             let f = result["files"].as_array().unwrap()[0].clone();
-            assert!(f["path"].as_str().is_some_and(|p| p.ends_with(".mp4")), "{result}");
-            if let Some(dir) = f["path"].as_str().and_then(|p| std::path::Path::new(p).parent()) {
+            let path = f["path"].as_str().unwrap_or_default().to_string();
+            assert!(path.ends_with(".jpg"), "{result}");
+            assert!(f.get("video").is_none(), "{result}");
+            assert!(std::fs::read(&path).unwrap().starts_with(&[0xFF, 0xD8]), "{path} is a JPEG");
+            if let Some(dir) = std::path::Path::new(&path).parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
             (f["width"].as_u64().unwrap(), f["height"].as_u64().unwrap())
         };
-        assert_eq!(run(160), (160, 90), "below the clip's size: the movie is made small");
-        assert_eq!(run(320), (320, 180), "at the clip's size: unchanged");
-        assert_eq!(run(640), (320, 180), "above it: never upscaled");
+        assert_eq!(run(160), (160, 90), "below the clip's size: made small");
+        assert_eq!(run(640), (320, 180), "above it: never enlarged");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
