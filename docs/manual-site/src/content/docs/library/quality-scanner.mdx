@@ -101,6 +101,7 @@ chromaforge-cli run --library ~/Pictures/MyLibrary photo.qualityScan '{"scope": 
 - **`photo.qualityScan`** takes `scope` (`selected`, `view`, `folder` with `path`, or `catalog`), `ids`, `accepted`, `rejected`, `applyFlags`, `rescan`, `weights`, `faceAware` (bool, default `true`), `autoRate`, `overwriteMetadata`, `starBreaks` (five numbers, 0–100, not decreasing), `wait`, `cancel` and `status`.
 - **`faceAware`** measures sharpness inside the photo's detected face boxes so background bokeh doesn't lower the score, falling back to the whole frame when a photo has no measurable face; `--no-face-aware` (or `faceAware: false`) measures the whole frame for every photo.
 - The summary carries `rated` (photos whose rating the scan changed) beside `flagged`, `accepted`, `pending` (of which `unscored` had nothing to score) and `rejected`, and each photo in `photos` carries the `rating` it has after the scan.
+- **`wait`** runs the scan to its end and answers its summary; past 30 minutes it answers the progress so far (`timedOut`) and the scan goes on. Without a window (`chromaforge-cli run`), a scan still running when the commands are done is finished before the program exits, so its scores are kept; the MCP server stops it instead and keeps what it measured.
 - **`photo.qualityScanPump`** takes a finished background scan in and writes it; the MCP server reaches the same commands. See [Commands](../../automate/commands/) and [Command line](../../automate/cli/).
 
 <Aside type="note" title="Modern layout">

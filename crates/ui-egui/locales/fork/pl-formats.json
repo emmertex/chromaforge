@@ -278,7 +278,6 @@
   "Version {version}": "Wersja {version}",
   "Version {version} is available": "Dostępna jest wersja {version}",
   "Version {version} is available.": "Dostępna jest wersja {version}.",
-  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Klipy wideo nie zostały obrócone ({n}): ich klatki są pokazywane tak, jak zostały nagrane.",
   "Video in {dir}": "Wideo w {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Kalibracji winietowania nie zastosowano do {n} zdjęć: brak odniesienia dla ich aparatu, obiektywu i przysłony",
   "Waiting for {names} to stop…": "Oczekiwanie na zatrzymanie: {names}…",

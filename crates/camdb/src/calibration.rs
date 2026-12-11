@@ -146,6 +146,11 @@ pub struct CameraModel {
     /// (issue #1485); `None`: unknown, raws get nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_baseline_exposure: Option<f64>,
+    /// EV a converted DNG of this camera gets in place of its own `BaselineExposure`. `Some(0.0)` when fitted on raws
+    /// alone: the tone then holds the camera's baseline, which the DNG's own tag would add a second time (issue
+    /// #1485). `None`: the DNG's own stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dng_baseline_exposure: Option<f64>,
 }
 
 /// A named look on top of the camera model.
@@ -382,6 +387,9 @@ impl Calibration {
         if self.camera.raw_baseline_exposure.is_some_and(|b| !b.is_finite() || b.abs() > MAX_RAW_BASELINE) {
             return Err(Error(format!("{name}: the raw baseline exposure is out of range")));
         }
+        if self.camera.dng_baseline_exposure.is_some_and(|b| !b.is_finite() || b.abs() > MAX_RAW_BASELINE) {
+            return Err(Error(format!("{name}: the DNG baseline exposure is out of range")));
+        }
         if self.looks.is_empty() || self.looks.len() > MAX_LOOKS {
             return Err(Error(format!("{name}: needs 1 to {MAX_LOOKS} looks")));
         }
@@ -469,6 +477,7 @@ impl Calibration {
             forward_matrix: m.forward_matrix.map(Some),
             baseline_exposure: look.baseline_exposure_offset,
             raw_baseline_exposure: m.raw_baseline_exposure.unwrap_or(0.0),
+            dng_baseline_exposure: m.dng_baseline_exposure,
             profile: ProfileLook {
                 hue_sat_map: m.hue_sat_map.clone().map(|[a, b]| [Some(a), Some(b)]).unwrap_or_default(),
                 look_table: look.look_table.clone(),
@@ -583,6 +592,7 @@ mod tests {
                 forward_matrix: [fm, fm],
                 hue_sat_map: Some([table.clone(), table.clone()]),
                 raw_baseline_exposure: None,
+                dng_baseline_exposure: None,
             },
             looks: vec![
                 Look {
@@ -695,6 +705,10 @@ mod tests {
         let mut c = c;
         c.camera.raw_baseline_exposure = Some(0.25);
         assert_eq!(Calibration::parse(&c.to_json().unwrap()).unwrap(), c);
+        assert!(!c.to_json().unwrap().contains("dng_baseline_exposure"), "an unset DNG baseline isn't written");
+        c.camera.raw_baseline_exposure = None;
+        c.camera.dng_baseline_exposure = Some(0.0);
+        assert_eq!(Calibration::parse(&c.to_json().unwrap()).unwrap(), c);
     }
 
     #[test]
@@ -776,11 +790,17 @@ mod tests {
             let mut c = ok.clone();
             c.camera.raw_baseline_exposure = Some(b);
             cases.push(c);
+            let mut c = ok.clone();
+            c.camera.dng_baseline_exposure = Some(b);
+            cases.push(c);
         }
         // non-finite ones are refused too; as text they can only be `null`, which reads as none
         for b in [f64::NAN, f64::INFINITY] {
             let mut c = ok.clone();
             c.camera.raw_baseline_exposure = Some(b);
+            assert!(c.validate().is_err());
+            let mut c = ok.clone();
+            c.camera.dng_baseline_exposure = Some(b);
             assert!(c.validate().is_err());
         }
         // a lens is an identifier like the model: no paths, control characters, empties or huge strings

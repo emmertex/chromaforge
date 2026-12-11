@@ -288,7 +288,6 @@
   "Version {version}": "Versi {version}",
   "Version {version} is available": "Versi {version} tersedia",
   "Version {version} is available.": "Versi {version} tersedia.",
-  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Klip video tidak diputar ({n}): bingkainya ditampilkan seperti saat direkam.",
   "Video in {dir}": "Video di {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Kalibrasi vignet tidak diterapkan pada {n} foto: tidak ada referensi untuk kamera, lensa, dan bukaannya",
   "Waiting for {names} to stop…": "Menunggu {names} berhenti…",
