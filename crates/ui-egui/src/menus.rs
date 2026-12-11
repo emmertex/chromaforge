@@ -2679,12 +2679,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             crate::export_task::start_contact_sheet(app, &params)
         }
-        // File ▸ Export…, ⇧E, the top bar's Export button: the Export module on the desktop, the
-        // dialog on touch layouts (no room there for the module's settings column)
-        "file.export" => {
-            let to = if crate::modern::on(app) { "dialog.export" } else { "module.export" };
-            app.run(to, json!({}))
-        }
+        // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
+        // exporting or cancelling leaves you where you were, with the same photos selected. The
+        // module bar still opens the Export module
+        "file.export" => app.run("dialog.export", json!({})),
         "dialog.export" => {
             let prev = app.session.last_export.clone().unwrap_or_default();
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
