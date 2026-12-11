@@ -2348,7 +2348,8 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
         "people" | "concept" => {
             // one picker at a time, its selection combined with the selected mask
             app.mask_pick_op = Some(op.to_string());
-            app.ui.people_pick = (kind == "people").then(|| (0, Vec::new()));
+            app.ui.people_pick = (kind == "people").then(|| (Vec::new(), Vec::new()));
+            app.ui.people_separate = false;
             app.ui.concept_pick = kind == "concept";
             return;
         }
@@ -2539,7 +2540,8 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
         "people" => {
             app.ui.concept_pick = false;
             app.mask_pick_op = None;
-            app.ui.people_pick = Some((0, Vec::new()));
+            app.ui.people_pick = Some((Vec::new(), Vec::new()));
+            app.ui.people_separate = false;
         }
         "concept" => {
             app.ui.people_pick = None;

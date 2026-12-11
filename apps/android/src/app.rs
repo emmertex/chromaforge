@@ -35,11 +35,12 @@ pub fn main(activity: AndroidApp) {
     });
 
     // the system asking for memory (`onTrimMemory`): the GPU's recycled buffers and the allocator's free
-    // pages go at once, on the activity's thread (an app in the background draws no frames, which
-    // would otherwise do it); the caches the frames own follow in the next frame (`App::raw_input_hook`)
+    // pages go at once, on a thread of its own so the activity's thread does not wait (an app in the background
+    // draws no frames, which would otherwise do it); the caches the frames own follow in the next frame
+    // (`App::raw_input_hook`)
     lcc_android_host::set_trim_handler(Box::new(|level| {
         if level >= lcc_android_host::trim::RUNNING_LOW {
-            lcc_engine::memory::trim_now();
+            lcc_engine::memory::trim_in_background();
         }
     }));
     let host = match Host::new(&activity) {

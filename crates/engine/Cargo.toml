@@ -83,6 +83,7 @@ chrono = { workspace = true }
 # OS change notifications for folder polling (folder_watch::os)
 notify = { workspace = true }
 lcc-fetch = { workspace = true }
+lcc-net = { workspace = true }
 lcc-genfill = { workspace = true, features = ["cloud"] }
 # auto updates: the release feed, the download, and starting the install
 lcc-updater = { workspace = true }
@@ -147,8 +148,6 @@ name = "subject_bench"
 required-features = ["sam"]
 
 [dev-dependencies]
-# tests/net_fetch_parity.rs runs both HTTP stacks on the same inputs
-lcc-net = { workspace = true }
 # EXR export tests read the files back
 exr = { workspace = true }
 lcc-fuzzkit = { workspace = true }

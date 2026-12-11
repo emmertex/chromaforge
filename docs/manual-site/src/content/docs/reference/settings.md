@@ -272,6 +272,10 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - Shows whether the AI orientation classifier is **Not fitted**, **Fitting…**, **Fitted** (photo count, held-out accuracy, date, and saved file), or **Built-in**.
 - **Fit from Open Library** / **Re-fit from Open Library** fits the classifier in the background on the open library's upright photos (with a progress row in the activity stack and a **Cancel** button); **Clear…** removes the saved classifier file after confirming. See [AI auto orientation](../../ai/orientation/).
 
+### AI aesthetic score
+- Shows whether the score comes **From captions** or is **Fitted to your ratings** (with how well the fit agreed with held-out ratings, next to the captions alone), how many photos are scored, and how many more ratings a fit needs.
+- **Fit to My Ratings** / **Re-fit to My Ratings** fits it in the background to the open library's star ratings and rejects (at least 20 indexed; a **Cancel** button while it runs); **Reset to Captions** removes the fitted file. See [AI aesthetic score](../../ai/aesthetic/).
+
 ## Generative Fill
 - One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See

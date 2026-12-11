@@ -139,6 +139,8 @@ const NUMBER_SPECS: &[(&str, NumberSpec)] = &[
     ("aesthetic", spec(1.0, 10.0, 0.05, false)),
     ("cullScore", spec(0.0, 1.0, 0.01, false)),
     ("suggestedStars", spec(1.0, 5.0, 0.05, true)),
+    // the AI aesthetic score, 1..10 (#488)
+    ("aiAesthetic", spec(1.0, 10.0, 0.05, false)),
     // the cull report's scores and the quality scan's, all 0..100
     ("subjectFocus", spec(0.0, 100.0, 0.5, false)),
     ("eyeFocus", spec(0.0, 100.0, 0.5, false)),

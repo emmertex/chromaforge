@@ -234,6 +234,18 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fitted to {n} rated photos",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fit cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast_error::Could not fit the AI aesthetic score: {why}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast::<msg>",
    "class": "result"
   },
@@ -1017,6 +1029,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/detail.rs::add_face_pill::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/detail.rs::general_interaction::toast::<crate::i18n::tr(&message)>",
    "class": "refusal",
    "note": "a spot that cannot be read"
@@ -1068,6 +1084,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Training prototypes ({photos} photos to embed)…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<crate::panels::faces::scan_summary(&r)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.",
    "class": "progress"
   },
   {
@@ -1268,6 +1292,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::<scan_summary(maintenance)>",
    "class": "result"
   },
   {
@@ -1678,6 +1706,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::orientation_section::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::aesthetic_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::aesthetic_section::toast_error::<e>#2",
    "class": "failure"
   },
   {

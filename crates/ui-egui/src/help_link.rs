@@ -52,6 +52,7 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("sam3", "ai/models#installing-sam-3"),
     ("semanticSearch", "reference/settings#semantic-search"),
     ("autoOrient", "ai/orientation"),
+    ("aiAesthetic", "ai/aesthetic"),
     ("genfill", "reference/settings#generative-fill"),
     ("shortcuts", "reference/settings#shortcuts"),
     ("controls", "reference/settings#controls"),

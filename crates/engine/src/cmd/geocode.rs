@@ -248,7 +248,7 @@ mod download {
     /// server). The URL is parsed and its real host checked (a prefix match let
     /// `http://127.0.0.1:80@evil.example/` through); user info is refused outright.
     pub(super) fn base_allowed(base: &str) -> bool {
-        match lcc_fetch::http::Url::parse(base) {
+        match lcc_net::Url::parse(base) {
             Ok(u) => u.tls || u.host == "127.0.0.1",
             Err(_) => false,
         }

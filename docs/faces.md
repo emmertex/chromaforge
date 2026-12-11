@@ -1,6 +1,6 @@
 # Faces
 
-Reads XMP face names (Lightroom, digiKam), displays toggleable/resizable/removable boxes in loupe, and groups people in the People view. This document covers automatic face detection, recognition, and retouching models.
+Reads XMP face names (Lightroom, digiKam), displays toggleable/resizable/removable boxes in loupe, and groups people in the People view. This document covers automatic face detection, recognition, and retouching models. Named faces, ignored faces (`mwg-rs:Type` `IgnoredFace`) and drawn boxes are written back to sidecars; unnamed detections are not (`docs/xmp-interop.md`, issue #1799).
 
 ## Models & Runtime
 
@@ -41,7 +41,7 @@ No weights are bundled; all models are opt-in via **Settings ▸ Faces**.
   - **Rebuild All Embeddings / Rebuild Named Faces:** recompute active model's embeddings for all / named regions in scope without changing names (**Rebuild Named Faces** refreshes already-trained prototypes only).
   - **Rescan and Merge:** re-run detection on photos with existing boxes. **Replace** removes earlier automatic detections first; **Merge** keeps them. Named, ignored, manual, and non-face regions are preserved in both modes.
   - **Clear Selected Face Data:** removes cached embeddings and suggestions only (preserves names/decisions; background indexing may recreate cache).
-- **Requirements & control:** Every scan action requires a recognition model; detection/alignment require the detector (without it, faces are cut by boxes). Controlled via `faces.scanStatus`, `activity.cancel {id: taskId}`, `faces.pause`, `faces.resume`.
+- **Requirements & control:** Every scan action requires a recognition model; detection/alignment require the detector (without it, faces are cut by boxes; with it, a box no detection matches is aligned by FaceMesh landmarks found inside it, or left out of matching when FaceMesh finds none). Controlled via `faces.scanStatus`, `activity.cancel {id: taskId}`, `faces.pause`, `faces.resume`.
 - **CLI / MCP:**
   ```sh
   chromaforge-cli run --library DIR faces.maintain mode=detect folder=/Photos/Trip includeSubfolders=true
@@ -160,7 +160,7 @@ Verify GPU models/operators: `LC_FACE_MODELS=<folder> cargo test --release -p lc
 - Requires `≥0.90` confidence when FaceMesh does not confirm; rejects FaceMesh results that drift onto a neighbouring face.
 
 ### Recognition Matching & Background Scan
-- **Alignment & mirror averaging:** Every scan aligns faces using the 5 detector landmarks when a detection overlaps the box by `≥0.3`, else cuts by box. By default (`faces.matching` `mirrorAverage: true`, cache tag `+mirror`, #1920), embeds normal + horizontally mirrored crops and averages them. On 1,800 LFW pairs (AuraFace v1 @ 0.40): match rate `93.1% → 94.3%` (`89.3% → 92.9%` at 37 px; `76.8% → 82.4%` at 24 px; 0 false pairs).
+- **Alignment & mirror averaging:** Every scan aligns faces using the 5 detector landmarks when a detection overlaps the box by `≥0.3`. A box no detection matches (a loose XMP or hand-drawn box, a face the detector missed) is searched by FaceMesh itself, as if the detector had found an upright face filling it, and aligned by those landmarks when they belong to the box (centred in it, 0.4–2× its size); where FaceMesh places none there the face is left out of matching (no embedding: never suggested, never counted toward a person), since a face cut by its box passes the bar against strangers far too often; only without the face model is a face still cut by its box (#1616; face index file version 4, so every face is embedded once more after updating). By default (`faces.matching` `mirrorAverage: true`, cache tag `+mirror`, #1920), embeds normal + horizontally mirrored crops and averages them. On 1,800 LFW pairs (AuraFace v1 @ 0.40): match rate `93.1% → 94.3%` (`89.3% → 92.9%` at 37 px; `76.8% → 82.4%` at 24 px; 0 false pairs).
 - **Storage:** `<library>/face-embeddings-<model id>.bin` (per-model, isolated per library, never in catalog or XMP).
 - **Manual review offline:** Pausing/disabling background scanning preserves loupe/People suggestions and review queues over already-indexed faces.
 - **Background scan flow (`faces.pump`):**
@@ -182,7 +182,7 @@ Verify GPU models/operators: `LC_FACE_MODELS=<folder> cargo test --release -p lc
     - **✗ Reject all** (`faces.rejectSuggestions`): keeps faces in Unknown, stores rejection in `people.json` (`faces.suggestionDecisions`, `faces.undoSuggestionDecision`).
     - **− Ignore** (`faces.ignore`, 1 undo step): converts to `RegionKind::IgnoredFace` (catalog format 14); excluded from People/detection/matching; **Restore N ignored faces** / `faces.ignored`.
   - **Confirmed:** person cards with photo counts.
-- **Filtering & sorting:** `faces.unnamed {scope: "filter"}` and `faces.person {scope: "filter"}` follow sidebar filters (ignoring person filter). Person page sort (`person.sort`, `faces.person {sort}`): `photo` (import order, default), `oldest`, `newest`, `folder`, `faceSize`.
+- **Filtering & sorting:** `faces.unnamed {scope: "filter"}` and `faces.person {scope: "filter"}` follow sidebar filters (ignoring person filter). Person page sort (`person.sort`, `faces.person {sort}`): `photo` (import order, default), `oldest`, `newest`, `folder`, `faceSize`. Confirmed card sort (`people.sort`, UI only, persisted): `count` (most photos, default), `name`, `recent` (newest capture time first via `Person.latest`, undated last).
 - **Rename / Merge:** `faces.renamePerson {from, to, merge?}` matches trimmed case-insensitively, updates all library faces (incl. ignored) as 1 undo step; refuses existing target name unless `merge: true`.
 - **Person's page ("More"):**
   - Shows confirmed faces then unnamed candidates scoring `> 0.8 × model bar` and clearly ahead of other people by suggestion margin (checked best-first up to 4× page size).
@@ -196,7 +196,9 @@ Verify GPU models/operators: `LC_FACE_MODELS=<folder> cargo test --release -p lc
 | --- | ---: | ---: | ---: | ---: |
 | Detector landmarks | 91.5% | 5 | 93.9% | 146 |
 | Detector box, 1.5× padded (26.48.1–.2, #1616) | 63.0% | 77,472 | 91.0% | 361 |
-| 1.9× offset box, 1.5× padded (<0.3 IoU fallback) | 88.8% | 2,847,334 | 72.1% | 1,005,680 |
+| 1.9× offset box, 1.5× padded (<0.3 IoU fallback until version 4 of the index) | 88.8% | 2,847,334 | 72.1% | 1,005,680 |
+
+Since the face index file's version 4 a box no detection matches is aligned by the landmarks FaceMesh places inside it. Spot check with SFace on five public-domain portraits of two people, each region drawn 1.2× the detector's box and moved off-centre: against faces aligned by the detector, the same person scored 0.72–1.00 aligned inside the box (0.73–0.99 aligned by the detector), 0.12–0.55 cut by the box; different people 0.08–0.27 aligned, up to 0.30 cut by the box.
 
 ## Face Thumbnails (`Session::face_job`)
 

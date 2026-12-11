@@ -754,6 +754,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
                 ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))

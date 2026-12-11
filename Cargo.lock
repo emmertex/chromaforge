@@ -5087,11 +5087,9 @@ name = "lcc-fetch"
 version = "26.50.1"
 dependencies = [
  "lcc-brand",
+ "lcc-net",
  "log",
- "rustls",
- "rustls-rustcrypto",
  "sha2 0.10.9",
- "webpki-roots",
 ]
 
 [[package]]
@@ -5138,7 +5136,7 @@ version = "26.50.1"
 dependencies = [
  "lcc-brand",
  "lcc-color",
- "lcc-fetch",
+ "lcc-net",
  "lcc-raster",
  "log",
  "miniz_oxide 0.8.9",
