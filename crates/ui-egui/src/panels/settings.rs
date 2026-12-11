@@ -1461,7 +1461,10 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         l
     };
-    let name_of = |setting: &str| cards.iter().find(|e| gpu::cards::AdapterKey::parse(setting).is_some_and(|k| k == e.key)).map(label);
+    // (a card saved on another backend — DX12 vs Vulkan — is still that card)
+    let name_of = |setting: &str| {
+        gpu::cards::AdapterKey::parse(setting).and_then(|k| gpu::cards::find_card(&cards, &k, |_| true)).and_then(|i| cards.get(i)).map(label)
+    };
     let auto = crate::i18n::tr("Automatic").to_string();
     row(ui, t, crate::i18n::tr("Graphics card for editing"), |ui| {
         let current = name_of(&app.ui.settings.gpu_card).unwrap_or_else(|| auto.clone());

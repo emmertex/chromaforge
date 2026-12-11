@@ -973,7 +973,7 @@ impl Session {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(parsed) = lcc_gpu::cards::AdapterKey::parse(&saved)
-                    && lcc_gpu::adapters().iter().any(|a| a.usable && (a.key == parsed || a.key.same_model(&parsed)))
+                    && lcc_gpu::cards::find_card(&lcc_gpu::adapters(), &parsed, |a| a.usable).is_some()
                 {
                     self.ml.set_chosen_device(Some(saved));
                     self.ml.preference = Some(Preference::Auto);
@@ -1023,9 +1023,8 @@ impl Session {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(dev_str).ok_or_else(|| bad("ml.status", format!("unknown device `{dev_str}`")))?;
                     let adapters = lcc_gpu::adapters();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad("ml.status", format!("unknown graphics card `{dev_str}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
