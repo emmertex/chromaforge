@@ -10,6 +10,8 @@ description = "Egui frontend (Lightroom-style UI); swappable — nothing below d
 workspace = true
 
 [dependencies]
+# PNG of a rendered slide (slideshow.renderSlide), on every target
+lcc-codecs = { workspace = true }
 craft-ui = { workspace = true }
 lcc-brand = { workspace = true }
 lcc-diag = { workspace = true }
@@ -45,7 +47,6 @@ lcc-immich = { workspace = true }
 lcc-publish = { workspace = true }
 # the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
 lcc-sync = { workspace = true }
-lcc-codecs = { workspace = true }
 # identity plate graphic from an SVG (MIT/Apache-2.0, pure Rust); no text or system fonts
 resvg = { workspace = true }
 

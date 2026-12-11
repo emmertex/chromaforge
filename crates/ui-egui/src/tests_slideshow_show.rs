@@ -80,9 +80,11 @@ fn slideshow_export_writes_files_without_a_window_and_reports_its_status() {
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
 
     let jpegs = dir.join("slides");
-    let r = ok(&mut h, "slideshow.export", json!({"format": "jpeg", "path": jpegs.to_string_lossy(), "ids": ids, "size": 96}));
+    // started and asked again within one frame (an export ends, and frees the next, only in a
+    // frame; so small a one could end in the first): one at a time
+    let r = h.app.run("slideshow.export", json!({"format": "jpeg", "path": jpegs.to_string_lossy(), "ids": ids, "size": 96})).unwrap();
     assert!(r["background"] == true && r["taskId"].is_u64(), "{r}");
-    assert_eq!(exec(&mut h, "slideshow.export", json!({"format": "jpeg", "path": jpegs.to_string_lossy()}))["ok"], false, "one at a time");
+    assert!(h.app.run("slideshow.export", json!({"format": "jpeg", "path": jpegs.to_string_lossy()})).is_err(), "one at a time");
     assert!(h.step_until(Duration::from_secs(300), |h| !h.app.ui.slides.export_busy), "the export did not end");
     let st = ok(&mut h, "slideshow.exportStatus", json!({}));
     assert_eq!((st["running"].as_bool(), st["taskId"].as_u64()), (Some(false), r["taskId"].as_u64()), "{st}");
