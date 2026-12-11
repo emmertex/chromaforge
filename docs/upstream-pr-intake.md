@@ -11,7 +11,7 @@
 ## Licence & derivation rules
 
 - Zero upstream code enters the repository (not GPL, Apache-2.0, or MIT). If an idea cannot be rewritten independently, omit it.
-- Non-upstream adopted code follows [`AGENTS.md`](../AGENTS.md): `GPL-3.0-compatible` or `Apache-2.0` with `NOTICE` provenance; `MIT` only as a complete, isolated module/library/plugin, never merged into core.
+- Non-upstream adopted code follows [`AGENTS.md`](../AGENTS.md): any `GPL-3.0-compatible` licence (incl. `Apache-2.0`, `MIT`, BSD) with `NOTICE` provenance and the original notice kept.
 - Core Chromaforge code is `GPL-3.0-or-later` only.
 
 ## Pre-policy & retired tooling

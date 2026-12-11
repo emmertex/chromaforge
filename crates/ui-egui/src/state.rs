@@ -927,7 +927,7 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
-/// The graphics interface for GPU rendering (`AppSettings::gpu_backend`).
+/// The graphics interface for GPU rendering and the window (`AppSettings::gpu_backend`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuBackend {
@@ -2102,6 +2102,10 @@ pub struct UiState {
     /// kept location; it stays while browsing below it (see `panels::left::local_places`).
     #[serde(skip)]
     pub local_browse_root: Option<String>,
+    /// A folder chosen for the Export module's settings column while no Export dialog was open
+    /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_folder: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -3387,6 +3391,7 @@ impl Default for UiState {
             confirmed_suggestions: Default::default(),
             local_roots: Vec::new(),
             local_browse_root: None,
+            export_module_folder: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),
