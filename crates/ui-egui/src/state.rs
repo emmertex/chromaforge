@@ -274,7 +274,8 @@ impl CropOverlay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolOverlay {
-    /// While the pointer is over the photo (hidden while a new spot or brush stroke is painted).
+    /// Remove spots: while the pointer is over the photo. Mask pins: wherever the pointer is. Both hide while a new spot
+    /// or brush stroke is painted.
     #[default]
     Auto,
     Always,
