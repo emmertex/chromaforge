@@ -51,6 +51,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
   <NeedsImage what="A Path sub-mask on a sky mask: square points, a curve handle and the dashed feather lines" />
   - Resize the brush (with Masks open) with `[` / `]`, the mouse wheel, or two-finger trackpad scrolling (scrolling up enlarges the brush, matching Lightroom Classic). To turn the scroll gesture the other way, enable **Invert brush resize direction** under **Settings ▸ Interface**.
+  - Hold `Alt` (`Option` on macOS) to erase; the same keys and scrolling (with `Shift` for Feather) then change the eraser. Let go to return to the brush's settings.
+  - The brush and the eraser each keep their own **Size**, **Feather**, **Flow**, **Density** and **Auto Mask**, so you can paint with Auto Mask on and erase with it off. Both are remembered.
   - Change the feather with `Shift+[` / `Shift+]`, or hold `Shift` and scroll (up softens the edge). With a radial gradient selected, `Shift`+scroll changes its **Feather** too.
   - By keyboard: Tab to the brush handle on the photo, **Return** puts the brush down and the arrow keys paint ([Accessibility](../../platforms/accessibility/)).
 - **Style Brush** (from Capture One): under the Create New Mask tiles, once you have saved an effect preset. Pick an effect and a new Brush mask starts with its sliders (and its brush settings) already set; paint, and the effect goes where you paint. One undo removes the empty mask again. Command: `mask.styleBrush`.

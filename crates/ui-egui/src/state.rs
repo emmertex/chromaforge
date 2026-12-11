@@ -1348,8 +1348,8 @@ impl SpaceZoom {
 }
 
 /// One of the Masking brush's settings: Size (Lightroom's 1..100, a size on the screen,
-/// [`brush_core_points`]), Feather, Flow and Density (0..100). The A / B presets and the eraser's
-/// own settings are each one, like Lightroom's brush A, B and Erase.
+/// [`brush_core_points`]), Feather, Flow and Density (0..100), and Auto Mask. The A / B presets and
+/// the eraser's own settings are each one, like Lightroom's brush A, B and Erase.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrushPreset {
@@ -1357,11 +1357,13 @@ pub struct BrushPreset {
     pub feather: f32,
     pub flow: f32,
     pub density: f32,
+    /// Auto Mask: dabs stick to areas like the one under the brush centre.
+    pub auto_mask: bool,
 }
 
 impl Default for BrushPreset {
     fn default() -> Self {
-        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0 }
+        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0, auto_mask: false }
     }
 }
 
@@ -1401,6 +1403,7 @@ impl BrushPreset {
             feather: fix(self.feather, 0.0, 100.0, d.feather),
             flow: fix(self.flow, 1.0, 100.0, d.flow),
             density: fix(self.density, 0.0, 100.0, d.density),
+            auto_mask: self.auto_mask,
         }
     }
 }
@@ -2031,14 +2034,15 @@ pub struct UiState {
     /// The A and B brush presets; the slot in use is mirrored by the `brush_*` fields above and
     /// saved back when switching (`brush.preset`).
     pub brush_presets: [BrushPreset; 2],
-    /// The eraser's own Size, Feather, Flow and Density, used while erasing (Erase picked, or ⌥ /
-    /// Alt held to switch modes) and remembered beside the brush's.
+    /// The eraser's own Size, Feather, Flow, Density and Auto Mask, used while erasing (Erase picked,
+    /// or ⌥ / Alt held to switch modes) and remembered beside the brush's.
     pub erase_brush: BrushPreset,
     /// ⌥ / Alt held over the photo with the brush this frame (it switches painting and erasing).
     #[serde(skip)]
     pub brush_alt: bool,
     pub brush_erase: bool,
-    /// Brush Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The painting brush's Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The eraser has its own (`erase_brush`).
     pub brush_auto_mask: bool,
     /// Masking's "Reset settings on new mask", saved with the UI settings (the engine holds it as
     /// `Session::mask_reset_new` while the app runs).
@@ -3338,7 +3342,7 @@ impl Default for UiState {
             brush_flow: 60.0,
             brush_density: 100.0,
             brush_slot: 0,
-            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, density: 100.0 }],
+            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, ..BrushPreset::default() }],
             erase_brush: BrushPreset { flow: 100.0, ..BrushPreset::default() },
             brush_alt: false,
             brush_erase: false,
@@ -3816,7 +3820,13 @@ impl UiState {
         if erase {
             self.erase_brush
         } else {
-            BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }
+            BrushPreset {
+                size: self.brush_size,
+                feather: self.brush_feather,
+                flow: self.brush_flow,
+                density: self.brush_density,
+                auto_mask: self.brush_auto_mask,
+            }
         }
     }
 
@@ -3827,6 +3837,7 @@ impl UiState {
             self.erase_brush = s;
         } else {
             (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (s.size, s.feather, s.flow, s.density);
+            self.brush_auto_mask = s.auto_mask;
         }
     }
 
@@ -3861,7 +3872,7 @@ impl UiState {
         }
         self.brush_slot = self.brush_slot.min(1);
         self.brush_presets = self.brush_presets.map(BrushPreset::sanitized);
-        let cur = BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }.sanitized();
+        let cur = self.brush_set(false).sanitized();
         (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (cur.size, cur.feather, cur.flow, cur.density);
         self.erase_brush = self.erase_brush.sanitized();
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {

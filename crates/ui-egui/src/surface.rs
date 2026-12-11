@@ -242,7 +242,7 @@ fn zoom_percent(app: &LccApp) -> f64 {
     }
 }
 
-fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
+pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
     let v = spec.clamp(v) as f32;
     match target {
