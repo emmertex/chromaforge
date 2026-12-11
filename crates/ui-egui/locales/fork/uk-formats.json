@@ -64,6 +64,8 @@
   "Couldn't check for updates: {error}": "Не вдалося перевірити оновлення: {error}",
   "Couldn't fetch the marketplace: {error}": "Не вдалося отримати маркетплейс: {error}",
   "Create Folder in “{name}”": "Створити папку в «{name}»",
+  "Create {n} Masks": "Створити маски ({n})",
+  "Create {n} separate masks": "Створити окремі маски ({n})",
   "Creates {stacks} stack{} from {photos} of {scope}": "Буде створено стосів: {stacks}{:.0} з {photos} фото ({scope})",
   "DNG previews updated: {ok} of {total}": "Попередні перегляди DNG оновлено: {ok} з {total}",
   "Delete from Disk moves {n} files to the system trash.": "«Видалити з диска» переміщує файли ({n}) до системного кошика.",

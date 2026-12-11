@@ -64,6 +64,8 @@
   "Couldn't check for updates: {error}": "Impossible de rechercher des mises à jour : {error}",
   "Couldn't fetch the marketplace: {error}": "Impossible de récupérer la place de marché : {error}",
   "Create Folder in “{name}”": "Créer un dossier dans « {name} »",
+  "Create {n} Masks": "Créer {n} masques",
+  "Create {n} separate masks": "Créer {n} masques distincts",
   "Creates {stacks} stack{} from {photos} of {scope}": "Crée {stacks} pile{} à partir de {photos} parmi {scope}",
   "DNG previews updated: {ok} of {total}": "Aperçus DNG mis à jour : {ok} sur {total}",
   "Delete from Disk moves {n} files to the system trash.": "Supprimer du disque place {n} fichiers dans la corbeille du système.",

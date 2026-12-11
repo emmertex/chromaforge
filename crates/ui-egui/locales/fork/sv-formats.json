@@ -72,6 +72,8 @@
   "Couldn't check for updates: {error}": "Det gick inte att söka efter uppdateringar: {error}",
   "Couldn't fetch the marketplace: {error}": "Det gick inte att hämta marknaden: {error}",
   "Create Folder in “{name}”": "Skapa mapp i ”{name}”",
+  "Create {n} Masks": "Skapa {n} masker",
+  "Create {n} separate masks": "Skapa {n} separata masker",
   "Creates {stacks} stack{} from {photos} of {scope}": "Skapar staplar: {stacks}{:.0}, av {photos} av {scope}",
   "DNG previews updated: {ok} of {total}": "DNG-förhandsvisningar uppdaterade: {ok} av {total}",
   "Delete from Disk moves {n} files to the system trash.": "Radera från disk flyttar {n} filer till systemets papperskorg.",

@@ -68,6 +68,8 @@
   "Couldn't check for updates: {error}": "Nie udało się sprawdzić aktualizacji: {error}",
   "Couldn't fetch the marketplace: {error}": "Nie udało się pobrać marketplace: {error}",
   "Create Folder in “{name}”": "Utwórz folder w „{name}”",
+  "Create {n} Masks": "Utwórz maski ({n})",
+  "Create {n} separate masks": "Utwórz osobne maski ({n})",
   "Creates {stacks} stack{} from {photos} of {scope}": "Tworzy stosy: {stacks}{:.0}, ze zdjęć: {photos} (zakres: {scope})",
   "DNG previews updated: {ok} of {total}": "Zaktualizowane podglądy DNG: {ok} z {total}",
   "Delete from Disk moves {n} files to the system trash.": "Usuń z dysku przenosi pliki do kosza systemowego (liczba: {n}).",

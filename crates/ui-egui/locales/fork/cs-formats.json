@@ -68,6 +68,8 @@
   "Couldn't check for updates: {error}": "Aktualizace se nepodařilo vyhledat: {error}",
   "Couldn't fetch the marketplace: {error}": "Tržiště se nepodařilo načíst: {error}",
   "Create Folder in “{name}”": "Vytvořit složku v „{name}“",
+  "Create {n} Masks": "Vytvořit masky ({n})",
+  "Create {n} separate masks": "Vytvořit {n} samostatných masek",
   "Creates {stacks} stack{} from {photos} of {scope}": "Vytvoří sady: {stacks}{:.0}, z fotek: {photos} (rozsah: {scope})",
   "DNG previews updated: {ok} of {total}": "Aktualizované náhledy DNG: {ok} z {total}",
   "Delete from Disk moves {n} files to the system trash.": "Smazat z disku přesune {n} souborů do systémového koše.",
