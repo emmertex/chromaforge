@@ -687,6 +687,12 @@ pub struct AppSettings {
     /// empty or "auto" for Automatic, "cpu" for CPU, or a card's key.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub ml_device: String,
+    /// ONNX Runtime execution preference for AI models: `auto` or preferred, cached TensorRT engines.
+    #[serde(default)]
+    pub ml_onnx_backend: String,
+    /// Path to an optional external ONNX Runtime shared library or its containing folder (never copied or bundled by the app).
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub onnx_runtime_library: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
     /// macOS: a click in a background window also acts on what is under the pointer, or only
@@ -981,6 +987,8 @@ impl Default for AppSettings {
             gpu_card: String::new(),
             gpu_helper: String::new(),
             ml_device: String::new(),
+            ml_onnx_backend: String::new(),
+            onnx_runtime_library: String::new(),
             compose_window: false,
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
@@ -3906,14 +3914,27 @@ mod loupe_info_tests {
     /// keeps the rest of its settings.
     #[test]
     fn view_options_lines_are_saved_with_the_settings() {
-        let mut settings = AppSettings::default();
-        settings.loupe_info.info2 = [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName];
-        settings.loupe_info.briefly = InfoOverlay::Exposure;
+        let settings = AppSettings {
+            ml_onnx_backend: "tensorrt".into(),
+            onnx_runtime_library: "/opt/onnxruntime/libonnxruntime.so".into(),
+            loupe_info: LoupeInfo {
+                info2: [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName],
+                briefly: InfoOverlay::Exposure,
+                ..LoupeInfo::default()
+            },
+            ..AppSettings::default()
+        };
         let saved = serde_json::to_value(&settings).unwrap();
         assert_eq!(saved["loupeInfo"]["info2"], serde_json::json!(["lens", "none", "fileName"]));
         assert_eq!(saved["loupeInfo"]["briefly"], "exposure");
+        assert_eq!(saved["mlOnnxBackend"], "tensorrt");
+        assert_eq!(saved["onnxRuntimeLibrary"], "/opt/onnxruntime/libonnxruntime.so");
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert_eq!(read.loupe_info, settings.loupe_info);
+        assert_eq!(read.ml_onnx_backend, "tensorrt");
+        assert_eq!(read.onnx_runtime_library, "/opt/onnxruntime/libonnxruntime.so");
+        let older: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(older.ml_onnx_backend.is_empty(), "older settings safely default to automatic provider selection");
 
         let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
         assert_eq!(old.loupe_info, LoupeInfo::default());

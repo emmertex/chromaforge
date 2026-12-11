@@ -1088,6 +1088,9 @@ mod imp {
         let embedder = Arc::new(Embedder::load(&dir.join(&manifest.id).join("model.onnx"), &manifest).map_err(|e| bad(cmd, e.to_string()))?);
         let net = embedder.clone();
         super::super::face_detect::offer_gpu(s, "recognition", move |gpu| net.accelerate(gpu, true).map_err(|e| e.to_string()));
+        if super::super::face_models::read_settings(&dir).effective_onnx_backend() == "tensorrt" {
+            super::super::face_detect::offer_tensorrt(s, embedder.clone());
+        }
         s.faces.embedder = Some((tag, embedder.clone()));
         Ok(embedder)
     }
