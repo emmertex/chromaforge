@@ -1454,19 +1454,40 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
 }
 
 /// Make a background sidecar write ([`crate::sidecar_writer`]): the packet merged into an existing one and written
-/// atomically. Returns the path and the bytes written; `None` when the original is gone.
+/// atomically. `own` is the sidecar this writer's last write for the photo left. A sidecar another app changed since
+/// the library was last in step with it ([`crate::sidecar_writer::Job::expect`]) is left as it is (issue #1589).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_job(job: &crate::sidecar_writer::Job) -> std::result::Result<Option<(PathBuf, Vec<u8>)>, String> {
+pub(crate) fn write_job(job: &crate::sidecar_writer::Job, own: Option<SidecarStat>) -> std::result::Result<crate::sidecar_writer::Written, String> {
+    use crate::sidecar_writer::Written;
     // the photo's file moved or went after this was queued: its sidecar is written where it is now, by the auto-write
     // the move itself makes
     if !job.original.exists() {
-        return Ok(None);
+        return Ok(Written::Gone);
     }
     let path = sidecar_target(job.candidates.clone(), job.preferred.clone());
+    if let Some(expect) = job.expect
+        && changed_by_another_app(stat_file(&path), expect, own)
+    {
+        return Ok(Written::ChangedOnDisk(path));
+    }
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let (data, _, _) = merged_contents(&path, &job.photo, &job.packets, &job.stamp).map_err(err)?;
     write_atomic(&path, data.as_bytes()).map_err(err)?;
-    Ok(Some((path, data.into_bytes())))
+    Ok(Written::Wrote { stat: stat_file(&path), fingerprint: job.photo.xmp_fingerprint(), bytes: data.into_bytes(), path })
+}
+
+/// Whether the sidecar there `now` holds a change the library hasn't read: it isn't the one the library was last in
+/// step with (`expect`) nor one this app wrote since (`own`). A sidecar that went has nothing to lose to a write.
+fn changed_by_another_app(now: Option<SidecarStat>, expect: Option<SidecarStat>, own: Option<SidecarStat>) -> bool {
+    now.is_some() && now != expect && now != own
+}
+
+/// The size and modification time of the file at `path`, if there is one.
+fn stat_file(path: &Path) -> Option<SidecarStat> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime =
+        m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
+    Some(SidecarStat { mtime, size: m.len() })
 }
 
 /// The GPS tags a sidecar can state, all removed together when a cleared position is saved.
@@ -2239,11 +2260,7 @@ impl Session {
     fn sidecar_stat_named(&self, id: PhotoId, naming: SidecarNaming) -> Option<SidecarStat> {
         let p = self.catalog.photo(id)?;
         let orig = file_path(p)?;
-        let f = find_sidecar(orig, naming)?;
-        let m = std::fs::metadata(f).ok()?;
-        let mtime =
-            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
-        Some(SidecarStat { mtime, size: m.len() })
+        stat_file(&find_sidecar(orig, naming)?)
     }
 
     /// The metadata-vs-XMP state of photo `id` (see [`lcc_catalog::xmp_state`]).
@@ -2339,6 +2356,11 @@ impl Session {
                 let Some(p) = self.catalog.photo(id).filter(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) else {
                     continue;
                 };
+                // a conflict already marked waits for the person to settle it (Read or Save Metadata)
+                if p.xmp.is_some_and(|x| x.disagrees) {
+                    log::warn!("auto-write XMP: photo {} has a metadata conflict; its sidecar is left as it is", id.0);
+                    continue;
+                }
                 // a photo never in step with its sidecar: the sidecar's own keywords are kept (issue #1310); only
                 // these photos have their sidecar looked at here, once (the write records them in step)
                 if p.xmp.is_none()
@@ -2350,11 +2372,21 @@ impl Session {
                 let Some(p) = self.catalog.photo(id) else { continue };
                 let original = PathBuf::from(file_path(p).unwrap_or_default());
                 let packets = Packets::of(p, &self.catalog);
+                let expect = p.xmp.map(|x| x.file);
                 let photo = Box::new((**p).clone());
                 match self.sidecar_paths(id, &owners) {
                     Ok((preferred, candidates)) => {
                         if let Some(w) = &self.sidecar_writer {
-                            w.submit(crate::sidecar_writer::Job { id, original, preferred, candidates, photo, packets, stamp: stamp.clone() });
+                            w.submit(crate::sidecar_writer::Job {
+                                id,
+                                original,
+                                preferred,
+                                candidates,
+                                photo,
+                                packets,
+                                stamp: stamp.clone(),
+                                expect,
+                            });
                         }
                     }
                     Err(e) => {
@@ -2366,24 +2398,63 @@ impl Session {
             }
             return;
         }
-        let mut written = Vec::new();
         for id in ids {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) {
-                match self.save_sidecar_with(id, &owners) {
-                    Ok(_) => {
-                        self.unsaved_sidecars.remove(&id);
-                        written.push(id);
-                    }
-                    Err(e) => {
-                        // kept for a retry once the file is reachable: a network share that dropped out mustn't leave
-                        // the sidecar silently behind the edit
-                        log::warn!("auto-write XMP: {e}");
-                        self.unsaved_sidecars.insert(id);
-                    }
+                // a failure is kept for a retry once the file is reachable: a network share that dropped out mustn't
+                // leave the sidecar silently behind the edit
+                if let Err(e) = self.auto_save_sidecar(id, &owners) {
+                    log::warn!("auto-write XMP: {e}");
+                    self.unsaved_sidecars.insert(id);
                 }
             }
         }
-        self.record_xmp_stamps(&written, false);
+    }
+
+    /// One automatic sidecar write made here (not on the writer thread), for an edit or a retry: the sidecar is saved
+    /// and the photo recorded in step with it, unless another app changed it since the library was last in step with
+    /// it (or a conflict is already marked): then it is left as it is and the photo marked as a conflict, for the
+    /// person to settle with Read or Save Metadata (issue #1589). Whether it was written.
+    fn auto_save_sidecar(&mut self, id: PhotoId, owners: &StemOwners) -> Result<bool> {
+        if let Some(x) = self.catalog.photo(id).and_then(|p| p.xmp)
+            && (x.disagrees || changed_by_another_app(self.sidecar_stat(id), x.file, None))
+        {
+            self.unsaved_sidecars.remove(&id);
+            self.mark_xmp_conflict(id, &format!("photo {}'s sidecar", id.0));
+            return Ok(false);
+        }
+        self.save_sidecar_with(id, owners)?;
+        self.unsaved_sidecars.remove(&id);
+        self.record_xmp_stamps(&[id], false);
+        Ok(true)
+    }
+
+    /// An automatic write left photo `id`'s sidecar alone because another app changed it: the photo shows as a
+    /// conflict (its stamp otherwise as it was), and the skip is logged. App bookkeeping, journaled but not an undo step.
+    fn mark_xmp_conflict(&mut self, id: PhotoId, sidecar: &str) {
+        let Some(x) = self.catalog.photo(id).and_then(|p| p.xmp) else { return };
+        log::warn!("auto-write XMP: {sidecar} was changed by another app and not read yet; it is left as it is and marked as a conflict");
+        if x.disagrees {
+            return;
+        }
+        let op = Op::SetXmpStamp { id, stamp: Some(lcc_catalog::XmpStamp { disagrees: true, ..x }) };
+        if self.catalog.apply(op.clone()).is_ok() {
+            self.pending_log.push(op);
+        }
+    }
+
+    /// Record that photo `id` is in step with the sidecar a background write left: `fingerprint` is the photo's state
+    /// the packet was made from, so an edit made while the write ran still shows as changed in the catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_written_stamp(&mut self, id: PhotoId, fingerprint: u64, file: Option<SidecarStat>) {
+        let Some(p) = self.catalog.photo(id) else { return };
+        let stamp = Some(lcc_catalog::XmpStamp { fingerprint, file, disagrees: false });
+        if p.xmp == stamp {
+            return;
+        }
+        let op = Op::SetXmpStamp { id, stamp };
+        if self.catalog.apply(op.clone()).is_ok() {
+            self.pending_log.push(op);
+        }
     }
 
     /// No sidecar move is waiting to be repaired: what a background write needs, since only the command path keeps the
@@ -2425,18 +2496,21 @@ impl Session {
         {
             let Some(w) = &self.sidecar_writer else { return 0 };
             let mut written = 0;
-            let mut stamped = Vec::new();
             for (id, original, result) in w.take_done() {
                 match result {
-                    Ok(Some((path, bytes))) => {
+                    Ok(crate::sidecar_writer::Written::Wrote { path, bytes, stat, fingerprint }) => {
                         self.note_sidecar_write(&path, &bytes);
                         self.unsaved_sidecars.remove(&id);
-                        stamped.push(id);
+                        self.record_written_stamp(id, fingerprint, stat);
                         written += 1;
+                    }
+                    Ok(crate::sidecar_writer::Written::ChangedOnDisk(path)) => {
+                        self.unsaved_sidecars.remove(&id);
+                        self.mark_xmp_conflict(id, &path.display().to_string());
                     }
                     // the original wasn't there: when the photo is still at that path (a share that dropped out, not a
                     // move or a removal made here) the write waits for a retry, as a write made in the command does
-                    Ok(None) => {
+                    Ok(crate::sidecar_writer::Written::Gone) => {
                         let same = self
                             .catalog
                             .photo(id)
@@ -2453,7 +2527,6 @@ impl Session {
                     }
                 }
             }
-            self.record_xmp_stamps(&stamped, false);
             written
         }
         #[cfg(target_arch = "wasm32")]
@@ -2520,12 +2593,10 @@ impl Session {
         let owners = StemOwners::among(&self.catalog, &ready);
         let mut written = 0;
         for id in ready {
-            match self.save_sidecar_with(id, &owners) {
-                Ok(_) => {
-                    self.unsaved_sidecars.remove(&id);
-                    written += 1;
-                }
-                Err(e) => log::debug!("retry XMP: {e}"),
+            match self.auto_save_sidecar(id, &owners) {
+                Ok(true) => written += 1,
+                Ok(false) => {}
+                Err(e) => log::warn!("retry XMP: {e}"),
             }
         }
         written
