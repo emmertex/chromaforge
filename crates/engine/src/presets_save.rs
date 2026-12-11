@@ -218,11 +218,16 @@ impl Saver {
     }
 
     /// Waits up to `timeout` until nothing waits or is being written; whether that happened.
+    /// `web_time`, not `std::time`: `Drop` calls this on the web, where `std::time::Instant::now` panics; an idle saver
+    /// never reads the clock.
     pub(crate) fn flush(&self, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
         let mut st = self.lock();
+        if !(st.busy || st.next.is_some()) {
+            return true;
+        }
+        let deadline = web_time::Instant::now() + timeout;
         while st.busy || st.next.is_some() {
-            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) else { return false };
+            let Some(left) = deadline.checked_duration_since(web_time::Instant::now()).filter(|d| !d.is_zero()) else { return false };
             st = self.shared.cv.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         true
@@ -594,6 +599,14 @@ pub(crate) mod tests {
         assert!(saver.flush(WAIT));
         assert_eq!(saver.take_outcome(), Some(Outcome::Saved));
         assert!(store.files.get("presets.json").is_some(), "the worker survived the panic");
+    }
+
+    /// An idle saver flushes at once, even with no time to wait, and drops without waiting (the web build's path).
+    #[test]
+    fn an_idle_saver_flushes_and_drops_at_once() {
+        let saver = Saver::start().unwrap();
+        assert!(saver.flush(Duration::ZERO));
+        drop(saver);
     }
 
     /// Without its thread the saver writes on the caller's thread rather than queue for nobody.

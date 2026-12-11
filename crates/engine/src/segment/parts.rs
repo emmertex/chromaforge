@@ -375,7 +375,7 @@ impl Session {
 
     /// Hand queued retouch requests to the pool within the skin pump's budget (on-screen photo first).
     fn parts_pump(&mut self, polled: &mut super::Polled) {
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let on_screen = self.active();
         if let Some(i) = self.segmenter.parts.queued.iter().position(|k| Some(k.photo) == on_screen)
             && let Some(first) = self.segmenter.parts.queued.remove(i)
