@@ -320,6 +320,8 @@ mod tests_histogram_drag;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
+mod tests_histogram_panel;
+#[cfg(test)]
 mod tests_hover_pointer;
 #[cfg(test)]
 mod tests_i18n_coverage;

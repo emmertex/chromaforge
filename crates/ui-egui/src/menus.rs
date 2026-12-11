@@ -166,7 +166,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    ("view.histogram.second", "Second Histogram", None, "Window>Panels"),
+    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
+    // {on?}: the histogram in a window of its own over the photo (issue #2097)
+    ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
     ("view.maskOverlay", "Show Mask Overlay", Some("O"), "View>Tool Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
     ("view.maskOverlayAll", "Show All Mask Overlays", Some("Cmd+Shift+O"), "View>Tool Overlay"),
@@ -1837,6 +1840,19 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.histogram = true;
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
+        }
+        "view.histogram.float" => {
+            // {on?: bool}: the histogram floats in a window of its own (no parameter: toggle); floating it shows it
+            let on = match p.get("on") {
+                None | Some(Value::Null) => !app.ui.histogram_floating,
+                Some(Value::Bool(on)) => *on,
+                Some(v) => return Some(Err(format!("view.histogram.float: on must be true or false, not {v}"))),
+            };
+            app.ui.histogram_floating = on;
+            if on {
+                app.ui.histogram = true;
+            }
+            Ok(json!({"on": on}))
         }
         "view.histogram.scale" => {
             // {scale?: linear | logarithmic}; no parameter steps to the other one

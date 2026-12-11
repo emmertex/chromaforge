@@ -96,6 +96,7 @@ icons! {
     Burn,
 
     PanelBottom,
+    PopOut,
     Linear,
     Radial,
     Sky,
@@ -708,6 +709,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         PanelBottom => {
             pen.rect(3.0, 4.0, 17.0, 16.0, 1.5);
             pen.line(&[(3.0, 12.0), (17.0, 12.0)]);
+        }
+        PopOut => {
+            // a window with a smaller one lifted out over its corner: a panel floated free
+            pen.rect(2.5, 3.5, 15.0, 13.5, 1.5);
+            pen.rect_fill(10.0, 10.0, 17.5, 16.5, 1.0);
         }
         Linear => {
             pen.line(&[(2.5, 4.0), (17.5, 4.0)]);

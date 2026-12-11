@@ -152,9 +152,100 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     show_controls(app, ui, id);
 }
 
+/// The histogram at the top of the right panel. Folded (`view.histogram` off) or floated into a window
+/// of its own (`view.histogram.float`), it leaves a slim bar that unfolds or docks it again, so the panel
+/// never loses the way back to it (issue #2097).
 pub fn pinned_histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    if app.ui.histogram {
+    if app.ui.histogram && !app.ui.histogram_floating {
         histogram(app, ui, id);
+        return;
+    }
+    histogram_bar(app, ui);
+    if app.ui.histogram && app.ui.histogram_floating {
+        floating_histogram(app, ui.ctx(), id);
+    }
+}
+
+/// The tooltip of a histogram command: its label, with the key that runs it when it has one.
+fn histogram_tip(app: &LccApp, ui: &egui::Ui, label: &str, command: &str) -> String {
+    crate::widgets::command_tooltip(ui, label, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command))
+}
+
+/// The slim bar the histogram leaves in the panel while it is folded or floating: the bar unfolds a folded
+/// histogram (or docks a floating one), and its icon at the right floats or docks it.
+fn histogram_bar(app: &mut LccApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let floating = app.ui.histogram_floating;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HISTOGRAM_BAR_H), Sense::click());
+    register(ui.ctx(), "histogram:bar", r);
+    let (bar_label, bar_command) =
+        if floating && app.ui.histogram { ("Dock Histogram", "view.histogram.float") } else { ("Show Histogram", "view.histogram") };
+    let bar_tip = histogram_tip(app, ui, bar_label, bar_command);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, bar_tip.as_str()));
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, if resp.hovered() { t.hover } else { t.button });
+    let col = if resp.hovered() { t.text } else { t.text_label };
+    let chevron = if floating && app.ui.histogram { Icon::PopOut } else { Icon::ChevronRight };
+    paint(p, Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(12.0, 12.0)), chevron, col);
+    p.text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Histogram"), t.font(11.5), col);
+    let icon_rect = Rect::from_center_size(pos2(r.right() - crate::widgets::PAD_R - 10.0, r.center().y), vec2(20.0, 18.0));
+    let (icon, label, on) = if floating { (Icon::SidebarRight, "Dock Histogram", false) } else { (Icon::PopOut, "Float Histogram", true) };
+    let tip = histogram_tip(app, ui, label, "view.histogram.float");
+    let icon_clicked = histogram_icon(ui, icon_rect, "histogram:float", icon, false, &tip).clicked();
+    if icon_clicked {
+        let _ = app.run("view.histogram.float", json!({"on": on}));
+    } else if resp.on_hover_text(bar_tip).clicked() {
+        let _ = app.run(bar_command, if bar_command == "view.histogram.float" { json!({"on": false}) } else { json!({}) });
+    }
+}
+
+const HISTOGRAM_BAR_H: f32 = 24.0;
+
+/// A small icon button painted over the histogram (its fold, float and second-histogram toggles).
+fn histogram_icon(ui: &egui::Ui, rect: Rect, name: &str, icon: Icon, active: bool, tip: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(rect, ui.id().with(name), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tip));
+    register(ui.ctx(), name, rect);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 3.0, t.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let c = if active {
+        t.pick
+    } else if resp.hovered() {
+        t.text
+    } else {
+        t.text_label
+    };
+    paint(p, Rect::from_center_size(rect.center(), vec2(13.0, 13.0)), icon, c);
+    resp.on_hover_text(tip)
+}
+
+/// The histogram floated free (`view.histogram.float`): a window over the photo that moves and sizes
+/// freely, holding the histogram and its second one. Closing it docks the histogram again.
+fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
+    let screen = ctx.content_rect();
+    // first shown at the photo's top right, beside the right panel
+    let at = pos2(screen.right() - app.ui.right_width - 340.0, screen.top() + 90.0);
+    let mut open = true;
+    egui::Window::new(crate::i18n::tr("Histogram"))
+        .id(egui::Id::new("histogramWindow"))
+        .open(&mut open)
+        .collapsible(true)
+        .resizable([true, false])
+        .default_pos(at.max(screen.min))
+        .default_width(320.0)
+        .min_width(220.0)
+        .max_width((screen.width() - 40.0).max(220.0))
+        .show(ctx, |ui| {
+            register(ui.ctx(), "window:histogram", ui.max_rect());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            histogram(app, ui, id);
+        });
+    if !open {
+        let _ = app.run("view.histogram.float", json!({"on": false}));
     }
 }
 
@@ -1270,7 +1361,44 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         crate::i18n::tr(scale.label())
     ));
     egui::Popup::menu(&menu).show(|ui| histogram_display_menu(app, ui, mode, scale));
-    if clicked && !menu_clicked {
+    // the panel's own toggles (issue #2097): the second histogram beside the mode menu; floating and
+    // folding at the far end of the row (in the dense layout, all three before the mode menu)
+    let icon = vec2(20.0, 18.0);
+    let [second_rect, float_rect, fold_rect] = if dense {
+        let y = menu_rect.center().y;
+        let x = menu_rect.left() - 2.0 - icon.x / 2.0;
+        [0.0, 1.0, 2.0].map(|k| Rect::from_center_size(pos2(x - k * (icon.x + 2.0), y), icon))
+    } else {
+        let y = menu_rect.center().y;
+        let right = r.right() - crate::widgets::PAD_R - icon.x / 2.0;
+        [
+            Rect::from_center_size(pos2(menu_rect.right() + 2.0 + icon.x / 2.0, y), icon),
+            Rect::from_center_size(pos2(right - icon.x - 2.0, y), icon),
+            Rect::from_center_size(pos2(right, y), icon),
+        ]
+    };
+    let second_on = !app.ui.histogram_second.is_empty();
+    let second_tip =
+        format!("{}\n{}", crate::i18n::tr("Second Histogram"), crate::i18n::tr("Click to show or hide it. Right-click to choose what it draws."));
+    let second_resp = histogram_icon(ui, second_rect, "histogram:second", Icon::PanelBottom, second_on, &second_tip);
+    let mut icon_clicked = second_resp.clicked();
+    if second_resp.clicked() {
+        let _ = app.run("view.histogram.second", json!({}));
+    }
+    crate::widgets::context_menu(&second_resp, |ui| second_histogram_menu(app, ui));
+    let floating = app.ui.histogram_floating;
+    let (float_icon, float_label) = if floating { (Icon::SidebarRight, "Dock Histogram") } else { (Icon::PopOut, "Float Histogram") };
+    let float_tip = histogram_tip(app, ui, float_label, "view.histogram.float");
+    if histogram_icon(ui, float_rect, "histogram:float", float_icon, false, &float_tip).clicked() {
+        icon_clicked = true;
+        let _ = app.run("view.histogram.float", json!({"on": !floating}));
+    }
+    let fold_tip = histogram_tip(app, ui, "Hide Histogram", "view.histogram");
+    if histogram_icon(ui, fold_rect, "histogram:fold", Icon::ChevronUp, false, &fold_tip).clicked() {
+        icon_clicked = true;
+        let _ = app.run("view.histogram", json!({}));
+    }
+    if clicked && !menu_clicked && !icon_clicked {
         let _ = app.run("view.clipping", json!({}));
     }
     let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
@@ -1289,8 +1417,6 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     crate::widgets::context_menu(&resp, |ui| {
         histogram_display_menu(app, ui, mode, scale);
         ui.separator();
-        ui.menu_button(crate::i18n::tr("Second Histogram"), |ui| second_histogram_menu(app, ui));
-        ui.separator();
         for f in crate::color_readout::ColorReadout::ALL {
             let label = match f {
                 crate::color_readout::ColorReadout::Rgb => crate::i18n::tr("Show RGB Color Values"),
@@ -1306,7 +1432,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let footer = if dense {
         Rect::from_min_max(pos2(r.left(), r.bottom() - options - 26.0), pos2(r.right(), r.bottom() - options))
     } else {
-        Rect::from_min_max(pos2(menu_rect.right() + 4.0, r.bottom() - 26.0), pos2(r.right(), r.bottom()))
+        Rect::from_min_max(pos2(second_rect.right() + 4.0, r.bottom() - 26.0), pos2(float_rect.left() - 4.0, r.bottom()))
     };
     let footer_x = footer.center().x;
     let footer_y = footer.bottom() - 13.0;
@@ -1343,7 +1469,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         original_photo_box(
             app,
             ui,
-            Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(menu_rect.left() - 4.0, r.bottom())),
+            Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(fold_rect.left() - 4.0, r.bottom())),
         );
     }
     if let Some(second) = HistogramMode::parse(&app.ui.histogram_second) {
@@ -1436,6 +1562,8 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
             ui.close();
         }
     }
+    ui.separator();
+    ui.menu_button(crate::i18n::tr("Second Histogram"), |ui| second_histogram_menu(app, ui));
 }
 
 fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
