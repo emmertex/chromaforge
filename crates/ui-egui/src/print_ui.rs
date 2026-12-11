@@ -457,7 +457,7 @@ fn state_json(app: &mut LccApp) -> Value {
         "photos": photos,
         "error": err,
         "infoOverlay": pu.info_overlay,
-        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units, "snap": pu.snap, "gridSize": pu.grid_size},
+        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units, "snap": pu.snap, "gridSize": pu.grid_size, "gridSizeUnit": "pt"},
         "selectedCell": pu.selected,
         "printer": pu.printer_uri,
         "profileName": pu.profile_name,
@@ -485,10 +485,20 @@ fn state_json(app: &mut LccApp) -> Value {
 const MIN_CELL_PT: f32 = 7.2;
 const MAX_CELL_PT: f32 = 2160.0;
 
-const MAX_CELLS: usize = 64;
+pub(crate) const MAX_CELLS: usize = 64;
 
 fn pt_per(unit: Unit) -> f32 {
     (72.0 / unit.per_inch()) as f32
+}
+
+/// `g` (a JSON number in `unit`) as a grid size in points, if it is one the grid takes (1 to 720 pt).
+/// A limit written in another unit (720 pt is 10 in, 25.4 cm or 254 mm) comes out of f32 or f64
+/// arithmetic a hair either side of the edge, so the edges are given 0.001 pt (a size 0.0000139 in
+/// off the edge is the edge) and the result is held to the range.
+fn grid_size_pt(g: &Value, unit: Unit) -> Option<f32> {
+    let (lo, hi) = (f64::from(MIN_GRID_PT), f64::from(MAX_GRID_PT));
+    let pt = g.as_f64()? * 72.0 / unit.per_inch();
+    (lo - 0.001..=hi + 0.001).contains(&pt).then(|| pt.clamp(lo, hi) as f32)
 }
 
 fn fmt_len(pt: f32, unit: Unit) -> String {
@@ -666,10 +676,20 @@ fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
 }
 
 fn len_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
+    len_field_in(ui, id, pt, unit, (MIN_CELL_PT, MAX_CELL_PT))
+}
+
+/// What a length box commits: `text` in `unit` (or its own), held to `limits` (points); `None` for text that isn't a length.
+fn commit_len(text: &str, unit: Unit, limits: (f32, f32)) -> Option<f32> {
+    parse_len(text, unit).map(|v| v.clamp(limits.0, limits.1))
+}
+
+/// [`len_field`] for a length with its own `limits` (points).
+fn len_field_in(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit, limits: (f32, f32)) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
     let r = crate::text_field::TextField::singleline(id, &mut text).width(52.0).select_on_focus(true).show(ui);
-    let out = if r.committed() { parse_len(&text, unit).map(|v| v.clamp(MIN_CELL_PT, MAX_CELL_PT)) } else { None };
+    let out = if r.committed() { commit_len(&text, unit, limits) } else { None };
     if r.editing && !r.committed() && !r.cancelled() {
         ui.data_mut(|d| d.insert_temp(key, text));
     } else {
@@ -732,6 +752,36 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             pu.info_overlay = p.get("on").and_then(Value::as_bool).unwrap_or(!pu.info_overlay);
         }
         "printui.guides" => {
+            // everything is read and checked first, so a refused call changes nothing
+            let unit_of = |u: &Value| serde_json::from_value::<Unit>(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"));
+            let units = p.get("units").map(unit_of).transpose()?;
+            let snap = match p.get("snap") {
+                Some(s) => Some(serde_json::from_value::<Snap>(s.clone()).map_err(|_| format!("unknown snap {s}: off, cells or grid"))?),
+                None => None,
+            };
+            let unit = p.get("unit").map(unit_of).transpose()?;
+            let grid = match p.get("gridSize") {
+                Some(g) => {
+                    // in `unit`, else in the panel's units (as it stands after this call's `units`)
+                    let unit = unit.or(units).unwrap_or(app.print.units);
+                    Some(grid_size_pt(g, unit).ok_or_else(|| {
+                        // the exact limits are in points: the unit's figures are rounded (1 pt is 0.01 in)
+                        format!(
+                            "gridSize must be a number of {} from {} to {} (1 to 720 pt)",
+                            unit.label(),
+                            fmt_num(MIN_GRID_PT, unit),
+                            fmt_num(MAX_GRID_PT, unit)
+                        )
+                    })?)
+                }
+                None if unit.is_some() => return Err("unit is the unit of gridSize: give gridSize too".into()),
+                None => None,
+            };
+            // the flags: a value that is not true or false is refused, not skipped
+            let flags = ["show", "rulers", "margins", "cells", "bleed", "dimensions"];
+            if let Some((k, v)) = flags.iter().find_map(|k| p.get(k).filter(|v| !v.is_boolean()).map(|v| (k, v))) {
+                return Err(format!("{k} must be true or false, not {v}"));
+            }
             let pu = &mut app.print;
             for (k, f) in [
                 ("show", &mut pu.show),
@@ -745,22 +795,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     *f = v;
                 }
             }
-            if let Some(u) = p.get("units") {
-                pu.units = serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?;
-            }
-            if let Some(s) = p.get("snap") {
-                pu.snap = serde_json::from_value(s.clone()).map_err(|_| format!("unknown snap {s}: off, cells or grid"))?;
-            }
-            if let Some(g) = p.get("gridSize") {
-                let unit = match p.get("unit") {
-                    Some(u) => serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?,
-                    None => pu.units,
-                };
-                let pt = g.as_f64().map(|v| v as f32 * pt_per(unit)).filter(|v| (MIN_GRID_PT..=MAX_GRID_PT).contains(v)).ok_or_else(|| {
-                    format!("gridSize must be a number from {} to {} {}", fmt_num(MIN_GRID_PT, unit), fmt_num(MAX_GRID_PT, unit), unit.label())
-                })?;
-                pu.grid_size = pt;
-            }
+            pu.units = units.unwrap_or(pu.units);
+            pu.snap = snap.unwrap_or(pu.snap);
+            pu.grid_size = grid.unwrap_or(pu.grid_size);
         }
         "printui.toggleGuides" => app.print.show = !app.print.show,
         "printui.toggleRulers" => app.print.rulers = !app.print.rulers,
@@ -1397,8 +1434,8 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
         if g.snap == Snap::Grid {
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::tr("Grid Size"));
-                if let Some(v) = len_field(ui, "print:gridSize", g.grid_size, g.units) {
-                    g.grid_size = v.clamp(MIN_GRID_PT, MAX_GRID_PT);
+                if let Some(v) = len_field_in(ui, "print:gridSize", g.grid_size, g.units, (MIN_GRID_PT, MAX_GRID_PT)) {
+                    g.grid_size = v;
                 }
                 ui.label(g.units.label());
             });
@@ -2217,6 +2254,13 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
     }
 }
 
+/// How near (page points) a dragged cell's edge must be to a snap target to land on it: 6 egui
+/// points on the screen (not physical pixels: a high-DPI display scales both) at `k` egui points a
+/// page point.
+fn snap_tolerance(k: f32) -> f32 {
+    6.0 / k.max(0.01)
+}
+
 /// What cell `moving` of `layout` snaps to under the Guides panel's snap mode.
 pub fn snap_targets(snap: Snap, grid: f32, page: &lcc_layout::Page, layout: &lcc_layout::PageLayout, moving: usize) -> lcc_layout::snap::SnapTargets {
     match snap {
@@ -2237,7 +2281,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
         selected = None;
     }
     let screen = |r: &lcc_layout::Rect| Rect::from_min_size(pos2(sheet.left() + r.x * k, sheet.top() + r.y * k), vec2(r.w * k, r.h * k));
-    let tol = 6.0 / k.max(0.01);
+    let tol = snap_tolerance(k);
     for i in 0..n {
         let Some(c) = pg.cells.get(i) else { continue };
         let r = screen(&c.rect);
@@ -2395,6 +2439,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The grid size's limits (1 to 720 pt) at, just under and just over each edge, by the command
+    /// (here `unit: "pt"`; the next test does the same in in, cm and mm) and by a stored `print.json`;
+    /// the panel's box commits down to the grid's own minimum, not the cells' (7.2 pt).
+    #[test]
+    fn grid_size_limits_are_pinned_at_their_edges() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-grid-limits");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let mut s = lcc_engine::Session::with_demo();
+            s.remote.connections_path = Some(dir.join("connections.json"));
+            LccApp::new(s, crate::Services::default())
+        };
+        let mut app = open();
+        let set = |app: &mut LccApp, pt: f64| app.run("printui.guides", json!({"gridSize": pt, "unit": "pt"})).map(|_| app.print.grid_size);
+        for (pt, ok) in [(0.99, false), (1.0, true), (1.01, true), (719.99, true), (720.0, true), (720.01, false), (721.0, false)] {
+            app.print.grid_size = 18.0;
+            let r = set(&mut app, pt);
+            assert_eq!(r.is_ok(), ok, "{pt} pt: {r:?}");
+            let want = if ok { pt as f32 } else { 18.0 };
+            assert!((app.print.grid_size - want).abs() < 1e-3, "{pt} pt → {}", app.print.grid_size);
+            if !ok {
+                assert!(r.unwrap_err().contains("gridSize"), "{pt}");
+            }
+        }
+        // the same edges written in the other units, whatever the panel shows: the limit is the limit
+        // (720 pt is 10 in, 25.4 cm, 254 mm; 1 pt is 0.0139 in, 0.0353 cm, 0.3528 mm), a hundredth of a point
+        // either side of it is not, and the exact edge is not lost to rounding (1 pt in cm comes out of
+        // f32 arithmetic as 0.99999994)
+        for (unit, name) in [(Unit::Inches, "in"), (Unit::Centimeters, "cm"), (Unit::Millimeters, "mm"), (Unit::Points, "pt")] {
+            for panel in [Unit::Inches, Unit::Millimeters] {
+                let in_unit = |pt: f64| pt * unit.per_inch() / 72.0;
+                for (pt, ok) in [(0.99, false), (1.0, true), (1.01, true), (719.99, true), (720.0, true), (720.01, false), (721.0, false)] {
+                    app.print.units = panel;
+                    app.print.grid_size = 18.0;
+                    let r = app.run("printui.guides", json!({"gridSize": in_unit(pt), "unit": name}));
+                    assert_eq!(r.is_ok(), ok, "{pt} pt as {} {name}: {r:?}", in_unit(pt));
+                    let want = if ok { pt as f32 } else { 18.0 };
+                    assert!((app.print.grid_size - want).abs() < 1e-3, "{pt} pt as {name} → {}", app.print.grid_size);
+                    assert_eq!(app.print.units, panel, "the call's unit is not the panel's");
+                    if !ok {
+                        let e = r.unwrap_err();
+                        assert!(e.contains("gridSize") && e.contains("1 to 720 pt"), "{e}");
+                    }
+                }
+            }
+        }
+        // a stored size is held to the same limits
+        for (pt, want) in [(0.99, 18.0), (1.0, 1.0), (720.0, 720.0), (721.0, 18.0), (0.0, 18.0)] {
+            std::fs::write(dir.join("print.json"), format!(r#"{{"gridSize": {pt}}}"#)).unwrap();
+            let mut stored = open();
+            stored.run("printui.state", json!({})).unwrap();
+            assert_eq!(stored.print.grid_size, want, "stored {pt}");
+        }
+        // the panel's box takes what the grid takes, not the cells' 7.2 pt minimum
+        let (lo, hi) = (MIN_GRID_PT, MAX_GRID_PT);
+        assert_eq!(commit_len("1 pt", Unit::Inches, (lo, hi)), Some(1.0));
+        assert_eq!(commit_len("0.5 pt", Unit::Inches, (lo, hi)), Some(1.0), "held to the minimum");
+        assert_eq!(commit_len("5000", Unit::Points, (lo, hi)), Some(720.0), "held to the maximum");
+        assert_eq!(commit_len("100", Unit::Points, (lo, hi)), Some(100.0), "an in-range value is kept");
+        assert_eq!(commit_len("2", Unit::Points, (MIN_CELL_PT, MAX_CELL_PT)), Some(MIN_CELL_PT), "a cell side keeps its own limits");
+        assert_eq!(commit_len("wide", Unit::Points, (lo, hi)), None);
+    }
+
+    /// `printui.state` reports the grid size in points and says so, so feeding it back with that
+    /// unit gives the same grid whatever units the panel shows; and a call with a bad part
+    /// changes none of its other parts.
+    #[test]
+    fn guides_state_round_trips_and_a_refused_call_changes_nothing() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        for unit in ["cm", "in", "mm", "pt"] {
+            app.run("printui.guides", json!({"units": unit, "snap": "grid", "gridSize": 36, "unit": "pt"})).unwrap();
+            let g = app.run("printui.state", json!({})).unwrap()["guides"].clone();
+            assert_eq!(g["gridSizeUnit"], "pt");
+            let reported = g["gridSize"].as_f64().unwrap();
+            assert_eq!(reported, 36.0, "{unit}");
+            app.print.grid_size = 18.0;
+            app.run("printui.guides", json!({"gridSize": reported, "unit": g["gridSizeUnit"]})).unwrap();
+            assert_eq!(app.print.grid_size, 36.0, "round trip with the panel in {unit}");
+        }
+        // a bad gridSize or unit refuses the whole call, including its other keys
+        app.print.units = Unit::Inches;
+        app.print.snap = Snap::Cells;
+        app.print.grid_size = 18.0;
+        app.print.rulers = true;
+        for bad in [
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 0}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 1, "unit": "ft"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": "big"}),
+            json!({"snap": "grid", "units": "ft", "rulers": false}),
+            json!({"snap": "magnet", "units": "mm", "rulers": false}),
+            // a flag that is not true or false is refused, not skipped while the other keys apply
+            json!({"snap": "grid", "units": "mm", "rulers": "yes"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "margins": 1}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "dimensions": null}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "bleed": "true"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "show": [true]}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "cells": {}}),
+            // a unit is the unit of a gridSize: alone it means nothing, so it is refused (a misspelt key)
+            json!({"snap": "grid", "units": "mm", "rulers": false, "unit": "in"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "unit": "ft"}),
+        ] {
+            assert!(app.run("printui.guides", bad.clone()).is_err(), "{bad}");
+            assert_eq!((app.print.units, app.print.snap, app.print.grid_size, app.print.rulers), (Unit::Inches, Snap::Cells, 18.0, true), "{bad}");
+        }
+        // a good call applies every key, and a size without a unit follows the call's own `units`
+        app.run("printui.guides", json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 10})).unwrap();
+        assert_eq!((app.print.units, app.print.snap, app.print.rulers), (Unit::Millimeters, Snap::Grid, false));
+        assert!((app.print.grid_size - 10.0 * 72.0 / 25.4).abs() < 1e-3);
+        // each flag key sets its own flag, true and false
+        let flags = |a: &LccApp| [a.print.show, a.print.rulers, a.print.margins, a.print.cells, a.print.bleed, a.print.dimensions];
+        for (i, key) in ["show", "rulers", "margins", "cells", "bleed", "dimensions"].into_iter().enumerate() {
+            for v in [false, true] {
+                let before = flags(&app);
+                app.run("printui.guides", json!({ key: v })).unwrap();
+                let mut want = before;
+                want[i] = v;
+                assert_eq!(flags(&app), want, "{key}: {v}");
+            }
+        }
+    }
+
+    /// A grid size with no `unit` in the call is in the panel's own units (as the panel stands before
+    /// the call), or in the call's `units` when it gives them; `unit` beats both.
+    #[test]
+    fn a_grid_size_without_a_unit_is_in_the_panels_units() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let size = |app: &LccApp| app.print.grid_size;
+        // the panel shows mm: 10 means 10 mm (not 10 in, 10 cm or 10 pt)
+        app.run("printui.guides", json!({"units": "mm"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 10})).unwrap();
+        assert!((size(&app) - 10.0 * 72.0 / 25.4).abs() < 1e-3, "{}", size(&app));
+        // the panel shows inches: 0.5 means half an inch
+        app.run("printui.guides", json!({"units": "in"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 0.5})).unwrap();
+        assert_eq!(size(&app), 36.0);
+        // and in cm
+        app.run("printui.guides", json!({"units": "cm"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 1})).unwrap();
+        assert!((size(&app) - 72.0 / 2.54).abs() < 1e-3);
+        // the call's own `units` come first, and `unit` beats both
+        app.run("printui.guides", json!({"units": "mm", "gridSize": 10})).unwrap();
+        assert!((size(&app) - 10.0 * 72.0 / 25.4).abs() < 1e-3);
+        assert_eq!(app.print.units, Unit::Millimeters);
+        app.run("printui.guides", json!({"gridSize": 1, "unit": "in"})).unwrap();
+        assert_eq!(size(&app), 72.0);
+        assert_eq!(app.print.units, Unit::Millimeters, "`unit` is for the size, the panel keeps its own");
+    }
+
+    /// A dragged cell lands on a grid line within 6 egui points on screen (at, not past) and the
+    /// tolerance grows (in page points) as the page is drawn smaller.
+    #[test]
+    fn snap_tolerance_is_six_pixels_and_lands_at_the_edge_of_it() {
+        assert_eq!((snap_tolerance(1.0), snap_tolerance(2.0), snap_tolerance(0.5)), (6.0, 3.0, 12.0));
+        assert_eq!(snap_tolerance(0.0), 600.0, "no division by zero");
+        let page = lcc_layout::Page::new(lcc_layout::Size::new(612.0, 792.0)).with_margins(lcc_layout::Insets::all(36.0));
+        let layout = lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() };
+        let targets = snap_targets(Snap::Grid, 18.0, &page, &layout, 0);
+        // a 4 pt wide cell at x: its left edge is x - 54 from the grid line at 54 (lines 18 pt apart), its centre
+        // (x + 2) and right edge (x + 4) are 8 and 8 from the lines at 54 and 72: only the left edge is in reach of 6
+        let at = |x: f32| lcc_layout::snap::snap_move(lcc_layout::Rect::new(x, 300.5, 4.0, 4.0), &targets, snap_tolerance(1.0)).0.x;
+        assert_eq!(at(60.0), 54.0, "exactly the tolerance away snaps");
+        assert_eq!(at(59.99), 54.0, "just inside");
+        assert_eq!(at(60.01), 60.01, "just outside stays where it is");
+    }
+
     #[test]
     fn snap_mode_and_grid_size_are_set_checked_and_persist() {
         let dir = lcc_testkit::TempDir::new("lcc-print-snap");
@@ -2409,7 +2619,7 @@ mod tests {
         assert_eq!(app.run("printui.state", json!({})).unwrap()["guides"]["snap"], "cells");
         let st = app.run("printui.guides", json!({"snap": "grid", "gridSize": 0.5, "unit": "in"})).unwrap();
         assert_eq!((st["guides"]["snap"].as_str(), st["guides"]["gridSize"].as_f64()), (Some("grid"), Some(36.0)));
-        // the grid size follows the panel's units when the call names none
+        // the grid size follows the call's `units` (the panel's own: a_grid_size_without_a_unit_is_in_the_panels_units)
         app.run("printui.guides", json!({"units": "cm", "gridSize": 1})).unwrap();
         assert!((app.print.grid_size - 72.0 / 2.54).abs() < 1e-3);
         for bad in [
