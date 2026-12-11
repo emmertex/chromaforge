@@ -169,10 +169,7 @@ fn make_named_device(backends: wgpu::Backends, key: &AdapterKey) -> Result<Dev, 
     let instance = crate::new_instance(desc);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = crate::remember_adapters(&adapters);
-    let idx = entries
-        .iter()
-        .position(|e| e.usable && e.key == *key)
-        .or_else(|| entries.iter().position(|e| e.usable && e.key.same_model(key)))
+    let idx = crate::cards::find_card(&entries, key, |e| e.usable)
         .ok_or_else(|| format!("selected graphics card ({}) is not available or not usable", key.name))?;
     let adapter = adapters.into_iter().nth(idx).ok_or_else(|| format!("selected graphics card ({}) is not available", key.name))?;
     build_dev_from_adapter(adapter, Card::Editing, Some(key))

@@ -451,3 +451,38 @@ fn a_waited_scan_stops_when_its_row_is_cancelled_and_keeps_what_it_measured() {
     let scored = ids.iter().filter(|id| s.catalog.photo(lcc_catalog::PhotoId(**id)).unwrap().analysis.and_then(|a| a.quality).is_some()).count();
     assert_eq!(scored as u64, measured, "every score measured is stored whole, and only those");
 }
+
+/// Issue #1768: a front end without a window (lcc-cli `run`, the MCP server) ends with a scan still running. The user's
+/// run measures the rest and writes it; an agent's server stops it between batches and writes what it measured. Nothing is
+/// left running either way, and with no scan there is nothing to do.
+#[test]
+fn a_scan_left_running_is_ended_with_its_scores_before_exit() {
+    let mut s = Session::with_demo();
+    assert!(s.finish_quality_scan_before_exit(true).is_none(), "no scan, nothing to finish");
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|i| i.0).collect();
+    assert!(ids.len() > 8, "more photos than one batch: {}", ids.len());
+    let scored = |s: &Session| {
+        ids.iter().filter(|id| s.catalog.photo(lcc_catalog::PhotoId(**id)).and_then(|p| p.analysis).and_then(|a| a.quality).is_some()).count()
+    };
+
+    // to the end: every photo measured and stored
+    let started = s.execute("photo.qualityScan", &json!({"ids": ids, "rescan": true})).unwrap();
+    assert_eq!(started["started"], true, "{started}");
+    let r = s.finish_quality_scan_before_exit(true).expect("a scan was running");
+    assert_eq!((r["done"].clone(), r["cancelled"].clone()), (json!(true), json!(false)), "{r}");
+    assert_eq!(r["measured"].as_u64().unwrap_or(0) + r["failed"].as_u64().unwrap_or(0), ids.len() as u64, "{r}");
+    assert_eq!(scored(&s) as u64, r["measured"].as_u64().unwrap_or(0), "{r}");
+    assert!(s.quality_scan.is_none(), "nothing left running");
+
+    // an agent's server: stopped, what it measured kept
+    let mut s = Session::with_demo();
+    s.execute("photo.qualityScan", &json!({"ids": ids})).unwrap();
+    // (one batch on its way, as a frame of the app would have started it)
+    let _ = s.execute("photo.qualityScanPump", &json!({})).unwrap();
+    let r = s.finish_quality_scan_before_exit(false).expect("a scan was running");
+    assert_eq!((r["done"].clone(), r["cancelled"].clone()), (json!(true), json!(true)), "{r}");
+    let measured = r["measured"].as_u64().unwrap_or(u64::MAX);
+    assert!((measured as usize) < ids.len(), "stopped before the end: {r}");
+    assert_eq!(scored(&s) as u64, measured, "every score measured is stored, and only those: {r}");
+    assert!(s.quality_scan.is_none(), "nothing left running");
+}

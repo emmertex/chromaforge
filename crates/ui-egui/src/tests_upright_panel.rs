@@ -222,3 +222,29 @@ fn the_modern_transform_card_draws_guides_too() {
     assert!(rect(&h, "icon:uprightGuidedTool").is_none(), "the card is gone");
     assert!(h.app.ui.tool.is_empty(), "and the tool went down with it");
 }
+
+fn crop_drawer() -> Headless {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1280.0, 1900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("engine.execute", json!({"command": "panel.crop"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.right, RightPanel::Crop);
+    h
+}
+
+#[test]
+fn crop_and_straighten_carries_transform_too() {
+    let mut h = crop_drawer();
+    assert!(rect(&h, "section:cropTransform").is_some(), "the drawer has a Transform section (issues #1603, #1684)");
+    assert!(rect(&h, "button:upright-off").is_some(), "with Upright's modes");
+    assert!(rect(&h, "slider:geometry.vertical").is_some(), "and the Transform sliders");
+    click(&mut h, "button:upright-guided");
+    assert_eq!(upright(&h), lcc_develop::Upright::Guided, "a mode picked in the drawer applies");
+    assert_eq!(h.app.ui.tool, "guidedUpright", "Guided arms the tool over the drawer");
+    click(&mut h, "section:cropTransform");
+    assert!(rect(&h, "slider:geometry.vertical").is_none(), "Transform folds within the drawer");
+    assert!(rect(&h, "slider:crop.angle").is_some(), "leaving Crop's own controls");
+}

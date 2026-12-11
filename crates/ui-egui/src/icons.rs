@@ -99,6 +99,8 @@ icons! {
     PopOut,
     Linear,
     Radial,
+    PenPath,
+    Lasso,
     Sky,
     Subject,
     Picker,
@@ -727,6 +729,21 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 7.5);
             pen.dashed_circle(10.0, 10.0, 4.3, 6);
             pen.dot(10.0, 10.0, 1.1);
+        }
+        // a path mask: an outline through square anchors, one pulled into a curve with its handle
+        PenPath => {
+            pen.closed(&[(3.5, 15.5), (6.0, 4.0), (16.5, 6.5), (14.5, 16.5)]);
+            for (x, y) in [(3.5, 15.5), (6.0, 4.0), (16.5, 6.5), (14.5, 16.5)] {
+                pen.rect(x - 1.4, y - 1.4, x + 1.4, y + 1.4, 0.0);
+            }
+            pen.line(&[(13.0, 3.5), (18.5, 9.5)]);
+            pen.dot(13.0, 3.5, 1.0);
+            pen.dot(18.5, 9.5, 1.0);
+        }
+        // a lasso: a loose loop with its tail
+        Lasso => {
+            pen.dashed_circle(10.5, 8.0, 6.5, 9);
+            pen.line(&[(6.5, 13.0), (5.0, 16.0), (7.0, 18.5)]);
         }
         Sky => {
             lucide!(

@@ -1,0 +1,12 @@
+[package]
+name = "lcc-watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Watched folders (L0): the one rule for when a file written into a watched folder has settled (tethered capture, Auto Import, plug-in watch folders)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }

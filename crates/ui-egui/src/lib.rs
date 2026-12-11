@@ -123,7 +123,6 @@ mod pointer_repair;
 pub mod popup_typeahead;
 pub mod preset_order;
 pub mod print_ui;
-pub mod print_view;
 pub mod progress;
 mod quality_scan;
 pub mod quick_bar;
@@ -141,7 +140,7 @@ mod settings_search;
 mod shell;
 pub mod shortcuts;
 pub mod sidebar;
-pub mod slideshow_export;
+pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
@@ -396,6 +395,8 @@ mod tests_mask_menus;
 #[cfg(test)]
 mod tests_mask_overlay_rule;
 #[cfg(test)]
+mod tests_mask_path_tool;
+#[cfg(test)]
 mod tests_mask_pins;
 #[cfg(test)]
 mod tests_mask_range_pick;
@@ -522,7 +523,7 @@ mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
 #[cfg(test)]
-mod tests_slideshow;
+mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
 #[cfg(test)]
@@ -780,14 +781,10 @@ pub struct Services {
     pub pick_list_file: Option<PickFiles>,
     /// Save dialog for a list file (the suggested name carries the extension).
     pub save_list_file: Option<SaveFile>,
-    /// Open dialog for slideshow template files (`.json`; Settings ▸ Slideshow ▸ Templates ▸ Import…).
+    /// Open dialog for slideshow template files (`.json`; Slideshow ▸ Import Template…).
     pub pick_slideshow_templates: Option<PickFiles>,
     /// Save dialog for an exported slideshow template (`.json`).
     pub save_slideshow_template: Option<SaveFile>,
-    /// Open dialog for print template files (`.lcprint`; File ▸ Print… ▸ Templates ▸ Import…).
-    pub pick_print_templates: Option<PickFiles>,
-    /// Save dialog for an exported print template (`.lcprint`).
-    pub save_print_template: Option<SaveFile>,
     pub write: Option<WriteFn>,
     /// Writes a file that must be new ([`lcc_engine::export::write_file_new`] on disk): exports
     /// under Unique and Skip use it so a file that appears while they run is never replaced.
@@ -1312,8 +1309,6 @@ pub struct LccApp {
     pub last_export_result: Option<Value>,
     /// The Modern layout's Settings and Export screens (`modern_sheets`).
     pub modern_sheets: modern_sheets::ModernSheets,
-    /// The last slideshow export's end has been told (a toast).
-    pub slideshow_export_reported: bool,
     /// The look the loupe shows while the pointer rests on a preset or profile (set by the
     /// panels each frame; nothing is committed, no history entry).
     pub hover_preview: Option<HoverPreview>,
@@ -1664,7 +1659,6 @@ impl LccApp {
             chart_profile: Default::default(),
             last_export_result: None,
             modern_sheets: Default::default(),
-            slideshow_export_reported: true,
             hover_preview: None,
             clipping_preview: false,
             clipping_hover: None,
@@ -1978,14 +1972,6 @@ impl LccApp {
                         )),
                     }
                 }
-                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
-                "photo.rotateLeft" | "photo.rotateRight" => r
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("skippedClips"))
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n > 0)
-                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
@@ -2130,19 +2116,9 @@ impl LccApp {
         }
     }
 
-    /// Show a transient toast at the bottom of the canvas (like the reference app's HUD).
-    /// Advance a running slideshow.
-    fn slideshow_tick(&mut self, ctx: &egui::Context) {
-        panels::slideshow::tick(self, ctx);
-    }
-
     /// Leave the full-screen preview: a view or module switch asks for the app's chrome back (Esc
-    /// and F keep their own paths). A running slide show ends with the preview, as Esc ends it
-    /// (releasing its rendered slides).
+    /// and F keep their own paths).
     pub(crate) fn leave_fullscreen_preview(&mut self) {
-        if self.ui.slideshow.is_some() {
-            panels::slideshow::end(self);
-        }
         self.ui.fullscreen = false;
     }
 
@@ -2739,6 +2715,13 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_logic` in the in-flight file)
+        let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_logic", lcc_diag::Class::Top, &[]);
+        self.logic_frame(ctx);
+        span.finish(lcc_diag::Outcome::Ok);
+    }
+
+    fn logic_frame(&mut self, ctx: &egui::Context) {
         popup_typeahead::navigate(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
@@ -2881,7 +2864,6 @@ impl LccApp {
         panels::update::poll(self, ctx);
         self.preview_build_status(ctx);
         self.save_status(ctx);
-        self.slideshow_tick(ctx);
         self.lap(&mut lap, "logic.status");
         panels::faces::pump(self, ctx);
         self.lap(&mut lap, "logic.faces");
@@ -3043,6 +3025,8 @@ impl LccApp {
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         if self.fonts_ready {
+            // a playing slideshow's Space, ←/→ and Esc come before the app's shortcuts
+            slideshow_show::keys(self, ctx);
             shortcuts::handle(self, ctx);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3071,7 +3055,16 @@ impl LccApp {
             self.toast(ctx, crate::i18n::tr("Close the open dialog, then drop the files again"));
             return;
         }
-        let drop = drop_overlay::classify(dropped);
+        let mut drop = drop_overlay::classify(dropped);
+        // the old Print dialog's templates: not photos, and not read any more
+        let before = drop.photos.len();
+        drop.photos.retain(|p| !lcc_engine::cmd::print::is_lcprint(p));
+        if drop.photos.len() != before {
+            self.toast_error(
+                ctx,
+                crate::i18n::tr("Print templates from the old File ▸ Print dialog (.lcprint) are no longer supported: lay the print out in the Print module and save it with New Template"),
+            );
+        }
         if let Some(model) = drop.models.first()
             && let Err(e) = panels::faces::open_dialog(self, model)
         {
@@ -3488,6 +3481,14 @@ impl LccApp {
         if self.perf.update_ms < SLOW_FRAME_MS || pass <= 10 {
             return;
         }
+        // (the recorder keeps the timings only: what ran is free text, and stays in the log)
+        let whole_ms = |ms: f64| lcc_diag::Val::U64(if ms.is_finite() && ms > 0.0 { ms.round() as u64 } else { 0 });
+        lcc_diag::event_at(
+            lcc_diag::Level::Normal,
+            lcc_diag::Subsystem::Ui,
+            "slow_frame",
+            &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
+        );
         let ran = std::mem::take(&mut self.frame_log);
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
@@ -3600,8 +3601,11 @@ impl LccApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
+        let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
         self.layout(ui);
         popup_typeahead::settle(ui.ctx());
+        span.finish(lcc_diag::Outcome::Ok);
     }
 
     fn layout(&mut self, ui: &mut egui::Ui) {
@@ -3640,11 +3644,9 @@ impl LccApp {
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
-            // quietly, top right — a slideshow plays undisturbed)
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                .show(ui, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
-            if self.ui.slideshow.is_none() {
+            // quietly, top right)
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ui, |ui| panels::detail::show(self, ui));
+            if !slideshow_show::full_screen_playing(self) {
                 panels::activity::fullscreen(self, &ctx);
             }
             panels::second::show(self, &ctx);
@@ -3657,6 +3659,8 @@ impl LccApp {
             help_link::poll(self, &ctx);
             panels::surface_osd::show(self, &ctx);
             panels::presets::picker_frame(self, &ctx);
+            // a slideshow playing full screen covers everything (any module, the impromptu show)
+            slideshow_show::frame(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             self.widgets = widgets::take_registry(&ctx);
@@ -3724,7 +3728,6 @@ impl LccApp {
         render_dng_task::poll(self, &ctx);
         dng_update_task::poll(self, &ctx);
         machine_test::poll(self, &ctx);
-        slideshow_export::poll(self, &ctx);
         panels::activity::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
@@ -3736,6 +3739,8 @@ impl LccApp {
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);
+        // a slideshow playing full screen covers everything (any module, the impromptu show)
+        slideshow_show::frame(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         self.lap(&mut lap, "panel.overlays");

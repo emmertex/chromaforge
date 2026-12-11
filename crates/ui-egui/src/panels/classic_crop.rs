@@ -87,6 +87,12 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
+    // Transform lives here as well as in the Edit panel (issues #1603, #1684): crop and perspective are one
+    // geometry job. It sits under Close and Reset so the crop's own controls stay in view, and Constrain to
+    // Image above is Transform's Constrain Crop, so it is not repeated.
+    if super::fold_header(app, ui, "cropTransform", "Transform") {
+        transform_controls(app, ui, &d, false);
+    }
 }
 
 fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
@@ -131,20 +137,28 @@ fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Develop
 
 pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
+    transform_controls(app, ui, &d, true);
+}
+
+/// Upright and the Transform sliders, for the Edit panel's Transform section and the Crop & Straighten
+/// drawer. `constrain` adds Constrain Crop, which the drawer already shows as Constrain to Image.
+fn transform_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings, constrain: bool) {
     crate::video_ui::video_gate(ui, false, |ui| {
         padded(ui, |ui| {
-            upright_controls(app, ui, &d);
-            ui.add_space(6.0);
-            let mut c = d.geometry.constrain_crop;
-            if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
-                let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+            upright_controls(app, ui, d);
+            if constrain {
+                ui.add_space(6.0);
+                let mut c = d.geometry.constrain_crop;
+                if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
+                    let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+                }
             }
         });
         for spec in lcc_develop::controls::in_section(lcc_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
             if !super::super::edit::shown_here(app, ui, spec.id) {
                 continue;
             }
-            let v = lcc_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
+            let v = lcc_develop::controls::get(d, spec.id).unwrap_or(spec.default);
             let out = slider(ui, spec, v, true, None);
             super::super::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
         }

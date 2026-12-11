@@ -2705,33 +2705,47 @@ fn contrast_mode_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let active = CONTRAST_MODES.iter().position(|(m, _, _)| *m == d.light.contrast_mode);
     let mut chosen = None;
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 2 }).show(ui, |ui| {
+        // The label column is as wide as the label at the current UI font size and language, so the
+        // switch never covers it (#2041); when both don't fit side by side the switch goes underneath.
         let full_w = ui.available_width();
-        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(full_w, 24.0), egui::Sense::hover());
-        let label_w = 90.0f32.min(full_w * 0.4);
-        let label_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(label_w, row_rect.height()));
-        let seg_rect = egui::Rect::from_min_max(
-            egui::pos2(row_rect.min.x + label_w + 8.0, row_rect.min.y),
-            row_rect.max,
-        );
-        let resp = ui.interact(label_rect, ui.id().with("contrast_mode_label"), egui::Sense::hover());
+        let galley = ui.painter().layout_no_wrap(crate::i18n::tr("Contrast Mode").to_string(), t.font(11.5), t.text_dim);
+        let gap = 8.0;
+        let label_w = galley.size().x.max(90.0f32.min(full_w * 0.4));
+        let side_by_side = label_w + gap + contrast_mode_switch_min_width(ui, &items) <= full_w;
+        let label_h = if side_by_side { 24.0f32.max(galley.size().y) } else { galley.size().y + 4.0 };
+        let label_rect_w = if side_by_side { label_w } else { full_w };
+        let (label_rect, resp) = ui.allocate_exact_size(egui::vec2(label_rect_w, label_h), egui::Sense::hover());
+        register(ui.ctx(), "label:contrastMode", egui::Rect::from_min_size(label_rect.min, egui::vec2(galley.size().x.min(label_rect.width()), label_rect.height())));
         resp.on_hover_text(crate::i18n::tr(
             "Luminance adjusts tonal brightness while keeping linear channel ratios; RGB applies Contrast and Blacks across the Red, Green and Blue channels like an RGB tone curve",
         ));
-        ui.painter().text(
-            egui::pos2(label_rect.left(), label_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            crate::i18n::tr("Contrast Mode"),
-            t.font(11.5),
-            t.text_dim,
-        );
-        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(seg_rect));
+        ui.painter().galley(egui::pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        let seg_rect = if side_by_side {
+            egui::Rect::from_min_max(egui::pos2(label_rect.right() + gap, label_rect.top()), egui::pos2(label_rect.left() + full_w, label_rect.bottom()))
+        } else {
+            ui.available_rect_before_wrap()
+        };
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(seg_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         chosen = crate::widgets::segmented(&mut child_ui, "contrastMode", &items, active, 2);
+        // The switch may be taller than the label row (touch sizes): claim the space it used.
+        let used = child_ui.min_rect().union(label_rect);
+        ui.advance_cursor_after_rect(used);
     });
     if let Some((mode, _, _)) = chosen.and_then(|i| CONTRAST_MODES.get(i)).copied()
         && mode != d.light.contrast_mode
     {
         let _ = app.run("develop.merge", json!({"settings": {"light": {"contrast_mode": mode}}, "label": "Contrast Mode"}));
     }
+}
+
+/// The narrowest the Contrast Mode switch can be with each choice still readable beside its label.
+fn contrast_mode_switch_min_width(ui: &egui::Ui, items: &[(&str, &str)]) -> f32 {
+    let t = Tokens::get(ui.ctx());
+    let widest = items
+        .iter()
+        .map(|(l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), t.semibold(11.5), t.text).size().x)
+        .fold(0.0_f32, f32::max);
+    (widest + 16.0) * items.len() as f32 + 4.0
 }
 
 const GRADING_TABS: [(&str, &str, Icon); 4] = [

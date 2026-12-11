@@ -334,6 +334,9 @@ pub enum Process {
     /// Heal (and Remove with a source) takes its tone from the stroke's edge pixels, spread smoothly across the spot,
     /// not a blur of everything around it (nearby things bled into the patch).
     V12,
+    /// White balance keeps negative channel values instead of flooring each channel at zero on every pixel, so
+    /// zero-mean sensor noise stays zero-mean and high-ISO shadows no longer turn magenta (fork issue #1718).
+    V13,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -343,13 +346,13 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 12] = [
+    pub const ALL: [Process; 13] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -362,8 +365,9 @@ impl Process {
         Process::V10,
         Process::V11,
         Process::V12,
+        Process::V13,
     ];
-    pub const LATEST: Process = Process::V12;
+    pub const LATEST: Process = Process::V13;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -379,6 +383,7 @@ impl Process {
             Process::V10 => ProcessVersion(10),
             Process::V11 => ProcessVersion(11),
             Process::V12 => ProcessVersion(12),
+            Process::V13 => ProcessVersion(13),
         }
     }
 }
@@ -2448,6 +2453,21 @@ pub enum MaskShape {
         feather: f64,
         invert: bool,
     },
+    /// A closed outline drawn anchor by anchor (straight edges or Bézier curves) or traced freehand (a lasso,
+    /// smoothed into anchors): everything inside is selected ([`crate::path_mask`]). Feather 0..100 softens the
+    /// edge over a band centred on the outline (up to [`crate::path_mask::PATH_FEATHER_MAX`] of the long edge),
+    /// Grow −100..100 moves the edge out or in (up to [`crate::path_mask::PATH_GROW_MAX`]), Density 0..100 scales
+    /// the selection (the sub-mask's opacity).
+    Path {
+        #[serde(deserialize_with = "capped::<{ crate::path_mask::MAX_PATH_NODES }, _, _>")]
+        nodes: Vec<crate::PathNode>,
+        #[serde(default)]
+        feather: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        grow: f64,
+        #[serde(default = "full_density")]
+        density: f64,
+    },
     /// Colour range: sampled OkLab colours with a refine amount 0..100.
     ColorRange {
         #[serde(deserialize_with = "capped::<MAX_COLOR_SAMPLES, _, _>")]
@@ -2567,6 +2587,19 @@ impl MaskShape {
                 *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
                 *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
             }
+            MaskShape::Path { nodes, feather, grow, density } => {
+                for n in nodes.iter_mut() {
+                    point(&mut n.at);
+                    // a handle reaches at most as far as a point may lie from the photo
+                    for h in [&mut n.h_in, &mut n.h_out] {
+                        h.x = clamp_finite(h.x, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                        h.y = clamp_finite(h.y, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                    }
+                }
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+                *grow = clamp_finite(*grow, -100.0, 100.0, 0.0);
+                *density = clamp_finite(*density, 0.0, 100.0, 100.0);
+            }
             MaskShape::ColorRange { samples, refine, areas } => {
                 *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
                 for v in samples.iter_mut().flatten() {
@@ -2663,6 +2696,10 @@ pub struct Mask {
     /// Sync off, stays as it is. Empty: not linked (every mask from before links existed).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub link: String,
+}
+
+fn full_density() -> f64 {
+    100.0
 }
 
 fn is_zero(v: &f64) -> bool {

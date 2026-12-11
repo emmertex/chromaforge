@@ -10,8 +10,8 @@ workspace = true
 
 [features]
 default = []
-# provider clients over HTTPS (lcc-fetch), API keys, the mock server; native only
-cloud = ["dep:lcc-fetch", "dep:png"]
+# provider clients over HTTPS (lcc-net), API keys, the mock server; native only
+cloud = ["dep:lcc-net", "dep:png"]
 
 [dependencies]
 lcc-color = { workspace = true }
@@ -23,5 +23,5 @@ miniz_oxide = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-brand = { workspace = true }
 log = { workspace = true }
-lcc-fetch = { workspace = true, optional = true }
+lcc-net = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

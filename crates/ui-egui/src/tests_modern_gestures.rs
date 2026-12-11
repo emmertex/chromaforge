@@ -661,7 +661,7 @@ fn swiping_the_photo_moves_to_the_next_or_previous_photo() {
     // at the first photo a swipe right has nothing before it
     drag(&mut h, 200.0, 0.0);
     assert_eq!(active(&h), Some(ids[0]), "no photo before the first");
-    // short of a quarter of the width: back
+    // short of a third of the width: back
     drag(&mut h, -40.0, 0.0);
     assert_eq!(active(&h), Some(ids[0]), "a short drag springs back");
     // mostly vertical: not a swipe
