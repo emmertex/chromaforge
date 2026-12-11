@@ -6420,10 +6420,17 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
         .map(|h| pressed_at.unwrap_or(h))
         .and_then(|h| spot_at(d, map, long, h));
+    // A pin's right-click menu belongs to the pin, and egui closes a menu the first frame its owner isn't drawn: the
+    // spot whose menu is open keeps its pins wherever the pointer goes.
+    // (per photo: a menu left from one photo holds nothing on another)
+    let menu_key = egui::Id::new(("spot-pin-menu", app.session.active()));
+    let menu_of: Option<usize> = ui.data(|d| d.get_temp(menu_key));
+    let mut menu_open = None;
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
         let sel = Some(i) == active;
-        let hot = hot == Some(i);
+        let held = menu_of == Some(i);
+        let hot = hot == Some(i) || held;
         if !(pins_on && mode.shows(sel, live)) && !hot {
             continue;
         }
@@ -6504,9 +6511,9 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             grips.push((i, true, sq, r));
             let src_rect = Rect::from_center_size(sq, vec2(20.0, 20.0));
             let src_resp = ui.interact(src_rect, ui.id().with(("spotSourceGrip", i)), egui::Sense::click());
-            src_resp.context_menu(|ui| {
-                spot_context_menu(app, ui, i);
-            });
+            if src_resp.context_menu(|ui| spot_context_menu(app, ui, i)).is_some() {
+                menu_open = Some(i);
+            }
         }
         // Remove Dust's spots: an amber (known dust) or yellow (this photo alone) pin
         let dust = s.auto.filter(|_| !sel).map(|a| if a.confirmed { Color32::from_rgb(255, 166, 0) } else { Color32::from_rgb(240, 214, 80) });
@@ -6518,13 +6525,22 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         if pin_resp.clicked() && Some(i) != active {
             let _ = app.run("spot.select", json!({"index": i}));
         }
-        pin_resp.context_menu(|ui| {
+        let menu = pin_resp.context_menu(|ui| {
             if Some(i) != app.session.active_spot {
                 let _ = app.run("spot.select", json!({"index": i}));
             }
             spot_context_menu(app, ui, i);
         });
+        if menu.is_some() {
+            menu_open = Some(i);
+        }
     }
+    ui.data_mut(|d| match menu_open {
+        Some(i) => {
+            d.insert_temp(menu_key, i);
+        }
+        None => d.remove::<usize>(menu_key),
+    });
     if spot_keys(app, ui, map, d, &grips) {
         return;
     }
