@@ -5751,6 +5751,7 @@ dependencies = [
  "lcc-color",
  "lcc-denoise",
  "lcc-develop",
+ "lcc-diag",
  "lcc-engine",
  "lcc-faces",
  "lcc-geo",

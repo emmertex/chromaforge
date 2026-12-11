@@ -429,6 +429,10 @@ pub struct Session {
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
+    /// The sort the view had before it opened a collection or folder in its own Custom Order
+    /// ([`Session::follow_custom_order`]): put back when the view leaves for a source with none,
+    /// unless a sort was chosen meanwhile. Not saved.
+    pub(crate) sort_before_custom: Option<Sort>,
     pub selection: Selection,
     /// Whether a change of the view is a step of the history (off while the app moves the view by
     /// itself: an import showing its photos).
@@ -963,6 +967,7 @@ impl Session {
             filter: Filter::default(),
             shelved_filter: None,
             sort: Sort::default(),
+            sort_before_custom: None,
             selection: Selection::default(),
             visible: Vec::new().into(),
             visible_key: None,
@@ -2218,9 +2223,8 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        // (a clip never takes an orientation, its frames are shown as they were shot: nothing of it turns with a paste or
-        // sync that carries one, as Rotate refuses it)
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation)).filter(|_| !self.is_clip(id));
+        // (a clip turns too: its frames are framed through the turn, `lcc_pipeline::grade::video_framing`)
+        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b).ok());
             let new_frame = self.attach_frame(id, &settings).ok();
@@ -2239,7 +2243,8 @@ impl Session {
         if let (Some(b), Some(t)) = (&before, turn) {
             lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
         }
-        // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
+        // a clip takes only the global grading controls and its framing (turns, crop, Optics, Transform): presets,
+        // paste and sync drop the rest
         let settings = Arc::new(if self.is_clip(id) { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
         // the later groups are kept and replayed on top (see `history_groups::rewrite`).
@@ -2782,6 +2787,34 @@ impl Session {
         }
     }
 
+    /// Whether `t` has a Custom Order of its own: one set by hand (or brought in with it from
+    /// another catalog), not only the order its photos were added in.
+    pub fn has_own_custom_order(&self, t: &CustomOrderSource) -> bool {
+        match t {
+            CustomOrderSource::Album(a) => self.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
+            CustomOrderSource::Folder(path) => self.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
+        }
+    }
+
+    /// After the view moved to another source: a collection or folder put in order by hand opens in
+    /// that order, as it was left (issue #2106: the sort is the session's, so a hand-ordered
+    /// collection opened under another sort looked as if its order was lost). The sort it replaced
+    /// comes back when the view moves on to a source without an order of its own, unless the user
+    /// chose a sort in between.
+    pub(crate) fn follow_custom_order(&mut self) {
+        let own = self.custom_order_source().is_some_and(|t| self.has_own_custom_order(&t));
+        if own {
+            if self.sort.key != lcc_catalog::SortKey::Custom {
+                self.sort_before_custom = Some(self.sort);
+                self.sort = Sort { key: lcc_catalog::SortKey::Custom, ascending: true, ..self.sort };
+            }
+        } else if let Some(before) = self.sort_before_custom.take()
+            && self.sort.key == lcc_catalog::SortKey::Custom
+        {
+            self.sort = before;
+        }
+    }
+
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
         self.base = None;
@@ -3278,6 +3311,8 @@ mod tests_import_local;
 mod tests_import_move;
 #[cfg(test)]
 mod tests_import_tab;
+#[cfg(test)]
+mod tests_import_trash_copy;
 #[cfg(test)]
 mod tests_keyword_export;
 #[cfg(test)]

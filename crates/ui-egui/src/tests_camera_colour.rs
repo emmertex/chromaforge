@@ -158,3 +158,25 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     assert!(shown(&h), "offered once the decode reports");
     assert_eq!(rect_of(&h, "slider:light.exposure"), Some(below));
 }
+
+#[test]
+fn contrast_mode_switch_never_covers_its_label() {
+    use crate::theme::UiFontSize;
+    let (mut h, _) = edit_panel(false);
+    for compact in [false, true] {
+        for size in UiFontSize::ALL {
+            for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default, crate::state::RIGHT_WIDTH.max] {
+                h.app.ui.settings.compact_layout = compact;
+                h.app.ui.settings.ui_font_size = size;
+                h.app.ui.right_width = width;
+                h.settle(SETTLE);
+                let case = format!("compact {compact}, font {size:?}, panel {width}");
+                let label = rect_of(&h, "label:contrastMode").unwrap_or_else(|| panic!("no label: {case}"));
+                for key in ["luminance", "rgb"] {
+                    let button = rect_of(&h, &format!("button:contrastMode-{key}")).unwrap_or_else(|| panic!("no {key}: {case}"));
+                    assert!(!button.intersects(label.shrink(0.5)), "{key} {button:?} covers the label {label:?}: {case}");
+                }
+            }
+        }
+    }
+}
