@@ -81,6 +81,8 @@
   "Couldn't fetch the marketplace: {error}": "Không lấy được chợ: {error}",
   "Create Folder in “{name}”": "Tạo thư mục trong «{name}»",
   "Create the keyword “{name}”": "Tạo từ khóa «{name}»",
+  "Create {n} Masks": "Tạo {n} mặt nạ",
+  "Create {n} separate masks": "Tạo {n} mặt nạ riêng",
   "Creates {stacks} stack{} from {photos} of {scope}": "Tạo {stacks} chồng{:.0} từ {photos} ảnh trong {scope}",
   "DNG previews updated: {ok} of {total}": "Đã cập nhật bản xem trước DNG: {ok}/{total}",
   "Delete from Disk moves {n} files to the system trash.": "Xóa khỏi đĩa sẽ chuyển {n} tệp vào thùng rác của hệ thống.",

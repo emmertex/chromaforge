@@ -68,6 +68,8 @@
   "Couldn't check for updates: {error}": "无法检查更新：{error}",
   "Couldn't fetch the marketplace: {error}": "无法获取市场：{error}",
   "Create Folder in “{name}”": "在“{name}”中创建文件夹",
+  "Create {n} Masks": "创建 {n} 个蒙版",
+  "Create {n} separate masks": "创建 {n} 个单独的蒙版",
   "Creates {stacks} stack{} from {photos} of {scope}": "从{scope}的 {photos} 张照片中创建 {stacks} 个堆叠{:.0}",
   "DNG previews updated: {ok} of {total}": "已更新 DNG 预览：{ok} / {total}",
   "Delete from Disk moves {n} files to the system trash.": "“从磁盘删除”会将 {n} 个文件移到系统废纸篓。",

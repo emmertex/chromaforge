@@ -2932,12 +2932,29 @@ fn people_and_remembered_tiles_open_their_pickers() {
         }
         prev = Some(r);
     }
-    h.app.ui.people_pick = Some((2, vec!["Clothes".into()]));
+    h.app.ui.people_pick = Some((vec![2], vec!["Clothes".into()]));
     click(&mut h, "button:maskPeople:create");
     assert!(h.app.ui.people_pick.is_none(), "closed after Create Mask");
     let d = develop(&h);
     let shape = d.masks.last().map(|m| m.components[0].shape.clone());
     assert!(matches!(&shape, Some(MaskShape::People { person: 2, parts, .. }) if parts == &["Clothes".to_string()]), "{shape:?}");
+    // several people and parts: one mask for them all, or (Create separate masks) one each (#1108)
+    let before = develop(&h).masks.len();
+    click(&mut h, "maskNew:people");
+    h.app.ui.people_pick = Some((vec![1, 2], vec!["Hair".into(), "Lips".into()]));
+    h.settle(SETTLE);
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "maskPeople:separate"), "the separate-masks choice shows for more than one");
+    click(&mut h, "button:maskPeople:create");
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), before + 1, "one mask");
+    assert_eq!(d.masks.last().map(|m| m.components.len()), Some(2), "a component per person");
+    click(&mut h, "maskNew:people");
+    h.app.ui.people_pick = Some((vec![1, 2], vec!["Hair".into(), "Lips".into()]));
+    h.settle(SETTLE);
+    click(&mut h, "maskPeople:separate");
+    assert!(h.app.ui.people_separate, "ticked");
+    click(&mut h, "button:maskPeople:create");
+    assert_eq!(develop(&h).masks.len(), before + 5, "four more: each person's hair and lips");
     click(&mut h, "maskNew:concept");
     assert!(h.app.ui.concept_pick && h.app.ui.people_pick.is_none(), "one picker at a time");
     click(&mut h, "button:maskConcept:cancel");

@@ -71,6 +71,8 @@
   "Couldn't check for updates: {error}": "Impossibile cercare aggiornamenti: {error}",
   "Couldn't fetch the marketplace: {error}": "Impossibile recuperare il marketplace: {error}",
   "Create Folder in “{name}”": "Crea cartella in “{name}”",
+  "Create {n} Masks": "Crea {n} maschere",
+  "Create {n} separate masks": "Crea {n} maschere separate",
   "Creates {stacks} stack{} from {photos} of {scope}": "Crea pile: {stacks}{:.0} (da {photos} di {scope})",
   "DNG previews updated: {ok} of {total}": "Anteprime DNG aggiornate: {ok} di {total}",
   "Delete from Disk moves {n} files to the system trash.": "Elimina dal disco sposta {n} file nel cestino di sistema.",

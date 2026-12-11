@@ -72,6 +72,8 @@
   "Couldn't check for updates: {error}": "Tidak dapat memeriksa pembaruan: {error}",
   "Couldn't fetch the marketplace: {error}": "Tidak dapat mengambil marketplace: {error}",
   "Create Folder in “{name}”": "Buat folder di “{name}”",
+  "Create {n} Masks": "Buat {n} masker",
+  "Create {n} separate masks": "Buat {n} masker terpisah",
   "Creates {stacks} stack{} from {photos} of {scope}": "Membuat {stacks} tumpukan{:.0} dari {photos} foto di {scope}",
   "DNG previews updated: {ok} of {total}": "Pratinjau DNG diperbarui: {ok} dari {total}",
   "Delete from Disk moves {n} files to the system trash.": "“Hapus dari disk” memindahkan {n} file ke tempat sampah sistem.",

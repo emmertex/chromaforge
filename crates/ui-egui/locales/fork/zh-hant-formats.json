@@ -68,6 +68,8 @@
   "Couldn't check for updates: {error}": "無法檢查更新：{error}",
   "Couldn't fetch the marketplace: {error}": "無法取得市集：{error}",
   "Create Folder in “{name}”": "在「{name}」中建立檔案夾",
+  "Create {n} Masks": "建立 {n} 個遮色片",
+  "Create {n} separate masks": "建立 {n} 個獨立的遮色片",
   "Creates {stacks} stack{} from {photos} of {scope}": "將從{scope}中的 {photos} 張照片建立 {stacks} 個堆疊{:.0}",
   "DNG previews updated: {ok} of {total}": "已更新 DNG 預覽：{ok} / {total}",
   "Delete from Disk moves {n} files to the system trash.": "「從磁碟刪除」會將 {n} 個檔案移到系統垃圾桶。",

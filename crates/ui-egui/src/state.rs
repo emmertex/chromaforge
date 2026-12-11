@@ -1846,9 +1846,12 @@ pub struct UiState {
     /// The Set Role row under a People component, while open: (role, person).
     #[serde(skip)]
     pub role_draft: Option<(String, String)>,
-    /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
+    /// The People picker under Create New Mask, while open: (the people picked, none = everyone; parts).
     #[serde(skip)]
-    pub people_pick: Option<(u32, Vec<String>)>,
+    pub people_pick: Option<(Vec<u32>, Vec<String>)>,
+    /// The People picker's Create separate masks: a mask for each person and part picked instead of one for all.
+    #[serde(skip)]
+    pub people_separate: bool,
     /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
     #[serde(skip)]
     pub people_pick_photo: Option<lcc_catalog::PhotoId>,
@@ -3214,6 +3217,7 @@ impl Default for UiState {
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_separate: false,
             people_pick_photo: None,
             people_asked: None,
             concept_pick: false,

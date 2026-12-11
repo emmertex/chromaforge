@@ -68,6 +68,8 @@
   "Couldn't check for updates: {error}": "Não foi possível verificar atualizações: {error}",
   "Couldn't fetch the marketplace: {error}": "Não foi possível obter o marketplace: {error}",
   "Create Folder in “{name}”": "Criar pasta em “{name}”",
+  "Create {n} Masks": "Criar {n} máscaras",
+  "Create {n} separate masks": "Criar {n} máscaras separadas",
   "Creates {stacks} stack{} from {photos} of {scope}": "Cria {stacks} pilha{} a partir de {photos} de {scope}",
   "DNG previews updated: {ok} of {total}": "Pré-visualizações DNG atualizadas: {ok} de {total}",
   "Delete from Disk moves {n} files to the system trash.": "Excluir do disco move {n} arquivos para a lixeira do sistema.",

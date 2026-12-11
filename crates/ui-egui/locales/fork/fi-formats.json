@@ -73,6 +73,8 @@
   "Couldn't check for updates: {error}": "Päivityksiä ei voitu tarkistaa: {error}",
   "Couldn't fetch the marketplace: {error}": "Kauppapaikan haku epäonnistui: {error}",
   "Create Folder in “{name}”": "Luo kansio kohteeseen ”{name}”",
+  "Create {n} Masks": "Luo {n} maskia",
+  "Create {n} separate masks": "Luo {n} erillistä maskia",
   "Creates {stacks} stack{} from {photos} of {scope}": "Luo pinoja: {stacks}{:.0} · kuvia: {photos} ({scope})",
   "DNG previews updated: {ok} of {total}": "DNG-esikatselut päivitetty: {ok} / {total}",
   "Delete from Disk moves {n} files to the system trash.": "Poista levyltä siirtää järjestelmän roskakoriin tiedostoja: {n}.",
