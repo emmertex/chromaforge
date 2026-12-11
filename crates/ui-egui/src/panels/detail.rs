@@ -4579,6 +4579,7 @@ pub(crate) fn component_pin(shape: &MaskShape) -> Option<Point> {
         MaskShape::Radial { center, .. } => Some(*center),
         MaskShape::Linear { start, end } => Some(Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0)),
         MaskShape::Brush { strokes } => strokes.iter().find(|s| !s.erase).and_then(|s| s.points.first()).copied(),
+        MaskShape::Path { nodes, .. } => super::path_tool::pin(nodes),
         MaskShape::Object { hint, seg, .. } => hint.first().copied().or_else(|| seg.as_ref().and_then(seg_center)),
         MaskShape::Prompt { seg, .. } => seg.as_ref().and_then(seg_center),
         _ => None,
@@ -4765,6 +4766,11 @@ fn moved_shape(shape: &MaskShape, handle: u8, dn: Point, at: Point, map: &Canvas
                 st.points.iter_mut().for_each(|p| *p = mv(*p));
             }
             MaskShape::Brush { strokes }
+        }
+        // (its pin: the whole outline moves; handles are offsets and move with their anchors)
+        MaskShape::Path { mut nodes, feather, grow, density } => {
+            nodes.iter_mut().for_each(|n| n.at = mv(n.at));
+            MaskShape::Path { nodes, feather, grow, density }
         }
         s => s,
     }
@@ -5048,6 +5054,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         grips.push((m.id, ci, 5, rot_q));
                     }
                 }
+                MaskShape::Path { .. } if show_outline => super::path_tool::draw(ui, p, map, m.id, ci, &c.shape, tools, stroke_a),
                 MaskShape::Linear { start, end } if show_outline => {
                     let (a, b) = (map.screen(*start), map.screen(*end));
                     let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
@@ -5126,7 +5133,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((mid, ci)) = pin_press
         && Some(mid) != active
         && app.ui.tool != "brush"
-        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "colorRange" | "lumRange"))
+        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "path" | "lasso" | "colorRange" | "lumRange"))
     {
         let _ = app.run("mask.select", json!({"id": mid}));
         app.ui.active_mask_component = Some(ci);
@@ -5237,6 +5244,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             crate::eyedropper::show(ui.ctx(), q);
         }
         super::range_pick::luminance_tool(app, ui, resp, map, p);
+        return;
+    }
+    // the Path and Lasso tools: anchors placed and dragged, or an outline traced (a press on a pin still moves its mask)
+    if matches!(app.ui.tool.as_str(), "path" | "lasso") && !pin_press && !matches!(app.gesture, Some(Gesture::MaskHandle { .. })) {
+        super::path_tool::interact(app, ui, resp, map, d, p);
         return;
     }
     // Object tool: a click includes what's under it, ⌥-click leaves it out. A click on another
@@ -5596,7 +5608,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
 
 /// Whether the press of `resp`'s click or drag was on the photo, not on the grey around it: a mask
 /// tool starts nothing there.
-fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+pub(super) fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
     ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
 }
 

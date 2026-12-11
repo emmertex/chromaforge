@@ -59,6 +59,7 @@ pub mod manage;
 pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
+mod mask_path;
 mod masks;
 pub(crate) mod match_look;
 mod merge;
@@ -332,6 +333,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(levels::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(mask_path::specs());
         v.extend(retouch::specs());
         v.extend(retouch::retouch_specs());
         v.extend(lens_blur::specs());

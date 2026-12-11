@@ -208,7 +208,7 @@ pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
 
 /// Every kind of mask, in Create New Mask's order, with its tile label (OneSlips 1138a5edd): the tiles and the Add /
 /// Subtract / Intersect menus offer all of them, in the same order, with the same icons.
-pub(crate) const MASK_KINDS: [(&str, &str); 13] = [
+pub(crate) const MASK_KINDS: [(&str, &str); 15] = [
     ("object", "Object"),
     ("prompt", "Describe"),
     ("subject", "Subject"),
@@ -219,6 +219,9 @@ pub(crate) const MASK_KINDS: [(&str, &str); 13] = [
     ("brush", "Brush"),
     ("linear", "Linear"),
     ("radial", "Radial"),
+    // an outline placed point by point, or traced freehand (#1613)
+    ("path", "Path"),
+    ("lasso", "Lasso"),
     ("luminanceRange", "Luminance"),
     ("colorRange", "Color"),
     // (Depth Anything V2 Small; without it the AI Models settings offer its download, issue #1144)
@@ -232,6 +235,8 @@ fn kind_icon(kind: &str) -> Icon {
         "brush" => Icon::Brush,
         "linear" => Icon::Linear,
         "radial" => Icon::Radial,
+        "path" => Icon::PenPath,
+        "lasso" => Icon::Lasso,
         "colorRange" => Icon::Picker,
         "luminanceRange" => Icon::Luminance,
         "depthRange" => Icon::Depth,
@@ -252,6 +257,7 @@ fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
         MaskShape::Brush { .. } => ("brush", "Brush"),
         MaskShape::Linear { .. } => ("linear", "Linear Gradient"),
         MaskShape::Radial { .. } => ("radial", "Radial Gradient"),
+        MaskShape::Path { .. } => ("path", "Path"),
         MaskShape::ColorRange { .. } => ("colorRange", "Color Range"),
         MaskShape::LuminanceRange { .. } => ("luminanceRange", "Luminance Range"),
         MaskShape::DepthRange { .. } => ("depthRange", "Depth Range"),
@@ -1843,6 +1849,66 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
+/// A Path's settings (#1613): Feather (the soft band centred on the outline), Grow (the edge moved out or in), Density
+/// (how much of the effect it carries), and Straighten, Undo Point and Clear; the Path and Lasso tools to draw with.
+fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, points: usize, [feather, grow, density]: [f64; 3], shape: &MaskShape) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        for (tool, label) in [("path", "Path"), ("lasso", "Lasso")] {
+            let on = app.ui.tool == tool;
+            if text_button(ui, &format!("pathTool:{comp}:{tool}"), crate::i18n::tr(label), on).clicked() {
+                app.ui.tool = tool.into();
+                app.ui.active_mask_component = Some(comp);
+                if let Some(photo) = app.session.active() {
+                    app.ui.tool_photo = Some(photo.0);
+                }
+            }
+        }
+    });
+    if points < 3 {
+        ui.label(egui::RichText::new(crate::i18n::tr("Click the photo to place points, or trace an outline with the Lasso")).color(t.text_dim));
+    }
+    let specs = [
+        ("feather", "Feather", 0.0, 100.0, 0.0, Track::Plain, feather),
+        ("grow", "Grow", -100.0, 100.0, 0.0, Track::Centered, grow),
+        ("density", "Density", 0.0, 100.0, 100.0, Track::Plain, density),
+    ];
+    for (id, label, min, max, default, track, v) in specs {
+        let spec =
+            ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track, shade: lcc_develop::Shade::Plain };
+        let out = slider(ui, &spec, v, true, None);
+        let base = shape.clone();
+        apply_slider_out(app, &spec, out, |app, v| {
+            let mut s = base.clone();
+            if let MaskShape::Path { feather, grow, density, .. } = &mut s {
+                let v = v.clamp(min, max);
+                match id {
+                    "feather" => *feather = v,
+                    "grow" => *grow = v,
+                    _ => *density = v,
+                }
+            }
+            app.run("mask.update", json!({"component": comp, "shape": s}))
+        });
+    }
+    ui.horizontal(|ui| {
+        for (cmd, label, enabled) in [
+            ("mask.pathStraighten", "Straighten", points > 0),
+            ("mask.pathRemovePoint", "Undo Point", points > 0),
+            ("mask.pathClear", "Clear", points > 0),
+        ] {
+            let b = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
+            register(ui.ctx(), format!("pathAction:{comp}:{cmd}"), b.rect);
+            if b.clicked()
+                && let Err(e) = app.run(cmd, json!({"component": comp}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
+    });
+}
+
 fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &MaskShape) {
     let t = Tokens::get(ui.ctx());
     let update = |app: &mut LccApp, shape: MaskShape| {
@@ -2012,6 +2078,7 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
                 app.run("mask.update", json!({"component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
             });
         }
+        MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, comp, nodes.len(), [*feather, *grow, *density], shape),
         MaskShape::Radial { feather, .. } => {
             // the softness of the edge, as the inner ring on the photo shows it (both stay in step)
             let spec = ControlSpec {
@@ -2360,7 +2427,7 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
             if let Err(e) = app.run_typed("mask.addComponent", json!({"op": op, "kind": kind})) {
                 return app.ai_error(ctx, e, None);
             }
-            if matches!(kind, "linear" | "radial" | "colorRange" | "luminanceRange" | "depthRange") {
+            if matches!(kind, "linear" | "radial" | "path" | "lasso" | "colorRange" | "luminanceRange" | "depthRange") {
                 app.ui.tool = kind.to_string();
             }
         }
@@ -2553,6 +2620,15 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
                 app.toast_error(ctx, e);
             }
         }
+        // armed: the first click (Path) or trace (Lasso) on the photo makes the mask
+        "path" => match arm_new(app, "path") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side")),
+            Err(e) => app.toast_error(ctx, e),
+        },
+        "lasso" => match arm_new(app, "lasso") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Drag round what to select; the outline closes when you let go")),
+            Err(e) => app.toast_error(ctx, e),
+        },
         // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
         "luminanceRange" => match arm_new(app, "luminanceRange") {
             Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range")),
@@ -2574,7 +2650,18 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
 pub(crate) fn is_mask_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "brush" | "linear" | "radial" | "object" | "prompt" | "depthRange" | "luminanceRange" | "lumRange" | "colorRange" | "maskPointColor"
+        "brush"
+            | "linear"
+            | "radial"
+            | "path"
+            | "lasso"
+            | "object"
+            | "prompt"
+            | "depthRange"
+            | "luminanceRange"
+            | "lumRange"
+            | "colorRange"
+            | "maskPointColor"
     ) || tool.starts_with("maskMixer:")
 }
 
@@ -2649,6 +2736,7 @@ pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<
         MaskShape::Brush { .. } => "brush",
         MaskShape::Linear { .. } => "linear",
         MaskShape::Radial { .. } => "radial",
+        MaskShape::Path { .. } => "path",
         MaskShape::ColorRange { .. } => "colorRange",
         MaskShape::LuminanceRange { .. } => "luminanceRange",
         MaskShape::DepthRange { .. } => "depthRange",

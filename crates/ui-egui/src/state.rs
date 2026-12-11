@@ -1701,6 +1701,13 @@ pub struct UiState {
     /// (mask, component, the drag's start in image coordinates).
     #[serde(skip)]
     pub mask_drawing: Option<(u32, usize, lcc_geom::Point)>,
+    /// The Path tool's drag in hand (#1613): mask, component, anchor, and what is dragged
+    /// ([`crate::panels::path_tool::PathPart`]).
+    #[serde(skip)]
+    pub path_drag: Option<(u32, usize, usize, crate::panels::path_tool::PathPart)>,
+    /// The Lasso's trace while it is drawn (normalized, in the coordinates of the mask it goes into).
+    #[serde(skip)]
+    pub lasso_trace: Vec<lcc_geom::Point>,
     /// Mask IDs whose sub-actions are collapsed in the masking panel.
     #[serde(default)]
     pub collapsed_masks: std::collections::HashSet<u32>,
@@ -1970,7 +1977,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lcc_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove".
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "path", "lasso", "wbPicker", "straighten", "remove".
     pub tool: String,
     /// The panel layout a picker ([`is_picker`]) was armed in: when it changes (another tab, mixer mode, curve
     /// channel or panel) the picker is put away.
@@ -3141,6 +3148,8 @@ impl Default for UiState {
             tool_photo: None,
             mask_held: None,
             mask_drawing: None,
+            path_drag: None,
+            lasso_trace: Vec::new(),
             collapsed_masks: Default::default(),
             expanded_masks: Default::default(),
             view: ViewMode::Detail,
