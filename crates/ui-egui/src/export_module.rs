@@ -93,6 +93,11 @@ impl Module for ExportModule {
             ui.painter().text(area.center(), Align2::CENTER_CENTER, crate::i18n::tr("Export is not available"), t.font(14.0), t.text_dim);
             return;
         };
+        // a folder chosen while the column was kept (its Choose…, answered off the UI thread, or
+        // Settings ▸ Folders ▸ Export): the Folder row shows it and the export uses it (#1881)
+        if let Some(d) = app.ui.export_module_folder.take() {
+            form.dir = d;
+        }
 
         let max_w = (area.width() * COLUMN_MAX_SHARE).max(COLUMN_MIN_W.min(area.width()));
         let mut col_w = ui.data_mut(|d| d.get_persisted::<f32>(width_id())).unwrap_or(COLUMN_DEFAULT_W);
@@ -248,4 +253,69 @@ fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: 
     let aspect = w.max(1) as f32 / h.max(1) as f32;
     let fit = if r.width() / r.height().max(1.0) > aspect { vec2(r.height() * aspect, r.height()) } else { vec2(r.width(), r.width() / aspect) };
     p.image(tex, Rect::from_center_size(r.center(), fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::headless::Headless;
+    use std::sync::mpsc::{Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const SETTLE: Duration = Duration::from_secs(20);
+    type Asked = Arc<Mutex<Vec<Sender<crate::pick::PickResult>>>>;
+
+    /// The Export module on the desktop, last exported to `/old`, with a host folder chooser
+    /// that answers off the UI thread (as the macOS app's does).
+    fn module_with_picker() -> (Headless, Asked) {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        app.ui.modern.enabled = false;
+        app.session.last_export = Some(json!({"dir": "/old", "destinationMode": "specificFolder"}));
+        let asked: Asked = Default::default();
+        let a = asked.clone();
+        app.services.picker = Some(Box::new(move |_| {
+            let (tx, rx) = channel();
+            a.lock().unwrap().push(tx);
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("module.export", json!({})).unwrap();
+        h.settle(SETTLE);
+        (h, asked)
+    }
+
+    fn shown_folder(h: &Headless) -> String {
+        h.view.ctx.data(|d| d.get_temp::<Form>(form_id())).expect("the module's settings are up").dir
+    }
+
+    #[test]
+    fn choose_fills_the_folder_row_when_the_chooser_answers_later() {
+        let (mut h, asked) = module_with_picker();
+        assert_eq!(shown_folder(&h), "/old");
+        let r = h.request("ui.clickWidget", json!({"id": "button:exportChooseFolder"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        asked.lock().unwrap().first().expect("the host's chooser was asked").send(Ok(vec!["/pics/out".into()])).unwrap();
+        h.settle(SETTLE);
+        assert_eq!(shown_folder(&h), "/pics/out", "the Folder row shows the chosen folder (#1881)");
+    }
+
+    #[test]
+    fn a_cancelled_chooser_keeps_the_folder() {
+        let (mut h, asked) = module_with_picker();
+        let r = h.request("ui.clickWidget", json!({"id": "button:exportChooseFolder"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        asked.lock().unwrap().first().expect("asked").send(Ok(vec![])).unwrap();
+        h.settle(SETTLE);
+        assert_eq!(shown_folder(&h), "/old");
+    }
+
+    #[test]
+    fn the_settings_export_folder_moves_the_folder_row() {
+        let (mut h, _) = module_with_picker();
+        h.app.run("app.exportFolder", json!({"dir": "/pics/default"})).unwrap();
+        h.settle(SETTLE);
+        assert_eq!(shown_folder(&h), "/pics/default");
+    }
 }
