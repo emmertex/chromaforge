@@ -20,7 +20,7 @@ Checklist breadth: **91.9%** of 637 in-scope rows (P0 98.0%, P1 95.6%, P2 84.1%)
 - **Data / licences:** Shippable AI weights (gaps 5, 11, 39); SAM 2.1 real-checkpoint verification (`LR-MASK-OBJECTS` 🟡); chart shots for camera profiles (gap 1).
 - **Dependencies:** `rustls-webpki` 0.102.8 (`rustls-rustcrypto` in `lcc-net`) lacks stable 0.103 path; `windows` pinned at 0.62.2 ([ci.md](ci.md#dependency-updates)).
 - **Local Windows tests:** Full `lcc-ui-egui --lib` crashes locally; filter with `--test-threads=1` and `WGPU_BACKEND=dx12`.
-- **Upstream policy (since 2026-11-30):** Ideas-only; never take upstream code/PRs/commits/patches/merges. Core is `GPL-3.0-or-later`; adopted third-party code must be GPL-3.0-compatible or Apache-2.0 (MIT only as isolated module/library/plugin).
+- **Upstream policy (since 2026-11-30):** Ideas-only; never take upstream code/PRs/commits/patches/merges. Core is `GPL-3.0-or-later`; adopted third-party code must be GPL-3.0-compatible (incl. Apache-2.0/MIT/BSD, notice kept; since 2026-12-11, #2043).
 
 ## Metrics
 
