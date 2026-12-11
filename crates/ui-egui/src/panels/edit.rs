@@ -1458,10 +1458,15 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         .flatten()
         .collect();
 
-        if !parts.is_empty() {
-            let text = parts.join(" · ");
-            let fits = |size: f32| p.layout_no_wrap(text.clone(), t.font(size), t.text_label).size().x <= footer.width() - 6.0;
-            let size = [12.5, 11.5, 10.5].into_iter().find(|s| fits(*s)).unwrap_or(10.5);
+        // the largest size the line fits at, dropping its last parts (shutter, then aperture…) when it
+        // fits at none: it never runs under the histogram's buttons beside it
+        let fits = |text: &str, size: f32| p.layout_no_wrap(text.to_string(), t.font(size), t.text_label).size().x <= footer.width() - 6.0;
+        let shown = (1..=parts.len()).rev().find_map(|n| {
+            let text = parts.get(..n)?.join(" · ");
+            let size = [12.5, 11.5, 10.5].into_iter().find(|s| fits(&text, *s))?;
+            Some((text, size))
+        });
+        if let Some((text, size)) = shown {
             p.text(pos2(footer_x, footer_y), Align2::CENTER_CENTER, text, t.font(size), t.text_label);
         }
     }
