@@ -1,0 +1,36 @@
+---
+title: AI aesthetic score
+description: Score every photo 1–10 for how good it looks, with the CLIP model that runs on this computer, and teach it your taste.
+sidebar:
+  order: 11
+---
+
+import NeedsImage from '../../../components/NeedsImage.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<NeedsImage what="Library grid sorted by AI Aesthetic, with the Info panel showing “AI aesthetic 7.8 / 10”, and Settings ▸ AI Models ▸ AI aesthetic score" />
+
+- **What it is**: a score from 1 to 10 for how good a photo looks (composition, light, subject), kept on the photo. It is a judgement of taste, not of technical quality: for sharpness, noise and exposure use the [Image Quality Scanner](../../library/quality-scanner/).
+- **Automatic**: every photo indexed for [AI search](../search/) is scored, as it is indexed. Nothing more is downloaded and nothing is rendered again: the score is worked out from what the index already holds, so a library of any size is scored within moments of being indexed.
+- **Sort**: **View ▸ Sort ▸ AI Aesthetic** (or the bottom bar's sort menu). Choose descending for the best first; photos without a score come last.
+- **Filter**: in a smart collection or a rule, the **AI** group has **AI Aesthetic Score** (for example *is ≥ 7*).
+- **See it**: the Info panel shows **AI aesthetic 7.8 / 10** under the photo's details.
+- **Needs** the CLIP model (`clip-vit-b32-laion2b`, MIT) from Settings ▸ **AI Models** ▸ Semantic search, with indexing on. Scores are not edits: they have no undo step and never touch your files or sidecars.
+
+## Out of the box, and fitted to your taste
+
+- **From captions** (the start): the score compares each photo with pairs of opposite descriptions, such as *a beautiful photo* and *an ugly photo*, the way AI search compares a photo with what you type. It is a general idea of "good", not yours.
+- **Fitted to your ratings**: open **Settings ▸ AI Models ▸ AI aesthetic score** and click **Fit to My Ratings**. It learns from the photos in the open library you rated with stars (1 star is low, 5 is high) or rejected, once at least 20 of them are indexed. Fitting takes seconds, runs in the background with a **"Fitting the aesthetic score"** row in the activity stack (its **✕** stops it), and then every photo is scored again.
+- **How well it did**: one rated photo in five is held out of the fit and used to check it. The settings show the agreement with your ratings on those photos (1 is perfect, 0 is none) next to what the captions alone managed, so you can see whether fitting helped. More ratings, and ratings that use the whole range, help.
+- **Re-fit to My Ratings** after you rate more photos; **Reset to Captions** deletes the fitted file (`aesthetic-clip-vit-b32-laion2b.json`, next to the models) and goes back to the captions.
+- Only the fitted numbers are kept, never the photos.
+
+## Limits
+
+- One score for the whole photo: it does not say *why* a photo scores low.
+- Assisted Culling's own **Aesthetic** (a measured mix of focus, exposure, contrast, colour and the rule of thirds) is separate; culling does not use the AI score yet.
+- Not in the web build, which cannot run the CLIP model.
+
+<Aside type="note" title="Scripts and agents">
+`ml.aesthetic.score {ids?, wait?}` scores photos now (indexing the ones that aren't, within `budgetMs`) and, with `ids`, returns each score. `ml.aesthetic.fit {wait?}` fits to the library's ratings, `ml.aesthetic.clear` goes back to the captions, and `ml.aesthetic.status` says which is in use, how many photos are scored and how the last fit measured. `library.sort {key: "aiAesthetic"}` sorts by it.
+</Aside>

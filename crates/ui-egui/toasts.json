@@ -234,6 +234,18 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fitted to {n} rated photos",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fit cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast_error::Could not fit the AI aesthetic score: {why}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast::<msg>",
    "class": "result"
   },
@@ -1685,6 +1697,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::aesthetic_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::aesthetic_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/ml_models.rs::model_row::toast_error::<e>",
    "class": "failure"
   },
@@ -1971,20 +1991,20 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
-   "class": "progress"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing {n} cable{}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
-   "class": "refusal"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
+   "class": "refusal"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>#2",
