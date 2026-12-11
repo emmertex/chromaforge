@@ -1,11 +1,12 @@
 # Licence status
 
-Snapshot: 2026-12-05 (post-GPL conversion; Open questions added 2026-12-05). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
+Snapshot: 2026-12-11 (post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
 
 ## Rules
 
 - **Core code:** `GPL-3.0-or-later` only (not MIT); new contributions `GPL-3.0-or-later` only.
-- **Adopted code:** GPL-3.0-compatible or Apache-2.0; MIT allowed only as complete, isolated module/library/plugin with provenance in `NOTICE`.
+- **Why GPL:** protect contributors from a rug pull: GPL outbound, no CLA or copyright assignment, no relicensing a contribution without its author's consent.
+- **Adopted code:** any GPL-3.0-compatible licence (GPL, LGPL, Apache-2.0, MIT, BSD, ISC, Zlib) may go into core, keeping its original notice (file header/module docs + `NOTICE` with licence text). Package/file mismatches below are then documentation gaps, not violations.
 - **Upstream:** ideas-only regardless of licence ([`docs/upstream-pr-intake.md`](upstream-pr-intake.md)).
 - **Self-conversion:** follow [`docs/licence-conversion.md`](licence-conversion.md) and update this page in the same PR.
 - **Package vs file:** `Cargo.toml` licence is package-level; adopted files keep original licence in `NOTICE`/header (flagged **ambiguous** below).
@@ -43,6 +44,7 @@ All workspace crates are `GPL-3.0-or-later` unless listed in the dual-licence ta
 | `crates/fetch` | Apache-2.0 | `lcc-fetch` GPL/Apache | Package carries Apache |
 | `crates/inpaint/src/*` | MIT or Apache-2.0 (PhotoCraft port) | `lcc-inpaint` GPL-only | **Ambiguous:** MIT/Apache in `NOTICE`, omitted from manifest |
 | `crates/surface/src/tactilebridge.rs` | MIT (RAD Films / TactileBridge) | `lcc-surface` GPL-only | **Ambiguous:** package/file mismatch |
+| `crates/raw/src/demosaic/mod.rs` (`remosaic_rggb`) | MIT (upstream PR #1828, pre-2026-11-30) | `lcc-raw` GPL-only | Compatible; notice in `NOTICE` (#2043) |
 | `crates/raw/src/vc5.rs` | Apache-2.0 or MIT (GoPro GPR SDK) | `lcc-raw` GPL-only | **Ambiguous:** package/file mismatch |
 | `crates/raw/src/spectral_table.rs` | Apache-2.0 (rawtoaces-data) + CC-BY-4.0 CIE data | `lcc-raw` GPL-only | **Ambiguous:** package/file mismatch; attribution required |
 | `crates/raw/src/vendor/crx.rs` | LGPL-2.1 (LibRaw) | `lcc-raw` GPL-only | Compatible; LGPL notice must stay |
