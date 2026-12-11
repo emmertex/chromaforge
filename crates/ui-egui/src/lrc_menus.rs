@@ -244,6 +244,8 @@ const METADATA: &[&str] = &[
     "file.importKeywords",
     "file.exportKeywords",
     "keyword.purgeUnused",
+    "---",
+    "photo.aiKeywords",
 ];
 
 const VIEW: &[&str] = &[
