@@ -1,11 +1,4 @@
-//! Folder polling in the app (issue #123; see `crate::folder_poll`).
-//!
-//! * Polling is off by default: nothing lists the folders.
-//! * Turned on, a poll runs when the library opens, under a row in the activity stack; files
-//!   another app adds to a library folder are found by the next poll and, by default, shown as
 //!   "N new" on the folder with a notice, not added.
-//! * With new files "add", they arrive in the background.
-//! * A `sync` link the app was started with opens Synchronize Folder for its folder.
 
 use std::time::Duration;
 
@@ -46,7 +39,6 @@ fn write_png(path: &str, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// The app with `trip/a.png` imported and polling set as `prefs` says.
 fn app(dir: &Scratch, prefs: serde_json::Value) -> Headless {
     write_png(&dir.path("trip/a.png"), 1);
     let mut session = lcc_engine::Session::new().with_fs();
@@ -73,7 +65,7 @@ fn polling_is_off_by_default() {
 fn a_poll_finds_new_files_and_asks_by_default() {
     let dir = Scratch::new("ask");
     let mut h = app(&dir, json!({"poll": true}));
-    // the poll on open recorded the folder
+
     assert_eq!(h.app.session.folder_stamps.len(), 1);
     write_png(&dir.path("trip/b.png"), 2);
     crate::folder_poll::start(&mut h.app);
@@ -110,13 +102,11 @@ fn a_sync_link_opens_synchronize_folder() {
     assert!(h.app.ui.dialog.is_none());
 }
 
-/// Gap 37: with polling on, the OS's change notifications on the library's folders start a poll
-/// (no interval poll is due: the interval is five minutes).
 #[test]
 fn a_change_notification_starts_a_poll() {
     let dir = Scratch::new("notify");
     let mut h = app(&dir, json!({"poll": true, "intervalMinutes": 5}));
-    // the watch is set up on a worker after the poll on open
+
     let watching = h.step_until(SETTLE, |h| h.app.folder_poll.os.as_ref().is_some_and(|o| o.watch.is_some()));
     assert!(watching, "the folders are watched");
     if h.app.folder_poll.os.as_ref().and_then(|o| o.watch.as_ref()).is_none_or(|w| w.is_empty()) {
@@ -128,14 +118,12 @@ fn a_change_notification_starts_a_poll() {
         lcc_testkit::skip!(System, "no change notification for the temp folder here");
     }
     assert_eq!(in_library(&h), 1, "ask adds nothing by itself");
-    // polling turned off: the watch goes too
+
     h.app.session.execute("folder.watchPreferences", &json!({"poll": false})).unwrap();
     h.step();
     assert!(h.app.folder_poll.os.is_none());
 }
 
-/// Gap 37: a second launch hands its link and files to the running copy, which follows the link
-/// (Synchronize Folder opens) and imports the files.
 #[test]
 fn a_second_launch_hands_over_its_link_and_files() {
     let dir = Scratch::new("handoff");
@@ -151,7 +139,7 @@ fn a_second_launch_hands_over_its_link_and_files() {
         h.app.catalog_ui.pending_import.contains(&dir.path("more/x.png")) || in_library(&h) == 2,
         "the file is imported (or waits for the library)"
     );
-    // a hostile hand-off (wrong token) is refused and changes nothing
+
     h.app.ui.dialog = None;
     let mut rec = lcc_engine::instance::parse_record(&std::fs::read_to_string(settings.join(lcc_engine::instance::FILE)).unwrap()).unwrap();
     rec.token = "0".repeat(32);

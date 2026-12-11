@@ -1,9 +1,7 @@
-//! Built-in page templates, our own designs, grouped by photo count (Lightroom-style
-//! "1 Photo", "2 Photos", … "4+ Photos", "Text", "Blank", "Cover").
+//! Built-in page templates (own designs), grouped by photo count: 1–4+, Text, Blank, Cover.
 
 use crate::{BookCell, BookPage, HAlign, NRect, TypeStyle, VAlign};
 
-/// A template group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Cover,
@@ -32,13 +30,11 @@ impl Group {
     }
 }
 
-/// A page template.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Template {
     pub id: &'static str,
     pub name: &'static str,
     pub group: Group,
-    /// Has text cells.
     pub text: bool,
     pub cells: Vec<BookCell>,
 }
@@ -47,13 +43,12 @@ impl Template {
     pub fn photos(&self) -> usize {
         self.cells.iter().filter(|c| c.is_photo()).count()
     }
-    /// A fresh page from this template.
     pub fn page(&self) -> BookPage {
         BookPage { template: self.id.into(), cells: self.cells.clone(), ..BookPage::default() }
     }
 }
 
-const M: f32 = 0.08; // outer margin (fraction of the page)
+const M: f32 = 0.08; // outer margin, fraction of the page
 const G: f32 = 0.025; // gutter
 
 fn p(x: f32, y: f32, w: f32, h: f32) -> BookCell {
@@ -76,24 +71,20 @@ fn grid(cols: usize, rows: usize, area: NRect) -> Vec<BookCell> {
     v
 }
 
-/// Every built-in template.
 pub fn builtin() -> Vec<Template> {
     let inner = NRect::new(M, M, 1.0 - 2.0 * M, 1.0 - 2.0 * M);
     let half = (1.0 - 2.0 * M - G) / 2.0;
     let body = 1.0 - 2.0 * M;
     let tpl = |id, name, group, text, cells: Vec<BookCell>| Template { id, name, group, text, cells };
     vec![
-        // covers
         tpl("cover-photo-title", "Photo with Title", Group::Cover, true, vec![p(0.0, 0.0, 1.0, 0.78), t(M, 0.82, body, 0.1, 28.0, HAlign::Center)]),
         tpl("cover-full", "Full Bleed Photo", Group::Cover, false, vec![p(0.0, 0.0, 1.0, 1.0)]),
         tpl("cover-title", "Title Only", Group::Cover, true, vec![t(M, 0.4, body, 0.2, 36.0, HAlign::Center)]),
-        // one photo
         tpl("1-full", "Full Bleed", Group::One, false, vec![p(0.0, 0.0, 1.0, 1.0)]),
         tpl("1-margin", "With Margins", Group::One, false, vec![p(inner.x, inner.y, inner.w, inner.h)]),
         tpl("1-small", "Small Centred", Group::One, false, vec![p(0.2, 0.2, 0.6, 0.6)]),
         tpl("1-caption", "Photo with Caption", Group::One, true, vec![p(M, M, body, 0.68), t(M, 0.8, body, 0.12, 11.0, HAlign::Center)]),
         tpl("1-text-side", "Photo with Side Text", Group::One, true, vec![p(M, M, 0.52, body), t(0.64, M, 0.28, body, 11.0, HAlign::Left)]),
-        // two
         tpl("2-side", "Side by Side", Group::Two, false, vec![p(M, 0.2, half, 0.6), p(M + half + G, 0.2, half, 0.6)]),
         tpl("2-stack", "Stacked", Group::Two, false, vec![p(M, M, body, half), p(M, M + half + G, body, half)]),
         tpl("2-large-small", "Large and Small", Group::Two, false, vec![p(M, M, 0.56, body), p(M + 0.56 + G, 0.5, body - 0.56 - G, 1.0 - M - 0.5)]),
@@ -104,7 +95,6 @@ pub fn builtin() -> Vec<Template> {
             true,
             vec![p(M, M, half, 0.62), p(M + half + G, M, half, 0.62), t(M, 0.76, body, 0.14, 11.0, HAlign::Left)],
         ),
-        // three
         tpl("3-row", "Row of Three", Group::Three, false, grid(3, 1, NRect::new(M, 0.3, body, 0.4))),
         tpl("3-feature", "One Large, Two Small", Group::Three, false, {
             let big = 0.58;
@@ -117,7 +107,6 @@ pub fn builtin() -> Vec<Template> {
             v
         }),
         tpl("3-column", "Column of Three", Group::Three, false, grid(1, 3, NRect::new(0.25, M, 0.5, body))),
-        // four
         tpl("4-grid", "Grid of Four", Group::Four, false, grid(2, 2, inner)),
         tpl("4-row", "Row of Four", Group::Four, false, grid(4, 1, NRect::new(M, 0.35, body, 0.3))),
         tpl("4-caption", "Four with Caption", Group::Four, true, {
@@ -125,7 +114,6 @@ pub fn builtin() -> Vec<Template> {
             v.push(t(M, M + 0.66 + G * 2.0, body, 0.14, 11.0, HAlign::Left));
             v
         }),
-        // more
         tpl("6-grid", "Grid of Six", Group::More, false, grid(3, 2, inner)),
         tpl("9-grid", "Grid of Nine", Group::More, false, grid(3, 3, inner)),
         tpl("5-mosaic", "Mosaic of Five", Group::More, false, {
@@ -134,7 +122,6 @@ pub fn builtin() -> Vec<Template> {
             v.extend(grid(3, 1, NRect::new(M, M + top + G, body, body - top - G)));
             v
         }),
-        // text and blank
         tpl("text-page", "Text Page", Group::TextOnly, true, vec![t(M, M, body, body, 12.0, HAlign::Left)]),
         tpl(
             "text-title",
@@ -177,17 +164,15 @@ fn round(r: NRect) -> NRect {
     NRect::new(q(r.x), q(r.y), q(r.w), q(r.h))
 }
 
-/// The built-in template with this id.
 pub fn find(id: &str) -> Option<Template> {
     builtin().into_iter().find(|t| t.id == id)
 }
 
-/// A fresh page from the template with this id.
 pub fn page(id: &str) -> Option<crate::BookPage> {
     find(id).map(|t| t.page())
 }
 
-/// The default template for `photos` photos (`text` = one with a text cell when there is one).
+/// Default template for `photos` photos; `text` prefers one with a text cell.
 pub fn for_count(photos: usize, text: bool) -> Template {
     let all = builtin();
     let group = match photos {

@@ -1,9 +1,3 @@
-//! Background Lightroom catalog inspection and import.
-//!
-//! Reading a catalog, probing its originals and staging its archive can take minutes on a
-//! removable or network drive.  This task keeps that work off the owner thread, commits prepared
-//! data only on the owner thread, then finishes the archive index on a worker.
-
 use crate::json_ext::JsonExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +25,6 @@ enum Message {
     Finalized(Result<(), String>),
 }
 
-/// Whether `path` is a Capture One catalog rather than a Lightroom one: the same import reads both,
-/// and what it says names the program the catalog comes from.
 pub(crate) fn is_capture_one(path: &std::path::Path) -> bool {
     lcc_engine::capture_one_catalog::is_capture_one(path)
 }
@@ -44,7 +36,6 @@ enum Phase {
     Finalizing,
 }
 
-/// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
 pub struct LightroomTask {
     kind: Kind,
     path: PathBuf,
@@ -54,7 +45,7 @@ pub struct LightroomTask {
     phase: Phase,
     cancelled: bool,
     guard: TaskGuard,
-    /// The catalog is Capture One's ([`is_capture_one`]); else Lightroom's.
+
     capture_one: bool,
 }
 
@@ -81,16 +72,12 @@ impl LightroomTask {
         task
     }
 
-    /// Move to `phase`; only reading the catalog can stop, adding the photos runs to the end.
     fn enter(&mut self, phase: Phase) {
         self.phase = phase;
         self.guard.set_cancellable(phase == Phase::Reading);
         self.refresh();
     }
 
-    /// Bring the activity row up to date: while reading, the step under way and its own count
-    /// (reading the photos takes nearly all of an import, so it is counted, not waited out);
-    /// then what is being done.
     fn refresh(&self) {
         let (step, done, total) = self.progress.step();
         let c1 = self.capture_one;
@@ -160,7 +147,6 @@ fn unsupported_wasm() -> Result<Value, String> {
     Err("Lightroom catalog import is unavailable in browser builds; open the catalog in the native app".into())
 }
 
-/// Tests: a catalog import that never ends while the returned value lives, so a drop meets it pending.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn stall_import(app: &mut LccApp) -> Box<dyn std::any::Any> {
     let (tx, rx) = mpsc::channel::<Message>();
@@ -176,7 +162,6 @@ pub(crate) fn stall_import(app: &mut LccApp) -> Box<dyn std::any::Any> {
     Box::new(tx)
 }
 
-/// Whether a Lightroom task currently owns the catalog transition.
 pub fn is_running(app: &LccApp) -> bool {
     app.lightroom.is_some()
 }
@@ -227,8 +212,6 @@ fn spawn_prepare(
             let result =
                 lcc_engine::guard::catch("Lightroom import", || job.prepare(&cancel)).and_then(|r| r.map(Box::new).map_err(|e| e.to_string()));
             if let Err(mpsc::SendError(Message::Prepared(Ok(prepared)))) = tx.send(Message::Prepared(result)) {
-                // The owner dropped the task (for example while closing): staged copies/moves
-                // must be put back even though no UI receiver remains to accept the result.
                 prepared.rollback();
             }
             ctx.request_repaint();
@@ -264,8 +247,6 @@ fn spawn_finalize(
     unsupported_wasm().map(|_| ())
 }
 
-/// What `status` and the result window show for an inspected catalog: counts, missing originals,
-/// warnings and skipped images.
 #[cfg(not(target_arch = "wasm32"))]
 fn inspect_report(data: lcc_engine::lightroom_catalog::CatalogImport) -> Value {
     json!({
@@ -277,7 +258,6 @@ fn inspect_report(data: lcc_engine::lightroom_catalog::CatalogImport) -> Value {
     })
 }
 
-/// The task is over: keep its result (with the catalog's `path`) for `status` and say how it went.
 fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
     let kind = task.kind;
     if let Some(o) = value.as_object_mut() {
@@ -296,7 +276,6 @@ fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTask, mut val
     app.toast(ctx, message);
 }
 
-/// How an inspect or import of a Lightroom catalog went, in the UI language.
 fn lightroom_message(kind: Kind, value: &Value) -> String {
     if let Some(e) = value.get("error").and_then(Value::as_str) {
         let warning = value.get("indexWarning").and_then(Value::as_str).map_or(String::new(), |w| format!("; index warning: {w}"));
@@ -336,7 +315,6 @@ fn lightroom_message(kind: Kind, value: &Value) -> String {
     }
 }
 
-/// [`lightroom_message`] for a Capture One catalog: the same outcomes, naming Capture One.
 fn capture_one_message(kind: Kind, value: &Value) -> String {
     if let Some(e) = value.get("error").and_then(Value::as_str) {
         let warning = value.get("indexWarning").and_then(Value::as_str).map_or(String::new(), |w| format!("; index warning: {w}"));
@@ -382,11 +360,8 @@ fn show_result(app: &mut LccApp) {
     }
 }
 
-/// Most warnings or failures the result window lists; the rest are counted (the full report stays in the command result).
 const MAX_LINES: usize = 10_000;
 
-/// The lasting result window for an inspect or import: counts, failures, missing originals, the
-/// skipped images (one line, in the UI language) and the warnings (all but a pathological report's).
 fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::state::Dialog {
     let report = value.get("report").unwrap_or(value);
     let mut details = Vec::new();
@@ -412,8 +387,7 @@ fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::stat
             missing = missing
         ));
     }
-    // images whose catalog records are incomplete come as data (`skipped`), said here in the UI
-    // language; their ids are in the report for the CLI and agents
+
     let skipped = report["skipped"].as_array().map_or(0, Vec::len);
     if skipped > 0 {
         details.push(crate::i18n::tr_format!(
@@ -425,7 +399,6 @@ fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::stat
         details.push(warning.to_string());
     }
     if let Some(warnings) = report["warnings"].as_array() {
-        // Every warning is listed (the dialog scrolls and copies them, #1309); only a pathological report is capped.
         details.extend(warnings.iter().take(MAX_LINES).filter_map(Value::as_str).map(str::to_string));
         if warnings.len() > MAX_LINES {
             details.push(crate::i18n::tr_format!("{count} more warnings.", count = warnings.len() - MAX_LINES));
@@ -456,7 +429,7 @@ fn start_inspect(app: &mut LccApp, path: PathBuf, ctx: &egui::Context) -> Result
 #[cfg(not(target_arch = "wasm32"))]
 fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, String> {
     busy(app)?;
-    // the catalog's photos are committed first and their originals read afterwards in the background (issue #1303)
+
     let job = lcc_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)
         .map_err(|e| e.to_string())?
         .read_originals_later(true);
@@ -469,7 +442,6 @@ fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &eg
     Ok(json!({"running": true, "kind": "import", "path": path}))
 }
 
-/// Run Lightroom UI commands before the generic engine dispatcher.
 pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -505,7 +477,6 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
     }
 }
 
-/// Poll owner-thread work, commit a prepared import, and finish its archive index.
 pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
@@ -521,8 +492,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             return;
         }
     };
-    // The task's cancel flag says whether it was cancelled (the worker only stops for it), not an
-    // error's words: a real failure that mentions "cancelled" is still reported as a failure.
+
     match message {
         Message::Inspected(result) => match result {
             Ok(report) if !task.cancel.load(Ordering::Relaxed) => terminal(app, ctx, &task, report),
@@ -612,7 +582,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Wait for a task in control/headless mode while still applying owner-thread completion.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration) -> Result<Value, String> {
     let start = std::time::Instant::now();
@@ -636,7 +605,6 @@ mod tests {
     use super::*;
     use lcc_engine::lightroom_catalog::CatalogImport;
 
-    /// A task as `start_import` makes it, fed by a channel the test holds instead of a worker.
     fn fake_import(h: &crate::headless::Headless) -> (LightroomTask, mpsc::Sender<Message>, Arc<AtomicBool>, LightroomProgress) {
         let (tx, rx) = mpsc::channel();
         let (cancel, progress) = (Arc::new(AtomicBool::new(false)), LightroomProgress::default());
@@ -647,14 +615,11 @@ mod tests {
     fn demo() -> crate::headless::Headless {
         let app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
         let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
-        // no render left running at exit (see tests_activity::demo)
+
         h.settle(std::time::Duration::from_secs(20));
         h
     }
 
-    /// The activity row follows the task: reading the catalog can be stopped from the stack, adding
-    /// photos can't, the row goes with the task, and whether the task was cancelled is the task's
-    /// flag, not an error's words (#1046).
     #[test]
     fn lightroom_row_cancels_the_read_not_the_commit_and_cancel_is_the_flag_not_the_words() {
         let mut h = demo();
@@ -678,7 +643,6 @@ mod tests {
         assert!(h.app.lightroom.is_none());
         assert!(h.app.session.activity.list().is_empty(), "the row goes with the task");
 
-        // the stack's ✕ stops the read
         let (task, tx, cancel, _) = fake_import(&h);
         h.app.lightroom = Some(task);
         h.step();
@@ -691,8 +655,6 @@ mod tests {
         assert_eq!(h.app.lightroom_last, Some(serde_json::json!({"cancelled": true, "path": "fixture.lrcat"})));
         assert!(h.app.session.activity.list().is_empty());
 
-        // #1046: a cancel reads as one whatever the message says, and a failure that mentions
-        // "cancelled" is a failure
         let (task, tx, cancel, _) = fake_import(&h);
         h.app.lightroom = Some(task);
         cancel.store(true, Ordering::Relaxed);
@@ -712,8 +674,6 @@ mod tests {
         }
     }
 
-    /// A Capture One catalog goes through the same task, and what the person reads names Capture
-    /// One, not Lightroom: the activity row, the toast and the result window.
     #[test]
     fn a_capture_one_import_says_capture_one() {
         let dir = lcc_testkit::TempDir::new("c1-import-words");
@@ -746,7 +706,7 @@ mod tests {
             crate::pick::PickRequest::file("t", "both", &["lrcat", "cocatalogdb"]).with_filter("lr", &["lrcat"]).with_filter("c1", &["cocatalogdb"]);
         let names: Vec<&str> = req.filters().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["both", "lr", "c1"]);
-        // a host that offers one filter only gets the one that admits both
+
         assert_eq!(req.filter.as_ref().map(|(_, e)| *e), Some(&["lrcat", "cocatalogdb"][..]));
     }
 
@@ -773,7 +733,7 @@ mod tests {
         assert!(text.contains("C:/Pictures/Photo Library"), "{text}");
         assert!(text.contains("1 originals are missing"), "{text}");
         assert!(text.contains("Show in Library"), "{text}");
-        // The activity and toast can go away; the modal result remains until dismissed.
+
         h.app.ui.toasts.clear();
         h.step();
         assert!(h.app.ui.dialog.is_some());
@@ -786,8 +746,6 @@ mod tests {
         assert!(!h.app.session.visible().is_empty());
     }
 
-    /// A failure waits for a dialog that is already open, then stays readable in its own window,
-    /// which offers no success action.
     #[test]
     fn lightroom_failure_waits_for_an_open_dialog_and_stays_readable_without_a_success_action() {
         let mut h = demo();
@@ -828,13 +786,12 @@ mod tests {
         let skipped: Vec<_> = (0..500).map(|i| json!({"image": i, "reason": "missingFile"})).collect();
         let value = json!({"report": {"warnings": warnings, "skipped": skipped}});
         let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&value, "done", false) else { panic!("not a Lightroom result") };
-        // one line for the skipped images, then every warning
+
         assert_eq!(details.len(), 11, "{details:?}");
         assert!(details[0].starts_with("500 catalog images were not imported"));
         assert_eq!(&details[1..], warnings.as_slice());
     }
 
-    /// Large imports list every warning and failure (#1309), not the first eight; only a pathological report is capped.
     #[test]
     fn result_lists_every_warning_and_failure() {
         let warnings: Vec<_> = (0..90).map(|i| format!("w{i}")).collect();
@@ -848,7 +805,7 @@ mod tests {
             panic!("not a Lightroom result")
         };
         assert_eq!(details.len(), MAX_LINES + 1);
-        // capped failures are counted too, not silently dropped
+
         let huge: Vec<_> = (0..MAX_LINES + 3).map(|i| json!([format!("f{i}.nef"), "unreadable"])).collect();
         let crate::state::Dialog::LightroomResult { details, .. } = result_dialog(&json!({"report": {"failed": huge}}), "done", false) else {
             panic!("not a Lightroom result")

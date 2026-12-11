@@ -1,9 +1,5 @@
-//! A small, bounds-checked DNS message encoder and decoder: just what multicast DNS service
-//! discovery needs (RFC 1035 wire format as used by RFC 6762 / RFC 6763).
-//!
-//! The decoder treats every byte as hostile: all reads are checked, name-compression pointers may
-//! only point backwards and are followed at most [`MAX_JUMPS`] times, names are capped at 255
-//! bytes, and section counts are capped. Anything malformed is `None`, never a panic.
+//! Bounds-checked DNS wire encoder/decoder for mDNS service discovery (RFC 1035 / 6762 / 6763).
+//! Hostile-input safe: backward-only pointers (capped at [`MAX_JUMPS`]), 255-byte name cap, capped section counts; malformed input yields `None`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

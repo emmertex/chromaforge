@@ -1,9 +1,3 @@
-//! Headless tests of the View ▸ Zoom shortcuts and modifier-wheel zoom: Cmd+= / Cmd+- / Cmd+0
-//! (Ctrl on Windows and Linux) zoom the photo and never egui's interface scale, which would
-//! otherwise take the same keys at the end of the frame; Ctrl+wheel over the photo in the Edit
-//! view zooms it. Also the grid thumbnail-size keys `=` / `-` (Classic's Library Grid keys), which
-//! share the physical keys with Cmd+= / Cmd+- but act on the grids only.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -39,12 +33,12 @@ fn zoom_shortcuts_zoom_the_photo_and_leave_the_interface_scale_alone() {
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     h.app.ui.thumb_size = 220.0;
     let scale = h.view.ctx.zoom_factor();
-    // Cmd+= (Ctrl+= on Windows / Linux) is View ▸ Zoom In: the photo, not the UI
+
     key(&mut h, "=");
-    // (the fork zooms by Lightroom Classic's fixed levels: from Fit in this window the next is 1:3)
+
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0 / 3.0), "{:?}", h.app.ui.zoom);
     assert_eq!(h.view.ctx.zoom_factor(), scale, "Cmd+= scaled the interface");
-    // Cmd+Plus (a keypad or layout that reports `+`) is egui's other interface-zoom key
+
     key(&mut h, "Plus");
     assert_eq!(h.view.ctx.zoom_factor(), scale, "Cmd+Plus scaled the interface");
     key(&mut h, "-");
@@ -53,8 +47,7 @@ fn zoom_shortcuts_zoom_the_photo_and_leave_the_interface_scale_alone() {
     key(&mut h, "-");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "{:?}", h.app.ui.zoom);
     assert_eq!(h.view.ctx.zoom_factor(), scale, "Cmd+- scaled the interface");
-    // Cmd+0 (Histogram in the Classic set; Zoom to Fit in the Alternative one): egui would reset
-    // its interface scale with the same key
+
     h.app.ui.settings.keymap_set = crate::shortcuts::KeymapSet::Alternative;
     h.app.run("view.navigate", json!({"zoom": {"percent": 200.0}})).unwrap();
     h.view.ctx.set_zoom_factor(1.2);
@@ -82,7 +75,7 @@ fn ctrl_wheel_over_the_photo_zooms_it_in_the_edit_view() {
     }
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(p) if p > 0.0), "Ctrl+wheel did not zoom: {:?}", h.app.ui.zoom);
     assert!(h.app.image_rect.unwrap().width() > img.width(), "the photo did not grow");
-    // a plain wheel over the photo pans (or does nothing at Fit): never zooms further
+
     let zoomed = h.app.image_rect.unwrap();
     let r = h.request("ui.scroll", json!({"dy": 120.0}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -113,7 +106,7 @@ fn press(h: &mut Headless, k: &str, shift: bool, cmd: bool) {
 #[test]
 fn equals_and_minus_step_the_grid_thumbnail_size_and_clamp() {
     use crate::state::{THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ViewMode};
-    // People steps by the slider's 30 px; the grids step by column or rearrangement (the tests below)
+
     for view in [ViewMode::People] {
         let mut h = grid_view(view);
         h.app.ui.thumb_size = 220.0;
@@ -122,11 +115,11 @@ fn equals_and_minus_step_the_grid_thumbnail_size_and_clamp() {
         press(&mut h, "-", false, false);
         press(&mut h, "-", false, false);
         assert_eq!(h.app.ui.thumb_size, 220.0 - THUMB_SIZE_STEP, "{view:?}: - -");
-        // `+` (Shift+= on a US layout, or the keypad) is the same key for the same job
+
         press(&mut h, "Plus", true, false);
         press(&mut h, "Plus", false, false);
         assert_eq!(h.app.ui.thumb_size, 220.0 + THUMB_SIZE_STEP, "{view:?}: +");
-        // clamped at both ends of the bottom-bar slider's range, however many presses
+
         h.app.ui.thumb_size = THUMB_SIZE_MAX - 5.0;
         for _ in 0..3 {
             press(&mut h, "=", false, false);
@@ -139,7 +132,7 @@ fn equals_and_minus_step_the_grid_thumbnail_size_and_clamp() {
             assert!(h.app.ui.thumb_size >= THUMB_SIZE_MIN);
         }
         assert_eq!(h.app.ui.thumb_size, THUMB_SIZE_MIN, "{view:?}");
-        // Cmd+= / Cmd+- are View ▸ Zoom In / Out, not the size keys
+
         h.app.ui.thumb_size = 220.0;
         key(&mut h, "=");
         key(&mut h, "-");
@@ -161,7 +154,7 @@ fn cmd_equals_in_a_grid_opens_the_active_photo_at_fit() {
         assert_eq!(h.app.ui.zoom, Zoom::Fit, "{view:?}: the loupe did not open at Fit");
         assert_eq!(h.app.session.active(), active, "{view:?}: Cmd+= changed the active photo");
     }
-    // View ▸ Zoom In does the same as its key
+
     let mut h = grid_view(ViewMode::PhotoGrid);
     h.app.ui.module = crate::module::ModuleId::Library;
     let r = h.request("ui.menu.invoke", json!({"id": "view.zoomIn"}), T);
@@ -200,7 +193,6 @@ fn cmd_minus_in_a_grid_changes_nothing() {
     }
 }
 
-/// A grid with the loupe open on its active photo, entered as View ▸ Loupe does (`view.loupe`).
 fn loupe_from(view: crate::state::ViewMode) -> Headless {
     let mut h = grid_view(view);
     h.app.run("view.loupe", json!({})).unwrap();
@@ -228,7 +220,7 @@ fn plus_and_minus_in_the_loupe_switch_to_the_last_grid_and_resize_it() {
     use crate::state::ViewMode;
     for grid in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
         let mut h = loupe_from(grid);
-        // the grid last shown is the one the loupe came from (View ▸ Grid sets it; a loupe entered from a grid keeps it)
+
         h.app.ui.grid_style = grid;
         h.app.ui.thumb_size = 220.0;
         press(&mut h, "Plus", false, false);
@@ -240,7 +232,7 @@ fn plus_and_minus_in_the_loupe_switch_to_the_last_grid_and_resize_it() {
         assert_eq!(h.app.ui.view, grid, "{grid:?}: - did not switch to the grid");
         let smaller = h.app.ui.thumb_size;
         assert!(smaller < larger, "{grid:?}: - did not shrink the grid ({smaller} px after {larger} px)");
-        // the plain = is the same increase key as Plus (Classic's Library key)
+
         h.app.run("view.loupe", json!({})).unwrap();
         press(&mut h, "=", false, false);
         assert_eq!(h.app.ui.view, grid, "{grid:?}: = did not switch to the grid");
@@ -272,7 +264,7 @@ fn thumbnail_size_keys_do_nothing_outside_the_grids() {
         }
         assert_eq!(h.app.ui.thumb_size, 220.0, "{view:?}");
         assert_eq!(h.app.ui.zoom, zoom, "{view:?}: a bare = / - is not a zoom key");
-        // the command says why, and the menu shows it unavailable
+
         let r = h.request("ui.menu.invoke", json!({"id": "view.thumbSizeUp"}), T);
         assert_eq!(r["ok"], false, "{view:?}: {r}");
         assert_eq!(h.app.ui.thumb_size, 220.0);
@@ -311,7 +303,7 @@ fn thumbnail_size_commands_persist_and_ui_set_clamps_like_a_settings_file() {
     assert_eq!(h.app.ui.thumb_size, 120.0);
     let r = h.request("ui.menu.invoke", json!({"id": "view.thumbSizeUp"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // the size is saved with the rest of the UI state, like the slider's, and restored clamped
+
     let saved = serde_json::to_value(&h.app.ui).unwrap();
     assert_eq!(saved["thumbSize"], 150.0);
     let loaded = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
@@ -319,9 +311,7 @@ fn thumbnail_size_commands_persist_and_ui_set_clamps_like_a_settings_file() {
     let mut wild = serde_json::to_value(&h.app.ui).unwrap();
     wild["thumbSize"] = json!(9000.0);
     assert_eq!(serde_json::from_value::<crate::state::UiState>(wild).unwrap().sanitized().thumb_size, crate::state::THUMB_SIZE_MAX);
-    // `ui.set` merges a script's values into the interface state; out-of-range ones get the same checks as a
-    // settings file's, so a zero thumbnail size can't reach the grid's layout maths and an unknown preview
-    // limit can't be kept
+
     for (wild, expect) in [(0.0, crate::state::THUMB_SIZE_MIN), (-5.0, crate::state::THUMB_SIZE_MIN), (1.0e9, crate::state::THUMB_SIZE_MAX)] {
         let r = h.request("ui.set", json!({"thumbSize": wild}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -342,7 +332,7 @@ fn square_grid_keys_take_or_add_one_column_per_press_up_to_the_limits() {
     h.step();
     let avail = h.app.caches.grid.step.as_ref().map_or(0.0, |s| s.avail_w);
     assert!(avail > 0.0, "the square grid drew its width");
-    // the columns the grid really lays out at a size: the photos in its fullest row
+
     let cols_at = |h: &Headless, size: f32| {
         let layout = crate::panels::grid::layout_with_footer(h.app.caches.grid.shapes(), &[], avail, size, true, 0.0);
         layout.rows.iter().map(|r| r.end - r.start).max().unwrap_or(0)
@@ -353,7 +343,6 @@ fn square_grid_keys_take_or_add_one_column_per_press_up_to_the_limits() {
         let before = h.app.ui.thumb_size;
         press(&mut h, "=", false, false);
         if h.app.ui.thumb_size == before {
-            // the limit: even the largest size gives no column fewer
             assert_eq!(cols_at(&h, THUMB_SIZE_MAX), c, "{before} px: a column fewer is within the limit");
             break;
         }
@@ -411,22 +400,21 @@ fn photo_grid_keys_stop_where_only_the_last_row_would_still_grow() {
         }
     }
     let stop = h.app.ui.thumb_size;
-    // the cut-off: the smallest size from which the full rows stay as they are up to the largest size
+
     let top = full_rows(&h, THUMB_SIZE_MAX);
     let mut cut = THUMB_SIZE_MAX as i32;
     while cut > THUMB_SIZE_MIN as i32 && full_rows(&h, (cut - 1) as f32) == top {
         cut -= 1;
     }
     assert_eq!(stop, cut as f32, "the grid stopped at {stop} px; its full rows stop changing at {cut} px");
-    // the slider's top is the same size, so the slider and the keys agree
+
     assert_eq!(crate::panels::grid::thumb_max(&h.app), stop, "the slider goes past where the keys stop");
-    // the opposite key works at once from the stop
+
     let before = h.app.ui.thumb_size;
     press(&mut h, "-", false, false);
     assert!(h.app.ui.thumb_size < before, "- at the stop ({before} px) shrinks the grid at once");
 }
 
-/// Photo Grid layouts of `n` photos with varied shapes, as the key step sees them.
 fn synthetic_rows(n: usize, width: f32, seed: u64) -> impl Fn(f32) -> Option<Vec<crate::panels::grid::RowGeom>> {
     let mut x = seed;
     let aspects: Vec<f32> = (0..n)
@@ -488,14 +476,13 @@ fn the_photo_grid_step_search_on_a_large_library_takes_a_few_layouts() {
 #[test]
 fn a_photo_grid_row_that_ends_a_group_and_only_grows_is_not_a_step() {
     use crate::panels::grid::{layout_with_footer, photo_step, row_geoms};
-    // two groups of three square photos in 1000 px: each group is one row, shorter than the width asks for, so it
-    // keeps the target height and grows with it (and moves the second group down); nothing else changes
+
     let aspects = [1.0f32; 6];
     let groups = [(0, 3), (3, 3)];
     let rows = |size: f32| Some(row_geoms(&layout_with_footer(&aspects, &groups, 1000.0, size, false, 0.0), &groups));
     assert_eq!(photo_step(rows, 150.0, 90.0, 300.0, true), None, "growing group-end rows are steps");
     assert_eq!(photo_step(rows, 300.0, 90.0, 300.0, false), None, "growing group-end rows are steps going down");
-    // a break that really moves is a step: three photos stop fitting one row once each would be under 329 px
+
     let wide = [(0, 6)];
     let rows = |size: f32| Some(row_geoms(&layout_with_footer(&aspects, &wide, 1000.0, size, false, 0.0), &wide));
     assert!(photo_step(rows, 150.0, 90.0, 480.0, true).is_some(), "the row that splits is a step");
@@ -504,7 +491,7 @@ fn a_photo_grid_row_that_ends_a_group_and_only_grows_is_not_a_step() {
 #[test]
 fn a_group_running_past_the_last_photo_still_ends_on_its_last_row() {
     use crate::panels::grid::{layout_with_footer, photo_step, row_geoms};
-    // the layout stops a group at the last photo; the rows must be read the same way
+
     let aspects = [1.0f32; 6];
     let groups = [(0, 3), (3, 50)];
     let rows = |size: f32| Some(row_geoms(&layout_with_footer(&aspects, &groups, 1000.0, size, false, 0.0), &groups));

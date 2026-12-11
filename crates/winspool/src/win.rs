@@ -1,6 +1,3 @@
-//! The Win32 calls. Every pointer handed to Windows points into a buffer this module owns for the
-//! whole call; every handle is closed by a guard on every path.
-
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};

@@ -1,7 +1,3 @@
-//! Culling views: **Compare** (the "select" and a "candidate" side by side, with synced zoom and
-//! pan) and **Survey** (the selected photos tiled). Rating, flag and label keys act on the active
-//! photo only here, and with Auto Advance on they move to the next candidate / photo.
-
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::{Flag, PhotoId};
 use serde_json::{Value, json};
@@ -13,17 +9,12 @@ use crate::state::{ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Most photos a survey shows.
 pub const SURVEY_MAX: usize = 48;
 
-/// Compare or Survey.
 pub fn culling(app: &LccApp) -> bool {
     matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
 }
 
-/// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
-/// selected photo, else against its neighbour in the view.
-/// A photo that can be shown or pinned: in the catalog and not in Recently Deleted.
 pub fn live(app: &LccApp, id: PhotoId) -> bool {
     app.session.catalog.photo(id).is_some_and(|p| !p.deleted)
 }
@@ -45,13 +36,11 @@ pub fn compare_pair(app: &mut LccApp) -> Option<(PhotoId, PhotoId)> {
     Some((sel, cand))
 }
 
-/// Enter Compare with the current selection (the active photo becomes the select).
 pub fn enter_compare(app: &mut LccApp) -> Result<Value, String> {
     app.ui.compare = None;
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
     app.leave_fullscreen_preview();
     app.ui.view = ViewMode::Compare;
-    // the candidate is active: rating/flag keys judge it against the select
     select_pair(app, a, b, b);
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
@@ -61,7 +50,6 @@ fn select_pair(app: &mut LccApp, a: PhotoId, b: PhotoId, active: PhotoId) {
     let _ = app.session.execute("library.select", &json!({"ids": [a.0, b.0], "active": active.0}));
 }
 
-/// Move the candidate `d` photos through the view (skipping the select); it becomes active.
 pub fn compare_step(app: &mut LccApp, d: isize) -> Result<Value, String> {
     let (sel, cand) = compare_pair(app).ok_or("nothing to compare")?;
     let vis: Vec<PhotoId> = app.session.visible_cloned().into_iter().filter(|x| *x != sel).collect();
@@ -79,9 +67,6 @@ pub fn swap(app: &mut LccApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// Show photo `id` on one side of the pair: `side` "select" or "candidate", else the side that is
-/// active (the one the Edit panel and the rating keys act on). A photo already on the other side
-/// swaps the two. The photo becomes the active one, so what is edited is always on screen.
 pub fn set_photo(app: &mut LccApp, id: PhotoId, side: Option<&str>) -> Result<Value, String> {
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
@@ -103,10 +88,6 @@ pub fn set_photo(app: &mut LccApp, id: PhotoId, side: Option<&str>) -> Result<Va
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
-/// A ⌘/Ctrl-click (`range: false`, toggles the photo) or Shift-click (`range: true`, extends
-/// from the active photo) on the filmstrip in Compare: the selection changes as it does in the
-/// grid, but the two photos shown stay selected and the active one stays active, so the photo the
-/// rating keys act on is still on screen (#744). A plain click is [`set_photo`].
 pub fn select_with_modifier(app: &mut LccApp, id: PhotoId, range: bool) -> Result<Value, String> {
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
@@ -128,7 +109,6 @@ pub fn select_with_modifier(app: &mut LccApp, id: PhotoId, range: bool) -> Resul
     app.session.execute("library.select", &json!({"ids": ids, "active": active.0})).map_err(|e| e.to_string())
 }
 
-/// The candidate becomes the select; the next photo becomes the candidate.
 pub fn make_select(app: &mut LccApp) -> Result<Value, String> {
     let (_, b) = compare_pair(app).ok_or("nothing to compare")?;
     let vis = app.session.visible_cloned();
@@ -138,12 +118,10 @@ pub fn make_select(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"select": b.0, "candidate": next.0}))
 }
 
-/// The photos a survey shows: the selection (in view order), or the active photo alone.
 pub fn survey_photos(app: &mut LccApp) -> Vec<PhotoId> {
     let vis = app.session.visible_cloned();
     let sel = &app.session.selection;
     let mut v: Vec<PhotoId> = vis.iter().copied().filter(|x| sel.contains(*x)).collect();
-    // selected photos hidden in the view (e.g. inside a collapsed stack) come last
     let hidden: Vec<PhotoId> = sel.ids.iter().copied().filter(|x| !v.contains(x) && app.session.catalog.photo(*x).is_some()).collect();
     v.extend(hidden);
     if v.is_empty() {
@@ -153,7 +131,6 @@ pub fn survey_photos(app: &mut LccApp) -> Vec<PhotoId> {
     v
 }
 
-/// Move the active photo `d` steps within the survey.
 pub fn survey_step(app: &mut LccApp, d: isize) -> Result<Value, String> {
     let v = survey_photos(app);
     if v.is_empty() {
@@ -166,10 +143,6 @@ pub fn survey_step(app: &mut LccApp, d: isize) -> Result<Value, String> {
     Ok(json!({"active": pick.0}))
 }
 
-/// After rating/flagging with Auto Advance: next candidate (Compare), next photo in the survey,
-/// else the next photo in the view. `was` is the active photo before the rating: a rating that took
-/// it out of the view made the photo after it active already, and that is the next one (#2312).
-/// The move is the app's, not the person's, so it is no step of Undo: Edit reads "Undo Set Flag", as in Lightroom Classic.
 pub fn advance(app: &mut LccApp, was: Option<PhotoId>) {
     app.without_view_steps(|app| {
         let _ = match app.ui.view {
@@ -181,9 +154,6 @@ pub fn advance(app: &mut LccApp, was: Option<PhotoId>) {
     });
 }
 
-/// A right-click on a selected photo of Compare or Survey (a tile or its filmstrip thumbnail) makes it the active
-/// one, so the rating, flag and label rows of its menu judge the photo that was clicked, as the keys judge the
-/// active photo. The selection stays (upstream #3716).
 pub fn activate_on_right_click(app: &mut LccApp, resp: &egui::Response, id: PhotoId) {
     if resp.secondary_clicked() && culling(app) && app.session.active() != Some(id) && app.session.selection.contains(id) {
         let ids: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
@@ -191,7 +161,6 @@ pub fn activate_on_right_click(app: &mut LccApp, resp: &egui::Response, id: Phot
     }
 }
 
-/// In the culling views, point a photo command at the active photo only (not the whole selection).
 pub fn target_active(app: &LccApp, params: &mut Value) {
     if culling(app)
         && params.get("ids").is_none()
@@ -213,8 +182,6 @@ fn area_and_filmstrip(app: &mut LccApp, ui: &mut egui::Ui) -> Rect {
     canvas
 }
 
-/// Draw one photo fitted into `area` (rendered at its display size into `slot`), with its caption
-/// strip below. Returns the image rect and the click/drag response.
 fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area: Rect, label: &str, zoom: Zoom) -> (Rect, egui::Response) {
     let t = Tokens::get(ui.ctx());
     let ppp = ui.ctx().pixels_per_point();
@@ -252,13 +219,10 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     };
     let mut hdr_key = None;
     if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
-        // an HDR edit on an HDR display: also its HDR render, drawn over the 8-bit one (not in a
-        // pinch; in a slider drag, a draft only for the photo being edited)
         if !gesturing {
             hdr_key = super::detail::request_hdr(app, hdr_view, job.clone(), true, 58);
         }
         super::detail::upload_hdr_views(app);
-        // (while a drag shows its HDR frames here, no 8-bit render of each step under them)
         let hdr_drafts = super::detail::editing(app, id) && super::detail::hdr_texture(app, hdr_view, id, hdr_key).is_some();
         if !hdr_drafts || app.renderer.textures.get(&slot).is_none_or(|t| t.photo != id) {
             app.renderer.request(slot, job, 60);
@@ -287,7 +251,6 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
-    // zoomed in: the tiles on screen at up to 100 %, sharp like the loupe's (Compare, Reference)
     if side_by_side && let Slot::Compare(i) = slot {
         let pane = crate::render::PANE_COMPARE.saturating_add(i);
         zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing);
@@ -302,21 +265,15 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     if active {
         super::grid::selection_ring(&p, &t, display.intersect(img_area.shrink(3.0)), lcc_engine::SelectionState::Active);
     }
-    // Compare and Reference are where sharpness is judged: as in the loupe, say when what is on
-    // screen isn't the render on its way (a thumbnail, the last render after an edit, a magnified
-    // frame under its window), or when that render failed
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
         let i = slot_index(slot);
         let r = &app.renderer;
         let mine = |s: Slot| r.textures.get(&s).filter(|t| t.photo == id).map(|t| t.key);
         let waits = |s: Slot| r.is_pending(s) && !r.retrying(s);
-        // a slider drag on this photo: Compare has no drafts, so its render can't keep up until the drag ends
         let dragging = app.session.interaction.is_some() && app.session.selection.active == Some(id);
-        // (the fork's zoomed panes draw cached tiles, not a window render: only the pane's own render counts)
         let coming = waits(slot) && !dragging;
         let keys = [mine(slot), None, None, None];
         let now = ui.input(|i| i.time);
-        // (the wait belongs to the photo in the pane: one moved in starts its own)
         let rendering = ui.ctx().data_mut(|d| {
             let state = d.get_temp_mut_or(egui::Id::new(("compare-rendering", i)), (id, None));
             super::detail::rendering_overdue_for(state, id, keys, coming, now, super::detail::RENDERING_AFTER_SECS)
@@ -330,8 +287,6 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
             super::detail::loupe_pill(ui, img_area, over, None, &format!("compare:rendering:{i}"), crate::i18n::tr("Rendering…"), false);
         }
     }
-    // caption: label · file name · stars · flag · colour label
-    // caption right under the image (at the bottom when zoomed in)
     let cap_top = (display.bottom() + 2.0).min(img_area.bottom());
     let cap = Rect::from_min_max(pos2(img.left().max(area.left()), cap_top), pos2(area.right(), cap_top + caption_h));
     let pt = ui.painter();
@@ -362,7 +317,6 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         Flag::Reject if fr.right() < cap.right() => paint(pt, fr, Icon::FlagReject, t.reject),
         _ => {}
     }
-    // the colour label as a dot, so labelling while culling shows on the photo (#2398)
     let lr = Rect::from_min_size(pos2(fr.right() + 6.0, cap.center().y - 5.0), vec2(10.0, 10.0));
     if let Some(l) = photo.label
         && lr.right() < cap.right()
@@ -381,16 +335,11 @@ fn slot_index(s: Slot) -> u8 {
     }
 }
 
-/// Per frame, before the central view is shown: Compare and Reference keep two photos' originals
-/// decoded (their tiles are cut from both); other views keep one. The Detail view's photo keeps its
-/// original even over the memory budget (a zoomed 64 MP raw).
 pub fn prepare(app: &mut LccApp) {
     let shown = if app.ui.view == ViewMode::Detail { app.session.active() } else { None };
     app.session.media.set_on_screen(shown);
-    // Reference with no live pin draws no panes: release them as other views do.
     let reference_shown = app.ui.reference.is_some_and(|r| live(app, PhotoId(r)));
     if app.ui.view == ViewMode::Reference && !reference_shown {
-        // the reference (pane 0) and the active photo beside it (pane 1)
         app.renderer.release(Slot::Compare(0));
         app.renderer.release(Slot::Compare(1));
     }
@@ -438,7 +387,6 @@ pub fn show_compare(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
-/// Columns for `n` tiles of aspect ~3:2 in `area`, maximizing the tile size.
 pub fn survey_columns(n: usize, area: Rect) -> usize {
     let mut best = (1, 0.0f32);
     for cols in 1..=n.max(1) {
@@ -479,8 +427,6 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
             app.ui.view = ViewMode::Detail;
         }
-        // remove from the survey (deselect) on hover. `contains_pointer`, not `hovered`: the ✕ sits
-        // over the tile and takes the hover from it, and must stay to take its click (issue #264)
         if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
             let xresp = ui.interact(xr, egui::Id::new(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
@@ -506,8 +452,6 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Reference view: the reference photo (left, fixed) beside the active photo (right) — the one
-/// the Edit panel works on, so a look can be matched by eye.
 pub fn show_reference(app: &mut LccApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
@@ -538,10 +482,6 @@ pub fn show_reference(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
-/// A Compare / Reference photo zoomed past what its whole-frame render holds: the tiles on screen
-/// (and a drag window while its sliders drag) over it, as the loupe has (see
-/// [`super::detail::request_window`]). `shown_aspect` is the aspect of the picture drawn: tiles
-/// are cut from the frame, so they go only over a picture that is the frame.
 #[allow(clippy::too_many_arguments)]
 fn zoomed_tiles(
     app: &mut LccApp,
@@ -580,7 +520,6 @@ fn zoomed_tiles(
         aspect,
         texture_side,
         crop_tool: false,
-        // (sliders edit the active photo: in the Reference view, its pane drafts while they drag)
         interacting: app.session.interaction.is_some() && app.session.active() == Some(id),
         look,
         holding,

@@ -1,6 +1,3 @@
-//! The map's filter / search bar and its side panel (style, saved locations, tracklog, reverse
-//! geocoding, tile cache); the background jobs they start.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Rect, RichText};
@@ -15,7 +12,6 @@ use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Parse `48.85, 2.35` (decimal degrees).
 fn parse_coords(q: &str) -> Option<LatLon> {
     let mut it = q.split([',', ' ', ';']).filter(|s| !s.is_empty()).map(|s| s.trim().parse::<f64>());
     let (Some(Ok(lat)), Some(Ok(lon)), None) = (it.next(), it.next(), it.next()) else { return None };
@@ -23,10 +19,6 @@ fn parse_coords(q: &str) -> Option<LatLon> {
     p.is_valid().then_some(p)
 }
 
-/// `map.search`: coordinates, then saved locations, then (with consent) the online geocoder.
-/// Saved locations match by name, ignoring case and accents (`lcc_engine::text::search_key`). One
-/// match, or a name typed in full, centres the map on it; several are listed under the search box
-/// (`MapUi::location_matches`) to pick from.
 pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
     let q = q.trim();
     app.map.location_matches.clear();
@@ -61,9 +53,6 @@ pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
     search_online(app, q)
 }
 
-/// The online geocoder (Nominatim) for `q`, with consent: `map.search {online: true}`, the last
-/// step of `search`, and the saved-location list's "Search online for …" row (so a place that
-/// shares its name with saved locations can still be looked up).
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
     let q = q.trim();
@@ -93,7 +82,6 @@ pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
     Err(tr("Place search isn't available in the web app").to_string())
 }
 
-/// Centres the map on a saved location, zoomed so its circle fits, and shows its handles.
 pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
     let Some(l) = app.session.catalog.saved_location(name).cloned() else { return };
     let z = (17.0 - (l.radius / 100.0).max(1.0).log2()).clamp(3.0, 17.0);
@@ -102,8 +90,6 @@ pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
     app.map.location_matches.clear();
 }
 
-/// `map.lookup {ids?}`: reverse-geocode the selected photos with the chosen provider (online in the
-/// background, then applied as one undo step).
 pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let mut params = json!({"provider": app.map.prefs.geocoder, "overwrite": p.get("overwrite").and_then(Value::as_bool).unwrap_or(false)});
     if let (Some(o), Some(ids)) = (params.as_object_mut(), p.get("ids")) {
@@ -177,7 +163,6 @@ fn start_download(app: &mut LccApp) {
     }
 }
 
-/// Finish background jobs.
 pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
     use std::sync::mpsc::TryRecvError;
     let mut keep = Vec::new();
@@ -200,7 +185,6 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
             },
             Job::Geocode(rx) => match rx.try_recv() {
                 Ok(Ok(params)) => match app.run("map.reverseGeocode", params) {
-                    // the overlay says "Reverse Geocode" when photos changed; only a lookup that filled none is a toast
                     Ok(v) if v.field("changed").as_u64().unwrap_or(0) == 0 => {
                         app.toast(ctx, crate::i18n::tr_format!("Filled the location of {n} photos", n = 0))
                     }
@@ -225,7 +209,6 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
     app.map.jobs = keep;
 }
 
-/// The bar above the map: location filter and search.
 pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -288,8 +271,6 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     });
 }
 
-/// The saved locations a search matched, when there were several: a list under the search box
-/// (right-aligned with it); a click centres the map on that one. Esc or a click elsewhere closes it.
 fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
     if app.map.location_matches.is_empty() {
         return;
@@ -301,9 +282,6 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
         .fixed_pos(search.right_bottom() + egui::vec2(0.0, 4.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                // one line per name, the list as wide as the longest (growing left, from the box's
-                // right edge), and tall enough for ten before it scrolls: a ScrollArea in an Area
-                // otherwise starts at its minimum height, a row or two
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.set_min_width(search.width());
                 let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
@@ -318,7 +296,6 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
                                 go_to_location(app, name);
                             }
                         }
-                        // with online lookups allowed, the place itself may be what was meant
                         if app.map.prefs.online_consent {
                             ui.separator();
                             let q = app.map.search.trim().to_string();
@@ -345,7 +322,6 @@ fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut eg
     crate::widgets::folding_section(ui, &format!("map:{title}"), RichText::new(tr(title)).strong(), open, body);
 }
 
-/// The side panel.
 pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -373,10 +349,6 @@ pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     });
 }
 
-/// The selected photos' location and IPTC fields (fork #784), in the Library Metadata panel's
-/// widgets (`photo.setMeta`): GPS, Sublocation, City, State / Region, Country, Title, Headline,
-/// Caption and Keywords. Every edit applies to every selected photo (the photos sharing a pin, say).
-/// The ISO country code has no catalog field (see LR-MAP-REVGEO), so it has no row here.
 fn selected_section(app: &mut LccApp, ui: &mut egui::Ui) {
     let photos: Vec<std::sync::Arc<lcc_catalog::Photo>> =
         app.session.selected().iter().filter_map(|i| app.session.catalog.photo(*i).cloned()).collect();
@@ -464,8 +436,6 @@ fn locations_section(app: &mut LccApp, ui: &mut egui::Ui) {
             let name = l["name"].as_str().unwrap_or("").to_string();
             let private = l["private"].as_bool().unwrap_or(false);
             let row = ui.horizontal(|ui| {
-                // as in Lightroom Classic: ticked when the selected photos are all inside, mixed when
-                // some are; ticking it moves the selected photos to the location's centre
                 let here = l["selected"].as_u64().unwrap_or(0) as usize;
                 let all = !picked.is_empty() && here == picked.len();
                 let mut ticked = all;
@@ -521,8 +491,6 @@ fn locations_section(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Photos dragged from the filmstrip or the grid and dropped on a saved location's row take its
-/// centre as their position (one undo step), as dropping them on the map does at that point.
 fn location_drop(app: &mut LccApp, ui: &mut egui::Ui, rect: egui::Rect, name: &str) {
     let Some(ids) = app.ui.dragging_photos.clone() else { return };
     let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
@@ -541,8 +509,6 @@ fn location_drop(app: &mut LccApp, ui: &mut egui::Ui, rect: egui::Rect, name: &s
     }
 }
 
-/// Puts the photos at a saved location's centre (one undo step). The overlay says what changed; only
-/// a refusal is a toast.
 fn place_at_location(app: &mut LccApp, ctx: &egui::Context, ids: Vec<u64>, name: &str) {
     let Some(centre) = app.session.catalog.saved_location(name).map(|l| l.centre()) else { return };
     if let Err(e) = app.run("map.geotag", json!({"ids": ids, "lat": centre.lat, "lon": centre.lon})) {

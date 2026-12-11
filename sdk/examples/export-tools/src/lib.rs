@@ -1,13 +1,4 @@
-//! Example plug-in: export hooks. Build: `cargo build --release --target wasm32-unknown-unknown`,
-//! then install `target/wasm32-unknown-unknown/release/export_tools.wasm` from the Plug-in Manager.
-//!
-//! - **Export post-process hook**: after every export, reads each written file (lent to the call)
-//!   and records its CRC-32 in the plug-in's own namespace and log. A real hook could rewrite the
-//!   file with `host::write_bytes` (the exported files are lent for writing too).
-//! - **Export destination** "WebDAV Upload": the Export dialog offers it under *Then send to*;
-//!   after the files are written, each one is `PUT` to `<url>/<file name>` with HTTP basic auth.
-//!   The manifest asks for the network hosts it may reach (`*.example.com` here: change it to
-//!   your server before building). `dryRun` lists the uploads without sending anything.
+//! Example: export-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, base64, export_plugin, host};
@@ -92,12 +83,10 @@ fn content_type(name: &str) -> &'static str {
     }
 }
 
-/// Percent-encodes a URL path segment (everything but unreserved characters).
 fn encode_segment(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320).
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {

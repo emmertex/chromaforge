@@ -243,6 +243,17 @@ impl Default for RendererOptions {
     }
 }
 
+/// Patch (device recovery): most bytes of CPU copies of managed textures the renderer keeps. Textures past it are not
+/// copied: they come back as lost ([`crate::DeviceReplaced::lost_textures`]) after a device replacement.
+pub const MIRROR_MAX_BYTES: usize = 256 << 20;
+
+/// Patch (device recovery): one managed texture's pixels as the renderer last uploaded them.
+struct MirroredTexture {
+    size: [usize; 2],
+    pixels: Vec<epaint::Color32>,
+    options: epaint::textures::TextureOptions,
+}
+
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
@@ -265,6 +276,15 @@ pub struct Renderer {
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
     options: RendererOptions,
+
+    /// Patch (device recovery): the pixels of every managed texture, kept on the CPU so a new device can be given them
+    /// again ([`Self::rebuilt_on`]).
+    mirror: HashMap<epaint::TextureId, MirroredTexture>,
+    mirror_bytes: usize,
+    mirror_overflowed: bool,
+    /// Patch (device recovery): a frame's buffers could not be staged since this was last taken
+    /// ([`Self::take_frame_failed`]): the device is out of memory or lost.
+    frame_failed: bool,
 
     /// Storage for resources shared with all invocations of [`CallbackTrait`]'s methods.
     ///
@@ -506,7 +526,92 @@ impl Renderer {
             next_user_texture_id: 0,
             samplers: HashMap::default(),
             options,
+            mirror: HashMap::default(),
+            mirror_bytes: 0,
+            mirror_overflowed: false,
+            frame_failed: false,
             callback_resources: CallbackResources::default(),
+        }
+    }
+
+    /// Patch (device recovery): a renderer for `device` that holds what `old` held (a device that ran out of memory or
+    /// was lost cannot be given back its textures): every managed texture is uploaded again from the CPU copy `old`
+    /// kept, with the same output scale and colour space. Returns it with the ids of the textures that did not come
+    /// back: those registered on the old device (native textures) and managed ones past [`MIRROR_MAX_BYTES`]. The copy
+    /// moves to the new renderer, so `old` holds none afterwards.
+    pub fn rebuilt_on(old: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, output_color_format: wgpu::TextureFormat) -> (Renderer, Vec<epaint::TextureId>) {
+        let mut new = Renderer::new(device, output_color_format, old.options);
+        new.output_scale = old.output_scale;
+        new.output_pq = old.output_pq;
+        new.next_user_texture_id = old.next_user_texture_id;
+        let mirror = std::mem::take(&mut old.mirror);
+        old.mirror_bytes = 0;
+        let mut back = std::collections::HashSet::new();
+        for (id, m) in mirror {
+            let image = epaint::ColorImage { size: m.size, source_size: epaint::Vec2::new(m.size[0] as f32, m.size[1] as f32), pixels: m.pixels };
+            let delta = epaint::ImageDelta::full(epaint::ImageData::Color(std::sync::Arc::new(image)), m.options);
+            new.update_texture(device, queue, id, &delta);
+            back.insert(id);
+        }
+        new.mirror_overflowed = old.mirror_overflowed;
+        let mut lost: Vec<epaint::TextureId> = old.textures.keys().filter(|id| !back.contains(*id)).copied().collect();
+        lost.sort_by_key(|id| format!("{id:?}"));
+        (new, lost)
+    }
+
+    /// Patch (device recovery): whether a frame's buffers could not be staged since this was last asked (the device is
+    /// out of memory or lost); clears it.
+    pub fn take_frame_failed(&mut self) -> bool {
+        std::mem::take(&mut self.frame_failed)
+    }
+
+    /// Patch (device recovery): the CPU copy kept of managed texture `id` (see [`MIRROR_MAX_BYTES`]), its size and pixels.
+    pub fn mirrored_pixels(&self, id: &epaint::TextureId) -> Option<([usize; 2], &[epaint::Color32])> {
+        self.mirror.get(id).map(|m| (m.size, m.pixels.as_slice()))
+    }
+
+    /// Patch (device recovery): bytes of CPU copies kept (see [`MIRROR_MAX_BYTES`]).
+    pub fn mirrored_bytes(&self) -> usize {
+        self.mirror_bytes
+    }
+
+    /// Patch (device recovery): keep `delta`'s pixels in the CPU copy of texture `id`.
+    fn mirror_delta(&mut self, id: epaint::TextureId, delta: &epaint::ImageDelta) {
+        let epaint::ImageData::Color(image) = &delta.image;
+        let [w, h] = image.size;
+        match delta.pos {
+            None => {
+                self.drop_mirror(&id);
+                let bytes = image.pixels.len().saturating_mul(4);
+                if self.mirror_bytes.saturating_add(bytes) > MIRROR_MAX_BYTES {
+                    self.mirror_overflowed = true;
+                    return;
+                }
+                self.mirror_bytes += bytes;
+                self.mirror.insert(id, MirroredTexture { size: image.size, pixels: image.pixels.clone(), options: delta.options });
+            }
+            Some([x, y]) => {
+                let Some(m) = self.mirror.get_mut(&id) else { return };
+                m.options = delta.options;
+                let [mw, mh] = m.size;
+                if x.saturating_add(w) > mw || y.saturating_add(h) > mh || image.pixels.len() != w.saturating_mul(h) {
+                    // (a delta outside the texture: the copy is no longer the texture)
+                    self.drop_mirror(&id);
+                    return;
+                }
+                for row in 0..h {
+                    let (Some(src), Some(dst)) = (image.pixels.get(row * w..(row + 1) * w), m.pixels.get_mut((y + row) * mw + x..(y + row) * mw + x + w)) else {
+                        continue;
+                    };
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+    }
+
+    fn drop_mirror(&mut self, id: &epaint::TextureId) {
+        if let Some(m) = self.mirror.remove(id) {
+            self.mirror_bytes = self.mirror_bytes.saturating_sub(m.pixels.len().saturating_mul(4));
         }
     }
 
@@ -706,16 +811,13 @@ impl Renderer {
 
         let (texture, origin, bind_group) = if let Some(pos) = image_delta.pos {
             // update the existing texture
-            let Texture {
-                texture,
-                bind_group,
-                options,
-            } = self
-                .textures
-                .remove(&id)
-                .expect("Tried to update a texture that has not been allocated yet.");
-            let texture = texture.expect("Tried to update user texture.");
-            let options = options.expect("Tried to update user texture.");
+            // Patch (device recovery): a partial update of a texture this renderer doesn't hold (it was not given back
+            // after a device replacement: over the CPU copy's budget) or that is a user's own texture is skipped, not a
+            // panic.
+            let Some(Texture { texture: Some(texture), bind_group, options: Some(options) }) = self.textures.remove(&id) else {
+                log::warn!("egui-wgpu: partial update of texture {id:?}, which this renderer does not hold; skipped");
+                return;
+            };
             let origin = wgpu::Origin3d {
                 x: pos[0] as u32,
                 y: pos[1] as u32,
@@ -794,9 +896,11 @@ impl Renderer {
                 options: Some(image_delta.options),
             },
         );
+        self.mirror_delta(id, image_delta);
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
+        self.drop_mirror(id);
         if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
             texture.destroy();
         }
@@ -1045,11 +1149,14 @@ impl Renderer {
                         Primitive::Callback(_) => {}
                     }
                 }
-            } else if skipped_frame_worth_logging() {
-                log::warn!(
-                    "egui-wgpu: no staging buffer for index data ({required_index_buffer_size} bytes, buffer {} bytes): the GPU device is out of memory or lost; frame skipped",
-                    self.index_buffer.buffer.size()
-                );
+            } else {
+                self.frame_failed = true;
+                if skipped_frame_worth_logging() {
+                    log::warn!(
+                        "egui-wgpu: no staging buffer for index data ({required_index_buffer_size} bytes, buffer {} bytes): the GPU device is out of memory or lost; frame skipped",
+                        self.index_buffer.buffer.size()
+                    );
+                }
             }
         }
         if vertex_count > 0 {
@@ -1093,11 +1200,14 @@ impl Renderer {
                         Primitive::Callback(_) => {}
                     }
                 }
-            } else if skipped_frame_worth_logging() {
-                log::warn!(
-                    "egui-wgpu: no staging buffer for vertex data ({required_vertex_buffer_size} bytes, buffer {} bytes): the GPU device is out of memory or lost; frame skipped",
-                    self.vertex_buffer.buffer.size()
-                );
+            } else {
+                self.frame_failed = true;
+                if skipped_frame_worth_logging() {
+                    log::warn!(
+                        "egui-wgpu: no staging buffer for vertex data ({required_vertex_buffer_size} bytes, buffer {} bytes): the GPU device is out of memory or lost; frame skipped",
+                        self.vertex_buffer.buffer.size()
+                    );
+                }
             }
         }
 

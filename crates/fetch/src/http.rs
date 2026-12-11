@@ -1,13 +1,4 @@
-//! A small HTTP/1.1 GET client for model downloads, in pure Rust: `std::net` sockets and, for
-//! `https://`, rustls with the RustCrypto provider (`rustls-rustcrypto`; no `ring` or
-//! `aws-lc-rs`, so nothing is compiled from C or assembly) and the Mozilla root certificates
-//! (`webpki-roots`).
-//!
-//! Only what a large-file download needs: one request per connection (`Connection: close`),
-//! `Range` requests for resuming, redirects (followed by the caller), `Content-Length`,
-//! chunked and read-to-close bodies. Sockets are non-blocking: every read or write waits at most
-//! `stall` for progress and checks the cancel flag every few milliseconds, so a dead server or a
-//! cancelled download never hangs the downloading thread. No proxies (see docs/ai-masks.md).
+//! Minimal HTTP/1.1 GET client (`Connection: close`, `Range`, redirects, chunked/CL/EOF bodies) over non-blocking `std::net` + `rustls-rustcrypto` + `webpki-roots`. No proxies.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -15,25 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Why a request failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
-    /// The URL can't be used (scheme, host, characters).
     BadUrl(String),
-    /// Name resolution or connecting failed (or took longer than the connect timeout).
     Connect(String),
-    /// No data arrived for the stall timeout.
     Stalled,
-    /// The cancel flag was raised.
     Cancelled,
-    /// TLS failed (certificate, handshake).
     Tls(String),
-    /// The server ended the secure connection with a fatal alert (it could not read what was sent, or refused it):
-    /// it did not act on the request.
+    /// Fatal TLS alert from server (request not acted on).
     TlsAlert(String),
-    /// The server's response could not be understood.
     Protocol(String),
-    /// Any other I/O error.
     Io(String),
 }
 

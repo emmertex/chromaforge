@@ -1,27 +1,11 @@
-//! `lcc-heif`: the optional HEIF / HEIC (iPhone and Mac photo) decoder.
-//!
-//! `heic-rs`, a pure-Rust HEIF container and HEVC still-picture decoder, reads the container and
-//! reconstructs the coded pictures (bit-exact against libde265 on iPhone photos); this crate turns
-//! them into RGB itself ([`ycc`]) so the colours match libheif: it honours the HEVC VUI's range
-//! and matrix ([`vui`]) where heic-rs assumes BT.709 limited range, and upsamples chroma like
-//! libheif. Single pictures and grid-tiled photos, 8- to 16-bit, monochrome, alpha auxiliary
-//! images, ICC, EXIF and XMP. The API is plain data ([`Info`], [`Decoded`], [`Error`]) so the
-//! crate knows nothing about the rest of the app; `lcc-codecs` adapts it behind its
-//! `heif` feature. Shares heic-rs and its regression fixtures with PhotoCraft's `photocraft-heif`.
-//!
-//! HEIF records orientation in the container (`irot`/`imir`, plus a `clap` crop), not in EXIF.
-//! [`Options::apply_transforms`] applies them; with it off, the pixels come back as coded.
-//! Auxiliary images other than alpha (HDR gain maps, depth maps) are ignored.
-//!
-//! Never panics: heic-rs is young, so every call into it runs under `catch_unwind` and a panic
-//! inside it becomes [`Error::Malformed`].
+//! Optional HEIF/HEIC decoder (`heic-rs` container/HEVC + `ycc`/`vui` for libheif-matched RGB).
+//! Never panics: every `heic-rs` call runs under `catch_unwind` -> `Error::Malformed`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod census;
 mod orient;
-/// Lossless synthetic HEIF files for tests, here and in the crates above (feature `testdata`).
 #[cfg(any(test, feature = "testdata"))]
 #[doc(hidden)]
 pub mod testdata;
@@ -35,27 +19,20 @@ use heic_rs::hevc::Frame;
 use heic_rs::props::ItemProps;
 use heic_rs::props::colr::Range;
 
-/// What a HEIF file declares, read from the container alone (no pixel is decoded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Info {
-    /// Size after the container transforms (rotation, mirror, crop): what a viewer shows.
+    /// Display dimensions after container transforms (`irot`/`imir`/`clap`).
     pub width: u32,
     pub height: u32,
-    /// Size as coded, before the transforms.
     pub coded_width: u32,
     pub coded_height: u32,
-    /// The primary image has an alpha auxiliary image.
     pub has_alpha: bool,
-    /// Bits per sample as coded (8 for most photos, 10 for HDR-capable ones).
     pub bit_depth: u8,
 }
 
-/// Decode settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Refuse images with more pixels than this (checked before decoding).
     pub max_pixels: u64,
-    /// Apply the container's rotation, mirror and crop (`irot`/`imir`/`clap`).
     pub apply_transforms: bool,
 }
 
@@ -65,8 +42,7 @@ impl Default for Options {
     }
 }
 
-/// How the file describes its colour: the code points of ITU-T H.273, from the `colr` `nclx`
-/// box, else the HEVC VUI, else the standard defaults (2 = unspecified, limited range).
+/// H.273 colour code points: `colr` `nclx` -> HEVC VUI -> defaults (2 = unspecified, limited range).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colour {
     pub primaries: u16,
@@ -75,35 +51,25 @@ pub struct Colour {
     pub full_range: bool,
 }
 
-/// A decoded image: interleaved RGB or RGBA, 16 bits per sample whatever the coded depth,
-/// row-major, no padding.
+/// Interleaved RGB or RGBA, 16-bit row-major, no padding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
-    /// Four channels (RGBA) instead of three (RGB).
     pub has_alpha: bool,
-    /// Bits per sample as coded.
     pub bit_depth: u8,
     pub data: Vec<u16>,
     pub colour: Colour,
-    /// The primary image's ICC profile.
     pub icc: Option<Vec<u8>>,
-    /// EXIF as a TIFF structure (without HEIF's offset header). Its Orientation tag only mirrors
-    /// what the container says; it is returned verbatim.
+    /// TIFF structure without HEIF's offset header, returned verbatim.
     pub exif: Option<Vec<u8>>,
-    /// The XMP packet.
     pub xmp: Option<String>,
 }
 
-/// Why a file could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// A valid file using something this decoder does not handle (image sequences, overlays…).
     Unsupported(&'static str),
-    /// The image is larger than [`Options::max_pixels`] or holds an oversized box.
     Limit(String),
-    /// Broken or truncated data (or a decoder bug, reported the same way).
     Malformed(String),
 }
 
@@ -121,49 +87,38 @@ impl std::error::Error for Error {}
 
 const SEQUENCE: &str = "this file holds an image sequence; only HEIF still images can be opened";
 
-/// heic-rs 0.1.1 reconstructs 4:2:0 and monochrome pictures exactly but fails on the 4:2:2 and
-/// 4:4:4 ones some cameras write (Canon and Sony "HIF"); those failures are reported as this.
+/// `heic-rs 0.1.1` only reconstructs 4:2:0 and monochrome.
 const CHROMA_422_444: &str = "4:2:2 and 4:4:4 HEIF images (as some Canon and Sony cameras write) can't be decoded yet";
 
 pub(crate) fn err(e: heic_rs::Error) -> Error {
     match e {
         heic_rs::Error::Unsupported(what) => Error::Unsupported(what),
-        // The primary item is neither an HEVC picture nor a grid of them.
         heic_rs::Error::MissingBox("hvcC") => Error::Unsupported("the image is an overlay, an identity derivation or not HEVC-coded"),
         heic_rs::Error::PixelLimit { .. } | heic_rs::Error::BoxTooLarge { .. } => Error::Limit(e.to_string()),
         e => Error::Malformed(e.to_string()),
     }
 }
 
-/// Runs `f`, turning a heic-rs panic into an error. Fuzzing in the sibling app found two
-/// out-of-range slices in heic-rs 0.1.1 on malformed files: in its box parser (`boxes.rs:130`)
-/// and during reconstruction (`hevc/decode/recon.rs:70`).
+/// Turns `heic-rs` panics (e.g. `boxes.rs:130`, `recon.rs:70` in 0.1.1) into `Error::Malformed`.
 fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Malformed("the HEIF decoder failed on this file".into())))
 }
 
-/// Reads the container's declared size, depth and alpha without decoding pixels, so callers can
-/// check their limits first. Also refuses a file cut short: every coded picture of the primary
-/// image must lie within `bytes`.
+/// Reads container metadata without decoding pixels; fails if primary coded pictures are truncated.
 pub fn probe(bytes: &[u8]) -> Result<Info, Error> {
     guarded(|| probe_unguarded(bytes))
 }
 
 fn probe_unguarded(bytes: &[u8]) -> Result<Info, Error> {
     census::cap(bytes)?;
-    // No `meta` box: no still image, only a `moov` image sequence (a video track).
+    // No `meta`: video-only `moov` sequence.
     let open_error = |e| match e {
         heic_rs::Error::MissingBox("meta") => Error::Unsupported(SEQUENCE),
         e => err(e),
     };
     let ctx = Context::open(bytes).map_err(open_error)?;
     let id = ctx.meta.primary;
-    // heic-rs 0.1.4 caps the size of what it assembles, not the work: an item built from other
-    // items (`iloc` construction method 2) is rebuilt once per extent, so a chain of such items
-    // multiplies at every level while each result stays small. Count those visits from the
-    // `iloc` table before reconstructing anything: the primary item first (`heic_rs::probe` and
-    // `Context::grid` both rebuild its descriptor), then its alpha plane and, when that is a grid,
-    // its tiles, then every tile reference, repeats included.
+    // `heic-rs 0.1.4` rebuilds `iloc` method-2 items per extent; count visits before reconstructing.
     let mut visits = 0_usize;
     item_visits(&ctx, id, 0, &mut visits)?;
     // `heic_rs::probe` reads an item without `ispe` from its parameter sets
@@ -336,10 +291,7 @@ fn decode_unguarded(bytes: &[u8], options: &Options) -> Result<Decoded, Error> {
 /// `with_alpha` and the item has an alpha auxiliary image.
 fn decode_item(ctx: &Context<'_>, id: u32, options: &Options, with_alpha: bool) -> Result<Decoded, Error> {
     let p = ctx.props(id).map_err(err)?;
-    // heic-rs 0.1.4 keeps every associated transform and its [`orient::apply`] allocates the
-    // full picture again for each: a file could chain the repetition and multiply decode CPU
-    // without changing any checked size. Real files carry at most one `clap`, `irot` and
-    // `imir`, so refuse anything approaching [`MAX_TRANSFORMS`] (CodeRabbit #44).
+    // Cap transforms: `orient::apply` reallocates per transform and real files have <=1 each.
     if p.transforms.len() > MAX_TRANSFORMS {
         return Err(Error::Limit(format!("the image carries {} transform properties, over the {MAX_TRANSFORMS}-property cap", p.transforms.len())));
     }
@@ -358,16 +310,14 @@ fn decode_item(ctx: &Context<'_>, id: u32, options: &Options, with_alpha: bool) 
     let signal = ycc::Signal { matrix: colour.matrix, full_range: colour.full_range };
     let alpha_id = if with_alpha { ctx.alpha_item(id).map_err(err)? } else { None };
     let (w, h) = planes.size();
-    // A grid's canvas dimensions come from its payload, not the checked `ispe` (CodeRabbit
-    // #48): check the real one, before [`ycc::to_rgb16`] allocates for it.
+    // Check grid payload canvas dimensions before `ycc::to_rgb16` allocates.
     match (u32::try_from(w), u32::try_from(h)) {
         (Ok(wu), Ok(hu)) => {
             heic_rs::image::check_pixels(wu, hu, limit).map_err(err)?;
         }
         _ => return Err(Error::Limit(format!("the image canvas is {w}x{h}, beyond the {limit}-pixel limit"))),
     }
-    // The transforms apply to the picture at its declared size, so the `clap` parity that
-    // decides the upsampling is measured there, not on the coded picture.
+    // Measure `clap` parity at declared size (post-padding crop).
     let (dw, dh) = (cw as usize, ch as usize);
     let mode =
         if options.apply_transforms && orient::odd_crop(dw, dh, &p.transforms)? { ycc::Upsampling::Bilinear } else { ycc::Upsampling::Nearest };
@@ -376,18 +326,11 @@ fn decode_item(ctx: &Context<'_>, id: u32, options: &Options, with_alpha: bool) 
     let bit_depth = planes.bit_depth();
     let has_alpha = alpha_id.is_some();
     let mut img = orient::Pixels { width: w, height: h, ch: if has_alpha { 4 } else { 3 }, data };
-    // A coded picture is a whole number of coding blocks and may be larger than the image the
-    // container declares (Sony codes 1920 x 1080 as 1920 x 1088 and writes no SPS conformance
-    // window). Crop to `ispe` before the alpha merge and the transforms, both of which are
-    // defined on that size, so decoding agrees with [`probe`] instead of handing back the
-    // encoder's padding.
+    // Crop coding-block padding to `ispe` before alpha merge and transforms.
     img = orient::to_declared(img, dw, dh)?;
     if let Some(aux) = alpha_id {
         let ap = ctx.props(aux).map_err(err)?;
-        // The alpha is a coded item of its own: it declares its own size and may pad it to whole
-        // coding blocks differently from the picture. What has to agree is what the two declare,
-        // not how either is coded; the padding comes off both the same way. Checked before the
-        // alpha is decoded, so a mismatch costs nothing.
+        // Alpha may pad differently; declared sizes must match.
         if ctx.coded_size(aux, &ap).map_err(err)? != (cw, ch) {
             return Err(Error::Unsupported("an alpha image of a different size than the picture"));
         }
@@ -413,23 +356,18 @@ fn decode_item(ctx: &Context<'_>, id: u32, options: &Options, with_alpha: bool) 
     })
 }
 
-/// How many times `max_pixels` the coded pictures of one item may hold together: a grid's tiles
-/// cover its canvas rounded up to whole tiles, so legitimate grids sit near 1.
+/// Max ratio of total coded pixels to `max_pixels` (grids sit near 1).
 const GRID_BUDGET: u64 = 2;
 
 /// The most transform properties (`clap`/`irot`/`imir`) one item may carry. Real files have at
 /// most one of each, so anything approaching this is a reordered or hostile association list.
 const MAX_TRANSFORMS: usize = 12;
 
-/// The most parameter sets one `hvcC` may carry: one per id H.265 allows (16 VPS, 16 SPS, 64 PPS).
-/// heic-rs 0.1.4 replaces a repeated id by scanning every set kept so far, so more sets (repeats,
-/// or ids past the standard's range) only make that collection quadratic.
+/// H.265 max parameter sets per id (16 VPS, 16 SPS, 64 PPS); `heic-rs 0.1.4` scans linearly on replace.
 const MAX_PARAMETER_SETS: usize = 16 + 16 + 64;
 /// Highest `pps_pic_parameter_set_id` H.265 allows (7.4.3.3.1).
 const MAX_PPS_ID: u32 = 63;
-/// Most tile columns and rows a picture may have: H.265's level limits (Table A.8, levels 6 to
-/// 6.2). heic-rs 0.1.4 builds its tile tables by walking the tile boundaries for every coding tree
-/// block, so its work grows with blocks × tiles; these keep that a small multiple of the blocks.
+/// H.265 Table A.8 level 6–6.2 tile limits; `heic-rs 0.1.4` builds tile tables in O(blocks * tiles).
 const MAX_TILE_COLS: u32 = 20;
 const MAX_TILE_ROWS: u32 = 22;
 
@@ -553,8 +491,7 @@ fn colour(p: &ItemProps<'_>, coded: &ItemProps<'_>) -> Colour {
     Colour { primaries: s.primaries.into(), transfer: s.transfer.into(), matrix: s.matrix.into(), full_range: s.full_range }
 }
 
-/// The primary image's EXIF (TIFF structure) and XMP packet. Metadata is a courtesy: a broken
-/// metadata item never fails a decode whose pixels came out fine.
+/// Best-effort EXIF/XMP; broken metadata never fails a valid decode.
 fn metadata(ctx: &Context<'_>) -> (Option<Vec<u8>>, Option<String>) {
     let id = ctx.meta.primary;
     // Metadata is best effort, so an item that would cost too much to rebuild is skipped, not an error.
@@ -576,8 +513,7 @@ mod tests_synthetic;
 mod tests {
     use super::*;
 
-    /// Found by PhotoCraft's `decode_heif` fuzz target: a malformed box makes heic-rs 0.1.1 slice
-    /// out of range (`boxes.rs:130`). It must be an error, not a crash.
+    /// Regression: malformed box caused OOB slice in `heic-rs 0.1.1` (`boxes.rs:130`).
     const HEIC_RS_BOX_PANIC: [u8; 72] = [
         0x00, 0x00, 0x00, 0x24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31, 0x4d, 0x69, 0x50,
         0x72, 0x6d, 0x69, 0x61, 0x66, 0x4d, 0x69, 0x48, 0x42, 0x72, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00,

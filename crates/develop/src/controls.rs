@@ -1,9 +1,8 @@
-//! Control specs: one table describes every numeric develop slider — id, label, section, range,
-//! default, step, display precision and track style. The UI builds panels from it, MCP exposes it as
-//! a schema, and `get`/`set` address settings by id (e.g. `light.exposure`, `mixer.red.hue`).
+//! Control specs: one table for every numeric develop slider (id, label, section, range, default, step, decimals,
+//! track); the UI builds panels from it, MCP exposes it as a schema, `get`/`set` address settings by id.
 //!
-//! Settings that come in lists (Point Color samples) are *indexed* controls: one template spec in
-//! [`INDEXED`] (`pointColor.hueShift`) addresses every element as `pointColor.<i>.hueShift`.
+//! List settings (Point Color, Red Eye) are *indexed* controls: one template spec in [`INDEXED`] addresses every element
+//! as `pointColor.<i>.hueShift`.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,15 +17,12 @@ pub enum Section {
     Mixer,
     BwMix,
     Grading,
-    /// The colourist primaries of the Witchcraft grading mode (beyond Lightroom).
+    /// Witchcraft colourist primaries (beyond Lightroom).
     Primaries,
-    /// Levels: black, midtone, white and output levels per channel (beyond Lightroom).
     Levels,
-    /// Tone Equalizer: exposure per luminance band (beyond Lightroom).
     ToneEq,
     Effects,
     Vignette,
-    /// Glow, the Resolve-style bloom (beyond Lightroom).
     Glow,
     Grain,
     Detail,
@@ -36,13 +32,11 @@ pub enum Section {
     Calibration,
     PointColor,
     RedEye,
-    /// Smooth Skin (beyond Lightroom).
     Skin,
-    /// The Retouch sections beyond Smooth Skin: Teeth (beyond Lightroom).
+    /// Retouch sections beyond Smooth Skin, Teeth first (beyond Lightroom).
     Retouch,
-    /// Repairs of the raw sensor data (a checkbox in the Detail panel).
+    /// Raw sensor repairs (a checkbox in the Detail panel).
     Sensor,
-    /// Lens Blur.
     LensBlur,
 }
 
@@ -77,45 +71,46 @@ impl Section {
     }
 }
 
-/// How the slider track is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Track {
-    /// Plain grey track, fill from the minimum.
     Plain,
-    /// Grey track, zero in the middle.
     Centered,
     /// Blue → yellow (white balance temperature).
     Temp,
     /// Green → magenta (tint).
     Tint,
-    /// A two-colour gradient (sRGB hex strings).
-    Gradient { from: &'static str, to: &'static str },
-    /// Hue shift for a mixer band: gradient from the neighbouring hues through the band colour.
-    Hue { band: u8 },
-    /// Saturation for a band: grey → band colour.
-    Sat { band: u8 },
-    /// Luminance for a band: dark → light band colour.
-    Lum { band: u8 },
-    /// Full hue rainbow.
+    /// Two-colour gradient (sRGB hex strings).
+    Gradient {
+        from: &'static str,
+        to: &'static str,
+    },
+    /// Mixer band hue: neighbouring hues → the band colour.
+    Hue {
+        band: u8,
+    },
+    Sat {
+        band: u8,
+    },
+    Lum {
+        band: u8,
+    },
     Rainbow,
 }
 
-/// The brightness ramp a grey track may show, telling which way the slider darkens or lightens
-/// the photo. Only the Compact layout draws it; colour tracks ([`Track`] gradients, hue,
-/// temperature…) keep their colours and ignore it.
+/// The brightness ramp a grey track may show, telling which way the slider darkens or lightens the photo. Only the
+/// Compact layout draws it; colour tracks ([`Track`] gradients, hue, temperature…) ignore it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shade {
-    /// A flat track.
     #[default]
     Plain,
-    /// Dark at the left, light at the right (Exposure, Shadows, Noise Reduction…).
+    /// Dark at the left (Exposure, Shadows, Noise Reduction…).
     Ramp,
-    /// Light at the left, dark at the right (Contrast, Clarity, Sharpening Masking).
+    /// Dark at the right (Contrast, Clarity, Sharpening Masking).
     ReverseRamp,
-    /// Lightest at the centre, darker toward both ends (Vignette Roundness).
+    /// Lightest at the centre (Vignette Roundness).
     CentreLight,
-    /// Dark grey to red (Sharpening Amount).
+    /// Dark grey → red (Sharpening Amount).
     Tinted,
 }
 
@@ -128,10 +123,8 @@ pub struct ControlSpec {
     pub max: f64,
     pub default: f64,
     pub step: f64,
-    /// Decimal places shown.
     pub decimals: u8,
     pub track: Track,
-    /// The grey ramp inside a grey track (drawn only in the Compact layout).
     #[serde(skip)]
     pub shade: Shade,
 }
@@ -140,15 +133,24 @@ impl ControlSpec {
     pub fn clamp(&self, v: f64) -> f64 {
         crate::clamp_finite(v, self.min, self.max, self.default)
     }
+    /// `v` on the control's own steps and inside its range: the one rule every writer of a control's value follows
+    /// (slider drag/wheel/keys/typed values, histogram drag, MIDI), so a value lands on the same step however entered.
+    /// Rounded to the nearest step (tie away from zero), then clamped. NaN gives the default, as [`ControlSpec::clamp`]
+    /// does; past either end gives that end (clamp first, so a huge value cannot overflow the rounding). A step that is
+    /// zero, negative or NaN counts as `1e-9` (division always defined). Every control's ends are on its steps (a test
+    /// pins it), so the final clamp only absorbs float noise at an end.
+    pub fn snap(&self, v: f64) -> f64 {
+        let step = self.step.max(1e-9);
+        let on_steps = (self.clamp(v) / step).round() * step;
+        self.clamp(on_steps)
+    }
     pub fn format(&self, v: f64) -> String {
         let s = format!("{:.*}", self.decimals as usize, v);
         if v > 0.0 && self.min < 0.0 { format!("+{s}") } else { s }
     }
-    /// Where `v` sits on the slider track, from 0 (left end) to 1 (right end). Linear, except for the Kelvin
-    /// temperature, which follows Lightroom's scale: 2000–7000 K fill the left half evenly (100 K per 1 %), and
-    /// the right half grows logarithmically up to 50000 K, so everyday temperatures aren't crowded into the
-    /// left sixth of the track. The relative temperature of rendered files (−100…+100, already in mireds) stays
-    /// linear.
+    /// Where `v` sits on the track, 0 (left) to 1 (right). Linear except the Kelvin temperature, which follows
+    /// Lightroom's scale: 2000–7000 K fill the left half evenly (100 K per 1 %), the right half grows logarithmically to
+    /// 50000 K. Relative temperature of rendered files (−100…+100, mireds) stays linear.
     pub fn position(&self, v: f64) -> f64 {
         let v = self.clamp(v);
         let p = match self.kelvin_scale() {
@@ -179,8 +181,7 @@ impl ControlSpec {
 
 /// The Kelvin temperature at the middle of its track, as in Lightroom.
 const KELVIN_CENTRE: f64 = 7000.0;
-/// Where the right half of the Kelvin track turns logarithmic: 1000 K gives it close to the left half's slope
-/// just past the centre (76 K against 100 K per 1 % of the track), so the thumb moves evenly across it.
+/// Where the Kelvin track's right half turns logarithmic: at 1000 K its slope (76 K) matches the left half's (100 K per 1 %).
 const KELVIN_KNEE: f64 = 1000.0;
 
 /// A row's [`Shade`]: the one named after `=>`, else plain.
@@ -200,7 +201,6 @@ macro_rules! controls {
             $( ControlSpec { id: $id, label: $label, section: Section::$section, min: $min as f64, max: $max as f64, default: $def as f64, step: $step as f64, decimals: $dec, track: $track, shade: shade!($($shade)?) }, )*
         ];
 
-        /// Read a control value by id.
         pub fn get(s: &DevelopSettings, id: &str) -> Option<f64> {
             match id {
                 $( $id => Some(s.$($field).+ as f64), )*
@@ -208,7 +208,7 @@ macro_rules! controls {
             }
         }
 
-        /// Write a control value by id (clamped to the spec range). Returns false for unknown ids.
+        /// Write a control value by id, clamped to the spec range; false for unknown ids.
         pub fn set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {
             let Some(spec) = find(id) else { return false };
             let v = spec.clamp(v);
@@ -670,8 +670,7 @@ fn indexed_set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {
     }
 }
 
-/// The spec of a control id, including indexed ids (`pointColor.0.hueShift` → the
-/// `pointColor.hueShift` template).
+/// The spec of a control id, including indexed ids (`pointColor.0.hueShift` → the `pointColor.hueShift` template).
 pub fn find(id: &str) -> Option<&'static ControlSpec> {
     if let Some(c) = CONTROLS.iter().find(|c| c.id == id) {
         return Some(c);
@@ -698,7 +697,7 @@ pub fn indexed_instances(s: &DevelopSettings) -> Vec<(String, &'static ControlSp
 }
 
 /// After a Levels input point was set by id, keeps the minimum distance between black and white (either may be the
-/// larger: black above white inverts): the point that was just set wins and the other gives way.
+/// larger: black above white inverts): the point just set wins and the other gives way.
 fn keep_levels_gap(s: &mut DevelopSettings, id: &str) {
     let mut parts = id.split('.');
     if parts.next() != Some("levels") {
@@ -778,8 +777,8 @@ mod tests {
         }
     }
 
-    /// The Kelvin temperature's track follows Lightroom's (positions measured in Lightroom Classic against
-    /// the linear Tint slider; the model is within 2 % of them); every other control stays linear.
+    /// The Kelvin track follows Lightroom's (positions measured in Lightroom Classic against the linear Tint slider;
+    /// the model is within 2 %). Every other control stays linear.
     #[test]
     fn the_kelvin_track_is_lightrooms_and_others_stay_linear() {
         let temp = find("wb.temp").unwrap();
@@ -818,5 +817,81 @@ mod tests {
         // a Kelvin range that doesn't contain the centre falls back to linear rather than dividing by zero
         let narrow = ControlSpec { min: 7000.0, max: 9000.0, ..*temp };
         assert_eq!((narrow.position(8000.0), narrow.value_at(0.5)), (0.5, 8000.0));
+    }
+    /// `snap` rounds to the control's steps, clamps to its range, and is defined for every `f64`: at/just below/just
+    /// above a tie and each end; NaN and infinities; zero, negative and NaN steps.
+    #[test]
+    fn snap_puts_a_value_on_the_steps_inside_the_range() {
+        let blacks = find("light.blacks").unwrap();
+        assert_eq!((blacks.step, blacks.min, blacks.max), (1.0, -100.0, 100.0));
+        // the tie: just below rounds down, at it and just above round up (away from zero)
+        assert_eq!(blacks.snap(20.499999), 20.0);
+        assert_eq!(blacks.snap(20.5), 21.0);
+        assert_eq!(blacks.snap(20.500001), 21.0);
+        assert_eq!(blacks.snap(-20.5), -21.0, "a tie rounds away from zero on the negative side too");
+        // the ends: at, just inside, just outside, far outside
+        assert_eq!(blacks.snap(100.0), 100.0);
+        assert_eq!(blacks.snap(99.6), 100.0);
+        assert_eq!(blacks.snap(100.4), 100.0);
+        assert_eq!(blacks.snap(1e300), 100.0, "a huge value cannot overflow the rounding");
+        assert_eq!(blacks.snap(-1e300), -100.0);
+        assert_eq!(blacks.snap(f64::INFINITY), blacks.default, "infinity is not a number the user typed: the default");
+        assert_eq!(blacks.snap(f64::NEG_INFINITY), blacks.default);
+        assert_eq!(blacks.snap(f64::NAN), blacks.default);
+        // a fractional step keeps its decimals
+        let exposure = find("light.exposure").unwrap();
+        assert!((exposure.snap(0.454) - 0.45).abs() < 1e-12);
+        assert!((exposure.snap(0.456) - 0.46).abs() < 1e-12);
+        // a step that is not usable counts as 1e-9: defined, finite, inside the range
+        for step in [0.0, -1.0, f64::NAN] {
+            let odd = ControlSpec { step, ..*blacks };
+            for v in [-1e9, -3.7, 0.0, 12.34, 1e9] {
+                let s = odd.snap(v);
+                assert!(s.is_finite() && (odd.min..=odd.max).contains(&s), "step {step}, {v} → {s}");
+            }
+            assert!((odd.snap(12.34) - 12.34).abs() < 1e-6, "step {step}: a value stays itself");
+        }
+        // negative zero comes out as zero
+        assert!(blacks.snap(-0.2).is_sign_positive());
+    }
+    /// The first clamp keeps a huge value from overflowing the rounding: with the `1e-9` floor step `1e300 / 1e-9` is
+    /// infinite, which the final clamp alone would turn into the default (not the end). Steps below the floor count as
+    /// the floor, so they behave alike.
+    #[test]
+    fn snap_clamps_before_it_rounds_so_a_huge_value_reaches_the_end_not_the_default() {
+        let exposure = find("light.exposure").unwrap();
+        assert_ne!(exposure.default, exposure.max);
+        for step in [0.0, -3.0, f64::NAN, 1e-9, 1e-12, f64::MIN_POSITIVE] {
+            let tiny = ControlSpec { step, ..*exposure };
+            assert_eq!(tiny.snap(1e300), exposure.max, "step {step}");
+            assert_eq!(tiny.snap(-1e300), exposure.min, "step {step}");
+            assert_eq!(tiny.snap(f64::MAX), exposure.max, "step {step}");
+            assert_eq!(tiny.snap(f64::MIN), exposure.min, "step {step}");
+        }
+        // a step between 0 and the floor is the floor: the same answers as 1e-9, and the value stays itself
+        let floor = ControlSpec { step: 1e-9, ..*exposure };
+        let below = ControlSpec { step: 1e-12, ..*exposure };
+        for v in [-4.999999999, -0.3333333333, 0.0, 1.2345678901, 4.999999999] {
+            assert_eq!(below.snap(v), floor.snap(v), "{v}");
+            assert!((floor.snap(v) - v).abs() < 1e-8, "{v}");
+        }
+    }
+    /// Every control's steps are usable and its ends and default are on them, so the first clamp, rounding and last
+    /// clamp of [`ControlSpec::snap`] never disagree about an end: a range end that isn't a multiple of its step would
+    /// make "round, then clamp" (the sliders' old inline rule) and `snap` differ near that end.
+    #[test]
+    fn every_controls_ends_and_default_are_on_its_steps() {
+        for spec in CONTROLS {
+            assert!(spec.step.is_finite() && spec.step >= 1e-9, "{}: step {}", spec.id, spec.step);
+            for (what, v) in [("min", spec.min), ("max", spec.max), ("default", spec.default)] {
+                assert!(
+                    (spec.snap(v) - v).abs() <= 1e-9 * v.abs().max(1.0),
+                    "{} {what} {v} is not on its step {}: snaps to {}",
+                    spec.id,
+                    spec.step,
+                    spec.snap(v)
+                );
+            }
+        }
     }
 }

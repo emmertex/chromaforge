@@ -1,22 +1,18 @@
-//! Files the operating system asks the app to open: on macOS, a photo opened from Finder (Open
-//! With, a drop on the Dock icon), from another app (Photo Mechanic's "Open with", Files) or with
-//! `open -a <app> photo.arw`.
+//! Files the operating system asks the app to open: on macOS a photo opened from Finder (Open With, a drop on the Dock
+//! icon), from another app (Photo Mechanic's "Open with", Files) or with `open -a <app> photo.arw`.
 //!
 //! macOS doesn't pass these on the command line: AppKit hands them to the application delegate's
-//! `application:openURLs:`, and when the delegate has no such method it asks `NSDocumentController`,
-//! which fails with "<app> cannot open files in the … format" because the app isn't an
-//! `NSDocument` app. winit 0.30's delegate doesn't implement the method, so [`install`] adds it to
-//! the delegate's class when the app is about to finish launching: after winit set the delegate and
-//! before AppKit delivers the files the app was launched with. The handler queues the paths and
-//! calls the waker ([`set_waker`]); the app collects them with [`take`].
+//! `application:openURLs:`, and without that method it asks `NSDocumentController`, which fails with "<app> cannot
+//! open files in the … format" because the app isn't an `NSDocument` app. winit 0.30's delegate lacks the method, so
+//! [`install`] adds it to the delegate's class as the app finishes launching: after winit set the delegate, before
+//! AppKit delivers the files the app was launched with. The handler queues the paths and calls the waker
+//! ([`set_waker`]); the app collects them with [`take`].
 //!
-//! Adapted from upstream #1204 (LR-IMP-DRAGDROP, issue #506), which followed VectorCraft's
-//! `open_documents.rs`; Apple's AppKit (`application(_:open:)`) and Objective-C runtime
-//! (`class_addMethod`) documentation.
+//! Adapted from upstream #1204 (LR-IMP-DRAGDROP, issue #506), which followed VectorCraft's `open_documents.rs`;
+//! Apple's AppKit (`application(_:open:)`) and Objective-C runtime (`class_addMethod`) documentation.
 //!
-//! Adding a method to another crate's Objective-C class has no safe API: this is one of the crates
-//! allowed `unsafe` (AGENTS.md), here inside `macos`. Its API
-//! is safe, and elsewhere [`install`] does nothing and [`take`] stays empty.
+//! Adding a method to another crate's Objective-C class has no safe API: this is one of the crates allowed `unsafe`
+//! (AGENTS.md), inside `macos`. Its API is safe; elsewhere [`install`] does nothing and [`take`] stays empty.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -26,15 +22,14 @@ static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Called when paths arrive (unset until the window exists; the app takes them on its first frame).
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
-/// Receive the files the operating system asks the app to open from now on. Call once, before the
-/// event loop runs. Does nothing except on macOS, where such files come as arguments elsewhere.
+/// Receive the files the operating system asks the app to open from now on. Call once, before the event loop runs;
+/// does nothing except on macOS, where such files come as arguments elsewhere.
 pub fn install() {
     #[cfg(target_os = "macos")]
     macos::install();
 }
 
-/// Call `wake` whenever files arrive, e.g. to repaint the window that takes them. Only the first
-/// waker set is kept.
+/// Call `wake` whenever files arrive, e.g. to repaint the window that takes them. Only the first waker set is kept.
 pub fn set_waker(wake: impl Fn() + Send + Sync + 'static) {
     let _ = WAKER.set(Box::new(wake));
 }
@@ -76,10 +71,9 @@ mod macos {
 
     pub fn install() {
         let block = RcBlock::new(|_: NonNull<NSNotification>| add_to_delegate());
-        // SAFETY: the name is AppKit's notification constant; no object or queue filter, so the
-        // block runs on the posting thread (AppKit posts it on the main thread). The notification
-        // center keeps the registration (and the block) for the life of the app; the returned
-        // observer token is only needed to unregister, which we never do.
+        // SAFETY: the name is AppKit's notification constant; no object or queue filter, so the block runs on the
+        // posting thread (AppKit posts it on the main thread). The notification center keeps the registration (and
+        // the block) for the life of the app; the observer token only unregisters, which we never do.
         unsafe {
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSApplicationWillFinishLaunchingNotification),
@@ -102,15 +96,14 @@ mod macos {
         }
     }
 
-    /// Add [`open_urls`] to `class` as `application:openURLs:`. False when the class already has
-    /// that method (it is then left as it is).
+    /// Add [`open_urls`] to `class` as `application:openURLs:`. False when the class already has that method (left as
+    /// it is).
     pub(crate) fn add_open_urls(class: &AnyClass) -> bool {
         let handler: OpenUrls = open_urls;
-        // SAFETY: `Imp` is the untyped form of a method implementation; the Objective-C runtime
-        // calls it with the arguments the type encoding declares, which match `open_urls`: no
-        // return value (`v`), the receiver (`@`), the selector (`:`), the application (`@`) and the
-        // URL array (`@`). `class_addMethod` copies the encoding string and never replaces an
-        // existing method; the class is a registered class, alive for the life of the process.
+        // SAFETY: `Imp` is the untyped form of a method implementation; the Objective-C runtime calls it with the
+        // arguments the type encoding declares, which match `open_urls`: no return value (`v`), the receiver (`@`),
+        // the selector (`:`), the application (`@`) and the URL array (`@`). `class_addMethod` copies the encoding
+        // string and never replaces an existing method; the class is registered and alive for the life of the process.
         let added = unsafe {
             let imp = std::mem::transmute::<OpenUrls, Imp>(handler);
             objc2::ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), sel!(application:openURLs:), imp, c"v@:@@".as_ptr())
@@ -168,8 +161,8 @@ mod tests {
         assert!(take().is_empty());
     }
 
-    /// The method `install` adds, called the way AppKit calls it: only file URLs are queued, and a
-    /// class that already has the method keeps its own.
+    /// The method `install` adds, called the way AppKit calls it: only file URLs are queued, and a class that already
+    /// has the method keeps its own.
     #[cfg(target_os = "macos")]
     #[test]
     #[allow(unsafe_code)]
@@ -188,8 +181,8 @@ mod tests {
         let web = NSURL::URLWithString(&NSString::from_str("https://example.com/a.jpg")).unwrap();
         let urls =
             NSArray::from_retained_slice(&[NSURL::from_file_path("/tmp/a b.arw").unwrap(), web, NSURL::from_file_path("/tmp/c.heic").unwrap()]);
-        // SAFETY: `class` is an NSObject subclass (`new` returns a retained instance), and it now
-        // has `application:openURLs:` with the signature the message is sent with.
+        // SAFETY: `class` is an NSObject subclass (`new` returns a retained instance), and it now has
+        // `application:openURLs:` with the signature the message is sent with.
         let delegate: Retained<AnyObject> = unsafe { msg_send![class, new] };
         let app = NSObject::new();
         let () = unsafe { msg_send![&*delegate, application: &*app, openURLs: &*urls] };

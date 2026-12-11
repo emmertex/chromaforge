@@ -1,6 +1,3 @@
-//! Times SAM 3 on this machine (a synthetic gradient image; the first run includes compiling
-//! the GPU kernels): `cargo run -p lcc-segment --release --example sam3_bench -- <model dir>`.
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().ok_or("usage: sam3_bench <model dir>")?);

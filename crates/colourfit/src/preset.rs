@@ -1,13 +1,9 @@
-//! The baseline Lightroom develop preset (XMP, `crs` namespace) contributors apply before exporting: every tone and
-//! colour slider at zero, linear tone curve, no sharpening, noise reduction, lens corrections, vignette, grain or
-//! crop, white balance As Shot, and no camera profile (each export folder picks its own profile).
-//!
-//! Sources: own design; the XMP Camera Raw settings namespace as documented in the XMP specification part 2.
+//! Baseline Lightroom develop preset (XMP `crs` namespace): neutral sliders, linear tone curve, no camera profile.
+//! Sources: own design; XMP Camera Raw settings namespace (XMP spec part 2).
 
-/// Fixed identity of the preset (so re-importing replaces rather than duplicates it).
+/// Fixed UUID so re-importing replaces rather than duplicates.
 const UUID: &str = "6C0A1B7E2F4D4E0C9A3B5D7F1E2C4A60";
 
-/// `crs` attributes (name, value) the preset sets.
 const SETTINGS: &[(&str, &str)] = &[
     ("WhiteBalance", "As Shot"),
     ("Exposure2012", "0.00"),
@@ -37,7 +33,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("HasCrop", "False"),
 ];
 
-/// The preset's XMP text.
 pub fn baseline_xmp() -> String {
     let mut attrs = String::new();
     for (k, v) in SETTINGS {

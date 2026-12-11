@@ -8,10 +8,8 @@ fn l(v: &[(&str, u64)]) -> Vec<(String, u64)> {
 fn a_shot_is_imported_once_its_size_holds_still() {
     let mut s = StudioSession::new("Shoot", "/in");
     assert!(s.fresh(&l(&[("/in/a.cr3", 100)])).is_empty());
-    // still growing
     assert!(s.fresh(&l(&[("/in/a.cr3", 200)])).is_empty());
     assert_eq!(s.fresh(&l(&[("/in/a.cr3", 200), ("/in/b.cr3", 0)])), vec!["/in/a.cr3"]);
-    // never twice; the empty file waits
     assert!(s.fresh(&l(&[("/in/a.cr3", 200), ("/in/b.cr3", 0)])).is_empty());
     assert_eq!(s.fresh(&l(&[("/in/b.cr3", 5)])), Vec::<String>::new());
     assert_eq!(s.fresh(&l(&[("/in/b.cr3", 5)])), vec!["/in/b.cr3"]);
@@ -45,8 +43,6 @@ fn session_file_round_trips_and_damage_is_reported() {
     assert!(list_folder(&d.join("nope")).is_err());
 }
 
-/// P6.2: a full disk while saving `tether.json` is an error that leaves the old file and no
-/// partial temp file behind.
 #[test]
 fn full_disk_save_leaves_no_temp_file() {
     let d = lcc_testkit::TempDir::new("lcc-tether-full");

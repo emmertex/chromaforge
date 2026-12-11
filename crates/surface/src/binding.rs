@@ -1,40 +1,29 @@
-//! What a control does.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::devices::PageGroup;
 
-/// A modifier held on a key or button while turning a dial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Modifier {
-    /// Smaller steps (precise work).
     Fine,
-    /// Bigger steps (sweeping changes).
     Coarse,
 }
 
-/// The action bound to a control. Stored in profiles (`control-surfaces.json`) and sent to
-/// surfaces as JSON: `{"kind": "value", "target": "light.exposure"}`,
-/// `{"kind": "command", "command": "photo.rate", "params": {"rating": 5}}`, …
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Binding {
-    /// Turning moves this value (a dial); pressing a key bound to it makes the dials move it
-    /// until pressed again (TactileBridge's adjustment dial toggle).
-    Value { target: String },
-    /// Run a the app command (any engine or UI command id; `engine.commands` lists them).
+    Value {
+        target: String,
+    },
     Command {
         command: String,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         params: Value,
     },
-    /// Hold for smaller or bigger dial steps.
-    Modifier { modifier: Modifier },
-    /// Next / previous page of a group (both groups when `group` is missing).
+    Modifier {
+        modifier: Modifier,
+    },
     PageNext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<PageGroup>,
@@ -43,18 +32,15 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group: Option<PageGroup>,
     },
-    /// Show a page by name.
-    Page { page: String },
-    /// Switch to a profile by name.
-    Profile { profile: String },
-    /// The next profile in the list.
+    Page {
+        page: String,
+    },
+    Profile {
+        profile: String,
+    },
     ProfileNext,
-    /// Put the value the dial moves back to its default (a dial press).
     Reset,
-    /// Dials change every selected photo, not just the active one (TactileBridge's Auto Sync;
-    /// toggles).
     ApplyToSelected,
-    /// Pages follow what the app shows (toggles automatic switching).
     FollowContext,
 }
 
@@ -71,7 +57,6 @@ impl Binding {
         Binding::Command { command: command.to_string(), params }
     }
 
-    /// The value this binding moves or focuses, if any.
     pub fn target(&self) -> Option<&str> {
         match self {
             Binding::Value { target } => Some(target),
@@ -79,8 +64,6 @@ impl Binding {
         }
     }
 
-    /// A short English name for the binding (editor lists, device labels when no better one is
-    /// known).
     pub fn describe(&self) -> String {
         match self {
             Binding::Value { target } => crate::targets::target_spec(target).map_or_else(|| target.clone(), |t| t.label.to_string()),

@@ -48,7 +48,6 @@ fn states_follow_links_and_edits() {
     link(&mut c, a, 3, "stale".into());
     let f4 = fp(&c, 4);
     link(&mut c, a, 4, f4);
-    // 4 leaves the collection
     c.apply(Op::SetAlbumPhotos { id: a, photos: vec![PhotoId(1), PhotoId(2), PhotoId(3)] }).unwrap();
     let st = status(&c, "svc-1", a);
     assert_eq!(st.new, vec![PhotoId(1)]);
@@ -122,7 +121,6 @@ fn hard_drive_writes_replaces_and_removes() {
     assert_eq!(r.remote_id, "a.jpg");
     assert_eq!(std::fs::read(d.join("Web/a.jpg")).unwrap(), b"one");
     assert!(d.join("Web/a.xmp").exists());
-    // re-published under a new name: the old file goes
     let up = Upload { photo: PhotoId(1), file_name: "b.jpg", bytes: b"two", sidecars: &[], previous: Some("a.jpg") };
     assert_eq!(hd.publish(&up).unwrap().remote_id, "b.jpg");
     assert!(!d.join("Web/a.jpg").exists() && !d.join("Web/a.xmp").exists());

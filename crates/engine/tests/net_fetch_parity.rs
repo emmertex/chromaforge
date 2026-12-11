@@ -1,6 +1,4 @@
-//! `lcc-net` and `lcc-fetch` (model downloads) each implement HTTP/1.1 and URLs; fixes landed in one and not the other.
-//! These tests run both on the same inputs (here, as the engine uses both and sits above them), so a difference shows up here: URL parsing, resolving a redirect's `Location`,
-//! the numbers a server sends, and the response-head limits. Where the two differ on purpose, the case says why.
+//! Parity tests between `lcc-net` and `lcc-fetch` HTTP/1.1 & URL handling.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

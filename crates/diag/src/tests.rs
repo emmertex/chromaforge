@@ -25,7 +25,7 @@ fn ring(dir: &Path, d: &Diag) -> RingFile {
     serde_json::from_slice(&std::fs::read(dir.join(FileKind::Ring.name(d.run))).unwrap()).unwrap()
 }
 
-/// A recorder writing into a fresh folder, as if its writer thread ran (changes below critical wait for a tick).
+/// Recorder in a fresh folder with the writer thread simulated (sub-critical changes wait for a tick).
 fn on_disk(tag: &str) -> (PathBuf, Diag) {
     let dir = temp(tag);
     let d = Diag::new(Some(dir.clone()), 8);
@@ -323,7 +323,7 @@ fn traced_ends_with_the_closures_outcome_on_every_path() {
     let early = || -> Result<u8, &'static str> {
         end_traced(d.span(Subsystem::Commit, "step", Class::Top, &[]), classify, |_| {
             let v: Result<u8, &str> = Err("broken");
-            let v = v?; // an early return inside still ends the span with its outcome
+            let v = v?; // an early return still ends the span with its outcome
             Ok(v)
         })
     };
@@ -368,7 +368,7 @@ fn a_critical_top_span_and_a_critical_event_are_on_disk_at_once_and_a_normal_one
 fn an_older_render_never_lands_over_a_newer_one() {
     let (dir, d) = on_disk("race");
     let open = top(&d, "first");
-    // what a writer-thread tick would have rendered, before a critical write it then loses the race to
+    // what a tick rendered before losing the race to a critical write
     let stale = {
         let mut st = d.lock();
         d.render(&mut st)
@@ -577,7 +577,7 @@ fn the_report_names_what_was_in_flight_the_levels_and_the_recorders_cost() {
     assert!(text.contains("IN FLIGHT probe:probe_all") && text.contains("done=10") && text.contains("2 panics"), "{text}");
     assert!(text.contains("levels: all others normal, import trace, probe off"), "{text}");
     assert!(text.contains("the recorder's own cost:"), "{text}");
-    // whether a process is running can only be asked where `ps` exists
+    // Running state is only askable where `ps` exists.
     if cfg!(unix) {
         assert!(text.contains(&format!("process {}: running", d.run.pid)), "{text}");
     } else {

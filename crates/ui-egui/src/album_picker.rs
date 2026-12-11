@@ -1,42 +1,25 @@
-//! An album picker: a button that opens a popup to pick an album or a smart album, by browsing a
-//! tree like the sidebar's or by typing part of its name.
-//!
-//! Standalone: it edits an `Option<u64>` album id over a list of [`AlbumEntry`]s, in tree order
-//! ([`entries_from`] builds it from a catalog in the sidebar's order). Folders are for browsing,
-//! not picking. An entry can be `blocked` with a reason: shown greyed, the reason on hover.
-//!
-//! With nothing typed it shows the tree, folders closed except those holding the current choice.
-//! Typing lists the albums whose path ("Folder / Name") holds every word typed, names starting
-//! with it first; ↑ / ↓ move through them, Enter picks, Esc closes. Widget ids for tests and agents:
-//! `albumPicker:<id>` (the button), `albumPickerSearch:<id>`, `albumPickerFolder:<folder>:<id>`
-//! and `albumPickerItem:<album>:<id>`.
-
 use egui::{Rect, Response, RichText, Ui, vec2};
 
 use crate::icons::Icon;
 use crate::widgets::register;
 
-/// One row of the picker: an album, a smart album or a folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlbumEntry {
     pub id: u64,
     pub name: String,
     pub parent: Option<u64>,
-    /// How deep in folders (0 at the top), from [`set_depths`].
+
     pub depth: usize,
     pub folder: bool,
     pub smart: bool,
-    /// Why it can't be picked, when it can't (shown on hover).
+
     pub blocked: Option<String>,
 }
 
-/// Every album, smart album and folder of `cat` in the sidebar's order (folders first, the user's
-/// order, else by name), each folder followed by what it holds. `blocked` says why an album can't
-/// be picked, if so.
 pub fn entries_from(cat: &lcc_catalog::Catalog, blocked: impl Fn(&lcc_catalog::Album) -> Option<String>) -> Vec<AlbumEntry> {
     let kids = cat.album_children_by_parent();
     let mut out = Vec::new();
-    // depth-first, guarded against a parent loop in a damaged catalog
+
     let mut seen = std::collections::HashSet::new();
     fn walk(
         parent: Option<lcc_catalog::AlbumId>,
@@ -71,17 +54,14 @@ pub fn entries_from(cat: &lcc_catalog::Catalog, blocked: impl Fn(&lcc_catalog::A
     out
 }
 
-/// Where each id sits in `entries`, so walking up the folders costs their depth, not a scan.
 fn index(entries: &[AlbumEntry]) -> std::collections::HashMap<u64, usize> {
     entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect()
 }
 
-/// [`ancestors`] with a prebuilt [`index`].
 fn ancestors_in(entries: &[AlbumEntry], by_id: &std::collections::HashMap<u64, usize>, id: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let mut at = by_id.get(&id).and_then(|&i| entries.get(i)).and_then(|e| e.parent);
     while let Some(p) = at {
-        // a parent loop in a damaged catalog ends the walk
         if out.contains(&p) || out.len() > 64 {
             break;
         }
@@ -91,7 +71,6 @@ fn ancestors_in(entries: &[AlbumEntry], by_id: &std::collections::HashMap<u64, u
     out
 }
 
-/// [`path_label`] with a prebuilt [`index`].
 fn path_in(entries: &[AlbumEntry], by_id: &std::collections::HashMap<u64, usize>, id: u64) -> String {
     let Some(entry) = by_id.get(&id).and_then(|&i| entries.get(i)) else { return String::new() };
     let mut parts: Vec<&str> =
@@ -100,7 +79,6 @@ fn path_in(entries: &[AlbumEntry], by_id: &std::collections::HashMap<u64, usize>
     parts.join(" / ")
 }
 
-/// Fill in each entry's depth from its parents (for lists built by hand).
 pub fn set_depths(entries: &mut [AlbumEntry]) {
     let by_id = index(entries);
     let depths: Vec<usize> = entries.iter().map(|e| ancestors_in(entries, &by_id, e.id).len()).collect();
@@ -109,25 +87,20 @@ pub fn set_depths(entries: &mut [AlbumEntry]) {
     }
 }
 
-/// The folders holding album `id`, nearest first; empty at the top level or for an unknown id.
 pub fn ancestors(entries: &[AlbumEntry], id: u64) -> Vec<u64> {
     ancestors_in(entries, &index(entries), id)
 }
 
-/// "Folder / Sub / Name" for album `id`; empty for an unknown id.
 pub fn path_label(entries: &[AlbumEntry], id: u64) -> String {
     path_in(entries, &index(entries), id)
 }
 
-/// The rows a tree shows with the folders in `open` open: indexes into `entries`.
 pub fn visible_tree(entries: &[AlbumEntry], open: &[u64]) -> Vec<usize> {
     let by_id = index(entries);
     let open: std::collections::HashSet<u64> = open.iter().copied().collect();
     entries.iter().enumerate().filter(|(_, e)| ancestors_in(entries, &by_id, e.id).iter().all(|a| open.contains(a))).map(|(i, _)| i).collect()
 }
 
-/// The albums (not folders) whose path holds every word of `query`, any case: those whose own
-/// name starts with the query first, then the rest, each in tree order. Indexes into `entries`.
 pub fn search(entries: &[AlbumEntry], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -150,7 +123,6 @@ pub fn search(entries: &[AlbumEntry], query: &str) -> Vec<usize> {
     first.into_iter().chain(rest).collect()
 }
 
-/// A disclosure chevron centred on `c`: pointing down (`down`), else right.
 fn disclosure(p: &egui::Painter, c: egui::Pos2, down: bool, color: egui::Color32) {
     crate::icons::paint(
         p,
@@ -160,17 +132,15 @@ fn disclosure(p: &egui::Painter, c: egui::Pos2, down: bool, color: egui::Color32
     );
 }
 
-/// What the open popup remembers between frames.
 #[derive(Clone, Default)]
 struct State {
     query: String,
     open: Vec<u64>,
-    /// The highlighted search result (↑ / ↓, Enter).
+
     highlight: usize,
     focus: bool,
 }
 
-/// A button that edits an album id; see the module docs.
 pub struct AlbumPicker<'a> {
     id: String,
     value: &'a mut Option<u64>,
@@ -180,38 +150,30 @@ pub struct AlbumPicker<'a> {
 }
 
 impl<'a> AlbumPicker<'a> {
-    /// `id` must be unique among the pickers on screen (it names their widgets and keeps their
-    /// state apart); `value` is the album picked (`None`: none yet); `entries` in tree order.
     pub fn new(id: impl Into<String>, value: &'a mut Option<u64>, entries: &'a [AlbumEntry]) -> Self {
         AlbumPicker { id: id.into(), value, entries, width: 180.0, empty_text: None }
     }
 
-    /// The button's width (180 by default).
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
         self
     }
 
-    /// Text for an empty choice (already localized by the caller); the default is "Choose a collection…".
     pub fn empty_text(mut self, text: impl Into<String>) -> Self {
         self.empty_text = Some(text.into());
         self
     }
 
-    /// The button and, while open, the popup. The response is `changed()` when an album was picked.
     pub fn show(self, ui: &mut Ui) -> Response {
         self.show_with_choices(ui, |_| false)
     }
 
-    /// Draw caller-owned choices before the search (e.g. None / New album in the import review).
-    /// Return true when an extra choice was picked to close the popup. The caller handles those
-    /// actions; `changed()` still reports only an album picked from the tree or search.
     pub fn show_with_choices(self, ui: &mut Ui, choices: impl FnOnce(&mut Ui) -> bool) -> Response {
         let AlbumPicker { id, value, entries, width, empty_text } = self;
         let chosen = value.filter(|v| entries.iter().any(|e| e.id == *v && !e.folder));
         let text =
             chosen.map_or_else(|| empty_text.unwrap_or_else(|| crate::i18n::tr("Choose a collection…").to_string()), |c| path_label(entries, c));
-        // the name, and a drop-down arrow painted at the right (the UI font has no arrow glyph)
+
         let mut button =
             ui.add_sized(vec2(width, ui.spacing().interact_size.y), egui::Button::new(text.as_str()).truncate().right_text(" ")).on_hover_text(text);
         let arrow_color = crate::theme::Tokens::get(ui.ctx()).icon;
@@ -219,16 +181,13 @@ impl<'a> AlbumPicker<'a> {
         register(ui.ctx(), format!("albumPicker:{id}"), button.rect);
         let key = egui::Id::new(("albumPicker", id.as_str()));
         if button.clicked() {
-            // open on the chosen album's folders, with the search empty and ready for typing
             let open = chosen.map(|c| ancestors(entries, c)).unwrap_or_default();
             ui.data_mut(|d| d.insert_temp(key, State { open, focus: true, ..Default::default() }));
         }
         let mut state: State = ui.data(|d| d.get_temp(key)).unwrap_or_default();
         let mut picked: Option<u64> = None;
         egui::Popup::from_toggle_button_response(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            // (folds and rows work in place)
             crate::popup_typeahead::stays_open(ui);
-            // A wide popup remembered before a window resize must still fit the current viewport.
             let margin = egui::Frame::popup(ui.style()).total_margin().sum().x;
             let max_width = (ui.ctx().content_rect().width() - margin).max(1.0);
             ui.set_min_width(width.max(260.0).min(max_width));
@@ -248,8 +207,7 @@ impl<'a> AlbumPicker<'a> {
                 state.highlight = 0;
             }
             let t = crate::theme::Tokens::get(ui.ctx());
-            // `scroll`: bring the row into view (the arrow keys just moved to it); never every frame,
-            // which would fight the mouse wheel
+
             let row = |ui: &mut Ui, e: &AlbumEntry, label: &str, indent: f32, highlighted: bool, scroll: bool, picked: &mut Option<u64>| {
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
@@ -278,7 +236,6 @@ impl<'a> AlbumPicker<'a> {
                         let Some(e) = entries.get(i) else { continue };
                         let indent = e.depth as f32 * 16.0;
                         if e.folder {
-                            // a folder row folds and unfolds, like the sidebar's: triangle, icon, name
                             let open = state.open.contains(&e.id);
                             let height = ui.spacing().interact_size.y;
                             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
@@ -297,11 +254,10 @@ impl<'a> AlbumPicker<'a> {
                                 t.text_label,
                             );
                             register(ui.ctx(), format!("albumPickerFolder:{}:{id}", e.id), r.rect);
-                            // what assistive tools announce: the folder, and whether it is open
+
                             let name = e.name.clone();
                             r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &name));
                             if r.clicked() {
-                                // the click took the keyboard from the search box: give it back
                                 state.focus = true;
                                 if open {
                                     state.open.retain(|o| *o != e.id);
@@ -310,7 +266,6 @@ impl<'a> AlbumPicker<'a> {
                                 }
                             }
                         } else {
-                            // past the triangle column, so names line up with folder names
                             row(ui, e, &e.name, indent + 14.0, false, false, &mut picked);
                         }
                     }
@@ -319,7 +274,6 @@ impl<'a> AlbumPicker<'a> {
                     }
                 } else {
                     let hits = search(entries, &state.query);
-                    // ↑ / ↓ move through the results that can be picked, Enter picks one
                     crate::popup_typeahead::own_arrows(ui);
                     let pickable: Vec<usize> = hits.iter().copied().filter(|&i| entries.get(i).is_some_and(|e| e.blocked.is_none())).collect();
                     let (down, up, enter) = ui.input_mut(|i| {
@@ -339,7 +293,7 @@ impl<'a> AlbumPicker<'a> {
                     if enter {
                         match highlighted {
                             Some(i) => picked = entries.get(i).map(|e| e.id),
-                            // Enter took the keyboard from the search box and picked nothing: give it back
+
                             None => state.focus = true,
                         }
                     }
@@ -361,7 +315,7 @@ impl<'a> AlbumPicker<'a> {
                     }
                 }
             });
-            // Esc closes the popup and stops there: the dialog around it keeps its edits
+
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 crate::widgets::take_escape(ui.ctx());
                 ui.close();
@@ -387,8 +341,6 @@ mod tests {
         AlbumEntry { id, name: name.into(), parent, depth: 0, folder, smart, blocked: None }
     }
 
-    /// [UTILS] (folder) > Excluded | Hidden Photos (smart), Uncurated (smart); Trip; Weddings >
-    /// Tuscany Wedding
     fn sample() -> Vec<AlbumEntry> {
         let mut v = vec![
             e(1, "[UTILS]", None, true, false),
@@ -422,7 +374,6 @@ mod tests {
         assert_eq!(ids(&[1, 5]), vec![1, 2, 3, 4, 5, 6]);
     }
 
-    /// Cycles, dangling parents and excessively deep chains finish with bounded paths and depths.
     #[test]
     fn damaged_parent_chains_are_bounded() {
         let mut entries = vec![e(1, "Loop A", Some(2), true, false), e(2, "Loop B", Some(1), true, false), e(3, "Photo", Some(1), false, false)];
@@ -439,8 +390,6 @@ mod tests {
         assert_eq!(path_label(&[e(1, "Orphan", Some(99), false, false)], 1), "Orphan");
     }
 
-    /// Every word typed is in the album's path (folders included), in any case; names that start
-    /// with it come first; folders themselves aren't results.
     #[test]
     fn search_finds_albums_by_any_part_of_their_path() {
         let v = sample();

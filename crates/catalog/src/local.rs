@@ -1,32 +1,9 @@
-//! Forgetting untouched Local browse records.
-//!
-//! Browsing a folder (Local) catalogues its photos as `local` records so they can be shown,
-//! rated and edited in place. Most are only ever looked at, and on a large disk they can be most
-//! of the catalog. A record is **forgotten** (removed from the catalog, never from the disk —
-//! files and XMP sidecars are not touched) when all of these hold:
-//!
-//! - it is a Local record ([`Photo::local`]) of a file, not deleted, not a virtual copy;
-//! - its folder was last browsed more than `days` ago ([`Catalog::last_browsed`]). A folder with
-//!   no recorded time (a catalog from before this existed) counts as browsed *now*: it is stamped
-//!   with the current time and nothing in it is forgotten this time;
-//! - it is **untouched** ([`Photo::untouched_local`]): nothing about it changed since it was
-//!   browsed — see below;
-//! - nothing refers to it: no album holds it or shows it as cover, no stack holds it, no virtual
-//!   copy was made of it; and the caller (the engine) says it isn't in use (visible, selected,
-//!   in the undo history, has a smart preview…).
-//!
-//! **Untouched.** A record catalogued by a browse carries a fingerprint of its whole state at
-//! that moment ([`Photo::local_baseline`]). It is untouched while its state still hashes to that
-//! fingerprint, i.e. *any* change since — develop settings or history, versions, rating, flag,
-//! label, any metadata (title, caption, keywords, location, copyright…), capture time, crop,
-//! rename or relink, culling scores, file content — keeps it. Records without a fingerprint
-//! (browsed before fingerprints existed) are judged by their data alone and kept unless every
-//! user-editable field is still empty / default: no rating, flag or label; develop settings equal
-//! to the import defaults (Remove Hot Pixels on or off) with no history, versions or edit time; no title, caption, alt text,
-//! description, keywords, creator, copyright, rights, location or GPS; no culling scores.
-//! When in doubt a record is kept.
-//!
-//! Browsing the folder again catalogues its files afresh (new records, new fingerprints).
+//! Evicting untouched Local browse records (catalog-only; never touches disk/XMP).
+//! Evicted iff: `Photo::local` file record (not deleted/virtual copy), folder unbrowsed > `days`
+//! (missing timestamp = stamp now, keep), `untouched_local()`, and unreferenced (albums, stacks,
+//! virtual copies, or caller `in_use`).
+//! Untouched = `local_baseline` matches `fingerprint()` (or legacy: all user fields empty/default,
+//! ignoring `nr_outliers`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -34,24 +11,18 @@ use serde::Serialize;
 
 use crate::{Catalog, Op, Photo, PhotoId, Source};
 
-/// The Local records of some files ([`Catalog::local_records_of`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalRecords {
-    /// Only a record of having looked: nothing was changed on them and nothing refers to them.
     pub untouched: Vec<PhotoId>,
-    /// Holding something of the person's, with their files.
     pub kept: Vec<(PhotoId, String)>,
 }
 
-/// Default for how long a Local folder may go unbrowsed before its untouched records are
-/// forgotten (days).
 pub const DEFAULT_FORGET_DAYS: u32 = 30;
 
-/// Records removed per logged batch (keeps log lines a reasonable size).
+/// Max removals per `Op::Batch`.
 const BATCH: usize = 2000;
 
-/// 64-bit FNV-1a over everything written to it (stable across builds and platforms, unlike
-/// `std`'s hasher), so a photo is hashed as it serialises, without a buffer.
+/// Stable 64-bit FNV-1a streaming hasher (unlike `std::hash::Hasher`).
 struct Fnv(u64);
 
 impl std::io::Write for Fnv {
@@ -67,13 +38,12 @@ impl std::io::Write for Fnv {
     }
 }
 
-/// The folder a file-backed photo is in (`None` for demo photos).
 pub fn folder_of(p: &Photo) -> Option<String> {
     match &p.source {
-        // `/` and `\` are both separators whatever the platform (a catalog can move between them)
+        // `/` and `\` are both separators across platforms.
         Source::File { path } => {
             let key = crate::query::folder_key(path);
-            // a drive or share root keeps its trailing `/` in its key (`c:/`, `//srv/share/`)
+            // Drive/share roots keep trailing `/` (`c:/`, `//srv/share/`).
             key.rsplit_once('/').map(|(dir, _)| if dir.is_empty() { "/".to_string() } else { crate::query::folder_key(&format!("{dir}/")) })
         }
         Source::Demo { .. } => None,
@@ -81,7 +51,7 @@ pub fn folder_of(p: &Photo) -> Option<String> {
 }
 
 impl Photo {
-    /// A hash of everything about the photo except [`Photo::local_baseline`] itself.
+    /// Hash of all fields except `local_baseline`.
     pub fn fingerprint(&self) -> u64 {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         let r = if self.local_baseline.is_some() {
@@ -91,18 +61,16 @@ impl Photo {
         } else {
             serde_json::to_writer(&mut h, self)
         };
-        // (serialising a photo can't fail; if it ever did, no baseline would match: kept)
+        // Serialisation failure -> 0 (won't match baseline -> kept).
         if r.is_err() { 0 } else { h.0 }
     }
 
-    /// Record the current state as the browse baseline (done when a browse catalogues it).
     pub fn set_local_baseline(&mut self) {
         self.local_baseline = None;
         self.local_baseline = Some(self.fingerprint());
     }
 
-    /// A Local record nothing was changed on since it was browsed (see the module docs). Says
-    /// nothing about albums, stacks or virtual copies referring to it.
+    /// True if Local record is unchanged since browse (ignores album/stack/copy refs).
     pub fn untouched_local(&self) -> bool {
         if !self.local || self.deleted || self.copy_of.is_some() || self.copy_name.is_some() || folder_of(self).is_none() {
             return false;
@@ -113,12 +81,10 @@ impl Photo {
         }
     }
 
-    /// Every user-editable field is still empty / default (records without a baseline). Remove Hot
-    /// Pixels doesn't count: raws catalogued since the box exists start with it on, older ones with it
-    /// off (upstream #4391).
+    /// Legacy check (no baseline): all user fields empty/default; `nr_outliers` ignored (#4391).
     fn looks_unedited(&self) -> bool {
         let m = &self.meta;
-        // (built only once the cheaper checks pass: the defaults look the camera up by name)
+        // Deferred: `import_defaults()` does camera lookup by name.
         let develop_as_imported = || {
             let mut defaults = self.import_defaults();
             defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
@@ -152,31 +118,21 @@ impl Photo {
     }
 }
 
-/// What forgetting Local records would do / did.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgetPlan {
-    /// Local records looked at.
     pub local: usize,
-    /// Records to forget.
     pub evict: Vec<PhotoId>,
-    /// Kept: their folder was browsed within the period (or has no time yet).
     pub kept_recent: usize,
-    /// Kept: changed by the user since they were browsed.
     pub kept_touched: usize,
-    /// Kept: in an album, a stack, the source of a virtual copy, or in use.
     pub kept_in_use: usize,
-    /// Folders with Local records but no last-browsed time: stamped now.
     pub stamp: Vec<String>,
-    /// Folders whose last Local record goes: their time is dropped.
     pub unstamp: Vec<String>,
-    /// The time stamps are given.
     #[serde(skip)]
     pub now: String,
 }
 
 impl ForgetPlan {
-    /// The ops that carry the plan out (empty when there is nothing to do).
     pub fn ops(&self) -> Vec<Op> {
         let mut ops: Vec<Op> = self.stamp.iter().map(|f| Op::SetBrowsed { folder: f.clone(), at: Some(self.now.clone()) }).collect();
         ops.extend(self.evict.chunks(BATCH).map(|c| Op::Batch { ops: c.iter().map(|id| Op::RemovePhoto { id: *id }).collect() }));
@@ -186,22 +142,15 @@ impl ForgetPlan {
 }
 
 impl Catalog {
-    /// When `folder` was last browsed (ISO 8601), if known.
     pub fn last_browsed(&self, folder: &str) -> Option<&str> {
         self.browsed.get(&crate::query::folder_key(folder)).map(String::as_str)
     }
 
-    /// Folders with a last-browsed time.
     pub fn browsed_folders(&self) -> &BTreeMap<String, String> {
         &self.browsed
     }
 
-    /// The Local records of `files` (paths as stored), for library photos about to point at
-    /// those files (a folder located where it was browsed, `folder.updateLocation`): a file has one
-    /// record, so the Local one gives way. Told apart: those that are only a record of having
-    /// looked (untouched, see the module docs, and nothing refers to them), which can go, and
-    /// those that hold something of the person's (a rating, an edit, a place in an album), with
-    /// their files. Records in Recently Deleted are not Local records to this.
+    /// Partition Local (non-deleted) records for `files` into evictable `untouched` vs `kept`.
     pub fn local_records_of(&self, files: &HashSet<String>) -> LocalRecords {
         let mut out = LocalRecords::default();
         if files.is_empty() {
@@ -224,15 +173,13 @@ impl Catalog {
         out
     }
 
-    /// Plan forgetting untouched Local records whose folder wasn't browsed for `days` days (as of
-    /// `now`, ISO 8601). `in_use` keeps records the caller still needs. `days == 0` (never) or an
-    /// unreadable `now` forgets nothing. See the module docs.
+    /// Plan eviction of untouched Local records unbrowsed >= `days` as of `now` (ISO 8601).
+    /// `days == 0` or invalid `now` evicts nothing.
     pub fn forget_local_plan(&self, now: &str, days: u32, in_use: &dyn Fn(&Photo) -> bool) -> ForgetPlan {
         let mut plan = ForgetPlan { now: now.to_string(), ..Default::default() };
         let now_s = crate::stacks::iso_seconds(now);
         let max_age = i64::from(days) * 86_400;
         let referenced = self.referenced();
-        // the fingerprints are the costly part: work them out for the candidates in parallel
         let candidates: Vec<&Photo> = self
             .photos
             .values()
@@ -278,8 +225,6 @@ impl Catalog {
         plan
     }
 
-    /// Of `ids`, the untouched Local records nothing refers to (no album, stack or virtual copy):
-    /// the ones [`Catalog::forget_local_plan`] could forget, whatever their folder's time.
     pub fn forgettable_local(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         let referenced = self.referenced();
         let candidates: Vec<&Photo> =
@@ -288,7 +233,6 @@ impl Catalog {
         ids.iter().copied().filter(|id| untouched.contains(id)).collect()
     }
 
-    /// Photos an album (as a member or its cover), a stack or a virtual copy refers to.
     fn referenced(&self) -> HashSet<PhotoId> {
         let mut referenced: HashSet<PhotoId> = HashSet::new();
         for a in self.albums.values() {
@@ -303,13 +247,10 @@ impl Catalog {
     }
 }
 
-/// A folder browsed at `at` is past the period (never when `days` is 0 or a time is unreadable).
 fn is_old(at: &str, now_s: Option<i64>, days: u32, max_age: i64) -> bool {
     days > 0 && matches!((now_s, crate::stacks::iso_seconds(at)), (Some(n), Some(a)) if n - a >= max_age)
 }
 
-/// The untouched ones among `photos` ([`Photo::untouched_local`]), checked on several threads
-/// where there are many.
 fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
     let check = |chunk: &[&Photo]| chunk.iter().filter(|p| p.untouched_local()).map(|p| p.id).collect::<Vec<_>>();
     #[cfg(not(target_arch = "wasm32"))]
@@ -319,7 +260,7 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
             let size = photos.len().div_ceil(threads);
             return std::thread::scope(|sc| {
                 let jobs: Vec<_> = photos.chunks(size).map(|c| sc.spawn(move || check(c))).collect();
-                // a job that panicked (it can't) leaves its photos out: they are kept
+                // Panicked job -> photos omitted (kept).
                 jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
             });
         }
@@ -328,7 +269,6 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
 }
 
 impl Op {
-    /// Every photo the op refers to.
     pub fn photo_ids(&self, out: &mut impl FnMut(PhotoId)) {
         match self {
             Op::AddPhoto { photo } => out(photo.id),

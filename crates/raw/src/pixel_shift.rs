@@ -1,51 +1,32 @@
-//! Nikon pixel-shift series: reading the frames' headers and checking that a set of files is one complete series.
+//! Nikon pixel-shift series header reader and completeness validator.
 //!
-//! A pixel-shift capture is 4, 8, 16 or 32 ordinary NEFs shot in a burst with the sensor moved between them.
-//! What the maker note records about it was measured from one series of each mode and from lone frames of one body
-//! (a Z 8, FX 3:2 and 1:1 image area), and checked on every series of a larger test set of all four modes and lone
-//! frames; no other tool's source or tag table was consulted. Every meaning
-//! below is a hypothesis that those files bore out:
+//! Pixel-shift captures 4, 8, 16, or 32 NEFs in a burst (only 16-shot merge is implemented; others
+//! are recognized to be refused by name). Maker-note meanings were measured from Z 8 FX 3:2/1:1
+//! samples (no external source/tag tables consulted):
+//! - `0x005e` (28B, byte 4): mode (0 = lone frame, 1..4 = 4/8/16/32 shots)
+//! - `0x0056` (16B, byte 8): 1-based frame number
+//! - `0x005e` (byte 5): placement slot (frame number, except 8-shot frames 5..8 use 17..20 = number + 12)
+//! - `0x00a7` (Long): per-exposure counter (+1 per frame)
+//! - `0x001b` (7 Shorts), `0x0045` (4 Shorts): sensor region and image area
 //!
-//! | maker note tag | content |
-//! |---|---|
-//! | `0x005e` (28 bytes, byte 4) | the mode: 0 = not pixel shift (a lone frame), 1, 2, 3, 4 = a series of 4, 8, 16, 32 shots |
-//! | `0x0056` (16 bytes, byte 8) | the frame's number in the series, 1-based |
-//! | `0x005e` (byte 5) | the frame's placement slot: the frame number, except in an 8-shot series where frames 5 to 8 have 17 to 20 (number + 12) |
-//! | `0x00a7` (Long) | a per-exposure counter that rises by one from frame to frame |
-//! | `0x001b` (7 Shorts), `0x0045` (4 Shorts) | where the stored frame sits on the sensor, and the image area inside it |
+//! Absent vs. unusable (wrong type/length, out of range, non-finite) both yield `None` in
+//! [`FrameHeader`], with unusable fields also recorded in [`FrameHeader::unusable`] (no defaults).
 //!
-//! There is no series or group id: a series is told by its mode, its frame numbers (1..N in order), the counter and the
-//! time between exposures (about 0.12 s). Only the 16-shot merge is built; the other modes are recognised so that they
-//! can be refused by name.
+//! Field dispositions:
+//! - IFD0 `Make` (0x010f): must be NIKON (any case); part of `camera`
+//! - IFD0 `Model` (0x0110), Exif `ExposureTime`, `FNumber`, `ISO` (0x8827), `ExposureBiasValue`,
+//!   `LensModel` (0xa434), `ImageWidth`/`ImageLength` (`raw_size` = largest): read
+//! - Exif `DateTimeOriginal` (0x9003) + `SubSecTimeOriginal` (0x9291): read; sub-seconds truncated
+//!   to ms (non-digits -> unusable)
+//! - Exif `MakerNote` (0x927c): must be Nikon v3
+//! - Maker note `0x005e`, `0x0056`, `0x00a7`, `0x0045`, `0x001b`, `0x000c`: read
+//! - Not read: `0x0034` (always 16), `0x0054` (sensor shift, unused), unknown bytes/versions of
+//!   `0x005e`/`0x0056`/`0x0054`, `OffsetTimeOriginal` (0x9011; clock compared as written, DST jump
+//!   triggers `SeriesError::TimeGap`), `DateTimeDigitized`/`DateTime`, `BodySerialNumber` (0xa431, PII),
+//!   `Orientation`/`FocalLength`/`Software`/lens id.
 //!
-//! # What is read, and what is not
-//!
-//! Every field the reader could take from a frame has one of three dispositions: *read* (a [`FrameHeader`] field),
-//! *used only to decide* (never kept) or *not read, with the reason*. An absent, an unusable (wrong type, wrong length,
-//! out of range, not finite) and a defaulted value are three different things: absent and unusable both give `None`,
-//! and an unusable one is also listed in [`FrameHeader::unusable`]. Nothing is replaced by a default.
-//!
-//! | source | field | disposition |
-//! |---|---|---|
-//! | IFD0 | Make (0x010f) | used to decide: it must say NIKON (any case), else the file is no pixel-shift frame; part of [`FrameHeader::camera`] |
-//! | IFD0 | Model (0x0110) | read, part of `camera` |
-//! | any IFD | ImageWidth / ImageLength | read: `raw_size` is the largest image in the file |
-//! | Exif | ExposureTime, FNumber, ISO (0x8827), ExposureBiasValue | read |
-//! | Exif | LensModel (0xa434) | read |
-//! | Exif | DateTimeOriginal (0x9003), SubSecTimeOriginal (0x9291) | read: `time`; sub-second digits beyond the third are truncated (not rounded) to milliseconds, and a value with anything but digits is unusable |
-//! | Exif | MakerNote (0x927c) | used to decide: it must be a Nikon version-3 note, whose layout the tags below belong to |
-//! | maker note | `0x005e`, `0x0056` | read: the mode, the frame number and the placement slot |
-//! | maker note | `0x00a7`, `0x0045`, `0x001b`, `0x000c` | read: `counter`, `image_area`, `sensor_region`, `white_balance` |
-//! | maker note | `0x0034` | not read: it says 16 in every mode and for lone frames, so it is **not** the shot count and carries nothing |
-//! | maker note | `0x0054` (sensor position, x and y) | not read: it follows the real image shift to about 0.1 px but nothing consumes it (the merge places frames from the pixels and the camera's pattern) |
-//! | maker note | version bytes of `0x005e`, `0x0056`, `0x0054`; the other bytes of `0x005e` and `0x0056` | not read: their meaning is unknown, so a firmware that changed their layout would be read as written, and only the slot rule below catches some of it |
-//! | Exif | OffsetTimeOriginal (0x9011) | not read: the camera's clock is its own and the times are compared as written. A burst (about 2 s) that crossed a change of the clock's UTC offset would show as a one-hour gap and be refused as a [`SeriesError::TimeGap`] |
-//! | Exif | DateTimeDigitized, SubSecTimeDigitized, DateTime | not read: the same instant as the original on these bodies |
-//! | Exif | BodySerialNumber (0xa431) | not read on purpose: it identifies a person's camera, which is personal data, and nothing here needs it (make, model, lens, exposure, counter and time already tell one burst) |
-//! | IFD0 / Exif | Orientation, FocalLength, the lens id in the maker note, Software | not read: identical across one burst, and the lens model is compared |
-//!
-//! A frame is *incomplete* when what the reader needed lies outside the bytes it was given (a file's first 512 KiB):
-//! then [`read_header_with`] reads the whole file and parses again, whatever the prefix said.
+//! If any needed tag's value lies past the initial 512 KiB prefix, [`read_header_with`] re-reads
+//! the full file.
 
 use lcc_meta::DateTime;
 use lcc_tiff::makernote::MakerNoteKind;

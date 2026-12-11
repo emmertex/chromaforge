@@ -1,6 +1,3 @@
-//! Renders never pile up (finishing a patch outline queued ~250
-//! renders and kept 10–21 cores busy for over a minute).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -21,8 +18,6 @@ fn open_photo(h: &mut Headless) {
     h.settle(T);
 }
 
-/// Edits faster than renders finish: each view keeps at most one render queued behind the one
-/// running (latest wins), and the edits in between are never rendered.
 #[test]
 fn fast_edits_keep_at_most_two_renders_of_the_loupe_and_drop_the_ones_in_between() {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services::default()), [1400.0, 900.0], 1.0);
@@ -41,13 +36,11 @@ fn fast_edits_keep_at_most_two_renders_of_the_loupe_and_drop_the_ones_in_between
     h.settle(T);
     let rendered = h.app.renderer.completed - done;
     assert!(rendered < EDITS as u64, "{rendered} renders for {EDITS} edits: the superseded ones should have been dropped");
-    // what is shown is the last edit
+
     let key = h.app.renderer.textures.get(&Slot::Main).map(|t| t.key);
     assert_eq!(h.app.renderer.wanted(Slot::Main), key);
 }
 
-/// The profile browser with hundreds of imported profiles: an edit re-renders the thumbnails in
-/// view, not one per profile.
 #[test]
 fn an_edit_renders_only_the_profile_thumbnails_in_view() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
@@ -79,7 +72,7 @@ fn an_edit_renders_only_the_profile_thumbnails_in_view() {
     }
     let before = variants(&app);
     assert!(before > 0, "the cells in view ask for thumbnails");
-    // an edit of the photo: every thumbnail is out of date
+
     app.run("develop.set", json!({"control": "light.exposure", "value": 0.7})).unwrap();
     for n in 3..6 {
         frame(&mut app, n);
@@ -88,7 +81,6 @@ fn an_edit_renders_only_the_profile_thumbnails_in_view() {
     assert!(after <= 40, "{after} profile thumbnails rendering for 300+ profiles: only the ones in view should");
 }
 
-/// A render that solves a content-aware fill holds the "Filling spots" activity row while it is out.
 #[test]
 fn a_render_solving_a_fill_shows_in_the_activity_stack() {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services::default()), [1400.0, 900.0], 1.0);
@@ -114,8 +106,6 @@ fn a_render_solving_a_fill_shows_in_the_activity_stack() {
     assert!(!h.app.session.activity.list().iter().any(|r| r.kind == "fill"), "the row is gone once the render is in");
 }
 
-/// A frame that holds the UI thread for half a second is kept with what ran in it (commands,
-/// control requests, slow panels) and shown in `ui.inspect` → `perf.slowestFrame`; a quick one is not.
 #[test]
 fn a_slow_frame_is_kept_with_what_ran_in_it() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());

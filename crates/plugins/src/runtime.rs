@@ -1,17 +1,6 @@
-//! The wasmi host: loading, instantiating and calling a plug-in under resource limits.
-//!
-//! ABI v1 (see `docs/plugins.md`). The module exports `memory`, `lcc_abi_version() -> i32`,
-//! `lcc_manifest() -> i64`, `lcc_alloc(len: i32) -> i32` and `lcc_handle(ptr: i32, len: i32) -> i64`
-//! (`i64` results pack `len << 32 | ptr` of a UTF-8 JSON buffer in the module's memory). It may
-//! import only:
-//!
-//! - `host.call(ptr: i32, len: i32) -> i32`: send a JSON request `{method, params}`; returns the
-//!   length of the JSON reply (`{"ok": value}` or `{"error": message}`), which
-//! - `host.response(ptr: i32)` copies into the module's memory at `ptr` (a buffer of that length);
-//! - `host.log(ptr: i32, len: i32)`: one line for the plug-in's log.
-//!
-//! `host.call` leaves the interpreter (a resumable host trap), so the request is served outside
-//! wasmi with the app's state, then the call resumes; fuel and the deadline keep running.
+//! `wasmi` host for ABI v1: exports `memory`, `lcc_abi_version`, `lcc_manifest`, `lcc_alloc`, `lcc_handle`
+//! (`i64` = `len << 32 | ptr`). Imports: `host.{call, response, log}`.
+//! `host.call` uses a resumable host trap so requests execute outside `wasmi` while fuel/deadline keep running.
 
 use std::fmt;
 
@@ -27,39 +16,24 @@ use crate::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use crate::signature::Signature;
 use crate::{Error, Result};
 
-/// The plug-in ABI version this host implements (`lcc_abi_version` must return it).
 pub const ABI_VERSION: i32 = 1;
 
-/// The custom section a plug-in's manifest is stamped into (the SDK's `plugin-stamp`,
-/// `docs/plugins.md`): the bytes `lcc_manifest` returns. Neutral on purpose: it is stored in
-/// plug-in files, so it never follows the product's name.
+/// Neutral custom section name for stamped manifests (matches `lcc_manifest()`).
 pub const MANIFEST_SECTION: &str = "photo-plugin.manifest";
 
-/// Fuel handed out per slice; between slices the host checks the deadline.
 const FUEL_SLICE: u64 = 20_000_000;
-/// Most log lines kept from one call, and the longest line.
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_LINE: usize = 2048;
-/// The imports a module may have.
 const IMPORTS: &[&str] = &["call", "response", "log"];
 
-/// Resource limits for running plug-ins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits {
-    /// Largest module accepted.
     pub max_module_bytes: usize,
-    /// Cap on a plug-in's linear memory.
     pub max_memory_bytes: usize,
-    /// Instructions (fuel) one call may use.
     pub fuel: u64,
-    /// Deepest call nesting.
     pub max_recursion_depth: usize,
-    /// Wall-clock budget for one call, in milliseconds (native builds; the fuel bounds the web).
-    /// Time spent in host requests (network) counts, except inside `fs.copy`.
     pub wall_time_ms: u64,
-    /// Largest request or reply passed either way.
     pub max_message_bytes: usize,
-    /// Most `host.call`s in one call.
     pub max_host_calls: u32,
 }
 
@@ -77,19 +51,16 @@ impl Default for Limits {
     }
 }
 
-/// A loaded, validated plug-in. Every call gets its own store and instance.
+/// Loaded, validated plug-in; each call gets a fresh store and instance.
 pub struct Plugin {
     manifest: Manifest,
     engine: Engine,
     module: Module,
     limits: Limits,
     size: usize,
-    /// SHA-256 of the module's bytes: whether an update changed the code.
     digest: [u8; 32],
-    /// Its author signature: none or valid ([`Plugin::load`] refuses an invalid one).
+    /// `None` or `Valid`; `Plugin::load` rejects `Invalid`.
     signature: Signature,
-    /// Its file carries a stamped [`MANIFEST_SECTION`] (which [`Plugin::load`] checked is
-    /// `lcc_manifest`'s answer).
     stamped: bool,
 }
 

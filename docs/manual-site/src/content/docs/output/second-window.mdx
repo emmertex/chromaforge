@@ -14,17 +14,19 @@ import { Aside } from '@astrojs/starlight/components';
 
 | Mode | Shows | Classic keymap |
 |---|---|---|
-| **Grid** | The photos the main window shows | `Shift+G` |
+| **Grid** | The photos the main window shows, the first 200 ("Showing 200 of N" when there are more) | `Shift+G` |
 | **Loupe – Normal** | The active photo | `Shift+E` |
 | **Loupe – Live** | The photo under the pointer in the main window's grid | |
 | **Loupe – Locked** | The photo it was locked on, whatever you select next | `Cmd/Ctrl+Shift+Enter` |
 | **Compare** | The main window's compare pair, or the first two selected photos | `Shift+C` |
-| **Survey** | The selected photos | `Shift+N` |
+| **Survey** | The selected photos, in view order, up to 48 | `Shift+N` |
 | **Slideshow** | The photos the main window shows, one after another | `Cmd/Ctrl+Alt+Shift+Enter` |
 
 - **No filters of its own:** Grid, the filmstrip and Slideshow follow the main window's source and filters, in every module. Change a filter anywhere and the second window follows; switching module changes nothing in it.
-- **Filmstrip:** under the loupe, Compare and Survey; the **Filmstrip** button at the top right hides it.
+- **Compare and Locked** never show a deleted photo, and showing Compare here doesn't change the main window's own Compare pair.
+- **Filmstrip:** under the loupe, Compare and Survey, keeping the active photo in view; the **Filmstrip** button at the top right hides it.
 - **Click** a grid tile or a filmstrip thumbnail to select that photo.
+- **Reopens** where it was, at the size it was and showing what it showed, when the app or the library opens again: each library keeps its own ([Libraries](../../library/libraries/)). Reopened that way, it leaves the keyboard with the main window.
 
 <NeedsImage what="The second window on a second monitor next to the main window" />
 

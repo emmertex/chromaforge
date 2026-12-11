@@ -1,14 +1,3 @@
-//! The sync group and its shared collections.
-//!
-//! A **group** is the devices whose catalogues sync with each other. It syncs either the whole
-//! **catalogue** (one device's catalogue is the start, the others begin from an empty one, and
-//! every device lists every collection) or **collections only** (each device keeps its own
-//! catalogue and sees only what another device allows it).
-//!
-//! Every shared **collection** has an owner: the device that made it. The owner says what the
-//! other devices may have ([`Grant`]); each other device says what it takes ([`Take`]), never
-//! more than was granted.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -16,31 +5,22 @@ use serde::{Deserialize, Serialize};
 use crate::clock::{Lww, Stamp};
 use crate::pill::Depth;
 
-/// The owner of a collection that lives on an Immich server starts with this (then the account).
 pub const IMMICH_OWNER: &str = "immich:";
 
-/// What a group syncs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
-    /// One catalogue on every device: all collections are listed everywhere.
     Catalogue,
-    /// Each device has its own catalogue and sees only the collections it was allowed.
     Collections,
 }
 
-/// What a collection's owner allows the other devices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Grant {
-    /// Not shared.
     #[default]
     None,
-    /// The owner keeps the originals; others get previews they can develop on, and may not add photos.
     Preview,
-    /// Others may also get the originals, and may not add photos.
     Serve,
-    /// Any device may add photos; originals go both ways.
     Sync,
 }
 
@@ -57,7 +37,6 @@ impl Grant {
     pub fn parse(s: &str) -> Option<Grant> {
         Grant::ALL.into_iter().find(|g| g.id() == s)
     }
-    /// The most another device may take.
     pub fn most(self) -> Take {
         match self {
             Grant::None => Take::None,
@@ -68,18 +47,13 @@ impl Grant {
     }
 }
 
-/// What a device that doesn't own a collection takes of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Take {
-    /// Nothing is kept here.
     #[default]
     None,
-    /// Previews come here; edits made on them go back.
     Previews,
-    /// The originals come here; edits go back.
     FullQuality,
-    /// As full quality, and photos added here go to the other devices.
     FullSync,
 }
 
@@ -96,7 +70,6 @@ impl Take {
     pub fn parse(s: &str) -> Option<Take> {
         Take::ALL.into_iter().find(|t| t.id() == s)
     }
-    /// This choice, cut to what the owner allows.
     pub fn within(self, grant: Grant) -> Take {
         self.min(grant.most())
     }
@@ -109,61 +82,46 @@ impl Take {
     }
 }
 
-/// What kind of thing a shared collection is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CollectionKind {
-    /// A collection of photos.
     #[default]
     Album,
-    /// A collection set: holds collections, not photos.
     Set,
-    /// A device's photos that are in no collection.
     Unfiled,
-    /// A phone's or tablet's camera roll.
     CameraRoll,
 }
 
-/// A collection's name and place: what its owner may change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionMeta {
     pub name: String,
-    /// The shared id of the collection set it is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
 }
 
-/// The Immich album a collection mirrors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImmichRef {
     pub account: String,
     pub album: String,
 }
 
-/// A shared collection, as every device that knows of it holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
-    /// The same on every device (random).
     pub id: String,
-    /// The device that made it, or [`IMMICH_OWNER`] + the account.
     pub owner: String,
     #[serde(default)]
     pub kind: CollectionKind,
     pub meta: Lww<CollectionMeta>,
     pub grant: Lww<Grant>,
-    /// What each other device takes (written by that device only).
     #[serde(default)]
     pub takes: BTreeMap<String, Lww<Take>>,
-    /// The owner removed it. Its photos stay where they are.
     #[serde(default)]
     pub deleted: Lww<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immich: Option<ImmichRef>,
 }
 
-/// The most devices a collection's takes are kept for (a hostile peer can't grow it without end).
 pub const MAX_DEVICES: usize = 64;
-/// The longest name kept, in characters.
 pub const MAX_NAME: usize = 200;
 
 impl Collection {
@@ -188,7 +146,6 @@ impl Collection {
         self.deleted.v
     }
 
-    /// What `device` takes, cut to what is granted. The owner has everything.
     pub fn take_of(&self, device: &str) -> Take {
         if self.owner == device {
             return Take::FullSync;
@@ -196,18 +153,14 @@ impl Collection {
         self.takes.get(device).map_or(Take::None, |t| t.v).within(self.grant.v)
     }
 
-    /// Whether `device` is told the collection exists.
     pub fn listed_for(&self, device: &str, mode: Mode) -> bool {
-        // (a device that took it is told when the owner stops sharing)
         self.owner == device || mode == Mode::Catalogue || self.grant.v != Grant::None || self.takes.contains_key(device)
     }
 
-    /// Whether the collection's photos (their records and which ones they are) go to `device`.
     pub fn shares_with(&self, device: &str) -> bool {
         !self.gone() && self.kind != CollectionKind::Set && (self.owner == device || self.take_of(device) != Take::None)
     }
 
-    /// Whether photos `device` adds become part of the collection everywhere.
     pub fn may_add(&self, device: &str) -> bool {
         if self.gone() || self.kind == CollectionKind::Set {
             return false;
@@ -218,7 +171,6 @@ impl Collection {
         self.owner == device || self.take_of(device) == Take::FullSync
     }
 
-    /// How much of each photo `device` should hold.
     pub fn depth_for(&self, device: &str) -> Depth {
         if self.gone() || self.kind == CollectionKind::Set {
             Depth::None
@@ -229,13 +181,10 @@ impl Collection {
         }
     }
 
-    /// Whether `device` may be sent the photos at `depth` by whoever holds them.
     pub fn may_fetch(&self, device: &str, depth: Depth) -> bool {
         depth != Depth::None && self.depth_for(device) >= depth
     }
 
-    /// Takes over whatever `other` (the same collection on another device) wrote later. Says
-    /// whether anything changed.
     pub fn merge(&mut self, other: &Collection) -> bool {
         if other.id != self.id {
             return false;
@@ -268,27 +217,21 @@ impl Collection {
     }
 }
 
-/// A name without control characters, cut to [`MAX_NAME`].
 pub fn clean(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect::<String>().trim().to_string()
 }
 
-/// A device of the group.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub name: String,
-    /// It left the group (or was removed from it).
     #[serde(default)]
     pub left: bool,
 }
 
-/// The devices that sync, and what they sync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
-    /// The same on every device (random).
     pub id: String,
     pub mode: Mode,
-    /// Catalogue mode: the device whose catalogue the group started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeper: Option<String>,
     #[serde(default)]
@@ -300,7 +243,6 @@ impl Group {
         self.devices.get(device).is_some_and(|d| !d.v.left)
     }
 
-    /// The devices in the group now.
     pub fn members(&self) -> impl Iterator<Item = (&String, &DeviceInfo)> {
         self.devices.iter().filter(|(_, d)| !d.v.left).map(|(id, d)| (id, &d.v))
     }
@@ -309,13 +251,11 @@ impl Group {
         self.devices.get(device).map(|d| d.v.name.as_str())
     }
 
-    /// Whether another device of the group already has `name` (names are compared without case).
     pub fn name_taken(&self, name: &str, except: &str) -> bool {
         let n = name.trim().to_lowercase();
         self.members().any(|(id, d)| id != except && d.name.trim().to_lowercase() == n)
     }
 
-    /// Takes over whatever `other` (the same group on another device) wrote later.
     pub fn merge(&mut self, other: &Group) -> bool {
         if other.id != self.id {
             return false;
@@ -353,11 +293,9 @@ mod tests {
         assert_eq!(c.take_of("tablet"), Take::Previews);
         assert!(c.shares_with("tablet") && !c.may_add("tablet"));
         assert!(c.may_fetch("tablet", Depth::Preview) && !c.may_fetch("tablet", Depth::Full));
-        // the owner widens it: the device's own choice now counts in full
         c.grant = Lww::new(Grant::Sync, Stamp { t: 3, c: 0, d: 0 });
         assert_eq!(c.take_of("tablet"), Take::FullSync);
         assert!(c.may_add("tablet") && c.may_fetch("tablet", Depth::Full));
-        // and nothing at all once the owner stops sharing
         c.grant = Lww::new(Grant::None, Stamp { t: 4, c: 0, d: 0 });
         assert!(!c.shares_with("tablet") && c.shares_with("owner"));
         assert!(!c.may_fetch("stranger", Depth::Preview));

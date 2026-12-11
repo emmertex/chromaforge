@@ -1,8 +1,3 @@
-//! PTP/IP (CIPA DC-005): PTP over two TCP connections (commands and events), the way Wi-Fi
-//! cameras tether. Packets are a 32-bit length, a 32-bit type and a payload. The client is
-//! [`PtpIpTransport`]; [`serve`] makes a [`SimCamera`] answer on a listener, for tests and the
-//! demo.
-
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -12,14 +7,10 @@ use super::sim::SimCamera;
 use super::transport::{Event, Response, Transport};
 use super::{MAX_DATA, PtpError};
 
-/// The PTP/IP port.
 pub const PORT: u16 = 15740;
-/// Protocol version 1.0.
 const VERSION: u32 = 0x0001_0000;
-/// How long a connection or an answer may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Packet types.
 pub mod pk {
     pub const INIT_COMMAND_REQUEST: u32 = 1;
     pub const INIT_COMMAND_ACK: u32 = 2;
@@ -37,7 +28,6 @@ pub mod pk {
     pub const PROBE_RESPONSE: u32 = 14;
 }
 
-/// Write one packet.
 pub fn write_packet(w: &mut impl Write, ty: u32, payload: &[u8]) -> Result<(), PtpError> {
     let len = u32::try_from(payload.len().saturating_add(8)).map_err(|_| PtpError::Protocol("packet too large".into()))?;
     let mut b = Vec::with_capacity(payload.len() + 8);
@@ -48,7 +38,6 @@ pub fn write_packet(w: &mut impl Write, ty: u32, payload: &[u8]) -> Result<(), P
     Ok(())
 }
 
-/// Read one packet: (type, payload).
 pub fn read_packet(r: &mut impl Read) -> Result<(u32, Vec<u8>), PtpError> {
     let mut h = [0u8; 8];
     r.read_exact(&mut h)?;
@@ -62,17 +51,14 @@ pub fn read_packet(r: &mut impl Read) -> Result<(u32, Vec<u8>), PtpError> {
     Ok((ty, payload))
 }
 
-/// The host's (or camera's) name as PTP/IP sends it: UCS-2, zero-terminated.
 fn name_bytes(name: &str) -> Vec<u8> {
     name.encode_utf16().take(39).chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
 }
 
-/// A PTP/IP connection to a camera.
 pub struct PtpIpTransport {
     cmd: TcpStream,
     events: TcpStream,
     peer: String,
-    /// The camera's name from the handshake.
     pub camera_name: String,
 }
 
@@ -88,7 +74,6 @@ fn params_of(r: &mut Reader<'_>) -> Vec<u32> {
 }
 
 impl PtpIpTransport {
-    /// Connect to `host` (`host` or `host:port`), introducing the app as `host_name` with `guid`.
     pub fn connect(host: &str, guid: [u8; 16], host_name: &str) -> Result<PtpIpTransport, PtpError> {
         let addr =
             if host.contains(':') && !host.starts_with('[') && host.matches(':').count() == 1 { host.to_string() } else { format!("{host}:{PORT}") };
@@ -172,7 +157,6 @@ impl Transport for PtpIpTransport {
     }
 
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>, PtpError> {
-        // wait for bytes without consuming any, so a timeout never splits a packet
         self.events.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         let mut one = [0u8; 1];
         match self.events.peek(&mut one) {
@@ -203,8 +187,6 @@ impl Transport for PtpIpTransport {
     }
 }
 
-/// Serve `cam` over PTP/IP on `listener`: one client (command then event connection), until it
-/// disconnects. Runs on the calling thread; event forwarding gets a thread of its own.
 pub fn serve(listener: &TcpListener, cam: &SimCamera) -> Result<(), PtpError> {
     let (mut cmd, _) = listener.accept()?;
     let (ty, _) = read_packet(&mut cmd)?;
@@ -249,7 +231,7 @@ pub fn serve(listener: &TcpListener, cam: &SimCamera) -> Result<(), PtpError> {
         loop {
             let (ty, p) = match read_packet(&mut cmd) {
                 Ok(x) => x,
-                Err(PtpError::Io(_)) => return Ok(()), // the client went away
+                Err(PtpError::Io(_)) => return Ok(()),
                 Err(e) => return Err(e),
             };
             if ty != pk::OPERATION_REQUEST {

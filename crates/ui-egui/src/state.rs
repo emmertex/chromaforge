@@ -1415,6 +1415,10 @@ pub struct UiState {
     /// is not one reads as none, and never costs the other settings.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
+    /// Secondary Display place and size, to reopen so (absent until it has rested at a size). Read leniently, as
+    /// `window`. In `ui.json` its record also holds whether it was open and what it showed ([`crate::window_config`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient_second")]
+    pub second_display: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
@@ -1964,6 +1968,8 @@ pub struct UiState {
     /// variations (each is a paid result; 1 unless changed). Remembered.
     pub genfill_provider: String,
     pub genfill_variations: u32,
+    /// Whether the last generation was Generate (Generative Fill) rather than Remove: what Retry repeats.
+    pub genfill_last_fill: bool,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Selected sample of the active mask's local Point Color.
@@ -2856,6 +2862,8 @@ pub enum Dialog {
         provider: String,
         index: usize,
         prompt: String,
+        /// Generative Fill (invent what the prompt says) rather than Remove.
+        fill: bool,
         variations: u32,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
@@ -3026,6 +3034,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             window: None,
+            second_display: None,
             docking: None,
             eye_focus: false,
             eye_focus_import: true,
@@ -3221,6 +3230,7 @@ impl Default for UiState {
             genfill: Default::default(),
             genfill_provider: String::new(),
             genfill_variations: 1,
+            genfill_last_fill: false,
             point_color: 0,
             mask_point_color: 0,
             mask_mixer_group: "hue".into(),

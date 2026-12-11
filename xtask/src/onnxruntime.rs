@@ -1,25 +1,14 @@
-//! `cargo xtask onnxruntime fetch --dest DIR [--platform P]`: the ONNX Runtime library and its WebGPU plug-in that
-//! desktop packages ship beside the app (issue #491, `docs/onnxruntime.md`).
-//!
-//! Both come from Microsoft's own builds on PyPI (`onnxruntime`, `onnxruntime-ep-webgpu`; MIT, Dawn inside the
-//! plug-in BSD-3-Clause, DXC on Windows NCSA): each wheel is pinned by URL and SHA-256, downloaded once into
-//! `target/onnxruntime/`, and only the listed files are taken out of it (never the Python modules). The licence texts go next to the libraries.
-//!
-//! A platform with no pinned build (riscv64, FreeBSD) prints a note and succeeds: the app then runs its pure-Rust
-//! runners, as it does whenever the library is missing.
+//! `cargo xtask onnxruntime fetch --dest DIR [--platform P]`: fetch pinned ONNX Runtime + WebGPU EP wheels from PyPI (`docs/onnxruntime.md`). Unsupported platforms succeed and fall back to pure-Rust.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The pinned ONNX Runtime version (keep in step with `lcc-onnxrt`'s `ort` API level, at least 1.24).
+/// Keep in step with `lcc-onnxrt`'s `ort` API (>= 1.24).
 const ORT_VERSION: &str = "1.32.0";
-/// The pinned WebGPU plug-in version (needs ONNX Runtime 1.24.4 or later). Not 0.6.0: its Windows build needs the
-/// preview D3D12 Agility SDK, and without it ONNX Runtime ends the process while it builds a session (a fast-fail,
-/// out of `catch_unwind`'s reach); with it, DXC fails to compile Dawn's shaders. 0.5.0 runs on D3D12 as it is.
+/// Keep >= 1.24.4. Pin 0.5.0: 0.6.0 requires preview D3D12 Agility SDK (fast-fails session init on Windows, or DXC fails Dawn shaders).
 const WEBGPU_VERSION: &str = "0.5.0";
 
-/// One wheel and the files taken from it: (member in the wheel, file name written).
 struct Wheel {
     url: &'static str,
     sha256: &'static str,
@@ -115,7 +104,6 @@ const PLATFORMS: &[Platform] = &[
     },
 ];
 
-/// This machine's platform key (`linux-x86_64`, …).
 fn host() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -169,7 +157,6 @@ fn sha256(path: &Path) -> Option<String> {
     Some(format!("{:x}", h.finalize()))
 }
 
-/// The wheel, from the cache or downloaded, checked against its pin.
 fn download(cache: &Path, w: &Wheel) -> Result<PathBuf, String> {
     let name = w.url.rsplit('/').next().unwrap_or("wheel.whl");
     let path = cache.join(name);
@@ -189,7 +176,6 @@ fn download(cache: &Path, w: &Wheel) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Take `files` out of the wheel at `wheel` into `dest`.
 fn extract(wheel: &Path, files: &[(&str, &str)], dest: &Path) -> Result<(), String> {
     let f = std::fs::File::open(wheel).map_err(|e| format!("{}: {e}", wheel.display()))?;
     let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", wheel.display()))?;
@@ -224,7 +210,6 @@ mod tests {
             }
             assert!(p.runtime.url.contains(ORT_VERSION));
             assert!(p.webgpu.url.contains(WEBGPU_VERSION));
-            // never the preview D3D12 Agility SDK
             assert!(p.webgpu.files.iter().all(|(m, _)| !m.contains("D3D12")));
         }
     }

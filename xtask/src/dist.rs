@@ -1,13 +1,4 @@
-//! Branded binaries and packaging templates.
-//!
-//! Cargo `[[bin]]` names can't read `brand.toml`, so the binaries keep neutral internal names (`app`, `app-cli`).
-//! These commands copy them under `brand.binary` / `brand.cli_binary`, and render the `*.in` templates under
-//! `packaging/` (with `{{key}}` placeholders from `brand.toml`):
-//!
-//! - `cargo xtask run [--release] [ARGS…]`: build, copy to `target/<profile>/branded/`, run the branded app;
-//! - `cargo xtask install [--prefix DIR]`: release build into `DIR/bin` (default `~/.local`), plus man page,
-//!   shell completions and (Linux) the desktop entry, MIME type, metainfo and icons;
-//! - `cargo xtask package [--skip-build]`: release build and every rendered template into `target/package/`.
+//! Branded binaries (`run`, `install`, `package`) and `packaging/**/*.in` template rendering.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,7 +41,6 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Copies `app`/`app-cli` from `bin_dir` to `out/<binary>` and `out/<cli_binary>`; returns the two paths.
 fn branded_copies(bin_dir: &Path, out: &Path, brand: &Brand) -> Result<(PathBuf, PathBuf), String> {
     let app = out.join(exe(brand.req("binary")?));
     let cli = out.join(exe(brand.req("cli_binary")?));
@@ -59,7 +49,6 @@ fn branded_copies(bin_dir: &Path, out: &Path, brand: &Brand) -> Result<(PathBuf,
     Ok((app, cli))
 }
 
-/// Template variables: the brand plus `version`, `short_version` (numeric X.Y.Z), `date` and `build_sha`.
 pub fn vars(root: &Path, brand: &Brand) -> Result<BTreeMap<String, String>, String> {
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).map_err(|e| format!("Cargo.toml: {e}"))?;
     let version = crate::version::read(&manifest)?;
@@ -71,14 +60,12 @@ pub fn vars(root: &Path, brand: &Brand) -> Result<BTreeMap<String, String>, Stri
     let sha = Command::new("git").current_dir(root).args(["rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success());
     let sha = sha.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|| "unknown".into());
     vars.insert("build_sha".into(), sha);
-    // The Android manifest's per-store placeholders; `apk` fills them for the store it builds.
     for k in ["all_files_permission", "legacy_storage"] {
         vars.insert(k.into(), String::new());
     }
     Ok(vars)
 }
 
-/// Today's UTC date as YYYY-MM-DD (civil-from-days, no dependencies).
 fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let days = i64::try_from(secs / 86_400).unwrap_or(0);
@@ -94,8 +81,6 @@ fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Every `*.in` template below `packaging/`, as `(source, output path relative to the output dir)`. The output
-/// drops `.in` and replaces `{app_id}` in the file name with the brand's app id.
 pub fn templates(root: &Path, app_id: &str) -> Vec<(PathBuf, PathBuf)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -122,7 +107,6 @@ pub fn templates(root: &Path, app_id: &str) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// Renders every packaging template into `out`; returns the written paths.
 pub fn render_templates(root: &Path, out: &Path, vars: &BTreeMap<String, String>) -> Result<Vec<PathBuf>, String> {
     let app_id = vars.get("app_id").ok_or("brand.toml: missing app_id")?;
     let mut written = Vec::new();
@@ -141,9 +125,6 @@ pub fn render_templates(root: &Path, out: &Path, vars: &BTreeMap<String, String>
     Ok(written)
 }
 
-// ---- man page and completions ---------------------------------------------------------------------
-
-/// Subcommands named in the CLI's help: lines that start with `  <cli> <word>`.
 pub fn subcommands(help: &str, cli: &str) -> Vec<String> {
     let mut subs: Vec<String> = help
         .lines()
@@ -168,7 +149,6 @@ fn roff_escape(s: &str) -> String {
         .join("\n")
 }
 
-/// A man(7) page: NAME, SYNOPSIS and the `--help` text verbatim.
 pub fn man_page(name: &str, summary: &str, version: &str, date: &str, help: &str) -> String {
     format!(
         ".TH \"{upper}\" 1 \"{date}\" \"{name} {version}\" \"User Commands\"\n.SH NAME\n{name} \\- {summary}\n.SH SYNOPSIS\n.B {name}\n\
@@ -198,7 +178,6 @@ pub fn completions(cli: &str, subs: &[String]) -> [(String, String); 3] {
     ]
 }
 
-/// Writes `share/man/man1/<cli>.1` and the bash/zsh/fish completions below `share` from the branded CLI's help.
 fn docs_for_cli(cli: &Path, share: &Path, brand: &Brand, vars: &BTreeMap<String, String>) -> Result<Vec<PathBuf>, String> {
     let out = Command::new(cli).arg("--help").output().map_err(|e| format!("{} --help: {e}", cli.display()))?;
     let help = String::from_utf8_lossy(&out.stdout);
@@ -215,8 +194,6 @@ fn docs_for_cli(cli: &Path, share: &Path, brand: &Brand, vars: &BTreeMap<String,
     }
     Ok(written)
 }
-
-// ---- commands -------------------------------------------------------------------------------------
 
 pub fn cmd_run(root: &Path, args: &[&str]) -> Result<(), String> {
     let release = args.first() == Some(&"--release");
@@ -269,7 +246,6 @@ pub fn cmd_install(root: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Desktop entry, MIME type, metainfo and hicolor icons (renamed to the app id).
 fn install_freedesktop(root: &Path, share: &Path, vars: &BTreeMap<String, String>) -> Result<Vec<PathBuf>, String> {
     let app_id = &vars["app_id"];
     let rendered = target_dir(root).join("package");
@@ -287,7 +263,6 @@ fn install_freedesktop(root: &Path, share: &Path, vars: &BTreeMap<String, String
     Ok(written)
 }
 
-/// `assets/app-icon/hicolor/<size>/apps/app.{png,svg}` → `<dest>/hicolor/<size>/apps/<app_id>.{png,svg}`.
 fn copy_icons(root: &Path, dest: &Path, app_id: &str) -> Result<Vec<PathBuf>, String> {
     let src = root.join("assets/app-icon/hicolor");
     let mut written = Vec::new();
@@ -374,8 +349,7 @@ mod tests {
 
     #[test]
     fn the_macos_app_may_ask_before_it_sends_apple_events() {
-        // Under the hardened runtime, the apple-events entitlement alone gets the events refused (-1743)
-        // without a prompt: macOS asks only when Info.plist says why.
+        // Hardened runtime rejects apple-events (-1743) without Info.plist usage description.
         let root = crate::root();
         let entitlements = std::fs::read_to_string(root.join("packaging/macos/entitlements.plist")).unwrap();
         if !entitlements.contains("<key>com.apple.security.automation.apple-events</key>") {

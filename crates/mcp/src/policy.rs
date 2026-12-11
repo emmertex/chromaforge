@@ -350,7 +350,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A policy as `<PREFIX>_MCP_SAFE=1` builds it.
     fn safe() -> Policy {
         let mut p = Policy { safe: true, ..Policy::default() };
         p.deny.extend(SAFE_DENY.iter().map(|s| s.to_string()));
@@ -372,7 +371,6 @@ mod tests {
         root
     }
 
-    /// A policy read from `vars` instead of the process environment.
     fn from_vars(vars: &[(&str, &str)]) -> Policy {
         Policy::from_lookup(|k| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string()))
     }
@@ -412,7 +410,6 @@ mod tests {
         let p = from_vars(&[("MCP_DENY", " folder.*, photo.rate ,export,, clipboard ")]);
         assert_eq!(p.deny.iter().map(String::as_str).collect::<Vec<_>>(), ["folder.*", "photo.rate"]);
         assert_eq!(p.deny_tools.iter().map(String::as_str).collect::<Vec<_>>(), ["clipboard", "export"]);
-        // safe and deny add up
         let p = from_vars(&[("MCP_SAFE", "1"), ("MCP_DENY", "photo.rate")]);
         assert!(p.deny.contains("photo.rate") && p.deny.contains("app.quit"));
     }
@@ -479,10 +476,8 @@ mod tests {
         assert!(call(&p, "cmd_catalog_query", json!({})).is_err());
         assert!(call(&p, "run_command", json!({"command": "catalog.query"})).is_err());
         assert!(call(&p, "get_develop", json!({})).is_ok(), "other helpers stay usable");
-        // and it is not offered either
         let listed = p.filter_tools(vec![json!({"name": "query_photos"}), json!({"name": "get_develop"})]);
         assert_eq!(listed, vec![json!({"name": "get_develop"})]);
-        // every helper maps to the ids it dispatches
         for (tool, id) in [
             ("select_photos", "library.select"),
             ("set_develop", "library.select"),
@@ -521,7 +516,6 @@ mod tests {
         assert_eq!(out["preset"], "x");
         assert_eq!(call(&p, "cmd_app_export", json!({"preset": "x"})).unwrap()["addToPhotos"], false);
         assert_eq!(call(&p, "command_run", json!({"id": "app.export", "params": {"preset": "x"}})).unwrap()["params"]["addToPhotos"], false);
-        // no params at all
         assert_eq!(call(&p, "run_command", json!({"command": "app.export"})).unwrap()["params"]["addToPhotos"], false);
         let batch =
             call(&p, "command_batch", json!({"steps": [{"id": "photo.rate", "params": {}}, {"id": "app.export", "params": {"preset": "x"}}]}))
@@ -530,7 +524,6 @@ mod tests {
         assert!(batch["steps"][0]["params"].get("addToPhotos").is_none(), "other steps are left alone");
         // an explicit request is refused rather than quietly turned off
         assert!(call(&p, "export", json!({"addToPhotos": true})).is_err());
-        // not in safe mode: arguments are untouched
         let open = Policy { deny: ["folder.move".to_string()].into_iter().collect(), ..Policy::default() };
         assert!(call(&open, "export", json!({"preset": "x"})).unwrap().get("addToPhotos").is_none());
     }
@@ -584,7 +577,6 @@ mod tests {
         let out = call(&p, "export", json!({"dir": dir, "preset": "web"})).unwrap();
         assert_eq!(out["destinationMode"], "specificFolder");
         assert_eq!(out["subfolder"], "");
-        // what the call sets itself is kept (and checked)
         let out = call(&p, "export", json!({"dir": dir, "preset": "web", "subfolder": "trip"})).unwrap();
         assert_eq!(out["subfolder"], "trip");
         assert!(call(&p, "export", json!({"dir": dir, "preset": "web", "destinationMode": "sameAsOriginal"})).is_err());

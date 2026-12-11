@@ -2,11 +2,7 @@
 
 use crate::error::{PsdError, Result};
 
-/// A name as UTF-16 code units, capped at `max` **without ever splitting a surrogate pair**.
-/// `encode_utf16().take(max)` would cut between the high and low half of a pair above U+FFFF and
-/// write ill-formed UTF-16 to disk, so whole scalar values are added until one would not fit.
-/// Both the `.aco` and `.ase` writers share this; keeping it in one place is deliberate, so the
-/// surrogate fix cannot drift between the two formats.
+/// UTF-16 code units capped at `max` without splitting a surrogate pair (shared by `.aco`/`.ase` writers).
 pub(crate) fn utf16_units(name: &str, max: usize) -> Vec<u16> {
     let mut units = Vec::new();
     for c in name.chars() {
@@ -19,9 +15,7 @@ pub(crate) fn utf16_units(name: &str, max: usize) -> Vec<u16> {
     units
 }
 
-/// A cursor over a byte slice. Every read is bounds checked. Integers are big-endian (the PSD
-/// byte order) unless the reader was made with [`Reader::new_little`], which only the TIFF
-/// byte-order transcoder uses ([`crate::tiff`]).
+/// Bounds-checked cursor; big-endian by default, little-endian via [`Reader::new_little`] ([`crate::tiff`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
@@ -34,7 +28,6 @@ impl<'a> Reader<'a> {
         Reader { data, pos: 0, little: false }
     }
 
-    /// A reader of little-endian integers (Photoshop data inside an Intel-order TIFF).
     pub(crate) fn new_little(data: &'a [u8]) -> Self {
         Reader { data, pos: 0, little: true }
     }
@@ -51,7 +44,6 @@ impl<'a> Reader<'a> {
         self.remaining() == 0
     }
 
-    /// Bytes from the current position without consuming.
     pub(crate) fn peek_rest(&self) -> &'a [u8] {
         &self.data[self.pos..]
     }
@@ -65,7 +57,6 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    /// Reads `n` bytes where `n` comes from a (possibly 64-bit) length field.
     pub(crate) fn bytes_u64(&mut self, n: u64) -> Result<&'a [u8]> {
         let n = usize::try_from(n).map_err(|_| PsdError::LimitExceeded("length exceeds address space"))?;
         self.bytes(n)

@@ -257,6 +257,9 @@ pub struct Headless {
     /// The limit egui was last told. Like a native host (egui-winit) it is reported once, not in
     /// every frame's input: code that reads the raw input sees `None` from then on (issue #652).
     reported_texture_side: Option<usize>,
+    /// Focus last reported to egui ([`Self::window_focused`]); changes are announced via `Event::WindowFocused`, as a
+    /// real host does.
+    reported_focus: bool,
     /// Logical size (points) and scale.
     pub size: egui::Vec2,
     pub pixels_per_point: f32,
@@ -336,6 +339,7 @@ impl Headless {
             view: HeadlessView::new(),
             max_texture_side: 16384,
             reported_texture_side: None,
+            reported_focus: true,
             size,
             pixels_per_point,
             time: 0.0,
@@ -383,6 +387,10 @@ impl Headless {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         raw.focused = self.window_focused;
+        if self.reported_focus != self.window_focused {
+            self.reported_focus = self.window_focused;
+            raw.events.insert(0, egui::Event::WindowFocused(self.window_focused));
+        }
         {
             let info = raw.viewports.entry(ViewportId::ROOT).or_default();
             info.maximized = Some(self.window_maximized);
@@ -485,6 +493,19 @@ impl Headless {
             self.step();
         }
         self.settle(Duration::from_secs(5));
+        true
+    }
+
+    /// Presses (`pressed`) or releases the primary button over widget `id` as the user would (see
+    /// [`Self::click_as_user`]) and runs frames until taken, without settling: press and release apart, timed by the
+    /// test. False when the widget isn't on screen.
+    pub fn press_as_user(&mut self, id: &str, pressed: bool) -> bool {
+        let Some(at) = self.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.center()) else { return false };
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        self.app.user_events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers });
+        while !self.app.user_events.is_empty() {
+            self.step();
+        }
         true
     }
 
@@ -4823,6 +4844,18 @@ mod tests {
                 assert!(has(&h, id), "{id} on screen for {status}");
             }
         }
+    }
+
+    /// The sync engine gets a repainting waker: an exchange thread queuing a job (waker called from another thread)
+    /// requests a frame, so the next pump ticks at once.
+    #[test]
+    fn a_job_queued_by_an_exchange_thread_asks_for_a_frame() {
+        let mut h = demo([1300.0, 900.0]);
+        h.settle(SETTLE);
+        let waker = h.app.session.device_sync.waker().expect("pump registers the waker");
+        let ctx = h.view.ctx.clone();
+        std::thread::spawn(move || waker()).join().unwrap();
+        assert!(ctx.has_requested_repaint(), "the waker asked for a frame from another thread");
     }
 
     /// The question about a new collection appears only while one waits for an answer, and the

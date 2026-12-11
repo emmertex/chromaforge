@@ -1,8 +1,3 @@
-//! The device-sync pill on grid cells and collection rows: two letters (where the original lives,
-//! how much of it is here) and an arrow for which way changes still travel (`↑` this device is
-//! ahead, `↓` another one is). No colour carries meaning; while the pill is syncing its arrow
-//! pulses. The words are in the tooltip ([`tooltip`]).
-
 use egui::{Color32, Pos2, Rect, Sense, pos2, vec2};
 use lcc_sync::pill::{Depth, Location, Pill, Status};
 
@@ -10,7 +5,6 @@ use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// What the pill says, in words (one line per letter and one for the arrow).
 pub fn tooltip(p: &Pill) -> String {
     let location = match p.location {
         Location::Local => tr("L: the original is on this device"),
@@ -36,19 +30,16 @@ pub fn tooltip(p: &Pill) -> String {
     out
 }
 
-/// The arrow's opacity at time `now`: steady, or pulsing while syncing.
 fn arrow_alpha(p: &Pill, now: f64) -> f32 {
     if p.syncing { 0.35 + 0.65 * (0.5 + 0.5 * (now * 4.0).sin() as f32) } else { 1.0 }
 }
 
-/// The pill's size for `p` (so a caller can place it before painting).
 pub fn size(ui: &egui::Ui, p: &Pill) -> egui::Vec2 {
     let t = Tokens::get(ui.ctx());
     let g = ui.painter().layout_no_wrap(p.text(), t.semibold(9.0), Color32::WHITE);
     vec2(g.size().x + 10.0, 14.0)
 }
 
-/// Paints `p` with its top left at `at`, addressable as `{key}`, with its tooltip on hover.
 pub fn paint(ui: &egui::Ui, at: Pos2, p: &Pill, key: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);

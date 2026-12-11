@@ -81,7 +81,6 @@ impl PatchCache {
         read
     }
 
-    /// Forget `path` (it was just written).
     pub fn forget(&self, path: &Path) {
         self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(path);
     }
@@ -179,6 +178,7 @@ pub struct Resume {
     pub stroke: u64,
     pub provider: String,
     pub prompt: String,
+    pub intent: lcc_genfill::cloud::Intent,
     pub variations: u32,
     pub id: String,
     pub accepted: Arc<lcc_genfill::cloud::Accepted>,
@@ -290,7 +290,6 @@ impl GenfillState {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Planning the crop
 
 /// The hole of a spot in source pixels and how it is sent.
@@ -667,6 +666,8 @@ pub struct Work {
     pub source: crate::media::SourceRef,
     pub header: lcc_pipeline::SourceInfo,
     pub prompt: String,
+    /// What the tool asked for (never inferred from the prompt text).
+    pub intent: lcc_genfill::cloud::Intent,
     pub variations: u32,
     pub dir: PathBuf,
     pub id: String,
@@ -699,7 +700,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     let info = source.info_or(w.header.clone());
     let lim = Limits::for_provider(w.provider);
     let p = plan(&w.spot, &w.settings, info.lens.as_ref(), src.width, src.height, lim)?;
-    let remove = w.prompt.trim().is_empty();
+    let remove = w.intent == lcc_genfill::cloud::Intent::Erase;
     let n = w.variations.clamp(1, MAX_VARIATIONS);
     let total = p.requests(w.provider, n, remove);
     if total > MAX_REQUESTS {
@@ -722,6 +723,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
         rgb: neutral.encode(&crop),
         mask: tile_mask(&p, &field, t),
         prompt: w.prompt.clone(),
+        intent: w.intent,
         variations: n,
         seed,
     };
@@ -773,10 +775,27 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     Ok(Generated { fill, warnings })
 }
 
+/// Generative fill's settings files: keys and accepted terms.
+const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
+
+/// Copy each [`GENFILL_FILES`] entry `current` lacks from the first legacy folder having it (errors: set up again).
+pub fn migrate_genfill_files(current: &Path, legacy: &[PathBuf]) {
+    for name in GENFILL_FILES {
+        let _ = lcc_brand::migrate_file_from(current, legacy, name);
+    }
+}
+
 impl crate::Session {
     /// Keep API keys and consent in the app's settings folder ([`crate::config::config_dir`]).
     pub fn with_default_genfill(mut self) -> Self {
         let dir = crate::config::config_dir();
+        // keys/consent from a previous name come along (never overwriting), else the service shows as not set up;
+        // only in the user's own settings folder (not an override or portable one).
+        if let (Some(d), Some(own)) = (&dir, lcc_brand::settings_dir())
+            && *d == own
+        {
+            migrate_genfill_files(d, &lcc_brand::legacy_settings_dirs());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(dir.as_ref().map(|d| d.join("genfill-keys.json")));
@@ -879,9 +898,14 @@ impl crate::Session {
         index: usize,
         provider: lcc_genfill::cloud::Provider,
         prompt: &str,
+        fill: bool,
         variations: u32,
     ) -> Result<Option<Generated>, String> {
         use crate::activity::Cancel;
+        let intent = lcc_genfill::cloud::Intent::of(fill, prompt);
+        if intent == lcc_genfill::cloud::Intent::Fill && prompt.trim().is_empty() {
+            return Err("Generative Fill needs a prompt: write what to add inside the selection".into());
+        }
         let pid = provider.info().id;
         if self.genfill.running() {
             return Err("a generative fill is already running; wait for it or cancel it".into());
@@ -909,7 +933,14 @@ impl crate::Session {
             .genfill
             .resume
             .clone()
-            .filter(|r| r.photo == id && r.stroke == spot.stroke_key() && r.provider == pid && r.prompt == prompt.trim() && r.variations == n)
+            .filter(|r| {
+                r.photo == id
+                    && r.stroke == spot.stroke_key()
+                    && r.provider == pid
+                    && r.prompt == prompt.trim()
+                    && r.intent == intent
+                    && r.variations == n
+            })
             .filter(|r| r.at.elapsed() < RESUME_FOR);
         let (gen_id, accepted) = match &resume {
             Some(r) => (r.id.clone(), r.accepted.clone()),
@@ -927,6 +958,7 @@ impl crate::Session {
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
             header: crate::media::source_info(&p),
             prompt: prompt.trim().to_string(),
+            intent,
             variations: n,
             dir: self.genfill_dir(id),
             id: gen_id.clone(),
@@ -947,6 +979,7 @@ impl crate::Session {
                 stroke: spot.stroke_key(),
                 provider: pid.to_string(),
                 prompt: prompt.trim().to_string(),
+                intent,
                 variations: n,
                 id: gen_id,
                 accepted,
@@ -1339,5 +1372,31 @@ mod tests {
     fn ids_are_hex_and_differ() {
         let (a, b) = (new_id(1), new_id(1));
         assert!(GenFill::valid_id(&a) && GenFill::valid_id(&b) && a != b);
+    }
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_consent_set_up_under_the_old_name_come_along_without_overwriting() {
+        let root = std::env::temp_dir().join(format!("lcc-genfill-migrate-{}", std::process::id()));
+        let (old, new) = (root.join("Old"), root.join("New"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("genfill-keys.json"), br#"{"openai":"old-key-123456"}"#).unwrap();
+        std::fs::write(old.join("genfill-consent.json"), br#"{"accepted":{"openai":"2026-10-15"}}"#).unwrap();
+        // existing keys in the new folder are kept
+        std::fs::write(new.join("genfill-keys.json"), br#"{"openai":"new-key-654321"}"#).unwrap();
+        migrate_genfill_files(&new, std::slice::from_ref(&old));
+        assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("new-key"));
+        assert!(std::fs::read_to_string(new.join("genfill-consent.json")).unwrap().contains("2026-10-15"));
+        // no keys yet: copied; old ones stay
+        std::fs::remove_file(new.join("genfill-keys.json")).unwrap();
+        migrate_genfill_files(&new, std::slice::from_ref(&old));
+        assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("old-key"));
+        assert!(old.join("genfill-keys.json").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

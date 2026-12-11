@@ -1,6 +1,4 @@
-//! Running a filter over an interleaved RGB `f32` buffer, band by band.
-//! Ported from the PhotoCraft plug-in host (`crates/plugins/src/apply.rs`), adapted from tiled
-//! surfaces to a plain buffer.
+//! Band-by-band filter execution over interleaved RGB `f32` buffers.
 
 use std::sync::atomic::AtomicBool;
 
@@ -10,59 +8,41 @@ use serde_json::{Value, json};
 use crate::runtime::{Deadline, Filter};
 use crate::{Error, Result};
 
-/// RGB has three channels; the buffer has no alpha.
 const CH: usize = 3;
-/// `pc_filter`'s `format` for 32-bit float RGB without alpha: depth 32, colour mode 3 (RGB).
+/// `pc_filter` format: depth 32, colour mode 3 (RGB).
 const FORMAT_RGB32: u32 = 32 | (3 << 16);
-/// Most measurements one `pc_merge` call takes (a roll is 36 frames; a bulk roll a few hundred).
 pub const MAX_MERGE: usize = 1024;
-/// Largest list of measurements handed to `pc_merge`.
 pub const MAX_MERGE_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Source file decode provenance passed to pixel filters inside `_image.source`.
+/// Source decode provenance (`_image.source`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageSource {
-    /// Where the source's colour interpretation came from (`"untagged"`, `"container"`,
-    /// `"iccMatrixTrc"`, `"iccCms"`, `"iccUnsupported"`, `"naive"`, `"raw"`, `"demo"`).
     pub origin: String,
-    /// Bits per sample in the source file (`8`, `12`, `14`, `16`, `32`).
     #[serde(rename = "bitsPerSample")]
     pub bits_per_sample: u8,
-    /// Whether the source file stored floating-point samples.
     #[serde(default, skip_serializing_if = "is_false")]
     pub float: bool,
 }
 
-/// Where the buffer sits in the full image, so position-dependent filters (gradients, noise
-/// seeded by position) line up across tiles and bands, along with draft and source provenance.
+/// Buffer placement in the full image, plus draft and source provenance.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameInfo {
-    /// Left edge of the buffer in the full image, in pixels.
     pub x: u32,
-    /// Top edge of the buffer in the full image, in pixels.
     pub y: u32,
-    /// Width of the full image, in pixels.
     pub full_w: u32,
-    /// Height of the full image, in pixels.
     pub full_h: u32,
-    /// Whether this invocation is an interactive draft preview.
     pub draft: bool,
-    /// Downscale factor applied to the frame when `draft` is `true` (`<= 1.0`).
     pub draft_scale: Option<f32>,
-    /// Unscaled canvas width before draft downsampling.
     pub native_canvas_w: Option<u32>,
-    /// Unscaled canvas height before draft downsampling.
     pub native_canvas_h: Option<u32>,
-    /// Source file decode provenance, when known.
     pub source: Option<ImageSource>,
 }
 
 impl FrameInfo {
-    /// The buffer is the whole image.
     pub fn whole(width: u32, height: u32) -> Self {
         Self {
             x: 0,
@@ -78,7 +58,7 @@ impl FrameInfo {
     }
 }
 
-/// Builds the `_image` metadata object passed to `pc_filter` and `pc_analyze`.
+/// The `_image` metadata object passed to `pc_filter` and `pc_analyze`.
 #[allow(clippy::too_many_arguments)]
 fn build_image_meta(
     x: i64,
@@ -149,14 +129,14 @@ fn read_padded(img: &[f32], w: usize, h: usize, b: Band, ov: usize) -> Vec<f32> 
     out
 }
 
-/// Splits `w × h` into bands whose padded input fits in `budget_px` pixels: full-width rows, or
-/// with `tiles` (and an overlap) near-square tiles, evened out so no tile is a sliver.
+/// Splits `w × h` into bands whose padded input fits `budget_px` pixels: full-width rows, or with
+/// `tiles` (and an overlap) near-square tiles, evened out so none is a sliver.
 fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, tiles: bool) -> Result<Vec<Band>> {
     let too_big = || Error::Limit("memory budget (a band does not fit in the filter's memory)".into());
     let tall = 1 + 2 * ov;
     let mut bw = if (w + 2 * ov).saturating_mul(tall) <= budget_px { w } else { (budget_px / tall).saturating_sub(2 * ov).clamp(1, w) };
     if tiles && ov > 0 {
-        // the widest square tile that fits, then the fewest columns of it, shared out evenly
+        // widest square tile that fits, then the fewest columns, shared evenly
         let side = budget_px.isqrt().saturating_sub(2 * ov).max(1);
         let cols = w.div_ceil(side.min(w));
         bw = bw.min(w.div_ceil(cols));
@@ -178,21 +158,18 @@ fn plan_bands(w: usize, h: usize, ov: usize, budget_px: usize, tiles: bool) -> R
 }
 
 impl Filter {
-    /// Runs the filter on `img`, interleaved linear RGB `f32` (3 channels, no alpha,
-    /// `width × height` pixels), in place. `params` are validated against the manifest
-    /// ([`crate::Manifest::resolve_params`]); `frame` places the buffer in the full image.
+    /// Runs the filter in place on `img`, interleaved linear RGB `f32` (`width × height`, 3 channels).
+    /// `params` are resolved against the manifest; `frame` places the buffer in the full image.
     ///
     /// The buffer is cut into bands of about [`crate::Limits::band_bytes`], each padded by the
-    /// manifest's `overlap` (edge pixels repeated at the buffer's border) and run in a fresh
-    /// instance: in parallel on native builds, one after another on wasm32. Non-finite output
-    /// samples keep their original value. Setting `cancel` stops the run with
-    /// [`Error::Cancelled`]; on any error `img` is left unchanged.
+    /// manifest's `overlap` (edge pixels repeated) and run in a fresh instance, in parallel on native
+    /// and serially on wasm32. Non-finite output samples keep their original value; `cancel` stops the
+    /// run with [`Error::Cancelled`], and on any error `img` is left unchanged.
     pub fn apply_rgb(&self, img: &mut [f32], width: u32, height: u32, frame: FrameInfo, params: &Value, cancel: &AtomicBool) -> Result<()> {
         self.apply_rgb_until(img, width, height, frame, params, &[cancel])
     }
 
-    /// [`Self::apply_rgb`], stopped with [`Error::Cancelled`] when any of `cancel` is set (a render
-    /// no longer wanted, a run another one takes over).
+    /// [`Self::apply_rgb`], stopped with [`Error::Cancelled`] when any of `cancel` is set.
     pub fn apply_rgb_until(&self, img: &mut [f32], width: u32, height: u32, frame: FrameInfo, params: &Value, cancel: &[&AtomicBool]) -> Result<()> {
         let resolved = self.host_params(params)?;
         let (w, h) = (width as usize, height as usize);
@@ -204,7 +181,7 @@ impl Filter {
             return Ok(());
         }
         let ov = self.manifest().overlap as usize;
-        // Half the filter's memory cap is for the band (the module needs room of its own).
+        // Half the memory cap is for the band (the module needs room of its own).
         let room = self.limits().max_memory_bytes / 2;
         let budget_px = self.limits().band_bytes.min(room) / (CH * 4);
         let tiles = self.manifest().bands == crate::Bands::Tiles;
@@ -243,9 +220,8 @@ impl Filter {
         Ok(())
     }
 
-    /// `params` resolved against the manifest, plus the host's own keys the manifest can't
-    /// declare: `encoding` (`"linear"` / `"srgb"`, how the samples are encoded) and keys starting
-    /// with `_` (e.g. `_analysis`; `_image` is set per band).
+    /// `params` resolved against the manifest, plus the host's own keys: `encoding` (`"linear"` /
+    /// `"srgb"`) and keys starting with `_` (e.g. `_analysis`; `_image` is set per band).
     fn host_params(&self, params: &Value) -> Result<serde_json::Map<String, Value>> {
         let mut resolved = self.manifest().resolve_params(params)?;
         if let Value::Object(given) = params {
@@ -258,16 +234,14 @@ impl Filter {
         Ok(resolved)
     }
 
-    /// Runs the module's optional `pc_analyze` export once on the whole `img` (interleaved RGB
-    /// `f32`, typically a downsampled frame) with `params` as [`Self::apply_rgb`] passes them, and
-    /// returns its JSON object (`None`: nothing measured). An error when the module has no
-    /// `pc_analyze` ([`Self::has_analyze`]). Budgeted like a filter run.
+    /// Runs the module's optional `pc_analyze` once on the whole `img` (`f32` RGB, typically a
+    /// downsampled frame) with `params` as [`Self::apply_rgb`] passes them; `None` when nothing is
+    /// measured. An error when the module has no `pc_analyze` ([`Self::has_analyze`]).
     pub fn analyze_rgb(&self, img: &[f32], width: u32, height: u32, params: &Value, cancel: &AtomicBool) -> Result<Option<Value>> {
         self.analyze_rgb_with_source(img, width, height, None, params, cancel)
     }
 
-    /// Runs the module's optional `pc_analyze` export like [`Self::analyze_rgb`], including
-    /// `_image.source` when `source` is `Some`.
+    /// [`Self::analyze_rgb`], with `_image.source` when `source` is `Some`.
     pub fn analyze_rgb_with_source(
         &self,
         img: &[f32],
@@ -295,10 +269,10 @@ impl Filter {
         run.map_err(|_| Error::Trap("the runtime panicked".into()))?
     }
 
-    /// Runs the module's optional `pc_merge` export on `analyses` (what its `pc_analyze` measured
-    /// on several photos: a roll of film, say) with `params` as [`Self::apply_rgb`] passes them,
-    /// and returns the one measurement it makes of them (`None`: nothing). An error when the module
-    /// has no `pc_merge` ([`Self::has_merge`]) or the list is empty or longer than [`MAX_MERGE`].
+    /// Runs the module's optional `pc_merge` on `analyses` (what its `pc_analyze` measured on several
+    /// photos, e.g. a roll of film) and returns the one measurement it makes (`None`: nothing). An
+    /// error when the module has no `pc_merge` ([`Self::has_merge`]), or the list is empty or longer
+    /// than [`MAX_MERGE`].
     pub fn merge_analyses(&self, analyses: &[Value], params: &Value, cancel: &AtomicBool) -> Result<Option<Value>> {
         if analyses.is_empty() || analyses.len() > MAX_MERGE {
             return Err(Error::Params(format!("`pc_merge` takes 1..={MAX_MERGE} measurements, not {}", analyses.len())));
@@ -397,7 +371,7 @@ mod tests {
         assert!(tiles * 10 < rows * 9, "tiles {tiles} vs rows {rows}");
         let shape = plan_bands(w, h, ov, budget, true).unwrap();
         assert!(shape.iter().all(|b| (b.x1 - b.x0).abs_diff(b.y1 - b.y0) * 4 < b.x1 - b.x0), "near-square tiles");
-        // without an overlap there's nothing to save: rows as before
+        // without an overlap there is nothing to save: rows as before
         let flat = |tiles| plan_bands(w, h, 0, budget, tiles).unwrap().iter().map(|b| (b.x0, b.y0, b.x1, b.y1)).collect::<Vec<_>>();
         assert_eq!(flat(true), flat(false));
     }

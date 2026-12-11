@@ -1849,7 +1849,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::ChartProfile { opts } => crate::chart_profile::body(app, ui, opts),
                 Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
                 Dialog::AiModels { error } => crate::panels::ai_models::body(app, ui, error),
-                Dialog::GenfillConsent { provider, index, prompt, variations } => crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *variations),
+                Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
+                    crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *fill, *variations)
+                }
                 Dialog::KeywordTag {
                     editing,
                     name,
@@ -2393,7 +2395,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
                     Dialog::SamModel { error, .. } if error.is_some() || sam_failed => "Try Again",
                     Dialog::SamModel { .. } => "Download",
-                    Dialog::GenfillConsent { .. } => "Generate",
+                    Dialog::GenfillConsent { fill: true, .. } => "Generate",
+                    Dialog::GenfillConsent { .. } => "Remove",
                     Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
@@ -3192,9 +3195,9 @@ pub(crate) fn album_entries(cat: &lcc_catalog::Catalog, editing: Option<u64>) ->
 
 pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
-        Dialog::GenfillConsent { provider, index, prompt, variations } => {
+        Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
             app.run("genfill.consent", json!({"provider": provider, "accept": true}))?;
-            crate::panels::genfill::send(app, provider, *index, prompt, *variations)
+            crate::panels::genfill::send(app, provider, *index, prompt, *fill, *variations)
         }
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {

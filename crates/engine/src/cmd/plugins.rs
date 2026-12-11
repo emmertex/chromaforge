@@ -1,11 +1,5 @@
-//! Plug-in commands (P4.3): [`lcc_plugins::Manager`] behind engine commands,
-//! so the UI, CLI, control channel and MCP drive plug-ins the same way. See docs/plugins.md.
-//!
-//! The manager is process-wide (plug-ins are installed per user, not per catalog) and lives in
-//! `<PREFIX>_PLUGINS` or `<settings>/plugins`; unit tests keep it in memory.
-//!
-//! A plug-in reaches the catalog only through [`SessionHost`]: read-only queries, and
-//! `photo.setMeta` for standard fields, each behind its permission (checked by `lcc-plugins`).
+//! Plug-in commands (P4.3): [`lcc_plugins::Manager`] behind engine commands (docs/plugins.md).
+//! Process-wide manager in `<PREFIX>_PLUGINS` or `<settings>/plugins`; [`SessionHost`] gates catalog access.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -13,8 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use lcc_plugins::{Begun, HostApi, Manager, Permissions};
 use serde_json::{Value, json};
 
-/// The host of a link in a plug-in's or filter's About (`plugin.list` → `about`), lower-cased, as
-/// the Plug-in Manager names the link; `None` for a link the host doesn't show.
+/// Lower-cased host of a plug-in's About link, or `None` if hidden.
 pub use lcc_plugins::about::link_host;
 /// A trusted server certificate's `"<host> <fingerprint>"`, checked: the Plug-in Manager names one with it.
 pub use lcc_plugins::cert_value;
@@ -26,9 +19,7 @@ use crate::{Result, Session};
 
 static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
 
-/// Under test, held while a test installs plug-ins or imports with them active, so a hook one
-/// test installs never answers another test's `library.import` (the manager is process-wide, as
-/// in the app, where plug-ins are shared by every open library).
+/// Held in tests while installing/importing with plug-ins active (process-wide manager).
 #[cfg(test)]
 pub(crate) static TEST_PLUGINS: Mutex<()> = Mutex::new(());
 
@@ -37,8 +28,7 @@ pub fn plugins_dir() -> Option<PathBuf> {
     lcc_brand::env_os("PLUGINS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("plugins")))
 }
 
-/// The process-wide manager, opened on first use. A folder that can't be opened leaves an
-/// in-memory manager with the reason in its `failed` list.
+/// Process-wide manager; open failure leaves an in-memory manager with `failed` populated.
 pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager_slot();
     if g.is_none() {
@@ -63,9 +53,7 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     g
 }
 
-/// Keeps plug-ins in memory for the rest of the process instead of the settings folder's
-/// `plugins` (unless the manager already opened). For tests of other crates, so installing a test
-/// plug-in never touches the real user's settings.
+/// Forces in-memory plug-in manager for tests (if not yet opened).
 pub fn use_in_memory_manager() {
     manager_slot().get_or_insert_with(Manager::in_memory);
 }
@@ -74,8 +62,7 @@ fn manager_slot() -> MutexGuard<'static, Option<Manager>> {
     MANAGER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The manager pointed at `library` (a session's [`Session::plugin_library`]): plug-ins' data is
-/// kept per library, and sessions with different libraries share the process-wide manager.
+/// Process-wide manager pointed at `library` (plug-in data is per-library).
 pub(super) fn manager_for(library: &str) -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager();
     if let Some(m) = g.as_mut()
@@ -92,17 +79,14 @@ fn with_manager<R>(f: impl FnOnce(&mut Manager) -> Result<R>) -> Result<R> {
     f(m)
 }
 
-/// [`with_manager`] with the manager pointed at `library` (see [`manager_for`]).
 fn with_library<R>(library: &str, f: impl FnOnce(&mut Manager) -> Result<R>) -> Result<R> {
     let mut g = manager_for(library);
     let m = g.get_or_insert_with(Manager::in_memory);
     f(m)
 }
 
-/// The catalog as plug-ins see it.
 pub struct SessionHost<'a>(pub &'a mut Session);
 
-/// Standard fields a plug-in may write with `metadataWrite`.
 const STANDARD_FIELDS: &[&str] = &[
     "title",
     "caption",
@@ -294,8 +278,7 @@ fn grant_param(p: &Value, cmd: &str) -> Result<Option<Permissions>> {
     }
 }
 
-/// A plug-in's `updates` object for `plugin.list` and the update commands: [`updates_info`'s](lcc_plugins::Installed::updates_info)
-/// with `checkedAgo`, the seconds since its last check (negative if the clock went back).
+/// Plug-in `updates` JSON with `checkedAgo` seconds (negative if clock went back).
 fn updates_json(p: &lcc_plugins::Installed, features: &[String]) -> Value {
     let mut v = p.updates_info(features);
     if let Some(at) = v["checkedAt"].as_i64() {
@@ -360,29 +343,22 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     install_as(s, p, false)
 }
 
-/// Installs a plug-in from the Plug-in Manager's install dialog (`{path, allowDowngrade?,
-/// acceptSigner?, acceptUnsigned?}`, as `plugin.install`; the dialog's Install Anyway is the yes): an update keeps the programs the user allowed even when its code differs,
-/// which a command's install drops. The UI's install button only; never registered as a command.
+/// UI-only install (not a command): preserves user-allowed programs across updates.
 pub fn install_by_user(s: &mut Session, p: &Value) -> Result<Value> {
     install_as(s, p, true)
 }
 
-/// A permission a plug-in command the user started needs and the user was never asked about
-/// ([`Session::plugin_asks`]): the UI asks, Allow ([`allow_by_user`]) runs `rerun` again, Deny
-/// ([`deny_by_user`]) remembers the answer.
+/// Pending permission prompt (`Session::plugin_asks`): Allow reruns `rerun`, Deny remembers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginAsk {
     pub plugin: String,
     pub plugin_name: String,
     pub request: lcc_plugins::Request,
-    /// The `plugin.run` params to run again once allowed.
     pub rerun: Value,
-    /// Asked by the command's prepare step (`plugin.prepare`): once allowed, the command starts
-    /// again as from its menu item (its dialog may open) instead of running with `rerun`.
+    /// If true, restart from menu item (`plugin.prepare`) instead of `rerun` once allowed.
     pub prepare: bool,
 }
 
-/// `{id, group, value?}` → the request it names.
 fn request_param(p: &Value, cmd: &str) -> Result<lcc_plugins::Request> {
     let group = str_param(p, "group").ok_or_else(|| bad(cmd, "missing `group`"))?;
     let group = lcc_plugins::Group::parse(group).ok_or_else(|| {
@@ -397,8 +373,7 @@ fn request_param(p: &Value, cmd: &str) -> Result<lcc_plugins::Request> {
     }
 }
 
-/// The user allowed a request of a plug-in (`{id, group, value?}`): when the plug-in asked, or on
-/// its Permissions tab. The UI's Allow buttons only (and tests); never registered as a command.
+/// UI-only (and tests): allow a plug-in permission request.
 pub fn allow_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.allow";
     let id = id_param(p, C)?;
@@ -406,9 +381,6 @@ pub fn allow_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     with_manager(|m| m.allow_by_user(id, &r).map(|g| json!({"id": id, "granted": g})).map_err(|e| plugin_err(C, e)))
 }
 
-/// The user said no to a request of a plug-in (`{id, group, value?}`) when it asked: remembered
-/// with today's date. The UI's Deny button and the Permissions tab's Forbidden only (and tests); never
-/// registered as a command.
 pub fn deny_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.deny";
     let id = id_param(p, C)?;
@@ -424,9 +396,7 @@ fn revoke(_: &mut Session, p: &Value) -> Result<Value> {
     with_manager(|m| m.revoke(id, &r).map(|g| json!({"id": id, "granted": g})).map_err(|e| plugin_err(C, e)))
 }
 
-/// Sets a plug-in's whole grant at once (`{id, grant}`, as `plugin.grant`, without its check that
-/// nothing is added). Tests only: never registered as a command, and the UI allows one request at
-/// a time ([`allow_by_user`]).
+/// Tests only: sets a plug-in's whole grant at once.
 #[cfg(test)]
 pub fn grant_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.grant";
@@ -435,12 +405,7 @@ pub fn grant_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     with_manager(|m| m.set_grant_by_user(id, grant).map(|g| json!({"id": id, "granted": g})).map_err(|e| plugin_err(C, e)))
 }
 
-/// Where a plug-in's declared program (a `programs` entry, as `plugin.list` gives it) is
-/// installed, as the session's desktop finds it: `[{bundleId?, path, version?}]` (the Plugin
-/// Manager shows it next to the permission). An entry that isn't valid finds nothing.
-///
-/// It doesn't wait (the UI thread asks every frame): `None` while the first lookup runs in the
-/// background ([`crate::desktop::Desktop::find_program_soon`]).
+/// Non-blocking lookup of a plug-in's declared program; returns `None` while the first lookup runs in background.
 pub fn find_program(s: &Session, program: &Value) -> Option<Vec<Value>> {
     let Ok(decl) = serde_json::from_value::<lcc_plugins::ProgramDecl>(program.clone()) else { return Some(Vec::new()) };
     if decl.validate().is_err() {

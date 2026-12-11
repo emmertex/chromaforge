@@ -1,14 +1,9 @@
-//! Notifications: what Settings ▸ Notifications shows and changes. The overlay pill's settings live with the control
-//! surfaces (`control-surfaces.json`) and the messages' in `ui.json`; the page reads and writes both through
-//! [`NotificationSettings`], and scripts reach the messages' half through `messages.settings`.
-
 use lcc_surface::settings::OsdSettings;
 use serde_json::{Value, json};
 
 use crate::LccApp;
 use crate::toast::{self, MessageSettings, Toast, ToastKind};
 
-/// Every notification setting: the pill's and the messages'.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationSettings {
     pub pill: OsdSettings,
@@ -16,18 +11,14 @@ pub struct NotificationSettings {
 }
 
 impl NotificationSettings {
-    /// The settings as they are now.
     pub fn read(app: &mut LccApp) -> Self {
         crate::surface::ensure_loaded(app);
         Self { pill: app.surface.settings().osd.clone(), messages: app.ui.settings.messages.clone() }
     }
 
-    /// Make `self` the settings: each half is saved where it lives, and only if it changed. A half-typed colour
-    /// stays in the field without being applied (the pill's, as its page always did; the messages' the same).
     pub fn write(self, app: &mut LccApp) {
         let mut pill = self.pill;
         if lcc_surface::settings::rgb(&pill.background).is_none() {
-            // keep the half-typed colour in the field without applying it
             app.surface.runtime.settings_mut().osd.background = pill.background;
         } else if app.surface.settings().osd != pill {
             pill = OsdSettings { background: lcc_surface::settings::hex_color(&pill.background, "#202020"), ..pill };
@@ -56,9 +47,6 @@ fn messages_json(m: &MessageSettings) -> Value {
     })
 }
 
-/// `messages.settings {size?, opacity?, displayMs?, position?, background?}`: how messages look and how long an
-/// Information message stays (the others stay a multiple of it); replies with all of them. The overlay pill's are
-/// `osd.settings`.
 pub fn messages_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let mut m = app.ui.settings.messages.clone();
     let number = |key: &str, what: &str| -> Result<Option<f64>, String> {
@@ -90,16 +78,10 @@ pub fn messages_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(messages_json(&m))
 }
 
-/// The kinds a test-fire shows, in the order Settings lists them.
 pub const TEST_KINDS: &[&str] = &["develop", "elsewhere", "information", "confirmation", "warning", "persistent"];
 
-/// The key the test of a persistent message uses; it is cleared before each fire so it shows again after a dismiss.
 const TEST_KEY: &str = "test-fire";
 
-/// `notifications.testFire {kind}`: shows a sample of `kind` (`develop` or `elsewhere` for the pill; `information`,
-/// `confirmation`, `warning` or `persistent` for a message) as it is configured, with its time in the text, through
-/// the calls real ones use. Replies `{kind, shown, seconds}`: `shown` is false when a setting hides it (the pill's
-/// mode or option). `none` does nothing: it is what the test message with a button runs.
 pub fn test_fire(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     use crate::i18n::{tr, tr_format};
     const KINDS: &str = "notifications.testFire: `kind` is develop, elsewhere, information, confirmation, warning or persistent";
@@ -110,7 +92,7 @@ pub fn test_fire(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     crate::surface::ensure_loaded(app);
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
     let info = app.ui.settings.messages.info_seconds();
-    // the time said in the text is the one the message gets, which depends on the text's length: say it twice
+
     let said = |kind: ToastKind, text: &dyn Fn(&str) -> String| {
         let first = text(&format!("{:.1}", toast::stay_seconds(kind, "", info)));
         let secs = toast::stay_seconds(kind, &first, info);

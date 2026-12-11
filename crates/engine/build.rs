@@ -1,22 +1,6 @@
-//! Optional build input: with `CRAFT_FONTS_DIR=<storytold/craft-fonts checkout>`, embed every font
-//! in its `fonts/manifest.txt` as `fonts::craft_fonts` (see src/fonts.rs). Unset, it is empty.
-//! Recipe from craft-fonts' docs/integration.md; craft-fonts is never a Cargo dependency, and this
-//! script only reads a local directory (no network).
-//!
-//! wasm32 embeds BIZ UDPGothic Regular (~4.5 MB), Noto Sans Thai (~214 KiB), Noto Sans Georgian
-//! and Noto Sans Hebrew Regular (~65 KiB, for Hebrew file and folder names), to keep the `.wasm`
-//! within the web size budget (Cloudflare serves at most 25 MiB per file); the export watermark
-//! falls back to it there. Native builds embed every font.
-//!
-//! `CRAFT_FONTS_EMBED=0` (native only) checks the manifest as usual but embeds nothing: the
-//! package puts the manifest and its fonts beside the program instead (the macOS app bundle's
-//! `Contents/Resources/fonts/`), where `fonts::craft_fonts` reads them at run time, so the app and
-//! the CLI inside it share one copy.
-//!
-//! `CRAFT_FONTS_LANGUAGE=<code>` (opt-in, never for releases) builds for one UI language: only the
-//! faces that language's UI needs are embedded (`src/ui_languages.rs`, none for Latin, Cyrillic and
-//! Greek languages), and the UI offers only that language and English. An unknown code, or the
-//! setting with `CRAFT_FONTS_REQUIRED` or `CRAFT_FONTS_EMBED=0`, fails the build.
+//! Embeds fonts from `CRAFT_FONTS_DIR` into `fonts::craft_fonts` (empty if unset; no network).
+//! `wasm32` embeds a minimal subset (25 MiB Cloudflare limit); native embeds all unless `CRAFT_FONTS_EMBED=0` (beside binary).
+//! `CRAFT_FONTS_LANGUAGE=<code>` embeds only one UI language's scripts (conflicts with `CRAFT_FONTS_REQUIRED` / `CRAFT_FONTS_EMBED=0`).
 #[path = "src/ui_languages.rs"]
 #[allow(dead_code)]
 mod ui_languages;
@@ -88,8 +72,6 @@ fn main() {
     if beside && std::env::var_os("CRAFT_FONTS_DIR").is_none() {
         println!("cargo::warning=CRAFT_FONTS_EMBED=0 without CRAFT_FONTS_DIR: the manifest was not checked");
     }
-    // Without them the app still runs and every language still selectable, so Chinese and Japanese
-    // just paint boxes — the one failure a user cannot diagnose from what they see.
     if embedded == 0 && !beside && needed.is_none() {
         println!(
             "cargo::warning=no craft-fonts embedded: Chinese and Japanese text will render as empty boxes. \
@@ -103,10 +85,7 @@ fn main() {
     }
 }
 
-/// Resolve a relative `CRAFT_FONTS_DIR` against both roots a caller might mean: a build script's
-/// cwd is the *package* root (`crates/engine`), while the `../craft-fonts` the README and
-/// craft-fonts' docs use is written relative to the *workspace* root and would otherwise resolve
-/// to `crates/craft-fonts`.
+/// Resolves relative `CRAFT_FONTS_DIR` against workspace root first, then package root.
 fn resolve(dir: PathBuf) -> PathBuf {
     if dir.is_absolute() {
         return dir;

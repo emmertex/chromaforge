@@ -1,9 +1,4 @@
-//! Numbers the coordinate formulas are generic over: `f64` (the reference evaluation) and [`Interval`]
-//! (bounds on the `f64` results over a whole range of inputs, e.g. a block of output pixels).
-//!
-//! Formulas written once over [`Real`] serve both. For `f64` every operator is the plain IEEE operation, so a
-//! generic formula evaluated with `f64` is bit-identical to the same formula written with `f64` directly, as long
-//! as it keeps the operation order (`a * k` instead of `k * a` is fine: IEEE `+` and `×` are commutative).
+//! Scalar abstraction over `f64` and [`Interval`] (interval arithmetic bounds `f64` evaluation).
 
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -48,17 +43,8 @@ impl Real for f64 {
     }
 }
 
-/// A closed interval `[lo, hi]` with outward rounding, or *undecided* (both NaN).
-///
-/// Invariant: if the `f64` operands of an operation lie in the operand intervals, the `f64` result (rounded to
-/// nearest) lies in the result interval. Each bound is computed in `f64` and then moved one ulp outward
-/// (`next_down` / `next_up`); since rounding to nearest is monotonic and errs by less than one ulp, the moved
-/// bound is on the far side of every rounded result. By induction a formula evaluated with intervals bounds the
-/// *`f64` evaluation* of the same formula (not only the exact real value) for every input in the input intervals.
-///
-/// A result that can't be bounded becomes undecided and stays so: division by an interval that contains zero,
-/// [`Real::clamp_tiny`] when some value could be clamped, and any infinite or NaN bound. Undecided intervals fail
-/// every comparison of their bounds, so callers must test the bounds with conditions that are false for NaN.
+/// Closed interval `[lo, hi]` with 1-ULP outward rounding (`next_down`/`next_up`), or undecided (NaN, NaN).
+/// Bounds the `f64` evaluation of any formula; div-by-zero, clamping across `tiny`, or non-finite -> undecided.
 #[derive(Clone, Copy, Debug)]
 pub struct Interval {
     lo: f64,

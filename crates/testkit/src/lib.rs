@@ -1,29 +1,8 @@
-//! Test tooling shared by the workspace's tests. A dev-dependency only: `cargo xtask layers`
-//! refuses it as a normal dependency. Std only, so every crate can use it at no build cost.
+//! Shared workspace test tooling (dev-dependency only, std-only).
 //!
-//! **Skips.** libtest has no "skipped" status and hides the output of passing tests, so a test that
-//! needs a GPU, a corpus file, the craft-fonts faces or a model, and returns early without them,
-//! passes silently: "all steps passed" could mean the GPU tests never ran. Such a test calls
-//! [`skip!`] before it returns:
-//!
-//! ```no_run
-//! # let gpu_available = false;
-//! if !gpu_available {
-//!     lcc_testkit::skip!(Gpu, "no GPU adapter");
-//!     return;
-//! }
-//! ```
-//!
-//! It prints the note to stderr as before and, when the [`skip_log_env`] variable names a file
-//! (`cargo xtask ci` sets it), appends one JSON line there:
-//! `{"need":"gpu","reason":"no GPU adapter","test":"equivalence::camera_tone","binary":"it","location":"crates/gpu/tests/it/equivalence.rs:22"}`.
-//! `cargo xtask ci` lists the skips by need and reason in its summary and in
-//! `target/ci/report.json`. A test that runs part of its checks (e.g. only the CPU half) records
-//! the part it could not run the same way.
-//!
-//! **Temporary folders.** A test that writes files takes a [`TempDir`]: a folder of its own in the
-//! system temp directory that is removed with everything in it when the test ends, passed or failed,
-//! so test runs don't pile folders up in Temp.
+//! - [`skip!`]: prints to stderr and appends a JSON line to `skip_log_env` (set by `cargo xtask ci`)
+//!   when a test cannot run (missing GPU, corpus, craft-fonts, or model).
+//! - [`TempDir`]: auto-cleaned per-test directory in `std::env::temp_dir()`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -31,21 +10,11 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-/// A test's own folder in the system temp directory, `<temp>/<name>-<process id>`: made empty when
-/// it is made (an earlier run's is removed first) and removed with everything in it when dropped,
-/// which a failed assert's unwinding does too. Derefs to the folder's [`Path`].
-///
-/// ```no_run
-/// let dir = lcc_testkit::TempDir::new("lcc-example-out");
-/// std::fs::write(dir.join("a.txt"), "x").unwrap();
-/// // the folder is gone once `dir` goes out of scope
-/// ```
+/// Auto-cleaned `<temp>/<name>-<pid>` directory (emptied on `new`, removed on `drop`).
 #[derive(Debug)]
 pub struct TempDir(std::path::PathBuf);
 
 impl TempDir {
-    /// The folder `<temp>/<name>-<process id>`, empty. A folder that can't be made shows in the
-    /// test's first use of it.
     pub fn new(name: &str) -> TempDir {
         let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -53,7 +22,6 @@ impl TempDir {
         TempDir(path)
     }
 
-    /// The folder.
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -84,16 +52,10 @@ impl Drop for TempDir {
     }
 }
 
-/// How many times [`remove_dir_retrying`] tries.
 pub const REMOVE_TRIES: u32 = 10;
-/// The pause between two of [`remove_dir_retrying`]'s tries.
 pub const REMOVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Remove `dir` and everything in it. When that fails while the folder is still there, try again
-/// up to [`REMOVE_TRIES`] times, [`REMOVE_PAUSE`] apart, then give up quietly. On Windows, a file
-/// that a background thread of the test's app still has open (a library a test opened, for
-/// example) can't be removed until that thread lets go, which is usually a moment after the app
-/// itself is dropped.
+/// Removes `dir`, retrying up to [`REMOVE_TRIES`] times (Windows background threads may still hold handles).
 pub fn remove_dir_retrying(dir: &Path) {
     for attempt in 1..=REMOVE_TRIES {
         if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
@@ -105,16 +67,11 @@ pub fn remove_dir_retrying(dir: &Path) {
     }
 }
 
-/// How long [`remove_dir_settled`] waits for a folder to stay gone.
 pub const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
-/// The longest [`remove_dir_settled`] keeps at it.
 pub const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remove `dir` (as [`remove_dir_retrying`]), then keep watching it: if something writes it again
-/// (a background job of an app the test has already dropped, such as a thumbnail render or a
-/// cache record for a library the test opened), remove it again. Returns once the folder has
-/// stayed away for [`SETTLE_QUIET`], or after [`SETTLE_MAX`] in all. For tests that open a library
-/// in a temporary folder; costs [`SETTLE_QUIET`], so plain folders use [`TempDir`]'s drop.
+/// Removes `dir` and keeps removing it if background threads recreate it, until quiet for
+/// [`SETTLE_QUIET`] or [`SETTLE_MAX`] elapses.
 pub fn remove_dir_settled(dir: &Path) {
     let start = std::time::Instant::now();
     let mut gone_since: Option<std::time::Instant> = None;

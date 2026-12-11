@@ -1,13 +1,10 @@
-//! Process versions: settings saved before they existed stay on V1, new settings get the latest,
-//! and numbers this build doesn't know load without harm.
+//! Process versions: pre-version settings load as V1, new settings take the latest, unknown numbers load safely.
 
 use serde_json::{Value, json};
 
 use crate::*;
 
-/// Complete settings as the app wrote them before process versions existed (main at 8f924a9:
-/// `serde_json::to_string` of a raw photo with tone, colour, curve, grading, effects and a radial
-/// mask), one top-level key per line. There is no `process` field.
+/// Complete pre-process-version settings (main at 8f924a9), one top-level key per line; no `process` field.
 const LEGACY: &str = r#"
 {
   "version": 1,
@@ -48,22 +45,19 @@ fn settings_saved_before_process_versions_load_as_v1() {
     let v = legacy();
     assert!(v.get("process").is_none(), "the fixture predates the field");
     let s = DevelopSettings::from_json(&v).unwrap();
-    // V1 as a number, not `LATEST`: once a newer process is the latest, this is what keeps every
-    // existing catalog, sidecar and preset on the rendering it was made with
+    // V1 as a number, not `LATEST`: keeps existing catalogs, sidecars and presets on their rendering
     assert_eq!(s.process, ProcessVersion(1));
     assert_eq!(s.process, ProcessVersion::legacy());
     assert_eq!((s.light.exposure, s.light.highlights, s.masks.len(), s.detail.sharpen_amount), (0.4, -60.0, 1, 40.0));
-    // the smallest legacy file too, and settings nested in other records (history, versions)
     assert_eq!(DevelopSettings::from_json(&json!({})).unwrap().process, ProcessVersion(1));
     let nested: Vec<DevelopSettings> = serde_json::from_value(json!([{}, {"light": {"exposure": 1.0}}])).unwrap();
     assert!(nested.iter().all(|s| s.process == ProcessVersion(1)));
-    // saved again, they gain no field: files and preview-cache keys (`hash64`) stay as they were
+    // re-saving writes no field: files and preview-cache keys (`hash64`) stay unchanged
     assert!(s.to_json().get("process").is_none());
 }
 
 #[test]
 fn processes_are_listed_oldest_first_and_round_trip() {
-    // the processes are listed oldest first, the latest last, each with its own number
     let versions: Vec<u32> = Process::ALL.iter().map(|p| p.version().0).collect();
     assert!(versions.windows(2).all(|w| w[0] < w[1]), "{versions:?}");
     assert_eq!(Process::ALL.last(), Some(&Process::LATEST));
@@ -84,7 +78,6 @@ fn v1_is_left_out_when_saving_and_other_processes_are_kept() {
 
 #[test]
 fn unknown_process_numbers_load_and_render_with_the_newest_known() {
-    // written by a newer version of the app: kept as it is, rendered with the latest process this build has
     let s = DevelopSettings::from_json(&json!({"process": LATEST_PLUS_ONE, "light": {"exposure": 0.5}})).unwrap();
     assert_eq!(s.process, ProcessVersion(LATEST_PLUS_ONE));
     assert_eq!(s.process.process(), Process::LATEST);
@@ -92,12 +85,11 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
     assert!(!s.process.is_outdated(), "never downgraded by Update to Current Process");
     assert_eq!(s.to_json()["process"], json!(LATEST_PLUS_ONE));
     assert_eq!(s.merged(&json!({"light": {"exposure": 1.0}})).unwrap().process, ProcessVersion(LATEST_PLUS_ONE));
-    // below V1 (no version of the app writes it): rendered as V1, and updatable
+    // below V1 (no version writes it): rendered as V1 and updatable
     let zero = DevelopSettings::from_json(&json!({"process": 0})).unwrap().process;
     assert_eq!((zero.process(), zero.is_known(), zero.is_outdated()), (Process::V1, false, true));
     let max = DevelopSettings::from_json(&json!({"process": u32::MAX})).unwrap().process;
     assert_eq!(max.process(), Process::LATEST);
-    // a whole number written as a float is that number
     assert_eq!(DevelopSettings::from_json(&json!({"process": 2.0})).unwrap().process, ProcessVersion(2));
 }
 
@@ -122,7 +114,6 @@ fn a_damaged_process_value_reads_as_v1_and_keeps_the_edits() {
         let s = DevelopSettings::from_json(&v).unwrap_or_else(|e| panic!("{bad}: {e}"));
         assert_eq!(s.process, ProcessVersion::V1, "{bad}");
         assert_eq!((s.light.exposure, s.masks.len(), s.curve.master.len()), (0.4, 1, 3), "{bad}: the rest of the settings load");
-        // nested in other records too (history, versions, the catalog)
         let nested: Vec<DevelopSettings> = serde_json::from_value(json!([v])).unwrap();
         assert_eq!(nested[0].process, ProcessVersion::V1);
     }
@@ -134,10 +125,9 @@ fn the_process_is_not_an_edit_nor_part_of_copied_settings() {
     assert!(s.is_unedited(), "a photo on another process is not edited for that");
     s.light.exposure = 1.0;
     assert!(!s.is_unedited());
-    // resetting a section or a slider leaves the process alone
     s.reset_section(Section::Light);
     assert_eq!(s.process, ProcessVersion(LATEST_PLUS_ONE));
-    // copy / paste / sync / presets: no group carries the process, so the target keeps its own
+    // no copy/paste, sync or preset group carries the process; the target keeps its own
     assert!(SettingsGroup::ALL.iter().all(|g| !g.keys().contains(&"process")));
     s.light.exposure = 1.0;
     let copied = extract_groups(&s, &SettingsGroup::ALL);
@@ -145,16 +135,15 @@ fn the_process_is_not_an_edit_nor_part_of_copied_settings() {
     let target = DevelopSettings::from_json(&legacy()).unwrap();
     let pasted = apply_partial(&target, &copied, 1.0);
     assert_eq!((pasted.process, pasted.light.exposure), (ProcessVersion(1), 1.0));
-    // (at another amount, without Grain: its integer seed doesn't survive scaling, a separate issue)
+    // (no Grain: its integer seed doesn't survive scaling, a separate issue)
     let groups: Vec<SettingsGroup> = SettingsGroup::ALL.into_iter().filter(|g| *g != SettingsGroup::Grain).collect();
     let preset = Preset::from_settings("p", "P", "User", &s, &groups);
     let half = preset.apply(&target, 0.5);
     assert_eq!((half.process, half.light.exposure), (ProcessVersion(1), 0.7));
-    // a partial that names a process explicitly (Apply Settings JSON) sets it
     assert_eq!(target.merged(&json!({"process": LATEST_PLUS_ONE})).unwrap().process, ProcessVersion(LATEST_PLUS_ONE));
 }
 
-/// A process other than the latest: a newer version of the app's number (no older one than V1 exists).
+/// A process newer than the latest (no older one than V1 exists).
 const LATEST_PLUS_ONE: u32 = ProcessVersion::LATEST.0 + 1;
 
 #[test]
@@ -176,13 +165,12 @@ fn plugin_filters_absent_from_old_json_and_not_written_when_empty() {
     s.set_section_enabled(PLUGIN_FILTERS_SECTION, false);
     assert_eq!(s.active_plugin_filters(FilterStage::Source).count(), 0);
     assert!(s.effective().plugin_filters.is_empty());
-    // Copying the group carries an empty stack too, so a paste clears the target's.
+    // copying the group carries an empty stack, so a paste clears the target's
     let empty = extract_groups(&DevelopSettings::default(), &[SettingsGroup::PluginFilters]);
     assert_eq!(s.merged(&empty).unwrap().plugin_filters.len(), 0);
 }
 
-/// The fork's Lightroom Classic panels each switch off their own settings: Tone Curve the curve, Color Mixer the
-/// mixer (and point colour), Color Grading the grading; the others stay.
+/// Each Lightroom Classic panel switches off only its own: Tone Curve the curve, Color Mixer the mixer and point colour, Color Grading the grading.
 #[test]
 fn lightroom_classic_panels_switch_off_their_own_settings() {
     let mut s = DevelopSettings::default();
@@ -198,8 +186,7 @@ fn lightroom_classic_panels_switch_off_their_own_settings() {
     }
 }
 
-/// Denoise's response: V5 and older keep the straight mix, V6 eases it; every process goes from 0 to 1, rises with
-/// the slider and shrugs off hostile amounts.
+/// Denoise: V5 and older straight, V6 eased; 0→0, 1→1, rises with the slider, hostile amounts clamped.
 #[test]
 fn denoise_weight_is_straight_before_v6_and_eased_from_it() {
     for p in Process::ALL {
@@ -230,7 +217,7 @@ fn denoise_weight_is_straight_before_v6_and_eased_from_it() {
     assert_eq!(s.denoise_amount(), 1.0);
 }
 
-/// Grain saved before process V7's particle controls existed loads with their defaults (OneSlips).
+/// Pre-V7 grain (no particle controls) loads them at their defaults.
 #[test]
 fn grain_saved_without_the_new_fields_loads_with_their_defaults() {
     let s = DevelopSettings::from_json(&legacy()).unwrap();
@@ -239,14 +226,11 @@ fn grain_saved_without_the_new_fields_loads_with_their_defaults() {
     assert_eq!((s.grain.color, s.grain.response, s.grain.size_variation, s.grain.clumping), (d.color, d.response, d.size_variation, d.clumping));
 }
 
-/// Glow (beyond Lightroom) rides on the settings like Levels and Primaries: nothing is written
-/// while it is at its default, so settings saved before it existed keep their JSON and `hash64`
-/// (and every cached preview stays valid), and a partial that names no field loads its defaults.
+/// Glow (beyond Lightroom) is serialized like Levels: nothing at default, so pre-Glow JSON and `hash64` survive; an empty partial loads defaults.
 #[test]
 fn glow_writes_nothing_while_default_and_keeps_hashes_stable() {
     let d = DevelopSettings::default();
     assert!(d.to_json().get("glow").is_none(), "the default Glow is not serialised");
-    // settings that never had Glow keep their JSON and hash (a legacy file re-saved gains no field)
     let old = DevelopSettings::from_json(&legacy()).unwrap();
     let resaved = DevelopSettings::from_json(&old.to_json()).unwrap();
     assert!(old.to_json().get("glow").is_none());
@@ -256,11 +240,10 @@ fn glow_writes_nothing_while_default_and_keeps_hashes_stable() {
     assert_ne!(g.hash64(), d.hash64(), "turning Glow on retires the cached previews");
     let back = DevelopSettings::from_json(&g.to_json()).unwrap();
     assert_eq!(back.glow, g.glow, "Glow round-trips");
-    // a Glow named without its fields comes at their defaults, Amount alone
     let partial = d.merged(&serde_json::json!({"glow": {"amount": 30.0}})).unwrap();
     assert_eq!((partial.glow.amount, partial.glow.threshold, partial.glow.spread), (30.0, 50.0, 25.0));
     assert_eq!(partial.glow.mode, GlowComposite::Screen);
-    // malformed Glow values are read leniently, not fatally
+    // hostile Glow values are clamped through the control specs, never fatal
     let hostile = d.merged(&serde_json::json!({"glow": {"amount": 1e308, "threshold": -1e308, "spread": 1e308, "gain": -1e308, "gamma": 1e308, "ratio": -1e308, "recovery": 1e308}})).unwrap();
     assert_eq!(
         (
@@ -277,7 +260,7 @@ fn glow_writes_nothing_while_default_and_keeps_hashes_stable() {
     );
 }
 
-// #1394: copy / paste, sync and presets carry a plug-in filter without its measurement, except a roll's
+// #1394: copy/paste, sync and presets carry a plug-in filter without its measurement, except a roll's
 #[test]
 fn copied_plugin_filters_leave_their_measurement_behind() {
     let mut s = DevelopSettings::default();
@@ -289,6 +272,5 @@ fn copied_plugin_filters_leave_their_measurement_behind() {
     assert_eq!(target.plugin_filters[0].analysis, None, "a photo's own measurement stays with it");
     assert_eq!(target.plugin_filters[0].plugin, "x.cc");
     assert_eq!(target.plugin_filters[1].analysis, Some(json!({"base": 0.4, "_roll": 12})), "a roll's is shared");
-    // the source keeps its own
     assert!(s.plugin_filters[0].analysis.is_some());
 }

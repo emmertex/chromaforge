@@ -1,18 +1,3 @@
-//! The Book module: a photo book laid out from the filmstrip, edited on a page canvas and
-//! exported as a PDF or one JPEG per page. The document and every edit live in `lcc-book`
-//! ([`lcc_book::ops`]); this file draws it and routes the `book.*` commands.
-//!
-//! Screen: a template browser and saved books on the left, the pages in the middle (multi-page,
-//! spread, single page or zoomed page; toolbar below), the panels on the right (Book Settings,
-//! Auto Layout, Page, Guides, Cell, Text, Type, Background, Export) and a filmstrip at the bottom
-//! whose photos drag onto cells. Dragging a photo cell onto another swaps their photos.
-//!
-//! The canvas draws photos from the grid's thumbnail textures and text through `lcc-text`
-//! (shaped exactly as exported), so it matches the export at screen resolution.
-//!
-//! Saved books are JSON files in the settings folder (`books/`) until saved creations (catalog
-//! collections holding a layout document) land; `book.save` / `book.open` then move there.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
@@ -30,18 +15,16 @@ use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// How the pages are shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BookView {
-    /// Every spread, small.
     #[default]
     Multi,
-    /// The current spread.
+
     Spread,
-    /// The current page.
+
     Single,
-    /// The current page filling the width.
+
     Zoomed,
 }
 
@@ -65,7 +48,6 @@ impl BookView {
     }
 }
 
-/// What the Type panel edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TypeTarget {
@@ -95,50 +77,46 @@ impl TypeTarget {
     }
 }
 
-/// The Book module's state (saved in `ui.json`, so the book in progress survives a restart).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookUi {
     pub book: Book,
     pub view: BookView,
     pub current: PageRef,
-    /// The selected cell on the current page.
+
     pub cell: Option<usize>,
-    /// Auto Layout preset.
+
     pub preset: String,
-    /// Page width in the multi-page view, points on screen.
+
     pub thumb: f32,
     pub type_target: TypeTarget,
-    /// The name typed in the Saved Books box.
+
     pub save_name: String,
-    /// View ▸ Show Header Bar: a strip over the pages naming the book and its page count.
+
     pub header_bar: bool,
-    /// View ▸ Show Info Overlay: size, type, page count and current page in a corner box.
+
     pub info_overlay: bool,
-    /// The saved creation (catalog collection) this book was saved to or opened from.
+
     pub creation: Option<u64>,
-    /// The text cursor in the last focused text box (which text, character index), for the
-    /// Type panel's pair kerning.
+
     #[serde(skip)]
     pub kern_caret: Option<(TypeTarget, u32)>,
-    /// Book edits to undo and redo (this session only).
+
     #[serde(skip)]
     pub undo: Vec<Book>,
     #[serde(skip)]
     pub redo: Vec<Book>,
 }
 
-/// Book ▸ Book Preferences…: what `book.new` starts a book with (kept in `ui.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookPrefs {
-    /// New photo cells zoom to fill the cell (true) or fit the whole photo (false).
     pub zoom_to_fill: bool,
-    /// A new book is laid out at once with the selected photos (else it starts empty).
+
     pub autofill: bool,
-    /// Empty text cells show placeholder text in the editor.
+
     pub filler_text: bool,
-    /// The caption safe area (the text-safe margin from the trim) is drawn.
+
     pub caption_safe_area: bool,
 }
 
@@ -149,7 +127,6 @@ impl Default for BookPrefs {
 }
 
 impl BookPrefs {
-    /// Applies the preferences to a freshly started book (its photo cells and guides).
     fn apply(self, book: &mut Book) {
         book.guides.filler_text = self.filler_text;
         book.guides.text_safe = self.caption_safe_area;
@@ -162,7 +139,6 @@ impl BookPrefs {
     }
 }
 
-/// Most book edits kept for undo.
 const UNDO_LIMIT: usize = 100;
 
 impl Default for BookUi {
@@ -186,8 +162,6 @@ impl Default for BookUi {
     }
 }
 
-// ------------------------------------------------------------------ the module
-
 pub struct BookModule;
 
 pub static BOOK: BookModule = BookModule;
@@ -196,7 +170,7 @@ impl Module for BookModule {
     fn id(&self) -> ModuleId {
         ModuleId::Book
     }
-    // the module draws its own columns (see `center`)
+
     fn left_panels(&self) -> &'static [PanelId] {
         &[]
     }
@@ -215,15 +189,9 @@ impl Module for BookModule {
     }
 }
 
-/// Book keys over the global keymap: ⌘⇧B adds a page with the default template; ⌘Z / ⌘⇧Z undo
-/// and redo book edits (the book has its own history, separate from the catalog's).
 pub const BOOK_KEYS: &[ModuleKey] =
     &[("Cmd+Shift+B", "book.addPage", "{}"), ("Cmd+Z", "book.undo", "{}"), ("Cmd+Shift+Z", "book.redo", "{}"), crate::help_overlay::KEY];
 
-// ------------------------------------------------------------------ commands
-
-/// The `book.*` UI commands (listed in the module shell's table): the document operations of
-/// [`lcc_book::ops::OPS`] plus the views, navigation, export and saved books.
 pub fn is_book_command(id: &str) -> bool {
     id.starts_with("book.")
 }
@@ -233,7 +201,6 @@ fn current_status() -> &'static Mutex<ExportStatus> {
     S.get_or_init(|| Mutex::new(ExportStatus::default()))
 }
 
-/// The last export's progress and outcome.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportStatus {
@@ -243,7 +210,6 @@ pub struct ExportStatus {
     pub result: Option<Result<Vec<String>, String>>,
 }
 
-/// Tests hold this to keep a started export's worker (and its activity row) from finishing.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn test_gate() -> &'static std::sync::Mutex<()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -255,7 +221,6 @@ fn with_status<T>(f: impl FnOnce(&mut ExportStatus) -> T) -> T {
     f(&mut g)
 }
 
-/// Ops that act on a page (and cell): the current ones fill in when the caller leaves them out.
 const PAGE_OPS: &[&str] =
     &["book.cell", "book.text", "book.photoText", "book.pageText", "book.type", "book.place", "book.template", "book.removePage"];
 
@@ -267,7 +232,6 @@ fn page_json(r: PageRef) -> Value {
     }
 }
 
-/// Runs a `book.*` command.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let st = &mut app.ui.book;
     match id {
@@ -282,7 +246,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(json!({"headerBar": st.header_bar, "infoOverlay": st.info_overlay}))
         }
         "book.go" => {
-            // {page} or {delta}: that many pages on from the current one, stopping at the book's ends
             let r = match (p.get("page"), p.get("delta").and_then(Value::as_i64)) {
                 (Some(v), _) => PageRef::parse(v).ok_or_else(|| format!("invalid page: {v}"))?,
                 (None, Some(d)) => {
@@ -304,7 +267,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             run_op(app, "book.guides", &json!({"show": show}))
         }
         "book.refreshCaptions" => {
-            // captions built from photo metadata are drawn from cached text textures: drop them so the next frame re-reads
             let n = with_text(|c| std::mem::take(&mut c.tex).len());
             Ok(json!({"cleared": n}))
         }
@@ -339,7 +301,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "book.exportStatus" => Ok(serde_json::to_value(with_status(|s| s.clone())).unwrap_or(Value::Null)),
         "book.save" | "book.open" | "book.saved" | "book.deleteSaved" => saved(app, id, p),
-        // {zoomToFill?, autofill?, fillerText?, captionSafeArea?}: Book Preferences (what book.new starts with)
+
         "book.preferences" => {
             let prefs = &mut app.ui.book_prefs;
             let flag = |k: &str, cur: bool| p.get(k).and_then(Value::as_bool).unwrap_or(cur);
@@ -349,11 +311,11 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             prefs.caption_safe_area = flag("captionSafeArea", prefs.caption_safe_area);
             Ok(serde_json::to_value(*prefs).unwrap_or(Value::Null))
         }
-        // a new book starts as the preferences say
+
         "book.new" => {
             let prefs = app.ui.book_prefs;
             let r = run_op(app, id, p)?;
-            // (nothing to lay out without photos: the book stays as it started)
+
             if prefs.autofill && !app.session.visible_cloned().is_empty() {
                 run(app, "book.autoLayout", &json!({}))?;
             }
@@ -429,8 +391,6 @@ fn run_op(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(r)
 }
 
-// ------------------------------------------------------------------ saved books
-
 fn books_dir() -> Option<std::path::PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -448,7 +408,6 @@ fn safe_name(n: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Saved book names, sorted.
 pub fn saved_books() -> Vec<String> {
     let Some(dir) = books_dir() else { return Vec::new() };
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -470,7 +429,7 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "book.saved" => Ok(json!(saved_books())),
         "book.save" => {
             let n = name()?;
-            // the collection (saved creation) in the catalog
+
             let doc = lcc_book::layoutdoc::to_layout(&app.ui.book.book);
             let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
             let existing = app
@@ -498,8 +457,6 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(json!({"saved": n, "path": path.to_string_lossy(), "creation": creation}))
         }
         "book.open" if p.get("id").is_some() => {
-            // a saved creation: the lossless book file of the same name when there is one, else
-            // the book rebuilt from its layout
             let c = p.get("id").and_then(Value::as_u64).ok_or("id must be a collection id")?;
             let r = app.run("creation.get", json!({"id": c}))?;
             if r.get("kind").and_then(Value::as_str) != Some("book") {
@@ -543,9 +500,6 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
 }
 
-// ------------------------------------------------------------------ export
-
-/// Token values for a catalog photo.
 pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
@@ -593,8 +547,7 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
         with_status(|s| *s = ExportStatus { running: true, done: 0, total, result: None });
-        // The export always runs on a worker thread and holds its row in the activity stack for
-        // its whole run (docs/background-tasks.md); its ✕ stops it between pages.
+
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let row = app.session.activity.start("export", "Exporting book", lcc_engine::activity::Cancel::Flag(cancel.clone()));
         let task_id = row.id();
@@ -630,7 +583,6 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err(format!("can't start the book export: {e}"));
         }
         if wait {
-            // `wait` is for scripts: the caller gets the result, the work itself stays off this thread.
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
             return r.map(|files| json!({"files": files, "taskId": task_id}));
         }
@@ -648,7 +600,6 @@ fn write_export(
     engine: &mut lcc_text::TextEngine,
     progress: lcc_book::export::Progress,
 ) -> Result<Vec<String>, String> {
-    // Never replace a catalogued original or its sidecar (the export path can come from MCP).
     let write = |p: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
         if std::fs::symlink_metadata(p).is_ok() {
             guard.check(p)?;
@@ -692,8 +643,6 @@ fn write_export(
     }
 }
 
-// ------------------------------------------------------------------ text textures
-
 struct TextCache {
     engine: lcc_text::TextEngine,
     tex: HashMap<u64, egui::TextureHandle>,
@@ -723,7 +672,6 @@ fn font_families() -> Vec<String> {
     with_text(|c| c.families.clone())
 }
 
-/// A text item as a texture at `scale` screen pixels per point.
 fn text_texture(ctx: &egui::Context, item: &lcc_book::render::TextItem, scale: f32) -> Option<egui::TextureHandle> {
     use std::hash::{Hash, Hasher};
     let (w, h) = ((item.rect.w * scale).round() as usize, (item.rect.h * scale).round() as usize);
@@ -753,7 +701,6 @@ fn text_texture(ctx: &egui::Context, item: &lcc_book::render::TextItem, scale: f
     })
 }
 
-/// Token values from the catalog, for the canvas.
 struct CatalogInfo<'a>(&'a LccApp);
 
 impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
@@ -764,8 +711,6 @@ impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
         photo_info(self.0, photo)
     }
 }
-
-// ------------------------------------------------------------------ drawing
 
 fn c32(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
@@ -778,7 +723,6 @@ fn photo_tex(app: &mut LccApp, id: &str) -> Option<(egui::TextureId, [usize; 2])
     app.renderer.thumb(pid).map(|t| (t.id(), t.size))
 }
 
-/// Paints a photo filling/fitting `cell` like the export does.
 fn paint_photo(p: &egui::Painter, tex: egui::TextureId, size: [usize; 2], cell: Rect, fill: bool, zoom: f32, pan: [f32; 2], tint: Color32) {
     let lr = lcc_layout::Rect::new(cell.left(), cell.top(), cell.width(), cell.height());
     let pc = lcc_layout::PhotoCell { fit: if fill { lcc_layout::Fit::Fill } else { lcc_layout::Fit::Fit }, zoom, pan, ..Default::default() };
@@ -799,14 +743,12 @@ fn paint_photo(p: &egui::Painter, tex: egui::TextureId, size: [usize; 2], cell: 
     p.image(tex, vis, uv, tint);
 }
 
-/// A drag of a filmstrip photo.
 #[derive(Clone, Copy, Debug)]
 struct PhotoDrag(u64);
-/// A drag of a placed photo (swap).
+
 #[derive(Clone, Copy, Debug)]
 struct CellDrag(PageRef, usize);
 
-/// Draws one page at `rect` (the trim box on screen). Returns whether it was clicked.
 fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, interactive: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let Some(page) = app.ui.book.book.page(r).cloned() else { return false };
@@ -862,7 +804,6 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
             }
             if c.is_photo() && c.photo_id().is_some() {
                 if ui.input(|i| i.modifiers.alt) && resp.dragged() {
-                    // Alt-drag pans the photo in its cell
                     let d = resp.drag_delta();
                     if let CellContent::Photo { pan, .. } = &c.content {
                         let np = [
@@ -889,7 +830,7 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
             }
         }
     }
-    // text
+
     let editor = interactive || rect.width() > 200.0;
     let src = CatalogInfo(app);
     let items = lcc_book::render::text_items(&book, r, &src, editor && book.guides.show);
@@ -900,7 +841,7 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
             painter.image(tex.id(), tr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    // guides
+
     let g = book.guides;
     if g.show && editor {
         if g.text_safe {
@@ -953,7 +894,6 @@ fn page_label(book: &Book, r: PageRef) -> String {
     }
 }
 
-/// A page's name in the UI language (`Front Cover`, `Page 3`, `Back Cover`).
 fn ref_label(r: PageRef) -> String {
     match r {
         PageRef::Front => crate::i18n::tr("Front Cover").to_string(),
@@ -962,7 +902,6 @@ fn ref_label(r: PageRef) -> String {
     }
 }
 
-/// The pages arranged as spreads: the front cover alone, then left/right pairs, then the back.
 fn spreads(book: &Book) -> Vec<[Option<PageRef>; 2]> {
     let mut v = Vec::new();
     if book.has_cover() {
@@ -1123,7 +1062,6 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     });
 }
 
-/// A filmstrip of the photos shown in Library; each one drags onto a photo cell.
 fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -1166,7 +1104,6 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     });
 }
 
-/// Runs a book command from a panel, toasting errors.
 fn op(app: &mut LccApp, ctx: &egui::Context, id: &str, p: Value) {
     if let Err(e) = run(app, id, &p) {
         app.toast_error(ctx, e);
@@ -1216,16 +1153,13 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     toolbar(ui, app, bar);
 }
 
-/// Height of the header bar (View ▸ Show Header Bar).
 const HEADER_H: f32 = 26.0;
 
-/// The header bar's text: the book's name (or "Unsaved Book" before it is saved) and its pages.
 pub fn header_text(b: &BookUi) -> String {
     let name = if b.creation.is_some() { b.book.name.clone() } else { crate::i18n::tr("Unsaved Book").to_string() };
     format!("{name}  ·  {}: {}", crate::i18n::tr("Pages"), b.book.pages.len())
 }
 
-/// The info overlay's rows: size, type, page count and the current page.
 pub fn info_rows(b: &BookUi) -> Vec<crate::overlay::Row> {
     use crate::overlay::Row;
     let s = &b.book.settings;
@@ -1253,8 +1187,6 @@ fn header_bar(ui: &mut egui::Ui, app: &LccApp, r: Rect) {
     p.text(r.center(), Align2::CENTER_CENTER, header_text(&app.ui.book), t.font(12.0), t.text);
     register(ui.ctx(), "book:header", r);
 }
-
-// ------------------------------------------------------------------ panels
 
 fn side_frame(ui: &mut egui::Ui, r: Rect, salt: &str, add: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::get(ui.ctx());
@@ -1707,7 +1639,6 @@ fn text_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     }
 }
 
-/// Keeps the text cursor of a focused text box for the Type panel's pair kerning.
 fn remember_caret(app: &mut LccApp, target: TypeTarget, out: &egui::text_edit::TextEditOutput) {
     if out.response.response.has_focus()
         && let Some(c) = out.cursor_range
@@ -1717,7 +1648,6 @@ fn remember_caret(app: &mut LccApp, target: TypeTarget, out: &egui::text_edit::T
     }
 }
 
-/// The style the Type panel shows.
 fn type_style(app: &LccApp) -> Option<lcc_book::TypeStyle> {
     let st = &app.ui.book;
     match st.type_target {
@@ -1742,7 +1672,7 @@ fn type_panel(ui: &mut egui::Ui, app: &mut LccApp) {
         return;
     };
     let set = |app: &mut LccApp, patch: Value| op(app, &ctx, "book.type", json!({"target": target, "style": patch}));
-    // presets
+
     let mut presets: Vec<String> = lcc_book::text::builtin_presets().into_iter().map(|p| p.name).collect();
     presets.extend(app.ui.book.book.text_presets.iter().map(|p| p.name.clone()));
     ui.horizontal(|ui| {
@@ -1820,7 +1750,7 @@ fn type_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     {
         set(app, json!({"kerning": enum_key(kk)}));
     }
-    // pair kerning: between the two characters around the text cursor
+
     match app.ui.book.kern_caret {
         Some((t, caret)) if t == app.ui.book.type_target && caret > 0 => {
             let at = caret - 1;
@@ -1915,7 +1845,7 @@ fn background_panel(ui: &mut egui::Ui, app: &mut LccApp) {
     if ui.add(egui::Slider::new(&mut po, 0.0..=100.0).suffix(" %").text(crate::i18n::tr("Photo Opacity"))).changed() {
         set(app, json!({"photoOpacity": po / 100.0}));
     }
-    // (`Frame` here is a border, not a video frame: its own context)
+
     let graphic_label = |g: lcc_book::Graphic| if g == lcc_book::Graphic::Frame { "book graphic|Frame".into() } else { g.label().into() };
     if let Some(g) = combo(ui, "book-graphic", "Graphic", bg.graphic, &lcc_book::Graphic::ALL, graphic_label) {
         set(app, json!({"graphic": enum_key(g)}));
@@ -1950,8 +1880,6 @@ mod tests {
         h
     }
 
-    /// Book exports share one process-wide status (one export at a time), so the tests that start one
-    /// take turns: run in parallel, one test's export made the other's fail with "already running".
     fn exports_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1964,14 +1892,10 @@ mod tests {
         r["result"].clone()
     }
 
-    /// The export renders every page before it writes (and before it checks the path), so the tests that
-    /// export use the smallest book at the lowest resolution: at the default 240 ppi they took minutes.
     fn small_book(h: &mut Headless) {
         run(h, "book.settings", json!({"size": "smallSquare", "resolution": 72}));
     }
 
-    /// Book Preferences are applied by `book.new`: fit instead of fill, guides off, and Auto-fill lays the
-    /// selected photos out at once.
     #[test]
     fn book_preferences_shape_a_new_book() {
         let _turn = exports_one_at_a_time();
@@ -1989,7 +1913,7 @@ mod tests {
             .filter_map(|c| if let CellContent::Photo { fill, .. } = &c.content { Some(*fill) } else { None })
             .collect();
         assert!(!fills.is_empty() && fills.iter().all(|f| !f));
-        // back to the defaults: an empty, filling book
+
         run(&mut h, "book.preferences", json!({"zoomToFill": true, "fillerText": true, "captionSafeArea": true, "autofill": false}));
         run(&mut h, "book.new", json!({}));
         assert!(h.app.ui.book.book.pages.is_empty());
@@ -2032,7 +1956,7 @@ mod tests {
             run(&mut h, "book.view", json!({"mode": v.key()}));
             h.step();
         }
-        // swap by command, bad input is an error
+
         let bad = h.request("engine.execute", json!({"command": "book.cell", "params": {"page": 1, "cell": 0, "zoom": "x"}}), T);
         assert_eq!(bad["ok"], false);
         let pdf = dir.join("b.pdf");
@@ -2042,7 +1966,7 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
         let r = run(&mut h, "book.export", json!({"path": dir.join("pages").to_string_lossy(), "kind": "jpeg", "wait": true}));
         assert!(r["files"].as_array().unwrap().len() >= 3, "{r}");
-        // A background export runs on a worker that holds its row in the activity stack.
+
         {
             let _gate = test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let r = run(&mut h, "book.export", json!({"path": dir.join("c.pdf").to_string_lossy()}));
@@ -2058,8 +1982,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A book export never replaces a catalogued original or its sidecar (the path can come
-    /// from MCP or the control channel); the files are left as they were.
     #[test]
     fn book_export_refuses_to_overwrite_an_original() {
         let dir = lcc_testkit::TempDir::new("book-guard");
@@ -2079,7 +2001,7 @@ mod tests {
         let r = h.app.run("book.export", json!({"path": orig.to_string_lossy(), "wait": true}));
         assert!(r.is_err(), "{r:?}");
         assert_eq!(std::fs::read(&orig).unwrap(), b"original");
-        // another spelling of the original's name still lands on it once .pdf is forced
+
         let r = h.app.run("book.export", json!({"path": dir.join("scan.xmp").to_string_lossy(), "wait": true}));
         assert!(r.is_err(), "{r:?}");
         assert_eq!(std::fs::read(&orig).unwrap(), b"original");
@@ -2102,7 +2024,7 @@ mod tests {
         h.settle(Duration::from_secs(60));
         assert_eq!(crate::menubar::checked(&h.app, "book.headerBar"), Some(true));
         assert!(on(&h, "book:header") && on(&h, "book:info"));
-        // the strip says "Unsaved Book" until the book is saved, then its name; the pages are counted
+
         let b = &h.app.ui.book;
         assert!(header_text(b).starts_with(crate::i18n::tr("Unsaved Book")), "{}", header_text(b));
         assert!(header_text(b).ends_with(&b.book.pages.len().to_string()));
@@ -2113,7 +2035,7 @@ mod tests {
         let rows = info_rows(b);
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().any(|r| r.text.contains("PDF")));
-        // both are part of the saved book state, off unless asked for
+
         let back: BookUi = serde_json::from_str(&serde_json::to_string(b).unwrap()).unwrap();
         assert!(back.header_bar && back.info_overlay);
         assert!(!serde_json::from_str::<BookUi>("{}").unwrap().header_bar);

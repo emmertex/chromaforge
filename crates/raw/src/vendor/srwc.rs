@@ -674,7 +674,6 @@ mod tests {
         let mut up = vec![0u8; 8];
         up.extend([0xff; 64]);
         assert!(decode_v0(&up, 8, 0, 16, 2).is_err());
-        // a bit depth outside 8..=16 is refused, not decoded
         let mut bad = v2.clone();
         bad[1] = 3;
         assert!(matches!(decode_v2(&bad, 48, 4), Err(RawError::Unsupported(_))));

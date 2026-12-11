@@ -1,5 +1,3 @@
-//! Headless tests of leaving the crop tool.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -11,8 +9,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// Esc in the crop tool closes the tool and keeps the photo in Detail (and the crop); only the
-/// next Esc goes back to the grid. It used to jump straight to the grid.
 #[test]
 fn escape_leaves_the_crop_tool_before_the_view() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -37,9 +33,6 @@ fn escape_leaves_the_crop_tool_before_the_view() {
     assert_eq!(h.app.ui.view, ViewMode::PhotoGrid, "the next Esc goes back to the grid");
 }
 
-/// Esc in the crop tool's Angle field only leaves the field: egui drops the field's focus as the
-/// key arrives, so Esc used to run Back as well (to the grid; with the crop tool's own Esc step,
-/// it would close the tool).
 #[test]
 fn escape_in_the_angle_field_only_leaves_the_field() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -57,14 +50,12 @@ fn escape_in_the_angle_field_only_leaves_the_field() {
     h.request("ui.key", json!({"key": "Escape"}), T);
     h.settle(SETTLE);
     assert_eq!((h.app.ui.view, h.app.ui.right), (ViewMode::Detail, RightPanel::Crop), "Esc only left the field");
-    // the field has let go: the next Esc is the crop tool's
+
     h.request("ui.key", json!({"key": "Escape"}), T);
     h.settle(SETTLE);
     assert_eq!((h.app.ui.view, h.app.ui.right == RightPanel::Crop), (ViewMode::Detail, false));
 }
 
-/// Arrow keys move the crop frame (⇧ ×10) and ⌥ arrows its right edge, so the crop tool works
-/// without a pointer; → no longer steps to another photo while cropping.
 #[test]
 fn arrow_keys_move_and_resize_the_crop() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -92,8 +83,6 @@ fn arrow_keys_move_and_resize_the_crop() {
     assert!((r3.x0 - r2.x0).abs() < 1e-6 && (r3.x1 - r2.x1 + 0.01).abs() < 1e-6, "{r2:?} -> {r3:?}");
 }
 
-/// X in the crop tool swaps the crop's orientation once (issue #1866). X is both Reject and Swap
-/// Aspect, and both bindings fired: the crop turned portrait and straight back to landscape.
 #[test]
 fn x_in_the_crop_tool_swaps_the_aspect_once() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });

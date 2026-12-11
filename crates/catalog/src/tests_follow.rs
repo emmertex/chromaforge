@@ -1,7 +1,4 @@
-//! Following edits from what they touched ([`Catalog::touched_since`], [`Catalog::follow`],
-//! [`crate::tally::AlbumTally`]) gives what working everything out again gives: through random
-//! photo-local edits, edits that change more than photos (which are not followed), every sort of
-//! this fork's query (its sort cache and Custom Order included) and a held view.
+//! Incremental view/tally tracking (`touched_since`, `follow`, `AlbumTally`) matches full recomputation.
 
 use std::collections::HashSet;
 
@@ -17,7 +14,7 @@ const PLAIN: AlbumId = AlbumId(2);
 fn library() -> Catalog {
     let mut c = Catalog::new();
     for i in 0..PHOTOS {
-        // names equal but for case, capture times shared and missing: ties for the id to break
+        // case-colliding names + shared/missing capture times to exercise id tie-breakers
         let name = ["a.jpg", "A.jpg", "b.JPG", "Été.jpg", "été.jpg", "c.jpg"][(i % 6) as usize];
         let mut p = Photo::new(PhotoId(i + 1), Source::File { path: format!("/p/{}/{name}", i % 3) }, name, "JPEG", 60, 40, "2026-01-01T00:00:00");
         p.captured = (i % 4 != 0).then(|| format!("2025-0{}-01T00:00:00", 1 + i % 3));
@@ -48,9 +45,7 @@ fn edit(c: &Catalog, kind: u8, n: u64, v: u8) -> Op {
         }
         4 => Op::SetCaptured { id, captured: (!v.is_multiple_of(3)).then(|| format!("2025-0{}-01T00:00:00", 1 + v % 4)) },
         5 => Op::SetDeleted { id, deleted: v.is_multiple_of(2) },
-        // several photos in one step
         6 => Op::Batch { ops: vec![Op::SetRating { id, rating: v % 6 }, Op::SetFlag { id: PhotoId((n + 1) % PHOTOS + 1), flag: Flag::Pick }] },
-        // more than photos of their own: not followed
         7 => Op::SetAlbumPhotos { id: PLAIN, photos: (1..=PHOTOS).filter(|i| (i + u64::from(v)).is_multiple_of(3)).map(PhotoId).collect() },
         _ => Op::SetLabelName { label: ColorLabel::Red, name: v.is_multiple_of(2).then(|| "Best".into()) },
     }
@@ -93,7 +88,6 @@ proptest! {
     fn followed_views_and_counts_are_what_a_full_pass_gives(steps in proptest::collection::vec((0u8..9, 0u64..64, any::<u8>()), 1..30)) {
         let mut c = library();
         let views = views();
-        // the views' lists, held views' lists (in the library, not deleted), and the catalog revision of both
         let within = Filter::default();
         let mut lists: Vec<Vec<PhotoId>> = views.iter().map(|(f, s)| c.query(f, s)).collect();
         let mut held = lists.clone();
@@ -114,7 +108,6 @@ proptest! {
                 lists[i] = whole;
                 held[i] = whole_held;
             }
-            // what the tally can't follow, its owner counts whole
             if !tally.update(&c) {
                 tally = AlbumTally::of(&c);
             }
@@ -125,7 +118,6 @@ proptest! {
     }
 }
 
-/// Plug-in fields change outside `apply` and are still followed; a revision set from outside is not.
 #[test]
 fn plugin_fields_and_a_revision_set_from_outside() {
     let mut c = library();

@@ -1,11 +1,6 @@
-//! Recognition commands: `faces.index` (embed the faces in the library), `faces.suggest` (who might an unnamed
-//! face be?), `faces.person` (one person's faces, and the unnamed faces that look like them), `faces.unnamed` (every
-//! unnamed face, look-alikes together) and `faces.setName` / `faces.nameFaces` (name one face, or many at once, which is
-//! what teaches the suggestions). `faces.renamePerson` renames every in-library face of one person, or merges two
-//! people when asked.
-//!
-//! Everything here is a suggestion for the user to confirm; nothing is ever named automatically. All of it is
-//! catalog-only (no sidecar is written) and naming is undoable.
+//! Face recognition commands (`faces.index`, `faces.suggest`, `faces.person`, `faces.unnamed`,
+//! `faces.setName`, `faces.nameFaces`, `faces.renamePerson`, `faces.ignore`, `faces.ignored`).
+//! Catalog-only (no sidecar writes); naming is undoable and never automatic.
 
 use lcc_catalog::Op;
 use serde_json::{Value, json};
@@ -13,7 +8,6 @@ use serde_json::{Value, json};
 use super::{CommandSpec, bad, cmd};
 use crate::{Result, Session};
 
-/// The `name` parameter of the naming commands: a name, or none (`null`, empty) to clear it.
 fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
     let name = match p.get("name") {
         None | Some(Value::Null) => None,
@@ -27,8 +21,7 @@ fn name_param(p: &Value, c: &str) -> Result<Option<String>> {
     Ok(name)
 }
 
-/// `faces.ignore`: ignore faces (or restore them, `ignored: false`) in one undo step. Every face is checked before
-/// anything changes, so a stale selection changes nothing.
+/// `faces.ignore`: ignore or restore (`ignored: false`) faces in one undo step; validates all before mutating.
 fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
     use lcc_meta::RegionKind;
     const C: &str = "faces.ignore";
@@ -75,7 +68,7 @@ fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": count, "ignored": ignored}))
 }
 
-/// `faces.ignored`: one page of the ignored faces, in catalog order (needs no recognition model).
+/// `faces.ignored`: paged ignored faces in catalog order.
 fn ignored_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.ignored";
     let offset = match p.get("offset") {
@@ -102,7 +95,7 @@ fn ignored_faces(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"total": total, "offset": offset, "faces": faces}))
 }
 
-/// Give a face region its name. Naming makes the face yours: a later "Detect Faces" run no longer replaces it.
+/// Sets region name; clears `face_detect::MARK` so future face detection won't overwrite it.
 fn apply_name(region: &mut lcc_meta::Region, name: &Option<String>) {
     region.name = name.clone();
     if name.is_some() && region.description.as_deref().is_some_and(|d| d.starts_with(super::face_detect::MARK)) {
@@ -110,8 +103,7 @@ fn apply_name(region: &mut lcc_meta::Region, name: &Option<String>) {
     }
 }
 
-/// `faces.nameFaces {faces: [{photo, index}], name}`: name (or clear) many face regions at once, as one undo step: what
-/// naming a group of look-alikes does.
+/// `faces.nameFaces {faces: [{photo, index}], name}`: batch-name faces in one undo step.
 fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.nameFaces";
     let name = name_param(p, C)?;
@@ -158,8 +150,7 @@ fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"named": named, "photos": photos, "name": name}))
 }
 
-/// `faces.setName {id?, index, name}`: name (or, with `null` or an empty name, un-name) one face region. Naming
-/// makes the face yours: a later "Detect Faces" run no longer replaces it.
+/// `faces.setName {id?, index, name}`: name or clear one face region.
 fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.setName";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
@@ -173,9 +164,7 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
-/// The faces a decision command was given, as `(photo, region index, the face's box)`, checked before anything changes:
-/// each must be an unnamed Face region of a photo in the library (a stale list changes nothing). Reads nothing but the
-/// catalog, and refuses more than 100,000 at a time.
+/// Validates `faces` as unnamed library `Face` regions before mutation; max 100,000.
 fn unnamed_faces_param(s: &Session, cmd: &str, p: &Value) -> Result<Vec<(u64, usize, lcc_geom::Rect)>> {
     let list = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "missing `faces`"))?;
     if list.is_empty() || list.len() > 100_000 {

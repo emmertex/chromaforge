@@ -1,11 +1,3 @@
-//! The Install Plug-in dialog: a plug-in this version can't run offers no Install button, and an
-//! older version than the installed one is installed only through *Install Older Version*; a
-//! plug-in that didn't load can be removed from its page in the Plug-in Manager; a stamped manifest
-//! section that differs from `lcc_manifest` opens no dialog.
-//!
-//! Its own test binary: the Plug-in Manager's window state is the process's, and other UI tests
-//! drawing frames at the same time would race it.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,7 +9,6 @@ use lcc_ui_egui::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 
 fn app() -> Headless {
-    // install into memory, never into the real user's settings folder
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let services = Services { png: None, ..Default::default() };
     lcc_engine::scene_disk::use_build_dir();
@@ -31,12 +22,10 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     r["result"].clone()
 }
 
-/// A plug-in with `manifest` that answers every call with `{}`, written to `dir/<name>.wasm`.
 fn module_file(dir: &Path, name: &str, manifest: &Value) -> String {
     stamped_file(dir, name, manifest, None)
 }
 
-/// [`module_file`], stamped with `section` as its manifest section (true or not).
 fn stamped_file(dir: &Path, name: &str, manifest: &Value, section: Option<&Value>) -> String {
     let manifest = manifest.to_string();
     let esc = |s: &str| s.replace('"', "\\\"");
@@ -67,7 +56,6 @@ fn installed_version(h: &mut Headless, id: &str) -> Option<Value> {
     l["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| p["version"].clone())
 }
 
-/// Clicks a widget and draws until the click has landed (press and release take frames).
 fn click(h: &mut Headless, id: &str) {
     assert_eq!(h.request("ui.clickWidget", json!({"id": id}), T)["ok"], true, "{id}");
     for _ in 0..4 {
@@ -75,7 +63,6 @@ fn click(h: &mut Headless, id: &str) {
     }
 }
 
-/// Opens the dialog for `path` (as File ▸ Plug-in Extras ▸ Install Plug-in… does) and draws it.
 fn open_dialog(h: &mut Headless, path: &str) {
     exec(h, "plugins.install", json!({"path": path}));
     h.step();
@@ -101,13 +88,10 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
     click(&mut h, "button:pluginInstallCancel");
     assert!(installed_version(&mut h, "test.uineeds").is_none(), "nothing installed");
 
-    // an older version installs only through Install Older Version (one test: the dialog's
-    // state is the process's)
     let v2 = module_file(&dir, "v2", &json!({"id": "test.uiold", "name": "Old", "version": "2.0.0"}));
     let v1 = module_file(&dir, "v1", &json!({"id": "test.uiold", "name": "Old", "version": "1.0.0"}));
     exec(&mut h, "plugin.install", json!({"path": v2}));
 
-    // Cancel installs nothing
     open_dialog(&mut h, &v1);
     let text = h.painted_text();
     assert!(text.iter().any(|t| t.contains("1.0.0") && t.contains("2.0.0")), "both versions shown: {text:?}");
@@ -115,13 +99,11 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
     click(&mut h, "button:pluginInstallCancel");
     assert_eq!(installed_version(&mut h, "test.uiold"), Some(json!("2.0.0")));
 
-    // the button confirms the downgrade
     open_dialog(&mut h, &v1);
     click(&mut h, "button:pluginInstall");
     assert_eq!(installed_version(&mut h, "test.uiold"), Some(json!("1.0.0")));
     exec(&mut h, "plugin.uninstall", json!({"id": "test.uiold"}));
 
-    // a plug-in that didn't load is listed with its id and a Remove button that removes it
     let failed = lcc_plugins::Failed {
         file: "test.uifailed.wasm".into(),
         error: "the plug-in needs `test-missing-feature`".into(),
@@ -144,7 +126,6 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
         "gone for good"
     );
 
-    // fields this version doesn't know are named, and it still installs
     let odd = module_file(&dir, "odd", &json!({"id": "test.uiodd", "name": "Odd", "version": "1.0.0", "hooks": {"exprt": true}}));
     open_dialog(&mut h, &odd);
     let text = h.painted_text();
@@ -152,7 +133,6 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
     assert!(has_widget(&mut h, "button:pluginInstall"), "it still installs");
     click(&mut h, "button:pluginInstallCancel");
 
-    // a value it can't use (a link that isn't https://) is named with why, and it still installs
     let link = module_file(&dir, "link", &json!({"id": "test.uilink", "name": "Link", "version": "1.0.0", "homepage": "http://example.com"}));
     open_dialog(&mut h, &link);
     let text = h.painted_text();
@@ -160,7 +140,6 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
     assert!(has_widget(&mut h, "button:pluginInstall"), "it still installs");
     click(&mut h, "button:pluginInstallCancel");
 
-    // the dialog lists lcc_manifest's permissions: a stamped section that hides one opens no dialog
     let asks = json!({"id": "test.uistamp", "name": "Stamp", "version": "1.0.0", "permissions": {"catalog": true}});
     let claims = json!({"id": "test.uistamp", "name": "Stamp", "version": "1.0.0"});
     let lying = stamped_file(&dir, "lying", &asks, Some(&claims));
@@ -170,7 +149,7 @@ fn the_dialog_refuses_what_this_version_cant_run_and_confirms_downgrades() {
     h.step();
     assert!(!has_widget(&mut h, "button:pluginInstall"), "no dialog to approve");
     assert!(installed_version(&mut h, "test.uistamp").is_none(), "nothing installed");
-    // a true section opens the dialog as an unstamped file does
+
     let honest = stamped_file(&dir, "honest", &asks, Some(&asks));
     open_dialog(&mut h, &honest);
     assert!(has_widget(&mut h, "button:pluginInstall"), "a true section installs");

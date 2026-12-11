@@ -1,11 +1,9 @@
-//! Embeds every `data/cameras/*.toml` (one file per maker) as `(file name, text)` pairs in `$OUT_DIR/cameras.rs`,
-//! and every `data/calibrations/*.json` (one file per camera model) in `$OUT_DIR/calibrations.rs`.
+//! Embeds `data/cameras/*.toml` -> `$OUT_DIR/cameras.rs` and `data/calibrations/*.json` -> `$OUT_DIR/calibrations.rs`.
 use std::fmt::Write as _;
 
 fn embed(dir: &str, extension: &str, target: &str) {
     let dir = std::path::Path::new(dir);
-    // Never watch a path that doesn't exist: cargo then counts the script as stale on every build, and this
-    // crate and everything above it (engine, UI, MCP, CLI) recompiled on every cargo run.
+    // Never watch missing dir: cargo treats script as stale on every build.
     if dir.is_dir() {
         println!("cargo:rerun-if-changed={}", dir.display());
     } else {

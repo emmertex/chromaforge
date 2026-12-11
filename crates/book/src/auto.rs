@@ -1,34 +1,31 @@
-//! Auto Layout: fill the book from a list of photos with a preset, and Clear Layout.
+//! Auto Layout: fill the book from photos with a preset; plus Clear Layout.
 //!
-//! A preset says what the left (even) and right (odd) pages get: a fixed template, or nothing
-//! (left blank). Page 1 is a right-hand page, as in a bound book. With a cover, the first photo
-//! also goes on the front cover.
+//! A preset picks a template (or blank) for the left (even) and right (odd) pages; page 1 is a
+//! right-hand page, as in a bound book. With a cover, the first photo also goes on the front
+//! cover.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Book, BookError, CellContent, MAX_PAGES, PhotoText, Result, templates};
 
-/// What one side of a spread gets.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "template")]
 pub enum SideRule {
-    /// A blank page.
     Blank,
-    /// A page from this template (its photo slots take the next photos).
+    /// Template id; its photo slots take the next photos.
     Template(String),
 }
 
-/// An Auto Layout preset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoPreset {
     pub name: String,
     pub left: SideRule,
     pub right: SideRule,
-    /// Zoom photos to fill their cells (else fit).
+    /// Fill cells (else fit).
     #[serde(default = "yes")]
     pub fill: bool,
-    /// Add photo text (`{Title}`) under every photo.
+    /// Add `{Title}` photo text under every photo.
     #[serde(default)]
     pub photo_text: bool,
 }
@@ -37,7 +34,6 @@ fn yes() -> bool {
     true
 }
 
-/// The built-in presets.
 pub fn builtin_presets() -> Vec<AutoPreset> {
     let tpl = |s: &str| SideRule::Template(s.into());
     vec![
@@ -50,7 +46,7 @@ pub fn builtin_presets() -> Vec<AutoPreset> {
     ]
 }
 
-/// The built-in preset with this name (case-insensitive).
+/// Built-in preset by name (case-insensitive).
 pub fn preset(name: &str) -> Option<AutoPreset> {
     builtin_presets().into_iter().find(|p| p.name.eq_ignore_ascii_case(name))
 }
@@ -62,8 +58,8 @@ fn template_page(rule: &SideRule) -> Result<Option<crate::BookPage>> {
     }
 }
 
-/// Lays `photos` out over new pages (replacing the pages, keeping settings, covers' templates
-/// and text). Returns the number of pages made.
+/// Replace `book.pages` with a layout of `photos` (settings, covers' templates and text kept);
+/// returns the page count.
 pub fn auto_layout(book: &mut Book, photos: &[String], preset: &AutoPreset) -> Result<usize> {
     if photos.is_empty() {
         return Err(BookError::Bad("no photos to lay out".into()));
@@ -81,7 +77,7 @@ pub fn auto_layout(book: &mut Book, photos: &[String], preset: &AutoPreset) -> R
         if pages.len() >= MAX_PAGES {
             return Err(BookError::Bad(format!("the photos need more than {MAX_PAGES} pages")));
         }
-        // page index 0 is page 1, a right-hand page
+        // page 0 = page 1, a right-hand page
         let rule = if pages.len() % 2 == 0 { &right } else { &left };
         let mut page = rule.clone().unwrap_or_else(|| templates::page("blank").unwrap_or_default());
         for c in &mut page.cells {
@@ -109,7 +105,7 @@ pub fn auto_layout(book: &mut Book, photos: &[String], preset: &AutoPreset) -> R
     Ok(book.pages.len())
 }
 
-/// Removes every page (the covers' photos too).
+/// Remove all pages and cover photos.
 pub fn clear_layout(book: &mut Book) {
     book.pages.clear();
     for c in book.front.cells.iter_mut().chain(book.back.cells.iter_mut()) {

@@ -1,7 +1,5 @@
-//! Peak heap of a `read_window` that must reject a product's strips (`crates/denoise-core/src/product.rs`), measured
-//! with dhat's testing mode. The result is allocated only after the wanted strips' checksums are verified, so a cache
-//! whose compressed bytes are damaged or absent fails without first reserving the (multi-megabyte) output. One test
-//! per binary (dhat's profiler is global).
+//! Peak heap of `read_window` on a damaged `.lcdn` product (one test per binary; dhat is global).
+//! Verifies strip checksums fail before allocating the 24 MB output buffer.
 
 use lcc_denoise_core::product::read_window;
 
@@ -12,9 +10,7 @@ fn temp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("lc-denoise-{name}-{}.lcdn", std::process::id()))
 }
 
-/// A 2000 × 1024 product of key `k` (a 24 MB result): its 8 strips each claim 8 bytes that do not match their
-/// checksum, and the file is exactly the length its header and table declare. A 24 MB peak means the output was
-/// reserved; the cap here bounds the header, the table and the strips' own bytes.
+/// 2000x1024 product (24 MB output) with 8 strips whose CRCs mismatch.
 fn damaged_product() -> Vec<u8> {
     let header = br#"{"width":2000,"height":1024,"strip":128,"key":"k"}"#;
     const STRIP_LEN: usize = 8;
@@ -24,7 +20,6 @@ fn damaged_product() -> Vec<u8> {
     bytes.extend_from_slice(header);
     let expected_len = 12 + header.len() + 8 * 8 + 8 * STRIP_LEN;
     for _ in 0..8 {
-        // 8 claimed bytes whose recorded checksum does not match theirs (0xAA bytes do not have this CRC)
         bytes.extend_from_slice(&(STRIP_LEN as u32).to_le_bytes());
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
     }

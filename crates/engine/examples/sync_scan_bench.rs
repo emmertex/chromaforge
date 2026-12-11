@@ -1,8 +1,5 @@
-//! What a Synchronize Folder scan costs on a folder whose photos are all in the library and
-//! unchanged: the walk, and the check of every photo and its sidecar. Reads the folder; writes
-//! nothing there, and probes no file (the library is made from the folder's own listing).
-//!
-//! `cargo run --release -p lcc-engine --example sync_scan_bench -- <folder>`
+//! Benchmarks Synchronize Folder scan cost on an unchanged library folder.
+//! Usage: `cargo run --release -p lcc-engine --example sync_scan_bench -- <folder>`
 use std::time::Instant;
 
 use lcc_catalog::{Op, Photo, Source};

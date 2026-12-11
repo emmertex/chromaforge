@@ -1,45 +1,9 @@
-//! Give memory the system allocator keeps after frees back to the operating system.
-//!
-//! macOS's allocator keeps freed large blocks mapped as "reusable": they no longer count in the
-//! process's memory footprint but stay in its resident size until the system runs short. After a
-//! raw decode (hundreds of MB of temporaries) that made the resident size climb towards the sum of
-//! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
-//!
-//! glibc keeps them too: its mmap threshold rises with every large block freed (up to 32 MiB on
-//! 64-bit), so decode buffers end up on the heap, and each worker thread's arena only shrinks from
-//! its top. After a background preview build the resident size stayed near its peak.
-//! `malloc_trim(0)` returns the free pages of every arena. Elsewhere (musl, Windows, FreeBSD)
-//! nothing is called.
-//!
-//! Android's bionic allocator (scudo) keeps freed pages until its own purge interval: a phone has
-//! no memory to spare for that, so `mallopt(M_PURGE_ALL)` (or `M_PURGE` before Android 14) returns
-//! them at once.
-//!
-//! [`fsync`] is the plain POSIX `fsync`, which std doesn't offer on macOS: there `File::sync_all`
-//! and `sync_data` are `F_FULLFSYNC`, which SMB shares refuse with ENOTSUP while `fsync` works
-//! (upstream issue 1407).
-//!
-//! [`lower_thread_priority`] runs the calling thread below normal priority (Windows'
-//! `SetThreadPriority`), so renders leave the desktop responsive; [`lowest_thread_priority`] lower
-//! still, for work done ahead of time that must yield to the renders.
-//!
-//! [`free_disk_space`] says how much room a drive has (Windows' `GetDiskFreeSpaceExW`; elsewhere
-//! POSIX `df`, no system call of our own), for the preview cache's automatic size.
-//!
-//! This is one of the workspace's few crates allowed `unsafe` (two FFI calls in `macos`, one in
-//! `glibc`, one in `bionic`, three in `windows`). Its API is safe; on failure or on other platforms each call simply does nothing.
-//!
-//! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
-//! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod limits;
 
 pub use limits::{available, effective_total};
 
-/// Return free allocator pages to the system. Returns the number of bytes released on macOS; on
-/// glibc, 1 when anything was released (glibc doesn't say how much); 0 elsewhere. Safe to call at
-/// any time, from any thread.
 pub fn release_free_memory() -> usize {
     #[cfg(target_os = "macos")]
     {
@@ -59,8 +23,6 @@ pub fn release_free_memory() -> usize {
     }
 }
 
-/// Flush `file` to the storage device with a plain `fsync`. On macOS that is the libSystem call
-/// (std's `sync_all` is `F_FULLFSYNC`, which some volumes refuse); elsewhere it is `sync_all`.
 pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -72,10 +34,6 @@ pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-/// Run the calling thread below normal priority, so background renders and the render workers'
-/// fan-out never take the processor from the desktop and other apps. Returns whether the priority
-/// changed; anywhere but Windows it is `false` and nothing happens (the fallback). Safe to call from
-/// any thread, any number of times.
 pub fn lower_thread_priority() -> bool {
     #[cfg(windows)]
     {
@@ -87,10 +45,6 @@ pub fn lower_thread_priority() -> bool {
     }
 }
 
-/// Run the calling thread at the lowest priority short of idle, below the render workers
-/// ([`lower_thread_priority`]): for work done ahead of time (preparing the photos a user will step to),
-/// which must take only the processor time the photo on screen leaves. Returns whether the priority
-/// changed; anywhere but Windows it is `false` and nothing happens (the fallback).
 pub fn lowest_thread_priority() -> bool {
     #[cfg(windows)]
     {
@@ -102,9 +56,6 @@ pub fn lowest_thread_priority() -> bool {
     }
 }
 
-/// Bytes free for this user on the drive that holds `path` (the folder itself, or the nearest
-/// folder above it that exists), `None` when it can't be told. Windows asks `GetDiskFreeSpaceExW`;
-/// other systems run POSIX `df -Pk`. Blocking (a few ms; `df` a process start): not for a UI frame.
 pub fn free_disk_space(path: &std::path::Path) -> Option<u64> {
     let mut at = Some(path);
     while let Some(p) = at {
@@ -129,7 +80,6 @@ pub fn free_disk_space(path: &std::path::Path) -> Option<u64> {
     }
 }
 
-/// `df -Pk dir`: the fourth column of its second line is the space available, in KiB.
 #[cfg(all(not(windows), not(target_arch = "wasm32")))]
 fn df_free(dir: &std::path::Path) -> Option<u64> {
     let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
@@ -139,11 +89,9 @@ fn df_free(dir: &std::path::Path) -> Option<u64> {
     parse_df(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The available KiB of `df -P`'s output, in bytes.
 #[cfg_attr(any(windows, target_arch = "wasm32"), allow(dead_code))]
 fn parse_df(text: &str) -> Option<u64> {
     let line = text.lines().nth(1)?;
-    // (a mount point may hold spaces; the numbers come before it)
     let kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
     kib.checked_mul(1024)
 }
@@ -153,15 +101,10 @@ fn parse_df(text: &str) -> Option<u64> {
 mod bionic {
     use std::ffi::c_int;
 
-    /// bionic malloc.h: purge every cache and free page the allocator holds, the thread caches
-    /// included (Android 14, API 34).
     const M_PURGE_ALL: c_int = -104;
-    /// bionic malloc.h: purge the free pages (Android 9, API 28: the oldest the app runs on).
     const M_PURGE: c_int = -101;
 
     unsafe extern "C" {
-        /// bionic malloc: set an allocator option. Returns 1 when the option was taken, 0 when it
-        /// is unknown to this Android or the allocator in use.
         fn mallopt(param: c_int, value: c_int) -> c_int;
     }
 
@@ -185,9 +128,6 @@ mod bionic {
 #[allow(unsafe_code)]
 mod glibc {
     unsafe extern "C" {
-        /// glibc malloc: return free memory at the top of the heap, and the free whole pages inside
-        /// every arena, to the system, leaving `pad` bytes untrimmed. Returns 1 when memory was
-        /// released, 0 otherwise.
         fn malloc_trim(pad: usize) -> std::ffi::c_int;
     }
 
@@ -206,16 +146,12 @@ mod glibc {
 mod windows {
     use std::ffi::c_void;
 
-    /// `THREAD_PRIORITY_BELOW_NORMAL` (processthreadsapi.h).
     const BELOW_NORMAL: i32 = -1;
-    /// `THREAD_PRIORITY_LOWEST` (processthreadsapi.h).
     const LOWEST: i32 = -2;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        /// The calling thread's pseudo handle (needs no closing).
         fn GetCurrentThread() -> *mut c_void;
-        /// Nonzero on success.
         fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
     }
 
@@ -235,7 +171,6 @@ mod windows {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        /// Nonzero on success. `dir` is a NUL-terminated UTF-16 folder name; each out pointer may be null.
         fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
     }
 
@@ -261,11 +196,8 @@ mod macos {
     use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
-        /// libSystem (unistd.h): flush the open file `fd` to the device. 0, or -1 and `errno`.
         #[link_name = "fsync"]
         fn c_fsync(fd: std::ffi::c_int) -> std::ffi::c_int;
-        /// libSystem malloc: release free memory of `zone` (all zones when null) back to the
-        /// system, up to `goal` bytes (0 = as much as possible). Returns the bytes released.
         fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
     }
 
@@ -302,12 +234,10 @@ mod tests {
         let dir = std::env::temp_dir();
         let free = super::free_disk_space(&dir);
         assert!(free.is_some_and(|b| b > 0), "{free:?}");
-        // a folder that isn't there: the drive of the nearest one above it
         assert_eq!(super::free_disk_space(&dir.join("no-such-folder/below")).is_some(), free.is_some());
         assert_eq!(super::free_disk_space(std::path::Path::new("")), None);
     }
 
-    // Given df's output, odd or cut short, the available bytes or nothing (never a panic)
     #[test]
     fn df_output_is_read_or_refused() {
         let ok = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 400 600 40% /my drive\n";
@@ -319,7 +249,6 @@ mod tests {
 
     #[test]
     fn freed_large_blocks_can_be_released_and_memory_stays_usable() {
-        // Allocate and free well over the allocator's large-block threshold, then release.
         let blocks: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8; 16 << 20]).collect();
         let sum: u64 = blocks.iter().map(|b| u64::from(b[b.len() - 1])).sum();
         assert_eq!(sum, (0..8u64).sum());
@@ -328,22 +257,14 @@ mod tests {
         if cfg!(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))) {
             assert_eq!(released, 0);
         }
-        // The allocator must still work normally afterwards.
         let again = vec![7u8; 16 << 20];
         assert_eq!(again[again.len() - 1], 7);
     }
 
-    /// What a background preview build leaves behind: decode-sized buffers allocated and freed on
-    /// worker threads (their own arenas), below the raised mmap threshold. glibc keeps those pages
-    /// until `malloc_trim` runs; before it was called, nothing was released here.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn glibc_releases_what_worker_threads_freed() {
-        // free one mmapped block first: glibc then raises its mmap threshold past this size, so
-        // the blocks below come from the arenas, as decode buffers do after the first few
         drop(vec![1u8; 20 << 20]);
-        // each worker leaves a small block above its large ones (a cached thumbnail, say), so the
-        // free pages below it can't go back by trimming the heap's top: only `malloc_trim` frees them
         let workers: Vec<_> = (0..4)
             .map(|t| {
                 std::thread::spawn(move || {
@@ -363,13 +284,11 @@ mod tests {
 
     #[test]
     fn lowered_threads_keep_working() {
-        // a thread at the lowest priority keeps working
         {
             let (changed, sum) = std::thread::spawn(|| (super::lowest_thread_priority(), (0..1000u64).sum::<u64>())).join().unwrap();
             assert_eq!(sum, 499_500);
             assert_eq!(changed, cfg!(windows));
         }
-        // a lowered thread keeps working
         {
             let (changed, again, sum) = std::thread::spawn(|| {
                 let changed = super::lower_thread_priority();
@@ -393,7 +312,6 @@ mod tests {
         super::fsync(&f).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"data");
         let _ = std::fs::remove_file(&p);
-        // a directory opened read-only can be synced too; what fails is an error, not a panic
         if let Ok(d) = std::fs::File::open(std::env::temp_dir()) {
             let _ = super::fsync(&d);
         }

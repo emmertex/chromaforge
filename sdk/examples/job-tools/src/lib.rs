@@ -1,11 +1,4 @@
-//! Example plug-in. Build: `cargo build --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/job_tools.wasm` from the Plug-in Manager.
-//!
-//! - **Check Photos** (menu command, a job): works through the selected photos on a worker, a few
-//!   per call, with a row in the activity stack. For each photo it reads the catalog
-//!   (`photo.inspect`), counts it done (or failed, with the reason), and marks it `checked` in the
-//!   plug-in's own metadata namespace. Between calls it goes on with `{continue: next}`; the row's ✕
-//!   stops it, and it says how far it got.
+//! Example: job-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host, job};
@@ -22,7 +15,6 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// Photos one call works through: each call stays well inside the per-call budget.
 const PER_CALL: usize = 10;
 
 fn handle(req: &Request) -> Result<Value, String> {
@@ -32,7 +24,6 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// One call of the job: the next [`PER_CALL`] photos from `state` (the index of the next photo).
 fn check(req: &Request) -> Result<Value, String> {
     let photos = req.selection();
     if photos.is_empty() {

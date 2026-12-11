@@ -1,19 +1,3 @@
-//! The denoised picture as cached data, and the blend the Amount slider controls.
-//!
-//! A product is camera RGB at the sensor's resolution (what the model gave, before the raw's own opcodes and
-//! crop), kept as half floats in strips of rows, each strip byte-shuffled and deflated with its own checksum.
-//! It is derived data: any problem reading it (missing, truncated, corrupt, made for another photo or model) is
-//! just a cache miss, never a panic, and the picture can be made again. Two questions about a file cost different
-//! amounts: [`is_current`] reads only its start and length (cheap enough to ask of every photo in a library), while
-//! [`verify`] reads every strip and checks its checksum (what to ask before a product is trusted or when one that
-//! looks current turns out unreadable). Reading never repairs or removes a file; the caller decides.
-//!
-//! File: `LCDN`, version, three reserved zero bytes, header length, header JSON (`width`, `height`, `strip`, `key`),
-//! then for each strip its compressed length and CRC-32, then the strips' bytes. `key` says what the product was made
-//! from (the photo's content, the model, this code's version, the settings it depends on); a file with another key is
-//! stale. A file with anything the reader does not know (another version, a reserved byte set, another header key) is
-//! refused rather than read as if the extra were absent.
-
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 

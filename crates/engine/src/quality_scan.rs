@@ -64,7 +64,6 @@ pub struct ScanOptions {
     pub apply_flags: bool,
     /// Measure photos that carry a score already, and overwrite their score.
     pub rescan: bool,
-    /// The factors measured and their weights.
     pub weights: QualityWeights,
     /// Measure sharpness inside the photo's detected face boxes (the catalog's face regions) so a
     /// deliberately soft background (Portrait Mode, bokeh) does not lower the score; a photo with

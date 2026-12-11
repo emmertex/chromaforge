@@ -163,7 +163,6 @@ fn hostile_and_unsuitable_photos_give_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // AI Super Resolution and AI Sharpen with a stand-in upscaler (adapted from upstream #3493)
 
 mod ai {

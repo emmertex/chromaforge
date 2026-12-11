@@ -1,10 +1,3 @@
-//! The Advanced Search panel (issue #846): a dedicated dialog with granular structured field
-//! filtering, organised in collapsible categories. It edits a draft ([`Search`]); Search runs
-//! `library.advancedSearch`, whose results the grid shows as a filtered view. Categories the
-//! catalog cannot support yet (audio/video codec and frame rate) show present but disabled, and
-//! a refused query (a typo in a number, an unsupported condition) is an error toast, never a
-//! crash and never a silently empty grid.
-
 use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 
@@ -12,9 +5,6 @@ use crate::dialog_frame;
 use crate::i18n::tr;
 use crate::{LccApp, text_field};
 
-/// One numeric range of the panel: its two ends as the user is typing them. Numbers stay text
-/// until Search, so a half-typed value survives the frame; they are parsed and named at Search
-/// time ([`draft_query`]).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NumEdits {
@@ -25,37 +15,32 @@ pub struct NumEdits {
     pub iso: [String; 2],
     pub aperture: [String; 2],
     pub duration: [String; 2],
-    /// Shutter speed in camera notation (`1/250`) or seconds — the query keeps it as text too.
+
     pub shutter: [String; 2],
-    /// The face-count condition as typed (a count, `3+`, `<=4`, `1-5`, `none`, `any`).
+
     pub face_count: String,
-    /// File size, MB.
+
     pub file_size: [String; 2],
-    /// Exposure bias, EV (negative values allowed).
+
     pub exposure_bias: [String; 2],
-    /// Date spans as typed (a year, a month or a day each end): taken, imported, last edited.
+
     pub captured: [String; 2],
     pub imported: [String; 2],
     pub edited: [String; 2],
 }
 
-/// The Advanced Search panel's draft: the structured query's text and choice fields, plus the
-/// numeric ranges and comma lists as they are being typed. `query`, `num` and `album` are the first
-/// search group (its match and how the groups combine live in `query`); `groups` the further ones
-/// (issue #1135).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Search {
     pub query: Box<lcc_catalog::advanced_search::AdvancedSearch>,
-    /// Boxed, so an open dialog's draft stays small beside the other dialogs.
+
     pub num: Box<NumEdits>,
-    /// Which collection the File category names (`None` = any).
+
     pub album: Option<u64>,
-    /// The search groups after the first.
+
     pub groups: Vec<GroupDraft>,
 }
 
-/// One further search group of the draft, as [`Search`] holds the first.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct GroupDraft {
@@ -64,7 +49,6 @@ pub struct GroupDraft {
     pub album: Option<u64>,
 }
 
-/// One numeric range end as typed (`""` = no bound), or an error naming the field.
 fn range_end(field: &str, text: &str) -> Result<Option<f64>, String> {
     let s = text.trim();
     if s.is_empty() {
@@ -73,7 +57,6 @@ fn range_end(field: &str, text: &str) -> Result<Option<f64>, String> {
     s.parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or_else(|| format!("{}: {s:?} is not a number", tr(field)))
 }
 
-/// One numeric range, or an error naming the field; a reversed range is an error too.
 fn num_range(field: &str, edits: &[String; 2]) -> Result<lcc_catalog::advanced_search::Range, String> {
     let (min, max) = (range_end(field, &edits[0])?, range_end(field, &edits[1])?);
     if let (Some(min), Some(max)) = (min, max)
@@ -84,8 +67,6 @@ fn num_range(field: &str, edits: &[String; 2]) -> Result<lcc_catalog::advanced_s
     Ok(lcc_catalog::advanced_search::Range { min, max })
 }
 
-/// Search clicked: the draft as the query `library.advancedSearch` runs, or the first problem
-/// with it (a half-typed number, a reversed range) as an error naming the field.
 pub fn draft_query(search: &Search) -> Result<lcc_catalog::advanced_search::AdvancedSearch, String> {
     let mut q = draft_group(&search.query, &search.num, search.album)?;
     q.groups = Vec::new();
@@ -94,11 +75,10 @@ pub fn draft_query(search: &Search) -> Result<lcc_catalog::advanced_search::Adva
         group.groups = Vec::new();
         q.groups.push(group);
     }
-    // validated here (not only in the command), so the panel stays open on the problem
+
     q.to_filter().map(|_| q)
 }
 
-/// One search group of the draft as its query, its numbers and lists read.
 fn draft_group(
     query: &lcc_catalog::advanced_search::AdvancedSearch,
     num: &NumEdits,
@@ -133,16 +113,12 @@ fn draft_group(
     Ok(q)
 }
 
-/// Where a category's open/closed state lives: a global id, not one derived from the parent
-/// `Ui`. The dialog body switches between a plain scope and a scroll area as its height crosses
-/// the room left (`ModalLayout::body`), which changes every parent-derived id; egui's own
-/// `CollapsingHeader` state was lost on each switch and fell back to "open because the category
-/// exists", so an expanded section could not be collapsed again (#1134).
+/// Category open/closed state id: global, not parent-derived. The body switches scope↔scroll area as its height crosses
+/// the room left (`ModalLayout::body`), changing every parent-derived id, so `CollapsingHeader` state was lost.
 fn section_state_id(id: &str) -> egui::Id {
     egui::Id::new(("advanced-search-section", id))
 }
 
-/// Whether category `id` is expanded; `default` until the user toggles it.
 fn section_open(ctx: &egui::Context, id: &str, default: bool) -> bool {
     ctx.data(|d| d.get_temp::<bool>(section_state_id(id))).unwrap_or(default)
 }
@@ -151,9 +127,6 @@ fn set_section_open(ctx: &egui::Context, id: &str, open: bool) {
     ctx.data_mut(|d| d.insert_temp(section_state_id(id), open));
 }
 
-/// A collapsible rule category: a `CollapsingHeader` whose content creates the category on first
-/// open (an empty category constrains nothing, so leaving one expanded is harmless). Its open
-/// state is kept under [`section_state_id`] so it survives the body's layout switches.
 fn section<T: Default>(ui: &mut egui::Ui, id: &str, title: &str, value: &mut Option<T>, add: impl FnOnce(&mut egui::Ui, &mut T)) {
     let open = section_open(ui.ctx(), id, value.is_some());
     let shown = egui::CollapsingHeader::new(RichText::new(tr(title)).strong()).id_salt(id).open(Some(open)).show(ui, |ui| {
@@ -164,8 +137,6 @@ fn section<T: Default>(ui: &mut egui::Ui, id: &str, title: &str, value: &mut Opt
     set_section_open(ui.ctx(), id, open);
 }
 
-/// One search group: how its conditions combine, its words field and one collapsible category per
-/// rule group. `sfx` keeps its widget ids apart from the other groups' (empty for the first).
 fn group_body(
     ui: &mut egui::Ui,
     q: &mut lcc_catalog::advanced_search::AdvancedSearch,
@@ -298,9 +269,6 @@ fn group_body(
     });
 }
 
-/// The dialog's body (issue #1135): the first search group, then each further group with its own
-/// match and a Remove button, how the groups combine, and Add Search Group, Clear All Groups and
-/// Reset.
 pub fn body(ui: &mut egui::Ui, search: &mut Search, app: &LccApp, choices: &Choices) {
     group_body(ui, &mut search.query, &mut search.num, &mut search.album, app, choices, "");
     let mut remove: Option<usize> = None;
@@ -354,7 +322,6 @@ pub fn body(ui: &mut egui::Ui, search: &mut Search, app: &LccApp, choices: &Choi
     });
 }
 
-/// How a search group's conditions combine (issue #1135): all, any, none, or not all of them.
 fn match_row(ui: &mut egui::Ui, id: &str, value: &mut lcc_catalog::advanced_search::SearchMatch) {
     use lcc_catalog::advanced_search::SearchMatch;
     let label = |m: SearchMatch| match m {
@@ -373,14 +340,12 @@ fn match_row(ui: &mut egui::Ui, id: &str, value: &mut lcc_catalog::advanced_sear
     });
 }
 
-/// A text row: the label in a form's label column, the field in the control column.
 fn text_row(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, hint: &str) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         text_field::TextField::singleline(id, value).hint(tr(hint)).width(f32::INFINITY).show(ui);
     });
 }
 
-/// A numeric range: two small fields, from and to, either left blank for "no bound".
 fn range_row(ui: &mut egui::Ui, id: &str, label: &str, edits: &mut [String; 2]) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         ui.horizontal(|ui| {
@@ -425,11 +390,9 @@ fn gps_row(ui: &mut egui::Ui, id: &str, l: &mut lcc_catalog::advanced_search::Lo
     });
 }
 
-/// The month names the Capture month list shows, January first.
 const MONTH_NAMES: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-/// A numbered choice (a month, a day of the month) as a combo box: `any` clears it, `names[n - 1]` names `n`.
 fn number_choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<u8>, any: &str, names: &[&str]) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         let name = |n: u8| usize::from(n).checked_sub(1).and_then(|i| names.get(i)).copied();
@@ -443,7 +406,6 @@ fn number_choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<u8
     });
 }
 
-/// Whether the flash fired: any, fired or did not fire.
 fn flash_row(ui: &mut egui::Ui, id: &str, value: &mut Option<bool>) {
     dialog_frame::form_row(ui, tr("Flash"), |ui| {
         ui.horizontal(|ui| {
@@ -455,8 +417,6 @@ fn flash_row(ui: &mut egui::Ui, id: &str, value: &mut Option<bool>) {
     });
 }
 
-/// A choice drawn as a combo box of `(stored value, shown label)` pairs; the `None` row clears
-/// the choice.
 fn choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<String>, options: &[(Option<&'static str>, &'static str)]) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         let shown = value
@@ -486,8 +446,6 @@ fn album_row(ui: &mut egui::Ui, album: &mut Option<u64>, app: &LccApp, sfx: &str
     });
 }
 
-/// What the library holds, for the panel's lists (issue #1135): each list's values once (the first spelling of a
-/// name kept), sorted. Read again only when the catalog changed ([`choices`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choices {
     pub cameras: Vec<String>,
@@ -498,7 +456,6 @@ pub struct Choices {
 }
 
 impl Choices {
-    /// The values of the library's photos.
     pub fn of(catalog: &lcc_catalog::Catalog) -> Self {
         let fields = ["camera", "lens", "format", "keyword", "person"];
         let mut seen: [std::collections::BTreeMap<String, String>; 5] = Default::default();
@@ -514,7 +471,6 @@ impl Choices {
     }
 }
 
-/// The library's [`Choices`], kept until the catalog changes.
 pub fn choices(app: &mut LccApp) -> std::sync::Arc<Choices> {
     let revision = app.session.catalog.revision;
     if let Some((r, c)) = &app.caches.search_choices
@@ -527,13 +483,10 @@ pub fn choices(app: &mut LccApp) -> std::sync::Arc<Choices> {
     c
 }
 
-/// A value as a list shows it: a keyword's levels apart.
 fn shown_value(v: &str) -> String {
     v.replace('|', " › ")
 }
 
-/// A list picked from the library's values (issue #1135): "Any" until something is ticked; the popup narrows as
-/// you type. A ticked value the library no longer has stays listed, so it can be unticked.
 fn pick_row(ui: &mut egui::Ui, id: &str, label: &str, chosen: &mut Vec<String>, values: &[String]) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         let shown = match chosen.as_slice() {
@@ -585,7 +538,6 @@ fn pick_row(ui: &mut egui::Ui, id: &str, label: &str, chosen: &mut Vec<String>, 
     });
 }
 
-/// A yes/no condition on its own row.
 fn check_row(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) {
     dialog_frame::form_row(ui, "", |ui| {
         let r = ui.checkbox(value, tr(label));
@@ -593,7 +545,6 @@ fn check_row(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) {
     });
 }
 
-/// How a category's list condition combines: `any` (at least one) or `all` (every one).
 fn op_row(ui: &mut egui::Ui, id: &str, label: &str, value: &mut lcc_catalog::MatchOp) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         ui.push_id(id, |ui| {
@@ -605,7 +556,6 @@ fn op_row(ui: &mut egui::Ui, id: &str, label: &str, value: &mut lcc_catalog::Mat
     });
 }
 
-/// A condition the catalog cannot support yet: present, with its input greyed out.
 fn unsupported_row(ui: &mut egui::Ui, label: &str) {
     dialog_frame::form_row(ui, tr(label), |ui| {
         ui.label(RichText::new(tr("not supported yet")).weak());
@@ -616,8 +566,6 @@ fn unsupported_row(ui: &mut egui::Ui, label: &str) {
 mod section_tests {
     use super::*;
 
-    /// Draws one category, either directly or inside a scroll area (the two layouts the dialog
-    /// body switches between), and reports whether its content was shown.
     fn frame(ctx: &egui::Context, scrolled: bool, value: &mut Option<u8>) -> bool {
         let mut shown = false;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -640,7 +588,7 @@ mod section_tests {
         set_section_open(&ctx, "asTest", true);
         assert!(frame(&ctx, false, &mut value), "expanding shows the category");
         assert!(value.is_some(), "the category exists once expanded");
-        // the user collapses it; the body then flips between a scope and a scroll area
+
         set_section_open(&ctx, "asTest", false);
         for scrolled in [true, false, true, false] {
             assert!(!frame(&ctx, scrolled, &mut value), "a collapsed category reopened after a layout switch");
@@ -659,8 +607,6 @@ mod group_tests {
     use serde_json::json;
     use std::time::Duration;
 
-    /// Issue #1135: each further group of the draft is read like the first (its typed numbers and lists), and a
-    /// problem in one names its group.
     #[test]
     fn the_draft_reads_every_search_group() {
         let mut search = Search::default();
@@ -682,8 +628,6 @@ mod group_tests {
         assert!(e.contains('2'), "the group is named: {e}");
     }
 
-    /// Dates, file size and exposure bias are typed as text and read at Search: a negative bias is fine, a date the
-    /// rules can't read is an error naming the field.
     #[test]
     fn the_draft_reads_dates_file_size_and_exposure_bias() {
         let mut search = Search::default();
@@ -704,8 +648,6 @@ mod group_tests {
         assert!(e.contains("last spring"), "{e}");
     }
 
-    /// The panel adds a group, takes a second group's match, removes the group and resets, by its buttons; Search
-    /// runs the query with its groups.
     #[test]
     fn the_panel_adds_and_removes_search_groups() {
         const T: Duration = Duration::from_secs(20);
@@ -717,8 +659,7 @@ mod group_tests {
             assert_eq!(r["ok"], true, "{method}: {r}");
             h.settle(Duration::from_secs(60));
         };
-        // a widget below the fold is scrolled to first, clear of the panel's button row (the pointer rests on the
-        // panel after a click)
+
         let click = |h: &mut Headless, id: &str| {
             let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
             for _ in 0..20 {
@@ -750,7 +691,7 @@ mod group_tests {
         assert_eq!(draft(&h).query.groups_match, GroupsMatch::Any);
         click(&mut h, "button:asRemoveGroup:0");
         assert_eq!(draft(&h).groups.len(), 1);
-        // a second group asking for videos, any group: Search shows the matches
+
         if let Some(crate::state::Dialog::AdvancedSearch { search }) = &mut h.app.ui.dialog {
             search.query.photograph =
                 Some(lcc_catalog::advanced_search::PhotographCategory { camera: "no such camera".into(), ..Default::default() });
@@ -768,8 +709,6 @@ mod group_tests {
         assert_eq!(draft(&h), Search::default());
     }
 
-    /// Issue #1135 phase 2: the lists hold what the library has, once each; picking a camera from its list and
-    /// Search shows that camera's photos; "Without a camera" adds the photos with none.
     #[test]
     fn a_camera_picked_from_the_librarys_list_narrows_the_grid() {
         const T: Duration = Duration::from_secs(20);

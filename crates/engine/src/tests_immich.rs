@@ -45,7 +45,6 @@ struct Fake {
     assets: Vec<(Value, Vec<u8>)>,
     /// Asset id → the XMP sidecar the server holds for it.
     sidecars: std::collections::HashMap<String, Vec<u8>>,
-    /// The version `/server/version` answers (`None`: v3.3.1).
     version: Option<Value>,
     /// The account's unlock PIN and password (`None`: no such secret), and whether the session is
     /// elevated (locked-folder assets are listed, `GET /auth/status` says so).

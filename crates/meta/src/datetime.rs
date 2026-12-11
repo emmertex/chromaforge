@@ -323,7 +323,6 @@ mod tests {
         assert_eq!(DateTime::parse_offset("-18:01"), None);
         assert_eq!(DateTime::parse_offset("   :  "), None);
         assert_eq!(DateTime::parse_offset("+99:00"), None);
-        // offset rejects short minute field
         {
             assert_eq!(DateTime::parse_offset("+08:5"), None);
             assert_eq!(DateTime::parse_offset("+1:2"), None);
@@ -380,7 +379,6 @@ mod tests {
         ] {
             assert!(DateTime::parse_iso(value).is_none(), "accepted malformed timestamp {value:?}");
         }
-        // iso rejects single digit clock fields
         {
             for value in ["2024-06-01T1:02:03Z", "2024-06-01T01:2:03Z"] {
                 assert!(DateTime::parse_iso(value).is_none(), "accepted malformed timestamp {value:?}");

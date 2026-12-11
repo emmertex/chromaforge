@@ -69,7 +69,6 @@ mod tests {
         for b in BUILTINS {
             assert!(find(Some(b.make), b.model).is_some(), "{} {}", b.make, b.model);
         }
-        // matching
         {
             assert!(covers(Some("NIKON CORPORATION"), "NIKON Z5_2") && covers(None, "Z5_2") && covers(Some("Nikon"), "nikon z5_2"));
             assert!(!covers(Some("NIKON CORPORATION"), "NIKON Z5") && !covers(Some("SONY"), "Z5_2") && !covers(None, "") && !covers(None, "NIK"));

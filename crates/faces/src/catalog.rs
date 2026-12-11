@@ -1,28 +1,4 @@
-//! Your own list of models to download: `catalog.json` in the models folder.
-//!
-//! The app's built-in list only holds models whose terms let the project point at them. Anything else (a stronger
-//! recogniser whose weights are for research use, a model you trained, a mirror you trust) can be added by you: each entry
-//! is a model manifest (the same fields as a `face-model.json`) plus the address to fetch it from, and it then gets the same
-//! Download button as a built-in one, with its licence notice shown before anything is fetched. The app ships and links to
-//! none of them; what the file says, and whether you may use the weights, is yours to check.
-//!
-//! ```json
-//! { "models": [ {
-//!     "id": "my-recogniser", "name": "My recogniser", "version": "1", "role": "embedder",
-//!     "url": "https://example.org/weights/recogniser.onnx",
-//!     "sha256": "…64 lowercase hex digits…", "sizeBytes": 166000000,
-//!     "licence": { "name": "Research use only", "commercial": "no", "notice": "Not for commercial use." },
-//!     "provenance": "Trained on …",
-//!     "output": { "kind": "embedding", "dim": 512 },
-//!     "thresholds": { "matchCosine": 0.4 },
-//!     "speed": 1.7
-//! } ] }
-//! ```
-//!
-//! `speed` (optional) is how many times faster the model is than a ResNet-100, shown in Settings instead of timings.
-//! `input` may be left out (112 × 112 RGB, `(x − 127.5) / 127.5`, the ArcFace convention). The file is untrusted: it is read
-//! with a size limit, every entry is validated, and a bad entry is reported and skipped, never a reason to refuse the rest.
-//! The `sha256` and `sizeBytes` are required, since they are what a downloaded file is checked against.
+//! User-supplied `catalog.json` parser. Entries are manifests + download `url` (`sha256` and `sizeBytes` required); untrusted input is size-bounded and bad entries are skipped with errors recorded.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,12 +6,9 @@ use serde_json::Value;
 use crate::known::{self, Download};
 use crate::manifest::{self, ModelManifest, Role};
 
-/// Largest `catalog.json` we read.
 pub const MAX_CATALOG_BYTES: usize = 256 * 1024;
-/// Most entries we take from it.
 pub const MAX_ENTRIES: usize = 50;
 
-/// One model from the catalog: its manifest, where to fetch it and what to call the file meanwhile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub manifest: ModelManifest,
@@ -44,7 +17,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// What the download machinery needs. (`sha256` and `size_bytes` are present: [`parse`] requires them.)
     pub fn download(&self) -> Option<Download> {
         Some(Download {
             id: self.manifest.id.clone(),
@@ -56,11 +28,9 @@ impl Entry {
     }
 }
 
-/// What a catalog file holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     pub entries: Vec<Entry>,
-    /// One plain sentence for each entry (or the file) that could not be used.
     pub errors: Vec<String>,
 }
 
@@ -71,7 +41,6 @@ struct Raw {
     manifest: ModelManifest,
 }
 
-/// A file name for the download, from the address: letters, digits, `.`, `_`, `-`, ending in `.onnx`.
 fn file_name_of(url: &str) -> String {
     let last = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
     let clean: String = last.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(80).collect();

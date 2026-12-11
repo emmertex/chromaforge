@@ -10,15 +10,8 @@ use crate::error::{PsdError, Result};
 use crate::header::{Version, row_bytes};
 use crate::io::Reader;
 
-/// Maximum number of decoded bytes a single decode call may produce: 8 GiB on
-/// 64-bit targets, 2 GiB elsewhere (the same budget as `photocraft-codecs`'
-/// default `Limits::max_alloc`).
-///
-/// The decoders bound their output by their input on their own (RLE expands
-/// at most 64x, Raw needs every byte present), so this is a backstop against
-/// decompression bombs, not the main guard. It has to fit real PSBs: a
-/// 30000² RGB merged image is 2.7 GB, and a 33000² 16-bit layer channel is
-/// 2.2 GB, both of which a 2 GiB cap turned into empty layers (#375).
+/// Max decoded bytes per call: 8 GiB (64-bit) / 2 GiB (32-bit), matching `photocraft-codecs`.
+/// Backstop against decompression bombs; must exceed 2 GiB for large PSBs (#375).
 pub const MAX_DECODED_BYTES: u64 = if cfg!(target_pointer_width = "64") { 8 << 30 } else { 2 << 30 };
 
 /// Compression method stored before channel / image data.

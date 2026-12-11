@@ -1,19 +1,6 @@
-//! The catalog's vignetting maps (Capture One's LCC "Uniform Light"): each map once, keyed by its id (the SHA-256
-//! of its canonical JSON, [`VignettingMapId::of`]), and linked to the reference photo it was measured from. A photo's
-//! develop settings hold only the id (`Optics::vignetting_calibration`), so its History steps and Versions share the map.
-//!
-//! **Append-only.** No op removes a map: removing the reference photo, deleting its file, clearing History, undo
-//! (the inverse of [`crate::Op::AddVignettingMap`] is an empty batch) and every save keep the table whole, so a photo
-//! that references a map never loses it. A map is self-contained: nothing reads the reference raw again.
-//!
-//! **Withdrawn.** A map can be withdrawn as a reference ([`crate::Op::SetVignettingMapState`], undoable): Apply
-//! doesn't pick it any more, the photos that use it keep it. Create adds a map withdrawn and then puts it in use, so
-//! undoing a Create withdraws its map rather than leaving it to be picked as the newest.
-//!
-//! **The reference link.** Photo ids are unique only within one catalog, so a link is trusted only here: the
-//! portable form of settings (sidecars, presets, the clipboard, peers) never carries it, Export / Import as Catalog
-//! remaps it ([`crate::transfer`]), and [`reference_photo`] uses a stored id only when that photo's file has the
-//! map's reference SHA-1, else finds the photo by that SHA-1.
+//! Vignetting calibration maps (LCC "Uniform Light"), keyed by canonical-JSON SHA-256 (`VignettingMapId::of`).
+//! Append-only: never removed by ops/undo/save; `withdrawn` hides from Apply without breaking existing users.
+//! Portable settings omit photo links; `reference_photo` verifies stored `PhotoId` against `source.sha1` (fallback: SHA-1 scan).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,24 +10,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, Photo, PhotoId};
 
-/// One map in the catalog.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VignettingMapRecord {
     pub map: EmbeddedVignettingMap,
-    /// The photo in this catalog the map was measured from, when known (see [`reference_photo`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<PhotoId>,
-    /// When the map came into this catalog (ISO 8601).
+    /// ISO 8601.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub added: String,
-    /// Withdrawn as a reference ([`crate::Op::SetVignettingMapState`]): Apply doesn't pick it. The photos that use
-    /// it keep it, and the map stays in the table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
 }
 
-/// What a photo is to Vignetting Calibration ([`Catalog::vignetting_reference_state`]): the reference of a map in
-/// use, or of maps that are all withdrawn. A photo that is neither isn't a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReferenceState {
@@ -49,7 +30,6 @@ pub enum ReferenceState {
 }
 
 impl ReferenceState {
-    /// The value the library filter and the smart-collection rule use: `reference`, `withdrawn`.
     pub fn as_str(self) -> &'static str {
         match self {
             ReferenceState::Reference => "reference",
@@ -59,14 +39,12 @@ impl ReferenceState {
 }
 
 impl VignettingMapRecord {
-    /// Whether the record can be used under `id`: a valid map whose own id is `id`.
     pub fn fits(&self, id: &VignettingMapId) -> bool {
         self.map.is_valid() && VignettingMapId::of(&self.map) == *id
     }
 }
 
-/// Read the table leniently: a row that doesn't parse, isn't a valid map or isn't filed under its own id is left out
-/// (with a warning); the rest loads.
+/// Lenient deserializer: invalid/mismatched-id rows are logged and skipped.
 pub(crate) fn de_table<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<std::collections::BTreeMap<VignettingMapId, Arc<VignettingMapRecord>>, D::Error> {
@@ -83,21 +61,17 @@ pub(crate) fn de_table<'de, D: serde::Deserializer<'de>>(
     Ok(out)
 }
 
-/// A table row from its key and JSON, when it is a usable one.
 pub(crate) fn read_row(key: &str, v: &serde_json::Value) -> Option<(VignettingMapId, VignettingMapRecord)> {
     let id = VignettingMapId::parse(key)?;
     let r: VignettingMapRecord = serde_json::from_value(v.clone()).ok()?;
     r.fits(&id).then_some((id, r))
 }
 
-/// The ids of the maps a settings value references.
 fn ids_of(s: &DevelopSettings) -> Option<&VignettingMapId> {
     s.optics.vignetting_calibration.as_ref()
 }
 
 impl Photo {
-    /// Every vignetting map this photo's settings reference: its current settings, History steps, Versions, the
-    /// import look and state, and the Before view's.
     pub fn vignetting_map_ids(&self) -> impl Iterator<Item = &VignettingMapId> {
         std::iter::once(&self.develop)
             .chain(self.history.iter().map(|h| &h.settings))
@@ -110,8 +84,6 @@ impl Photo {
 }
 
 impl crate::Op {
-    /// Every vignetting map the settings this op writes reference (a batch's ops' too): what has to be in the
-    /// table for them to render.
     pub fn vignetting_map_ids(&self, out: &mut impl FnMut(&VignettingMapId)) {
         use crate::Op;
         let mut one = |s: &DevelopSettings| {
@@ -132,22 +104,17 @@ impl crate::Op {
     }
 }
 
-/// The reference photo of map `id` in this catalog, by the cross-catalog rule: the stored photo id only when that
-/// photo is here (not deleted) and its file's SHA-1 is the map's reference SHA-1; else the first photo here with that
-/// SHA-1; else none (the reference is no longer in this catalog; the map still applies).
 pub fn reference_photo(cat: &Catalog, id: &VignettingMapId) -> Option<PhotoId> {
     reference_of(cat, cat.vignetting_map(id)?, None)
 }
 
-/// [`reference_photo`] of a record (one not in the table yet, too). `by_sha` is a lookup of the photos by
-/// lower-case SHA-1 when the caller has one (else the photos are scanned).
 fn reference_of(cat: &Catalog, r: &VignettingMapRecord, by_sha: Option<&HashMap<String, Vec<PhotoId>>>) -> Option<PhotoId> {
     let sha = r.map.source.sha1.as_deref().filter(|s| !s.is_empty())?;
     let here = |p: &Photo| !p.deleted && p.sha1.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sha));
     if let Some(p) = r.photo.and_then(|pid| cat.photo(pid)).filter(|p| here(p)) {
         return Some(p.id);
     }
-    // (a virtual copy shares its master's file: the master is the reference)
+    // Prefer master over virtual copies.
     let mut found: Vec<&Arc<Photo>> = match by_sha {
         Some(m) => m.get(&sha.to_ascii_lowercase()).into_iter().flatten().filter_map(|id| cat.photo(*id)).filter(|p| here(p)).collect(),
         None => cat.photos().filter(|p| here(p)).collect(),
@@ -156,13 +123,10 @@ fn reference_of(cat: &Catalog, r: &VignettingMapRecord, by_sha: Option<&HashMap<
     found.first().map(|p| p.id)
 }
 
-/// The reference photo of a record about to be added (see [`reference_photo`]).
 pub(crate) fn reference_of_record(cat: &Catalog, r: &VignettingMapRecord) -> Option<PhotoId> {
     reference_of(cat, r, None)
 }
 
-/// Every reference photo in the catalog and its state: [`ReferenceState::Reference`] when any of the maps measured
-/// from it is in use, else [`ReferenceState::Withdrawn`]. Derived from the table, never stored.
 pub(crate) fn reference_states(cat: &Catalog) -> HashMap<PhotoId, ReferenceState> {
     let mut out = HashMap::new();
     if cat.vignetting_maps.is_empty() {
@@ -187,19 +151,14 @@ pub(crate) fn reference_states(cat: &Catalog) -> HashMap<PhotoId, ReferenceState
 }
 
 impl Catalog {
-    /// What photo `id` is to Vignetting Calibration (`None`: not a reference). Built from the vignetting-map table
-    /// on first use after any op that can change it, so it is never stale.
     pub fn vignetting_reference_state(&self, id: PhotoId) -> Option<ReferenceState> {
         self.vignetting_reference_states().get(&id).copied()
     }
 
-    /// Whether photo `id` is the reference of a map in use: what the library filter, the smart-collection rule and the
-    /// thumbnail marker show (a withdrawn reference is a normal photo to them).
     pub fn is_vignetting_reference(&self, id: PhotoId) -> bool {
         self.vignetting_reference_state(id) == Some(ReferenceState::Reference)
     }
 
-    /// Every reference photo and its state ([`Catalog::vignetting_reference_state`]).
     pub fn vignetting_reference_states(&self) -> &HashMap<PhotoId, ReferenceState> {
         self.index.vignetting_references.get_or_init(|| reference_states(self))
     }

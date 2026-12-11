@@ -1579,3 +1579,47 @@ fn every_source_of_a_preview_inside_a_raw_strip_is_read_whole() {
         }
     }
 }
+
+/// A Hasselblad-style plain CFA TIFF (3FR / FFF): its only preview is an uncompressed RGB image in IFD0, bigger than the
+/// planner's bulk threshold. The header plan reads it whole, as `embedded_preview` does, so a file read in part shows the
+/// same preview as the whole file (the nightly's coverage-1639.fff read zeros there).
+#[test]
+fn a_plain_cfa_tiffs_rgb_preview_is_read_by_the_header_plan() {
+    use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let (pw, ph) = (320u32, 300u32);
+    let rgb: Vec<u8> = (0..pw * ph * 3).map(|i| (i % 251) as u8 ^ 0x5c).collect();
+    let (rw, rh) = (512u32, 400u32);
+    let raw_samples: Vec<u8> = (0..rw * rh).flat_map(|i| (((i * 37) % 4000) as u16 + 300).to_le_bytes()).collect();
+    let mut raw = IfdBuilder::new();
+    raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![rw]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![rh]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+    raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+    raw.set_image(ImageData::Strips { rows_per_strip: rh, strips: vec![raw_samples] });
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]));
+    ifd0.set(t::IMAGE_WIDTH, Value::Long(vec![pw]));
+    ifd0.set(t::IMAGE_LENGTH, Value::Long(vec![ph]));
+    ifd0.set(t::BITS_PER_SAMPLE, Value::Short(vec![8, 8, 8]));
+    ifd0.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+    ifd0.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::RGB]));
+    ifd0.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+    ifd0.set(t::MAKE, Value::Ascii("Hasselblad".into()));
+    ifd0.set(t::COLOR_MATRIX_1, Value::SRational(vec![(5, 10), (-1, 10), (0, 10), (-5, 10), (12, 10), (3, 10), (-1, 10), (2, 10), (6, 10)]));
+    ifd0.set(t::AS_SHOT_NEUTRAL, Value::Rational(vec![(2, 5), (1, 1), (3, 5)]));
+    ifd0.set_image(ImageData::Strips { rows_per_strip: ph, strips: vec![rgb] });
+    ifd0.add_sub_ifd(raw);
+    let file = TiffWriter::default().write(&[ifd0]).expect("a TIFF");
+    assert_eq!(lcc_raw::probe(&file), Some(lcc_raw::RawFormat::CfaTiff));
+    let whole = lcc_raw::embedded_preview(&file);
+    assert!(whole.is_some(), "the RGB image is the file's preview");
+    for fill in [0u8, 0xff] {
+        let r = run(&file, 64 * 1024, fill);
+        assert_eq!(r.plan, HeaderPlan::Ready, "fill {fill:#x}");
+        assert!(r.loaded.total() < file.len() as u64, "the raw samples are not read");
+        assert!(lcc_raw::embedded_preview(&r.buf) == whole, "fill {fill:#x}: the preview read in part differs from the whole file's");
+    }
+}

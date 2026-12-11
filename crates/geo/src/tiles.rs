@@ -1,13 +1,10 @@
-//! Tile servers: an XYZ URL template, attribution and zoom range. OpenStreetMap is the default
-//! (its tile usage policy: a real User-Agent, attribution on screen, no bulk downloading — the
-//! app only fetches what is on screen and caches it). Users add their own servers.
+//! XYZ tile servers (OSM default: real User-Agent, on-screen attribution, no bulk download).
 
 use serde::{Deserialize, Serialize};
 
 use crate::GeoError;
 use crate::mercator::{MAX_ZOOM, TileKey};
 
-/// What a server draws (the style picker groups by it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TileKind {
@@ -17,16 +14,12 @@ pub enum TileKind {
     Satellite,
 }
 
-/// One XYZ tile server.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TileServer {
-    /// Stable id (the cache folder name): `[a-z0-9-]`.
     pub id: String,
     pub name: String,
-    /// `https://…/{z}/{x}/{y}.png`; `{s}` picks one of `subdomains`.
     pub url: String,
-    /// Shown on the map, always.
     pub attribution: String,
     #[serde(default = "default_max_zoom")]
     pub max_zoom: u8,
@@ -41,7 +34,6 @@ fn default_max_zoom() -> u8 {
 }
 
 impl TileServer {
-    /// A user-added server; checks the template.
     pub fn custom(id: &str, name: &str, url: &str, attribution: &str, max_zoom: u8, kind: TileKind) -> Result<TileServer, GeoError> {
         let s = TileServer {
             id: id.to_string(),
@@ -77,7 +69,6 @@ impl TileServer {
         Ok(())
     }
 
-    /// The URL of one tile.
     pub fn tile_url(&self, k: TileKey) -> String {
         let s = match self.subdomains.len() {
             0 => "",
@@ -87,7 +78,6 @@ impl TileServer {
     }
 }
 
-/// The built-in servers; the first is the default.
 pub fn builtin() -> Vec<TileServer> {
     vec![
         TileServer {

@@ -273,7 +273,6 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterChip {
     pub label: String,
-    /// `library.filter` patch that clears just this filter.
     pub clear: serde_json::Value,
 }
 

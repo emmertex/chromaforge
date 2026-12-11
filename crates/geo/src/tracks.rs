@@ -1,6 +1,4 @@
-//! Tracks to draw on the map: GPX (parsed by `lcc_meta::parse_gpx`, which also drives
-//! Auto-Tag), KML (`<coordinates>` and `<gx:coord>`) and GeoJSON (LineString, MultiLineString,
-//! Point, in Features and FeatureCollections).
+//! Track parsers: GPX (`lcc_meta::parse_gpx`), KML (`<coordinates>`, `<gx:coord>`), GeoJSON (LineString, MultiLineString, Point).
 
 use serde::Serialize;
 use serde_json::Value;
@@ -8,18 +6,15 @@ use serde_json::Value;
 use crate::GeoError;
 use crate::mercator::LatLon;
 
-/// Points kept per track (a display limit; hostile input stops here).
 const MAX_POINTS: usize = 2_000_000;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Track {
     pub name: String,
-    /// Connected runs of points.
     pub segments: Vec<Vec<LatLon>>,
-    /// UTC seconds of the first and last timed point (GPX only).
+    /// UTC seconds of first/last timed point (GPX only).
     pub span: Option<(f64, f64)>,
-    /// Can be used for Auto-Tag (GPX with times).
     pub timed: bool,
 }
 
@@ -33,7 +28,6 @@ impl Track {
     }
 }
 
-/// Parse by content (GPX, KML or GeoJSON); `name` is shown in the track list.
 pub fn parse(name: &str, text: &str) -> Result<Track, GeoError> {
     let head = text.trim_start();
     let t = if head.starts_with('{') {
@@ -67,7 +61,6 @@ fn parse_gpx(text: &str) -> Result<Track, GeoError> {
     Ok(Track { name: String::new(), segments, span: log.span(), timed: !log.points.is_empty() })
 }
 
-/// `lon,lat[,alt]` tuples separated by whitespace.
 fn kml_coords(s: &str, out: &mut Vec<LatLon>) {
     for tuple in s.split_whitespace() {
         let mut it = tuple.split(',').map(|v| v.trim().parse::<f64>());
@@ -93,7 +86,6 @@ fn parse_kml(text: &str) -> Result<Track, GeoError> {
         }
         rest = after.get(j..).unwrap_or("");
     }
-    // gx:Track: <gx:coord>lon lat alt</gx:coord>
     let mut gx = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("<gx:coord>") {

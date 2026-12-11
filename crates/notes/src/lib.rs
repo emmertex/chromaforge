@@ -1,14 +1,13 @@
-//! Release notes, one file per change, so two pull requests never edit the same file for them.
+//! Release notes, one file per change, so two pull requests never edit the same file.
 //!
-//! - **What's New** (Help ▸ What's New): each entry is `docs/whats-new/<YYYY-MM-DD>-<slug>.md`, one `### Heading`
-//!   and its lines. `docs/whats-new.md` holds upstream's entries only. [`join_whats_new`] puts both together, the
-//!   newest date first, at build time (`crates/ui-egui/build.rs`); nothing joined is committed.
-//! - **Changelog:** each entry is `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md`, one `## Section` and its
-//!   bullets. At release, [`release_changelog`] gathers them into `docs/changelog/<version>.md`
-//!   (`cargo xtask notes --release <version>`).
+//! - **What's New** (Help ▸ What's New): `docs/whats-new/<YYYY-MM-DD>-<slug>.md`, one `### Heading` and its lines.
+//!   `docs/whats-new.md` holds upstream's entries only; [`join_whats_new`] merges both, newest date first, at build
+//!   time (`crates/ui-egui/build.rs`), and nothing merged is committed.
+//! - **Changelog:** `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md`, one `## Section` and its bullets;
+//!   [`release_changelog`] gathers them into `docs/changelog/<version>.md` (`cargo xtask notes --release`).
 //!
-//! The date in a name is the day the entry was written; it places a What's New entry under its date and orders
-//! entries within a changelog section. Errors name the file and what is wrong; nothing here panics.
+//! The date in a name is the day it was written: it places a What's New entry and orders entries within a changelog
+//! section. Errors name the file and the problem; nothing here panics.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -17,12 +16,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-/// Files in an entry folder that are not entries: its own explanation, and (What's New) the hash of upstream's
-/// file recorded at the last upstream merge.
+/// Files in an entry folder that are not entries: its README, and upstream's stamp.
 pub const NOT_ENTRIES: &[&str] = &["README.md", UPSTREAM_STAMP];
-/// The hash of `docs/whats-new.md` recorded at the last upstream merge, in `docs/whats-new/`.
+/// Hash of `docs/whats-new.md` at the last upstream merge, in `docs/whats-new/`.
 pub const UPSTREAM_STAMP: &str = "upstream.sha256";
-/// The changelog's sections in the order releases list them; a section not named here goes after these.
+/// Changelog sections in release order; a section not named here goes after these.
 pub const SECTION_ORDER: &[&str] = &[
     "Highlights",
     "Develop and masking",
@@ -40,13 +38,12 @@ pub const SECTION_ORDER: &[&str] = &[
     "Fixes",
     "Development",
 ];
-/// The title of the joined What's New when upstream's file has none.
+/// Title of the joined What's New when upstream's file has none.
 const DEFAULT_TITLE: &str = "# What's new in {app}";
 
-/// What is wrong with one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
-    /// The file's name (or path, from [`read_entries`]).
+    /// The file's name (a path, from [`read_entries`]).
     pub file: String,
     pub message: String,
 }
@@ -59,7 +56,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Which kind of entry a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// `docs/whats-new/`: starts with `### Heading`.
@@ -77,16 +73,15 @@ impl Kind {
     }
 }
 
-/// One checked entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The file name, `YYYY-MM-DD-<slug>.md`.
     pub name: String,
     /// `YYYY-MM-DD`, from the name.
     pub date: String,
-    /// The heading's text: the What's New title, or the changelog section.
+    /// The heading's text: the What's New title or the changelog section.
     pub heading: String,
-    /// The lines under the heading, without blank lines at either end; every line ends in `\n`.
+    /// The lines under the heading, blank ends trimmed; every line ends in `\n`.
     pub body: String,
 }
 
@@ -124,8 +119,7 @@ pub fn valid_date(date: &str) -> bool {
     (1..=days).contains(&d)
 }
 
-/// The date of an entry's file name, `YYYY-MM-DD-<slug>.md`, where the slug is lowercase letters, digits and
-/// single hyphens.
+/// The date in an entry file name, `YYYY-MM-DD-<slug>.md` (slug: lowercase letters, digits, single hyphens).
 pub fn entry_date(name: &str) -> Result<String, String> {
     let shape = "name it `YYYY-MM-DD-<slug>.md` (the date it was written; the slug in lowercase letters, digits \
                  and hyphens)";
@@ -185,7 +179,6 @@ fn heading_levels<'a>(lines: impl IntoIterator<Item = &'a str>) -> impl Iterator
     })
 }
 
-/// Checks one entry file's name and text.
 pub fn parse_entry(kind: Kind, name: &str, text: &str) -> Result<Entry, Error> {
     let date = entry_date(name).map_err(|m| error(name, m))?;
     let text = clean(text);
@@ -223,8 +216,8 @@ pub fn parse_entry(kind: Kind, name: &str, text: &str) -> Result<Entry, Error> {
     Ok(Entry { name: name.to_string(), date, heading: heading.to_string(), body })
 }
 
-/// Reads and checks every entry in `dir`, oldest first (by date, then name). A missing folder has none.
-/// Hidden files (`.DS_Store`) and [`NOT_ENTRIES`] are skipped; anything else that isn't an entry is an error.
+/// Reads and checks every entry in `dir`, oldest first (date, then name). A missing folder has none; hidden files
+/// (`.DS_Store`) and [`NOT_ENTRIES`] are skipped; any other non-entry is an error.
 pub fn read_entries(kind: Kind, dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
     let shown = dir.display().to_string();
     let listing = match std::fs::read_dir(dir) {
@@ -270,7 +263,7 @@ pub fn read_entries(kind: Kind, dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
     Ok(entries)
 }
 
-/// A Markdown file cut at its `## ` headings: the text before the first one, then each heading's text and lines.
+/// A Markdown file cut at its `## ` headings: the text before the first, then each heading's title and lines.
 struct Sections<'a> {
     preamble: Vec<&'a str>,
     sections: Vec<(String, Vec<&'a str>)>,
@@ -291,10 +284,9 @@ fn sections(text: &str) -> Sections<'_> {
     out
 }
 
-/// What's New as the app shows it: upstream's file (`docs/whats-new.md`) with the entries of `docs/whats-new/`
-/// added. Dates run newest first; on a date both have, one `## date` section holds the entries first (by file
-/// name) and then upstream's text for that date, unchanged. Upstream's title is kept, and a `##` section of its
-/// that doesn't start with a date comes after the dates, in upstream's order.
+/// What's New as the app shows it: upstream's `docs/whats-new.md` with our entries added. Dates run newest first; for
+/// a date both have, one `## date` section holds our entries (by file name) then upstream's text unchanged.
+/// Upstream's title is kept, and a `##` section of its that isn't a date comes after the dates, in its order.
 pub fn join_whats_new(upstream: &str, entries: &[Entry]) -> String {
     let upstream = clean(upstream);
     let parsed = sections(&upstream);
@@ -329,7 +321,7 @@ fn push_block(out: &mut String, lines: &[&str]) {
     }
 }
 
-/// The order a changelog section goes in: [`SECTION_ORDER`] first, then the others in the order they first appear.
+/// A changelog section's position: [`SECTION_ORDER`] first, then others in first-appearance order.
 fn section_rank(section: &str, unknown: &[String]) -> usize {
     SECTION_ORDER
         .iter()
@@ -337,10 +329,9 @@ fn section_rank(section: &str, unknown: &[String]) -> usize {
         .unwrap_or_else(|| SECTION_ORDER.len() + unknown.iter().position(|s| s == section).unwrap_or(unknown.len()))
 }
 
-/// `docs/changelog/<version>.md` with the changelog `entries` gathered in. Each goes under its `## Section`, after
-/// any entries already there, in date order.
-/// - `existing`: the file as already started by hand, kept as written; sections it lacks are added at its end.
-/// - None: a new file titled `# <version>` with the sections in [`SECTION_ORDER`] (others after).
+/// `docs/changelog/<version>.md` with `entries` gathered in: each under its `## Section`, after any entries already
+/// there, in date order. `existing` (the file as started by hand) is kept as written and gains its missing sections at
+/// the end; without it, a new file titled `# <version>` with sections in [`SECTION_ORDER`].
 pub fn release_changelog(existing: Option<&str>, version: &str, entries: &[Entry]) -> String {
     let mut sorted: Vec<&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| (&a.date, &a.name).cmp(&(&b.date, &b.name)));

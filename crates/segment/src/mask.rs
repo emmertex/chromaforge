@@ -1,13 +1,8 @@
-//! Image preprocessing and mask post-processing (CPU, no model needed).
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/image_processing_sam3*.py`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use crate::{Error, Result};
 
-/// Separable resampling weights for `src → dst` samples with an antialiased triangle filter
-/// (Pillow's BILINEAR: the support widens with the downscale factor).
 fn weights(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
     let scale = src as f64 / dst as f64;
     let ss = scale.max(1.0);
@@ -27,19 +22,13 @@ fn weights(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
-/// An 8-bit RGB image (`w × h`, row-major) stretched to `side × side`, scaled to −1..1 and laid
-/// out channel-first (`[3, side, side]`), as SAM 3's processor does.
 pub fn preprocess(rgb: &[u8], w: usize, h: usize, side: usize) -> Result<Vec<f32>> {
     resample(rgb, w, h, side, [0.5; 3], [0.5; 3], false)
 }
 
-/// ImageNet channel means and standard deviations (SAM 2's processor).
 pub const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 pub const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// Like [`preprocess`], normalized per channel as `(v / 255 − mean) / std`, and rounding the
-/// horizontally resampled image to 8 bits before the vertical pass as Pillow and torchvision's
-/// antialiased 8-bit resize do (SAM 2's processor).
 pub fn preprocess_normalized(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f32; 3]) -> Result<Vec<f32>> {
     resample(rgb, w, h, side, mean, std, true)
 }
@@ -52,9 +41,7 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
     if w == 0 || h == 0 || rgb.len() < n {
         return Err(Error::Model(format!("image buffer of {} bytes for {w} × {h}", rgb.len())));
     }
-    // The horizontal pass keeps every source row (h × side samples): for a strip far taller than
-    // it is wide that is many times the image itself, so such an image is resampled transposed
-    // (its rows become columns) and the result transposed back.
+
     if h > w.saturating_mul(4) {
         let mut t = vec![0u8; n];
         for y in 0..h {
@@ -78,7 +65,7 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
         return Ok(out);
     }
     let (wx, wy) = (weights(w, side), weights(h, side));
-    // horizontal pass: h rows × side columns × 3
+
     let mut tmp = vec![0f32; h * side * 3];
     for y in 0..h {
         for (ox, (lo, ws)) in wx.iter().enumerate() {
@@ -108,7 +95,6 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
                 }
             }
             for (c, a) in acc.iter().enumerate() {
-                // Pillow rounds to 8 bits; then /255 and (x − mean) / std
                 let v = a.round().clamp(0.0, 255.0) / 255.0;
                 if let (Some(d), Some(m), Some(s)) = (out.get_mut((c * side + oy) * side + ox), mean.get(c), std.get(c)) {
                     *d = (v - m) / s;
@@ -119,8 +105,6 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
     Ok(out)
 }
 
-/// Mask `logits` (`side × side`) resampled bilinearly (half-pixel centres) to `w × h` and
-/// mapped to 0..1 coverage (sigmoid).
 pub fn alpha(logits: &[f32], side: usize, w: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0f32; w * h];
     if side == 0 || logits.len() < side * side {
@@ -155,7 +139,7 @@ mod tests {
         let p = preprocess(&rgb, 20, 10, 8).unwrap();
         assert_eq!(p.len(), 3 * 64);
         assert!(p.iter().all(|v| (-1.0..=1.0).contains(v)));
-        // a flat image stays flat
+
         let flat = vec![255u8; 30 * 30 * 3];
         assert!(preprocess(&flat, 30, 30, 7).unwrap().iter().all(|v| (*v - 1.0).abs() < 1e-6));
     }
@@ -174,8 +158,7 @@ mod tests {
     #[test]
     fn short_buffers_are_errors() {
         assert!(preprocess(&[0; 5], 2, 2, 4).is_err());
-        // a strip 1 pixel wide and 200 000 tall: resampled transposed, so the intermediate is
-        // side × 1 rather than 200 000 × side; it equals the resample of its transposed twin
+
         let h = 200_000usize;
         let strip: Vec<u8> = (0..h * 3).map(|i| (i / 3 % 251) as u8).collect();
         let a = preprocess(&strip, 1, h, 8).unwrap();

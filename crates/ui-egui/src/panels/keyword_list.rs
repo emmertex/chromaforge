@@ -1,6 +1,5 @@
-//! The Keyword List (Lightroom Classic's Keyword List panel), in the right panel's Keywords: every
-//! keyword of the library, those without photos too, as a tree with photo counts. A tick box per
-//! keyword gives it to the selected photos or takes it away; the arrow shows the photos with it.
+//! Keyword List panel: hierarchical library keywords with photo counts, assignment checkboxes,
+//! and filter arrows.
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::keywords::{KeywordInfo, KeywordNode, same};

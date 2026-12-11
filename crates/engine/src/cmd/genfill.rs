@@ -34,6 +34,17 @@ fn provider(p: &Value, c: &str) -> Result<lcc_genfill::cloud::Provider> {
     }
 }
 
+/// `mode` of a generation: `remove` (the default; no text erases, text is an instruction edit inside the selection) or
+/// `fill` (Generative Fill: invents what the prompt says inside the selection). Returns whether it is Fill.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill_param(p: &Value, c: &str) -> Result<bool> {
+    match str_param(p, "mode").unwrap_or("remove") {
+        "remove" => Ok(false),
+        "fill" => Ok(true),
+        m => Err(bad(c, format!("mode must be remove or fill, not `{m}`"))),
+    }
+}
+
 /// One provider as `genfill.providers` lists it (never the key).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
@@ -50,6 +61,7 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "consented": s.genfill.consented(i.id),
         "fillModel": i.fill_model,
         "removeModel": i.remove_model,
+        "editModel": i.edit_model,
         "maxSide": i.max_side,
         "usdPerImage": i.usd_per_image,
         "policy": {"summary": i.policy.summary, "url": i.policy.url, "trainsByDefault": i.policy.trains_by_default, "checked": i.policy.checked, "provenance": i.policy.provenance},
@@ -155,14 +167,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (PNG) and its mask (…-mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, usd, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
+        cmd!(query "genfill.plan", "Generative Fill Estimate", [], None, "{index? (the selected spot), provider?, mode?: remove|fill (remove), variations?: 1..4 (1), prompt?, previewPath?: write the crop as it would be sent (PNG) and its mask (…-mask.png)}: what Generate would send and cost (always one crop in one request; an area too large for one is an error, sending nothing); sends nothing → {provider, requests, images, usd, scale, soft, crop: {x, y, w, h, sentW, sentH}, warnings, consented, configured}", has_active, |s, p| {
             let c = "genfill.plan";
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
                 let i = spot_index(s, p, c)?;
                 let pr = provider(p, c)?;
-                let remove = str_param(p, "prompt").is_none_or(|t| t.trim().is_empty());
+                let remove = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default()) == lcc_genfill::cloud::Intent::Erase;
                 let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, remove).map_err(|e| bad(c, e))?;
                 v["consented"] = json!(s.genfill.consented(pr.info().id));
                 v["configured"] = json!(s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None);
@@ -184,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider? (openai), variations?: 1..4 (1), prompt? (empty: remove)}: send the spot's context crop, in one request (an area too large for one is refused before anything is sent), to the provider with YOUR key (after you accepted its terms) and store the results as patches of the photo's own pixels; the spot becomes Generative (one undo step). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Never journaled or replayed.", has_active, |s, p| {
+        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider? (openai), mode?: remove|fill (remove), variations?: 1..4 (1), prompt? (mode remove: empty erases, text is an instruction edit inside the selection; mode fill: required, what to add inside the selection)}: send the spot's context crop, in one request (an area too large for one is refused before anything is sent), to the provider with YOUR key (after you accepted its terms) and store the results as patches of the photo's own pixels; the spot becomes Generative (one undo step). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Never journaled or replayed.", has_active, |s, p| {
             let c = "spot.generate";
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -193,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let pr = provider(p, c)?;
                 let prompt = str_param(p, "prompt").unwrap_or_default().to_string();
                 let n = f64_or(p, "variations", 1.0).clamp(1.0, f64::from(crate::genfill::MAX_VARIATIONS)) as u32;
-                match s.genfill_start(id, i, pr, &prompt, n).map_err(|e| bad(c, e))? {
+                match s.genfill_start(id, i, pr, &prompt, fill_param(p, c)?, n).map_err(|e| bad(c, e))? {
                     None => Ok(json!({"started": true})),
                     Some(g) => Ok(json!({"generated": {"id": g.fill.id, "variants": g.fill.variants, "scale": g.fill.scale}, "warnings": g.warnings})),
                 }

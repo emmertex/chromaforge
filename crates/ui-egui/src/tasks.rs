@@ -1,31 +1,22 @@
-//! Background tasks for commands whose file-system work can take long on a slow or offline drive
-//! (Find Missing Photos walking a folder, listing the auto-import folder…): the work runs on a
-//! worker thread and its result is applied on the UI thread between frames, so the window keeps
-//! answering. Imports, scans, exports and preview builds have their own tasks with progress. Every task shows in the
-//! activity stack while it runs ([`Row::Show`], with the reason it can't be stopped when it can't), except one that
-//! says why it has no row ([`Row::None`]: the auto-import listing, which runs every few seconds).
-
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lcc_engine::activity::Cancel;
 
 use crate::LccApp;
 
-/// Applies a task's result to the app (on the UI thread).
 type Finish = Box<dyn FnOnce(&mut LccApp, &egui::Context) + Send>;
 
 struct Task {
     label: String,
     rx: Receiver<Finish>,
-    /// Its row in the activity stack (none for quiet tasks); goes with the task.
+
     _guard: Option<lcc_engine::activity::TaskGuard>,
 }
 
-/// The background tasks in flight.
 #[derive(Default)]
 pub struct Tasks {
     running: Vec<Task>,
-    /// Repaints the window when a task finishes (set every frame).
+
     pub(crate) repaint: Option<egui::Context>,
     /// Tests: how long [`spawn_tracked`]'s work waits before it starts, so a stop lands first.
     #[cfg(test)]
@@ -37,7 +28,6 @@ impl Tasks {
         self.running.is_empty()
     }
 
-    /// What is running (`ui.inspect` → `tasks`).
     pub fn labels(&self) -> Vec<String> {
         self.running.iter().map(|t| t.label.clone()).collect()
     }
@@ -47,19 +37,10 @@ impl Tasks {
     }
 }
 
-/// The activity row of work started by [`spawn`].
 pub enum Row {
-    /// The activity stack shows the task (a kind, and [`Cancel::MustFinish`] or [`Cancel::Drop`] saying why it can't
-    /// be stopped), without a count and without ✕.
     Show(&'static str, Cancel),
-    /// No row, for the reason given: work too short or too frequent for one to be more than a flicker.
     None(&'static str),
 }
-
-/// Run `work` on a worker thread, then `done(app, ctx, result)` on the UI thread (in the browser
-/// build, which has no threads, `work` runs at once and `done` on the next frame). `row` is the activity row
-/// `label` shows meanwhile, or the reason there is none. Work that has a step to stop at goes through
-/// [`spawn_tracked`] instead.
 pub fn spawn<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,
@@ -74,9 +55,6 @@ pub fn spawn<T: Send + 'static>(
     start(app, label, guard, work, done)
 }
 
-/// [`spawn`] for a task with progress that can stop: its row (`kind`, `label`) adopts `cancel`,
-/// the flag `work` checks, so the row's ✕ and `activity.cancel` stop it; `work` reports progress
-/// through the handle it is given.
 pub fn spawn_tracked<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,
@@ -104,7 +82,6 @@ pub fn spawn_tracked<T: Send + 'static>(
     )
 }
 
-/// Run `work` on a worker thread and list it in `app.tasks` with its activity row (if any).
 fn start<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,
@@ -129,7 +106,6 @@ fn start<T: Send + 'static>(
     Ok(())
 }
 
-/// Apply finished tasks (called every frame).
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     app.tasks.repaint = Some(ctx.clone());
     let mut i = 0;
@@ -142,7 +118,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             }
             Err(TryRecvError::Empty) => i += 1,
             Err(TryRecvError::Disconnected) => {
-                // the worker died (a panic, already logged)
                 let t = app.tasks.running.remove(i);
                 app.toast_error(ctx, crate::i18n::tr_format!("{} failed", t.label));
             }
@@ -153,7 +128,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Wait for every task and apply it (tests, and commands asked to `wait`). `false` on timeout.
 pub fn wait(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -171,15 +145,12 @@ pub fn wait(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        // tasks ran inline: their results are already waiting
         let _ = timeout;
         poll(app, ctx);
         app.tasks.is_empty()
     }
 }
 
-/// Wait for a specific task by label and apply finished tasks. Returns `true` once the labeled
-/// task finishes (or is removed), or `false` on timeout. Other background tasks may continue running.
 pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, label: &str, timeout: std::time::Duration) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {

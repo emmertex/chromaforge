@@ -28,6 +28,29 @@ to `on_surface_status` and requests a surface recreate), and a `Lost` surface te
 `commands_submitted` so the guard skips its empty submit. Three hunks, each marked
 `Patch (no panic on a lost queue submit)`.
 
+Patch: device recovery. A window whose device ran out of memory or was lost drew nothing again for
+the life of the process (egui-wgpu skipped every frame; a 748-photo import left the window blank with
+~1,000 "Dropped frame" lines). New file `src/recover.rs` and marked hunks (`Patch (device recovery)`):
+
+- `Renderer` keeps a CPU copy of every managed texture (`mirror`, at most `MIRROR_MAX_BYTES` = 256 MiB;
+  a texture past the budget is left out and reported as lost, so the app makes it again) and `Renderer::rebuilt_on(old, device, queue, format)` makes a
+  renderer on a new device with all of them uploaded again, returning the ids that did not come back
+  (native textures the app registered itself). `update_buffers` sets a flag when it gets no staging
+  buffer (`take_frame_failed`). A partial update of a texture the renderer doesn't hold is skipped
+  where it used to `expect`-panic.
+- `FailureWatch` (in `recover.rs`) counts failed frames: `FAILED_FRAMES` (5) in a row over
+  `FAILED_FOR` (1.5 s). `Painter::paint_and_update_textures` counts a frame as failed when the buffers
+  could not be staged, the surface could not be configured, the surface texture came back `Lost` or
+  `Validation`, or the submit panicked; occluded, outdated and timed-out frames are not the device's
+  fault. After a run it calls `RenderState::replace_device`: a new device and queue on the same adapter
+  (features and limits of the old one), the shared renderer rebuilt on it, every surface recreated and
+  the capture state dropped; at most `MAX_REPLACEMENTS` (3) in 5 minutes, `REPLACE_EVERY` (10 s) apart.
+- `WgpuConfiguration::{replace_device, on_device_replaced}`: the hook that makes the device (default
+  `request_device` with a logging error handler) and the one that tells the app (`DeviceReplaced`:
+  the new render state, the ids not given back, how many devices so far).
+
+Tests: `cargo test -p egui-wgpu` (`recover::tests`, which need an adapter and say so when there is none).
+
 Patch: unconfigured surface. wgpu attaches the device's error sink to a surface only when a
 `Surface::configure` succeeds, and `get_current_texture` on a surface without one panics ("Surface
 is not configured for presentation"); inside winit's callbacks that panic can't unwind, so the app
@@ -84,10 +107,22 @@ reachable from uniform / storage / immediate / task-payload globals (`explicit_l
 and only decorates those arrays. An array type shared by a buffer and a local would still carry
 the stride; none of our shaders has one. Marked `Patch (no ArrayStride outside buffers)`.
 
+Patch: no contraction (issue #1938). A shader compiler may fuse a multiply and an add into one
+multiply-add, and which products it picks differs by card: an RTX 5070 and an RTX 4070 SUPER on one
+driver render `a * b + c * d`, `dot` and matrix products to different bits, so the same photo
+exported on the other card had different pixels. WGSL has no `precise`. A module that declares a
+constant named `NO_CONTRACTION` now gets `NoContraction` on every float operation of its SPIR-V, and
+`dot`, `length` and `distance` of float vectors written as multiplies and adds in a fixed order.
+Modules without the constant are written as before (the AI models' kernels keep their fused speed).
+The develop kernels declare it (`crates/gpu/src/ctx.rs` `constants`); `lcc-gpu`'s
+`every_card_renders_the_same_bits` compares every card present. The HLSL and MSL writers are
+unchanged, so the promise is for Vulkan. Marked `Patch (no contraction)`.
+
 To upgrade wgpu: copy the matching naga release over `vendor/naga` (drop `.cargo-ok`,
-`.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`), re-apply the marked change, and run
+`.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`), re-apply the marked changes, and run
 `WGPU_BACKEND=vulkan cargo test -p lcc-gpu --lib` with the Vulkan SDK's validation layer
-installed: no `VUID-StandaloneSpirv-None-10684`. Drop the patch once naga stops emitting it.
+installed: no `VUID-StandaloneSpirv-None-10684`. Drop that patch once naga stops emitting it. Then
+run `cargo test -p lcc-gpu --test it` on a computer with two graphics cards.
 
 ## candle-core 0.9.2 (MIT OR Apache-2.0, `vendor/candle-core`)
 

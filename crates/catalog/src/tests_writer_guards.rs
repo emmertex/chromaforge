@@ -1,12 +1,4 @@
-//! Loss guards of the catalog's writers, pinned: the newer-record check's line cap at, below and above its limit;
-//! the folder flush after the store's atomic replace; and the atomic-replace writers side by side on the same inputs,
-//! with where they agree (the shared contract) and where they differ (each difference stated, so a change to one is a
-//! decision rather than drift).
-//!
-//! The writers compared are the general ones: the store's `write_atomic` and `write_atomic_with`, the log thread's
-//! replace (the store's `write_atomic` of the log while its thread runs), and `safe_file`'s `write_atomic` and
-//! `write_atomic_with`. The v4 store's rewrite and the library's migration renames act on their own files only and
-//! are not callable on an arbitrary name, so they are not in the table. Unix only: the table plants symbolic links.
+//! Writer loss guards: `MAX_CHECKED_LINE` cap, dir-flush on atomic replace, and contract/divergence matrix across `FsStore`, log thread, and `safe_file` (Unix symlinks).
 
 use std::io::BufReader;
 #[cfg(unix)]
@@ -34,9 +26,6 @@ fn newer_record_of_len(len: usize) -> Vec<u8> {
     panic!("no record of {len} bytes");
 }
 
-/// The check holds a line of up to `MAX_CHECKED_LINE` bytes and refuses a newer record in it; one byte longer, the
-/// line is skipped (the replay judges it). At, just below and just above the cap, as the last line and followed by
-/// another, read in small and large chunks.
 #[test]
 fn the_newer_record_check_holds_lines_up_to_its_cap() {
     let good = encode_record(1, &crate::Op::Batch { ops: Vec::new() });
@@ -55,16 +44,12 @@ fn the_newer_record_check_holds_lines_up_to_its_cap() {
     }
 }
 
-/// The store's own atomic replace (no log thread for the name) flushes the new file and then its folder, so the
-/// rename is on disk: under a volume without a full flush (an SMB share on macOS), both take the plain `fsync`
-/// fallback on the calling thread.
 #[test]
 fn the_stores_atomic_replace_flushes_the_file_and_its_folder() {
     let s = Scratch::new("writer-guards-sync");
     let mut store = FsStore::open(s.path()).unwrap();
     let _share = safe_file::full_sync_unsupported();
-    // Unix only for the folder: on Windows a directory cannot be opened, so `sync_dir` has nothing to flush
-    // (NTFS journals the rename itself) and only the file's flush is heard.
+    // Windows cannot open directories for fsync (NTFS journals renames)
     let file_and_folder = if cfg!(unix) { 2 } else { 1 };
     let before = safe_file::plain_fsyncs_on_this_thread();
     store.write_atomic("catalog.snap", b"{}").unwrap();
@@ -137,18 +122,11 @@ fn listing(dir: &Path) -> Vec<String> {
     v
 }
 
-/// The atomic-replace writers on the same inputs.
-///
-/// Shared contract, every writer: a missing or regular target ends up holding exactly the new bytes, and no temp file
-/// is left beside it; a filling writer that fails leaves the old bytes and no temp file.
-///
-/// Where they differ, pinned as they are today:
-/// - **A symbolic link at the target:** the store and its log thread replace the link with the new file (what it
-///   pointed to keeps its bytes); `safe_file` writes through it (the link stays, what it points to gets the bytes).
-/// - **A leftover `<name>.tmp`** (a crash mid-save): the store and the log thread stage at that fixed name, so the
-///   leftover is consumed; `safe_file` stages at a unique name and leaves it.
-/// - **A target the rename can't replace** (a folder): `safe_file` refuses before writing; the log thread writes,
-///   fails at the rename and removes its temp file; the store fails at the rename too but leaves `<name>.tmp`.
+/// Shared contract: missing/regular target gets new bytes, no `.tmp` left; failing fill keeps old bytes, no `.tmp`.
+/// Divergences:
+/// - Symlink: store/log-thread replace link; `safe_file` writes through.
+/// - Leftover `<name>.tmp`: store/log-thread consume it; `safe_file` uses unique tmp and leaves it.
+/// - Dir at target: `safe_file` fails pre-write; log-thread removes tmp; store leaves `<name>.tmp`.
 #[cfg(unix)]
 #[test]
 fn the_atomic_writers_agree_on_the_contract_and_differ_only_where_stated() {

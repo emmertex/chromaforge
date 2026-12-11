@@ -349,7 +349,6 @@ pub fn stitch_with_output_pixel_limit(
         })
         .collect();
 
-    // resample every used frame onto its tile
     let tiles: Vec<Option<Tile>> = (0..n)
         .into_par_iter()
         .map(|i| {
