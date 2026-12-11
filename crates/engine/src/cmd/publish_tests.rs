@@ -1026,3 +1026,45 @@ fn smart_collections_match_publish_services_and_collections() {
     s.open_library(root.join("lib"), false).unwrap();
     assert_eq!(held(&s, via_archive), vec![ids[0]]);
 }
+
+/// Mark to Republish: a published photo counts as modified again and the next run sends it; new photos and photos
+/// outside the collection are left alone, and the collection defaults to the one on screen.
+#[test]
+fn mark_to_republish_sends_a_published_photo_again() {
+    let (root, mut s) = library("republish");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    std::fs::remove_file(out.join("Web").join("p0.jpg")).unwrap(); // gone on the service
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": [ids[2]]})).unwrap(); // a new photo
+
+    // explicit collection and ids: only the published one counts; the new photo and an outsider are skipped
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0], ids[2], 999_999]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    assert_eq!((st["modified"].clone(), st["new"].clone(), st["published"].clone()), (json!([ids[0]]), json!([ids[2]]), json!([ids[1]])));
+    // marking it again changes nothing: it is already modified
+    assert_eq!(s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0]]})).unwrap()["marked"], 0);
+
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p1.jpg", "p2.jpg"]);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+
+    // without parameters: the collection on screen and the selection
+    s.execute("library.source", &json!({"kind": "album", "id": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({})).unwrap();
+    assert_eq!((st["marked"].clone(), st["modified"].clone()), (json!(1), json!([ids[1]])));
+
+    // not a published collection: an error, not a panic
+    assert!(s.execute("publish.markToRepublish", &json!({"collection": 999_999, "ids": [ids[0]]})).is_err());
+}

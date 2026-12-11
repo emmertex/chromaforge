@@ -348,6 +348,8 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in a published collection, as in Lightroom
+        "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
         // what only one view or kind of photo can use shows only there, so the menus stay short
@@ -361,6 +363,13 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
 pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     match app.session.source {
         lcc_engine::LibrarySource::Album(a) => app.session.catalog.album(a).is_some_and(|a| !a.folder && !a.is_smart()),
+        _ => false,
+    }
+}
+
+pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    match app.session.source {
+        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::sections(&app.session, a).is_some(),
         _ => false,
     }
 }

@@ -14,7 +14,7 @@ use lcc_catalog::{Album, AlbumId, Catalog, Op, PhotoId, RemoteIdentity, SyncStat
 use lcc_publish::{CollectionConfig, PublishConfig, ServiceConfig, Upload};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, str_param};
+use super::{CommandSpec, always, bad, cmd, has_selection, str_param};
 use crate::export::{ExportOptions, PreparedExport};
 use crate::{Result, Session};
 
@@ -402,6 +402,42 @@ fn mark_up_to_date(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut r = link.clone();
         r.remote_checksum = Some(lcc_publish::fingerprint(photo));
+        ops.push(Catalog::link_remote_op(r));
+    }
+    let n = ops.len();
+    if n > 0 {
+        s.apply_system(Op::Batch { ops })?;
+    }
+    let mut out = status_json(s, &cfg, coll.album)?;
+    out["marked"] = json!(n);
+    Ok(out)
+}
+
+/// Lightroom's Mark to Republish: the chosen photos that are published in the collection count as modified, so the
+/// next publish sends them again (e.g. after the published file was deleted on the service). The collection defaults
+/// to the published collection on screen, the photos to the selection; photos that are new or already modified are
+/// left as they are.
+fn mark_to_republish(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "publish.markToRepublish";
+    let (_, cfg) = load(s, C)?;
+    let mut p = p.clone();
+    if p.get("collection").is_none()
+        && let crate::LibrarySource::Album(a) = s.source
+        && let Some(o) = p.as_object_mut()
+    {
+        o.insert("collection".into(), json!(a.0));
+    }
+    let (svc, coll) = collection(&cfg, &p, C)?;
+    let st = lcc_publish::status(&s.catalog, &svc.id, coll.album);
+    let want = s.targets(&p)?;
+    let acct = lcc_publish::account_id(&svc.id, coll.album);
+    let mut ops = Vec::new();
+    for id in st.published.iter().filter(|i| want.contains(i)) {
+        let Some(link) = s.catalog.remote_links().get(&(*id, lcc_publish::SERVICE.to_string(), acct.clone())) else {
+            continue;
+        };
+        let mut r = link.clone();
+        r.remote_checksum = None;
         ops.push(Catalog::link_remote_op(r));
     }
     let n = ops.len();
@@ -1035,6 +1071,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{collection: albumId, ids?: photo ids (default: all modified)}: modified photos count as published again → publish.status + {marked}",
             always,
             mark_up_to_date
+        ),
+        cmd!(
+            "publish.markToRepublish",
+            "Mark to Republish",
+            [],
+            None,
+            "{collection?: albumId (default: the published collection on screen), ids?: photo ids (default: the selection)}: published photos count as modified, so the next publish sends them again → publish.status + {marked}",
+            has_selection,
+            mark_to_republish
         ),
         cmd!(query "publish.comments", "Published Photo Comments", [], None,
             "{collection: albumId, id?: photo (default active)} → {comments: [{author, text, date}], supported, published}",
