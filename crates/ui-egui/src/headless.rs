@@ -3401,11 +3401,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
-    /// FX-187: a foreground `app.export` stops at the first failed photo, and the files it wrote before that are
-    /// still reported (with the failed photo's entry and `stopped: "failed"`) and their photos marked exported. A
-    /// batch that fails at its first photo, having written nothing, is an error as before.
+    /// #1800: a foreground `app.export` goes on past a photo that fails, as the MCP export does: every other photo is
+    /// written and marked exported, and the failed photo has an entry with its error (FX-187 stopped at it). A
+    /// single photo that fails is an error.
     #[test]
-    fn a_foreground_export_stopped_by_a_failure_reports_what_it_wrote() {
+    fn a_foreground_export_goes_on_past_a_failed_photo() {
         use lcc_catalog::{Op, Photo, PhotoId, Source};
         let out = lcc_testkit::TempDir::new("lc-export-stopped");
         let mut h = demo([1200.0, 900.0]);
@@ -3416,29 +3416,26 @@ mod tests {
             Photo::new(PhotoId(9_187), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-01T00:00:00");
         h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
         let exported = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().exported.is_some();
-        let dir = out.join("stopped");
+        let dir = out.join("past");
         let p = json!({"ids": [ok[0], 9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
         let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
         assert_eq!(r["ok"], true, "{r}");
         let files = r["result"]["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2, "{r}");
-        assert!(std::path::Path::new(files[0]["path"].as_str().unwrap()).is_file(), "{r}");
-        assert_eq!((files[1]["photo"].as_u64(), files[1]["error"].is_string()), (Some(9_187), true), "{r}");
-        assert_eq!(r["result"]["stopped"], "failed", "{r}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing after the failure is written");
-        assert!(exported(&h, ok[0]) && !exported(&h, ok[1]), "only the photo written is marked exported");
-        // failing at the first photo: nothing written, an error
-        let dir = out.join("first");
-        let p = json!({"ids": [9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        assert_eq!(files.len(), 3, "{r}");
+        let failed: Vec<_> = files.iter().filter(|f| f["error"].is_string()).collect();
+        assert_eq!(failed.len(), 1, "{r}");
+        assert_eq!(failed[0]["photo"].as_u64(), Some(9_187), "{r}");
+        assert!(failed[0]["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
+        assert!(r["result"].get("stopped").is_none(), "{r}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "both other photos are written");
+        assert!(exported(&h, ok[0]) && exported(&h, ok[1]), "both written photos are marked exported");
+        // a single photo that fails: an error
+        let dir = out.join("single");
+        let p = json!({"ids": [9_187], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
         let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0, "nothing written");
-        assert!(!exported(&h, ok[1]));
-        // nothing failed: no `stopped`
-        let p = json!({"ids": [ok[1]], "dir": out.join("done").to_string_lossy(), "longEdge": 32, "format": "png"});
-        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
-        assert_eq!((r["ok"].as_bool(), r["result"].get("stopped")), (Some(true), None), "{r}");
     }
 
     #[test]

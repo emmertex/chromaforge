@@ -10,7 +10,7 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 ## File Settings ▸ Format
-- **JPEG**: **Quality** 1–100; **Limit file size (KB)** (the slider covers 0–20,000, 0 is off; a preset or command may hold a larger limit) finds the quality that fits; when it has to go below **Quality**, the message after the export and the command-line tool say which quality it settled on.
+- **JPEG**: **Quality** 1–100; **Limit file size (KB)** (the slider covers 0–20,000, 0 is off; type a larger limit in its field, or a preset or command may hold one) finds the quality that fits; when it has to go below **Quality**, the message after the export and the command-line tool say which quality it settled on.
 - **PNG**, **TIFF**, **PSD** (flat, 8/16-bit, no layers), **AVIF**.
 - AVIF files hold the camera details, capture time, GPS position, creator, copyright and caption, but no XMP: title, keywords, place names, contact, usage terms, rating and label are left out, and the finished export says which. Export as JPEG, TIFF, PNG, WebP or JPEG XL to keep them.
 - JPEG, TIFF, PNG, PSD, WebP and JPEG XL files hold the metadata the **Metadata** choice includes, as EXIF and XMP. A JPEG holds at most 64 KB of each: a photo whose caption, keywords or alt text are longer than that is exported without its largest text fields, and the finished export names them and their sizes. A TIFF keeps the EXIF in its own directories, where programs that read only EXIF find the camera details, capture time, GPS position, creator and copyright.
