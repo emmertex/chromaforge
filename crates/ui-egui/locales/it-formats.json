@@ -349,5 +349,7 @@
   "Both charts are set to {light}; set the second to {other}.": "Entrambe le tavole sono impostate su {light}; imposta la seconda su {other}.",
   "Used by {n} photos; they will update.": "Usato da foto ({n}); verranno aggiornate.",
   "These charts come from two different camera bodies ({x}, {y})": "Queste tavole provengono da due corpi macchina diversi ({x}, {y})",
-  "Finding “{text}”…": "Cerco «{text}»…"
+  "Finding “{text}”…": "Cerco «{text}»…",
+  "Detected NVIDIA adapter: {name} · {platform}": "Adattatore NVIDIA rilevato: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "Nessun adattatore NVIDIA rilevato · {platform}"
 }

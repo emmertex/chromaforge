@@ -81,6 +81,7 @@ Ranked by user impact then effort. Agents pick the first unassigned gap; update 
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-11 | patch | People list sort (`people.sort`: most photos, name, most recent) (#1691) |
+| 2026-12-07 | patch | Gap 39 narrows: external TensorRT-enabled ONNX Runtime select/probe (#2031); content/shape/runtime/device-keyed FP16 engine caches and checked fallback for desktop ONNX sessions and opted-in face-recognition ONNX models; face detection/FaceMesh remain TFLite |
 | 2026-12-06 | minor | Assisted Culling parity (`LR-LIB-CULL`, #1996); Gap 39 keeps learned aesthetic/expression models |
 | 2026-11-30 | minor | People face sorting (`person.sort`) & `faces.buildThumbnails` (#1691) |
 | 2026-11-30 | patch | FITS astrophotography decode (#1604) |

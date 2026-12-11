@@ -11,9 +11,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Backend Status",
             [],
             None,
-            "{preference?: auto | cpu, device?: string} → {device: {kind: gpu | cpu, name, whyCpu} | null (until the first job), preference, deviceChoice, availableDevices, pending, running (the running job's key), done, failed, cancelled, threaded, enabled, modelId, modelInstalled, indexedPhotos, unindexedPhotos, onnxRuntime: {state: notLoaded | ready | unavailable, compiledIn, version?, library?, providers?, webgpu?, webgpuMissing?, reason?}}: the shared queue the AI features (search embeddings, scores, culling, orientation) run their models through, on a worker thread with one `mlIndex` row in the activity stack while busy (its ✕ cancels the batch). `preference: cpu` keeps the jobs on the CPU; `auto` (the default, or `{ENV_PREFIX}_ML_DEVICE`) takes the GPU when GPU rendering may use one, and a job that fails on the GPU runs again on the CPU",
+            "{preference?: auto | cpu, device?: string, onnxBackend?: auto | tensorrt} → {device: {kind: gpu | cpu, name, whyCpu} | null (until the first job), preference, deviceChoice, availableDevices, pending, running (the running job's key), done, failed, cancelled, threaded, enabled, modelId, modelInstalled, indexedPhotos, unindexedPhotos, onnxBackendPreference, onnxRuntime: {state: notLoaded | ready | unavailable, compiledIn, version?, library?, providers?, webgpu?, webgpuMissing?, reason?}}: the shared queue the AI features (search embeddings, scores, culling, orientation) run their models through, on a worker thread with one `mlIndex` row in the activity stack while busy (its ✕ cancels the batch). `preference: cpu` keeps the jobs on the CPU; `auto` (the default, or `{ENV_PREFIX}_ML_DEVICE`) takes the GPU when GPU rendering may use one, and a job that fails on the GPU runs again on the CPU. `onnxBackend: tensorrt` prefers TensorRT for new ONNX GPU sessions and persists in app settings; incompatible models fall back to the normal GPU providers. `auto` restores the normal provider order",
             super::always,
             |s, p| s.ml_status(p)
+        ),
+        cmd!(
+            query "ml.onnxRuntime.configure",
+            "Configure ONNX Runtime Library",
+            [],
+            None,
+            "{path: string, probe?: bool} → {libraryOrFolder, runtime, probeError?, nvidiaGpuDetected, tensorRtAvailable, cudaAvailable}: select an externally installed ONNX Runtime library or a folder containing it, or pass an empty string for automatic discovery; `probe: true` loads the runtime and checks its TensorRT/CUDA providers and detected NVIDIA adapters; the app does not download or install the library or dependencies",
+            super::always,
+            |s, p| s.ml_onnx_runtime_configure(p)
         ),
         cmd!(
             query "ml.enable",
