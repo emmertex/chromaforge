@@ -2222,12 +2222,17 @@ impl Embedded {
 
 /// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
 /// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
-/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+/// OpenEXR holds only its standard header attributes ([`lcc_meta::exr_leaves_out`], #1806). `None` for other formats,
+/// or when nothing was left out.
 fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
     let meta = meta?;
     let (left, format, keep) = match o.format {
         ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
-        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        ExportFormat::Exr => (
+            lcc_meta::exr_leaves_out(meta),
+            "OpenEXR files hold only owner, caption, capture date, GPS position and exposure",
+            "a 32-bit float TIFF (which keeps the HDR values)",
+        ),
         _ => return None,
     };
     (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
@@ -2673,7 +2678,7 @@ fn encode_deep_with_alpha(
             let lin: Vec<f32> =
                 v.as_chunks::<3>().0.iter().flat_map(|p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2])).collect();
             let opts = lcc_codecs::ExrOptions { half: o.bit_depth != Some(32), primaries };
-            return lcc_codecs::encode_exr(w, h, 3, &lin, &opts).map_err(|e| e.to_string());
+            return lcc_codecs::encode_exr_with_metadata(w, h, 3, &lin, &opts, meta_src).map_err(|e| e.to_string());
         }
         (ExportFormat::Avif, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
             lcc_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())

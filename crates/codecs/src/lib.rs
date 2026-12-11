@@ -52,7 +52,7 @@ pub use encode::{
     WEBP_LOSSLESS_MAX_SIDE, WEBP_LOSSY, WEBP_MAX_SIDE, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq,
     encode_psd, encode_tiff, encode_tiff_associated, encode_webp_lossless, encode_webp_lossy, hlg_signal, webp_max_side,
 };
-pub use exr_encode::{ACESCG, ExrOptions, encode_exr};
+pub use exr_encode::{ACESCG, ExrOptions, encode_exr, encode_exr_with_metadata};
 #[cfg(feature = "jxl")]
 pub use jxl::{SourceColourFacts as JxlSourceColour, source_colour as jxl_source_colour};
 /// What a JPEG XL file's headers say about its source colour (always `None` in a build without JPEG XL).

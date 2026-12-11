@@ -52,7 +52,7 @@ pub use xmp::{
 pub use xmp_merge::{MergeRules, merge_xmp};
 
 mod exif_carry;
-pub use exif_carry::{exif_leaves_out, metadata_fields};
+pub use exif_carry::{exif_leaves_out, exr_carries, exr_leaves_out, metadata_fields};
 
 use serde::{Deserialize, Serialize};
 
