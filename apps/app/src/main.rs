@@ -275,6 +275,16 @@ fn window_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     window_gpu::base_options()
 }
 
+/// The window renderer Settings ▸ Performance ▸ Graphics interface puts first (issue #1736: the
+/// choice used to apply to GPU rendering only, and the window stayed on DirectX 12); `None` for
+/// Automatic.
+fn window_preference(choice: lcc_ui_egui::state::GpuBackend) -> Option<lcc_engine::gpu::backend::WindowRenderer> {
+    match choice {
+        lcc_ui_egui::state::GpuBackend::Auto => None,
+        other => lcc_engine::gpu::backend::WindowRenderer::parse(other.name()),
+    }
+}
+
 /// Where the window's renderer files live (`window_gpu::Files`): nothing for `--memory` sessions
 /// and `<PREFIX>_NO_PREFS`.
 fn window_files(in_memory: bool) -> window_gpu::Files {
@@ -1737,7 +1747,7 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window);
+        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
