@@ -11,6 +11,7 @@ Every AI model has a pure-Rust reference runner (used on web and Android). Deskt
   - **Safety:** `catch_unwind` around `ort` calls, 2 GiB model read cap, pre-call input validation; callers verify outputs against pure-Rust runners since C++ faults cannot be caught.
 - **AI Denoise & Super Resolution (`lcc_denoise::ort::OrtRunner`, `crates/engine/src/denoise.rs`):** Tries ORT on the AI GPU (second card if present) before `lcc_gpu::nn`. Requires `GPU_AGREE` against CPU check tile and `card_is_faster`; bad tiles fall back to CPU. Adapter shown in Settings ▸ AI Denoise (e.g. `"ONNX Runtime (WebGPU)"`).
 - **CLIP vision tower (`lcc_ml::onnx`, `clip_accelerator_for`):** Exports in-memory opset-17 protobuf graph (`lcc_onnxrt::graph`) from `model.safetensors` weights (single SHA-256). Tried before wgpu kernels; verified on 2-image input against CPU (`clip::tests::the_onnx_export_matches_the_cpu_encoder`). Text tower stays on wgpu.
+- **LaMa Content-Aware network (`lcc_inpaint::ai`):** ORT CPU provider, batch dim fixed at 1 (`Session::load_for_shape`; free batch takes tens of seconds to load). ~2 s vs ~25 s in the pure-Rust interpreter, which takes over without the library or on a failed run (same pixels).
 
 ## Fetching, packaging, and discovery
 

@@ -20,7 +20,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
     }
 }
 
-fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
+pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
         "linear" => {
@@ -156,7 +156,7 @@ fn seg_param(p: &Value) -> Option<lcc_develop::SegMask> {
 }
 
 /// What a new AI shape still needs once it is added.
-enum Later {
+pub(crate) enum Later {
     Nothing,
     /// Background mode: these Object clicks are segmented on the worker.
     Clicks(Vec<Point>, Vec<Point>),
@@ -167,8 +167,11 @@ enum Later {
     Recompute,
 }
 
-/// Resolve AI segmentation or queue for background worker; pre-supplied `seg` skips model.
-fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
+/// Compute the segmentation of a new AI shape (Object with clicks, Prompt) — or, in background
+/// mode, say what to queue. An Object without clicks stays empty until the photo is clicked
+/// (the photo is analyzed meanwhile); a Prompt that matches nothing is an error. Shapes given
+/// with their `seg` need no model.
+pub(crate) fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
     match shape {
@@ -1127,6 +1130,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objectModelInUse": g.object_model_in_use(),
                     "sceneModel": g.scene_model().key(),
                     "sceneModelInUse": g.scene_model_in_use(),
+                    "fillModel": g.fill_model().key(),
+                    "fillModelInUse": g.fill_model_in_use(),
                     "models": g.model_status(),
                 }))
             }
@@ -1136,7 +1141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Model",
             [],
             None,
-            "{id: sam3|subject|sam2|scene|depth, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{id: sam3|subject|sam2|scene|depth|migan|lama, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "ai.models.download";
@@ -1202,6 +1207,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let activity = s.activity.clone();
                 s.segmenter.scene_sync(&activity);
                 Ok(json!({"sceneModel": m.key(), "sceneModelInUse": s.segmenter.scene_model_in_use()}))
+            }
+        ),
+        cmd!(
+            query "ai.models.setFillModel",
+            "Set Content-Aware Model",
+            [],
+            None,
+            "{model: migan|lama}: which network fills Remove's Content-Aware spots: MI-GAN (MIT; the default, fetched on first use, ai.models.download {\"id\": \"migan\"}) or LaMa (Apache-2.0, larger and slower; ai.models.download {\"id\": \"lama\"}). LaMa chosen but not installed: MI-GAN stands in. → {fillModel, fillModelInUse: migan|lama|smooth}",
+            super::always,
+            |s, p| {
+                let c = "ai.models.setFillModel";
+                let v = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(c, "missing `model` (migan or lama)"))?;
+                let m = crate::segment::models::FillModel::parse(v).ok_or_else(|| bad(c, format!("unknown model `{v}` (migan or lama)")))?;
+                s.segmenter.set_fill_model(m).map_err(ai_err)?;
+                Ok(json!({"fillModel": m.key(), "fillModelInUse": s.segmenter.fill_model_in_use()}))
             }
         ),
         cmd!(
@@ -1729,6 +1749,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                     generated: None,
                     auto: None,
+                    selection: None,
                 };
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
@@ -1762,7 +1783,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), keepSource?: bool (with `move`: the source stays where it is on the photo), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1783,7 +1804,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 if let Some(d) = point(p, "move") {
                     sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                    // the source moves along (its offset is relative to the target)
+                    // the source moves along (its offset is relative to the target) unless it is to stay put
+                    if bool_or(p, "keepSource", false)
+                        && let Some(o) = sp.source_offset
+                    {
+                        sp.source_offset = Some(Point::new(o.x - d.x, o.y - d.y));
+                    }
                 }
                 if let Some(o) = point(p, "source") {
                     sp.source_offset = Some(o);

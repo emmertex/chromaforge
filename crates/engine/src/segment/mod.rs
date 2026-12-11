@@ -172,6 +172,11 @@ pub struct Segmenter {
     object_model: models::ObjectModel,
     /// Which model computes Sky, Landscape and People ([`models::SceneModel`]).
     scene_model: models::SceneModel,
+    /// Which network fills Content-Aware spots ([`models::FillModel`]).
+    fill_model: models::FillModel,
+    /// MI-GAN was fetched on its own this session (a Content-Aware fill asked for it): once, so a cancelled or failed
+    /// download isn't started again by every render.
+    fill_fetch_tried: bool,
     /// The scene model as installed in the pipeline.
     pub scene: scene::SceneMasks,
     /// The depth model as installed in the pipeline (Depth Range masks).
@@ -219,6 +224,8 @@ impl Default for Segmenter {
             models_root: None,
             object_model: models::ObjectModel::default(),
             scene_model: models::SceneModel::default(),
+            fill_model: models::FillModel::default(),
+            fill_fetch_tried: false,
             scene: scene::SceneMasks::default(),
             depth: depth::DepthMasks::default(),
             #[cfg(feature = "sam")]
@@ -1180,6 +1187,9 @@ impl Session {
             let activity = self.activity.clone();
             self.segmenter.scene_sync(&activity);
         }
+        // a Content-Aware fill that found no network asks for MI-GAN (fetched once per run; an activity row)
+        let activity = self.activity.clone();
+        self.segmenter.fetch_fill_model_if_wanted(&activity);
         // presets, pastes and redos that brought selections without a segmentation
         let wanted = std::mem::take(&mut self.segmenter.wanted);
         for id in wanted.into_iter().take(10_000) {
@@ -1276,7 +1286,9 @@ impl Session {
                         polled.changed = true;
                         let mode = removal.unwrap_or_default();
                         if let Err(e) = self.execute("spot.fromMask", &serde_json::json!({"mask": mask, "mode": mode, "deleteMask": true})) {
-                            self.drop_detect_mask(photo, mask);
+                            if self.genfill.pending_removal.as_ref().is_none_or(|p| p.mask != mask) {
+                                self.drop_detect_mask(photo, mask);
+                            }
                             polled.messages.push(e.to_string());
                         }
                     }

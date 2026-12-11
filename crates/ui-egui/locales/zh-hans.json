@@ -2725,5 +2725,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "将所选文件夹中的照片复制到此文件夹；可在审阅中更改",
   "Add to My Photos…": "添加到我的照片…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "审阅此文件夹中的照片，然后就地添加到目录；不会改动任何文件",
-  "Base curve": "基础曲线"
+  "Base curve": "基础曲线",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "留空会移除涂抹的部分；输入文字则描述要在该处绘制的内容。",
+  "Add to the Remove Selection": "添加到移除选区",
+  "Clear the Remove Selection": "清除移除选区",
+  "Undo Remove Selection Step": "撤销移除选区步骤",
+  "Describe what to paint, or use Remove to erase.": "描述要绘制的内容，或使用“移除”来擦除。",
+  "Show Spot Pins": "显示污点标记",
+  "Show Spot Pins (H)": "显示污点标记 (H)",
+  "+ New": "+ 新建",
+  "Start another Remove": "开始另一处移除"
 }

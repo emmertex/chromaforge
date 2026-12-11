@@ -5,7 +5,7 @@
 | Tool | Behavior | Source |
 |---|---|---|
 | **Remove** | Click = content-matched Heal (re-picks on move); painted stroke = Content-Aware Fill | Auto |
-| **Content-Aware** | Local PatchMatch synthesis (`crates/inpaint`), no AI model | None |
+| **Content-Aware** | Local AI network (MI-GAN default, LaMa optional), `crates/inpaint` | None |
 | **Generative** | Cloud image model (BYO API key), off until configured, sends only on **Generate** | None |
 | **Heal** | Gradient-domain (Poisson) blend: source texture + destination boundary tone/colour | Pin (auto-initialized) |
 | **Clone** | Direct source copy with soft edge | Pin |
@@ -14,7 +14,34 @@ Panel opens on last-used tool. Painted strokes or existing masks (**Fill Selecte
 
 ## Content-Aware (Fill) — `crates/inpaint`
 
-- **Content-Aware** (Fill): Chromaforge's own patch synthesis, local, no model.
+Local inpainting network; no account. Pure-Rust ONNX interpreter (`crates/inpaint/src/nn`, CPU threads, candle `gemm`;
+every size checked, damaged file = error, never a crash). LaMa runs on [ONNX Runtime](onnxruntime.md) when available,
+else the interpreter; both give ORT's pixels on the test picture (`cargo test -p lcc-inpaint`, files via
+`LCC_TEST_MIGAN_ONNX` / `LCC_TEST_LAMA_ONNX`).
+
+| Network | Licence | Size | Speed (512 window, CPU) | Use |
+|---|---|---|---|---|
+| **MI-GAN** (Picsart AI Research) | MIT (code + weights) | 28 MB | ~2 s | default; fetched on first Content-Aware use |
+| **LaMa** (big-lama) | Apache-2.0 | 208 MB | ~2 s ORT, ~25 s interpreter | optional: Settings ▸ AI Models, or Content-Aware in the Remove panel |
+
+- Until MI-GAN arrives (activity row) spots get a smooth stand-in fill (memory only; retried next session); LaMa chosen
+  but absent → MI-GAN. Both trained on Places2 (research dataset): check its terms before a release.
+- **Window:** square around the spot, ≥ 512 photo px and ≥ 3× the hole's long side (MI-GAN blacks out holes over half
+  its window), scaled to 512²; only hole pixels replaced at full resolution. Zoomed pieces each hold the whole window,
+  so pieces fill alike.
+- **Light:** encoded to display values and back; above-white scaled into range and restored.
+- **Grain:** the photo's noise, measured on the ring around the spot, is added (not for Cable spots).
+- **Caching:** keyed by box pixels + model + window (`model::context`); near-identical renders (loupe, 1:1, drafts,
+  export, Opacity/Feather drags) reuse one run; disk cache across sessions.
+- Fill/Generate grow the painted radius 12 % + 1 px (soft edge, shadow start); the network fills one extra pixel.
+- **Commands:** `ai.models.setFillModel {model: migan|lama}`, `ai.models.status` (`fillModel`, `fillModelInUse`),
+  `ai.models.download {id: migan|lama}`.
+- Measured (skin, grass, object on bokeh): PatchMatch smeared grass and ghosted the bokeh object; LaMa clean on all
+  three; MI-GAN clean on skin/grass, dark smudge on bokeh → LaMa for large/busy areas.
+- PatchMatch remains in `crates/inpaint` only for Expand's edge fill (`crop.fillEdges`).
+
+## Remove modes
+
 - **Generative**: cloud image model you choose and pay for (own API key). Off until set up; nothing is sent until you
   click **Remove** or **Generate**. The button decides what is asked, never the box's words:
   - **Remove**, box empty: erases the selection, continues the background (the service's erase model where it has one).
@@ -23,38 +50,6 @@ Panel opens on last-used tool. Painted strokes or existing masks (**Fill Selecte
     removal with text went to FLUX.1 Fill and painted a red blob).
   - **Generate** (Generative Fill): invents what the text says ("add a tree", "add a shadow", "add a sunflare") inside
     the selection; needs text. Only pixels inside the selection are kept.
-    sunflare") inside the selection. It needs text. Only the pixels inside the selection are kept.
-
-## Generative Fill
-
-### Providers (Pricing/Policies Checked 2026-10-14)
-
-`crates/inpaint` (PatchMatch completion, ported from PhotoCraft) rebuilds the hole from patches of
-its surroundings, coarse to fine:
-
-- **Structure first.** Straight edges and thin lines that cross the hole (a horizon, a door frame, a
-  power line, a fence rail) are found on a ring around it (Hough votes on edge pixels, kept only when
-  both sides match), refit to sub-pixel accuracy and continued through the hole: each line adds a
-  guide channel (signed distance to the line) to the patch distance, and PatchMatch also tries
-  copying the band along the line from beyond the hole. Texture without such lines fills as before.
-- **No seams.** The completion also fills a 2-px ring of known pixels around the hole; the mismatch
-  there (smoothed along the ring) is spread over the fill as a smooth correction (a membrane, as in
-  Poisson image editing), so a band copied from one side of a long hole meets the other side without
-  a hard, straight edge. A fill that already matches is unchanged.
-- **Multi-scale.** The structure is decided at a scale set by the spot's size, so a preview and a
-  full-size export agree.
-- **Never copies from the wrong place.** Other spots' areas and faces (face regions of the photo)
-  are excluded as sources at every pyramid level.
-- **A little more than painted.** Fill and Generate grow the painted radius by 12 % + 1 px to take in
-  an object's soft edge and the start of its shadow; the completion also covers one extra pixel.
-- **Perceptual matching.** Patches are compared on the square root of the linear values, so
-  highlights don't dominate every match.
-
-Measured on synthetic cases (hole error, 200 × 200 box, radius 32; before → after): diagonal edge
-0.030 → 0.0007, power line 0.100 → 0.015, horizon 0.064 → 0.037, stripes 0 → 0, noisy texture
-unchanged, an excluded red block copied 1,749 → 0 pixels. Time (release): 400 px box with a 60 px
-hole 60–150 ms, 1200 px box with a 200 px hole 0.26–0.45 s. The spot size limit (radius up to 25 %
-of the long edge) is unchanged.
 
 ## Generative fill
 
@@ -127,3 +122,19 @@ of the long edge) is unchanged.
   instruction; Chromaforge keeps only pixels inside the selection. Side-by-side live test, same prompt: full apple tree
   with FLUX.2 [pro] and OpenAI, two small apples with FLUX.1 Fill [pro], so FLUX.1 Fill is no longer used. Erase with
   no text stays on FLUX Erase (`/v1/flux-tools/erase-v1`, built on FLUX.2 Klein 9B, which has a real mask).
+
+## Remove's own selection
+
+Stored on the spot (`Spot.selection`), never a mask (not in the mask list; mask sync/copy/paste never see it). A list of
+parts, each adding or subtracting an area (one undo step each):
+
+| Command | Params | What it does |
+|---|---|---|
+| `spot.selection` | `{index?, op: add\|subtract, kind: brush\|subject\|sky\|background\|clothing\|people\|object\|colour, points?, size?, at?, box?, rgb?, tolerance?}` | adds a part; makes a spot when none is selected. Subject/Sky/Clothing/People/Object/Background run Masking's models into the selection; `colour` keys a green, blue or grey screen (`at` or `rgb`, `tolerance` 0..100) |
+| `spot.selection.undo` | `{index?}` | takes the last part back |
+| `spot.selection.clear` | `{index?, keepSpot?}` | drops the selection |
+
+Compiled into the spot's fill strokes (≤ 900 dabs), so Content-Aware, Heal and Clone read one thing. Remove/Generate on
+it follow `mode` as above (`spot.generate` `mode: remove|fill`; never an instruction prefix in the prompt).
+`spot.generate` with more than one paid request needs `confirm: true`; `all: true` also generates the photo's other
+Generate areas without a fill, one after another (a failed area is noted, Cancel drops the rest).

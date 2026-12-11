@@ -2721,5 +2721,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Copia as fotos de uma pasta que você escolher para esta pasta; na revisão você pode mudar isso",
   "Add to My Photos…": "Adicionar às Minhas fotos…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Revisa as fotos desta pasta e depois as adiciona ao catálogo onde estão; nenhum arquivo é tocado",
-  "Base curve": "Curva base"
+  "Base curve": "Curva base",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Deixe vazio para remover o que foi pintado. O texto descreve o que pintar no lugar.",
+  "Add to the Remove Selection": "Adicionar à seleção de remoção",
+  "Clear the Remove Selection": "Limpar a seleção de remoção",
+  "Undo Remove Selection Step": "Desfazer etapa da seleção de remoção",
+  "Describe what to paint, or use Remove to erase.": "Descreva o que pintar ou use Remover para apagar.",
+  "Show Spot Pins": "Mostrar marcadores de pontos",
+  "Show Spot Pins (H)": "Mostrar marcadores de pontos (H)",
+  "+ New": "+ Novo",
+  "Start another Remove": "Começar outra remoção"
 }

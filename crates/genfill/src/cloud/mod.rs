@@ -654,12 +654,68 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     })
 }
 
+/// The models tried on OpenAI's edits endpoint, newest first (from OpenAI's image docs, 2026-12). `<PREFIX>_GENFILL_OPENAI_MODEL`
+/// puts one of the user's own first. A model the account cannot use (retired, or no access) is answered with a 400 that
+/// says it does not exist: the next one is tried.
+pub const OPENAI_MODELS: [&str; 4] = [OPENAI_MODEL, "gpt-image-2.5-sunburst", "gpt-image-2", "gpt-image-1.5"];
+
+thread_local! {
+    /// Per thread: a generation runs start to finish on one thread, so another area's (or test's) note is never taken by mistake.
+    static MODEL_NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What to tell the user after a generation that fell back to another model (taken once, on the thread that made it).
+pub fn take_model_note() -> Option<String> {
+    MODEL_NOTE.with(|n| n.borrow_mut().take())
+}
+
+/// Whether `e` is the provider saying the model is not there for this account.
+fn model_unavailable(e: &GenError) -> bool {
+    let GenError::Provider(t) = e else { return false };
+    let lower = t.to_ascii_lowercase();
+    (lower.starts_with("400") || lower.starts_with("404"))
+        && lower.contains("model")
+        && ["does not exist", "not found", "no access", "do not have access", "not available", "shut down", "deprecated"]
+            .iter()
+            .any(|w| lower.contains(w))
+}
+
 fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
+    let mut models: Vec<String> =
+        lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).into_iter().collect();
+    let first = match r.intent {
+        Intent::Erase => OPENAI.remove_model,
+        Intent::Edit => OPENAI.edit_model,
+        Intent::Fill => OPENAI.fill_model,
+    };
+    for m in std::iter::once(first).chain(OPENAI_MODELS) {
+        if !models.iter().any(|x| x == m) {
+            models.push(m.to_string());
+        }
+    }
+    let mut skipped: Vec<String> = Vec::new();
+    for (k, model) in models.iter().enumerate() {
+        match openai_with(model, key, at, r, n, ctl) {
+            Ok(v) => {
+                if !skipped.is_empty() {
+                    let note = format!("OpenAI did not offer '{}' to your account, so '{model}' made this one.", skipped.join("', '"));
+                    MODEL_NOTE.with(|n| *n.borrow_mut() = Some(note));
+                }
+                return Ok(v);
+            }
+            Err(e) if model_unavailable(&e) && k + 1 < models.len() => skipped.push(model.clone()),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(GenError::Provider("no OpenAI image model could be used".into()))
+}
+
+fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
     let (image, mask) = pngs(Provider::OpenAi, r)?;
-    let (model, prompt) = match r.intent {
-        Intent::Erase => (OPENAI.remove_model, REMOVE_PROMPT.to_string()),
-        Intent::Edit => (OPENAI.edit_model, edit_prompt(r.prompt.trim())),
-        Intent::Fill => (OPENAI.fill_model, fill_prompt(r.prompt.trim())),
+    let prompt = match r.intent {
+        Intent::Erase => REMOVE_PROMPT.to_string(),
+        Intent::Edit => edit_prompt(r.prompt.trim()),
+        Intent::Fill => fill_prompt(r.prompt.trim()),
     };
     let mut m = Multipart::new(r.seed);
     // no `input_fidelity`: the API refuses to change it for these models (all inputs are high fidelity)

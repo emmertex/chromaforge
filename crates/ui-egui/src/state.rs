@@ -1576,6 +1576,10 @@ pub struct UiState {
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
+    /// The Remove tool's pins and outlines on the photo (H in the Remove panel). Off, a spot shows while the pointer is
+    /// on it.
+    #[serde(default)]
+    pub spot_pins: bool,
     /// Whether unselected mask pins are shown (Alt+V / Option+V).
     #[serde(default = "yes")]
     pub mask_unselected_pins: bool,
@@ -1920,6 +1924,15 @@ pub struct UiState {
     pub remove_tool: String,
     /// Tools ▸ Remove Options ▸ Detect Objects: a Remove stroke picks the object under it (`spot.detectObject`).
     pub remove_detect_objects: bool,
+    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and whether it
+    /// adds or subtracts ("add" / "subtract"). Never a mask tool.
+    #[serde(skip)]
+    pub remove_sel_tool: Option<String>,
+    #[serde(skip)]
+    pub remove_sel_subtract: bool,
+    /// The colour key's tolerance, 0..100.
+    #[serde(skip)]
+    pub remove_sel_tolerance: f32,
     /// The brush's Size (Lightroom's 1..100, a size on the screen: the core is [`brush_core_points`] at
     /// every zoom; a stroke stores it in photo units as painted), Feather, Flow and Density.
     pub brush_size: f32,
@@ -2900,6 +2913,13 @@ pub enum Dialog {
         count: usize,
         all: bool,
     },
+    /// Confirm a removal that takes a big part of the photo, or from a mask nobody named
+    /// (`spot.fromMask` with `confirm`): `question` names the mask and its share.
+    ConfirmRemoval {
+        mask: u32,
+        mode: String,
+        question: String,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {
@@ -3115,6 +3135,7 @@ impl Default for UiState {
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
             mask_pins: true,
+            spot_pins: false,
             mask_unselected_pins: true,
             mask_overlay_auto: true,
             tool_overlay: ToolOverlay::Auto,
@@ -3210,6 +3231,9 @@ impl Default for UiState {
             wb_sample: 5,
             remove_tool: "remove".into(),
             remove_detect_objects: false,
+            remove_sel_tool: None,
+            remove_sel_subtract: false,
+            remove_sel_tolerance: 30.0,
             brush_size: BRUSH_SIZE_DEFAULT,
             brush_feather: 50.0,
             brush_flow: 60.0,

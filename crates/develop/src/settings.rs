@@ -331,6 +331,9 @@ pub enum Process {
     /// Noise Reduction's Contrast works: luminance NR leaves alone changes larger than noise, so detail keeps contrast
     /// as the slider rises (gap 44; idea from upstream #1259). V1–V10 store the slider but never read it.
     V11,
+    /// Heal (and Remove with a source) takes its tone from the stroke's edge pixels, spread smoothly across the spot,
+    /// not a blur of everything around it (nearby things bled into the patch).
+    V12,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -340,13 +343,13 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 11] = [
+    pub const ALL: [Process; 12] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -358,8 +361,9 @@ impl Process {
         Process::V9,
         Process::V10,
         Process::V11,
+        Process::V12,
     ];
-    pub const LATEST: Process = Process::V11;
+    pub const LATEST: Process = Process::V12;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -374,6 +378,7 @@ impl Process {
             Process::V9 => ProcessVersion(9),
             Process::V10 => ProcessVersion(10),
             Process::V11 => ProcessVersion(11),
+            Process::V12 => ProcessVersion(12),
         }
     }
 }
@@ -2883,6 +2888,11 @@ pub struct Spot {
     /// Added by an automatic finder (Remove Dust), not drawn by hand; `None` once the user moves or resizes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoSpot>,
+    /// The area Remove works on, chosen with Remove's own selection tools (brush, Subject, Sky, …, colour key). It is
+    /// never a mask: it is not in the mask list and mask sync, copy and paste never see it. `points` hold its fill
+    /// strokes (compiled from it), so the pipeline reads one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::remove_selection::RemoveSelection>,
 }
 
 impl Default for Spot {
@@ -2896,6 +2906,7 @@ impl Default for Spot {
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         }
     }
 }
