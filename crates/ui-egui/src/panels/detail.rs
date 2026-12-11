@@ -1613,8 +1613,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
         super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
     }
-    // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
-    if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
+    // until the loupe has this photo: show its cached render / embedded preview / a thumbnail. In the
+    // Crop tool also while all it has is the render of the cropped photo (a crop that came from a sync
+    // or a preset has no picture of the whole photo yet): a quick one fills in around the crop
+    if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id || (crop_tool && holds_part_of(t, view_place)))
         && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
         // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
@@ -1776,6 +1778,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             mine(Slot::Preview).filter(truthful).filter(|_| stand_in).map(|t| (t, t.quick.map(quick_name).unwrap_or("preview"))),
             app.renderer.thumb(id).filter(truthful).filter(|_| stand_in).map(|t| (t, "thumb")),
         ];
+        // the Crop tool's layout, when this view is the one it lays out: the whole photo
+        let whole = crop_view.as_ref().filter(|_| r == img_rect);
         // each picture's corners on the view, when it says where it lies (`Some(None)`: drawn as it
         // is; `None`: it can't be drawn for this view)
         let quad_of = |t: &crate::render::Tex, own: bool| -> Option<Option<[Pos2; 4]>> {
@@ -1788,25 +1792,48 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if !own && !have.look.close_to(&want.look) {
                 return None;
             }
-            // another warp (an Optics drag) can't be mapped: the view's own render is drawn as it is
-            // until the new one lands, never a black loupe; a stand-in is left out
-            let Some(uv) = lcc_engine::placement::stand_in_uv(&have, &want) else {
-                return own.then_some(None);
+            let uv = match lcc_engine::placement::stand_in_uv(&have, &want) {
+                Some(uv) => uv,
+                // another warp (an Optics drag) can't be mapped: a stand-in is left out
+                None if !own => return None,
+                // the view's own render is drawn as it is until the new one lands, never a black
+                // loupe. In the Crop tool, the loupe's render of the cropped photo (a lens or
+                // Transform setting synced along with the crop) goes where its crop lies, near
+                // enough: as it is, it would be stretched over the whole photo
+                None => {
+                    let near = lcc_engine::placement::Placement { warp: want.warp, ..have };
+                    match whole.and_then(|_| lcc_engine::placement::stand_in_uv(&near, &want)) {
+                        Some(uv) => uv,
+                        None => return Some(None),
+                    }
+                }
             };
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
+            stand_in_quad(whole, r, &uv).map(Some)
         };
-        // the first picture that fills the view (as it is, or cut to the crop); else the first that
-        // fills part of it, where it lies
         let view = r.intersect(clip);
-        let pick = candidates
-            .iter()
-            .flatten()
-            .find_map(|(t, w)| quad_of(t, *w == "render").filter(|q| q.is_none_or(|q| quad_covers(&q, view))).map(|q| (*t, *w, q)))
-            .or_else(|| candidates.iter().flatten().find_map(|(t, w)| quad_of(t, *w == "render").map(|q| (*t, *w, q))));
-        let Some((tex, what, quad)) = pick else { return "none" };
+        let found: Vec<(&crate::render::Tex, &'static str, Option<[Pos2; 4]>)> =
+            candidates.iter().flatten().filter_map(|(t, w)| quad_of(t, *w == "render").map(|q| (*t, *w, q))).collect();
+        let fills = |q: &Option<[Pos2; 4]>| q.is_none_or(|q| quad_covers(&q, view));
+        // the first picture that fills the view (as it is, or cut to the crop)
+        let filling = found.iter().find(|f| fills(&f.2)).copied();
+        // The Crop tool shows more than the loupe did, so the picture on screen as it opens no longer
+        // fills the view. It stays, where it lies on the photo (the view's own render, else one with
+        // the photo's current look), and a picture that does fill the view only goes under it: in its
+        // place, a thumbnail from before a sync turned the photo back to its old look
+        let current = |t: &crate::render::Tex| t.placement.filter(|_| placed(t)).zip(view_place).is_some_and(|(have, want)| have.look == want.look);
+        let kept = whole.and_then(|_| found.iter().find(|f| f.1 == "render").or_else(|| found.iter().find(|f| current(f.0)))).copied();
+        // else the first that fills the view; else the first that fills part of it, where it lies
+        let Some((tex, what, quad)) = kept.or(filling).or_else(|| found.first().copied()) else { return "none" };
+        if let (Some(v), Some((under, _, at))) = (whole, filling.filter(|_| !fills(&quad))) {
+            let shape = match at {
+                Some(at) => egui::Shape::mesh(placed_mesh(under.id(), &at)),
+                None => crop_view_mesh(under.id(), v),
+            };
+            p.with_clip_rect(view).add(shape);
+        }
         if let Some(quad) = quad {
             p.with_clip_rect(view).add(placed_mesh(tex.id(), &quad));
             drawn.set(Some(LoupeDrawn { quad, rect: view, placed: true, known: true }));
@@ -3251,6 +3278,16 @@ pub struct LoupeDrawn {
     pub placed: bool,
     /// The picture said where it lies and has the photo's look ([`lcc_engine::placement`]).
     pub known: bool,
+}
+
+/// Whether `t` holds only part of what the view asks for (`want`): the loupe's render of the cropped
+/// photo while the Crop tool shows the whole one.
+fn holds_part_of(t: &crate::render::Tex, want: Option<lcc_engine::placement::Placement>) -> bool {
+    t.placement.zip(want).is_some_and(|(have, want)| {
+        // (by where the two lie, whatever their warp)
+        let have = lcc_engine::placement::Placement { warp: want.warp, ..have };
+        lcc_engine::placement::stand_in_uv(&have, &want).is_some_and(|uv| !lcc_engine::placement::covers(&uv, 0.004))
+    })
 }
 
 /// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
