@@ -679,7 +679,8 @@ mod tests {
         let prepared = prepared_for(&session, path, 5);
         commit_prepared(&mut session, prepared).unwrap();
         assert_eq!(session.catalog.photo(id).map(|photo| photo.develop.clone()), before);
-        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(5));
+        // without Update Existing the library's own rating stays too (issue #1591, entry 1)
+        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(4));
         assert_eq!(session.undo.len(), 3);
     }
 
