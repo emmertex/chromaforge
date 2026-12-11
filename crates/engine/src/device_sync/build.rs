@@ -28,6 +28,7 @@ use lcc_sync::pill::Depth;
 
 use super::{Lib, lock};
 use crate::Session;
+use crate::activity::{Activity, Cancel, TaskGuard};
 use crate::media::SourceRef;
 
 /// The least time between two plans (a plan also waits for a change of the replica or catalogue).
@@ -74,12 +75,25 @@ struct Queue {
     /// Targets that could not be made (the original unreadable), and when: answered "not here",
     /// and not tried again for [`RETRY_FAILED`].
     failed: HashMap<PathBuf, Instant>,
+    /// The activity row of the photos queued since the builder was last idle, with its stop flag (a
+    /// fresh one each time, so a stop never outlives the round it was asked in) and the photos
+    /// finished and queued in the round.
+    round: Option<Round>,
+}
+
+/// One stretch of building (from the first photo queued to nothing left), shown as one activity row.
+struct Round {
+    row: TaskGuard,
+    cancel: Arc<AtomicBool>,
+    done: u64,
+    total: u64,
 }
 
 /// The queue and its workers. One per open catalogue ([`Lib::builder`]); dropping the handle stops
 /// the workers after the photo each is on.
 pub(crate) struct Builder {
     queue: Mutex<Queue>,
+    activity: Activity,
     ready: Condvar,
     /// Told when the last pending target is made.
     settled: Condvar,
@@ -104,9 +118,10 @@ pub(crate) enum State {
 }
 
 impl Builder {
-    pub(crate) fn new(workers: usize) -> Arc<Builder> {
+    pub(crate) fn new(workers: usize, activity: Activity) -> Arc<Builder> {
         Arc::new(Builder {
             queue: Mutex::new(Queue::default()),
+            activity,
             ready: Condvar::new(),
             settled: Condvar::new(),
             closed: AtomicBool::new(false),
@@ -145,6 +160,10 @@ impl Builder {
     pub(crate) fn push(self: &Arc<Self>, mut task: Task, urgent: bool) -> bool {
         {
             let mut q = lock(&self.queue);
+            if q.round.as_ref().is_some_and(|r| r.cancel.load(Ordering::SeqCst)) {
+                // (a stopped round whose last photo is still being made: what is queued now is a new one)
+                q.round = None;
+            }
             let mut keep = |t: &Option<PathBuf>| {
                 t.as_ref().is_some_and(|p| {
                     if urgent {
@@ -168,6 +187,13 @@ impl Builder {
             for t in task.targets() {
                 q.pending.insert(t.clone());
             }
+            let round = q.round.get_or_insert_with(|| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let row = self.activity.start("sync", "Building previews", Cancel::Flag(cancel.clone()));
+                Round { row, cancel, done: 0, total: 0 }
+            });
+            round.total += 1;
+            round.row.progress(round.done, round.total);
             if urgent {
                 q.tasks.push_front(task);
             } else {
@@ -229,10 +255,30 @@ impl Builder {
             if self.closed.load(Ordering::SeqCst) {
                 return None;
             }
+            if q.round.as_ref().is_some_and(|r| r.cancel.load(Ordering::SeqCst)) {
+                // (the row's ✕ or `activity.cancel`: what is queued is dropped, and a photo already
+                // being made finishes; a device that asks for a file still gets it built)
+                Self::stop(&mut q);
+                self.settled.notify_all();
+            }
             if let Some(t) = q.tasks.pop_front() {
                 return Some(t);
             }
             q = self.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Drops what is queued and the round's row: the photos are neither done nor failed, so they stay
+    /// unknown to the builder (not queued again by the plan, which has seen them; built when asked for).
+    fn stop(q: &mut Queue) {
+        for t in q.tasks.drain(..) {
+            for p in t.targets() {
+                q.pending.remove(p);
+            }
+        }
+        // (targets being made stay pending: their photos finish and are counted)
+        if q.pending.is_empty() {
+            q.round = None;
         }
     }
 
@@ -243,19 +289,7 @@ impl Builder {
                 log::warn!("sync: building photo {}'s proxies for other devices failed", task.id.0);
                 (Vec::new(), task.targets().cloned().collect())
             });
-            let mut q = lock(&self.queue);
-            for t in task.targets() {
-                q.pending.remove(t);
-                if failed.contains(t) {
-                    q.failed.insert(t.clone(), Instant::now());
-                } else {
-                    q.done.insert(t.clone());
-                }
-            }
-            if q.pending.is_empty() {
-                self.settled.notify_all();
-            }
-            drop(q);
+            // (counted before the target stops being pending, so whoever sees the builder idle sees the counts)
             for t in &made {
                 if Some(t) == task.thumb.as_ref() {
                     self.made_thumbs.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +299,24 @@ impl Builder {
             }
             if !failed.is_empty() {
                 self.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut q = lock(&self.queue);
+            for t in task.targets() {
+                q.pending.remove(t);
+                if failed.contains(t) {
+                    q.failed.insert(t.clone(), Instant::now());
+                } else {
+                    q.done.insert(t.clone());
+                }
+            }
+            if let Some(r) = q.round.as_mut() {
+                r.done += 1;
+                r.row.progress(r.done, r.total);
+            }
+            if q.pending.is_empty() {
+                // (the row goes with the last photo)
+                q.round = None;
+                self.settled.notify_all();
             }
         }
     }
@@ -280,7 +332,10 @@ impl Builder {
     /// Stop the workers (after the photo each is on) and drop what is queued.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        lock(&self.queue).tasks.clear();
+        let mut q = lock(&self.queue);
+        q.tasks.clear();
+        q.round = None;
+        drop(q);
         self.ready.notify_all();
     }
 }
@@ -416,8 +471,8 @@ fn task(s: &mut Session, b: &Builder, id: PhotoId, want: (bool, bool), urgent: b
 }
 
 /// The builder of the open catalogue, started on first use.
-fn builder(lib: &mut Lib) -> Arc<Builder> {
-    lib.builder.get_or_insert_with(|| Builder::new(workers())).clone()
+fn builder(lib: &mut Lib, activity: &Activity) -> Arc<Builder> {
+    lib.builder.get_or_insert_with(|| Builder::new(workers(), activity.clone())).clone()
 }
 
 /// Queue the proxies other devices take that aren't known to be built, when the replica or the
@@ -461,7 +516,7 @@ pub(crate) fn plan(s: &mut Session, lib: &mut Lib) -> (usize, bool) {
     if wanted.is_empty() {
         return (0, false);
     }
-    let b = builder(lib);
+    let b = builder(lib, &s.activity);
     let (mut queued, mut looked) = (0, 0);
     for (id, w) in wanted {
         // (a photo planned before for as much is the builder's business now: no paths to make again)
@@ -491,7 +546,7 @@ pub(crate) fn plan(s: &mut Session, lib: &mut Lib) -> (usize, bool) {
 /// when it is (being) made, `Err(())` when it can't be (it failed in the last [`RETRY_FAILED`], or
 /// there is no folder for it).
 pub(crate) fn urgent(s: &mut Session, lib: &mut Lib, id: PhotoId, depth: Depth) -> Result<(), ()> {
-    let b = builder(lib);
+    let b = builder(lib, &s.activity);
     let want = (depth == Depth::Thumb, depth == Depth::Preview);
     let target = s.catalog.photo(id).and_then(|p| {
         let dir = if want.0 { s.media.thumb_dir.as_ref() } else { s.media.smart_dir.as_ref() };
@@ -598,7 +653,7 @@ mod tests {
     #[test]
     fn the_builder_makes_what_is_missing_once() {
         let dir = temp("make");
-        let b = Builder::new(2);
+        let b = Builder::new(2, Activity::default());
         let thumb = dir.join("Thumbnails").join("ab").join("ab1.lcsp");
         let smart = dir.join("Smart Previews").join("ab").join("ab1.lcsp");
         assert!(b.push(Task { thumb: Some(thumb.clone()), smart: Some(smart.clone()), ..demo(1, 3000, 2000) }, false));
@@ -632,7 +687,7 @@ mod tests {
     /// (the phone waits for it now; the plan's order could take an hour to reach it).
     #[test]
     fn asking_for_a_planned_file_moves_it_to_the_front() {
-        let b = Builder::new(1);
+        let b = Builder::new(1, Activity::default());
         let path = |n: u64| PathBuf::from(format!("/nowhere/Thumbnails/ab/ab{n}.lcsp"));
         {
             // (queued straight in, so no worker takes them meanwhile)
@@ -658,7 +713,7 @@ mod tests {
     #[test]
     fn a_photo_that_cant_be_read_fails_and_is_not_retried_by_the_plan() {
         let dir = temp("fail");
-        let b = Builder::new(1);
+        let b = Builder::new(1, Activity::default());
         let thumb = dir.join("Thumbnails").join("ef").join("ef3.lcsp");
         let missing = SourceRef::File {
             path: dir.join("gone.jpg").to_string_lossy().into_owned(),
@@ -677,6 +732,38 @@ mod tests {
         assert!(!b.wants(&thumb));
         assert!(!b.push(Task { thumb: Some(thumb.clone()), ..demo(3, 10, 10) }, true), "not even when asked for");
         assert!(!thumb.exists());
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row's ✕ (`activity.cancel`) stops the build: what is queued is dropped, the photo being made
+    /// finishes, the row goes, and a file asked for afterwards is built again.
+    #[test]
+    fn cancelling_the_build_row_stops_the_queue() {
+        let dir = temp("cancel");
+        let activity = Activity::default();
+        let b = Builder::new(1, activity.clone());
+        let total = 300u64;
+        let path = |n: u64| dir.join("Thumbnails").join("ab").join(format!("ab{n}.lcsp"));
+        for n in 0..total {
+            assert!(b.push(Task { thumb: Some(path(n)), ..demo(n, 3000, 2000) }, false));
+        }
+        let rows = activity.list();
+        let [row] = rows.as_slice() else { panic!("one row for the whole build: {rows:?}") };
+        assert_eq!((row.kind, row.label.as_str(), row.cancellable, row.total), ("sync", "Building previews", true, total));
+        activity.cancel(row.id).unwrap();
+        assert!(b.wait_idle(Duration::from_secs(60)), "the queue is dropped, not worked through");
+        let made = b.made_thumbs.load(Ordering::Relaxed);
+        assert!(made < total / 2, "stopped after {made} of {total}");
+        assert!(activity.list().is_empty(), "the row is gone");
+        assert!(lock(&b.queue).tasks.is_empty());
+        // a photo asked for after the stop is built, under a new row
+        let again = path(total + 1);
+        assert!(b.push(Task { thumb: Some(again.clone()), ..demo(total + 1, 3000, 2000) }, true));
+        assert!(b.wait_idle(Duration::from_secs(60)));
+        assert!(crate::smart::is_current(&again, false));
+        assert!(b.made_thumbs.load(Ordering::Relaxed) > made);
+        assert!(activity.list().is_empty());
         b.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
