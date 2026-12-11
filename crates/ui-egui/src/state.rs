@@ -2908,6 +2908,11 @@ pub enum Dialog {
         /// How many originals would be moved to the trash by "Delete from Disk".
         #[serde(default)]
         disk_files: usize,
+        /// The photos the dialog asks about. Its buttons act on these, not on whatever is
+        /// selected when they are clicked: a background import or an agent can change the
+        /// selection while the dialog is open (issue #1588, entry 4).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Confirm removing photos from the library for good: the selection in Recently Deleted
     /// (`photo.deletePermanently`), or `all` of it (`library.emptyRecentlyDeleted`).
