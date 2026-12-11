@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  skadat på disken (fel kontrollsumma)",
   "  with changed metadata": "  med ändrade metadata",
   "  with changed settings": "  med ändrade inställningar",
   " ({n} could not be read)": " ({n} kunde inte läsas)",

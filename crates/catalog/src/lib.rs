@@ -31,6 +31,7 @@ pub mod query;
 pub mod remote;
 pub mod rules;
 pub mod safe_file;
+pub(crate) mod sealed;
 pub(crate) mod settings_ref;
 pub mod stacks;
 pub mod store;
@@ -2172,6 +2173,8 @@ mod tests_album_order;
 mod tests_background;
 #[cfg(test)]
 mod tests_backup_prune;
+#[cfg(test)]
+mod tests_checksums;
 #[cfg(test)]
 mod tests_close;
 #[cfg(test)]

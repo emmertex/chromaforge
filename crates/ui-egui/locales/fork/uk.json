@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  пошкоджено на диску (неправильна контрольна сума)",
   "  with changed metadata": "  зі зміненими метаданими",
   "  with changed settings": "  зі зміненими налаштуваннями",
   " ({n} could not be read)": " ({n} не вдалося прочитати)",

@@ -1,5 +1,6 @@
 {
   "  (catalog default)": "  (по умолчанию для каталога)",
+  "  damaged on disk (failed checksum)": "  повреждено на диске (неверная контрольная сумма)",
   "  with changed metadata": "  с изменёнными метаданными",
   "  with changed settings": "  с изменёнными настройками",
   " (inverted)": " (инвертировано)",

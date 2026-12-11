@@ -228,6 +228,9 @@ pub struct ReadReport {
     /// Records of a native store that could not be read, so the photos, collections and stacks they held are not in
     /// the catalog the plan compares (things, one per record; the store is not changed).
     pub unreadable_records: usize,
+    /// Of [`Self::unreadable_records`], the ones that failed their checksum: damaged on disk. Importing from a damaged
+    /// catalog is a way to salvage it, so the rest is still read; these are left out rather than brought across wrong.
+    pub damaged_records: usize,
     /// Records of the store's log, after the store, whose op did not apply (events, one per record).
     pub log_records_failed: usize,
 }
@@ -286,6 +289,7 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     if db_path.exists() {
         let mut db = CatalogDb::open(&db_path)?;
         let (mut cat, seq, unreadable) = db.load()?;
+        let damaged = db.damaged();
         drop(db);
         // (the copy read here is only imported from, nothing is written back to the store, and what a damaged store holds
         // inconsistently (a photo in two stacks, a folder loop) would fail the import's batch: it is put right in memory,
@@ -294,7 +298,7 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         for r in cat.repair_structure() {
             log::warn!("{}: {r}", dir.display());
         }
-        let mut report = ReadReport { unreadable_records: unreadable, ..Default::default() };
+        let mut report = ReadReport { unreadable_records: unreadable, damaged_records: damaged, ..Default::default() };
         // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
         // doesn't follow (what comes after it is left out, and counted; a torn end is not)
         let log = std::fs::read(dir.join(LOG)).unwrap_or_default();

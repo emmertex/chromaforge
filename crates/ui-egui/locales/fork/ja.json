@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  ディスク上で破損（チェックサム不一致）",
   "  with changed metadata": "  （メタデータ変更あり）",
   "  with changed settings": "  （設定変更あり）",
   " ({n} could not be read)": "（{n} 件は読み込めませんでした）",

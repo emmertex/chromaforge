@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  danificado no disco (soma de verificação incorreta)",
   "  with changed metadata": "  com metadados alterados",
   "  with changed settings": "  com configurações alteradas",
   " ({n} could not be read)": " ({n} não puderam ser lidas)",

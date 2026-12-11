@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  磁盘上已损坏（校验和不符）",
   "  with changed metadata": "  （元数据已更改）",
   "  with changed settings": "  （设置已更改）",
   " ({n} could not be read)": "（{n} 张无法读取）",

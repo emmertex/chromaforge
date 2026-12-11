@@ -356,13 +356,13 @@ fn the_leftover_totals_count_each_field_once() {
         skipped_batch_ops: 5,
         repaired: 1000,
     };
-    let report = ReadReport { legacy: Some(legacy), unreadable_records: 512, log_records_failed: 7 };
+    let report = ReadReport { legacy: Some(legacy), unreadable_records: 512, damaged_records: 0, log_records_failed: 7 };
     assert_eq!(report.left_out(), 1023, "1 + 2 + … + 512: every thing once, not the put-right lines or the photos read");
     assert_eq!(report.events_failed(), 15, "3 + 5 + 7");
-    let native = ReadReport { legacy: None, unreadable_records: 2, log_records_failed: 1 };
+    let native = ReadReport { legacy: None, unreadable_records: 2, damaged_records: 0, log_records_failed: 1 };
     assert_eq!((native.left_out(), native.events_failed()), (2, 1));
     assert_eq!((ReadReport::default().left_out(), ReadReport::default().events_failed()), (0, 0));
-    let huge = ReadReport { legacy: None, unreadable_records: usize::MAX, log_records_failed: usize::MAX };
+    let huge = ReadReport { legacy: None, unreadable_records: usize::MAX, damaged_records: 0, log_records_failed: usize::MAX };
     assert_eq!((huge.left_out(), huge.events_failed()), (usize::MAX, usize::MAX), "saturates");
     let dropped = ImportDropped {
         album_photos: 1,

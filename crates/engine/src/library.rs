@@ -2025,6 +2025,25 @@ fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<Stri
 /// delete them). The likely cause is a version of the app that wrote something this one can't read.
 fn unreadable_notice(report: &LoadReport) -> Option<String> {
     let n = report.unreadable;
+    // records that failed their checksum were damaged on disk (or by a copy): no other version of the app reads them
+    if report.checksum_failed > 0 {
+        let d = report.checksum_failed;
+        let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
+        let damaged = if d == n {
+            if d == 1 { "It failed its checksum".to_string() } else { "They failed their checksums".to_string() }
+        } else {
+            format!("{d} of them failed {} checksum{}", if d == 1 { "its" } else { "their" }, if d == 1 { "" } else { "s" })
+        };
+        return Some(format!(
+            "{what} in this library's catalog could not be read, so the photos, collections or other items {} are left out \
+             of what the library shows. {damaged}: the catalog file was damaged on disk, so what {} would be wrong. \
+             Nothing was repaired or deleted, and the catalog is not optimised while this lasts. Restore the catalog \
+             from a backup (and check the disk it is on); importing from this library into a new one also brings across \
+             everything that can still be read.",
+            if n == 1 { "it holds" } else { "they hold" },
+            if d == 1 { "it holds" } else { "they hold" },
+        ));
+    }
     (n > 0).then(|| {
         let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
         format!(
@@ -2116,6 +2135,18 @@ mod resolve_tests {
         assert!(one.starts_with("1 record ") && one.contains("not optimised") && one.contains("backup"), "{one}");
         let many = unreadable_notice(&r(12)).unwrap();
         assert!(many.starts_with("12 records ") && many.contains("delete them"), "{many}");
+    }
+
+    /// Issue #1903: records that failed their checksum are said as damage on disk (not another version of the app), with
+    /// the way out: a backup, or importing what can still be read.
+    #[test]
+    fn records_that_failed_their_checksum_are_said_as_damage_on_disk() {
+        let r = |unreadable, checksum_failed| LoadReport { unreadable, checksum_failed, ..Default::default() };
+        let one = unreadable_notice(&r(1, 1)).unwrap();
+        assert!(one.starts_with("1 record ") && one.contains("It failed its checksum") && one.contains("damaged on disk"), "{one}");
+        assert!(one.contains("backup") && one.contains("importing") && !one.contains("another version"), "{one}");
+        let some = unreadable_notice(&r(5, 2)).unwrap();
+        assert!(some.starts_with("5 records ") && some.contains("2 of them failed their checksums"), "{some}");
     }
 
     /// `--library <dir>/catalog.snap` failed with the OS's "File exists" (creating a folder over
