@@ -3000,6 +3000,13 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId],
     prepare_batch_guarded(session, ids, o, &guard)
 }
 
+/// [`prepare_batch`] of still images: a video clip gives its poster frame ([`prepare_still`]), not a movie (Email Photo's
+/// attachments, #1800).
+pub fn prepare_batch_stills(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    ids.iter().enumerate().map(|(i, id)| prepare_as(session, *id, o, i + 1, guard.clone(), false)).collect()
+}
+
 /// [`prepare_batch`] against a `guard` the caller shares with other batches (a run of several presets prepares one batch
 /// per preset).
 pub(crate) fn prepare_batch_guarded(
