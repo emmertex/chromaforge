@@ -3621,7 +3621,8 @@ mod imp {
                 let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the box needs embedding");
                 let done = process(job, &embedder);
                 assert!(done.results[0].1.is_none() && done.unaligned == vec![empty], "left out of matching");
-                let mut job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the box needs embedding");
+                let mut job =
+                    prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the box needs embedding");
                 job.detector = None;
                 let done = process(job, &embedder);
                 assert!(done.results[0].1.is_some() && done.unaligned.is_empty(), "without the face model it is cut by its box");
