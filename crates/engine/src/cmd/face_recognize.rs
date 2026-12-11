@@ -1,6 +1,6 @@
 //! Face recognition commands (`faces.index`, `faces.suggest`, `faces.person`, `faces.unnamed`,
 //! `faces.setName`, `faces.nameFaces`, `faces.renamePerson`, `faces.ignore`, `faces.ignored`).
-//! Catalog-only (no sidecar writes); naming is undoable and never automatic.
+//! Names and ignored faces reach the sidecar with the photo's other metadata (issue #1799); naming is undoable and never automatic.
 
 use lcc_catalog::Op;
 use serde_json::{Value, json};
@@ -63,8 +63,6 @@ fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
         if ignored { "Ignore Faces" } else { "Restore Ignored Faces" },
         Op::Batch { ops: edits.into_iter().map(|(id, meta)| Op::SetMeta { id, meta: Box::new(meta) }).collect() },
     )?;
-    // regions are not written to XMP, so a sidecar must not be rewritten for this
-    s.skip_auto_write = true;
     Ok(json!({"changed": count, "ignored": ignored}))
 }
 
@@ -146,7 +144,6 @@ fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     s.commit(if name.is_some() { "Name Faces" } else { "Clear Face Names" }, Op::Batch { ops })?;
-    s.skip_auto_write = true;
     Ok(json!({"named": named, "photos": photos, "name": name}))
 }
 
@@ -160,7 +157,6 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
     apply_name(region, &name);
     s.commit(if name.is_some() { "Name Face" } else { "Clear Face Name" }, Op::SetMeta { id, meta: Box::new(meta) })?;
-    s.skip_auto_write = true;
     Ok(json!({"id": id.0, "index": index, "name": name}))
 }
 
@@ -307,7 +303,6 @@ fn confirm_suggestions(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if named > 0 {
         s.commit("Confirm Faces", Op::Batch { ops })?;
-        s.skip_auto_write = true;
     }
     // the decisions are remembered so the groups drop them before the face lists are next read
     let day = today();
@@ -432,7 +427,7 @@ fn decisions_page(listed: &[&crate::people_store::SuggestionDecision], start: us
 
 /// `faces.renamePerson {from, to, merge?}`: give every in-library face of `from` the exact name `to`, as one undo
 /// step. Names match the People view (trimmed, case-insensitive). A `to` that is already someone else is refused
-/// unless `merge` is set, and then the two people become one. The sidecar is not touched, and a refusal changes nothing.
+/// unless `merge` is set, and then the two people become one. A refusal changes nothing.
 fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.renamePerson";
     let from = match p.get("from") {
@@ -509,7 +504,6 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     s.commit(if other { "Merge People" } else { "Rename Person" }, Op::Batch { ops })?;
-    s.skip_auto_write = true;
     #[cfg(not(target_arch = "wasm32"))]
     if s.faces.prototypes.rename(&from, &to, other) {
         if let Err(e) = s.faces.prototypes.save() {
@@ -4093,7 +4087,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Faces",
             [],
             None,
-            "{faces: [{photo, index}], name} → {named, photos}: name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
+            "{faces: [{photo, index}], name} → {named, photos}: name (or, with a null or empty name, clear) many face regions as one undoable step; the change reaches the sidecar with the photo's other metadata",
             super::always,
             name_faces
         ),
@@ -4147,7 +4141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Face",
             [],
             None,
-            "{id?, index, name}: name a face region (null or empty clears it); undoable; the sidecar is not touched",
+            "{id?, index, name}: name a face region (null or empty clears it); undoable; the change reaches the sidecar with the photo's other metadata",
             super::always,
             set_name
         ),
@@ -4156,7 +4150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Person",
             [],
             None,
-            "{from, to, merge?: bool} → {faces, photos, from, to, merged}: give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the sidecar is not touched",
+            "{from, to, merge?: bool} → {faces, photos, from, to, merged}: give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the change reaches the sidecar with the photo's other metadata",
             super::always,
             rename_person
         ),

@@ -2024,7 +2024,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face Box",
             [],
             None,
-            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo in the catalog; undoable. The XMP sidecar is never rewritten for this, even with auto-write on, so reading the metadata from the file brings the region back",
+            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo; undoable. Like every face edit but Detect Faces' own boxes, the change goes to the XMP sidecar with the photo's other metadata (auto-write or Save Metadata to File), issue #1799",
             always,
             |s, p| {
                 let id = s.photo_or_active(p, "photo.removeRegion")?;
@@ -2039,7 +2039,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let gone = meta.regions.remove(index);
                 s.commit("Remove Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"removed": gone.name}))
             }
         ),
@@ -2048,7 +2047,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -2073,7 +2072,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
                 region.rect = lcc_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),
@@ -2082,7 +2080,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Face Region",
             [],
             None,
-            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo in the catalog (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.addRegion";
@@ -2116,7 +2114,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let index = meta.regions.len();
                 meta.regions.push(lcc_meta::Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind, name, description: None });
                 s.commit("Add Face Region", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"index": index, "rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),

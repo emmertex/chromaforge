@@ -1,6 +1,6 @@
 # Faces
 
-Reads XMP face names (Lightroom, digiKam), displays toggleable/resizable/removable boxes in loupe, and groups people in the People view. This document covers automatic face detection, recognition, and retouching models.
+Reads XMP face names (Lightroom, digiKam), displays toggleable/resizable/removable boxes in loupe, and groups people in the People view. This document covers automatic face detection, recognition, and retouching models. Named faces, ignored faces (`mwg-rs:Type` `IgnoredFace`) and drawn boxes are written back to sidecars; unnamed detections are not (`docs/xmp-interop.md`, issue #1799).
 
 ## Models & Runtime
 
