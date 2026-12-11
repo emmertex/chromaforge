@@ -10,11 +10,18 @@ use crate::mercator::{LatLon, distance_m};
 
 pub const OFFLINE_MAX_KM: f64 = 50.0;
 pub const GEONAMES_FILES: [&str; 3] = ["cities15000.txt", "admin1CodesASCII.txt", "countryInfo.txt"];
+/// The archive the cities list is published in.
+pub const GEONAMES_ZIP: &str = "cities15000.zip";
 pub const GEONAMES_BASE: &str = "https://download.geonames.org/export/dump/";
 pub const GEONAMES_ATTRIBUTION: &str = "Place names: GeoNames (geonames.org), CC-BY 4.0";
 pub const NOMINATIM_DEFAULT: &str = "https://nominatim.openstreetmap.org/reverse";
 pub const NOMINATIM_ATTRIBUTION: &str = "Place names: © OpenStreetMap contributors (Nominatim)";
+/// Caps for a hostile or damaged dump: places kept, characters per name, bytes per file read,
+/// and the columns of a line looked at (a line of a million tabs splits into eleven fields).
 const MAX_PLACES: usize = 2_000_000;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_FILE_BYTES: u64 = 256 << 20;
+const COLUMNS_USED: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
@@ -24,11 +31,15 @@ pub enum Consent {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Place {
+    /// Empty from the offline place names.
     pub sublocation: String,
     pub city: String,
     pub state: String,
     pub country: String,
+    /// ISO 3166-1 alpha-2, upper case.
     pub iso: String,
+    /// Metres from the position asked about to the town found (offline); 0 from an online lookup.
+    pub distance: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -47,45 +58,81 @@ pub struct GeoNames {
     countries: HashMap<String, String>,
 }
 
+/// The 1° cell a position is indexed under, longitude wrapped into -180..=179.
 fn cell(p: LatLon) -> (i32, i32) {
-    (p.lat.floor() as i32, p.lon.floor() as i32)
+    (p.lat.floor() as i32, wrap_lon(p.lon.floor() as i32))
+}
+
+fn wrap_lon(x: i32) -> i32 {
+    (x + 180).rem_euclid(360) - 180
+}
+
+/// A dump field as kept: trimmed and at most [`MAX_NAME_CHARS`] characters (cut on a char boundary).
+fn field(s: &str) -> String {
+    s.trim().chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// A dump file as text: a regular file of at most [`MAX_FILE_BYTES`] (a device or a huge file is refused).
+fn read_capped(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MB", MAX_FILE_BYTES >> 20)));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl GeoNames {
+    /// Index a GeoNames dump (tab-separated; malformed lines are skipped, never an error).
     pub fn parse(cities: &str, admin1: Option<&str>, countries: Option<&str>) -> GeoNames {
         let mut g = GeoNames::default();
         for line in cities.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
+            if g.cities.len() >= MAX_PLACES {
+                break;
+            }
+            let f: Vec<&str> = line.split('\t').take(COLUMNS_USED).collect();
             // 1 name, 4 latitude, 5 longitude, 8 country code, 10 admin1 code
             let (Some(name), Some(lat), Some(lon), Some(cc)) = (f.get(1), f.get(4), f.get(5), f.get(8)) else { continue };
-            let (Ok(lat), Ok(lon)) = (lat.parse::<f64>(), lon.parse::<f64>()) else { continue };
+            let (Ok(lat), Ok(lon)) = (lat.trim().parse::<f64>(), lon.trim().parse::<f64>()) else { continue };
             let at = LatLon::new(lat, lon);
-            if !at.is_valid() || name.is_empty() || g.cities.len() >= MAX_PLACES {
+            let name = field(name);
+            if !at.is_valid() || name.is_empty() {
                 continue;
             }
-            let i = g.cities.len() as u32;
+            let Ok(i) = u32::try_from(g.cities.len()) else { break };
             g.cells.entry(cell(at)).or_default().push(i);
-            g.cities.push(City { name: name.to_string(), at, country: cc.to_ascii_uppercase(), admin1: f.get(10).unwrap_or(&"").to_string() });
+            g.cities.push(City { name, at, country: field(cc).to_ascii_uppercase(), admin1: f.get(10).map(|a| field(a)).unwrap_or_default() });
         }
         for line in admin1.unwrap_or("").lines() {
             let mut f = line.split('\t');
             if let (Some(code), Some(name)) = (f.next(), f.next()) {
-                g.admin1.insert(code.to_string(), name.to_string());
+                g.admin1.insert(field(code), field(name));
             }
         }
         for line in countries.unwrap_or("").lines().filter(|l| !l.starts_with('#')) {
-            let f: Vec<&str> = line.split('\t').collect();
+            let f: Vec<&str> = line.split('\t').take(5).collect();
             if let (Some(iso), Some(name)) = (f.first(), f.get(4)) {
-                g.countries.insert(iso.to_ascii_uppercase(), name.to_string());
+                g.countries.insert(field(iso).to_ascii_uppercase(), field(name));
             }
         }
         g
     }
 
+    /// Read [`GEONAMES_FILES`] from `dir` (the admin1 and country files are optional). A missing
+    /// or empty cities list is an error that says so.
     pub fn load(dir: &Path) -> Result<GeoNames, GeoError> {
-        let read = |n: &str| std::fs::read_to_string(dir.join(n));
-        let cities = read(GEONAMES_FILES[0]).map_err(|e| GeoError::Io(format!("the offline place names aren't downloaded ({e})")))?;
-        Ok(GeoNames::parse(&cities, read(GEONAMES_FILES[1]).ok().as_deref(), read(GEONAMES_FILES[2]).ok().as_deref()))
+        let read = |n: &str| read_capped(&dir.join(n));
+        let cities = read(GEONAMES_FILES[0]).map_err(|e| GeoError::Io(format!("the place names aren't downloaded ({e})")))?;
+        let g = GeoNames::parse(&cities, read(GEONAMES_FILES[1]).ok().as_deref(), read(GEONAMES_FILES[2]).ok().as_deref());
+        if g.is_empty() {
+            return Err(GeoError::Invalid("the place names file holds no places".into()));
+        }
+        Ok(g)
     }
 
     pub fn len(&self) -> usize {
@@ -96,22 +143,27 @@ impl GeoNames {
         self.cities.is_empty()
     }
 
+    /// The nearest town within [`OFFLINE_MAX_KM`]; `None` for an invalid position or open country.
     pub fn reverse(&self, p: LatLon) -> Option<Place> {
         if !p.is_valid() {
             return None;
         }
-        let (cy, cx) = cell(p);
+        let (cy, _) = cell(p);
+        // a degree of latitude is ~111 km, so ±1 cell row covers the radius; a degree of longitude
+        // shrinks with cos(latitude), so the columns searched widen towards the poles (all of them
+        // once the radius reaches round the pole)
+        let reach = (OFFLINE_MAX_KM * 1000.0 / crate::mercator::EARTH_RADIUS_M).sin();
+        let shrink = p.lat.to_radians().cos();
+        let (x0, x1) = if shrink <= reach {
+            (-180, 179)
+        } else {
+            let half = (reach / shrink).asin().to_degrees();
+            ((p.lon - half).floor() as i32, (p.lon + half).floor() as i32)
+        };
         let mut best: Option<(f64, &City)> = None;
-        // ±1° covers 50 km everywhere except near the poles (where there are no cities)
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let mut x = cx + dx;
-                if x < -180 {
-                    x += 360;
-                } else if x >= 180 {
-                    x -= 360;
-                }
-                for &i in self.cells.get(&(cy + dy, x)).into_iter().flatten() {
+        for y in cy.saturating_sub(1)..=cy.saturating_add(1) {
+            for x in x0..=x1 {
+                for &i in self.cells.get(&(y, wrap_lon(x))).into_iter().flatten() {
                     let Some(c) = self.cities.get(i as usize) else { continue };
                     let d = distance_m(p, c.at);
                     if best.is_none_or(|(b, _)| d < b) {
@@ -127,6 +179,7 @@ impl GeoNames {
             state: self.admin1.get(&format!("{}.{}", c.country, c.admin1)).cloned().unwrap_or_default(),
             country: self.countries.get(&c.country).cloned().unwrap_or_else(|| c.country.clone()),
             iso: c.country.clone(),
+            distance: d,
         })
     }
 }
@@ -141,6 +194,7 @@ pub fn parse_nominatim(v: &serde_json::Value) -> Option<Place> {
         state: s(&["state", "region", "province"]),
         country: s(&["country"]),
         iso: s(&["country_code"]).to_ascii_uppercase(),
+        distance: 0.0,
     };
     (p != Place::default()).then_some(p)
 }
@@ -178,7 +232,6 @@ pub use online::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod online {
-    use std::path::Path;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -268,45 +321,6 @@ mod online {
             Ok(parse_search(&v))
         }
     }
-
-    /// Download the GeoNames files into `dir` (consent required: it contacts geonames.org).
-    /// `base` is [`GEONAMES_BASE`] unless testing. Returns the number of places.
-    pub fn download_geonames(consent: Consent, base: &str, dir: &Path) -> Result<usize, GeoError> {
-        if consent != Consent::Granted {
-            return Err(GeoError::NoConsent);
-        }
-        let client = Client::new(ClientConfig { max_body: 64 * 1024 * 1024, ..ClientConfig::default() }).map_err(|e| GeoError::Net(e.to_string()))?;
-        let get = |name: &str| -> Result<Vec<u8>, GeoError> {
-            client
-                .get(&format!("{base}{name}"))
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.bytes())
-                .map_err(|e| GeoError::Net(format!("downloading {name}: {e}")))
-        };
-        std::fs::create_dir_all(dir)?;
-        let zip = get("cities15000.zip")?;
-        let cities = crate::unzip::extract(&zip, GEONAMES_FILES[0], 256 * 1024 * 1024)?;
-        let parsed = GeoNames::parse(&String::from_utf8_lossy(&cities), None, None);
-        if parsed.is_empty() {
-            return Err(GeoError::Invalid("the downloaded place list is empty".into()));
-        }
-        let write = |name: &str, data: &[u8]| -> Result<(), GeoError> {
-            let tmp = dir.join(format!("{name}.part"));
-            std::fs::write(&tmp, data)?;
-            std::fs::rename(&tmp, dir.join(name))?;
-            Ok(())
-        };
-        for name in &GEONAMES_FILES[1..] {
-            // optional: without them states are blank and countries are ISO codes
-            match get(name) {
-                Ok(b) => write(name, &b)?,
-                Err(e) => log::warn!("{e}"),
-            }
-        }
-        write(GEONAMES_FILES[0], &cities)?;
-        Ok(parsed.len())
-    }
 }
 
 #[cfg(test)]
@@ -325,8 +339,9 @@ mod tests {
         let p = g.reverse(LatLon::new(48.86, 2.34)).unwrap();
         assert_eq!(
             p,
-            Place { sublocation: String::new(), city: "Paris".into(), state: "Île-de-France".into(), country: "France".into(), iso: "FR".into() }
+            Place { sublocation: String::new(), city: "Paris".into(), state: "Île-de-France".into(), country: "France".into(), iso: "FR".into(), distance: p.distance }
         );
+        assert!(p.distance > 0.0 && p.distance < 2_000.0, "{}", p.distance);
         let l = g.reverse(LatLon::new(51.5, -0.1)).unwrap();
         assert_eq!((l.city.as_str(), l.state.as_str(), l.country.as_str()), ("London", "England", "GB"));
         assert!(g.reverse(LatLon::new(0.0, 0.0)).is_none());
@@ -334,6 +349,43 @@ mod tests {
         // across the antimeridian cell boundary
         let fiji = GeoNames::parse("1\tX\tX\t\t-17.0\t179.9\tP\tP\tFJ\t\t\n", None, None);
         assert!(fiji.reverse(LatLon::new(-17.0, -179.95)).is_some());
+    }
+
+    /// Near the poles a degree of longitude is a few kilometres: a town 40 km east, several cells
+    /// away, is still found (Longyearbyen at 78° N is ~1.8° of longitude from a point 40 km west).
+    #[test]
+    fn high_latitude_towns_are_found_across_many_cells() {
+        let g = GeoNames::parse("1\tLongyearbyen\tx\t\t78.2232\t15.6267\tP\tP\tSJ\t\t\n", None, None);
+        let west = LatLon::new(78.2232, 15.6267 - 1.75);
+        let p = g.reverse(west).unwrap();
+        assert_eq!(p.city, "Longyearbyen");
+        assert!(p.distance < OFFLINE_MAX_KM * 1000.0);
+        // at the pole every column is searched; nothing panics
+        assert!(g.reverse(LatLon::new(90.0, 0.0)).is_none());
+        assert!(g.reverse(LatLon::new(-90.0, 180.0)).is_none());
+    }
+
+    /// Hostile dumps: a line of tabs, endless names, huge or missing files, a folder in place of
+    /// a file. All are handled as data, never a panic or an unbounded allocation.
+    #[test]
+    fn hostile_dumps_are_contained() {
+        let tabs = format!("1\tX\tx\t\t10\t10\tP\tP\tFR\t\t1{}\n", "\t".repeat(1_000_000));
+        assert_eq!(GeoNames::parse(&tabs, None, None).len(), 1);
+        let long = format!("1\t{}\tx\t\t10\t10\tP\tP\tFR\t\t1\n", "é".repeat(10_000));
+        let g = GeoNames::parse(&long, None, None);
+        assert_eq!(g.reverse(LatLon::new(10.0, 10.0)).unwrap().city.chars().count(), MAX_NAME_CHARS);
+        assert!(GeoNames::parse("\t\t\t\t\t\t\n junk \n", None, None).is_empty());
+        let dir = std::env::temp_dir().join(format!("lcc-geo-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(GEONAMES_FILES[0])).unwrap();
+        assert!(GeoNames::load(&dir).is_err(), "a folder named like the file");
+        std::fs::remove_dir(dir.join(GEONAMES_FILES[0])).unwrap();
+        assert!(GeoNames::load(&dir).is_err(), "missing");
+        std::fs::write(dir.join(GEONAMES_FILES[0]), "no places here\n").unwrap();
+        assert!(matches!(GeoNames::load(&dir), Err(GeoError::Invalid(_))), "empty list");
+        std::fs::write(dir.join(GEONAMES_FILES[0]), "1\tParis\tx\t\t48.85\t2.35\tP\tP\tFR\t\t11\n").unwrap();
+        assert_eq!(GeoNames::load(&dir).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -355,14 +407,11 @@ mod tests {
         assert_eq!(n.reverse(Consent::Denied, LatLon::new(1.0, 1.0)), Err(GeoError::NoConsent));
         assert_eq!(n.search(Consent::Denied, "Paris"), Err(GeoError::NoConsent));
         assert!(Nominatim::new("ftp://x").is_err());
-        let dir = std::env::temp_dir().join(format!("lcc-geo-geonames-{}", std::process::id()));
-        assert_eq!(download_geonames(Consent::Denied, "http://127.0.0.1:1/", &dir), Err(GeoError::NoConsent));
 
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let zip = crate::unzip::make("cities15000.txt", CITIES.as_bytes());
         let h = std::thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..2 {
                 let (mut s, _) = l.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut line = String::new();
@@ -374,16 +423,8 @@ mod tests {
                         break;
                     }
                 }
-                let body: Vec<u8> = if line.contains("/reverse") {
-                    assert!(line.contains("lat=48.860000") && line.contains("format=jsonv2"), "{line}");
-                    br#"{"address":{"city":"Paris","country":"France","country_code":"fr"}}"#.to_vec()
-                } else if line.contains("cities15000.zip") {
-                    zip.clone()
-                } else if line.contains("countryInfo") {
-                    b"FR\tFRA\t250\tFR\tFrance\n".to_vec()
-                } else {
-                    b"FR.11\tIle-de-France\n".to_vec()
-                };
+                assert!(line.contains("/reverse") && line.contains("lat=48.860000") && line.contains("format=jsonv2"), "{line}");
+                let body = br#"{"address":{"city":"Paris","country":"France","country_code":"fr"}}"#.to_vec();
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
                 let _ = s.write_all(&body);
             }
@@ -392,13 +433,8 @@ mod tests {
         n.interval = std::time::Duration::from_millis(1);
         let p = n.reverse(Consent::Granted, LatLon::new(48.86, 2.34)).unwrap().unwrap();
         assert_eq!((p.city.as_str(), p.iso.as_str()), ("Paris", "FR"));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(download_geonames(Consent::Granted, &format!("http://127.0.0.1:{port}/"), &dir).unwrap(), 2);
-        let g = GeoNames::load(&dir).unwrap();
-        assert_eq!(g.reverse(LatLon::new(48.86, 2.34)).unwrap().state, "Ile-de-France");
         // one more connection for the thread to finish
         let _ = n.reverse(Consent::Granted, LatLon::new(48.86, 2.34));
         h.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,7 +78,6 @@
   "Detecting faces in {n} photos…": "Détection des visages dans {n} photos…",
   "Disable backups in {path}": "Désactiver les sauvegardes dans {path}",
   "Discard 1:1 Previews ({scope})": "Supprimer les aperçus 1:1 ({scope})",
-  "Downloaded {n} place names (GeoNames, CC-BY 4.0)": "{n} noms de lieux téléchargés (GeoNames, CC-BY 4.0)",
   "Downloads from {host}. Once it has arrived and checked out, {app} installs it, {after}.": "Téléchargement depuis {host}. Une fois le téléchargement terminé et vérifié, {app} l’installe, {after}.",
   "Duplicates {n}": "Doublons ({n})",
   "Each plug-in's newest release, as listed on {date}.": "La dernière version de chaque module, d’après la liste du {date}.",

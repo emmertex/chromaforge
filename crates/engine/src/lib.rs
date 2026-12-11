@@ -766,9 +766,9 @@ pub struct Session {
     pub lut_profiles_unloaded: Vec<cmd::lut_profiles::UnloadedLut>,
     /// The target album B adds to (`None` = the Quick Collection).
     pub target_album: Option<lcc_catalog::AlbumId>,
-    /// Auto import: files seen in the watched folder and their size then (a file is imported once
-    /// its size held between two scans).
-    pub auto_import_seen: std::collections::HashMap<String, u64>,
+    /// Auto import: files of the watched folder not yet settled (the watched-folder rule shared with
+    /// tethered capture and plug-in watch folders, [`lcc_watch`]).
+    pub auto_import_settle: lcc_watch::Settle<String>,
     /// Auto import: files handed to an import and their size then. Such a file is not tried again
     /// while its size stays the same (a non-photo isn't retried every scan), but one that changes
     /// (a partial copy that went on growing, issue #1302) or is released by
@@ -928,7 +928,7 @@ impl Session {
         let missing: Vec<&String> = paths.iter().filter(|p| !known.contains(p.as_str())).collect();
         for p in missing {
             self.auto_import_tried.remove(p);
-            self.auto_import_seen.remove(p);
+            self.auto_import_settle.forget(p);
         }
     }
 
@@ -1116,7 +1116,7 @@ impl Session {
             lut_profiles: Vec::new(),
             lut_profiles_unloaded: Vec::new(),
             target_album: None,
-            auto_import_seen: Default::default(),
+            auto_import_settle: Default::default(),
             auto_import_tried: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,

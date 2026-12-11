@@ -84,7 +84,6 @@
   "Detecting faces in {n} photos…": "Tunnistetaan kasvoja {n} kuvasta…",
   "Disable backups in {path}": "Poista varmuuskopiot käytöstä kohteessa {path}",
   "Discard 1:1 Previews ({scope})": "Hylkää 1:1-esikatselut ({scope})",
-  "Downloaded {n} place names (GeoNames, CC-BY 4.0)": "Ladattuja paikannimiä: {n} (GeoNames, CC-BY 4.0)",
   "Duplicates {n}": "Kaksoiskappaleet {n}",
   "Each plug-in's newest release, as listed on {date}.": "Kunkin laajennuksen uusin julkaisu luettelon mukaan {date}.",
   "Edit in {name}": "Muokkaa: {name}",

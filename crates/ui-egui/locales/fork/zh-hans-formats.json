@@ -80,7 +80,6 @@
   "Detecting faces in {n} photos…": "正在检测 {n} 张照片中的人脸…",
   "Disable backups in {path}": "可在 {path} 中关闭备份",
   "Discard 1:1 Previews ({scope})": "丢弃 1:1 预览（{scope}）",
-  "Downloaded {n} place names (GeoNames, CC-BY 4.0)": "已下载 {n} 个地名（GeoNames，CC-BY 4.0）",
   "Downloads from {host}. Once it has arrived and checked out, {app} installs it, {after}.": "从 {host} 下载。下载完成并通过校验后，{app} 会安装它，{after}。",
   "Duplicates {n}": "重复项 {n}",
   "Each plug-in's newest release, as listed on {date}.": "每个插件的最新版本，以 {date} 的列表为准。",

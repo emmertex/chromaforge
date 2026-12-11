@@ -2919,22 +2919,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     .map_err(|e| bad("library.autoImportScan", e))?,
                 };
-                let mut fresh = Vec::new();
-                for (ps, size) in listing {
-                    if known.contains(&ps) {
-                        continue;
-                    }
-                    // each file is tried once at a size and modification time (a non-photo isn't
-                    // retried every scan); one that changed since (a partial copy that went on, #1302,
-                    // or one preallocated at its final size and filled in later) is tried again
-                    if s.auto_import_tried.get(&ps) == Some(&tried_stamp(&ps, size)) {
-                        continue;
-                    }
-                    let seen = s.auto_import_seen.insert(ps.clone(), size);
-                    if size > 0 && seen == Some(size) {
-                        fresh.push((ps, size));
-                    }
-                }
+                // each file is tried once at a size and modification time (a non-photo isn't
+                // retried every scan); one that changed since (a partial copy that went on, #1302,
+                // or one preallocated at its final size and filled in later) is tried again
+                let candidates: Vec<(String, lcc_watch::Sig)> = listing
+                    .into_iter()
+                    .filter(|(ps, size)| !known.contains(ps) && s.auto_import_tried.get(ps) != Some(&tried_stamp(ps, *size)))
+                    .map(|(ps, size)| (ps, lcc_watch::Sig::sized(size)))
+                    .collect();
+                let fresh: Vec<(String, u64)> = s.auto_import_settle.look(candidates).into_iter().map(|(ps, sig)| (ps, sig.size)).collect();
                 if fresh.is_empty() {
                     return Ok(json!({"imported": [], "folder": folder}));
                 }

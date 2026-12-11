@@ -28,6 +28,8 @@ lcc-sysmem = { workspace = true }
 lcc-diag = { workspace = true }
 lcc-catalog = { workspace = true }
 lcc-geo = { workspace = true }
+# watched folders: the one "file has settled" rule (Auto Import, plug-in watch folders)
+lcc-watch = { workspace = true }
 lcc-hash = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-print = { workspace = true }
@@ -53,7 +55,6 @@ lcc-cable = { workspace = true }
 lcc-genfill = { workspace = true }
 # Crop ▸ Fill Edges: content-aware fill of a crop's area past the photo
 lcc-inpaint = { workspace = true }
-lcc-geocode = { workspace = true }
 lcc-psd = { workspace = true }
 lcc-actions = { workspace = true }
 lcc-slideshow = { workspace = true }

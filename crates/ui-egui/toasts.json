@@ -430,10 +430,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Downloaded {n} place names (GeoNames, CC-BY 4.0)",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#4",
    "class": "failure"
   },

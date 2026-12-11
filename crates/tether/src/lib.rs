@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,8 @@ pub struct StudioSession {
     pub shots: usize,
     pub same_as_previous: bool,
     taken: BTreeSet<String>,
-    seen: BTreeMap<String, u64>,
+    /// Shots seen but not yet settled ([`lcc_watch`]); an older session file's `seen` is ignored.
+    settle: lcc_watch::Settle<String>,
 }
 
 pub(crate) fn write_atomic(path: &Path, body: &[u8], write: &mut dyn FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<(), String> {
@@ -94,20 +95,11 @@ impl StudioSession {
         write_atomic(&path, &body, &mut |f, b| std::io::Write::write_all(f, b))
     }
 
+    /// The shots of `listing` (paths and sizes) that settled since the last look and weren't taken yet
+    /// (the shared watched-folder rule, [`lcc_watch`]); they are taken now.
     pub fn fresh(&mut self, listing: &[(String, u64)]) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen = BTreeMap::new();
-        for (path, size) in listing.iter().take(MAX_LISTING) {
-            if self.taken.contains(path) {
-                continue;
-            }
-            if *size > 0 && self.seen.get(path) == Some(size) {
-                out.push(path.clone());
-            } else {
-                seen.insert(path.clone(), *size);
-            }
-        }
-        self.seen = seen;
+        let candidates = listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, n)| (p.clone(), lcc_watch::Sig::sized(*n)));
+        let out: Vec<String> = self.settle.look(candidates).into_iter().map(|(p, _)| p).collect();
         if self.taken.len().saturating_add(out.len()) <= MAX_TAKEN {
             self.taken.extend(out.iter().cloned());
         }

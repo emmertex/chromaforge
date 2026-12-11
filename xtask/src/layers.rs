@@ -75,7 +75,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
     ("tflite", Class::Layer(1)),
-    ("geocode", Class::Layer(1)),
     ("scenes", Class::Layer(1)),
     ("text", Class::Layer(1)),
     ("inpaint", Class::Layer(1)),
@@ -87,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("immich", Class::Layer(3)),
     ("publish", Class::Layer(3)),
     ("tether", Class::Layer(3)),
+    ("watch", Class::Layer(0)),
     ("webgallery", Class::Layer(1)),
     ("preview", Class::Layer(3)),
     ("export", Class::Layer(3)),
