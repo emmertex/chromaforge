@@ -172,7 +172,6 @@ struct Writer {
 }
 
 impl Writer {
-    /// Reserve an object number (filled later by [`Writer::object`]).
     fn reserve(&mut self) -> usize {
         self.offsets.push(0);
         self.offsets.len()

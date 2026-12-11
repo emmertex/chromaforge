@@ -1496,6 +1496,7 @@
   "Texture": "Struktur",
   "That includes the photos in the folders inside it.": "Das schließt die Fotos in den enthaltenen Unterordnern ein.",
   "That key can't be used as a shortcut": "Diese Taste kann nicht als Tastenkürzel verwendet werden",
+  "The window started a fresh graphics device and carries on.": "Das Fenster hat ein neues Grafikgerät gestartet und läuft weiter.",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "Das SAM-3-Modell ist installiert: Objekt- und Beschreibungsmasken sind verfügbar.",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "Der Steuerport (`--control`) schließt eine Verbindung, sobald er etwas anderes als eine JSON-Anfrage erhält",
   "The download didn't work:": "Der Download ist fehlgeschlagen:",
@@ -2023,6 +2024,7 @@
   "A folder is being synchronized": "Ein Ordner wird gerade synchronisiert",
   "Wait for the import to finish": "Warte, bis der Import abgeschlossen ist",
   "Show less": "Weniger anzeigen",
+  "Stop all": "Alle stoppen",
   "Quit while tasks are running?": "Beenden, während Aufgaben laufen?",
   "Exporting contact sheet": "Kontaktabzug wird exportiert",
   "Reading folder": "Ordner wird gelesen",
@@ -3952,5 +3954,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Kopiert die Fotos eines gewählten Ordners in diesen Ordner; in der Überprüfung kannst du das ändern",
   "Add to My Photos…": "Zu „Meine Fotos“ hinzufügen…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Zeigt die Fotos dieses Ordners zur Überprüfung und fügt sie dann dem Katalog hinzu, wo sie liegen; keine Datei wird angefasst",
-  "Base curve": "Basiskurve"
+  "Base curve": "Basiskurve",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Leer lassen, um das Bemalte zu entfernen. Ein Text beschreibt, was hineingemalt werden soll.",
+  "Add to the Remove Selection": "Zur Entfernen-Auswahl hinzufügen",
+  "Clear the Remove Selection": "Entfernen-Auswahl löschen",
+  "Undo Remove Selection Step": "Schritt der Entfernen-Auswahl rückgängig machen",
+  "Describe what to paint, or use Remove to erase.": "Beschreibe, was gemalt werden soll, oder nutze zum Löschen „Entfernen“.",
+  "Show Spot Pins": "Fleckmarker anzeigen",
+  "Show Spot Pins (H)": "Fleckmarker anzeigen (H)",
+  "+ New": "+ Neu",
+  "Start another Remove": "Weiteres Entfernen beginnen"
 }

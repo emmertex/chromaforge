@@ -1,7 +1,6 @@
 //! Audio export from a non-MP4 source: a 440 Hz stereo AAC tone in Matroska (FilmCraft has no
-//! Opus or AC-3 encoder, so those codecs are covered by `lcc_video`'s decode tests; the export
-//! path after decode is codec-independent). Exports a trimmed range to MP4 (AAC-LC) and ProRes
-//! MOV (16-bit PCM) and checks the output's length, the tone's pitch and A/V sync.
+//! Opus/AC-3 encoder; the post-decode export path is codec-independent). Exports a trimmed range
+//! to MP4 (AAC-LC) and ProRes MOV (16-bit PCM); checks length, pitch, A/V sync.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::f32::consts::TAU;

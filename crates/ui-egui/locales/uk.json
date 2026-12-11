@@ -1431,6 +1431,7 @@
   "Teal & Orange": "Бірюза й оранжевий",
   "Temp": "Температура",
   "That key can't be used as a shortcut": "Цю клавішу не можна використовувати як скорочення",
+  "The window started a fresh graphics device and carries on.": "Вікно запустило новий графічний пристрій і продовжує роботу.",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "Модель SAM 3 встановлено: маски «Об’єкт» і «Описати» готові.",
   "The download didn't work:": "Завантаження не вдалося:",
   "The number at the end of the original name (IMG_0042 → 0042)": "Число в кінці початкової назви (IMG_0042 → 0042)",
@@ -2058,6 +2059,7 @@
   "A folder is being synchronized": "Тека синхронізується",
   "Wait for the import to finish": "Дочекайтеся завершення імпорту",
   "Show less": "Показати менше",
+  "Stop all": "Зупинити все",
   "Quit while tasks are running?": "Вийти, поки виконуються завдання?",
   "Exporting contact sheet": "Експорт аркуша мініатюр",
   "Reading folder": "Читання папки",
@@ -2873,5 +2875,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Копіює фото з обраної теки в цю теку; у перевірці це можна змінити",
   "Add to My Photos…": "Додати до моїх фото…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Показує фото цієї теки для перевірки, потім додає їх до каталогу на місці; жоден файл не змінюється",
-  "Base curve": "Базова крива"
+  "Base curve": "Базова крива",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Залиште порожнім, щоб прибрати зафарбоване. Текст описує, що намалювати на цьому місці.",
+  "Add to the Remove Selection": "Додати до виділення для видалення",
+  "Clear the Remove Selection": "Очистити виділення для видалення",
+  "Undo Remove Selection Step": "Скасувати крок виділення для видалення",
+  "Describe what to paint, or use Remove to erase.": "Опишіть, що намалювати, або зітріть за допомогою «Видалити».",
+  "Show Spot Pins": "Показувати мітки точок",
+  "Show Spot Pins (H)": "Показувати мітки точок (H)",
+  "+ New": "+ Нове",
+  "Start another Remove": "Почати ще одне видалення"
 }

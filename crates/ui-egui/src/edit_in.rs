@@ -1,28 +1,3 @@
-//! Edit In and Actions, the desktop half (P4.4 / P4.5).
-//!
-//! - After `photo.editIn` / `photo.openAsLayers` made a file, open it in the preset's application
-//!   and bring the editor's saves back ([`after_command`], [`watch`], [`pump`]):
-//!   - a preset with PhotoCraft's control channel opens the file there (`app.open`) and subscribes
-//!     to its events: `document.saved` reloads the photo at once, `document.closed` stops tracking;
-//!   - an editor that takes `--wait` (PhotoCraft, feature-detected, or a preset whose arguments
-//!     hold it) runs on a worker thread with an activity row, and the photo reloads when it exits
-//!     (`--single-instance` too when supported, so repeated Edit In opens tabs in one window);
-//!   - anything else opens through the host's `open_with`;
-//!   - always: the photo reloads when the app regains focus, and a cheap modification-time poll
-//!     of the files out for editing (once a second) catches saves while the app keeps the focus.
-//! - Edit In from a menu, shortcut or the context menu asks, as Lightroom does, whether to edit a
-//!   copy with the adjustments, a copy, or the original ([`ask_edit`]; Edit Original preselected
-//!   on a PSD or TIFF, the copies of the file itself only offered where an editor can open it).
-//!   "Don't ask again" keeps the choice in Settings ▸ External Editing (issue #616).
-//! - Photo ▸ Edit In ▸ Edit In Presets… (`dialog.editInPresets`): a preset editor over the
-//!   `editIn.*` commands.
-//! - Window ▸ Actions (`panel.actions`): record / stop / play / delete actions and set their
-//!   shortcuts, over the `actions.*` commands.
-//! - Saved action shortcuts play their action ([`show`] checks them every frame while no text
-//!   field has the keyboard).
-//!
-//! The windows' state is per UI thread (the app has one), so no shared app state is touched.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
@@ -36,19 +11,15 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::i18n::tr;
 
-/// The ids [`intercept`] handles.
 pub const PRESETS_DIALOG: &str = "dialog.editInPresets";
 pub const ACTIONS_PANEL: &str = "panel.actions";
-/// One item of a saved preset's menu under Photo ▸ Edit In ([`menu_items`]): `{preset, mode?, action?}`.
+
 pub const PRESET_COMMAND: &str = "photo.editInPreset";
 
-/// The formats a rendered copy takes, with their labels. A DNG copy keeps a raw's data (a raw
-/// only); OpenEXR is scene-linear Rec. 2020, so its colour space and bit depth don't apply.
 const FORMATS: &[(&str, &str)] = &[("tiff", "TIFF"), ("psd", "PSD (layered)"), ("png", "PNG"), ("exr", "OpenEXR"), ("dng", "DNG (+XMP)")];
 const SPACES: &[(&str, &str)] =
     &[("adobeRgb", "Adobe RGB"), ("proPhoto", "ProPhoto RGB"), ("displayP3", "Display P3"), ("srgb", "sRGB"), ("rec2020", "Rec. 2020")];
-/// The bit-depth labels a format's depths show (see
-/// [`lcc_engine::cmd::edit_in::Format::bit_depths`]).
+
 fn depth_label(format: &str, depth: u8) -> &'static str {
     match (format, depth) {
         ("exr", 16) => "16-bit half float",
@@ -63,18 +34,16 @@ const MODES: &[(&str, &str)] = &[
     ("original", "Edit Original"),
     ("sourceFile", "Open Source File"),
 ];
-/// What a preset's menu shows ([`lcc_engine::cmd::edit_in::Menu`]).
+
 const MENUS: &[(&str, &str)] = &[("choices", "Copy, Original…"), ("single", "Edit in (one item)"), ("actions", "Own Items")];
-/// A new `actions` menu starts with a denoiser's three ways (Lightroom's PureRAW items); the
-/// user renames them and gives their arguments.
+
 const FIRST_ITEMS: &[&str] = &["Process with the Latest Settings", "Process Immediately", "Preview and Process"];
 
-/// The preset being edited.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub name: String,
     pub app: String,
-    /// Arguments, separated by spaces.
+
     pub args: String,
     pub format: String,
     pub color_space: String,
@@ -82,12 +51,11 @@ pub struct Draft {
     pub mode: String,
     pub naming: String,
     pub stack: bool,
-    /// A copy-of/original hand-over also writes an XMP sidecar (a raw developer that reads
-    /// Lightroom-style sidecars).
+
     pub xmp: bool,
-    /// The preset's menu style (see [`MENUS`]).
+
     pub menu: String,
-    /// The items of an `actions` menu: their labels, and their arguments separated by spaces.
+
     pub actions: Vec<ActionDraft>,
 }
 
@@ -181,38 +149,34 @@ impl Draft {
     }
 }
 
-/// The two windows' state.
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowUi {
     pub presets_open: bool,
     pub actions_open: bool,
     pub draft: Draft,
-    /// Name typed for a new recording.
+
     pub record_name: String,
-    /// The action selected in the panel, and its shortcut being edited.
+
     pub selected: Option<String>,
     pub shortcut: String,
-    /// The last command's outcome, shown at the bottom of the window.
+
     pub message: String,
-    /// Edit In waiting for the user's choice.
+
     pub ask: Option<Ask>,
 }
 
-/// The Edit Photo window's question.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
-    /// The command's parameters (`photo.editIn`: with `id`).
     pub params: Value,
-    /// The mode picked so far.
+
     pub mode: String,
-    /// Edit in PhotoCraft (`Some(true)`), in the other editor (`Some(false)`), or `photo.editIn`
-    /// with its preset (`None`).
+
     pub editor: Option<bool>,
-    /// An editor can open the file itself, so Edit a Copy and Edit Original are offered.
+
     pub file_editable: bool,
-    /// How many photos the edit covers.
+
     pub count: usize,
-    /// "Don't ask again".
+
     pub remember: bool,
 }
 
@@ -220,13 +184,10 @@ thread_local! {
     static STATE: RefCell<WorkflowUi> = RefCell::new(WorkflowUi::default());
 }
 
-/// The Edit Photo question or Edit In Presets is open ([`crate::keyboard::modal_open`]). Not Actions:
-/// what it records are the keys and clicks on the photos, so they reach them.
 pub(crate) fn modal_open() -> bool {
     STATE.with_borrow(|s| s.ask.is_some() || s.presets_open)
 }
 
-/// The Edit Photo question, as Edit In from the menu asks it.
 #[cfg(test)]
 pub(crate) fn ask_for_test() {
     update(|s| {
@@ -235,7 +196,6 @@ pub(crate) fn ask_for_test() {
     });
 }
 
-/// A copy of the windows' state (tests, `ui.inspect`-style checks).
 #[cfg(test)]
 pub fn state() -> WorkflowUi {
     STATE.with_borrow(Clone::clone)
@@ -245,7 +205,6 @@ fn update(f: impl FnOnce(&mut WorkflowUi)) {
     STATE.with_borrow_mut(f);
 }
 
-/// Open the windows by command id (menu items, control channel). `None` = not ours.
 pub(crate) fn intercept(_app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let show = p.get("show").and_then(Value::as_bool);
     match id {
@@ -262,8 +221,6 @@ pub(crate) fn intercept(_app: &mut LccApp, id: &str, p: &Value) -> Option<Result
     }
 }
 
-/// Edit In from a menu or shortcut (no `mode`, nothing scripted) on a PSD or TIFF: ask first, as
-/// Lightroom does (Edit Original preselected). `None` = run the command as it is.
 pub(crate) fn ask_mode(app: &LccApp, p: &Value) -> Option<Result<Value, String>> {
     let plain = match p {
         Value::Null => true,
@@ -287,10 +244,6 @@ pub(crate) fn ask_mode(app: &LccApp, p: &Value) -> Option<Result<Value, String>>
     Some(Ok(json!({"asked": true})))
 }
 
-/// Edit in PhotoCraft / Edit in Other Editor from a menu, shortcut or the context menu (no
-/// parameters): ask which file the editor gets, as Lightroom does, or use the choice Settings
-/// remembers (issue #616). `None` = run the command as it is (scripted, nothing selected, or the
-/// editor missing: the command then says why).
 pub(crate) fn ask_edit(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Option<Result<Value, String>> {
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         return None;
@@ -305,7 +258,6 @@ pub(crate) fn ask_edit(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocr
     let file_editable = ids.iter().all(|id| lcc_engine::cmd::edit_in::file_editable(&app.session, *id));
     let remembered = app.ui.settings.edit_in_mode.mode();
     if let Some(mode) = remembered {
-        // a remembered Copy / Original on a raw: the copy with the adjustments is all there is
         let mode = if file_editable { mode } else { "copyWithAdjustments" };
         return Some(run_choice(app, ctx, &json!({}), Some(photocraft), mode, &ids));
     }
@@ -320,7 +272,6 @@ pub(crate) fn ask_edit(app: &mut LccApp, ctx: &egui::Context, p: &Value, photocr
     Some(Ok(json!({"asked": true, "mode": mode, "fileEditable": file_editable})))
 }
 
-/// The application Edit in PhotoCraft / Other Editor opens (Settings ▸ External Editing).
 fn editor_for(app: &LccApp, photocraft: bool) -> String {
     let settings = &app.ui.settings;
     if photocraft {
@@ -331,8 +282,6 @@ fn editor_for(app: &LccApp, photocraft: bool) -> String {
     }
 }
 
-/// Run the edit the user chose: a copy with the adjustments goes through the editor's own
-/// command (its file settings); a copy or the original through `photo.editIn` for each photo.
 fn run_choice(
     app: &mut LccApp,
     ctx: &egui::Context,
@@ -352,8 +301,7 @@ fn run_choice(
         return crate::menus::edit_in(app, ctx, &json!({}), photocraft);
     }
     let tool = editor_for(app, photocraft);
-    // the command makes the copies before it returns: a missing editor has to say so first, or
-    // the failure leaves a copy nobody can open behind (issue #1315)
+
     if let Some(check) = app.services.check_editor.as_ref()
         && let Err(e) = check(&tool)
     {
@@ -380,7 +328,6 @@ fn run_choice(
     Ok(json!({"mode": mode, "edits": results}))
 }
 
-/// Called with every engine command's successful result.
 pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
     if !matches!(id, "photo.editIn" | "photo.openAsLayers") || !r["opened"].is_null() {
         return;
@@ -398,12 +345,8 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
             start_control(c, PathBuf::from(path));
             return;
         }
-        // (a host that can't open files, e.g. tests and headless runs, starts no programs either)
+
         if app.services.open_with.is_some() && !tool.is_empty() && (editor::is_photocraft(&tool) || args.iter().any(|a| a == "--wait")) {
-            // `photocraft` names where its installer put it, not a program on the PATH (#1315):
-            // the host resolves it first. What it can't start as a plain process (the Flatpak)
-            // goes through the host opener instead — no `--wait` there, the mtime poll sees its
-            // saves. A host without the lookup starts the name as it is, as before.
             let start = match app.services.resolve_editor.as_ref() {
                 Some(f) => f(&tool),
                 None => Some(tool.clone()),
@@ -436,25 +379,23 @@ pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
     }
 }
 
-/// What the editor threads report.
 #[derive(Debug)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Msg {
     Event(EditorEvent),
-    /// The editor process exited.
+
     Exited(PathBuf),
-    /// A control channel without events (an older PhotoCraft): polling stays the way back.
+
     NoEvents(u16, String),
     Error(String),
 }
 
-/// Files out for editing and the editor threads' mailbox.
 struct RoundTrip {
     watched: Watched,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     tx: std::sync::mpsc::Sender<Msg>,
     rx: std::sync::mpsc::Receiver<Msg>,
-    /// Control ports with a live event subscription.
+
     subscribed: std::collections::HashSet<u16>,
     last_poll: f64,
 }
@@ -470,7 +411,6 @@ thread_local! {
     static ROUND_TRIP: RefCell<RoundTrip> = RefCell::new(RoundTrip::default());
 }
 
-/// Track `path` (out for editing) for the photos `ids`: they reload when it changes.
 pub(crate) fn watch(app: &mut LccApp, path: &Path, ids: &[u64]) {
     for id in ids {
         if !app.ui.external_edits.contains(id) {
@@ -480,14 +420,11 @@ pub(crate) fn watch(app: &mut LccApp, path: &Path, ids: &[u64]) {
     ROUND_TRIP.with_borrow_mut(|rt| rt.watched.add(path, ids));
 }
 
-/// How many files are out for editing (tests).
 #[cfg(test)]
 fn watched_files() -> usize {
     ROUND_TRIP.with_borrow(|rt| rt.watched.len())
 }
 
-/// Open `path` in PhotoCraft over its control channel and follow its events (one subscription per
-/// port), on a worker thread.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_control(c: lcc_engine::cmd::edit_in::Control, path: PathBuf) {
     let (tx, subscribe) = ROUND_TRIP.with_borrow_mut(|rt| (rt.tx.clone(), rt.subscribed.insert(c.port)));
@@ -508,8 +445,6 @@ fn start_control(c: lcc_engine::cmd::edit_in::Control, path: PathBuf) {
     }
 }
 
-/// Start the editor on a worker thread: with `--wait` when it takes it (the activity stack shows
-/// the edit until it exits, then the photo reloads), else just started.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_editor(app: &mut LccApp, tool: String, args: Vec<String>, label: String, path: PathBuf) {
     let tx = ROUND_TRIP.with_borrow(|rt| rt.tx.clone());
@@ -555,7 +490,7 @@ fn reload(app: &mut LccApp, ctx: &egui::Context, ids: Vec<u64>) {
     match app.session.execute("photo.reload", &json!({"ids": ids})) {
         Ok(r) if r.field("reloaded").as_array().is_some_and(|a| !a.is_empty()) => {
             app.toast(ctx, tr("Updated the edits saved in the external editor"));
-            // fork: Edit In versions of Immich-linked photos go to Immich (RT.C1)
+
             #[cfg(not(target_arch = "wasm32"))]
             crate::panels::connections::after_edit_saved(app, ctx, &ids);
         }
@@ -564,8 +499,6 @@ fn reload(app: &mut LccApp, ctx: &egui::Context, ids: Vec<u64>) {
     }
 }
 
-/// Every frame: the editor threads' news, and once a second the modification times of the files
-/// out for editing.
 pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     let (msgs, changed, busy) = ROUND_TRIP.with_borrow_mut(|rt| {
@@ -601,7 +534,7 @@ pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 log::info!("edit in: no editor events on port {port} ({why}); polling for saves instead");
                 ROUND_TRIP.with_borrow_mut(|rt| rt.subscribed.remove(&port));
             }
-            // a launch that failed on the worker (no such program, ...) is a toast, as a failed hand-off is
+
             Msg::Error(e) => app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)),
         }
     }
@@ -611,7 +544,6 @@ pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Every frame: the windows that are open, and the saved action shortcuts.
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     play_shortcuts(app, ctx);
     pump(app, ctx);
@@ -674,7 +606,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                         if ui.pick_label(st.draft.name == name, label).clicked() {
                             st.draft = Draft::from_preset(p);
                             if builtin {
-                                // a built-in is a starting point: saving makes a copy
+
                                 st.draft.name = format!("{name} ({})", tr("copy"));
                             }
                         }
@@ -698,7 +630,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 combo(ui, "ei-mode", "Mode", &mut st.draft.mode, MODES);
                 combo(ui, "ei-format", "File Format", &mut st.draft.format, FORMATS);
                 if matches!(st.draft.format.as_str(), "exr" | "dng") {
-                    // no choice: an OpenEXR copy is scene-linear Rec. 2020, a DNG keeps the raw data
+
                     ui.label(tr("Color Space"));
                     ui.label(egui::RichText::new(tr("scene-linear Rec. 2020")).weak());
                     ui.end_row();
@@ -781,14 +713,13 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 ui.label(egui::RichText::new(&st.message).small());
             }
         });
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
     st.presets_open = open && !closed;
 }
 
-/// Lightroom's "Edit Photo" question: which file the editor gets.
 fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let Some(mut ask) = st.ask.take() else { return };
     let mut go = false;
@@ -848,7 +779,7 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 }
             });
         });
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -859,13 +790,10 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     }
 }
 
-// The saved presets as last read, and `editors.json` as it was then (its time and size), so the
-// menu doesn't read the file again for each build.
 thread_local! {
     static PRESETS: RefCell<Option<(std::time::SystemTime, u64, Vec<lcc_engine::cmd::edit_in::EditorPreset>)>> = const { RefCell::new(None) };
 }
 
-/// The saved presets: those the session has read, else `editors.json` (reread when it changed).
 fn saved_presets(app: &LccApp) -> Vec<lcc_engine::cmd::edit_in::EditorPreset> {
     let stamp = lcc_engine::cmd::edit_in::presets_file(&app.session)
         .and_then(|f| std::fs::metadata(f).ok())
@@ -881,10 +809,6 @@ fn saved_presets(app: &LccApp) -> Vec<lcc_engine::cmd::edit_in::EditorPreset> {
     v
 }
 
-/// Photo ▸ Edit In ▸ the saved presets, after the built-in commands: each with the items its menu
-/// style asks for, all run by [`PRESET_COMMAND`] with the selection. *Edit Original* is *Open
-/// Source File* on a photo no editor opens as it is (a raw), which is also the only one of the
-/// last two offered for it. Labels are final here (the preset's name and its items are the user's).
 pub(crate) fn menu_items(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::{MenuNode, item};
     use lcc_engine::cmd::edit_in::{Menu, file_editable};
@@ -925,18 +849,13 @@ pub(crate) fn menu_items(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
                     ],
                 });
             }
-            // the one item; also a preset with a menu of its own items but none yet
+
             _ => out.push(entry(&mode, None, crate::i18n::tr_format!("Edit in {name}", name = name), true)),
         }
     }
     out
 }
 
-/// `photo.editInPreset`: hand every selected photo to the saved preset's editor the way its item
-/// asks (the preset's mode, or the one given; `action` picks one of the preset's own items, whose
-/// arguments follow the preset's). The files are made first, one photo at a time; a photo that
-/// can't be done is reported and the rest go on. Then one start of the editor takes them all (a
-/// batch is where a denoiser shines), and they are watched for saves.
 pub(crate) fn run_preset(app: &mut LccApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = run_preset_inner(app, p);
     match &r {
@@ -950,7 +869,6 @@ pub(crate) fn run_preset(app: &mut LccApp, ctx: &egui::Context, p: &Value) -> Re
     r
 }
 
-/// → the result, with what to tell the user in `message`
 fn run_preset_inner(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let name = p["preset"].as_str().map(str::trim).unwrap_or_default().to_string();
     let pr = lcc_engine::cmd::edit_in::presets_of(&app.session)
@@ -985,7 +903,6 @@ fn run_preset_inner(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         let r = app.session.execute("photo.editIn", &json!({"id": id.0, "preset": name, "mode": mode}));
         match r {
             Ok(r) => {
-                // only a file the app reads goes to another program (#2135)
                 let path = r.field("path").as_str().unwrap_or_default().to_string();
                 let reload: Vec<u64> = r.field("openWith").field("reload").as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 match lcc_engine::open_path::openable(&path, "") {
@@ -1043,8 +960,6 @@ fn stem(files: &[(String, Vec<u64>)]) -> String {
     Path::new(files.first().map(|(p, _)| p.as_str()).unwrap_or_default()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-/// One start of the preset's editor with every file; a host without [`crate::Services::open_preset`]
-/// opens a preset without arguments file by file.
 fn launch_preset(app: &mut LccApp, paths: &[String], tool: &str, args: &[String]) -> Result<(), String> {
     if let Some(open) = app.services.open_preset.as_mut() {
         return open(paths, tool, args);
@@ -1061,8 +976,6 @@ fn launch_preset(app: &mut LccApp, paths: &[String], tool: &str, args: &[String]
     paths.iter().try_for_each(|p| open(p, tool))
 }
 
-/// The Edit Photo window's Edit button (and `editIn.choose` in tests): run the chosen edit, and
-/// keep the choice when "Don't ask again" is ticked.
 fn choose(app: &mut LccApp, ctx: &egui::Context, ask: Ask) -> Result<Value, String> {
     let mode = if ask.file_editable { ask.mode.as_str() } else { "copyWithAdjustments" };
     if ask.remember && ask.editor.is_some() {
@@ -1175,7 +1088,6 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     st.actions_open = open && !closed;
 }
 
-/// The actions whose saved shortcut was pressed this frame (`(shortcut, action)` pairs).
 fn play_shortcuts(app: &mut LccApp, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() {
         return;
@@ -1221,7 +1133,7 @@ mod tests {
         h.settle(std::time::Duration::from_secs(5));
         let s = state();
         assert!(s.presets_open && s.actions_open);
-        // an action with a shortcut plays from the keyboard
+
         h.app.session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(None);
         h.app
             .session
@@ -1256,8 +1168,6 @@ mod tests {
         crate::headless::Headless::new(LccApp::new(s, crate::Services::default()), [900.0, 600.0], 1.0)
     }
 
-    /// RT.B1: Edit In on a PSD from the menu asks first (Edit Original preselected); the choice runs
-    /// the command; scripted calls with a mode never ask.
     #[test]
     fn edit_in_on_a_psd_asks_for_the_mode() {
         let dir = temp("ask");
@@ -1273,10 +1183,10 @@ mod tests {
         let r = h.app.run("photo.editIn", json!({})).unwrap();
         assert_eq!(r["asked"], true, "{r}");
         assert_eq!(state().ask.as_ref().map(|a| (a.params["id"].as_u64(), a.mode.as_str())), Some((Some(psd.0), "original")));
-        // (settle alone can run out of time on a busy runner before the window's first visible frame)
+
         let shown = h.step_until(std::time::Duration::from_secs(60), |h| h.painted_text().iter().any(|t| t.contains("Edit Original")));
         assert!(shown, "the question shows");
-        // the user confirms Edit Original: no new photo
+
         let mut p = state().ask.unwrap().params;
         p["mode"] = json!("original");
         update(|s| s.ask = None);
@@ -1285,10 +1195,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #616: Edit in Other Editor from the menu asks which file to edit (a copy with the
-    /// adjustments preselected on a PNG); Edit a Copy copies the file itself without rendering;
-    /// "Don't ask again" keeps the choice, so the next Edit In doesn't ask. A raw-like file the
-    /// editor can't open only gets the copy with the adjustments, whatever was remembered.
     #[test]
     fn edit_in_asks_which_file_and_remembers_the_choice() {
         let dir = temp("choice");
@@ -1327,7 +1233,7 @@ mod tests {
         assert!(copy.ends_with(".png") && copy != src.to_string_lossy(), "a copy of the file itself: {copy}");
         assert_eq!(h.app.ui.settings.edit_in_mode, crate::state::EditInMode::Copy);
         assert_eq!(h.app.session.catalog.photos().count(), n + 1);
-        // remembered: no question, another copy at once
+
         h.app.session.execute("photo.select", &json!({"ids": [r["edits"][0]["original"].clone()]})).ok();
         let r = h.app.run("photo.editInExternal", json!({})).unwrap();
         assert!(r["asked"].is_null() && r["mode"] == "copy", "{r}");
@@ -1335,8 +1241,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #616: a photo whose file no editor opens (a generated demo photo, like a raw) only offers
-    /// the copy with the adjustments, and a remembered Copy falls back to it.
     #[test]
     fn a_file_the_editor_cant_open_only_gets_the_rendered_copy() {
         let services = crate::Services { open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
@@ -1347,15 +1251,12 @@ mod tests {
         update(|s| s.ask = None);
         ask.mode = "original".into();
         let id = h.app.session.active().unwrap();
-        // the choice can't reach the file itself: the rendered copy is asked for (a demo photo
-        // has no folder, so it fails saying so, without touching anything)
+
         let r = choose(&mut h.app, &egui::Context::default(), ask);
         assert!(r.as_ref().is_err_and(|e| e.contains("dir")), "{r:?}");
         assert_eq!(h.app.session.active(), Some(id));
     }
 
-    /// RT.B2 fallback: a save to a file out for editing is picked up by the modification-time poll,
-    /// without the app losing and regaining the focus.
     #[test]
     fn a_save_is_picked_up_without_focus() {
         let dir = temp("poll");
@@ -1369,14 +1270,12 @@ mod tests {
         png(&src, 30, 18, 200);
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3);
         std::fs::File::options().write(true).open(&src).unwrap().set_modified(later).unwrap();
-        // (wait for the reload, bounded by time: a loaded machine polls and decodes slowly)
+
         h.step_until(std::time::Duration::from_secs(60), |h| h.app.session.catalog.photo(id).is_some_and(|p| p.width == 30));
         assert_eq!(h.app.session.catalog.photo(id).unwrap().width, 30, "reloaded by the poll");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// RT.B2: a preset with PhotoCraft's control channel opens the file there and reloads the photo
-    /// on the channel's `document.saved` event.
     #[test]
     fn control_events_reload_the_photo() {
         use std::io::{BufRead, BufReader, Write};
@@ -1402,7 +1301,6 @@ mod tests {
                         line.clear();
                         writeln!(w, "{}", json!({"id": v["id"], "ok": true, "result": {}})).unwrap();
                         if v["method"] == "events.subscribe" {
-                            // the test says when the editor "saves"
                             let rel = go_rx.lock().unwrap().recv().unwrap();
                             writeln!(w, "{}", json!({"event": "document.saved", "params": {"path": rel, "format": "png", "docId": 1}})).unwrap();
                             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -1418,7 +1316,7 @@ mod tests {
         let control = json!({"port": port, "tokenFile": token.to_string_lossy(), "root": dir.to_string_lossy()});
         let r = h.app.run("photo.editIn", json!({"mode": "original", "control": control})).unwrap();
         assert_eq!(r["openWith"]["control"]["port"], port);
-        // the "editor" saves a different picture, keeping the file's time (only the event tells)
+
         let before = std::fs::metadata(&src).unwrap().modified().unwrap();
         png(&src, 32, 16, 9);
         std::fs::File::options().write(true).open(&src).unwrap().set_modified(before).unwrap();
@@ -1431,8 +1329,7 @@ mod tests {
         assert_eq!(h.app.session.catalog.photo(id).unwrap().width, 32, "reloaded on document.saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// RT.B3 (P2 #1): when the host's open_with fails, an error toast is shown instead of
-    /// silently succeeding (the toast appears in app.ui.toast, not just app.ui.status).
+
     #[test]
     fn open_failure_shows_an_error_toast() {
         let dir = temp("fail");
@@ -1449,7 +1346,7 @@ mod tests {
             ..Default::default()
         };
         let mut h = crate::headless::Headless::new(LccApp::new(lcc_engine::Session::with_demo().with_fs(), services), [900.0, 600.0], 1.0);
-        // Simulate after_command being called with a successful editIn result
+
         let result = json!({
             "path": "/tmp/fake-edit.tif",
             "id": 1,
@@ -1464,10 +1361,10 @@ mod tests {
                 "control": null
             }
         });
-        // First try succeeds (no error toast)
+
         after_command(&mut h.app, "photo.editIn", &result);
         assert!(h.app.ui.toast().is_none(), "no error toast on success: {:?}", h.app.ui.toasts);
-        // Second try fails
+
         failed.store(true, std::sync::atomic::Ordering::SeqCst);
         after_command(&mut h.app, "photo.editIn", &result);
         let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
@@ -1475,8 +1372,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #1315: `photocraft` names where its installer put it, not a program on the PATH. The
-    /// editor is started at the program the host resolved, not at the bare name.
     #[test]
     fn after_command_starts_the_resolved_program() {
         let rec = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
@@ -1503,8 +1398,6 @@ mod tests {
         panic!("no launch recorded: {:?}", rec.requests());
     }
 
-    /// #1315: the copies are made by the command, so a missing editor is checked first — the
-    /// failure leaves no copy behind.
     #[test]
     fn a_failed_editor_check_makes_no_copy() {
         let dir = temp("check-first");
@@ -1532,7 +1425,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A launch that fails on the editor's worker thread is reported as a toast, not only in the status line.
     #[test]
     fn worker_launch_failure_shows_an_error_toast() {
         let dir = temp("worker-fail");
@@ -1544,8 +1436,7 @@ mod tests {
         assert!(toast.contains("Couldn't open the editor") && toast.contains("no such editor"), "{toast:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// RT.B4 (P2 #3): when an editor process exits, the watched entry is removed from the table
-    /// so the 256-entry limit isn't reached by completed edits.
+
     #[test]
     fn editor_exit_removes_the_watched_entry() {
         let dir = temp("exit-clean");
@@ -1556,14 +1447,14 @@ mod tests {
         let id = h.app.session.active().unwrap();
         watch(&mut h.app, &src, &[id.0]);
         assert_eq!(watched_files(), 1, "the file is out for editing");
-        // Simulate the editor exiting
+
         ROUND_TRIP.with_borrow(|rt| {
             assert_eq!(rt.watched.len(), 1);
         });
-        // Send an Exited message via the channel
+
         let tx = ROUND_TRIP.with_borrow(|rt| rt.tx.clone());
         tx.send(Msg::Exited(src.clone())).unwrap();
-        // Pump to process the message
+
         h.step();
         assert_eq!(watched_files(), 0, "the exited file is removed from the watch table");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1576,9 +1467,6 @@ mod tests {
         })
     }
 
-    /// Photo ▸ Edit In lists every saved preset with the items its menu style asks for (own items
-    /// with their arguments, one *Edit in*, Lightroom's choices; *Open Source File* and no *Edit a
-    /// Copy* on a raw), and an item hands a whole batch to the preset's editor with one start.
     #[test]
     fn saved_presets_are_in_the_edit_in_menu_and_open_a_batch_at_once() {
         use crate::menubar::MenuNode;
@@ -1621,7 +1509,6 @@ mod tests {
             h.app.session.execute("editIn.savePreset", &p).unwrap();
         }
 
-        // the menu: Photo ▸ Edit In ends with the presets
         let bar = crate::menubar::menu_bar(&h.app);
         let photo = bar.iter().find(|(m, _)| m == "Photo").map(|(_, items)| items.clone()).unwrap_or_default();
         let edit_in = find_menu(&photo, "Edit In").expect("Photo ▸ Edit In").to_vec();
@@ -1650,7 +1537,6 @@ mod tests {
             ("Edit a Copy with Adjustments", "Edit a Copy", "Edit Original", true)
         );
 
-        // an own item: both photos' files, one start, the preset's arguments then the item's
         let r = h.app.run(PRESET_COMMAND, json!({"preset": "PureRAW", "action": 2})).unwrap();
         assert_eq!((r["opened"].as_u64(), r["action"].as_str()), (Some(2), Some("Preview and Process")), "{r}");
         assert_eq!(
@@ -1664,7 +1550,6 @@ mod tests {
         assert!(singles.lock().unwrap().is_empty(), "nothing one by one: {:?}", singles.lock().unwrap());
         assert_eq!(h.app.session.selection.ids.len(), 2, "the selection stays");
 
-        // a choice: a copy with the adjustments of each photo, both in one start
         let watched_before = watched_files();
         started.lock().unwrap().clear();
         let n = h.app.session.catalog.photos().count();
@@ -1678,7 +1563,6 @@ mod tests {
         assert_eq!(h.app.session.catalog.photos().count(), n + 2, "stacked on their originals");
         assert_eq!(watched_files() - watched_before, 2, "both copies are watched for saves");
 
-        // on a raw the choices are a copy with the adjustments, or the file itself
         let raw = dir.join("DSC_0001.NEF");
         std::fs::write(&raw, b"raw").unwrap();
         let id = h.app.session.catalog.alloc_photo_id();
@@ -1692,7 +1576,7 @@ mod tests {
             "2026-01-01T10:00:00",
         );
         h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(record) }).unwrap();
-        // (the record isn't in a folder, so the grid can't select it)
+
         h.app.session.selection = lcc_engine::Selection::single(id);
         let bar = crate::menubar::menu_bar(&h.app);
         let edit_in = find_menu(&bar.iter().find(|(m, _)| m == "Photo").map(|(_, items)| items.clone()).unwrap_or_default(), "Edit In")
@@ -1710,14 +1594,11 @@ mod tests {
         assert_eq!(started.lock().unwrap().first().map(|f| f.0.clone()), Some(vec![raw.to_string_lossy().to_string()]));
         assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("Gimp")), "said what opened: {:?}", h.app.ui.toast());
 
-        // Edit a Copy is greyed out for a raw, and running it anyway says why, starting nothing
         started.lock().unwrap().clear();
         let e = h.app.run(PRESET_COMMAND, json!({"preset": "Gimp", "mode": "copy"})).unwrap_err();
         assert!(e.contains("copyWithAdjustments"), "{e}");
         assert!(started.lock().unwrap().is_empty());
 
-        // a photo that can't be done (Edit Original on a raw) doesn't stop the others, and the
-        // error says which and why
         h.app.session.selection = lcc_engine::Selection { ids: vec![a_id, id], active: Some(a_id) };
         started.lock().unwrap().clear();
         let e = h.app.run(PRESET_COMMAND, json!({"preset": "PhotoLab", "mode": "original"})).unwrap_err();
@@ -1725,14 +1606,10 @@ mod tests {
         assert_eq!(started.lock().unwrap().len(), 1, "the other photo was opened: {:?}", started.lock().unwrap());
         assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("DSC_0001.NEF")), "{:?}", h.app.ui.toast());
 
-        // nothing saved under that name: a clear error, nothing made or started
         assert!(h.app.run(PRESET_COMMAND, json!({"preset": "nope"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Over the control channel (an agent, a script) the program Edit In starts comes only from
-    /// what the user set up: a request that chooses one is refused and starts nothing, and so is
-    /// `ui.set` changing the editors in Settings. The app's own dialogs and Settings still choose.
     #[test]
     fn the_control_channel_cannot_choose_the_program() {
         let dir = temp("agent");
@@ -1751,7 +1628,7 @@ mod tests {
         s.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.join("settings")));
         let mut h = crate::headless::Headless::new(LccApp::new(s, services), [900.0, 600.0], 1.0);
         h.app.session.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        h.app.ui.settings.external_editor = "/usr/bin/gimp".into(); // the user's own, from Settings
+        h.app.ui.settings.external_editor = "/usr/bin/gimp".into();
         let t = std::time::Duration::from_secs(30);
         let files = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
         let before = files(&dir);
@@ -1769,7 +1646,6 @@ mod tests {
         assert!(opened.lock().unwrap().is_empty(), "nothing started: {:?}", opened.lock().unwrap());
         assert_eq!(files(&dir), before, "no copy written");
 
-        // nor can it change the editors Settings starts; other settings it still can
         for key in ["externalEditor", "photocraftPath"] {
             let r = h.request("ui.set", json!({"settings": {key: "/bin/sh"}}), t);
             assert_eq!(r["ok"], false, "{key} is refused: {r}");
@@ -1779,7 +1655,6 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         assert!(!h.app.ui.settings.confirm_delete);
 
-        // without a program, Edit In asks which file (#616), then the editor from Settings opens
         let r = h.request("engine.execute", json!({"command": "photo.editInExternal", "params": {}}), t);
         assert_eq!(r["ok"], true, "{r}");
         let ask = state().ask.expect("the question is asked");
@@ -1788,14 +1663,12 @@ mod tests {
         choose(&mut h.app, &egui::Context::default(), ask).unwrap();
         assert!(matches!(opened.lock().unwrap().as_slice(), [(_, app)] if app == "/usr/bin/gimp"), "{:?}", opened.lock().unwrap());
 
-        // a preset the user saved opens its program by name
         h.app.session.execute("editIn.savePreset", &json!({"name": "Mine", "app": "/opt/mine"})).unwrap();
         opened.lock().unwrap().clear();
         let r = h.request("engine.execute", json!({"command": "photo.editIn", "params": {"preset": "Mine", "mode": "copy"}}), t);
         assert_eq!(r["ok"], true, "{r}");
         assert!(matches!(opened.lock().unwrap().as_slice(), [(_, app)] if app == "/opt/mine"), "{:?}", opened.lock().unwrap());
 
-        // the Edit In Presets dialog runs an unsaved draft through `app.run`, which still chooses
         opened.lock().unwrap().clear();
         h.app.run("photo.editIn", json!({"mode": "copy", "app": "/opt/ed"})).unwrap();
         assert!(matches!(opened.lock().unwrap().as_slice(), [(_, app)] if app == "/opt/ed"), "{:?}", opened.lock().unwrap());

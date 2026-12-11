@@ -1,45 +1,29 @@
-//! How long the loupe takes to show each photo it is stepped to, measured on the frames it draws.
-//!
-//! Culling is stepping through photos, so the number that matters is the time from the step (the
-//! first frame that draws the new photo) to the first frame that shows something of it, to the
-//! first frame with a full-size picture (the camera's embedded JPEG or a cached render) and to the
-//! first frame with the app's own render. `ui.inspect` → `perf.loupeSteps` reports the latest
-//! steps; `perf-scratch`-style drivers turn them into medians and p95 without the control
-//! channel's own round trip in the numbers.
-
 use std::collections::VecDeque;
 
 use lcc_catalog::PhotoId;
 use serde_json::{Value, json};
 
-/// Steps kept for `ui.inspect`.
 const KEEP: usize = 256;
 
-/// A photo left sooner than this (s) after it was stepped to was skipped past: the user is
-/// holding an arrow key or tapping through.
 pub const FAST_STEP_SECS: f64 = 0.25;
-/// While stepping fast, how long a photo has to stay before its render is started (s). Until then
-/// the loupe shows its camera JPEG or thumbnail, and the workers make the next ones' instead of
-/// starting a full raw develop that the next step throws away.
+
 pub const SETTLE_SECS: f64 = 0.12;
 
-/// A step shorter than this (s) is a held key's repeat ([`LoupeTiming::holding`]).
 pub const HOLD_STEP_SECS: f64 = 0.15;
 
-/// One photo's way onto the screen (times in ms since the frame it was stepped to).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepTiming {
     pub photo: PhotoId,
-    /// First frame that drew anything of the photo (often the grid thumbnail, magnified).
+
     pub any_ms: Option<f64>,
-    /// What that was.
+
     pub any_source: &'static str,
-    /// First frame with a full-size stand-in or better: the camera's JPEG, a cached render, the render.
+
     pub full_ms: Option<f64>,
     pub full_source: &'static str,
-    /// First frame with the app's own render of the photo (`render` or `cached`).
+
     pub sharp_ms: Option<f64>,
-    /// How long the photo stayed in the loupe (ms): a step taken before `sharp_ms` was skipped past.
+
     pub dwell_ms: f64,
 }
 
@@ -57,14 +41,12 @@ impl StepTiming {
     }
 }
 
-/// The loupe's step timings.
 #[derive(Debug, Default)]
 pub struct LoupeTiming {
     current: Option<(f64, StepTiming)>,
     done: VecDeque<StepTiming>,
 }
 
-/// Sources that show the photo at full size: the camera's JPEG, a cached or a fresh render.
 pub fn is_full_size(source: &str) -> bool {
     full_size(source)
 }
@@ -74,8 +56,6 @@ fn full_size(source: &str) -> bool {
 }
 
 impl LoupeTiming {
-    /// The loupe drew `photo` from `source` (what [`crate::panels::detail`] reports in
-    /// `loupe_shown`) in the frame that started at `now` (s).
     pub fn observe(&mut self, photo: PhotoId, source: &'static str, now: f64) {
         if self.current.as_ref().is_none_or(|(_, t)| t.photo != photo) {
             self.finish(now);
@@ -101,11 +81,8 @@ impl LoupeTiming {
         }
     }
 
-    /// Whether the user is stepping fast and `photo` (being drawn in the frame at `now`) has not
-    /// stayed [`SETTLE_SECS`] yet: the photo before it was left within [`FAST_STEP_SECS`].
     pub fn settling(&self, photo: PhotoId, now: f64) -> bool {
         let (since, prev_dwell) = match &self.current {
-            // the first frame of a step: `observe` has not seen this photo yet
             Some((since, t)) if t.photo != photo => (now, (now - since) * 1000.0),
             Some((since, _)) => (*since, self.done.back().map(|t| t.dwell_ms).unwrap_or(f64::INFINITY)),
             None => return false,
@@ -113,13 +90,10 @@ impl LoupeTiming {
         prev_dwell.is_finite() && prev_dwell < FAST_STEP_SECS * 1000.0 && now - since < SETTLE_SECS
     }
 
-    /// Whether the user is holding a step key down (or tapping as fast): the last step lasted less
-    /// than [`HOLD_STEP_SECS`].
     pub fn holding(&self) -> bool {
         self.done.back().is_some_and(|t| t.dwell_ms < HOLD_STEP_SECS * 1000.0)
     }
 
-    /// How long `photo` has been on screen at `now` (s): 0 when it is not the photo of the current step.
     pub fn on_screen_secs(&self, photo: PhotoId, now: f64) -> f64 {
         match &self.current {
             Some((since, t)) if t.photo == photo => (now - since).max(0.0),
@@ -127,7 +101,6 @@ impl LoupeTiming {
         }
     }
 
-    /// The loupe is not showing a photo any more (the grid is up).
     pub fn left(&mut self, now: f64) {
         self.finish(now);
     }
@@ -145,7 +118,6 @@ impl LoupeTiming {
         }
     }
 
-    /// The finished steps, oldest first, and the photo on screen now.
     pub fn to_json(&self) -> Value {
         json!({
             "steps": self.done.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
@@ -187,17 +159,17 @@ mod tests {
     #[test]
     fn stepping_fast_holds_the_render_back_until_the_photo_stays() {
         let mut l = LoupeTiming::default();
-        // the first photo opened: no step before it
+
         assert!(!l.settling(PhotoId(1), 0.0));
         l.observe(PhotoId(1), "embedded", 0.0);
-        // a deliberate step (the photo before stayed 2 s): render at once
+
         assert!(!l.settling(PhotoId(2), 2.0));
         l.observe(PhotoId(2), "embedded", 2.0);
-        // held arrow: the photo before stayed 33 ms
+
         assert!(l.settling(PhotoId(3), 2.033));
         l.observe(PhotoId(3), "thumb", 2.033);
         assert!(l.settling(PhotoId(3), 2.1));
-        // …until this one has stayed long enough
+
         assert!(!l.settling(PhotoId(3), 2.033 + SETTLE_SECS + 0.001));
     }
 
@@ -211,7 +183,7 @@ mod tests {
         let s = l.steps();
         assert_eq!(s.len(), KEEP);
         assert!(s.iter().all(|t| t.sharp_ms.is_none() && t.full_ms.is_none()));
-        // a non-finite clock never poisons the record
+
         l.observe(PhotoId(9999), "render", f64::NAN);
         l.observe(PhotoId(9999), "render", f64::INFINITY);
         assert!(l.to_json().is_object());

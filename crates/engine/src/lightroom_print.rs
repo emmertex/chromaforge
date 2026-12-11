@@ -245,7 +245,6 @@ fn flag(t: &Lua, key: &str) -> bool {
     matches!(t.get(key), Some(Lua::Bool(true)))
 }
 
-/// A stroke width in points, 0 to 72.
 fn width(t: &Lua, key: &str, notes: &mut Vec<String>) -> f32 {
     match num(t, key) {
         Some(w) if (0.0..=72.0).contains(&w) => w as f32,
@@ -270,7 +269,6 @@ fn color(t: &Lua, key: &str, default: Color) -> Color {
     out
 }
 
-/// Margins `<prefix>top/right/bottom/left` in points (missing or negative: 0).
 fn margins(t: &Lua, prefix: &str) -> Insets {
     let m = |side: &str| num(t, &format!("{prefix}{side}")).filter(|v| *v >= 0.0).unwrap_or(0.0) as f32;
     Insets { top: m("top"), right: m("right"), bottom: m("bottom"), left: m("left") }

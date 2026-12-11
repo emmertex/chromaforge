@@ -1,17 +1,4 @@
-//! Denoise networks on the GPU: a [`NetRunner`] executes a [`Net`] (the plain description of a U-Net's layers) with
-//! WGSL compute kernels, one tile at a time, behind the same [`TileRunner`] interface the CPU runner has.
-//!
-//! The runner has a device of its own, so a denoise job and the interactive renders are separate contexts that the
-//! driver time-slices, and a failure of one never takes the other down. There is one such device on each card AI Denoise
-//! uses ([`Card`]: the second graphics card, the card for editing), so a batch makes a photo on each at once; a device
-//! that fails stops being used on its card only. It respects the same switches as GPU rendering
-//! (`{ENV_PREFIX}_GPU`, `{ENV_PREFIX}_GPU_BACKEND`, the GPU preference) and the same crash sentinel around device creation.
-//! `{ENV_PREFIX}_GPU_ADAPTER` picks an adapter by (part of) its name, e.g. to try another card (`backend::pick_adapter`,
-//! shared with the render device).
-//!
-//! Every failure is an `Err` (never a panic), and a device that errs or is lost stops being used: callers then run the
-//! CPU runner. The kernels (`wgsl/nn_conv.wgsl`, `wgsl/nn_pool.wgsl`) are tested against the plain-loop reference
-//! interpreter in `lcc_denoise::reference` and, with the real model, against the pure-Rust CPU runner.
+//! GPU denoise U-Net runner (`wgsl/nn_conv.wgsl`, `wgsl/nn_pool.wgsl`) implementing `TileRunner`; isolated per-card devices, CPU fallback on error.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +9,10 @@ use bytemuck::{Pod, Zeroable};
 use lcc_denoise::net::{Activation, Net, Op};
 use lcc_denoise::run::{Error, TileRunner};
 
-/// Longest wait for one tile's GPU work before the device is given up on.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
-/// The largest tile side (in input cells) the dispatch sizes and 32-bit indexing are checked for.
 const MAX_TILE: usize = 1024;
-/// The largest single buffer used: indices in the kernels are 32-bit element offsets.
+/// Kernels use 32-bit element offsets.
 const MAX_BUFFER: u64 = 2 << 30;
-/// Tiles that can be on the GPU at once (each has buffers of its own).
 const WORKSPACES: usize = 2;
 
 // ---------------------------------------------------------------------------------------------------------------------

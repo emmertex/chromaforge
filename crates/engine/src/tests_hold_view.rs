@@ -45,19 +45,15 @@ fn keyword(s: &mut Session, id: PhotoId) {
 
 #[test]
 fn a_keyword_given_in_a_held_view_leaves_the_photo_and_the_order_where_they_are() {
-    // Given a smart album of the photos without keywords, at random, held
     let mut s = unkeyworded();
     hold(&mut s);
     let (before, seed) = (s.visible_cloned(), s.sort.seed);
     assert!(before.len() > 10);
-    // When photos in it are given a keyword, one after the other
     for at in [3, 7, 0] {
         keyword(&mut s, before[at]);
-        // Then nothing moves: the same photos in the same places, under the same shuffle
         assert_eq!(s.visible_cloned(), before, "after a keyword on the photo at {at}");
         assert_eq!(s.sort.seed, seed);
     }
-    // When the view is refreshed, Then they are gone and the others keep their order
     s.execute("library.refresh", &json!({})).unwrap();
     let after = s.visible_cloned();
     let expected: Vec<PhotoId> = before.iter().copied().filter(|id| ![before[3], before[7], before[0]].contains(id)).collect();

@@ -1,6 +1,4 @@
-//! The catalog log written by a thread of its own (OneSlips' PERF-STEP-STALL): appends never wait
-//! for the drive, yet what was acknowledged is durable, order is kept, a crash loses at most the
-//! unacknowledged tail, a failed write loses nothing a snapshot can't save, and shutdown flushes.
+//! Dedicated log-writer thread: async appends, durable acks, crash/write-failure recovery, shutdown flush.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -33,7 +31,6 @@ fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
     Journal::open(Box::new(FsStore::open(dir).unwrap())).unwrap()
 }
 
-/// A copy of the library's files as they are on disk now: what a crash at this moment leaves.
 fn crash_copy(from: &Path, to: &Path) {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to).unwrap();
@@ -91,7 +88,6 @@ fn a_store_writes_the_log_on_its_own_thread_in_order() {
     assert_eq!(std::fs::read(d.0.join(LOG)).unwrap(), b"tail\nmore\n", "dropping the store writes what it was handed");
 }
 
-/// A flush acknowledges every append, and a crash right after it keeps all of them.
 #[test]
 fn flushed_appends_are_acknowledged_and_survive_a_crash() {
     let d = Dir::new("flush");
@@ -113,9 +109,6 @@ fn flushed_appends_are_acknowledged_and_survive_a_crash() {
     assert_eq!(rating(&c2, id), want);
 }
 
-/// A crash in the middle of a write (part of the last record on disk, more handed over and not
-/// written) loses only what was not acknowledged: every acknowledged op comes back, nothing reads
-/// as damage, and later ops are never replayed without the ones before them.
 #[test]
 fn a_crash_mid_write_loses_at_most_the_unacknowledged_tail() {
     let d = Dir::new("crash");
@@ -142,9 +135,6 @@ fn a_crash_mid_write_loses_at_most_the_unacknowledged_tail() {
     assert!(rating(&c2, id) >= 2);
 }
 
-/// A write on the log's thread fails (a full disk): the journal cuts the log back to its last
-/// acknowledged record, refuses appends that would leave a hole, and a snapshot saves the ops the
-/// write lost. Reopened, everything is there.
 #[test]
 fn a_failed_write_loses_nothing_once_a_snapshot_saves_it() {
     let d = Dir::new("fail");
@@ -160,11 +150,9 @@ fn a_failed_write_loses_nothing_once_a_snapshot_saves_it() {
     assert_eq!(j.durable_seq(), acked);
     assert_eq!(j.lost(), 1);
     assert!(j.wants_snapshot());
-    FAIL_WRITES.lock().unwrap().retain(|p| !p.starts_with(&d.0)); // (only its own: tests run side by side)
-    // no append after a hole
+    FAIL_WRITES.lock().unwrap().retain(|p| !p.starts_with(&d.0)); // scoped to this test's dir
     let more = rate(&mut c, id, 5);
     assert!(j.append(&more).is_err());
-    // the engine's answer: a snapshot of the live catalog, counting the queued op
     j.snapshot_with_unlogged(&c, 1).unwrap();
     assert_eq!(j.lost(), 0);
     j.append(&rate(&mut c, id, 3)).unwrap();
@@ -177,10 +165,7 @@ fn a_failed_write_loses_nothing_once_a_snapshot_saves_it() {
     assert_eq!(rating(&c2, id), 3);
 }
 
-/// The contract the engine relies on (`Session::persist`, `close_library`): once the snapshot that saves the lost
-/// and queued ops is durable, `seq` counts them even when resetting the log after it fails, and that failure is
-/// still returned. The caller must then drop the queued ops, never append them again; the log keeps its old
-/// records, which the next open skips, and appends go on after them.
+/// Contract for `Session::persist` / `close_library`: durable snapshot advances `seq` over lost/queued ops even if log reset fails.
 #[test]
 fn a_durable_snapshot_counts_the_queued_ops_even_when_the_log_reset_fails() {
     let d = Dir::new("reset-fails");
@@ -212,10 +197,7 @@ fn a_durable_snapshot_counts_the_queued_ops_even_when_the_log_reset_fails() {
     assert_eq!(rating(&c2, id), 3);
 }
 
-/// A crash can cut the log right before a record's newline. The open writes that newline before anything is
-/// appended after the record; when the write fails, the open says so, as any failed log write at open does. (It
-/// used to hand the byte to the log's thread and count it as written: when that write failed, the next append was
-/// glued onto the last record, `…}{"seq":…`, and the next open dropped both.)
+/// Regression: log truncated before trailing `\n` must be mended synchronously on open, not queued to log thread.
 #[test]
 fn a_log_cut_before_a_newline_is_mended_before_anything_is_appended() {
     let d = Dir::new("newline");
@@ -259,7 +241,6 @@ fn a_log_cut_before_a_newline_is_mended_before_anything_is_appended() {
     assert_eq!((j2.seq(), rating(&c2, id)), (seq + 1, 4));
 }
 
-/// Closing without a flush (the app quitting) still writes and syncs everything handed over.
 #[test]
 fn shutdown_flushes_the_log() {
     let d = Dir::new("shutdown");

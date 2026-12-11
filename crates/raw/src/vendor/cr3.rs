@@ -540,9 +540,7 @@ mod tests {
                 assert_eq!(image.crop, Rect::new(2, 2, 56, 42), "{bad:?}");
             }
         }
-        // aspect info known bytes
-        // `AspectInfo` as the SX70 HS 16:9 sample stores it, byte for byte (little-endian LONG x 5), read through
-        // the TIFF parser: AspectRatio 7, 5184 x 2912 at (0, 488).
+        // `AspectInfo` byte for byte as the SX70 HS 16:9 sample stores it: ratio 7, 5184×2912 at (0, 488).
         {
             let mut tiff = b"II*     ".to_vec();
             tiff.extend_from_slice(&[0x9a, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00]);
@@ -554,10 +552,8 @@ mod tests {
             assert_eq!(canon_aspect_crop(maker, Rect::new(0, 0, 5184, 2000)), None);
             assert_eq!(canon_aspect_crop(None, Rect::new(0, 0, 5184, 3888)), None);
         }
-        // aspect info needs a consistent recommended crop
-        // Some crop-mode files (EOS R5 Mark II 7883) record a recommended crop that reaches past their stated active
-        // area, which starts in dark columns. The recommended crop is then the valid area (no black band on the left),
-        // and `AspectInfo` applies from its origin.
+        // Crop-mode files (EOS R5 II 7883) with a recommended crop past their stated active area
+        // (dark columns): the recommended crop is the valid area; `AspectInfo` applies from its origin.
         {
             let aspect = lcc_tiff::IfdBuilder::new().with(CANON_ASPECT_INFO, Value::Long(vec![13, 5088, 3392, 0, 0]));
             let bytes = lcc_tiff::TiffWriter::new(lcc_tiff::ByteOrder::Little, false).write(&[aspect]).unwrap();

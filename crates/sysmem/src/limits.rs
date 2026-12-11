@@ -1,56 +1,33 @@
-//! How much memory this process may use: physical RAM held to the process's cgroup limit.
+//! Physical RAM held to the process's cgroup memory limit (v2 `memory.max`/`memory.current`,
+//! v1 `memory.limit_in_bytes`/`memory.usage_in_bytes`) across the process's cgroup and ancestors.
+//! Inactive file pages (`memory.stat`) count as reclaimable room. Returns `None` outside
+//! Linux/Android or when no limit is readable.
 //!
-//! Inside a container, a Flatpak, a systemd scope or service with `MemoryMax`, or a CI runner with
-//! a memory limit, the process may get far less than the machine has, and is killed when it goes
-//! over. On Linux, [`effective_total`] and [`available`] read `/proc/meminfo` and the memory
-//! controller of every cgroup from this process's up to the top of its mount (a limit set on an
-//! ancestor binds too): cgroup v2 `memory.max` / `memory.current`, and v1 `memory.limit_in_bytes` /
-//! `memory.usage_in_bytes` on hosts that still mount it. Usage counts the cgroup's page cache, so
-//! its inactive file pages (`memory.stat`), which the kernel reclaims before it kills anything,
-//! count as room, as `MemAvailable` counts reclaimable cache. Elsewhere they return `None`: callers
-//! keep their platform's own way of asking.
-//!
-//! Where the cgroups are comes from `/proc/self/mountinfo`: the `cgroup2` mount, and the v1
-//! `cgroup` mount whose super options list `memory` (alone or co-mounted, e.g. `cpuset,memory`).
-//! The path in `/proc/self/cgroup` is taken relative to the mount's root (a container may see only
-//! its own subtree, mounted at `/sys/fs/cgroup`). When mountinfo can't be read, the conventional
-//! layout is assumed (v2 at [`CGROUP_ROOT`], v1 at `CGROUP_ROOT/memory`); when it can be read and
-//! lists no cgroup mount, there is no cgroup file system to read and so no limit.
-//!
-//! Std only, and never panics: a missing, unreadable or malformed file means "no limit known
-//! there". The parsing takes file contents and a root directory, so it is tested on synthetic
-//! trees ([`cgroup_memory_at`]).
+//! Std-only, never panics; [`cgroup_memory_at`] is exposed for synthetic-tree testing.
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
-/// Where the cgroup file systems are mounted conventionally (used when mountinfo can't be read).
+/// Fallback cgroup mount root when `/proc/self/mountinfo` is unreadable.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// Path components followed below a mount at most (the kernel nests far less in practice).
 const MAX_DEPTH: usize = 64;
 
-/// A limit this large is no limit: cgroup v1 reports "unlimited" as a page-rounded `i64::MAX`
-/// (9223372036854771712), and no machine has an exabyte of RAM.
+/// Cgroup v1 reports "unlimited" as page-rounded `i64::MAX`; anything >= 1 EiB is treated as unlimited.
 const UNLIMITED: u64 = 1 << 60;
 
-/// Bytes read at most from a cgroup or `/proc` file (they are a few kB; `mountinfo` on a host
-/// with tens of thousands of mounts reaches a few MB).
+/// Max bytes read from a cgroup or `/proc` file (`mountinfo` can reach a few MB on dense hosts).
 pub const READ_CAP: u64 = 16 << 20;
 
-/// The memory controller's view of this process's cgroups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CgroupMemory {
-    /// The tightest limit (bytes) on this process's cgroup or any ancestor; `None` without one.
+    /// Tightest limit (bytes) on this cgroup or any ancestor.
     pub limit: Option<u64>,
-    /// Bytes the process can still be charged before it reaches a limit: the smallest
-    /// `limit − (usage − inactive file cache)` over the limited cgroups whose usage could be read
-    /// (saturating at 0).
+    /// Smallest `limit - (usage - inactive_file)` (bytes, saturating at 0).
     pub headroom: Option<u64>,
 }
 
-/// Memory this process may use at most (bytes): physical RAM, or its cgroup limit when that is
-/// smaller. Linux and Android; `None` elsewhere or when nothing can be read.
+/// Physical RAM or cgroup limit (bytes), whichever is smaller (Linux/Android only).
 pub fn effective_total() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -63,9 +40,7 @@ pub fn effective_total() -> Option<u64> {
     }
 }
 
-/// Memory this process could get now (bytes): what the system has available (`MemAvailable`,
-/// free plus reclaimable cache), or the room left under its cgroup limit when that is smaller.
-/// Linux and Android; `None` elsewhere or when nothing can be read.
+/// Available system memory (`MemAvailable`) or cgroup headroom (bytes), whichever is smaller (Linux/Android only).
 pub fn available() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -78,7 +53,6 @@ pub fn available() -> Option<u64> {
     }
 }
 
-/// This process's cgroup memory limit and headroom (Linux; nothing elsewhere).
 pub fn cgroup_memory() -> CgroupMemory {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -90,9 +64,7 @@ pub fn cgroup_memory() -> CgroupMemory {
     }
 }
 
-/// This process's cgroup memory limit alone (Linux; nothing elsewhere): [`cgroup_memory`]
-/// without reading usage, for callers that ask often (a settings page showing the budget). It
-/// reads one small file per cgroup level.
+/// Like [`cgroup_memory`] without reading usage (one file per cgroup level).
 pub fn cgroup_limit() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -104,8 +76,7 @@ pub fn cgroup_limit() -> Option<u64> {
     }
 }
 
-/// This process's cgroup directories, resolved once: cgroup membership and mounts are set when
-/// a process starts (a container, a scope, a CI job) and don't change under it in practice.
+/// Cached once: cgroup membership and mounts don't change under a running process.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn own_dirs() -> &'static [CgroupDir] {
     static DIRS: std::sync::OnceLock<Vec<CgroupDir>> = std::sync::OnceLock::new();

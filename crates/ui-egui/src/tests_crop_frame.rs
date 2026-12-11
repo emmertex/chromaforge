@@ -1,6 +1,3 @@
-//! Crop & Straighten on a large photo (issue #60): the frame stays put on screen while the photo
-//! rotates and moves beneath it, and a drag doesn't re-render the uncropped photo every frame.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,7 +7,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(60);
 
-/// The demo library in the crop tool, cropped to the middle of the photo.
 fn cropped() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -31,7 +27,6 @@ fn crop(h: &Headless) -> lcc_geom::CropGeometry {
     h.app.session.catalog.photo(id).expect("the photo").develop.crop.geometry
 }
 
-/// The crop box's corners on screen (its corner handles).
 fn box_corners(h: &Headless) -> [egui::Pos2; 4] {
     [0, 1, 2, 3].map(|i| {
         let id = format!("cropHandle:{i}");
@@ -65,8 +60,6 @@ fn upright(c: &[egui::Pos2; 4]) -> bool {
     (c[0].y - c[1].y).abs() < 0.75 && (c[0].x - c[3].x).abs() < 0.75
 }
 
-/// Rotating outside the box turns the photo under it: the box stays where it is on screen and
-/// upright, the photo still covers it, and the drag draws the render it has (no new one per step).
 #[test]
 fn rotating_turns_the_photo_under_a_box_that_stays_put() {
     let mut h = cropped();
@@ -76,7 +69,7 @@ fn rotating_turns_the_photo_under_a_box_that_stays_put() {
     let at = egui::pos2(img.left() - 20.0, img.center().y);
     press(&mut h, at);
     drag_to(&mut h, at + egui::vec2(0.0, -10.0));
-    // (a drag draws a draft of the photo, once)
+
     let main = h.app.renderer.wanted(crate::render::Slot::Main);
     for dy in [20.0, 40.0, 60.0] {
         drag_to(&mut h, at + egui::vec2(0.0, -dy));
@@ -87,7 +80,7 @@ fn rotating_turns_the_photo_under_a_box_that_stays_put() {
         assert!(near(c0, c1), "the box keeps its place on screen: {c0:?} → {c1:?}");
         assert_eq!(h.app.renderer.wanted(crate::render::Slot::Main), main, "no new render of the photo while it turns");
     }
-    // dragged up on the left of the box: clockwise, and the photo turns with the pointer
+
     assert!(crop(&h).angle > 0.0, "{}", crop(&h).angle);
     release(&mut h, at + egui::vec2(0.0, -60.0));
     let id = h.app.session.active().unwrap();
@@ -96,7 +89,6 @@ fn rotating_turns_the_photo_under_a_box_that_stays_put() {
     assert!(upright(&box_corners(&h)));
 }
 
-/// The Straighten slider turns the photo too: the box keeps its place while it is dragged.
 #[test]
 fn straightening_keeps_the_box_in_place() {
     let mut h = cropped();
@@ -115,8 +107,6 @@ fn straightening_keeps_the_box_in_place() {
     h.settle(T);
 }
 
-/// Dragging inside the box moves the photo under it: the box stays put and the photo follows the
-/// pointer (the crop moves the other way over the photo).
 #[test]
 fn dragging_inside_the_box_moves_the_photo() {
     let mut h = cropped();
@@ -156,7 +146,6 @@ fn the_crop_box_sits_in_the_middle_of_the_view() {
     assert!(img.center().x > centre.x + 20.0 && img.center().y > centre.y + 20.0, "photo {img:?}, box centre {centre:?}");
 }
 
-/// Zooming in the crop tool respects the requested zoom level (PR #1699).
 #[test]
 fn crop_respects_zoom_level() {
     let mut h = cropped();
@@ -178,8 +167,6 @@ fn crop_respects_zoom_level() {
     );
 }
 
-/// Zoomed in, the crop box reaches past the canvas but is drawn only on it, never over the
-/// filmstrip or the panels (#1156).
 #[test]
 fn zoomed_crop_frame_stays_on_the_canvas() {
     let mut h = cropped();
@@ -191,7 +178,7 @@ fn zoomed_crop_frame_stays_on_the_canvas() {
     let canvas = h.app.canvas_rect.expect("the canvas");
     let corners = box_corners(&h);
     assert!(corners.iter().any(|c| !canvas.contains(*c)), "zoomed in, the box reaches past the canvas: {corners:?} {canvas:?}");
-    // the box's outline: a closed path through its corners
+
     let outline: Vec<_> = h
         .view
         .shapes

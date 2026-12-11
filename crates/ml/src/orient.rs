@@ -466,7 +466,6 @@ mod tests {
             assert_eq!((usize::from(v.turned) + usize::from(v.correction)) % 4, 0);
             assert!(v.confidence > head.min_confidence.min(0.9), "{v:?}");
         }
-        // and it goes through its file
         let back = Head::from_json(&head.to_json().unwrap()).unwrap();
         assert_eq!(back, head);
     }
@@ -504,11 +503,9 @@ mod tests {
         let mut h = head.clone();
         h.bias.pop();
         assert!(h.validate().is_err());
-        // wrong number of views, wrong length, NaN
         assert!(decide(&head, &vec![vec![0.0; 8]; 3]).is_err());
         assert!(decide(&head, &[vec![0.0; 7], vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]]).is_err());
         assert!(decide(&head, &[vec![f32::NAN; 8], vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]]).is_err());
-        // too few photos to fit, bad dimensions
         assert!(fit(&toy_examples(3, 8, 0.5), "t", 8, "t", &FitOptions::default()).is_err());
         assert!(fit(&ex, "t", 0, "t", &FitOptions::default()).is_err());
         assert!(fit(&ex, "t", 9, "t", &FitOptions::default()).is_err());

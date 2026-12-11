@@ -804,6 +804,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.detail.nr_color = 60.0;
             s.detail.nr_color_smoothness = 50.0;
         }),
+        ("noise reduction with Contrast (process V11)", |s| {
+            s.detail.nr_luminance = 70.0;
+            s.detail.nr_detail = 30.0;
+            s.detail.nr_contrast = 60.0;
+        }),
         ("crop + straighten + flip", |s| {
             s.crop.geometry.rect = Rect::new(0.1, 0.05, 0.85, 0.9);
             s.crop.geometry.angle = 7.5;
@@ -1369,6 +1374,82 @@ fn gpu_matches_cpu() {
         worst = (worst.0.max(m), worst.1.max(x));
     }
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
+}
+
+/// Float samples of the two cases with an open cross-card difference (#1938): Recolor and local Color Mixer differ in
+/// a few of a million floats by <1e-5 (below a 16-bit step). Every other case, and these two in 8 bits, must match
+/// bit for bit.
+fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeline::DeepImage>) -> bool {
+    use lcc_pipeline::DeepSamples::F32;
+    matches!(case, "masks (recolor)" | "masks (local color mixer)")
+        && matches!((a, b), (Some(a), Some(b))
+            if matches!((&a.samples, &b.samples), (F32(a), F32(b))
+                if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)))
+}
+
+/// Issue #1938: every GPU renders the same bits, so an export on the second card equals the editing card's file and
+/// the preview matches both. Each shader compiler picks its own multiply-add fusion, so kernels request unfused
+/// math (`NO_CONTRACTION`). Every case of [`gpu_matches_cpu`] is compared (8-bit and float) on each other card of
+/// the editing card's vendor (other vendors round `exp`/`pow` differently).
+#[test]
+fn every_card_renders_the_same_bits() {
+    if !gpu() {
+        return;
+    }
+    let editing = lcc_gpu::adapter_name().unwrap_or_default();
+    let cards = lcc_gpu::refresh_adapters();
+    let Some(mine) = cards.iter().find(|c| c.backend == "vulkan" && editing == format!("{} (Vulkan)", c.name)) else {
+        lcc_testkit::skip!(Gpu, "the same bits are promised on Vulkan; the editing device is {editing}");
+        return;
+    };
+    let others: Vec<_> = cards.iter().filter(|c| c.usable && c.key.vendor == mine.key.vendor && c.key != mine.key).collect();
+    if others.is_empty() {
+        lcc_testkit::skip!(Gpu, "one graphics card of this maker");
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sdr = RenderRequest::fit(720, 720);
+    let float = RenderRequest { depth: lcc_pipeline::OutputDepth::F32Hdr, ..sdr };
+    for other in others {
+        lcc_gpu::set_helper(&other.key.to_string());
+        let waited = std::time::Instant::now();
+        // (the card is picked on its own thread, so it reads "off" briefly first)
+        while lcc_gpu::helper_status() != ("ready", Some(other.name.clone())) {
+            if lcc_gpu::helper_status().0 == "failed" || waited.elapsed() > std::time::Duration::from_secs(60) {
+                lcc_testkit::skip!(Gpu, "the second card {} did not start: {:?}", other.name, lcc_gpu::helper_status());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut differ = Vec::new();
+        for (name, edit) in cases() {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            for req in [&sdr, &float] {
+                let here = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                let there = lcc_gpu::as_batch(|| {
+                    let _turn = loop {
+                        if let Some(turn) = lcc_gpu::try_batch_turn_on(true, 960 * 640, 720 * 720) {
+                            break turn;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    };
+                    let before = lcc_gpu::thread_render_counts().helper_batch;
+                    let r = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                    assert!(r.is_err() || lcc_gpu::thread_render_counts().helper_batch > before, "{name}: not on the second card");
+                    r
+                });
+                match (here, there) {
+                    (Ok(a), Ok(b)) if a.image.data == b.image.data && (a.deep == b.deep || nearly(name, &a.deep, &b.deep)) => {}
+                    (Err(a), Err(b)) if a == b => {}
+                    _ => differ.push(format!("{name} ({:?})", req.depth)),
+                }
+            }
+        }
+        lcc_gpu::set_helper("off");
+        assert!(differ.is_empty(), "{} and {} render differently: {differ:?}", mine.name, other.name);
+    }
 }
 
 /// Issue #523: a raw's clipped highlights rebuilt as the raw decode does it (fully clipped ones to the neutral of
@@ -2665,10 +2746,13 @@ fn spots_match() {
         ),
     ];
     for (name, spots) in sets {
-        let mut s = DevelopSettings::default();
-        typical(&mut s);
-        s.spots = spots;
-        check(&format!("spots: {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        // both Heal recipes: V11 blurs the surroundings in a shader, V12 reads the stroke's edge
+        for process in [lcc_develop::Process::V11, lcc_develop::Process::V12] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            typical(&mut s);
+            s.spots = spots.clone();
+            check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
     }
 }
 

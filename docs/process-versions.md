@@ -1,154 +1,57 @@
 # Process versions
 
-Every photo's develop settings record the **rendering process** they are interpreted by
-(`DevelopSettings::process`, a `ProcessVersion` in `crates/develop/src/settings.rs`). Lightroom calls
-this the process version. It lets the look of the app improve (a new default tone curve, issue #146;
-stronger Light sliders, issue #196) without changing a single photo someone has already edited.
+`DevelopSettings::process` (`ProcessVersion` in `crates/develop/src/settings.rs`) versions the rendering pipeline so pipeline improvements do not alter existing photos until explicitly updated.
 
-| Process | What it changes |
+## Versions
+
+| Process | Changes |
 |---|---|
-| **V1** | the app's rendering from before process versions existed. Frozen. |
-| **V2** | Highlights and Shadows keep fine detail (issue #632): their base layer (`local::tone_base`) is the edge-aware filter of a separable median of log luminance (radius 0.15 % of the long edge, at most 24 px, `local::BASE_DETAIL`) instead of log luminance itself, so twigs, lines and texture take their surroundings' shift and keep their contrast; region edges stay sharp. CPU (`local::prepare`) and GPU prepare branch on `local::tone_base_detail` (0 = no median under V1); the base plane is cached per process (`local::BaseKey`). Renders without Highlights or Shadows (global or local) are the same as V1's. Tone map unchanged. |
-| **V3** | Dehaze (issue #1237): the haze plane is the Gaussian of a patch minimum (`local::min_hv`, radius 0.5 % of the long edge, at most 64 px, `local::dehaze_patch_radius`) of each pixel's darkest channel instead of the Gaussian of that channel itself, so textured, haze-free regions are no longer read as haze; positive amounts ease in (`k·(0.4 + 0.6·k)`), the transmission floor is 0.3, and the veil removed never exceeds 90 % of the pixel's darkest channel (`finish::dehaze_v3_pixel`), so shadows next to bright sky no longer clip to black. Negative dehaze is V1's. The dark plane's cache key carries the patch radius (`local::dark_key`). Renders without Dehaze are the same as V2's. |
-| **V4** | Sharpening (upstream #757 / #762): an unsharp mask of log luminance against its own exact Gaussian (`local::sharpen_sigma`, σ = Radius in source pixels × output/source scale, 0.3–4 px, fading out below 0.5 px), soft-clipped by Detail (`finish::sharpen_limit`, `finish::sharpen_term`), gated by Masking on that term; local Sharpness uses the same band. Before V4 sharpening boosts the Texture band and ignores Radius and Detail (`finish::sharpen_v4` picks; GPU `SHARPEN_V4`). Renders without sharpening are the same as V3's. |
-| **V6** | AI Denoise's Amount eases in: the share of the denoised picture mixed in is `1 − (1 − a)³` of the slider fraction `a` (`settings::denoise_weight`, applied in `DevelopSettings::denoise_amount`) instead of `a` itself, so 50 leaves about 0.17 of the noise σ on a flat patch where the straight mix left 0.51 (`tests_denoise::denoise_response_v6_is_mostly_clean_at_half_and_monotone`), close to Lightroom, whose Denoise is nearly clean by 30–50. The mix stays linear in scene-linear light (`lcc_denoise_core::product::blend`). Renders without AI Denoise, or at 0 or 100, are the same as V5's. |
-| **V7** | Film grain is drawn as clumps of irregular particles (a filtered Boolean model after Newson, Delon & Galerne, IPOL 2017, resolution independent), with Size Variation, Clumping, Color and Response controls, its strength calibrated against Lightroom Classic exports of a grey chart (aggregate numbers only; [grain.md](grain.md); OneSlips). V1–V6 keep their value-noise grain, whatever the new grain fields say (`tests/it/grain_process.rs`). Renders without grain are the same as V6's. |
-| **V8** (the latest) | 8-bit output is dithered (adapted from upstream #3509): before it is truncated to 8 bits, each channel gets an offset from an 8×8 ordered (Bayer) matrix (`finish::bayer_dither_offset`, every threshold once, mean a half) instead of a plain half-level rounding, so a smooth gradient no longer breaks into flat bands: on a slow ramp the worst 8×8 tile mean is 0.03 levels from the exact tone where rounding leaves 0.43 (`tests/it/dither_process.rs`). Black, white (anything within a tenth of a level of it) and every exact 8-bit level stay exact. The pattern belongs to the whole output (its origin is the window's place in it, floored), so zoomed tiles line up, and the GPU computes the same thresholds (`bayer_dither` in `finish.wgsl`, GPU `DITHER`; `dithered_gradients_match_in_phase`). 16-bit and float output are not dithered. A raw's tone curve also rolls off into white in stops (adapted from upstream #3783), so raising Exposure keeps highlights the sensor recorded apart instead of turning them white: a camera curve past its last fitted knot (`CameraTone::apply_rolloff`, `ToneMap::camera_rolloff_hdr`), where V1–V7 close on white exponentially in linear light, and the generic raw curve from half a stop below its white point (`ToneMap::rolloff_hdr`, `GENERIC_KNEE_STOPS`), where V1–V7 clip. Both use one shoulder (`tone::rolloff_past`): same value and slope at the join, then the gap to white halving every stop (`ROLLOFF_STOPS`). On the CC0 corpus raws (long edge 1000, import defaults) the share of pixels at 8-bit white at Exposure +2 drops from 18–39 % to 7–18 % where the highlights weren't clipped in the raw (Sony A7 III, A7 IV, A6400A, Nikon Z 6II, Zf), and at +1 the A7CR's from 14–15 % to 2–3 %; at Exposure 0 the green channel moves by at most 1 level on average. JPEGs and other display-referred sources are unchanged; an HDR edit's SDR rendition rolls the V8 curve off into SDR white as it does the V7 one (`ToneMap::sdr_rolloff`). The CPU and GPU share the tone table (`base_tone`). Colour noise reduction filters the linear colour differences R−Y and B−Y jointly with the method in `docs/nr-color-joint.md` (adapted from upstream #1348): edge-aware weights from a denoised guide shared by both differences, diffusion over increasing scales and a brake for isolated colour specks; Y is kept exactly, and the noise model is measured on the whole frame, so a loupe window is filtered like the export. V1–V7 keep the blurred chromaticity and the speckle median (`local::denoise_with`); the CPU (`local::denoise_with`) and GPU (`render::denoise`) branch on `local::joint_colour_nr`. |
-| **V5** | Over-range colours keep their hue (upstream #2262): after the tone map and in the output's gamut mapping, a colour whose brightest channel is above white has that channel limited to white with the darkest kept and the middle one in its place between them (`finish::hue_clip`), instead of moving toward its luminance (bright saturated reds went pink). It fades back to the V4 mapping as its brightest channel goes over white (fully at 0.5 EV over, `HUE_FADE_EV`) or as the colour's luminance nears white (from 35 %, `HUE_FADE_FROM`), so a blown sky still goes white and exposure ramps have no step; negative channels are lifted toward luminance after the limit (`finish::lift_negatives`). GPU `HUE_CLIP`. Renders with no colour above white are the same as V4's. Tuned in place on 2026-10-30 (review fix 5): the fade keyed mainly on luminance (brightest-channel fade over 2 EV), so dark-luminance hues (blue, violet, magenta) stayed purple up to two stops over while warm hues of the same brightest channel went white; the brightest-channel key now does most of the fading, over 0.5 EV, so every hue fades alike. It changes only photos on V5: the process is kept per photo, so photos on V4 keep V4's look until someone runs Update to Current Process. |
+| **V1** | Pre-versioned rendering. Frozen. |
+| **V2** | Detail-preserving Highlights/Shadows (#632): `local::tone_base` uses edge-aware filter of separable median of log luminance (radius 0.15% long edge, max 24 px, `local::BASE_DETAIL`). CPU (`local::prepare`) and GPU branch on `local::tone_base_detail` (0 in V1); cached via `local::BaseKey`. No change without Highlights/Shadows. |
+| **V3** | Dehaze (#1237): haze plane = Gaussian of patch minimum (`local::min_hv`, radius 0.5% long edge, max 64 px, `local::dehaze_patch_radius`) of darkest channel; positive amounts ease in (`k·(0.4 + 0.6·k)`), transmission floor 0.3, veil ≤ 90% of darkest channel (`finish::dehaze_v3_pixel`). Negative dehaze unchanged. Cache key: `local::dark_key`. |
+| **V4** | Sharpening (upstream #757/#762): unsharp mask of log luminance against exact Gaussian (`local::sharpen_sigma`, σ = Radius × output/source scale, 0.3–4 px, fades below 0.5 px), soft-clipped by Detail (`finish::sharpen_limit`, `finish::sharpen_term`), gated by Masking; local Sharpness shares band. Pre-V4 boosts Texture band and ignores Radius/Detail (`finish::sharpen_v4`, GPU `SHARPEN_V4`). |
+| **V6** | AI Denoise Amount easing: mix fraction `1 − (1 − a)³` (`settings::denoise_weight`, `DevelopSettings::denoise_amount`) in linear light (`lcc_denoise_core::product::blend`); Amount 50 leaves ~0.17 noise σ (`tests_denoise::denoise_response_v6_is_mostly_clean_at_half_and_monotone`). Unchanged at 0, 100, or off. |
+| **V7** | Film grain: resolution-independent filtered Boolean model (Newson, Delon & Galerne, IPOL 2017) with Size Variation, Clumping, Color, Response ([grain.md](grain.md)). V1–V6 keep value-noise grain (`tests/it/grain_process.rs`). |
+| **V8** | 1) **8-bit Bayer dithering** (upstream #3509): 8×8 ordered dither (`finish::bayer_dither_offset`, GPU `DITHER`/`bayer_dither` in `finish.wgsl`, aligned to global output origin; `dithered_gradients_match_in_phase`); exact black/white (within 0.1 level) and exact 8-bit levels preserved; worst slow-ramp 8×8 mean error 0.03 vs 0.43 (`tests/it/dither_process.rs`). 16-bit/float undithered.<br>2) **Raw highlight rolloff** (upstream #3783): camera curve past last knot (`CameraTone::apply_rolloff`, `ToneMap::camera_rolloff_hdr`) and generic curve from −0.5 EV (`ToneMap::rolloff_hdr`, `GENERIC_KNEE_STOPS`) share `tone::rolloff_past` (C¹ join, gap to white halves per `ROLLOFF_STOPS`); SDR rendition of HDR edits rolls off via `ToneMap::sdr_rolloff`. JPEGs/display-referred unchanged. CPU/GPU share `base_tone`.<br>3) **Joint colour NR** (upstream #1348, [nr-color-joint.md](nr-color-joint.md)): filters R−Y and B−Y jointly using denoised guide weights, multi-scale diffusion, and speckle brake; Y unchanged; whole-frame noise model. V1–V7 keep blurred chromaticity + speckle median; CPU (`local::denoise_with`) and GPU (`render::denoise`) branch on `local::joint_colour_nr`. On the CC0 corpus raws (long edge 1000, import defaults) the share of pixels at 8-bit white at Exposure +2 drops from 18–39 % to 7–18 % where the raw's highlights weren't clipped (Sony A7 III, A7 IV, A6400A, Nikon Z 6II, Zf), and at +1 the A7CR's from 14–15 % to 2–3 %; Exposure 0 moves green by at most 1 level on average. |
+| **V5** | Over-range colours keep their hue (upstream #2262): after the tone map and in the output's gamut mapping, a colour whose brightest channel is above white has that channel limited to white, the darkest kept, the middle one in place between them (`finish::hue_clip`), instead of moving toward its luminance (bright saturated reds went pink). Fades back to the V4 mapping as the brightest channel goes over white (fully at 0.5 EV over, `HUE_FADE_EV`) or as luminance nears white (from 35 %, `HUE_FADE_FROM`), so a blown sky still goes white and exposure ramps have no step; negative channels are lifted toward luminance after the limit (`finish::lift_negatives`). GPU `HUE_CLIP`. Renders with no colour above white are the same as V4's. Tuned in place 2026-10-30 (review fix 5): the fade keyed mainly on luminance (brightest-channel fade over 2 EV), so dark-luminance hues (blue, violet, magenta) stayed purple up to two stops over while warm hues of the same brightest channel went white; the brightest-channel key now does most of the fading, over 0.5 EV, so every hue fades alike. Changes only photos on V5 (process is kept per photo; V4 photos keep V4's look until Update to Current Process). |
+| **V11** | Noise Reduction's Contrast works (gap 44; idea from upstream #1259): luminance NR scales each pixel's change by `local::nr_contrast_keep`: all of it up to a knee of `local::NR_CONTRAST_KNEE` (0.1 stop) ÷ Contrast, none past twice that, a smooth step between, so a change larger than noise (detail, an edge) keeps its contrast as the slider rises. At Contrast 0 the render is V10's. V1–V10 store and import the slider but no stage reads it. |
+| **V12** (the latest) | Heal (and Remove with a source) takes colour/brightness from the stroke's edge pixels (`spots::heal_patch`): target/source ratio there, outliers pulled to the edge trend, spread smoothly across the spot; thick things the stroke runs into (hair, a dress edge) are left out of the edge read. V1–V11 blur the difference over the surroundings (`surround_field`), so nearby bright/dark things bleed in. CPU and GPU ask `spots::heals_from_edge`; the linear stage's cache key carries it. |
 
-## The rule
+## Versioning Policy & In-Place Bug Fixes
 
-**A change that alters how existing settings render ships as a new process. V1 is frozen.**
+**Rule:** Any deliberate look change requires a new `ProcessVersion`. **V1 is frozen.** Bug fixes (crashes, NaNs, broken output, CPU/GPU mismatch) and decoder/camera-colour changes land in place.
 
-- A deliberate change of look (tone model, slider response, default curve, how a stage interprets a
-  value) goes into a new process. Photos stay on the process they have until someone runs Update to
-  Current Process (or Reset).
-- Bug fixes that make output correct where it was broken (a crash, NaN or black output, a decoder
-  error, CPU and GPU disagreeing) are not looks and can land in place, as before.
-- Changes to how a file is decoded or which camera colour it gets change the source, not how settings
-  are interpreted; the process doesn't reach that stage today.
+Notable in-place landings (affect all processes):
+- **HDR SDR rendition (fork #69):** Stopped clipping HDR highlights in thumbnails/SDR exports.
+- **Neutral display tone map (#1945):** Identity up to 1.0 when Contrast/Whites/Blacks = 0 (was 0.9875).
+- **Intersect-first masks (upstream #3854):** Starts from first component instead of empty mask.
+- **Edge-aware AI mask upsampling (upstream #3298):** Tightens Object/Describe masks 1–2 px at subject contrast edges.
+- **2026-12-04/05 pipeline fixes** (`process-baseline.json` not regenerated; `TOOLS` in `crates/pipeline/tests/it/fidelity.rs` stays within 0.35 tolerance):
+  - `curve.rs`: level table computed in `f64`, rounded once to `f32` (max diff 2.4e-7; 0.09% of 16-bit entries ±1).
+  - `estimate_lateral_ca_uncached`: downscales > 1024 px sources to 1024 px long edge (fixes export saturation past ~3 px corner fringe / α > 0.0008 @ 6000 px).
+  - `skin::Bucket::fine`: faces < 58 px inter-eye keep more fine detail (38% vs 34% @ 40 px); 58–82 px ramps linearly 1.98× → 1.0× to eliminate 58 px jump.
+  - `Halo::new`: Glow H/V Ratio works in renders < ~768 px long edge (300×300 @ Ratio 100: 3.2–4.8× vs ~2×).
+  - `reference_proxy` / `masked_image`: Whites/Blacks fits, Recolor alphas, and Colour/Luminance Range pickers read post-Tone Equalizer/Smooth Skin/retouch/local tone map/Source plug-in filter image.
+  - Unsourced Clone/Heal spots (e.g. sidecar/CLI): always pick source from 512 px original; NaN offsets treated as unsourced.
+- **Base curves:** `profile.base_curve` overrides `base_tone` regardless of process when non-empty (omitted from JSON when empty).
 
-**HDR edits' SDR rendition (fork #69)** landed in place rather than as a process: the rendition
-used to clip the highlights the HDR edit keeps (thumbnails and SDR exports lost them), which is
-output broken where it should be correct. It changes nothing for SDR edits (HDR off), on any process.
+## Adding a New Process
 
-**Neutral display tone map** (JPEG, PNG and other display-referred sources with Contrast, Whites and
-Blacks at 0) is the identity up to white: the SDR shoulder no longer pulls 1.0 down to 0.9875 (8-bit
-255 to 254, issue #1945). It landed in place as a bug fix, since the tone map promised identity at
-neutral settings; edited curves keep the shoulder and their V1 look.
+1. Regenerate references on `main`: `cargo xtask fidelity --regen` ([testing-sil.md](testing-sil.md#render-fidelity-reference-suite)).
+2. Add variant to `Process` (append to `Process::ALL`, set `Process::version` and `Process::LATEST`).
+3. Branch on `s.process.process()` in `lcc_pipeline::finish::base_tone` or relevant stage; include process in cache keys (`Plan::lin_key`, `local.rs`).
+4. Keep `#[serde(default = "ProcessVersion::legacy")]` on field (so missing → V1, `tests_process.rs`) while `Default` sets `LATEST`.
+5. Run `cargo xtask fidelity` and `cargo xtask fidelity --baseline` (updates `crates/pipeline/tests/fidelity/process-baseline.json` tested by `frozen_processes_keep_their_committed_baseline`). Update `docs/parity-checklist.md`.
 
-**A mask whose first component is Intersect** starts from that component, on the CPU and the GPU
-(upstream #3854). It used to start from nothing, so alone it selected nothing, with a later Add it gave
-only what was added, and with the mask's Invert it gave the whole photo. Such masks now include the
-first component, on every process. It landed in place as a bug fix: intersecting with nothing is not
-a look anyone chose.
+## Assignment & Storage
 
-**AI mask edges** (Object and Describe selections stored as a model's grid) follow the photo's edges
-when they are enlarged to the output (upstream #3298): the plain enlargement spilled 1–2 px onto the background,
-which a raised Exposure turned into a bright outline around the subject in previews and exports.
-Existing AI masks become 1–2 px tighter at a subject's edges, on every process; their inside, their
-outside and edges without contrast in the photo are unchanged. It landed in place as a bug fix: the
-outline is output that is neither in the photo nor in the edit, not a look anyone chose.
-
-**In-place landings of the pipeline fix passes (2026-12-04 and 2026-12-05).** Each of these changes how an existing edit
-renders on every process, frozen ones included, and each landed in place as a bug fix: the old output was wrong against
-the app's own other renders (preview against export, a mask against the picture it is meant to select),
-not a look anyone chose. `process-baseline.json` is not regenerated for them: its gate renders the global tools on four 256 px procedural scenes
-(`TOOLS` in `crates/pipeline/tests/it/fidelity.rs`: no masks, faces, spots, Glow or Remove CA, nothing over 1024 px) and compares
-aggregate means within a tolerance of 0.35, so only the curve-table change reaches it, by one level in 0.09 % of its 16-bit
-entries. If a later run of `frozen_processes_keep_their_committed_baseline` shows otherwise, regenerate with
-`cargo xtask fidelity --baseline` and say here what moved. The record is here so a later reader knows what changed and by how much.
-
-- **Curve table in f64** (`curve.rs`; the parametric tone curve's level table is computed in f64 and rounded once to f32,
-  where it was f32 throughout). Measured over 1.9 million entries (625 amount combinations over 3 split sets, plus 2):
-  worst difference 2.4e-7, 1 entry changes its 8-bit rounding, 1667 (0.09 %) change their 16-bit rounding by one level.
-- **Remove CA's estimate is measured at one size** (`estimate_lateral_ca_uncached` shrinks a source over 1024 px to 1024 px
-  on the long edge). Only Remove CA, only photos whose estimate used to saturate (a corner fringe past about 3 px at the
-  render's size, alpha above about 0.0008 at 6000 px): the full-size export now corrects what the preview already did;
-  below that the estimate agrees with the old one to 0.0008 and moves by sub-pixel measurement noise. A 4800 px frame with
-  alpha 0.004 measured 0.0019 before and measures the real value now.
-- **Smooth Skin's fine band on small faces** (`skin::Bucket::fine`). Faces under 58 px between the eyes keep more of the
-  finest detail (a pixel-scale bump pattern kept at 38 % where it was kept at 34 %, at 40 px; always towards the export);
-  faces of 58 to 82 px are softened a little less, the variance taken out falling from 1.98 to 1.0 times the wanted at 58 px
-  and linearly in between (this removed a jump at 58 px); faces over 82 px are unchanged.
-- **Glow's H/V Ratio in small windows** (`Halo::new`). A render under about 768 px on its long side with a Ratio away from 50
-  now has the halo's shape the slider asks for (a 300 x 300 window at Ratio 100: 3.2 to 4.8 times as wide as high, about 2 before).
-  A Ratio of 50 is unchanged, as is every render at a larger size.
-- **Whites / Blacks fits, Recolor alphas and the Colour / Luminance Range pickers read the image the masks are tested on**
-  (`reference_proxy`, `masked_image`). Only where the Tone Equalizer, Smooth Skin, the retouch or the camera's local tone map is on
-  together with a Whites / Blacks mask, a Recolor mask or a range pick: a Tone Equalizer at +2 EV moves a patch's fitted Whites
-  range by more than 1 EV, a +2 EV camera tone map by 2 EV. An edit without those is unchanged. Recolor and the Whites /
-  Blacks fit also read the photo after the Source plug-in filters now (Recolor used to read it before them).
-- **A Clone or Heal spot stored without a source** (a sidecar, the command line or an agent made it; the app stores one when
-  you click) picks its source from the 512 px render of the original in every render, where the whole picture and the
-  export used the output-size image: it can be a different candidate. A spot whose stored offset is not a number now counts
-  as having no source and gets a picked one (it used to sample the photo's top-left corner).
-
-**Base curves** (optional `profile.base_curve`, a curve file the user keeps in the `base-curves` folder) are not a process: the setting is empty by default and left out of the JSON while empty, so no existing setting renders differently, on any process. A photo that selects one replaces the base tone `base_tone` picks, whatever the process.
-
-## Adding a process
-
-Before a retune, regenerate the render-fidelity references on `main` (`cargo xtask fidelity --regen`,
-[testing-sil](testing-sil.md#render-fidelity-reference-suite)) and run `cargo xtask fidelity` on the change: the
-existing processes must stay within tolerance.
-
-The process baseline gates this in CI without local references: `frozen_processes_keep_their_committed_baseline`
-(`crates/pipeline/tests/it/fidelity.rs`) renders every tool under every process except `Process::LATEST` on the
-procedural scenes and compares the aggregates (mean L\*a\*b\* and each tool's ΔE2000 from the unedited render) with
-`crates/pipeline/tests/fidelity/process-baseline.json`. A retune of a frozen process fails it; a new process fails
-until it has an entry. Run `cargo xtask fidelity --baseline` after adding a process (or for a deliberate in-place
-bug fix, which then shows in the diff).
-
-
-1. Add a variant to `Process` (`V2`), append it to `Process::ALL` (oldest first), give it its number in
-   `Process::version` and make it `Process::LATEST`.
-2. The compiler then points at every `match` on `Process`. The base tone map is chosen in one place,
-   `lcc_pipeline::finish::base_tone` (both the CPU and the GPU renderer take it from there): give
-   V2 its own arm and leave V1's alone. A process that changes another stage branches there the same
-   way, on `s.process.process()`; if that stage is cached (`Plan::lin_key`, the planes in `local.rs`),
-   add the process to its key.
-3. Keep `settings_saved_before_process_versions_load_as_v1` (`crates/develop/src/tests_process.rs`)
-   passing: settings saved without the field must stay V1, not become the new latest. That is the
-   field's `#[serde(default = "ProcessVersion::legacy")]`; the struct-level `Default` gives new
-   settings the latest instead.
-4. Render a few procedural scenes on both processes and compare, and update `docs/parity-checklist.md`.
-
-## What gets which process
-
-| | Process |
+| Case | Process assigned |
 |---|---|
-| A newly imported, merged or Lightroom-imported photo | the latest |
-| Settings saved without the field (catalogs and their snapshots, versions and history, `lc:settings` in XMP sidecars, browser libraries: everything from before process versions), or with a damaged value | V1 |
-| Reset (`develop.reset`) | the latest |
-| Reset of a section or a slider | unchanged |
-| Update to Current Process (`develop.updateProcess`) | the latest, for photos on an older one; one undo step. The menu item follows the selection; a call with `ids` / `id` acts on those photos whatever is selected |
-| Virtual copy, duplicate | the source's |
-| Copy / paste / sync / Auto Sync / presets | unchanged (see below) |
-| `crs:` edits (XMP from other raw developers, Lightroom catalogs, imported presets) | unchanged; a new photo has the latest |
-| Restoring a version or history step | the one it had |
+| New import, merge, Lightroom import, `develop.reset` | Latest |
+| Missing/damaged field (non-`0..2³²-1` integer) in catalog/XMP/history | V1 (saved as V1) |
+| Section/slider reset, copy/paste/sync/Auto Sync/presets, `crs:` edits | Unchanged (kept per photo; `crs:ProcessVersion` ignored) |
+| Virtual copy, duplicate, restoring snapshot/version/history | Source's / stored process |
+| `develop.updateProcess {ids?}` | Moves older photos to latest (1 undo step; never downgrades) |
+| Unknown newer version number (from newer build) | Preserved on save, rendered as this build's latest |
 
-**Copy, paste, sync and presets** never carry the process: it is in no settings group, so the photos
-they change keep their own and interpret the pasted values with it. (Lightroom offers the process
-version as a separate checkbox when syncing; the app's groups are coarser and keep it out.) Partial
-settings JSON that names `process` itself (`develop.merge`, a hand-written preset) sets it.
-
-**Lightroom edits** are re-interpreted by the app's mapper (`crates/engine/src/crs.rs`), which is
-written against the current rendering. `crs:ProcessVersion` numbers Adobe's renderer, not ours, and is
-ignored; a photo imported with Lightroom edits is on the app's latest process, and an existing
-photo that receives them keeps its own.
-
-**A number this build doesn't know** (a library or sidecar written by a newer version of the app) loads, is
-kept when saved, and renders with the newest process this build has. Update to Current Process never
-moves a photo to an older process; Reset does move it to this build's latest.
-
-**A damaged value** (anything but a whole number from 0 to 2^32 - 1; `2.0` counts as 2) reads as V1,
-like a missing field, and costs nothing else: the rest of the settings load from the catalog, a
-snapshot, the op log or an `lc:settings` sidecar as usual. The damaged value isn't kept: the photo is
-saved as V1.
-
-## Storage
-
-The process is saved as `"process": <number>` in the settings JSON, except V1, which is left out.
-Settings made before process versions existed are therefore saved exactly as before, and their
-preview-cache keys (`DevelopSettings::hash64`) don't change. `develop.get` (MCP `get_develop`) always
-states the process.
+- **Storage:** `"process": <n>` in settings JSON (omitted for V1 to keep legacy `DevelopSettings::hash64` keys intact; always included in `develop.get` / MCP `get_develop`).

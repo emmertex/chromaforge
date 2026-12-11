@@ -1,61 +1,41 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/matopt.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Fitting the camera-RGB-to-XYZ matrix.
-//!
-//! The objective is perceptual: the weighted root-sum-square of CIEDE2000
-//! differences between the reference colours and the colours the candidate
-//! matrix predicts. Weighting comes from [`crate::target`] and reflects how
-//! much new information each patch carries.
-//!
-//! The search strategy is that of the original profiler, kept because it
-//! converges reliably on this objective: fit the diagonal, then one row at a
-//! time, then refine all nine entries together. It is a direct search, so no
-//! derivatives are needed and a non-smooth objective is fine.
+//! Camera-RGB-to-XYZ matrix fitting minimizing weighted RMS CIEDE2000 via Nelder-Mead simplex.
 
 use crate::color::{ciede2000, lab_to_lch, xyz_to_lab, xyz_to_uvy};
 use crate::linalg::{Mat3, Vec3};
 use crate::simplex::{self, SimplexOptions};
 use crate::target::PatchSet;
 
-/// Upper bound returned for matrices that violate a hard constraint.
 const PENALTY: f64 = 1.0e9;
 
-/// Progress callback: receives a value from 0 to 1.
+/// Progress callback in `0.0..=1.0`.
 pub type Progress<'a> = &'a mut dyn FnMut(f64);
 
-/// A subset of the target used for fitting, in the normalized camera domain.
-///
-/// Keeping the working set separate from the target lets the fit use a
-/// rescaled copy without touching the caller's data.
 #[derive(Clone, Debug)]
 struct WorkItem {
     cam: Vec3,
     xyz: Vec3,
     weight: f64,
-    /// Per-dimension LCh windows for the refinement pass.
+    /// `[L_lo, L_hi, C_lo, C_hi, H_lo, H_hi]`.
     window: Option<[f64; 6]>,
-    /// True for the patch that anchors the white point.
     is_neutral: bool,
 }
 
-/// Parameters for a matrix fit.
 #[derive(Clone, Debug)]
 pub struct MatrixFitOptions {
-    /// White point the reference colours were rebalanced to.
+    /// Reference XYZ white point.
     pub white_point: Vec3,
-    /// Minimum value allowed for every entry of a *forward* matrix. `None`
-    /// allows negative entries, which a colour matrix legitimately needs.
+    /// Per-row minimum matrix entry (`None` allows negatives).
     pub min_entry: Option<[f64; 3]>,
-    /// Use the slower brute-force search instead of the staged one.
+    /// Exhaustive shrinking-grid search instead of staged simplex.
     pub slow_search: bool,
-    /// Try to honour per-patch LCh windows after the main fit.
+    /// Post-fit refinement against per-patch `matrix_de_window`.
     pub refine_to_windows: bool,
-    /// Whether a failed refinement is an error rather than a warning.
     pub refinement_is_error: bool,
-    /// Index of the patch that anchors the neutral, if any.
     pub neutral_index: Option<usize>,
-    /// Weight multiplier applied to the neutral patch.
+    /// Weight multiplier applied to `neutral_index`.
     pub neutral_weight: f64,
 }
 
@@ -73,51 +53,32 @@ impl Default for MatrixFitOptions {
     }
 }
 
-/// The outcome of a fit.
 #[derive(Clone, Debug)]
 pub struct MatrixFit {
-    /// Camera RGB to XYZ.
+    /// Camera RGB -> XYZ.
     pub matrix: Mat3,
-    /// Weighted root-sum-square CIEDE2000 of the fit.
+    /// Weighted root-sum-square CIEDE2000.
     pub rms_de: f64,
-    /// Arithmetic mean CIEDE2000 of the fit.
+    /// Unweighted arithmetic mean CIEDE2000 over `weight > 0` patches.
     pub mean_de: f64,
-    /// Number of comparable patches used.
     pub patch_count: usize,
-    /// True when the refinement pass found a solution inside every window.
     pub refinement_satisfied: bool,
-    /// Patches whose LCh window could not be met, if any.
+    /// Patch indices outside `matrix_de_window` (±0.1 tolerance).
     pub refinement_failures: Vec<usize>,
 }
 
-/// Default minimum entry used for a forward (LUT) matrix.
-///
-/// A forward matrix drives the LUT building and must stay strictly positive so
-/// that the derived chromaticity correction stays continuous across the whole
-/// grid.
+/// Minimum entry per row for forward LUT matrices (must stay `> 0`).
 pub const FORWARD_MIN_ENTRY: [f64; 3] = [0.0002, 0.0002, 0.0002];
 
-/// Uniform per-axis scalars applied before fitting.
-///
-/// The fit works on normalized values because that keeps the optimizer's
-/// initial simplex at a sensible size. Scaling each axis by a single constant
-/// is equivalent to scaling the rows of the resulting matrix, so the fitted
-/// matrix is converted back to the caller's units before it is returned. This
-/// type is public so that anything else working on the same normalized set can
-/// convert consistently.
+/// Per-axis normalization divisors keeping simplex step sizes uniform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorkingScale {
-    /// Divisor applied to the camera signal.
     pub camera: Vec3,
-    /// Divisor applied to the reference colour.
     pub reference: Vec3,
 }
 
 impl WorkingScale {
-    /// Derive the scalars a patch set implies.
-    ///
-    /// Patches with zero weight are ignored: they are excluded from the fit, so
-    /// letting them set the working scale would compress the useful range.
+    /// Max camera/reference magnitudes across `matrix_weight > 0` patches (1.0 fallback).
     pub fn of(ps: &PatchSet) -> Self {
         let active = || ps.patches.iter().filter(|p| p.matrix_weight > 0.0);
         let camera = active().map(|p| p.cam.max()).fold(0.0f64, f64::max);
@@ -127,11 +88,7 @@ impl WorkingScale {
         Self { camera: Vec3::new(c, c, c), reference: Vec3::new(r, r, r) }
     }
 
-    /// Express this scale relative to another one.
-    ///
-    /// Used to convert a matrix fitted on a normalized working copy back to the
-    /// units of the target it was derived from: the ratio between the two
-    /// scales is exactly the row and column scaling the normalization applied.
+    /// Ratio `self / normalized` for converting normalized fits back to `self` units.
     pub fn relative_to(&self, normalized: &WorkingScale) -> Self {
         let mut out = *self;
         for axis in 0..3 {
@@ -142,11 +99,7 @@ impl WorkingScale {
         out
     }
 
-    /// Convert a matrix fitted on normalized values back to the caller's units.
-    ///
-    /// Rows map onto the reference axes and columns onto the camera axes, so
-    /// undoing the normalization multiplies each row by its reference scale and
-    /// divides each column by its camera scale.
+    /// Unscales normalized matrix: `out[r][c] = m[r][c] * reference[r] / camera[c]`.
     pub fn denormalize(&self, m: &Mat3) -> Mat3 {
         let mut out = Mat3::ZERO;
         for row in 0..3 {
@@ -166,8 +119,6 @@ fn work_items(ps: &PatchSet, opts: &MatrixFitOptions, scale: &WorkingScale) -> V
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            // A zero weight means "leave this patch out", which the optimizer
-            // honours by not accumulating any term for it.
             let mut weight = p.matrix_weight;
             if !weight.is_finite() || weight < 0.0 {
                 weight = 0.0;
@@ -191,12 +142,7 @@ fn violates_min_entry(m: &Mat3, min: &[f64; 3]) -> bool {
     false
 }
 
-/// Weighted root-sum-square CIEDE2000 of `m` over the working set.
-///
-/// The weights are normalized to sum to one, so on a uniform target this is the
-/// quadratic mean of the per-patch differences rather than their arithmetic
-/// mean. [`MatrixFit::mean_de`] reports the arithmetic mean, which is the
-/// figure reports quote.
+/// Weighted RSS CIEDE2000 (assumes normalized weights summing to 1).
 fn rms_de(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3) -> f64 {
     let mut sum = 0.0;
     for item in items {
@@ -211,7 +157,7 @@ fn rms_de(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3) -> f64 {
     sum.sqrt()
 }
 
-/// Arithmetic mean CIEDE2000 of `m` over the working set, ignoring weights.
+/// Unweighted arithmetic mean CIEDE2000 over `weight > 0` patches.
 fn mean_de(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3) -> f64 {
     let mut sum = 0.0;
     let mut count = 0usize;
@@ -225,12 +171,7 @@ fn mean_de(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3) -> f64 {
     if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-/// Objective used for the LUT (forward) matrix.
-///
-/// A forward matrix is under-determined because only the LUT above it is ever
-/// judged, so a pure colour-error objective leaves it free to wander outside
-/// the gamut. This objective adds a penalty that keeps the matrix's primary
-/// axes inside the working gamut, which makes the resulting LUT smooth.
+/// Returns `(gamut_penalty, rms_de)`; penalizes matrix primaries outside `polygon` in `u'v'`.
 fn rms_de_with_gamut(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3, polygon: &[Vec3; 3]) -> (f64, f64) {
     let gamut = {
         let mut sum = 0.0;
@@ -253,7 +194,6 @@ fn rms_de_with_gamut(items: &[WorkItem], white_point: Vec3, cam2xyz: &Mat3, poly
     (gamut, rms_de(items, white_point, cam2xyz))
 }
 
-/// Perpendicular distance from a point to the infinite line through two points.
 pub fn point_to_line_distance(x1: f64, y1: f64, x2: f64, y2: f64, px: f64, py: f64) -> f64 {
     let dx = x2 - x1;
     let dy = y2 - y1;
@@ -264,7 +204,6 @@ pub fn point_to_line_distance(x1: f64, y1: f64, x2: f64, y2: f64, px: f64, py: f
     ((dy * (px - x1) - dx * (py - y1)) / len).abs()
 }
 
-/// True when `(px, py)` lies inside the triangle `poly`.
 pub fn point_in_triangle(poly: &[Vec3; 3], px: f64, py: f64) -> bool {
     let sign = |ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64| -> f64 { (ax - cx) * (by - cy) - (bx - cx) * (ay - cy) };
     let d1 = sign(px, py, poly[0][0], poly[0][1], poly[1][0], poly[1][1]);
@@ -275,7 +214,6 @@ pub fn point_in_triangle(poly: &[Vec3; 3], px: f64, py: f64) -> bool {
     !(has_neg && has_pos)
 }
 
-/// Fitted matrix plus the raw working set, so later passes can reuse it.
 fn minimize_nine<F>(start: Mat3, objective: F, epsilon: f64, scale: f64) -> Mat3
 where
     F: Fn(&Mat3) -> f64,
@@ -309,7 +247,7 @@ where
     m
 }
 
-/// Repeatedly refine all nine entries until the objective stops improving.
+/// Up to 10 passes of 9-param simplex until improvement `< 1e-5`.
 fn refine_matrix<F>(start: Mat3, objective: F, scale: f64) -> Mat3
 where
     F: Fn(&Mat3) -> f64,
@@ -332,10 +270,7 @@ where
     best
 }
 
-/// Exhaustive local search on a shrinking grid.
-///
-/// Far slower than [`refine_matrix`] but useful when the staged search lands in
-/// a poor local minimum, for example on targets with very few patches.
+/// Shrinking-grid search over `5^9` steps per pass (starting `range = 8.0`).
 fn brute_force<F>(start: Mat3, objective: F) -> Mat3
 where
     F: Fn(&Mat3) -> f64,
@@ -387,7 +322,7 @@ where
     best
 }
 
-/// Fit a camera-RGB-to-XYZ matrix to a patch set.
+/// Fits camera-RGB-to-XYZ matrix (staged: diag -> rows -> all 9, or `slow_search`).
 pub fn fit_camera_matrix(ps: &PatchSet, opts: &MatrixFitOptions, progress: Progress<'_>) -> Result<MatrixFit, crate::target::TargetError> {
     let scale = WorkingScale::of(ps);
     let items = work_items(ps, opts, &scale);
@@ -421,7 +356,6 @@ pub fn fit_camera_matrix(ps: &PatchSet, opts: &MatrixFitOptions, progress: Progr
     if opts.slow_search {
         m = brute_force(m, objective);
     } else {
-        // Diagonal first: this captures the camera's per-channel response.
         m = minimize_subset(m, &[0, 4, 8], objective, 1.0e-7, 1.0);
         progress(0.2);
         m = minimize_subset(m, &[3, 4, 5], objective, 1.0e-7, 1.0);
@@ -434,7 +368,6 @@ pub fn fit_camera_matrix(ps: &PatchSet, opts: &MatrixFitOptions, progress: Progr
     }
     progress(0.9);
 
-    // Anchor the neutral patch as closely as a linear matrix allows.
     if opts.neutral_index.is_some()
         && let Some(neutral) = items.iter().find(|i| i.is_neutral)
     {
@@ -478,7 +411,7 @@ pub fn fit_camera_matrix(ps: &PatchSet, opts: &MatrixFitOptions, progress: Progr
     })
 }
 
-/// Signed per-dimension LCh difference: `[lightness, chroma, hue]`.
+/// Signed `[dL, dC, dH]` (prediction minus reference).
 fn signed_lch_de(reference: Vec3, predicted: Vec3, wp: Vec3) -> [f64; 3] {
     let ref_lch = lab_to_lch(xyz_to_lab(reference, wp));
     let got_lch = lab_to_lch(xyz_to_lab(predicted, wp));
@@ -495,7 +428,7 @@ fn signed_lch_de(reference: Vec3, predicted: Vec3, wp: Vec3) -> [f64; 3] {
     de
 }
 
-/// Objective for the refinement pass: sum of squared window violations.
+/// RMS violation of `matrix_de_window` (0.01 deadband), or full CIEDE2000 if unwindowed.
 fn windowed_de(items: &[WorkItem], wp: Vec3, m: &Mat3) -> f64 {
     let mut sum = 0.0;
     for item in items {
@@ -530,11 +463,7 @@ fn windowed_de(items: &[WorkItem], wp: Vec3, m: &Mat3) -> f64 {
     sum.sqrt()
 }
 
-/// Fit the forward matrix, which also has to keep the LUT gamut well formed.
-///
-/// `polygon` is the `u'v'` triangle of the working colour space. Keeping the
-/// matrix primaries inside it prevents the LUT from having to correct wildly
-/// non-physical colours near the cube corners.
+/// Fits positive-entry forward matrix keeping primaries inside `polygon` (`u'v'` triangle).
 pub fn fit_forward_matrix(
     ps: &PatchSet,
     opts: &MatrixFitOptions,
@@ -576,7 +505,6 @@ pub fn fit_forward_matrix(
     m = minimize_subset(m, &[6, 7, 8], objective, 1.0e-7, 1.0);
     progress(0.85);
 
-    // Balance the two objectives so neither dominates the refinement.
     let (g0, c0) = rms_de_with_gamut(&items, wp, &m, &polygon);
     let gamut_weight = if (g0 + c0) > 0.0 { c0 / (g0 + c0) } else { 1.0 };
     let colour_weight = if (g0 + c0) > 0.0 { g0 / (g0 + c0) } else { 1.0 };
@@ -617,12 +545,6 @@ mod tests {
     use super::*;
     use crate::target::{Patch, PatchSet};
 
-    /// Build a synthetic target whose camera response is a known fraction of
-    /// the reference colour, so an ideal camera is a diagonal matrix close to
-    /// the identity.
-    ///
-    /// A real capture has comparable camera and reference magnitudes once the
-    /// target is normalised, so the fixture is kept on that scale.
     fn synthetic(scale: f64, count: usize) -> PatchSet {
         let mut ps = PatchSet::new();
         ps.illuminant_name = "D50".into();
@@ -639,7 +561,6 @@ mod tests {
         ps
     }
 
-    /// A target whose camera signal is a known 3x3 transform of the reference.
     fn with_truth(truth: Mat3, count: usize) -> PatchSet {
         let inverse = truth.inverted().expect("invertible");
         let mut ps = PatchSet::new();
@@ -659,8 +580,6 @@ mod tests {
 
     #[test]
     fn recovers_a_near_identity_matrix() {
-        // A camera whose signal has the same magnitude as the reference needs
-        // a matrix close to the identity.
         let ps = synthetic(1.0, 30);
         let fit = fit_camera_matrix(&ps, &MatrixFitOptions::default(), &mut |_| {}).unwrap();
         let expected = Mat3::IDENTITY;
@@ -673,8 +592,6 @@ mod tests {
         let truth = Mat3::from_rows([1.70, 0.45, 0.15], [0.60, 1.65, 0.30], [0.15, 0.36, 2.10]);
         let ps = with_truth(truth, 40);
         let fit = fit_camera_matrix(&ps, &MatrixFitOptions::default(), &mut |_| {}).unwrap();
-        // Colour matrices are identified by behaviour, not by entries, so
-        // compare the colours they predict.
         for p in &ps.patches {
             let a = truth * p.cam;
             let b = fit.matrix * p.cam;
@@ -704,8 +621,6 @@ mod tests {
     #[test]
     fn zero_weight_patches_are_ignored() {
         let mut ps = synthetic(1.0, 40);
-        // Poison one patch: its reference colour is nonsense, but with zero
-        // weight it must not influence the fit.
         ps.patches[3].xyz = Vec3::new(9.0, 9.0, 9.0);
         ps.patches[3].matrix_weight = 0.0;
         let fit = fit_camera_matrix(&ps, &MatrixFitOptions::default(), &mut |_| {}).unwrap();
@@ -734,14 +649,12 @@ mod tests {
     fn forward_fit_stays_inside_the_primaries_polygon() {
         let truth = Mat3::from_rows([1.65, 0.40, 0.15], [0.55, 1.70, 0.30], [0.15, 0.35, 2.05]);
         let ps = with_truth(truth, 30);
-        // A generous triangle around the expected primaries.
         let polygon = [Vec3::new(0.1, 0.1, 0.0), Vec3::new(0.6, 0.3, 0.0), Vec3::new(0.15, 0.6, 0.0)];
         let opts = MatrixFitOptions::default();
         let fit = fit_forward_matrix(&ps, &opts, polygon, &mut |_| {}).unwrap();
         assert!(fit.matrix.is_finite());
         assert!(fit.rms_de.is_finite());
         assert!(fit.rms_de < 5.0, "{}", fit.rms_de);
-        // Every entry respects the forward matrix minimum.
         for row in 0..3 {
             for col in 0..3 {
                 assert!(fit.matrix[row][col] >= FORWARD_MIN_ENTRY[row] - 1.0e-9, "{:?}", fit.matrix);
@@ -755,13 +668,10 @@ mod tests {
         let base = crate::color::lab_to_xyz(Vec3::new(50.0, 0.0, 0.0), wp);
         let lighter = crate::color::lab_to_xyz(Vec3::new(60.0, 0.0, 0.0), wp);
         let darker = crate::color::lab_to_xyz(Vec3::new(40.0, 0.0, 0.0), wp);
-        // The components are reported as prediction minus reference, so a
-        // lighter prediction gives a positive lightness component.
         let up = signed_lch_de(base, lighter, wp);
         let down = signed_lch_de(base, darker, wp);
         assert!(up[0] > 0.0, "lighter prediction: {up:?}");
         assert!(down[0] < 0.0, "darker prediction: {down:?}");
-        // Lightness is isolated by the weighting, so nothing else moves.
         assert!(up[1].abs() < 1.0e-3, "{up:?}");
         assert!(up[2].abs() < 1.0e-3, "{up:?}");
     }
@@ -782,8 +692,6 @@ mod tests {
     #[test]
     fn warning_free_min_entry_allows_negative_entries() {
         let mut ps = synthetic(1.0, 20);
-        // Give one channel a negative response, which a colour matrix may
-        // legitimately need.
         for p in &mut ps.patches {
             p.cam[2] = -p.cam[2] * 0.2 + p.cam[1] * 0.1;
         }

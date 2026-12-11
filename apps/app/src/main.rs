@@ -166,6 +166,14 @@ impl eframe::App for App {
             stopped_while_running(&window_gpu::lost_text(which), log_file.as_deref());
             std::process::exit(1);
         }
+        // window device ran out of memory/was lost and replaced: what the app put on the old one (GPU-direct renders) is
+        // redrawn from its next render
+        if let Some(gone) = window_gpu::take_device_replaced() {
+            if gone > 0 {
+                self.0.renderer.forget_all();
+            }
+            self.0.toast(ctx, lcc_ui_egui::i18n::tr("The window started a fresh graphics device and carries on."));
+        }
         #[cfg(target_os = "macos")]
         if let Some(m) = self.3.as_mut()
             && m.update(&mut self.0, ctx)
@@ -212,6 +220,8 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
+        // and with the catalog (every quit comes here: menu, system, closed window)
+        lcc_ui_egui::window_config::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }
@@ -453,6 +463,8 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     if recovered {
         fields.remove("docking");
     }
+    // window records hold the screen mode and the Secondary's state (`window_config`)
+    lcc_ui_egui::window_config::ui_json_from_file(fields);
     let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
     Ok((ui, recovered))
 }
@@ -544,6 +556,20 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `ui.json` contents for `ui`: window records hold the screen mode and Secondary state; Full Screen Preview is left
+/// out (`window_config::ui_json_to_file`).
+fn ui_file_bytes(ui: &UiState) -> Result<Vec<u8>, String> {
+    // Issue #44: a layout that doesn't validate is left out instead of failing the save, so the other settings (panel
+    // folds, sections, library) are still kept.
+    let mut v = match &ui.docking {
+        Some(workspace) if lcc_ui_egui::docking::validate(workspace).is_err() => serde_json::to_value(UiState { docking: None, ..ui.clone() }),
+        _ => serde_json::to_value(ui),
+    }
+    .map_err(|e| e.to_string())?;
+    lcc_ui_egui::window_config::ui_json_to_file(&mut v);
+    serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())
+}
+
 /// Saves `ui.json` (app settings, incl. the library to open at launch): as soon as the library
 /// changes, every few seconds when anything else changed, and at exit.
 ///
@@ -570,7 +596,22 @@ struct PrefsWriter {
     /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
     /// `None` once done, and in tests.
     start: Option<lcc_ui_egui::window_place::StartPlace>,
+    /// Until when (watch clock) the window is not looked at: just sent to another catalog's place; a pre-move frame
+    /// must not be saved with that catalog.
+    hold_until: Option<f64>,
+    /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full screen, where a sent frame
+    /// is lost and leaving restores the earlier one.
+    move_to: Option<lcc_ui_egui::window_place::WindowPlace>,
+    /// Window opens in a full screen mode: built as a window, put into full screen once shown at its frame and in
+    /// front (any sooner, macOS takes the screen's frame as the one to return to, and leaving keeps covering it).
+    full_screen_at_start: bool,
 }
+
+/// Time the window shows at its frame before going full screen at launch.
+const FULL_SCREEN_AFTER_SECONDS: f64 = 0.5;
+
+/// Time a window sent to another catalog's place gets to arrive.
+const MOVE_SETTLE_SECONDS: f64 = 1.0;
 
 impl PrefsWriter {
     fn save(&mut self, app: &LccApp) -> Result<(), String> {
@@ -586,13 +627,7 @@ impl PrefsWriter {
         let Some(path) = self.path.clone() else { return Ok(()) };
         // Issue #44: a layout that doesn't validate is left out of the file instead of failing
         // the save, so the rest of the settings (panel folds, sections, library) are still kept.
-        let bytes = match &ui.docking {
-            Some(workspace) if lcc_ui_egui::docking::validate(workspace).is_err() => {
-                serde_json::to_vec_pretty(&UiState { docking: None, ..ui.clone() })
-            }
-            _ => serde_json::to_vec_pretty(ui),
-        }
-        .map_err(|e| e.to_string())?;
+        let bytes = ui_file_bytes(ui)?;
         if bytes == self.written {
             return Ok(());
         }
@@ -623,8 +658,46 @@ impl PrefsWriter {
         // the settings hold is checked first: a script may have set it (`ui.set`)
         let remembered = app.ui.window.and_then(lcc_ui_egui::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        // another catalog opened with windows of its own: the window goes where it had them
+        if let Some(place) = app.catalog_windows.take_pending().and_then(|applied| applied.primary) {
+            self.move_to = Some(place);
+        }
+        // a window in full screen (or entering/leaving) is moved once a window again: leaving is an event, so no frame
+        // need be asked for meanwhile
+        if !seen.full_screen
+            && !app.window_is_fullscreen
+            && let Some(place) = self.move_to.take()
+        {
+            for command in lcc_ui_egui::window_place::moved_to(place, seen.zoomed, zoom) {
+                ctx.send_viewport_cmd(command);
+            }
+            // its frame is not the new catalog's: what it was seen at starts over
+            self.window = lcc_ui_egui::window_place::WindowWatch::default();
+            self.hold_until = Some(at + MOVE_SETTLE_SECONDS);
+        }
         // (while the window is being placed it is not remembered: it may not be as it will be)
-        let placing = self.start.is_some();
+        let held = self.hold_until.is_some_and(|until| at < until);
+        if !held {
+            self.hold_until = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let placing = self.start.is_some() || held || self.move_to.is_some();
+        if self.full_screen_at_start && !placing {
+            // only with the app in front: macOS leaves a background app's window as is (the Secondary Display opens
+            // over the Primary and may have focus)
+            let focused = ctx.input(|i| i.viewport().focused) == Some(true) || lcc_ui_egui::panels::second::focused(app);
+            if at >= FULL_SCREEN_AFTER_SECONDS && focused {
+                self.full_screen_at_start = false;
+                if app.ui.screen_mode.window_fullscreen() && !app.window_is_fullscreen {
+                    app.ui.window_fullscreen = Some(true);
+                }
+            } else if !focused {
+                // coming to the front is an event: it draws a frame by itself
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(FULL_SCREEN_AFTER_SECONDS - at));
+            }
+        }
         if let Some(start) = &mut self.start {
             for command in start.step(&seen, at, zoom) {
                 ctx.send_viewport_cmd(command);
@@ -1686,11 +1759,16 @@ fn run() -> eframe::Result {
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
+    window_gpu::recover_window_device(&mut wgpu_options);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
     // the window came up: a failure after this is the app stopping, not a start that failed
     let came_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let came_up_app = came_up.clone();
+    // the opening catalog has windows of its own (maybe not the last used): they open like that
+    if !in_memory && let (Some(ui), Some(dir)) = (prefs.as_mut(), library_dir.as_deref()) {
+        lcc_ui_egui::window_config::apply_at_launch(ui, dir);
+    }
     // how the window was when the app was last used (checked: the settings file is a file)
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lcc_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
@@ -1819,13 +1897,16 @@ fn run() -> eframe::Result {
                 if problem.is_none() && files.is_empty() && upgrade.is_none() && open_dir.is_none() {
                     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
+                // the catalog's windows are saved with it from now on (this host has real ones)
+                lcc_ui_egui::window_config::CatalogWindows::watch(&mut app);
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
-                    written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
+                    written: ui_file_bytes(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
                     start: Some(lcc_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))),
+                    full_screen_at_start: app.ui.screen_mode.window_fullscreen(),
                     ..Default::default()
                 };
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
@@ -2663,7 +2744,8 @@ mod tests {
         app.ui.settings.library_path = "/pictures/library".into();
         let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
         writer.save(&app).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"window\""), "nothing to remember yet");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["window"].get("size").is_none(), "no frame to remember yet (only the screen mode): {saved}");
         let window = WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None };
         app.ui.window = Some(window);
         writer.save(&app).unwrap();

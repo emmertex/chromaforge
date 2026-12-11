@@ -143,13 +143,22 @@ pub(crate) enum SkinPurpose {
     Blemishes(lcc_pipeline::blemish::Options),
 }
 
+/// Time one frame's poll spends handing queued analyses to the pool (each renders its photo's input first): a preset or
+/// slider over hundreds of photos asks for all at once, and the UI thread must not carry that.
+pub(crate) const PUMP_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// `result` of a request that never ran: a newer request for the same photo replaced it, or the queue was stopped
+/// ([`crate::analysis_pool`]). Only frees the photo to be asked again: nothing stored, nothing said.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+pub(crate) const SKIPPED: &str = "skipped";
+
 /// A finished background request.
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 pub(crate) struct SkinDone {
-    key: SkinKey,
-    look: u64,
-    purpose: SkinPurpose,
-    result: Result<SkinFound, String>,
+    pub(crate) key: SkinKey,
+    pub(crate) look: u64,
+    pub(crate) purpose: SkinPurpose,
+    pub(crate) result: Result<SkinFound, String>,
 }
 
 /// A test's stand-in for the models: given the 8-bit RGB picture they would be (`w × h`) and the area and person asked
@@ -162,13 +171,15 @@ pub(crate) type SkinStub = fn(&[u8], usize, usize, SkinArea, u32) -> SkinFound;
 #[derive(Default)]
 pub(crate) struct SkinJobs {
     pub pending: Vec<SkinKey>,
+    /// Asked for, not yet handed to the pool: [`Session::skin_pump`] does that a few per frame.
+    pub queued: std::collections::VecDeque<(SkinKey, SkinPurpose)>,
     pub failed: Vec<SkinKey>,
     /// Stands in for the models (tests).
     #[cfg(test)]
     pub(crate) stub: Option<SkinStub>,
     cache: Vec<(SkinKey, u64, SkinFound)>,
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
-    results: Option<(std::sync::mpsc::Sender<SkinDone>, std::sync::mpsc::Receiver<SkinDone>)>,
+    pub(crate) results: Option<(std::sync::mpsc::Sender<SkinDone>, std::sync::mpsc::Receiver<SkinDone>)>,
 }
 
 /// Smooth Skin's analysis of `found`: its skin (an empty one when none was found, so nothing is
@@ -383,12 +394,32 @@ impl Session {
         super::Segmenter::AVAILABLE && self.segmenter.open_model_dir("face").is_some()
     }
 
-    /// Queue skin request `key` for `purpose` on a background thread (one activity row);
-    /// [`Session::skin_poll`] applies it.
-    pub(crate) fn segment_skin_later(&mut self, key: SkinKey, purpose: SkinPurpose) -> crate::Result<()> {
-        let (people, face) = self.skin_models()?;
-        let (job, look) = self.skin_render(key.photo).map_err(crate::EngineError::Other)?;
+    /// The models (or a test's stand-in) as a function of the 8-bit RGB picture `w × h` for `key`'s area and person.
+    #[allow(clippy::type_complexity)]
+    fn skin_analyser(&self, key: SkinKey) -> crate::Result<Box<dyn FnOnce(&[u8], usize, usize) -> Result<SkinFound, String> + Send>> {
+        #[cfg(test)]
+        if let Some(stub) = self.segmenter.skin.stub {
+            return Ok(Box::new(move |rgb, w, h| Ok(stub(rgb, w, h, key.area, key.person))));
+        }
         #[cfg(feature = "sam")]
+        {
+            let (people, face) = self.skin_models()?;
+            Ok(Box::new(move |rgb, w, h| analyse(rgb, w, h, key.area, key.person, &people, &face)))
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = key;
+            Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        }
+    }
+
+    /// Queue skin request `key` for `purpose` on the skin queue ([`crate::analysis_pool`]: a few at a time, one
+    /// activity row counts them, the on-screen photo first); [`Session::skin_poll`] applies it. (An import bringing
+    /// Smooth Skin to hundreds of photos used to start a thread and row each, all at once.)
+    pub(crate) fn segment_skin_later(&mut self, key: SkinKey, purpose: SkinPurpose) -> crate::Result<()> {
+        let analyse_with = self.skin_analyser(key)?;
+        let (job, look) = self.skin_render(key.photo).map_err(crate::EngineError::Other)?;
+        #[cfg(any(feature = "sam", test))]
         {
             let results = self.segmenter.skin.results.get_or_insert_with(std::sync::mpsc::channel);
             let tx = results.0.clone();
@@ -400,22 +431,42 @@ impl Session {
                 SkinPurpose::Smooth => "Finding skin",
                 SkinPurpose::Blemishes(_) => "Finding blemishes",
             };
-            let task = self.activity.start("retouch", label, crate::activity::Cancel::Drop("writes nothing: the UI thread applies what it finds"));
-            let spawned = std::thread::Builder::new().name("skin".into()).spawn(move || {
-                let _task = task;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let img = job.run().rendered?.image;
-                    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-                    analyse(&rgb, img.width, img.height, key.area, key.person, &people, &face)
-                }))
-                .unwrap_or_else(|_| Err("the AI model failed unexpectedly".into()));
-                let _ = tx.send(SkinDone { key, look, purpose, result });
-            });
-            spawned.map(|_| ()).map_err(|e| crate::EngineError::Other(format!("could not start finding the skin: {e}")))
+            let urgent = self.active() == Some(key.photo);
+            let ask = crate::analysis_pool::Ask { kind: "retouch", label, key: Some(key.photo.0), urgent };
+            let skipped_tx = tx.clone();
+            self.segmenter
+                .pools
+                .submit(
+                    &self.activity,
+                    ask,
+                    move |stop| {
+                        // (stopped while queued or rendering: nothing is worth the model's time)
+                        let result = if stop.is_set() {
+                            Err(SKIPPED.to_string())
+                        } else {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::analysis_pool::capped(|| {
+                                    let img = job.run().rendered?.image;
+                                    if stop.is_set() {
+                                        return Err(SKIPPED.to_string());
+                                    }
+                                    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                                    analyse_with(&rgb, img.width, img.height)
+                                })
+                            }))
+                            .unwrap_or_else(|_| Err("the AI model failed unexpectedly".into()))
+                        };
+                        let _ = tx.send(SkinDone { key, look, purpose, result });
+                    },
+                    move || {
+                        let _ = skipped_tx.send(SkinDone { key, look, purpose, result: Err(SKIPPED.to_string()) });
+                    },
+                )
+                .map_err(|e| crate::EngineError::Other(format!("could not start finding the skin: {e}")))
         }
-        #[cfg(not(feature = "sam"))]
+        #[cfg(not(any(feature = "sam", test)))]
         {
-            let _ = (key, purpose, people, face, job, look);
+            let _ = (key, purpose, analyse_with, job, look);
             Err(crate::EngineError::Other("AI masks are not available in this build".into()))
         }
     }
@@ -462,8 +513,11 @@ impl Session {
             return Err(crate::EngineError::Other("Smooth Skin couldn't find the skin on this photo before; use Find Skin to try again".into()));
         }
         if self.segmenter.background {
-            match self.segment_skin_later(key, SkinPurpose::Smooth) {
-                Ok(()) => {
+            // models are looked up now (a missing one is the command's reply); render and queueing wait for the next
+            // polls ([`Session::skin_pump`]), so a change over hundreds of photos costs the UI thread nothing per photo
+            match self.skin_analyser(key) {
+                Ok(_) => {
+                    self.segmenter.skin.queued.push_back((key, SkinPurpose::Smooth));
                     self.segmenter.skin.pending.push(key);
                     Ok(true)
                 }
@@ -527,9 +581,37 @@ impl Session {
         self.segmenter.skin.pending.iter().any(|k| k.photo == id)
     }
 
+    /// Hand queued skin requests to the pool for up to [`PUMP_BUDGET`] (on-screen photo first). `web_time`: runs every
+    /// frame on the web too, where `std::time::Instant::now` panics.
+    pub(crate) fn skin_pump(&mut self, polled: &mut super::Polled) {
+        let t0 = web_time::Instant::now();
+        let on_screen = self.active();
+        if let Some(i) = self.segmenter.skin.queued.iter().position(|(k, _)| Some(k.photo) == on_screen)
+            && let Some(first) = self.segmenter.skin.queued.remove(i)
+        {
+            self.segmenter.skin.queued.push_front(first);
+        }
+        while let Some((key, purpose)) = self.segmenter.skin.queued.pop_front() {
+            if let Err(e) = self.segment_skin_later(key, purpose) {
+                self.segmenter.skin.pending.retain(|k| *k != key);
+                if !matches!(e, crate::EngineError::ModelMissing { .. }) {
+                    self.segmenter.skin.failed.push(key);
+                    let m = format!("Smooth Skin: {e}");
+                    if !polled.messages.contains(&m) {
+                        polled.messages.push(m);
+                    }
+                }
+            }
+            if t0.elapsed() >= PUMP_BUDGET {
+                break;
+            }
+        }
+    }
+
     /// Apply the background skin requests that finished (called by [`Session::segment_poll`]).
     pub(crate) fn skin_poll(&mut self, polled: &mut super::Polled) {
         self.retouch_poll(polled);
+        self.skin_pump(polled);
         #[cfg(feature = "sam")]
         {
             let done: Vec<SkinDone> = match &self.segmenter.skin.results {
@@ -549,6 +631,10 @@ impl Session {
         let SkinDone { key, look, purpose, result } = d;
         if purpose == SkinPurpose::Smooth {
             self.segmenter.skin.pending.retain(|k| *k != key);
+        }
+        // never ran (replaced by a newer request, or stopped): photo can be asked again; nothing to store or say
+        if result.as_ref().is_err_and(|e| e == SKIPPED) {
+            return;
         }
         let found = match result {
             Ok(f) => f,

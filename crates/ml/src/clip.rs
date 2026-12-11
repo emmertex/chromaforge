@@ -804,7 +804,7 @@ impl Clip {
         let embed_dim = 4usize;
         let patch = 8usize;
         let input_px = 16usize;
-        let num_pos = 1 + (input_px / patch) * (input_px / patch); // 5
+        let num_pos = 1 + (input_px / patch) * (input_px / patch);
         let vocab_size = 16usize;
         let ctx_len = 8usize;
 
@@ -1094,14 +1094,12 @@ mod tests {
         assert!(sunset_red > sunset_blue + 0.5, "expected sunset to match red ({sunset_red}) > blue ({sunset_blue})");
         assert!(ocean_blue > ocean_red + 0.5, "expected ocean to match blue ({ocean_blue}) > red ({ocean_red})");
 
-        // Lazy loading defers tower weight reads to the worker thread and produces identical embeddings
         let lazy_clip = Arc::new(Clip::load_lazy(&dir).unwrap());
         let lazy_sunset = Arc::clone(&lazy_clip);
         q_text.submit(Job::new("lazy-sunset", move |ctx| lazy_sunset.encode_text("sunset", ctx)).priority(Priority::Interactive)).unwrap();
         let lazy_sunset_emb = wait_result(&q_text, "lazy-sunset");
         assert!((cosine(&sunset_emb, &lazy_sunset_emb) - 1.0).abs() < 1e-5);
 
-        // Verify tamper detection on weights file
         let weights_path = dir.join("model.safetensors");
         let mut bytes = std::fs::read(&weights_path).unwrap();
         let last = bytes.len() - 1;

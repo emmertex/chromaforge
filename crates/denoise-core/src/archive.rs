@@ -1,13 +1,3 @@
-//! Taking one file out of a `.zip` (a `.dtmodel` is one), the little of the format a model download needs: stored and
-//! deflated entries, found by name, checked against their CRC-32 and a size limit, written next to where they are
-//! going and moved into place. It is a stranger's file, so every length and offset in it is checked, a name is only
-//! ever compared (never used as a path), and zip64, encrypted and multi-disk archives are refused, as is an archive
-//! whose end-of-central-directory record is not the last thing in it or that lists a name twice.
-//!
-//! The entry is inflated a buffer at a time straight into the temporary file ([`crate::staging`]), so memory does not
-//! grow with the model; the only size limit is the caller's `max_bytes` (a manifest's largest model is
-//! [`crate::manifest::MAX_MODEL_BYTES`]), applied to the entry's stored and extracted sizes alike.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 

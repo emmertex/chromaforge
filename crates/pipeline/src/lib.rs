@@ -1,25 +1,6 @@
-//! The develop pipeline (CPU reference implementation).
-//!
-//! Input: a scene-referred, linear Rec.2020 source image (already EXIF-oriented) at any resolution
-//! (full size or a proxy), plus [`DevelopSettings`]. Output: a display-encoded sRGB image at the
-//! requested size, and its histogram.
-//!
-//! Stage order (see `docs/pipeline.md`):
-//! 1. geometry — user orientation, lens corrections (distortion, CA, vignetting), perspective, crop +
-//!    straighten, flips; one resample at output resolution; then defringe
-//! 2. scene-linear — white balance, spot removal, noise reduction, Smooth Skin ([`skin`]), then
-//!    the Tone Equalizer ([`tone_eq`]), exposure, dehaze, local tone (highlights/shadows), texture, clarity, local adjustments (masks)
-//! 3. tone map — contrast / whites / blacks filmic curve on luminance, highlight desaturation
-//! 4. colour — vibrance, saturation, colour mixer, colour grading, B&W (OkLCh)
-//! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
-//!
-//! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
-//! 60 MP export look alike.
-//!
-//! Exposure is a gain, so the spatial stages run on the un-exposed image and the per-pixel stage
-//! applies it (filters on log luminance are shift-equivariant: identical result). With
-//! [`render_cached`] each stage's output is reused while its inputs are unchanged ([`StageCache`]):
-//! dragging a tone, colour or exposure slider re-runs only the per-pixel stage.
+//! CPU develop pipeline: linear Rec.2020 (EXIF-oriented) + [`DevelopSettings`] -> display sRGB + histogram.
+//! Stages: 1. geometry (lens, perspective, crop, resample, defringe) -> 2. scene-linear (WB, spots, NR, skin, tone_eq, exposure, dehaze, local tone, texture, clarity, masks) -> 3. tone map -> 4. colour (OkLCh) -> 5. display (gamut map, encode, tone curves, vignette, grain).
+//! Spatial params are relative to long edge. Exposure gain is applied per-pixel after spatial stages (shift-equivariant in log luminance) so [`render_cached`] reuses [`StageCache`] on tone/colour/exposure edits.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -85,105 +66,100 @@ use lcc_raster::{Coverage, Histogram, Plane, Rgb32f, Rgba8, par_rows};
 
 pub use tone::ToneMap;
 
-/// A raw source's own colour model, for white balance: like Lightroom, a white balance
-/// re-evaluates the camera's colour matrices at the chosen white (camera-space white balance, DNG
-/// spec ch. 6) instead of adapting the as-shot rendering ([`local::wb_matrix_for`]).
+/// Camera-space WB model (DNG spec ch. 6); re-evaluates camera matrices at the chosen white ([`local::wb_matrix_for`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraColor {
-    /// The file's colour tags (its profile look left out: it is applied at load).
+    /// File colour tags (profile look excluded; applied at load).
     pub tags: lcc_raw::ColorData,
-    /// The white the source pixels were developed for.
     pub developed_for: lcc_color::Xy,
 }
 
-/// Which photo a source shows ([`SourceInfo::identity`]), whatever size it was decoded at.
+/// Photo identity across decode sizes ([`SourceInfo::identity`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceIdentity {
-    /// The original's file and content.
     pub key: u64,
-    /// The original's size (px, either orientation; `[0, 0]` unknown): the shape every decode of
-    /// it describes its framing on, so decodes whose sizes round differently (a 683- and a
-    /// 684-px-wide preview of one photo) share the photo's analyses.
+    /// Original size (px, either orientation; `[0, 0]` unknown) for sharing analyses across rounded preview sizes.
     pub size: [usize; 2],
+}
+
+/// Reads the picture a photo's per-photo analyses are made from ([`SourceInfo::analysis`]); `None` when unreadable.
+/// Compared by identity (so [`SourceInfo`] stays `PartialEq`).
+#[derive(Clone)]
+pub struct AnalysisSource(pub Arc<dyn Fn() -> Option<Arc<Rgb32f>> + Send + Sync>);
+
+impl AnalysisSource {
+    /// The picture, read now.
+    pub fn read(&self) -> Option<Arc<Rgb32f>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for AnalysisSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnalysisSource")
+    }
+}
+
+impl PartialEq for AnalysisSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// Facts about the source the settings are interpreted against.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceInfo {
-    /// Lens corrections embedded in the file (DNG opcodes), relative to the EXIF-oriented source.
+    /// Embedded DNG opcodes relative to EXIF-oriented source.
     pub lens: Option<lcc_develop::EmbeddedLens>,
-    /// `lens` is the file's own correction (a DNG's opcodes, a converted camera correction), not a database profile
-    /// matched by the lens name: the decode read it from the file, so the catalog's copy can be brought up to date.
+    /// True if `lens` came from the file rather than a database profile.
     pub lens_from_file: bool,
-    /// Raw sources use absolute Kelvin white balance; rendered sources use a relative scale around
-    /// their as-shot white.
+    /// Raw uses absolute Kelvin WB; rendered uses relative scale around as-shot white.
     pub raw: bool,
     pub as_shot_temp: f64,
     pub as_shot_tint: f64,
-    /// No measured camera illuminant: WB adjustments are relative to the camera's rendered look.
+    /// No measured illuminant: WB is relative to rendered look.
     pub relative_wb: bool,
-    /// The Kelvin scale comes from matrices measured for the camera model, not from the file: before those were
-    /// used for white balance, this source was edited on the relative scale (6500 K / 0 = as shot), so settings
-    /// without a [`lcc_develop::WbScale`] are read that way ([`local::legacy_to_kelvin`]).
+    /// True if edited on relative scale before measured matrices were used ([`local::legacy_to_kelvin`]).
     pub legacy_relative_wb: bool,
-    /// The camera's colour model (raw files with a colour matrix); `None`: white balance adapts
-    /// the developed pixels (Bradford, linear Rec.2020).
+    /// `None` adapts developed pixels via Bradford in linear Rec.2020.
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
-    /// Raw sources: what a white-balanced neutral pixel at the sensor's white reads as scene-linear luminance after
-    /// the colour model (matrix, fitted look gain, baseline exposure): 1.0 when the model keeps white at 1. A base curve
-    /// divides the scene value by it, so the curve sees sensor white as 1.0 whatever gain the colour model carries
-    /// (`tone::ToneMap::film`). `None`: not known (a smart preview, which keeps the pixels but not the colour model; the engine works it out from the original when a base curve needs it), read as 1.
+    /// Scene-linear luminance of sensor white after colour model; base curves divide by it (`tone::ToneMap::film`). `None` -> 1.0.
     pub white_scale: Option<f32>,
-    /// Raw sources: the green row of the inverse of the colour model's development (look gain, matrix, white-balance
-    /// multipliers): the raw green a developed pixel stands for is `probe · pixel`. A base curve reads it to anchor its
-    /// input on the sensor's green, so a neutral meets the curve at the same input at any white balance ([`local::film_white_scale`]). `None`: not
-    /// known (as `white_scale`), the as-shot `white_scale` is used.
+    /// Green row of inverse colour model (`probe · pixel` = raw green); anchors base curve input across WB ([`local::film_white_scale`]).
     pub green_probe: Option<[f32; 3]>,
-    /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
+    /// DNG semantic segmentation mattes for AI masks.
     pub mattes: Option<Arc<masks::Mattes>>,
-    /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
-    /// photo's Profile option asks for it ([`local_tone`]).
+    /// DNG `ProfileGainTableMap` ([`local_tone`]).
     pub local_tone: Option<Arc<local_tone::LocalTone>>,
-    /// Where pixel-filter plug-ins come from; `None`: the process default
-    /// ([`plugin_filters::set_default_host`]).
+    /// `None` uses process default ([`plugin_filters::set_default_host`]).
     pub filters: Option<plugin_filters::FilterHostRef>,
-    /// Long edge (px) of the original photo, when the source handed to the renderer is a smaller
-    /// copy of it (the app's thumbnail and preview levels); `None`: the source is the original.
-    /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), and
-    /// pixel-scale plug-in filters run at that scale ([`source_stage`]), so a preview looks like
-    /// the full-size render scaled down (issue #960).
+    /// Original long edge (px) when source is a smaller preview; scales NR ([`Plan::detail_scale`]) and pixel-scale plug-ins ([`source_stage`]).
     pub native_long: Option<usize>,
-    /// The raw has no colour matrices of its own, but its camera model has matrices from measured
-    /// spectral sensitivities, so the photo's Profile option can start from them instead of the
-    /// look fitted to its JPEG (`lcc_develop::CameraColour`).
+    /// True if raw lacks file matrices but has measured spectral matrices (`lcc_develop::CameraColour`).
     pub colorimetric: bool,
-    /// A DNG whose "camera" is a linear RGB space (Photo Merge, Render to DNG; `lcc_raw::color::is_rendered_rgb`):
-    /// no camera profile applies to it.
+    /// DNG in linear RGB space (Photo Merge / Render to DNG); no camera profile applies.
     pub rendered_rgb: bool,
-    /// The source's straight alpha (0..1), EXIF-oriented and the size of the source buffer, when it
-    /// has transparency. The pixels handed to the renderer are flattened onto white in linear light
-    /// (`lcc_codecs::to_working`, issue #1212); an export that keeps transparency recovers
-    /// their colour (`lcc_codecs::unflatten`) and carries this plane through the geometry
-    /// beside the render ([`render_alpha`], issue #2976).
+    /// Straight alpha (0..1), EXIF-oriented; pixels are flattened onto white in linear light and unflattened on export ([`render_alpha`]).
     pub alpha: Option<Arc<Plane>>,
-    /// A film scanner's infrared pass ([`lcc_codecs::Decoded::infrared`]), the source's size and
-    /// orientation: dark under dust, hairs and scratches. Never rendered; Find Film Dust reads it
-    /// through the geometry ([`render_plane`]).
+    /// Film scanner IR pass ([`lcc_codecs::Decoded::infrared`]), dark under dust/scratches; read via [`render_plane`], never rendered.
     pub infrared: Option<Arc<Plane>>,
-    /// The photo's generative fill patches ([`genpatch`]), read from the library by the engine.
     pub generated: Option<genpatch::GenStore>,
-    /// Areas content-aware fill never copies from (faces): `[x0, y0, x1, y1]` normalized to the
-    /// EXIF-oriented source.
+    /// Normalized `[x0, y0, x1, y1]` (EXIF-oriented) regions content-aware fill must avoid (faces).
     pub avoid: Option<Arc<Vec<[f64; 4]>>>,
-    /// Raw sources: what was done about hot, dead and stuck pixels before demosaic (`None`: not a raw).
+    /// Pre-demosaic hot/dead/stuck pixel repair (`None` if not raw).
     pub pixels: Option<PixelRepair>,
-    /// The original's identity (its file and content), the same at every size it is decoded at:
-    /// per-photo analyses that take seconds (the Subject and scene models' selections,
-    /// [`auto_mask::for_source`]) are kept by it, so the loupe's, a 1:1 window's and an export's
-    /// renders share one run. `None`: they are kept by the pixels (a source of another size
-    /// runs them again).
+    /// The original's identity (file and content), the same at every decode size: slow per-photo analyses (Subject and
+    /// scene model selections, [`auto_mask::for_source`]) are kept by it, so the loupe's and a 1:1 window's renders
+    /// share one run. Made from the photo's fixed analysis source ([`SourceInfo::analysis`]), never whichever render
+    /// asked first; a render without one keeps its own (see `plan`). `None`: kept by the pixels (a source of another
+    /// size reruns them).
     pub identity: Option<SourceIdentity>,
+    /// The one picture of the photo its per-photo analyses are made from (Subject, scene and depth models, sky
+    /// analysis), read only when one has to be made: the session's preview-size decode of the original. Every render
+    /// carrying it reads the same masks, whatever its own source's size or which render asked first (issue #1938).
+    /// `None`: a render makes them from its own source and keeps them apart.
+    pub analysis: Option<AnalysisSource>,
     /// Raw sources: where the developed picture sits in the active area and on the sensor (the same placement the
     /// raw's gain table uses), for a flat-field map ([`vignetting_calibration::field_for`]). `None`: not a raw.
     pub placement: Option<lcc_raw::gaintable::SourcePlacement>,
@@ -253,6 +229,7 @@ impl Default for SourceInfo {
             avoid: None,
             pixels: None,
             identity: None,
+            analysis: None,
             placement: None,
             vignetting_maps: None,
             space_origin: None,
@@ -777,11 +754,28 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     warnings
 }
 
+/// The source facts a render's per-photo analyses are keyed by ([`auto_mask::photo_key`]). A render carrying the
+/// photo's fixed analysis source ([`SourceInfo::analysis`]) keys them by the photo alone: made from that one picture
+/// whichever render asks first, so the loupe, a 1:1 window and an export share one run of the models and an export
+/// reads the same masks in every app run. A render without it keys them by its own decode size, so it never takes, or
+/// leaves behind, an analysis made from another render's picture (before: the first render to ask decided the masks
+/// for every later one, and the same photo exported in two runs came out two ways; issue #1938: loupe's 2560 px
+/// source vs the export's own, 80 levels apart on 2 % of a masked photo). `None`: `info` as is (a fixed analysis
+/// source, or no identity: analyses keyed by the pixels).
+fn analysis_info(src: &Rgb32f, info: &SourceInfo) -> Option<SourceInfo> {
+    let id = info.identity.filter(|_| info.analysis.is_none())?;
+    let key = hash_of((id.key, "own source", src.width, src.height));
+    Some(SourceInfo { identity: Some(SourceIdentity { key, ..id }), ..info.clone() })
+}
+
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    // what the per-photo analyses (Subject, scene, depth, sky) are made from and kept by
+    let analysed = analysis_info(src, info);
+    let analysed = analysed.as_ref().unwrap_or(info);
     // the whole-photo helpers below read the photo as the Source plug-in filters turn it
     let aux_cell = std::cell::OnceCell::new();
     let aux = || -> &Rgb32f { aux_cell.get_or_init(|| source_stage::aux_source(src, info, s)).as_deref().unwrap_or(src) };
@@ -880,6 +874,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters.key,
         // and film dust removal before them
         film_dust_key(info, s),
+        // the process picks Heal's recipe
+        spots::heals_from_edge(s.process.process()),
     ));
     // a generated patch whose file appears (or goes) changes the image
     let mut shown: Vec<bool> = genpatch::shown(&s.spots, info.generated.as_ref()).iter().map(Option::is_some).collect();
@@ -901,9 +897,13 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters.key,
         film_dust_key(info, s),
         (&shown, &edge_fill_key),
-        format!("{:?}", info.avoid),
+        // (with the recipe Heal renders by)
+        (format!("{:?}", info.avoid), spots::heals_from_edge(s.process.process())),
     ));
-    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid)));
+    // and the network that fills a Content-Aware spot: another model draws another picture from the same settings
+    let fill_model = spots::fill_model_stamp(&s.spots);
+    let frame_lin_key = hash_of((frame_lin_key, fill_model));
+    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid), fill_model));
     // a draft's colour NR may take the half-resolution blur: its result is never a final render's
     // (the joint colour NR of V8 has no draft form)
     // (the process's filter, not whether it runs at this size: the key moves with the process even where nothing is drawn)
@@ -925,6 +925,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let nr_key = hash_of((
         pre_nr_key,
         [d.nr_luminance, d.nr_detail, d.nr_color, d.nr_color_detail, d.nr_color_smoothness].map(f64::to_bits),
+        // (what Contrast does under this process: nothing before V11)
+        local::nr_contrast_weight(s).to_bits(),
         detail_scale.to_bits(),
         draft_nr,
         draft_lum,
@@ -933,7 +935,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let noise_key = colour_noise_key(info, s, &whole_frame, (full_w, full_h), detail_scale, &source_filters);
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
-    let lens_depth = lens_blur::resolve(aux(), info, s);
+    let lens_depth = lens_blur::resolve(aux(), analysed, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
@@ -942,6 +944,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let frame_lin_key = hash_of((
         frame_lin_key,
         [d.nr_luminance, d.nr_detail, d.nr_color, d.nr_color_detail, d.nr_color_smoothness].map(f64::to_bits),
+        // (what Contrast does under this process: nothing before V11)
+        local::nr_contrast_weight(s).to_bits(),
         detail_scale.to_bits(),
         draft_nr,
         draft_lum,
@@ -954,7 +958,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // AI masks without a model: analysed once per photo look on the whole frame (cached)
     let mattes = if auto_mask::needed(s) {
         let mut m = info.mattes.as_deref().cloned().unwrap_or_default();
-        m.auto = Some(auto_mask::for_source(aux(), info, s));
+        m.auto = Some(auto_mask::for_source(aux(), analysed, s));
         Some(Arc::new(m))
     } else {
         info.mattes.clone()
@@ -1202,7 +1206,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     // or its file is missing): no content-aware stand-in that looks like a poor AI result
     let skip: Vec<bool> = s.spots.iter().zip(&patches).map(|(sp, p)| p.is_some() || sp.mode == lcc_develop::SpotMode::Generate).collect();
     let avoid = genpatch::avoid_boxes(info.avoid.as_deref().map_or(&[][..], Vec::as_slice), &p.frame, img.width, img.height);
-    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid);
+    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid, s.process.process());
     redeye::apply(img, &p.eyes);
 }
 

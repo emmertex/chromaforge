@@ -1,7 +1,4 @@
-//! Asset attribution check (AGENTS.md "Assets" rule): every image, icon, font, sound, video, raw
-//! file or colour profile in the repository must be covered by a path pattern in the first column of
-//! `assets/ATTRIBUTION.md`, licence files referenced there must exist, and nothing may look like it
-//! came from an Adobe product.
+//! Asset attribution check: all assets must match `assets/ATTRIBUTION.md`, licences must exist, no Adobe assets.
 
 use std::path::Path;
 use std::process::Command;
@@ -16,13 +13,12 @@ const ASSET_EXT: &[&str] = &[
 const FORBIDDEN_EXT: &[&str] = &["dcp", "lcp", "lrtemplate", "lrcat", "lrsmcol", "aco", "ase", "abr"];
 const FORBIDDEN_NAME: &[&str] = &["adobe", "lightroom", "photoshop", "creative cloud", "creativecloud"];
 
-/// `*` matches any run of characters except `/`; a pattern ending in `/` matches everything below it.
+/// `*` matches non-`/`; trailing `/` matches subtree.
 pub fn glob(pat: &str, path: &str) -> bool {
     if let Some(dir) = pat.strip_suffix('/') {
         return path.starts_with(dir) && path[dir.len()..].starts_with('/');
     }
-    // (pattern, path) positions already found not to match: each is tried once, so overlapping
-    // `*`s can't make the search exponential
+    // Memoize failed (pattern, path) pairs to avoid exponential backtracking on `*`.
     fn rec(p: &[u8], s: &[u8], failed: &mut std::collections::HashSet<(usize, usize)>) -> bool {
         if failed.contains(&(p.len(), s.len())) {
             return false;
@@ -126,7 +122,7 @@ mod tests {
         assert!(glob("docs/images/*-tetons.jpg", "docs/images/ba-tetons.jpg"));
         assert!(!glob("docs/images/*.jpg", "docs/images/sub/x.jpg"));
         assert!(glob("crates/scenes/", "crates/scenes/a/b.png"));
-        // forty `*` against a long name that fails at its very end: exponential without the memo
+        // Exponential without memo.
         let pat = format!("{}x", "*a".repeat(40));
         let name = "a".repeat(200);
         let t = std::time::Instant::now();

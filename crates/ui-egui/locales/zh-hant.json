@@ -1437,6 +1437,7 @@
   "Text direction": "文字方向",
   "Texture": "紋理",
   "That key can't be used as a shortcut": "該按鍵無法用作快速鍵",
+  "The window started a fresh graphics device and carries on.": "視窗已啟動新的圖形裝置並繼續執行。",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "SAM 3 模型已安裝：物件遮色片與描述遮色片已可使用。",
   "The download didn't work:": "下載失敗：",
   "The number at the end of the original name (IMG_0042 → 0042)": "原始名稱結尾的數字（IMG_0042 → 0042）",
@@ -1880,6 +1881,7 @@
   "A folder is being synchronized": "正在同步資料夾",
   "Wait for the import to finish": "請等待匯入完成",
   "Show less": "收合",
+  "Stop all": "全部停止",
   "Quit while tasks are running?": "要在工作執行時結束嗎？",
   "Exporting contact sheet": "正在匯出縮圖目錄",
   "Reading folder": "正在讀取檔案夾",
@@ -2680,5 +2682,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "將所選資料夾中的照片複製到此資料夾；可在審閱中更改",
   "Add to My Photos…": "加入我的照片…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "審閱此資料夾中的照片，然後就地加入目錄；不會更動任何檔案",
-  "Base curve": "基礎曲線"
+  "Base curve": "基礎曲線",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "留空會移除塗抹的部分；輸入文字則描述要在該處繪製的內容。",
+  "Add to the Remove Selection": "加入移除選取範圍",
+  "Clear the Remove Selection": "清除移除選取範圍",
+  "Undo Remove Selection Step": "復原移除選取範圍步驟",
+  "Describe what to paint, or use Remove to erase.": "描述要繪製的內容，或使用「移除」來擦除。",
+  "Show Spot Pins": "顯示污點標記",
+  "Show Spot Pins (H)": "顯示污點標記 (H)",
+  "+ New": "+ 新增",
+  "Start another Remove": "開始另一處移除"
 }

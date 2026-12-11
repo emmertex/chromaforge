@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use crate::{Result, Session};
 
 const C: &str = "faces.buildThumbnails";
-/// The activity row's label (translated by the frontend).
 pub const LABEL: &str = "Building face thumbnails";
 /// The tile edge built when the caller does not name one (`face_edge` keeps it on the 16 px step
 /// the People view's tiles ask for). A frontend passes what its tiles are now, so the run fills the
@@ -118,7 +117,6 @@ fn build_lane(lane: Vec<crate::media::RenderJob>, cancel: &AtomicBool, count: &C
     }
 }
 
-/// `faces.buildThumbnails`.
 pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let running = s.face_thumbs.as_ref().filter(|r| !r.finished.load(Ordering::Relaxed));
     if p.get("status").and_then(Value::as_bool).unwrap_or(false) {

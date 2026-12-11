@@ -1,0 +1,5 @@
+### Point-curve presets and crop ratios follow one set of rules
+- Importing point-curve presets now says in its message when it left a preset out of a file, and why (the first one; the full list is in the command's reply).
+- Point-curve presets compare names the way crop ratios do: accented letters count as the same name in any case (`Éclat` and `éclat` are one preset). A preset name cannot hold a new line or other control character, as for crop ratios; names a library already holds are kept.
+- Exporting presets leaves out those an import would refuse (a flat curve, a name past 120 characters) and lists them, so an exported file reads back whole; asking for a name no preset has is reported as unmatched. The list of presets an import replaced names only those the library already held.
+- `develop.curve` takes the same channel names as `curve.reset` (`luma` and `rgb` for the master channel), and refuses a channel that is not a name instead of changing the master curve. A crop ratio read from the library preferences is the pair the crop applies, rounded to hundredths.

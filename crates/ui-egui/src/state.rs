@@ -1415,6 +1415,10 @@ pub struct UiState {
     /// is not one reads as none, and never costs the other settings.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
+    /// Secondary Display place and size, to reopen so (absent until it has rested at a size). Read leniently, as
+    /// `window`. In `ui.json` its record also holds whether it was open and what it showed ([`crate::window_config`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient_second")]
+    pub second_display: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
@@ -1572,6 +1576,10 @@ pub struct UiState {
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
+    /// The Remove tool's pins and outlines on the photo (H in the Remove panel). Off, a spot shows while the pointer is
+    /// on it.
+    #[serde(default)]
+    pub spot_pins: bool,
     /// Whether unselected mask pins are shown (Alt+V / Option+V).
     #[serde(default = "yes")]
     pub mask_unselected_pins: bool,
@@ -1916,6 +1924,15 @@ pub struct UiState {
     pub remove_tool: String,
     /// Tools ▸ Remove Options ▸ Detect Objects: a Remove stroke picks the object under it (`spot.detectObject`).
     pub remove_detect_objects: bool,
+    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and whether it
+    /// adds or subtracts ("add" / "subtract"). Never a mask tool.
+    #[serde(skip)]
+    pub remove_sel_tool: Option<String>,
+    #[serde(skip)]
+    pub remove_sel_subtract: bool,
+    /// The colour key's tolerance, 0..100.
+    #[serde(skip)]
+    pub remove_sel_tolerance: f32,
     /// The brush's Size (Lightroom's 1..100, a size on the screen: the core is [`brush_core_points`] at
     /// every zoom; a stroke stores it in photo units as painted), Feather, Flow and Density.
     pub brush_size: f32,
@@ -1964,6 +1981,8 @@ pub struct UiState {
     /// variations (each is a paid result; 1 unless changed). Remembered.
     pub genfill_provider: String,
     pub genfill_variations: u32,
+    /// Whether the last generation was Generate (Generative Fill) rather than Remove: what Retry repeats.
+    pub genfill_last_fill: bool,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Selected sample of the active mask's local Point Color.
@@ -2858,6 +2877,8 @@ pub enum Dialog {
         provider: String,
         index: usize,
         prompt: String,
+        /// Generative Fill (invent what the prompt says) rather than Remove.
+        fill: bool,
         variations: u32,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
@@ -2891,6 +2912,13 @@ pub enum Dialog {
     ConfirmPurge {
         count: usize,
         all: bool,
+    },
+    /// Confirm a removal that takes a big part of the photo, or from a mask nobody named
+    /// (`spot.fromMask` with `confirm`): `question` names the mask and its share.
+    ConfirmRemoval {
+        mask: u32,
+        mode: String,
+        question: String,
     },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
@@ -3028,6 +3056,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             window: None,
+            second_display: None,
             docking: None,
             eye_focus: false,
             eye_focus_import: true,
@@ -3106,6 +3135,7 @@ impl Default for UiState {
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
             mask_pins: true,
+            spot_pins: false,
             mask_unselected_pins: true,
             mask_overlay_auto: true,
             tool_overlay: ToolOverlay::Auto,
@@ -3201,6 +3231,9 @@ impl Default for UiState {
             wb_sample: 5,
             remove_tool: "remove".into(),
             remove_detect_objects: false,
+            remove_sel_tool: None,
+            remove_sel_subtract: false,
+            remove_sel_tolerance: 30.0,
             brush_size: BRUSH_SIZE_DEFAULT,
             brush_feather: 50.0,
             brush_flow: 60.0,
@@ -3223,6 +3256,7 @@ impl Default for UiState {
             genfill: Default::default(),
             genfill_provider: String::new(),
             genfill_variations: 1,
+            genfill_last_fill: false,
             point_color: 0,
             mask_point_color: 0,
             mask_mixer_group: "hue".into(),

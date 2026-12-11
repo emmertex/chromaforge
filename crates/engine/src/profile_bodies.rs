@@ -85,10 +85,8 @@ pub fn profile_name(id: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanRow {
-    /// `model|body`, as `cameraProfile.perBody` takes it.
     pub body: String,
     pub camera: String,
-    /// The serial, or `file:XX`.
     pub serial: String,
     pub photos: usize,
     /// The profile they get (`""`: the camera's default).

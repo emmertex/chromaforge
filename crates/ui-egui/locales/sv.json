@@ -1981,6 +1981,7 @@
   "Show in Finder": "Visa i Finder",
   "Show in Library": "Visa i Bibliotek",
   "Show less": "Visa färre",
+  "Stop all": "Stoppa alla",
   "Show Luminance Map": "Visa luminanskarta",
   "Show Mask": "Visa mask",
   "Show mask": "Visa mask",
@@ -2155,6 +2156,7 @@
   "That includes the photos in the folders inside it.": "Det inkluderar fotona i mapparna i den.",
   "That key can't be used as a shortcut": "Den tangenten kan inte användas som kortkommando",
   "the camera; mapped-out sensor defects are filled in. `.rwl` and `.raw` files are imported too. Photos already": "kameran; kartlagda sensordefekter fylls i. `.rwl`- och `.raw`-filer importeras också. Foton som redan",
+  "The window started a fresh graphics device and carries on.": "Fönstret startade en ny grafikenhet och fortsätter.",
   "The catalog has a format version (issue #102). Opening a library from an older {app} upgrades it; a library": "Katalogen har en formatversion (ärende #102). Om du öppnar ett bibliotek från en äldre {app} uppgraderas det; ett bibliotek",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "Kontrollporten (`--control`) stänger en anslutning så snart den tar emot något som inte är en JSON-begäran",
   "The denoise model is installed and in use: the AI Denoise Amount slider under Detail now works": "Brusreduceringsmodellen är installerad och används: reglaget Mängd för AI-brusreducering under Detalj fungerar nu",
@@ -2466,5 +2468,14 @@
   "Import to This Folder…": "Importera till den här mappen…",
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Kopierar fotona i en mapp du väljer till den här mappen; i granskningen kan du ändra det",
   "Add to My Photos…": "Lägg till i Mina foton…",
-  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Granskar fotona i den här mappen och lägger sedan till dem i katalogen där de ligger; ingen fil rörs"
+  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Granskar fotona i den här mappen och lägger sedan till dem i katalogen där de ligger; ingen fil rörs",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Lämna tomt för att ta bort det målade. Texten beskriver vad som ska målas in.",
+  "Add to the Remove Selection": "Lägg till i borttagningsmarkeringen",
+  "Clear the Remove Selection": "Rensa borttagningsmarkeringen",
+  "Undo Remove Selection Step": "Ångra steg i borttagningsmarkeringen",
+  "Describe what to paint, or use Remove to erase.": "Beskriv vad som ska målas, eller använd Ta bort för att radera.",
+  "Show Spot Pins": "Visa punktnålar",
+  "Show Spot Pins (H)": "Visa punktnålar (H)",
+  "+ New": "+ Ny",
+  "Start another Remove": "Starta ännu en borttagning"
 }

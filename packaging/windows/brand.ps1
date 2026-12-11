@@ -1,13 +1,4 @@
-<#
-.SYNOPSIS
-  Dot-source helper: reads brand.toml (the product name lives only there) and renders *.in templates.
-
-.DESCRIPTION
-  `. (Join-Path $PSScriptRoot 'brand.ps1')` sets $Brand, a hashtable of every `key = "string"` in
-  brand.toml's [product], [identity] and [stable] sections ($Brand.display_name, $Brand.binary, …;
-  $env:BRAND_FILE, relative to the workspace root, picks another file), and defines
-  Expand-BrandTemplate IN OUT EXTRA, which fills {{key}} placeholders (an unknown one is an error).
-#>
+# Dot-source helper: populates $Brand from brand.toml ($env:BRAND_FILE) and defines Expand-BrandTemplate.
 $BrandRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $BrandFile = if ($env:BRAND_FILE) { Join-Path $BrandRoot $env:BRAND_FILE } else { Join-Path $BrandRoot 'brand.toml' }
 $Brand = @{}

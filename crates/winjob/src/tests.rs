@@ -13,12 +13,10 @@ mod windows {
 
     use super::*;
 
-    /// A process that runs for about a minute unless something ends it.
     fn long_running() -> Child {
         Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
     }
 
-    /// Whether `child` ends within `limit`.
     fn ends_within(child: &mut Child, limit: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < limit {
@@ -44,7 +42,6 @@ mod windows {
         assert!(ended, "closing the job should end the child");
     }
 
-    /// The other test's control: the same child, left out of the job, outlives it.
     #[test]
     fn a_child_left_out_of_the_job_outlives_it() {
         let job = Job::new().unwrap();

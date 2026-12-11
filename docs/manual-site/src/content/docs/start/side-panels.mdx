@@ -1,0 +1,26 @@
+---
+title: Side panels
+description: Show, hide, resize and auto-hide the columns beside the photo.
+---
+
+import { Image } from 'astro:assets';
+import menuShot from '../../../assets/side-panel-menu.png';
+import { Aside } from '@astrojs/starlight/components';
+
+- Library, Develop and Map have a **left column** and a **right column** of panels. Each panel sits under a header: click it to fold or unfold the panel.
+- **Show or hide**: **F7** the left column, **F8** the right one (**Window ▸ Panels ▸ Show Left Module Panels** / **Show Right Module Panels**); **Tab** both side columns; **Shift+Tab** every panel.
+- **Resize**: drag the column's inner edge. The width is shared by the modules' columns.
+- **Panel menu**: right-click any panel header in a column. Tick the panels the column shows, turn **Solo Mode** on (unfolding one panel folds the others), **Expand All Panels** or **Collapse All Panels**.
+- **Hiding mode** (the last three entries of the panel menu, set per side):
+  - **Manual**: the column stays as you left it.
+  - **Auto Hide**: with the column hidden, a click at the window's edge brings it back until the pointer leaves it.
+  - **Auto Hide & Show**: with the column hidden, resting the pointer at the window's edge brings it back until the pointer leaves it.
+- Auto Hide and Auto Hide & Show change nothing while the column is on screen: hide it first (**F7** or **F8**).
+
+<Image src={menuShot} alt="The panel menu of a column header: the panels with checks, Solo Mode, Expand All Panels, Collapse All Panels, then Manual, Auto Hide and Auto Hide &amp; Show" width={340} />
+
+<Aside type="note" title="Modern layout">
+  Modern has no side panels. **Window ▸ Panels** is in the **☰** menu.
+</Aside>
+
+See [Map and GPS](../../library/map/) for the Map module's column.

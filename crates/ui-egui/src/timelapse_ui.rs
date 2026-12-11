@@ -1,9 +1,3 @@
-//! File ▸ Export ▸ Timelapse Video… (upstream #497): the dialog's commands and the background
-//! export. The dialog is `Dialog::Timelapse` (drawn in `panels::dialogs`); confirming it asks for
-//! a file and runs `lcc_engine::timelapse` on a worker with an activity row whose ✕ stops it.
-//!
-//! Sources: own design.
-
 use crate::json_ext::JsonExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -15,17 +9,12 @@ use crate::LccApp;
 use crate::pick::{PickRequest, Picked};
 use crate::state::Dialog;
 
-/// UI commands: (id, label, shortcut, menu).
 #[cfg(not(target_arch = "wasm32"))]
-pub const COMMANDS: &[crate::menus::UiCommand] = &[
-    ("dialog.timelapse", "Timelapse Video…", None, "File>More Exports"),
-    // {path?, …export.timelapse options}: asks for the file when `path` is missing
-    ("app.timelapse", "Export Timelapse Video", None, ""),
-];
+pub const COMMANDS: &[crate::menus::UiCommand] =
+    &[("dialog.timelapse", "Timelapse Video…", None, "File>More Exports"), ("app.timelapse", "Export Timelapse Video", None, "")];
 #[cfg(target_arch = "wasm32")]
 pub const COMMANDS: &[crate::menus::UiCommand] = &[];
 
-/// Frame sizes the dialog offers.
 pub const SIZES: &[(&str, &str)] = &[
     ("3840x2160", "4K UHD 3840×2160"),
     ("1920x1080", "1080p 1920×1080"),
@@ -34,7 +23,6 @@ pub const SIZES: &[(&str, &str)] = &[
     ("1080x1920", "Vertical 1080×1920"),
 ];
 
-/// The dialog's state, default first.
 pub fn new_dialog() -> Dialog {
     Dialog::Timelapse { fps: 24, size: "1920x1080".into(), fill: false, hold: 1, crossfade: 0, prores: false, quality: 80 }
 }
@@ -73,7 +61,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     })
 }
 
-/// The dialog's `export.timelapse` options.
 pub fn dialog_params(d: &Dialog) -> Option<Value> {
     let Dialog::Timelapse { fps, size, fill, hold, crossfade, prores, quality } = d else { return None };
     Some(json!({
@@ -82,7 +69,6 @@ pub fn dialog_params(d: &Dialog) -> Option<Value> {
     }))
 }
 
-/// Render and encode on a worker; the export's row in the activity stack shows the photo count.
 pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());

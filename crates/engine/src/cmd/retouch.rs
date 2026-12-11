@@ -84,6 +84,7 @@ pub(crate) fn add_blemishes_with(s: &mut Session, id: PhotoId, found: &SkinFound
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         };
         spot.source_offset = pick_source(s, id, &dd, &spot, None);
         dd.spots.push(spot);

@@ -1,283 +1,90 @@
 # MCP server
 
-`chromaforge-cli mcp` exposes the app to AI agents through the
-[Model Context Protocol](https://modelcontextprotocol.io): newline-delimited JSON-RPC 2.0 over
-stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are accepted). The
-server lives in `crates/mcp` (`lcc-mcp`, layer L5) and is hand-written: no async runtime,
-no C dependencies.
+`chromaforge-cli mcp` (`crates/mcp`, `lcc-mcp`, L5) serves newline-delimited JSON-RPC 2.0 over stdio (revisions `2025-06-18`, `2025-03-26`, `2024-11-05`). Pure Rust, no async runtime, logs to stderr only.
 
-It runs in one of two modes:
-
-| Mode | Command | What it drives |
+| Mode | Command | Target |
 |---|---|---|
-| **Headless** (default) | `chromaforge-cli mcp [--demo] [FILES/FOLDERS…]` | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `chromaforge-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `chromaforge --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)); it authenticates with the token the app wrote for that port, or `CHROMAFORGE_CONTROL_TOKEN` ([Authentication](control-protocol.md#authentication)). Adds the UI tools (screenshot, clicks, keys, pointer gestures). |
+| **Headless** (default) | `chromaforge-cli mcp [--demo] [FILES/FOLDERS…]` | In-process engine `Session` (no UI) |
+| **Connect** | `chromaforge-cli mcp --connect [127.0.0.1:7980]` | Running `chromaforge --control 7980` via loopback JSON-lines ([control-protocol.md](control-protocol.md)); auth via port token or `CHROMAFORGE_CONTROL_TOKEN`; adds UI tools |
 
-Options: `--library DIR` opens (or creates) a persistent library — the same crash-safe
-format the desktop app uses (`~/Pictures/Chromaforge Library` by default there) — so ratings, edits and albums
-survive between sessions (with `--demo`, a new library is seeded with the demo photos). A library
-is open in one program at a time (`catalog.lock` in the library folder): while the desktop app has
-it open, `--library` on the same folder fails with "This library is already open in the app
-(process N …)" — use connect mode to work with the running app instead;
-`--demo` starts the headless session with the procedurally generated demo library;
-`--compact` lists only the helper tools (see below). In connect mode the server starts even when
-the app is not running yet and connects on the first call (and reconnects if the app restarts).
-A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
-idle-close notice came back in its place (the app closed the idle connection without reading it; see
-[control-protocol.md](control-protocol.md)). If the connection drops after a request
-was sent but before its reply, the tool fails with "the outcome is unknown" and nothing is resent, so a
-command such as undo can't run twice: check the app's state before retrying. Replies must be
-newline-terminated, at most 64 MiB before the newline (including encoded previews/screenshots),
-and carry the request's integer `id`, a boolean `ok`, and either a `result` or a string `error`.
-A malformed, incomplete, oversized or mismatched reply also closes the connection and reports
-an unknown outcome without resending. An idless `ok: false` with a string `error` is preserved
-as a pre-dispatch refusal (for example, too many control connections); the next call reconnects.
+- **Flags:** `--library DIR` (persistent library; `catalog.lock` prevents sharing with open desktop app — use `--connect` instead; with `--demo`, seeds demo photos), `--demo` (procedural demo library), `--compact` (helpers only, omits `cmd_*` tools).
+- **Connect transport:** Connects lazily on first call and reconnects on restart. Retries once only if request never reached app (send error or idle-close notice); mid-reply drops/malformed/oversized (> 64 MiB) replies close socket and fail with `"the outcome is unknown"` without retry. Idless `ok: false` pre-dispatch refusals trigger reconnect on next call.
 
-Logs go to stderr; stdout carries only protocol messages.
+## Client wiring
 
-## Wiring it into a client
+Build binary: `cargo build --release -p lcc-cli` (`target/release/app-cli`), or use release-installed `chromaforge-cli`:
 
-Build once: `cargo build --release -p lcc-cli` (binary: `target/release/app-cli`).
-
-### Claude Code
-
-```sh
-# headless, with a folder of photos imported at start
-claude mcp add <mcp_server> -- /path/to/repo/target/release/app-cli mcp ~/Pictures/shoot
-
-# or: drive the running desktop app (start it with `chromaforge --control 7980`)
-claude mcp add <mcp_server>-app -- /path/to/repo/target/release/app-cli mcp --connect 127.0.0.1:7980
-```
-
-Or check a project-scoped `.mcp.json` into your repo:
-
-```json
-{
-  "mcpServers": {
-    "<mcp_server>": {
-      "command": "/path/to/repo/target/release/app-cli",
-      "args": ["mcp", "--connect", "127.0.0.1:7980"]
-    }
-  }
-}
-```
-
-### Codex
-
-On macOS the CLI is inside the app, `/Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli`, so the CLI and
-app always come from the same release (verify the download against that release's `SHA256SUMS.txt`).
-
-Register the CLI's stdio server with Codex using its **absolute** installed path:
-
-```sh
-# Headless: a persistent library whose edits survive MCP restarts.
-codex mcp add chromaforge -- "/absolute/path/chromaforge-cli" mcp --library "/absolute/path/library"
-
-# Live desktop: start the app on the matching loopback port first.
-"/absolute/path/Chromaforge.app/Contents/MacOS/chromaforge" --library "/absolute/path/library" --control 7980
-codex mcp add chromaforge -- "/absolute/path/chromaforge-cli" mcp --connect 127.0.0.1:7980
-```
-
-Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and reconnects after the
-app restarts. An external library path keeps the catalog on that drive. Copy/move imports
-default to the library's `Originals/` folder; add-mode imports keep the originals at their
-existing paths. The library path does not relocate settings, logs or optional models (see
-the README's settings/log locations). Make sure an external drive is mounted before
-starting either process.
-
-`codex mcp list` confirms registration, not a successful tool call. After adding the server,
-restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
-expected library before editing. Configuration options are in the
-[Codex MCP documentation](https://developers.openai.com/codex/mcp/).
-
-### From an installed release
-
-The release packages ship `chromaforge-cli` alongside the desktop app, so no build is needed:
-
-| Install | CLI |
+| Install | CLI path |
 |---|---|
-| Windows (MSI) | `C:\Program Files\Chromaforge\chromaforge-cli.exe` by default (wherever you installed it otherwise), not on `PATH` |
+| Windows (MSI) | `C:\Program Files\Chromaforge\chromaforge-cli.exe` (not on `PATH`) |
 | Linux (deb, rpm) | `/usr/bin/chromaforge-cli` |
-| macOS | inside the app: `/Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli`, not on `PATH` (the manual's Install page shows how to link it there) |
+| macOS | `/Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli` |
 
 ```sh
-# Windows, default install folder
-claude mcp add chromaforge -- "C:\Program Files\Chromaforge\chromaforge-cli.exe" mcp
-# Linux, or macOS with the CLI linked onto PATH
-claude mcp add chromaforge -- chromaforge-cli mcp
-# macOS, from inside the app
-claude mcp add chromaforge -- /Applications/Chromaforge.app/Contents/MacOS/chromaforge-cli mcp
+# Claude Code (headless / connect)
+claude mcp add <mcp_server> -- /path/to/app-cli mcp ~/Pictures/shoot
+claude mcp add <mcp_server>-app -- /path/to/app-cli mcp --connect 127.0.0.1:7980
+
+# Codex (requires absolute path; verify via `doc_inspect` or `query_photos` after restarting client)
+codex mcp add chromaforge -- "/abs/chromaforge-cli" mcp --library "/abs/library"
+codex mcp add chromaforge -- "/abs/chromaforge-cli" mcp --connect 127.0.0.1:7980
 ```
 
-### Other clients (Claude Desktop, Cursor, …)
+- **`.mcp.json` / `claude_desktop_config.json`:** `{"mcpServers":{"<name>":{"command":"...","args":["mcp","--connect","127.0.0.1:7980"]}}}` (or `["mcp","--demo"]`; dev alternative: `cargo run --release -p lcc-cli -- mcp` with `cwd` = repo).
 
-Every stdio MCP client takes the same shape: a `command` plus `args`. For example
-`claude_desktop_config.json`:
+## Core & helper tools
 
-```json
-{
-  "mcpServers": {
-    "<mcp_server>": {
-      "command": "/path/to/repo/target/release/app-cli",
-      "args": ["mcp", "--demo"]
-    }
-  }
-}
-```
+All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot` have `readOnlyHint: false`, `destructiveHint: true` (`render_preview`, `ui_screenshot` are read-only/non-destructive). Unknown helper keys return `-32602`. Escaped tool panics return `isError: true` and keep serving; resource/list panics return internal error. `chromaforge://document` and `chromaforge://commands` mirror `doc_inspect` and `command_list`. Requests with `_meta` protocol `2026-07-28` receive `resultType: complete` and list/read cache hints.
 
-During development you can also point the client at `cargo run --release -p lcc-cli -- mcp`
-(with `"cwd"` set to the repository), at the cost of a slower start.
-
-## Shared core tools
-
-These follow the same conventions as [filmcraft #28](https://github.com/storytold/filmcraft/pull/28).
-They are listed in both full and compact mode; existing documented helpers remain listed too.
-There are no hidden compatibility aliases.
-
-| Tool | Arguments | Result |
+| Shared core tool | Arguments | Result |
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default |
-| `doc_inspect` | none | Library state and catalog counts |
-| `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts + per-step results (each edit = 1 undo step; stops on error by default) |
+| `doc_inspect` | none | Library state & catalog counts |
+| `render_preview` | `id?`, `max_side?`, `format?` | Image (no selection/file changes) |
+| `ui_inspect`, `ui_screenshot` | (connect mode only; no `path` on `ui_screenshot`) | UI state / window image |
 
-Each edit in a batch has its own undo step. Connect mode also lists `ui_inspect` and
-`ui_screenshot` (the latter has no output-path argument). The existing `inspect_ui`,
-`screenshot`, `list_commands`, `run_command` and `render_photo` keep their documented arguments.
-Ports and connect mode are unchanged.
-
-Every listed tool has a title and all four MCP hints. Generated command tools are conservatively
-marked as edits. `export`, `render_photo` and `screenshot` have `readOnlyHint: false` and
-`destructiveHint: true`: their caller-supplied output paths can replace existing files, even
-when a path is optional. The image-only `render_preview` and `ui_screenshot` remain read-only
-and non-destructive. These annotations are client hints, not a file-access sandbox.
-`export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
-Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
-Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
-parameter docs, not machine-readable schemas. Existing command validation (including strict
-export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
-serving; backend panics during resource reads or tool listing return an internal error.
-`prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
-Reset requires an open library.
-The headless backend owns its session directly, without a session mutex.
-
-`chromaforge://document` and `chromaforge://commands` contain JSON matching `doc_inspect` and
-`command_list`. Existing resources remain available. Requests declaring MCP 2026-07-28 in
-per-request `_meta` receive `resultType: complete` and list/read cache hints; reads are not cached.
-
-## Tools
-
-### Helpers
-
-| Tool | Does |
+| Helper | Semantics |
 |---|---|
-| `list_commands {filter?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
-| `run_command {command, params?}` | Run any command by id |
-| `import {paths, album?, mode?, destination?, organize?, rename?}` | Import files/folders (folders are scanned recursively); the first new photo becomes active. `mode: "copy"` copies into `destination` (default: the library's Originals/), `mode: "move"` moves there (each original and its XMP sidecars are removed from the source only after the copy is verified and catalogued; duplicates and failures keep their sources; the result's `moved` / `kept` list what moved and what stayed, and why; undo leaves the moved files at the destination), filed by `organize`: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or a folder template such as `{date:%Y}/{date:%Y%m%d}` (→ `2026/20260114`) or `{date:%Y}/{date:%B}` (→ `2026/January`; capture date, else the import date; always inside the destination), and named by the `rename` template (`run_command photo.renameTokens` lists the tags) |
-| `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`) |
-| `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
-| `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
-| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
-| `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras the app has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
-| `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from `cmd_presets_list`) |
-| `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |
-| `render_photo {id?, size?, format?, path?}` | Render with current settings → **image content** (PNG, or JPEG with `format: "jpeg"`), long edge `size` (default 1024); the image travels in the reply, so it also works over `--connect` to an app on another machine (`path` saves a copy on this one) |
-| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`) / `.exr` (scene-linear, `bitDepth` 16 half or 32 float, `exrPrimaries`: `rec2020` or `acescg`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. With `path`, the format follows the extension unless `format` is set; a `preset` whose format names another than the extension of `path` is refused, never written as a file named for one format with another's bytes. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
+| `list_commands {filter?}` / `run_command {command, params?}` | List or run any command by ID |
+| `import {paths, album?, mode?, destination?, organize?, rename?}` | Recursive scan; validates all `paths` up front (non-string fails with `paths[i]`). `mode: "copy"\|"move"` (`destination` default `Originals/`; `move` removes source+XMP only after verified copy/catalog, reports `moved`/`kept`, undo leaves files). `organize`: `date` (`YYYY/YYYY-MM-DD`), `month`, `flat`, or template e.g. `{date:%Y}/{date:%Y%m%d}`. `rename` tags via `photo.renameTokens`. |
+| `query_photos {filter?, sort?, offset?, limit?}` | Query current view or `Filter` |
+| `select_photos {ids, active?, mode?}` | All IDs + `active` must exist (else tool error, selection unchanged) |
+| `list_controls {section?}` / `get_develop {id?}` | Slider specs/values; full develop JSON incl. `process` ([process-versions.md](process-versions.md)) |
+| `set_develop {id?, values?, settings?, label?}` | Undoable. `values` `{id: num}`; `settings` deep-merged. `crop.angle` refits crop inside bounds. `wb.temp`/`wb.tint` in `values` is Kelvin on colour-matrix raws, relative (`6500` = As Shot) elsewhere; `settings.wb` without `"scale":"kelvin"` is relative on all raws, resolving omitted `temp`/`tint` and materializing As Shot / presets to Custom first (`apply_preset` too; [control-protocol.md](control-protocol.md)) |
+| `apply_preset {preset, amount?, ids?}` | Apply preset (`cmd_presets_list`) |
+| `crop {id?, rect?, angle?, reset?}` | Normalized `[x0,y0,x1,y1]` / angle; refits inside photo |
+| `render_photo {id?, size?, format?, path?}` | PNG/JPEG (`size` default 1024 long edge) returned as image content (`path` saves locally too) |
+| `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, …}` | `.png`/`.jpg`/`.tif`/`.webp`/`.avif`/`.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`)/`.exr` (`bitDepth` 16/32, `exrPrimaries`: `rec2020`\|`acescg`)/`"original"` (copy+XMP)/`"dng"`. Refuses `preset` format mismatching `path` ext. Default `longEdge`: `3000` (`0` = native); `width`+`height` fits either orientation (`fit:"widthHeight"` bounds as-oriented); `dontEnlarge` default `true`. |
 
-`import` validates every `paths` array entry before discovering files or importing any of them.
-A non-string entry is a tool error naming its zero-based index (for example, `paths[1]`);
-the whole request is refused, including in Copy and Move modes. A single path string is also accepted.
+- Selection rules: `get_develop {id}` / `render_photo {id}` leave selection intact; `set_develop` / `crop` / `export` with `id` replace selection. Without `id`, `render_photo` falls back to first selected, `export` batches selection. `prefs.setBackgroundPrep` rejects unknown keys and `settings` with `reset: true` (reset requires open library).
 
-`get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
-`set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
-replace the selection with that one photo and make it active. Without `id`,
-`get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
-selected photo, and `export` uses the selection for batch export, as above.
-
-### Connect mode only
-
-| Tool | Does |
+| Connect-mode helper | Does |
 |---|---|
-| `screenshot {maxSize?, format?, path?}` | The app window as an image, after pending renders finish |
-| `inspect_ui` | View, panel, window/image rects, selection, status |
-| `set_ui {state}` | Merge UI state, e.g. `{"view": "detail"}` |
-| `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widgets by automation id; real egui clicks (`button: "right"` right-clicks) |
-| `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard input (shortcuts) |
-| `clipboard {action, text?}` | Cut, copy or paste in the focused text field (⌘X / ⌘C / ⌘V; refused when none has the focus; cut and copy write the system clipboard); `inspect_ui` → `copied` is what was copied |
-| `pointer_gesture {events}` | Gestures in normalized image coordinates (brush strokes, gradients, crop handles) |
+| `screenshot {maxSize?, format?, path?}` / `inspect_ui` / `set_ui {state}` | Window capture (post-render), UI state inspect/merge |
+| `list_widgets {filter?}` / `click {widget \| x,y, count?, button?}` | Widget list & real egui clicks (`button: "right"`) |
+| `press_key {key, cmd?, shift?, alt?}` / `type_text {text}` | Keyboard & text input |
+| `clipboard {action, text?}` | Cut/copy/paste in focused `TextField` (`inspect_ui` → `copied`) |
+| `pointer_gesture {events}` | Normalized-image pointer gestures |
 
-In headless mode these return a tool error explaining how to start the app.
+- **Per-command tools (`cmd_*`):** `.` → `_` (`photo.rate` → `cmd_photo_rate`). Omitted with `--compact`.
+  - Slideshow examples: `cmd_slideshow_layout`, `cmd_slideshow_playback`, `cmd_slideshow_overlays`, `cmd_slideshow_titles`, `cmd_slideshow_templates_{list,apply,save,update,rename,delete,import,export}` (`<settings>/slideshow-templates`), `cmd_slideshow_preview`, `cmd_slideshow_export {format: "pdf"|"jpeg"|"video", path, size?, quality?, fps?, container?: "mp4"|"webm", fullScreen?, name?, ids?, wait?}` (`cmd_activity_list`/`cancel`, `cmd_slideshow_exportStatus`).
+  - Recheck/import helpers: `cmd_library_recheckPreviewOnly {all?: true}` → `{checked, updated, cleared}`; `cmd_library_readOriginals {limit?}` (default 1024) → `{checked, updated, unreadable, duplicates, remaining}`.
 
-### One tool per command
-
-Everything is a command in the app, so `tools/list` also contains one tool per entry of the
-command registry (engine commands, plus the app's UI commands such as `view.detail` when
-connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
-`develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
-JSON params (documented in each tool's description and by `list_commands`). Pass `--compact` to
-leave these per-command tools out when a client struggles with a large tool list; `run_command`
-still reaches every command.
-
-Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
-zoom to fill, stroke border, cast shadow, backdrop colour, colour wash, background image; saved with
-the library) and `cmd_slideshow_preview {id?, width?, height?, path?}` composes one slide with it —
-written as a PNG to `path`, or returned as base64 PNG in `png` — so an agent can look at a layout
-before playing it. `cmd_slideshow_playback` sets the timing and fades. `cmd_slideshow_overlays` sets the
-overlays drawn on every slide (identity plate text or image, rating stars, text overlays with tokens such as
-`{caption}` or `{exposure}`, the export watermark); its reply lists `warnings` (an unreadable plate image, tags that
-aren't tokens), and `cmd_slideshow_preview` returns each overlay's box. `cmd_slideshow_titles` sets the intro and ending
-screens (colour, the identity plate or a line of text, scale, duration), and `cmd_slideshow_preview {title: "intro"}`
-renders one. Templates bundle all four: `cmd_slideshow_templates_list` lists the built-in and user templates (and files
-it skipped), `cmd_slideshow_templates_apply {id}` replaces the settings with one (the replaced ones stay available as
-`{id: "previous"}` for the session), `cmd_slideshow_preview {template: id}` previews one without applying it, and
-`cmd_slideshow_templates_save` / `update` / `rename` / `delete` / `import` / `export` manage the user's own (JSON files
-in `<settings>/slideshow-templates`).
-`cmd_slideshow_export {format: "pdf"|"jpeg"|"video", path, size?, quality?, fps?, container?: "mp4"|"webm",
-fullScreen?, name?, ids?, wait?}` writes the slideshow (titles included) as a PDF (a page per slide), a numbered JPEG
-sequence in a folder, or an AV1 video (no audio). It runs in the background and returns `{taskId, total, …}`:
-`cmd_activity_list` shows its progress, `cmd_activity_cancel {id: taskId}` stops it (nothing is left on disk) and
-`cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
-error. With `wait: true` the call blocks and replies with the result.
-
-### Preview-only raws after an update
-
-A raw the app couldn't decode when it was imported is shown from its embedded preview
-(`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
-library opens in a newer (or older) version of the app, so a raw the new decoder handles develops
-from its raw data without a manual Reload. Headless sessions don't do this on their own: call
-`cmd_library_recheckPreviewOnly` (`{all: true}` ignores the version stamps, e.g. to test a decoder
-build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
-develop settings and history.
-
-A Lightroom import with `readOriginalsLater: true` (what the desktop app does) adds the catalog's photos without
-reading their originals; the app then reads them in the background. Headless sessions call
-`cmd_library_readOriginals` (`{limit?}`, default 1024 files per call) → `{checked, updated, unreadable, duplicates,
-remaining}`: it fills in what needs the file as Reload would, in batches; call it again while `remaining` > 0. A file
-whose content matches another library photo is kept and listed in `duplicates` (`{id, sameAs}`), since a catalog-first
-import can't skip duplicates by content before reading them.
-
-## Resources
-
-`resources/list` / `resources/read` serve JSON snapshots:
+## Resources (`resources/list`, `resources/read`, snapshot-only)
 
 | URI | Content |
 |---|---|
-| `chromaforge://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
-| `chromaforge://photos` | Photos in the current view (`catalog.query`; each result carries its original's `path`, `null` for a demo photo) |
-| `chromaforge://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file; `photo.readSourceColour {wait: true}` fills the bit depth, colour model and profile the Smart Album colour fields test) |
-| `chromaforge://develop/active` | The active photo's develop settings (`develop.get`) |
-| `chromaforge://controls` | Every develop control with its current value (`develop.controls`) |
+| `chromaforge://library` | `library.state` |
+| `chromaforge://photos` | `catalog.query` (includes `path`, `null` for demo) |
+| `chromaforge://photo/active` | `photo.inspect` incl. `meta.focus` (`photo.readFocusPoints`, `photo.readSourceColour`) |
+| `chromaforge://develop/active` | `develop.get` |
+| `chromaforge://controls` | `develop.controls` |
 
-Read these resources again to poll current state; they are snapshots, and `initialize` advertises
-`resources.subscribe: false`. `chromaforge://photo/active` includes the photo's `id` and `develop`
-settings together; `chromaforge://controls` contains slider values for the active photo at that read.
-Separate reads can observe different active photos. For controller feedback from GUI edits, use
-connect mode; headless mode owns a separate session. See [External controllers](control-protocol.md#external-controllers)
-for command mapping, live slider values and polling semantics.
+(`resources.subscribe: false`. See [External controllers](control-protocol.md#external-controllers).)
 
-## Example session
+## Example session & error codes
 
 ```text
 → {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"me","version":"1"}}}
@@ -289,125 +96,38 @@ for command mapping, live slider values and polling semantics.
 ← {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"image","data":"iVBORw0…","mimeType":"image/png"},{"type":"text","text":"{\"id\":21,\"width\":512,\"height\":768}"}],"isError":false}}
 ```
 
-Errors from commands (unknown control, nothing selected, app not reachable) come back as tool
-results with `isError: true` so the model can read and correct them; malformed JSON-RPC gets the
-standard error codes (-32700 parse, -32600 invalid request, -32601 method not found, -32602
-invalid params, -32002 resource not found).
+- Command errors → `isError: true` (incl. `--library` write errors: `"saved in memory but not written to disk: <reason>; the app will retry"`). JSON-RPC errors: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32002` resource not found.
 
-With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
-`saved in memory but not written to disk: <reason>; the app will retry` — the change is applied in the session and
-written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
-
-## One-shot commands: `chromaforge-cli run`
-
-For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). A word without
-`=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
-JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).
+## CLI one-shots & subcommands
 
 ```sh
-# headless: import, edit, export
 chromaforge-cli run --import ~/Pictures/a.dng develop.set control=light.exposure value=0.7 \
     develop.auto app.export path=/tmp/a.jpg shortEdge=1080 colorSpace=displayP3
-# a persistent library: edits are saved, later invocations see them
 chromaforge-cli run --library ~/lc-lib --import ~/Pictures/shoot library.info
 chromaforge-cli run --library ~/lc-lib library.select ids=[3] develop.get
-# the running app (same commands, plus ui.* methods)
 chromaforge-cli run --connect ui.set view=detail ui.screenshot path=/tmp/ui.png
-# JSON lines from a file or stdin: {"command": id, "params": {…}} or {"method": "ui.inspect"}
 chromaforge-cli run --demo --script steps.jsonl --keep-going
-```
 
-## Other CLI subcommands
-
-```sh
 chromaforge-cli render in.dng -o out.tif --opt colorSpace=displayP3 --opt bitDepth=16 --opt percent=50
 chromaforge-cli render in.dng -o out.jpg --set light.exposure=0.5 --set light.contrast=20 --size 2048
 chromaforge-cli render in.jpg -o out.png --settings look.json --preset <presetId>
-chromaforge-cli render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Trip   # macOS: then into Apple Photos
-chromaforge-cli commands [--json]   # the command registry
-chromaforge-cli controls [--json]   # develop control ids and ranges
-chromaforge-cli calibrate --max 300 ~/Pictures/2026   # camera colour profiles (docs/camera-preview-colour.md)
+chromaforge-cli render in.dng -o out.jpg --opt addToPhotos=true --opt photosAlbum=Trip
+chromaforge-cli commands [--json]
+chromaforge-cli controls [--json]
+chromaforge-cli calibrate --max 300 ~/Pictures/2026
 ```
 
-## Tests
+- **Tests:** `crates/mcp/tests/it/e2e.rs` (stdio & TCP `Remote`, export); `apps/cli/tests/cli.rs`.
 
-- `crates/mcp/tests/it/e2e.rs` — M0.9 acceptance: over the stdio framing, set exposure and render;
-  checks the decoded PNG gets brighter/darker. Runs headless and through the TCP transport
-  (`Remote`) against a stand-in control server; also import → render → JPEG export of a real file.
-- `apps/cli/tests/cli.rs` — spawns `chromaforge-cli mcp` with real pipes; `render`;
-  `commands`.
+## Apple Photos, trash, export progress, and agent guardrails
 
-## Add to Apple Photos (macOS)
-
-`app.export` (MCP `export` tool, `chromaforge-cli run`, the desktop app) takes `addToPhotos: true` and
-`photosAlbum` to hand the files it wrote to Apple Photos, into that album (a top-level album of exactly that
-name, made when missing). The result's `applePhotos` is the import job: `{job, running, requested, album}`
-plus `{imported, ids, warning?}`, `{error}` or `{skipped}` (with `cancelled: true` when the export was cancelled) once Photos is done; the files are written either
-way. Headless (this server, `chromaforge-cli`) waits for Photos by default; the desktop app (connect mode)
-answers with the running job and `export.photosImports {job}` gives the outcome. `export.addToPhotos {paths,
-album?, wait?}` does the same for files already on disk (`wait` defaults to true headless, false in the desktop
-app, which refuses `wait: true`; with `wait: false` headless, the server waits for the import before it exits at end of input). One import
-runs at a time, and an export adding to Photos reserves it before it writes: another is refused, naming the
-job in the way. On other platforms `addToPhotos: true` is refused before anything is written, and
-`export.addToPhotos` is disabled with the reason. The first time, macOS asks the user to allow the app (or
-the terminal running `chromaforge-cli`) to control Photos. After that, any client can add any file the app can
-read to the user's Photos library (and so to iCloud Photos when that is on), not only exported ones: see [Who
-can add what](apple-photos.md#how-it-works).
-
-## Delete from Disk
-
-`photo.deleteFromDisk {ids?, confirm}` moves the photos' files (and their XMP sidecars) to the system trash and
-takes the photos out of the library in one undo step. It moves files, so it refuses unless `confirm` is `true`; ask
-the person first. The result lists `deleted`, `trashed`, `kept` (files other photos still use), `failed` (with why:
-a disk that isn't connected keeps its photo) and `cancelled`. The headless server without a file system and the web
-build have no trash and refuse it.
-
-## Export progress and cancellation
-
-Headless direct `export`, `command_run` / `run_command` with `app.export`, and `cmd_app_export`
-calls report photo-count progress when `params._meta.progressToken` is a string or number.
-Notifications are strictly increasing, at most ten per second plus the final total. No token
-means no notifications. `ping` is answered at photo boundaries; other requests wait in order
-until the export ends. EOF lets a pending export finish and preserves queued requests.
-
-`notifications/cancelled` with `params.requestId` stops the matching export before its next
-photo, suppressing its response. Unknown/completed request ids are ignored. A photo already
-being processed finishes first: completed photos remain, each written with the existing atomic
-file writer, and there are no partial files to delete. The photos written are still marked
-exported and passed to plug-in export hooks (not to Apple Photos, as for an export cancelled in
-the app); the backend's result lists them with `stopped: "cancelled"`. Unrelated outputs and earlier exports
-are untouched. In a headless batch export, a failed photo is listed as `{photo, file, error}` in
-`files` (plus `kept`, the photo's files that stay on disk, when its sidecar failed after Overwrite replaced its file) and later photos continue exporting. A failed single-photo export is an `isError` tool
-result. Transport mutexes recover poisoning.
-
-If a protocol write or flush fails, the CLI reports the output error and shuts down without
-waiting for stdin to close. Output failures are observable only when writing. An active direct
-headless export stops at the next photo boundary; a synchronous command and normal backend
-cleanup must finish first. Completed exports and library cleanup retain their usual guarantees.
-
-Library callers serving process stdin use `Server::serve_stdio(stdout())` once per process and
-exit after it returns. Its single stdin worker may remain blocked until process exit. The generic
-`Server::serve(input, output)` keeps borrowed input scoped: its caller must arrange input EOF or
-an input error, even when output fails.
-
-Connect mode and exports inside `command_batch` remain synchronous and do not report MCP
-progress or cancellation. Use a direct headless export call for this behavior.
-
-## Limiting what an agent may do
-
-The MCP server can refuse tools and commands at call time. Nothing is refused unless one of these
-environment variables is set; put them in the `env` block of the MCP client's configuration.
+- **Apple Photos (macOS):** `addToPhotos: true` + `photosAlbum` in `app.export`, or `export.addToPhotos {paths, album?, wait?}` (`wait` true headless, false/refused in desktop app). Serialized (1 active import; export reserves before write); refused on non-macOS before writing. See [apple-photos.md](apple-photos.md#how-it-works).
+- **Delete from Disk:** `photo.deleteFromDisk {ids?, confirm}` trashes files + XMP sidecars in 1 undo step; requires `confirm: true`; refused headless without FS or on web.
+- **Headless export progress & cancellation:** Direct `export`, `command_run`/`run_command` `app.export`, and `cmd_app_export` emit strictly increasing photo-count notifications (≤ 10 Hz + final) when `_meta.progressToken` is set. `ping` runs at photo boundaries; `notifications/cancelled` (`params.requestId`) stops before next photo (`stopped: "cancelled"`, completed files kept & passed to export hooks, not Apple Photos). Batch failures record `{photo, file, error}` in `files` + `kept` and continue; single-photo failure = `isError`. Write/flush errors exit cleanly at next photo boundary. Use `Server::serve_stdio(stdout())` once per process or `Server::serve(input, output)` with caller-managed EOF. Connect mode & `command_batch` exports are synchronous without progress/cancellation.
 
 | Variable | Effect |
 |---|---|
-| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit` and `folder.move`, the `clipboard` tool, an import in `move` mode, and `addToPhotos` in an export |
-| `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses these command ids (exact, or `prefix.*`) and tool names |
-| `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | When set, only these tools are listed and callable |
-| `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Every export `path` / `dir` must resolve inside DIR (no `..`, no symlink out, no `sameAsOriginal`) |
-
-The check runs on every `tools/call`, so `run_command`, `command_run`, `command_batch` and the
-`cmd_*` tools cannot get around it; `tools/list` leaves out what a call would be refused. A refusal
-comes back as a tool error that says why. The paths are checked just before the export runs, not
-held open: this limits a helpful agent's mistakes and a prompt-injected one's reach, it is not a
-sandbox against a process that can race the filesystem.
+| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `clipboard`, `import` `move`, export `addToPhotos` |
+| `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses listed command IDs (exact / `prefix.*`) & tool names |
+| `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | Allowlist for `tools/list` and `tools/call` |
+| `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |

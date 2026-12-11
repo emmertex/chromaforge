@@ -2032,7 +2032,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     draw_face_overlay(app, ui, &p, &resp, &map, d.orientation, id);
                 } else if browsing {
                     // no Develop picker works on a browsed photo: a click only zooms, as in Library
-                    click_zoom_and_pan(app, &resp, img, pane);
+                    frame_click(app, &resp, img, pane);
                 } else {
                     general_interaction(app, ui, &resp, &map, img, pane, native, aspect)
                 }
@@ -3615,8 +3615,17 @@ fn general_interaction(
         }
         return;
     }
-    click_zoom_and_pan(app, resp, img, canvas);
+    frame_click(app, resp, img, canvas);
     let _ = (native, aspect);
+}
+
+/// Click/drag on the frame with no tool armed: a photo zooms and pans; a clip takes the click as playback-controls
+/// focus ([`crate::video_ui::frame_pointer`]) and only pans.
+fn frame_click(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
+    let pan = |app: &mut LccApp, delta: egui::Vec2| pan_image(app, canvas, img, delta);
+    if !crate::video_ui::frame_pointer(app, resp, zoomed(img, canvas), pan) {
+        click_zoom_and_pan(app, resp, img, canvas);
+    }
 }
 
 /// The White Balance Selector's sample sizes (side of the averaged square, preview pixels).
@@ -3907,7 +3916,7 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
                 // moving: the photo follows the pointer under the box, so the box moves the other way
                 // over the photo
-                let (orig, n) = if handle == 8 { (n, orig) } else { (orig, n) };
+                let (orig, n) = if is_move_handle(usize::from(handle)) { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
                 let _ = app.run(
@@ -3981,6 +3990,17 @@ fn crop_zone(pts: &[Pos2], q: Pos2, inside: bool) -> Option<usize> {
 mod crop_zone_tests {
     use super::*;
 
+    /// Move handle is the number the geometry calls `Move` (`crop_zone` for the box inside); no other number, in or out
+    /// of range, is.
+    #[test]
+    fn the_move_handle_is_the_geometrys_own() {
+        let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
+        assert_eq!(crop_zone(&pts, pos2(100.0, 50.0), true).map(is_move_handle), Some(true));
+        for i in (0..8).chain([9, 255, 256, 1 << 20]) {
+            assert!(!is_move_handle(i), "{i}");
+        }
+    }
+
     #[test]
     fn edges_grab_along_their_whole_length_and_hostile_points_never_panic() {
         let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
@@ -3995,6 +4015,12 @@ mod crop_zone_tests {
         assert_eq!(crop_zone(&[pos2(0.0, 0.0); 4], pos2(50.0, 50.0), true), Some(8), "a box of no size");
         assert_eq!(crop_zone(&[], pos2(1.0, 1.0), false), None);
     }
+}
+
+/// Whether overlay handle `i` is the crop's move handle: by the geometry's numbering (`CropHandle::from_index`), not a
+/// literal that would drift.
+fn is_move_handle(i: usize) -> bool {
+    u8::try_from(i).ok().and_then(lcc_geom::CropHandle::from_index) == Some(lcc_geom::CropHandle::Move)
 }
 
 /// The crop handles' names for screen readers, in `crop.drag`'s numbering: 0..3 corners, 4..7
@@ -4020,7 +4046,7 @@ fn crop_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, handles: &[Po
     let pct = |v: f64| if v.is_finite() { (v * 100.0).round() as i64 } else { 0 };
     let value = format!("left {}%, top {}%, right {}%, bottom {}%", pct(r.x0), pct(r.y0), pct(r.x1), pct(r.y1));
     for (i, name) in CROP_HANDLE_NAMES.iter().enumerate() {
-        let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
+        let Some(at) = handles.get(i).copied().or_else(|| is_move_handle(i).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
             let _ = app.run("tool.done", json!({}));
@@ -5825,15 +5851,25 @@ fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
         || crate::canvas_keys::has_focus(&resp.ctx)
 }
 
-/// The spot whose painted area or source is under `h` (the last drawn first, as it is on top).
+/// The spot whose painted area or source is under `h`. Where several are, the one whose pin is nearest, so that a
+/// spot's own centre is always its own, even under another spot's source; level, the last drawn (it is on top).
 fn spot_at(d: &DevelopSettings, map: &CanvasMap, long: f64, h: Pos2) -> Option<usize> {
-    d.spots.iter().enumerate().rev().find_map(|(i, s)| {
-        let r = ((s.size * long) as f32).max(4.0);
-        let src = s.source_offset.filter(|_| s.mode != lcc_develop::SpotMode::Fill);
-        let inside = s.points.iter().any(|q| map.screen(*q).distance(h) <= r)
-            || src.is_some_and(|o| s.points.iter().any(|q| map.screen(Point::new(q.x + o.x, q.y + o.y)).distance(h) <= r));
-        inside.then_some(i)
-    })
+    d.spots
+        .iter()
+        .enumerate()
+        .rev()
+        .flat_map(|(i, s)| {
+            let r = ((s.size * long) as f32).max(4.0);
+            let src = s.source_offset.filter(|_| s.mode != lcc_develop::SpotMode::Fill);
+            let n = s.points.len().max(1) as f64;
+            let (x, y) = s.points.iter().fold((0.0, 0.0), |a, q| (a.0 + q.x, a.1 + q.y));
+            [Some((0.0, 0.0)), src.map(|o| (o.x, o.y))].into_iter().flatten().filter_map(move |(dx, dy)| {
+                let inside = s.points.iter().any(|q| map.screen(Point::new(q.x + dx, q.y + dy)).distance(h) <= r);
+                inside.then(|| (i, map.screen(Point::new(x / n + dx, y / n + dy)).distance(h)))
+            })
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
@@ -5851,7 +5887,7 @@ fn spot_pin(p: &egui::Painter, c: Pos2, sel: bool, mode: lcc_develop::SpotMode, 
     let icon = match mode {
         lcc_develop::SpotMode::Heal | lcc_develop::SpotMode::Flat => crate::icons::Icon::Bandage,
         lcc_develop::SpotMode::Clone => crate::icons::Icon::Stamp,
-        lcc_develop::SpotMode::Remove => crate::icons::Icon::Eraser,
+        lcc_develop::SpotMode::Remove | lcc_develop::SpotMode::Cable => crate::icons::Icon::Eraser,
         lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate => crate::icons::Icon::Sparkle,
     };
     crate::icons::paint(p, icon_rect, icon, Color32::WHITE);
@@ -6169,10 +6205,23 @@ fn draw_tinted_outline(p: &egui::Painter, loops: &[Vec<Pos2>], offset: egui::Vec
     }
 }
 
+/// Clone and Heal place the source and the destination each on their own: moving the destination leaves the source
+/// where it is. A Remove spot's source goes with it.
+fn keeps_source(d: &DevelopSettings, spot: usize) -> bool {
+    use lcc_develop::SpotMode;
+    d.spots.get(spot).is_some_and(|s| matches!(s.mode, SpotMode::Clone | SpotMode::Heal))
+}
+
+/// The selected spot, when it is one a selection works on (Remove, Content-Aware, Generative).
+fn selection_target(app: &LccApp, d: &DevelopSettings) -> Option<usize> {
+    use lcc_develop::SpotMode;
+    app.session.active_spot.filter(|i| d.spots.get(*i).is_some_and(|s| matches!(s.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate)))
+}
+
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
 /// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one.
-/// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
-/// click there adds a new one.
+/// Pins are hidden until H shows them (then the Tool Overlay mode, Shift+H, says which). Hidden, a spot shows its
+/// outline while the pointer is on it, and a click there selects it.
 fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
     // sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = f64::from(map.per_long());
@@ -6192,13 +6241,22 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     // (spot, is source, screen centre, radius) of everything that can be grabbed
     let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
     // the spot under the pointer (its painted area or its source) shows its outline and both pins
-    let hot =
-        resp.hover_pos().filter(|_| !painting && matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)).and_then(|h| spot_at(d, map, long, h));
+    let pins_on = app.ui.spot_pins;
+    // (with the pins hidden, a drag keeps the spot it started on in hand once the pointer has left it)
+    let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !pins_on);
+    // (a spot's own pin lies over the photo once it shows and takes the photo's hover: read the pointer itself, or the
+    // pin goes and comes every other frame and a click on it is lost)
+    let over =
+        resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()).filter(|q| resp.rect.contains(*q) && ui.rect_contains_pointer(resp.rect)));
+    let hot = over
+        .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
+        .map(|h| pressed_at.unwrap_or(h))
+        .and_then(|h| spot_at(d, map, long, h));
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
         let sel = Some(i) == active;
         let hot = hot == Some(i);
-        if !mode.shows(sel, live) && !hot {
+        if !(pins_on && mode.shows(sel, live)) && !hot {
             continue;
         }
         let p = &pins;
@@ -6213,7 +6271,11 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let shift = match &app.gesture {
             Some(Gesture::SpotMove { spot, source, delta }) if *spot == i => {
                 let v = map.screen(Point::new(delta[0], delta[1])) - map.screen(Point::new(0.0, 0.0));
-                if *source { (egui::Vec2::ZERO, v) } else { (v, v) }
+                match (*source, keeps_source(d, i)) {
+                    (true, _) => (egui::Vec2::ZERO, v),
+                    (false, true) => (v, egui::Vec2::ZERO),
+                    (false, false) => (v, v),
+                }
             }
             _ => (egui::Vec2::ZERO, egui::Vec2::ZERO),
         };
@@ -6299,6 +6361,8 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         return;
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
+    // a stroke that takes away starts inside the selection: only a pin grabs then
+    let carving = app.ui.remove_sel_subtract && selection_target(app, d).is_some();
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
         let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
@@ -6322,12 +6386,15 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         {
             return Some(pin);
         }
+        if carving {
+            return None;
+        }
         if let Some(near) = nearest(&|g| g.3.max(12.0)) {
             return Some(near);
         }
         for (i, s) in d.spots.iter().enumerate() {
             let sel = Some(i) == active;
-            if !mode.shows(sel, live) {
+            if !(pins_on && mode.shows(sel, live)) {
                 continue;
             }
             let r = (s.size * long) as f32;
@@ -6397,7 +6464,8 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             if delta != [0.0, 0.0] {
                 // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
                 let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
+                let keep = keeps_source(d, spot);
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta, "keepSource": keep}));
                 if had_fill && !source {
                     app.toast(
                         ui.ctx(),
@@ -6440,6 +6508,34 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
+        // Special ▸ Cable Brush: the stroke snaps onto its cable and becomes a Cable spot
+        if app.ui.tool == "cable" {
+            if pts.len() >= 2 {
+                let _ = app.run("spot.cableSnap", json!({"points": pts}));
+            }
+            return;
+        }
+        // The selection row's tool takes the stroke or click: Object and Colour key always select; the brush adds to
+        // (or subtracts from) the selected spot, and starts a new spot when none is selected (+ New). Heal and Clone
+        // make a spot of every stroke.
+        let target = selection_target(app, d);
+        let tool = app.ui.remove_sel_tool.clone().or_else(|| target.map(|_| "brush".to_string()));
+        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate") || target.is_some()) {
+            let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
+            let first = pts.first().copied().unwrap_or([0.5, 0.5]);
+            let mut params = match tool.as_str() {
+                "brush" => json!({"kind": "brush", "op": op, "points": pts, "size": app.ui.remove_size}),
+                "object" => json!({"kind": "object", "op": op, "at": first}),
+                _ => json!({"kind": "colour", "op": op, "at": first, "tolerance": app.ui.remove_sel_tolerance}),
+            };
+            if let Some(o) = params.as_object_mut().filter(|_| target.is_none()) {
+                o.insert("mode".into(), json!(mode));
+            }
+            if let Err(e) = app.run_typed("spot.selection", params) {
+                app.ai_error(ui.ctx(), e, None);
+            }
+            return;
+        }
         // Remove Options ▸ Detect Objects: the stroke picks the object under it instead of being the area
         if app.ui.remove_detect_objects && matches!(mode, "remove" | "generate") {
             let mode = if mode == "generate" { "generate" } else { "fill" };
@@ -6471,7 +6567,8 @@ fn spot_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         }
         if let Some((dx, dy)) = keys.delta {
             let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-            let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: [dx, dy]}));
+            let keep = keeps_source(d, spot);
+            let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: [dx, dy], "keepSource": keep}));
             let _ = app.run("develop.endInteraction", json!({}));
         }
     }

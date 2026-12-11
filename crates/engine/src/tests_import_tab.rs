@@ -239,3 +239,38 @@ fn an_unfinished_import_is_taken_up_after_a_restart() {
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stop all (`activity.cancel` with `all`) ends a 748-photo import finish within 1 s on the UI thread (flags and queues
+/// only, no waiting); the finish is gone for good: not in memory, not in the library file, not resumed on reopen
+/// (6 Dec: a 746-photo finish could not be stopped and a restart resumed it).
+#[test]
+fn stop_all_ends_a_748_photo_finish_and_a_restart_does_not_resume_it() {
+    let dir = temp_dir("finish-stop-all");
+    let (lib, photos) = (dir.join("lib"), dir.join("photos"));
+    std::fs::create_dir_all(&photos).unwrap();
+    png(&photos.join("p0.png"), 10);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.import", &json!({"paths": [photos.to_string_lossy()]})).unwrap();
+        // 748 ids (non-photos are skipped by the work)
+        let plan = crate::finishing::FinishPlan { ids: (1..=748).collect(), previews: "none".into() };
+        s.finishing_started(plan, None);
+        assert_eq!(kept_plan(&mut s).map(|p| p.ids.len()), Some(748), "the finish is kept in the library");
+        let t0 = std::time::Instant::now();
+        let r = s.execute("activity.cancel", &json!({"all": true})).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "stopped within a second: {:?}", t0.elapsed());
+        assert!(r["cancelled"].as_u64().unwrap_or(0) >= 1, "the finish counts as stopped: {r}");
+        assert!(s.finishing.is_none() && s.finish_pending.is_none(), "nothing left at work");
+        assert!(!s.finishing_tick());
+        assert!(kept_plan(&mut s).is_some_and(|p| p.ids.is_empty()), "forgotten in the library too");
+        s.close_library().unwrap();
+    }
+    // restart (app quit or killed after the stop)
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.finish_pending.is_none(), "not taken up again");
+    assert!(!s.finishing_tick());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

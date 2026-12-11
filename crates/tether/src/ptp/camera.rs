@@ -1,7 +1,3 @@
-//! A camera session over any [`Transport`]: the generic PTP operations tethering needs, and the
-//! exposure readouts of the tether bar (shutter, aperture, ISO, white balance, exposure
-//! compensation, battery).
-
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -11,10 +7,8 @@ use super::transport::{Event, Transport};
 use super::vendor::{self, Vendor};
 use super::{FORMAT_ASSOCIATION, MAX_DATA, PtpError, ev, op, prop, rc};
 
-/// The session id the app opens.
 const SESSION_ID: u32 = 1;
 
-/// A connected camera with an open session.
 pub struct Camera {
     link: Box<dyn Transport>,
     tid: u32,
@@ -23,24 +17,17 @@ pub struct Camera {
     live_view: bool,
 }
 
-/// One readout of the tether bar.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Readout {
-    /// `shutter`, `aperture`, `iso`, `wb`, `ev`, `battery`.
     pub name: &'static str,
-    /// The raw PTP value.
     pub value: Option<i64>,
-    /// As shown ("1/250", "f/5.6", "ISO 400", "Daylight").
     pub label: String,
     pub writable: bool,
-    /// The settable values, as labels (empty: not settable or no list).
     pub choices: Vec<String>,
 }
 
-/// The readouts the camera offers, in tether bar order.
 pub type Readouts = Vec<Readout>;
 
-/// The tether bar's properties: (name, PTP code).
 pub const READOUTS: [(&str, u16); 6] = [
     ("shutter", prop::EXPOSURE_TIME),
     ("aperture", prop::F_NUMBER),
@@ -50,12 +37,10 @@ pub const READOUTS: [(&str, u16); 6] = [
     ("battery", prop::BATTERY_LEVEL),
 ];
 
-/// The PTP code of a readout name.
 pub fn prop_code(name: &str) -> Option<u16> {
     READOUTS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
 }
 
-/// A property value as shown.
 pub fn format_value(code: u16, v: &PropValue) -> String {
     let Some(i) = v.as_int() else {
         return match v {
@@ -107,10 +92,8 @@ pub fn format_value(code: u16, v: &PropValue) -> String {
 }
 
 impl Camera {
-    /// Read the device info and open a session.
     pub fn open(link: Box<dyn Transport>, usb_vendor: Option<u16>) -> Result<Camera, PtpError> {
         let mut c = Camera { link, tid: 0, info: DeviceInfo::default(), vendor: Vendor::Other, live_view: false };
-        // GetDeviceInfo is allowed outside a session (transaction id 0)
         let (r, data) = c.link.transact(op::GET_DEVICE_INFO, 0, &[], None)?;
         if r.code != rc::OK {
             return Err(PtpError::Response(r.code));
@@ -129,7 +112,6 @@ impl Camera {
         self.tid
     }
 
-    /// Run an operation; an answer other than OK is an error.
     pub fn run(&mut self, code: u16, params: &[u32], data_out: Option<&[u8]>) -> Result<Vec<u8>, PtpError> {
         let tid = self.next_tid();
         let (r, data) = self.link.transact(code, tid, params, data_out)?;
@@ -146,12 +128,10 @@ impl Camera {
         self.link.describe()
     }
 
-    /// Whether the camera can be fired from the app.
     pub fn can_capture(&self) -> bool {
         self.info.supports(op::INITIATE_CAPTURE)
     }
 
-    /// Fire the shutter (InitiateCapture on the default storage and format).
     pub fn capture(&mut self) -> Result<(), PtpError> {
         if !self.can_capture() {
             return Err(PtpError::Unsupported(format!(
@@ -162,8 +142,6 @@ impl Camera {
         self.run(op::INITIATE_CAPTURE, &[0, 0], None).map(|_| ())
     }
 
-    /// Events that arrived, waiting at most `timeout` for the first and then taking what is
-    /// queued (at most 64).
     pub fn poll_events(&mut self, timeout: Duration) -> Result<Vec<Event>, PtpError> {
         let mut out = Vec::new();
         let mut wait = timeout;
@@ -177,7 +155,6 @@ impl Camera {
         Ok(out)
     }
 
-    /// The objects a capture made: object-added events until capture-complete (or `timeout`).
     pub fn wait_capture(&mut self, timeout: Duration) -> Result<Vec<u32>, PtpError> {
         let until = Instant::now() + timeout;
         let mut added = Vec::new();
@@ -201,12 +178,10 @@ impl Camera {
         ObjectInfo::parse(&self.run(op::GET_OBJECT_INFO, &[handle], None)?)
     }
 
-    /// Whether `handle` is a folder (associations are never downloaded).
     pub fn is_folder(info: &ObjectInfo) -> bool {
         info.format == FORMAT_ASSOCIATION
     }
 
-    /// The object's bytes.
     pub fn download(&mut self, handle: u32) -> Result<Vec<u8>, PtpError> {
         let b = self.run(op::GET_OBJECT, &[handle], None)?;
         if b.len() > MAX_DATA {
@@ -223,7 +198,6 @@ impl Camera {
         PropDesc::parse(&self.run(op::GET_DEVICE_PROP_DESC, &[u32::from(code)], None)?)
     }
 
-    /// Set a property, checked against its description first.
     pub fn set_prop(&mut self, code: u16, v: &PropValue) -> Result<(), PtpError> {
         let d = self.prop_desc(code)?;
         if !d.writable {
@@ -237,7 +211,6 @@ impl Camera {
         self.run(op::SET_DEVICE_PROP_VALUE, &[u32::from(code)], Some(&w.0)).map(|_| ())
     }
 
-    /// Set the readout `name` to a value given as its label ("1/250", "f/8") or raw number.
     pub fn set_readout(&mut self, name: &str, value: &str) -> Result<(), PtpError> {
         let code = prop_code(name).ok_or_else(|| PtpError::Unsupported(format!("unknown setting `{name}`")))?;
         let d = self.prop_desc(code)?;
@@ -251,7 +224,6 @@ impl Camera {
         self.set_prop(code, &v)
     }
 
-    /// The readouts the camera supports.
     pub fn readouts(&mut self) -> Readouts {
         let mut out = Vec::new();
         for (name, code) in READOUTS {
@@ -270,12 +242,10 @@ impl Camera {
         out
     }
 
-    /// Whether live view is known for this camera.
     pub fn has_live_view(&self) -> bool {
         self.vendor.live_view_ops().is_some_and(|(start, frame, _)| self.info.supports(start) && self.info.supports(frame))
     }
 
-    /// One live view frame (a JPEG).
     pub fn live_view_frame(&mut self) -> Result<Vec<u8>, PtpError> {
         let Some((start, frame, _)) = self.vendor.live_view_ops().filter(|_| self.has_live_view()) else {
             return Err(PtpError::Unsupported(format!("live view on {}", self.name())));
@@ -295,7 +265,6 @@ impl Camera {
         self.live_view = false;
     }
 
-    /// End the session (errors ignored: the camera may already be gone).
     pub fn close(mut self) {
         self.stop_live_view();
         let _ = self.run(op::CLOSE_SESSION, &[], None);

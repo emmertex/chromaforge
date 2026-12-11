@@ -1,8 +1,3 @@
-//! Plug-in updates in the Plug-in Manager: a stamped, signed plug-in with a feed has a *Check for
-//! updates* box (off by default); opening the window checks the feeds turned on; the update found
-//! shows with its version, notes and the groups its feed declares; **Update** downloads and
-//! installs it, and asks first when the file wants groups the feed didn't declare.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +10,8 @@ const T: Duration = Duration::from_secs(60);
 const ID: &str = "test.uiupdates";
 const FEED: &str = "https://feed.test/ui-updates.json";
 
-/// One test at a time puts its own fetcher on the process's plug-in manager.
 pub(crate) static FETCHER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Serves feeds and files from a map; anything else is a 404.
 #[derive(Debug, Default)]
 pub(crate) struct Served(pub(crate) std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
 
@@ -29,8 +22,6 @@ impl lcc_plugins::Fetch for Served {
     }
 }
 
-/// Version `version` of plug-in [`ID`], stamped with its manifest and signed with the key whose
-/// seed is all 7s, asking for `permissions`; it answers every call with `{}`.
 fn module(version: &str, permissions: Value) -> Vec<u8> {
     let manifest =
         json!({"id": ID, "name": "Updated", "version": version, "requires": ["updates"], "updateUrl": FEED, "permissions": permissions}).to_string();
@@ -49,7 +40,6 @@ fn module(version: &str, permissions: Value) -> Vec<u8> {
     sign(&wat::parse_str(&src).unwrap())
 }
 
-/// `bytes` with an author signature section appended, as `plugin-stamp sign` writes it.
 pub(crate) fn sign(bytes: &[u8]) -> Vec<u8> {
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;
@@ -94,15 +84,11 @@ fn version() -> Option<String> {
     Some(m.as_ref()?.get(ID)?.plugin.manifest().version.clone())
 }
 
-/// Runs frames until the update worker is done and its result is on screen.
 fn finish(h: &mut Headless) {
     assert!(h.step_until(T, |_| !crate::panels::plugins::updates_running()), "the update worker finished");
     h.settle(T);
 }
 
-/// AC-3, AC-5, AC-6: off by default and not checked; turned on, the window's opening checks; the
-/// row shows the update from the feed; Update asks about an undeclared group and installs on
-/// Update Anyway; nothing new is granted.
 #[test]
 fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -110,12 +96,12 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
     let v1 = module("1.0.0", json!({"catalog": true}));
     let v2 = module("2.0.0", json!({"catalog": true, "metadataWrite": true, "crop": true}));
     let served = Arc::new(Served::default());
-    // the feed declares crop but not metadataWrite
+
     let entry = json!({"id": ID, "version": "2.0.0", "url": "https://feed.test/ui-v2.wasm", "sha256": sha256(&v2),
         "permissions": ["catalog", "crop"], "changelog": "https://feed.test/CHANGELOG.md", "notes": "Writes <b>captions</b> now."});
-    served.0.lock().unwrap().insert(FEED.into(), json!({"ui-updates": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert(FEED.into(), json!({"format": 1, "ui-updates": entry}).to_string().into_bytes());
     served.0.lock().unwrap().insert("https://feed.test/ui-v2.wasm".into(), v2);
-    // the manager is the process's: its fetcher goes back to the network however the test ends
+
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -141,13 +127,11 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
         h.settle(T);
     };
 
-    // off by default: the box shows, and opening the window checks nothing
     page(&mut h, true);
     assert!(has(&h, &format!("pluginUpdateCheck:{ID}")), "a signed, stamped plug-in with a feed has the box");
     finish(&mut h);
     assert!(!shown(&h, "Version 2.0.0 is available"), "{:?}", h.painted_text());
 
-    // turned on, then the window opened again: it checks and shows the update from the feed
     let r = h.request("engine.execute", json!({"command": "plugin.setUpdateCheck", "params": {"id": ID, "on": true}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let _ = h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": false}}), T);
@@ -160,7 +144,6 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
     assert!(has(&h, &format!("link:plugin-updateChangelog-{ID}")));
     assert_eq!(version().as_deref(), Some("1.0.0"), "nothing installs by itself");
 
-    // Update: the file asks for a group the feed didn't declare, so it asks first
     assert!(h.click_as_user(&format!("button:pluginUpdate:{ID}")));
     finish(&mut h);
     assert!(shown(&h, "It asks for more than its update feed said:") && shown(&h, "Write photo metadata"), "{:?}", h.painted_text());
@@ -173,9 +156,6 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
     assert!(!shown(&h, "Version 2.0.0 is available"), "the offer goes once installed: {:?}", h.painted_text());
 }
 
-/// The plug-in's page says when its last check ran, whatever it found: nothing before the first
-/// check, "just now" after Check Now on an up-to-date plug-in, the time since for an older one, and
-/// "just now" for a time in the future (a clock that moved back).
 #[test]
 fn the_page_says_when_the_last_check_ran() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -183,7 +163,7 @@ fn the_page_says_when_the_last_check_ran() {
     let v1 = module("1.0.0", json!({"catalog": true}));
     let served = Arc::new(Served::default());
     let entry = json!({"id": ID, "version": "1.0.0", "url": "https://feed.test/ui-v1.wasm", "sha256": sha256(&v1)});
-    served.0.lock().unwrap().insert(FEED.into(), json!({"ui-updates": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert(FEED.into(), json!({"format": 1, "ui-updates": entry}).to_string().into_bytes());
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -214,7 +194,6 @@ fn the_page_says_when_the_last_check_ran() {
     finish(&mut h);
     assert_eq!(last(&h).as_deref(), Some("Last checked just now"), "{:?}", h.painted_text());
 
-    // a check made earlier, and one stamped in the future
     let restamp = |h: &mut Headless, at: i64| {
         {
             let mut g = lcc_engine::cmd::plugins::manager();

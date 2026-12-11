@@ -323,6 +323,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::ConfirmPurge { all: true, .. } => "Empty Recently Deleted",
         Dialog::ConfirmPurge { .. } => "Delete Permanently",
+        Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
@@ -1849,7 +1850,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::ChartProfile { opts } => crate::chart_profile::body(app, ui, opts),
                 Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
                 Dialog::AiModels { error } => crate::panels::ai_models::body(app, ui, error),
-                Dialog::GenfillConsent { provider, index, prompt, variations } => crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *variations),
+                Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
+                    crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *fill, *variations)
+                }
                 Dialog::KeywordTag {
                     editing,
                     name,
@@ -2022,6 +2025,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         egui::RichText::new(crate::i18n::tr("Their edits, keywords and collection memberships are removed; the files on disk are kept."))
                             .color(t.text_dim),
                     );
+                }
+                Dialog::ConfirmRemoval { question, .. } => {
+                    ui.label(question.as_str());
                 }
                 Dialog::MovePhotos { ids, name, dont_ask, .. } => {
                     let n = ids.len();
@@ -2366,6 +2372,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
                     Dialog::ConfirmPurge { all: true, .. } => "Empty",
                     Dialog::ConfirmPurge { .. } => "Delete Permanently",
+                    Dialog::ConfirmRemoval { .. } => "Remove",
                     Dialog::SaveEffect { .. } => "Create",
                     Dialog::MovePhotos { .. } => "Move",
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
@@ -2393,7 +2400,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
                     Dialog::SamModel { error, .. } if error.is_some() || sam_failed => "Try Again",
                     Dialog::SamModel { .. } => "Download",
-                    Dialog::GenfillConsent { .. } => "Generate",
+                    Dialog::GenfillConsent { fill: true, .. } => "Generate",
+                    Dialog::GenfillConsent { .. } => "Remove",
                     Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
@@ -3192,9 +3200,9 @@ pub(crate) fn album_entries(cat: &lcc_catalog::Catalog, editing: Option<u64>) ->
 
 pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
-        Dialog::GenfillConsent { provider, index, prompt, variations } => {
+        Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
             app.run("genfill.consent", json!({"provider": provider, "accept": true}))?;
-            crate::panels::genfill::send(app, provider, *index, prompt, *variations)
+            crate::panels::genfill::send(app, provider, *index, prompt, *fill, *variations)
         }
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
@@ -3677,6 +3685,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::ConfirmPurge { all: true, .. } => app.run("library.emptyRecentlyDeleted", json!({})),
         Dialog::ConfirmPurge { .. } => app.run("photo.deletePermanently", json!({})),
+        Dialog::ConfirmRemoval { mask, mode, .. } => app.run("spot.fromMask", json!({"mask": mask, "mode": mode, "confirm": true})),
         Dialog::MovePhotos { ids, folder, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there
@@ -5824,6 +5833,7 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         Dialog::ConfirmDelete { .. }
         | Dialog::ConfirmDeleteSources { .. }
         | Dialog::ConfirmPurge { .. }
+        | Dialog::ConfirmRemoval { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::RemoveFolder { .. }

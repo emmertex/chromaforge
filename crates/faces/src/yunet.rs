@@ -1,29 +1,14 @@
-//! The YuNet face detector (232 KB, MIT, downloaded by the user in Settings ▸ Faces), run by the app's own small
-//! interpreter ([`crate::net`]): no extra runtime.
-//!
-//! A photo is shrunk (never enlarged) until its long edge fits [`Options::long_edge`], padded at the right and bottom
-//! to a multiple of 32 (the network is fully convolutional, so the input needn't be its file's 640 × 640 square: this
-//! is how OpenCV's `FaceDetectorYN` and the published WIDER FACE figures run it), the network gives a score, a box
-//! and five landmarks for every cell of three grids (strides 8, 16 and 32), and the cells above the score threshold
-//! are decoded, de-duplicated by non-maximum suppression and mapped back to the photo as fractions of its width and
-//! height.
-//!
-//! The pixels come from the caller as plain 8-bit RGB; this module has no image types of its own.
+//! YuNet face detector on `crate::net`: resizes photo to `long_edge` (padded to 32), decodes 8/16/32-stride grids, NMS, normalizes to [0,1].
 
 use crate::graph;
 use crate::net::{Net, NetError, Tensor};
 
 const STRIDES: [usize; 3] = [8, 16, 32];
-/// Largest photo side we accept.
 const MAX_SIDE: usize = 65_536;
-/// Candidate cells kept before suppression, so a hostile or noisy output cannot make it slow.
 const MAX_CANDIDATES: usize = 5000;
-/// Largest network input side: memory for the stride-8 feature maps grows with its square.
+/// Memory for stride-8 feature maps grows with `MAX_INPUT^2`.
 pub const MAX_INPUT: usize = 4096;
-/// The long edge a scan gives the network. YuNet finds faces down to about 10 px, so the input size decides how small
-/// a face it can find: squeezed into its file's 640 × 640 square it missed the back rows of group photos (WIDER FACE
-/// hard 59.8 against the published 75.0, which OpenCV measures at each photo's own size, 1024 px wide); at 1024 px it
-/// reaches the published figures (hard 76.6) for about 1.5 times the time (docs/faces.md).
+/// 1024 px long edge reaches published WIDER FACE hard 76.6 (640 px misses small faces in group shots).
 pub const SCAN_LONG_EDGE: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]

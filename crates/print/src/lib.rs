@@ -1,24 +1,6 @@
-//! The Print module's back end.
-//!
-//! * [`job`]: print settings ([`PrintSettings`]: page setup, layout style, image settings, page
-//!   options, print job) and [`PrintSettings::build`], which turns them and a list of photos into
-//!   a `lcc-layout` [`lcc_layout::Document`]; built-in print templates ([`job::builtin_templates`]).
-//! * [`text`]: [`text::ShapedText`], the `lcc-layout` text renderer over the `lcc-text` shaper,
-//!   also used for vector PDF text.
-//! * [`output`]: PDF (photos, shaped text with embedded subset fonts, graphics, crop marks, an
-//!   optional ICC OutputIntent) and JPEG output.
-//! * [`color`]: Print Adjustment and the conversion into the printer profile (8 and 16 bit).
-//! * [`ipp`]: IPP/1.1 printing to CUPS (and any IPP Everywhere printer) in pure Rust, over
-//!   `ipp://` or `ipps://` (TLS through `lcc-net`, with pinned or trust-on-first-use certificates),
-//!   with the printer's own options (paper type, tray, quality, two-sided).
-//! * [`send`]: render, submit (PDF, else JPEG pages) with copies, and follow the job state.
-//! * [`testprinter`]: a virtual IPP printer on localhost for tests and CI.
-//!
-//! Photos come in through `lcc_layout::render::PhotoSource`, which the engine implements with
-//! its export renderer, so prints match exports. Print sharpening ([`job::PrintSharpening`]) is
-//! applied by the engine to the rendered photos at their printed size, not here.
-//!
-//! Sources: own design; IPP after RFC 8010/8011 (see [`ipp`]).
+//! Print backend: layout settings (`job`), shaped text (`text`), PDF/JPEG output (`output`),
+//! printer ICC/adjustments (`color`), pure-Rust IPP/1.1 (`ipp`), job submission (`send`), and virtual printer (`testprinter`).
+//! Sources: own design; IPP after RFC 8010/8011.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]

@@ -22,7 +22,6 @@ pub struct CollectionConfig {
     pub sidecars: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// One publish service.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConfig {
@@ -50,7 +49,6 @@ impl ServiceConfig {
     }
 }
 
-/// Every publish service of a library.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PublishConfig {
@@ -95,14 +93,13 @@ impl PublishConfig {
         Ok(c)
     }
 
-    /// Write `publish.json` atomically.
+    /// Atomic write.
     pub fn save(&self, dir: &Path) -> Result<(), PublishError> {
         let body = serde_json::to_vec_pretty(self).map_err(|e| PublishError::Config(e.to_string()))?;
         let path = dir.join(crate::FILE);
         lcc_catalog::safe_file::write_atomic(&path, &body).map_err(|e| PublishError::Io(format!("{}: {e}", path.display())))
     }
 
-    /// A new service id.
     pub fn alloc_id(&mut self) -> String {
         loop {
             self.next_id = self.next_id.saturating_add(1);
@@ -119,7 +116,6 @@ impl PublishConfig {
     pub fn service_mut(&mut self, id: &str) -> Option<&mut ServiceConfig> {
         self.services.iter_mut().find(|s| s.id == id)
     }
-    /// The service a published collection belongs to.
     pub fn service_of(&self, album: AlbumId) -> Option<&ServiceConfig> {
         self.services.iter().find(|s| s.collection(album).is_some())
     }

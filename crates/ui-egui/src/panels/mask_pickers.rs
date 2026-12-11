@@ -1,9 +1,3 @@
-//! The People and Remembered pickers under Create New Mask's tiles, and Remember as… on a mask:
-//! who a People mask is for (everyone, or one of the faces found on the photo, by name when it
-//! has one) and which parts; a remembered object (`concepts.*`) to select on this photo.
-//!
-//! Behaviour ported from OneSlips' fork (`smart_people.rs`), drawn in the app's own widgets.
-
 use crate::popup_typeahead::PopupItems;
 use lcc_catalog::PhotoId;
 use serde_json::json;
@@ -12,11 +6,9 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// The People parts offered, in Lightroom's order (none ticked: Entire Person).
 pub(crate) const PEOPLE_PARTS: [&str; 10] =
     ["Entire Person", "Face Skin", "Body Skin", "Hair", "Clothes", "Eyebrows", "Eye Sclera", "Iris and Pupil", "Lips", "Teeth"];
 
-/// The name of the photo's Face region over the face `rect` (normalized), if it has one.
 fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
     let (cx, cy) = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
     let p = app.session.catalog.photo(photo)?;
@@ -29,9 +21,6 @@ fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
         .filter(|n| !n.trim().is_empty())
 }
 
-/// The People picker (the People tile was clicked): Everyone or one of the faces on the photo
-/// (left to right, with their names), the parts, and Create Mask. Without the face model it
-/// offers Person 1–4, counted from the left.
 pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     let Some((mut person, mut parts)) = app.ui.people_pick.clone() else { return };
     // "Person 2" on the photo it was picked on is somebody else (or nobody) on another one
@@ -43,12 +32,9 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("People")).font(t.semibold(12.5)).color(t.text_label));
-    // the faces: known, or asked for once (the AI worker finds them; the panel repaints)
     let asked = app.ui.people_asked.filter(|(p, _)| *p == photo).map(|(_, at)| at.elapsed());
     let faces = match app.session.known_appearance(photo) {
         Some(f) => Some(Ok(f)),
-        // asked and still not there after a while (the worker failed: its message was shown):
-        // people counted from the left
         None if asked.is_some_and(|a| a > std::time::Duration::from_secs(20)) => Some(Err(String::new())),
         None if asked.is_some() => None,
         None => {
@@ -69,7 +55,6 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
         }
         let count = match &faces {
             Some(Ok(f)) => f.len(),
-            // no face model: people counted from the left
             Some(Err(_)) => 4,
             None => 0,
         };
@@ -137,7 +122,6 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
         }
         if create.clicked() {
             let mut p = json!({"kind": "people", "person": person, "parts": parts});
-            // a named face: by name, so a preset made from this mask finds them on other photos
             if let Some(name) = person.checked_sub(1).and_then(|i| names.get(i as usize).cloned().flatten()) {
                 crate::json_set(&mut p, "who", json!({"name": name}));
                 crate::json_set(&mut p, "person", json!(0));
@@ -152,7 +136,16 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     });
 }
 
-/// The Remembered picker: each remembered object, selected on this photo with a click.
+/// Remembered objects for the picker, or why there are none (unreadable concepts file is reported, not shown as empty
+/// and then overwritten).
+fn remembered_objects(session: &mut lcc_engine::Session) -> (Vec<String>, Option<String>) {
+    match session.concept_store_checked() {
+        Ok(s) => (s.concepts.iter().map(|c| c.name.clone()).collect(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    }
+}
+
+/// Remembered picker: click an object to select it on this photo.
 pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     if !app.ui.concept_pick {
         return;
@@ -161,8 +154,10 @@ pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("Remembered")).font(t.semibold(12.5)).color(t.text_label));
-    let names: Vec<String> = app.session.concept_store().concepts.iter().map(|c| c.name.clone()).collect();
-    if names.is_empty() {
+    let (names, problem) = remembered_objects(&mut app.session);
+    if let Some(e) = problem {
+        ui.add(egui::Label::new(egui::RichText::new(e).color(t.text_dim)).wrap());
+    } else if names.is_empty() {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(tr("Nothing remembered yet. Select a thing with any mask, then choose Remember as… in the mask's menu."))
@@ -189,8 +184,6 @@ pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// A picker's mask: a new one, or (opened from Add / Subtract / Intersect, OneSlips 1138a5edd) a component the
-/// selected mask combines by that op.
 fn add_picked(app: &mut LccApp, mut p: serde_json::Value) -> Result<serde_json::Value, String> {
     match app.mask_pick_op.take().filter(|_| app.session.active_mask.is_some()) {
         Some(op) => {
@@ -201,12 +194,37 @@ fn add_picked(app: &mut LccApp, mut p: serde_json::Value) -> Result<serde_json::
     }
 }
 
-/// Remember as… in a mask's menu: name what the mask selects (`concepts.teach`).
 pub fn remember_item(app: &mut LccApp, ui: &mut egui::Ui, mask: u32) {
     let b = ui.button(crate::i18n::tr("Remember as…"));
     register(ui.ctx(), format!("maskMenu:remember:{mask}"), b.rect);
     if b.clicked() {
         crate::panels::dialogs::prompt(app, "Remember as", "Name, e.g. Wedding dress", "", "concepts.teach", json!({"mask": mask}), "name");
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remembered_objects;
+
+    /// Unreadable concepts file: reason reported, file untouched; readable: lists objects; none is not a problem.
+    #[test]
+    fn the_remembered_picker_reports_an_unreadable_file_instead_of_an_empty_list() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-remembered-picker");
+        let file = dir.join("concepts.json");
+        std::fs::write(&file, b"{ nope").unwrap();
+        let mut s = lcc_engine::Session::new();
+        s.open_library(&dir, true).unwrap();
+        let (names, problem) = remembered_objects(&mut s);
+        assert!(names.is_empty());
+        assert!(problem.is_some_and(|p| p.contains("damaged")), "the file is said to be damaged");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ nope", "and it is not written over");
+
+        let dir = lcc_testkit::TempDir::new("lcc-ui-remembered-picker-ok");
+        let mut s = lcc_engine::Session::new();
+        s.open_library(&dir, true).unwrap();
+        assert_eq!(remembered_objects(&mut s), (Vec::new(), None), "nothing remembered is not a problem");
+        s.with_concepts(|st| st.teach("Dress", 1, serde_json::Value::Null)).unwrap().unwrap();
+        assert_eq!(remembered_objects(&mut s), (vec!["Dress".to_string()], None));
     }
 }

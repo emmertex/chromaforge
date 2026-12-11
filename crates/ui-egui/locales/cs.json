@@ -101,6 +101,7 @@
   "Select a photo, then turn this on to fill the slide behind every photo with it.": "Vyberte fotografii a zapněte tuto volbu, aby vyplnila pozadí snímku za každou fotografií.",
   "Reset layout": "Obnovit rozložení",
   "Select a photo to preview its slide": "Vyberte fotografii pro náhled jejího snímku",
+  "The window started a fresh graphics device and carries on.": "Okno spustilo nové grafické zařízení a pokračuje.",
   "The selected photo as a slide. Playback fills the screen; the aspect preview only changes this preview.": "Vybraná fotografie jako snímek. Přehrávání vyplní obrazovku; poměr stran náhledu mění pouze tento náhled.",
   "Overlays": "Překrytí",
   "Identity plate": "Označení autora",
@@ -1747,6 +1748,7 @@
   "Show in Finder": "Zobrazit ve Finderu",
   "Show in Folders": "Zobrazit ve složkách",
   "Show less": "Zobrazit méně",
+  "Stop all": "Zastavit vše",
   "Show on Map": "Zobrazit na mapě",
   "Show overlay (O)": "Zobrazit překrytí (O)",
   "Show ratings, flags and edit badges": "Zobrazit hodnocení, příznaky a odznaky úprav",
@@ -2610,5 +2612,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Zkopíruje fotografie ze zvolené složky do této složky; v kontrole to můžeš změnit",
   "Add to My Photos…": "Přidat do mých fotografií…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Prohlédne fotografie v této složce a pak je přidá do katalogu tam, kde jsou; žádný soubor se nemění",
-  "Base curve": "Základní křivka"
+  "Base curve": "Základní křivka",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Nechte prázdné, aby se odstranilo to, co je namalováno. Text popisuje, co se má do oblasti namalovat.",
+  "Add to the Remove Selection": "Přidat do výběru k odstranění",
+  "Clear the Remove Selection": "Vymazat výběr k odstranění",
+  "Undo Remove Selection Step": "Vrátit krok výběru k odstranění",
+  "Describe what to paint, or use Remove to erase.": "Popište, co se má namalovat, nebo k vymazání použijte Odebrat.",
+  "Show Spot Pins": "Zobrazit špendlíky bodů",
+  "Show Spot Pins (H)": "Zobrazit špendlíky bodů (H)",
+  "+ New": "+ Nový",
+  "Start another Remove": "Začít další odstranění"
 }

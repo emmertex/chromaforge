@@ -8,9 +8,9 @@
 //! * [`membrane_fill`]: smooth harmonic fill, used to seed the coarsest level and as a fallback.
 //! * [`dilate`]: grow a mask by a disc (exact Euclidean distance transform, [`mask`]).
 //!
-//! Buffers are interleaved `w × h × ch` floats in any colour model plus a `w × h` hole mask.
-//! Everything is deterministic (fixed-seed RNG, results independent of the thread count) and never
-//! panics on mismatched sizes: such calls return `None` or the input unchanged.
+//! Buffers are interleaved `w × h × ch` floats (any colour model) plus a `w × h` hole mask.
+//! Deterministic (fixed-seed RNG, thread-count independent) and never panics on mismatched sizes:
+//! such calls return `None` or the input unchanged.
 //!
 //! Sources: C. Barnes, E. Shechtman, A. Finkelstein, D. B. Goldman, *PatchMatch: A Randomized
 //! Correspondence Algorithm for Structural Image Editing*, SIGGRAPH 2009; Y. Wexler, E. Shechtman,
@@ -23,8 +23,12 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ai;
 pub mod mask;
 pub mod membrane;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod nn;
 pub mod patchmatch;
 pub mod structure;
 

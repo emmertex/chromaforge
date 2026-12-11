@@ -1,6 +1,3 @@
-//! Headless tests of the Import Warnings window: an import whose XMP sidecars carry settings from
-//! another editor says so in one toast line, and the window groups, selects and saves them.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -29,8 +26,7 @@ fn import_warnings_are_one_toast_line_and_a_window_that_selects_and_saves() {
         let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
         std::fs::write(dir.join(format!("IMG_{i:02}.png")), png).unwrap();
     }
-    // two photos with a profile the app doesn't have; one also kept Lightroom's Upright analysis
-    // with Upright Off (nothing lost, so no warning)
+
     std::fs::write(
         dir.join("IMG_00.xmp"),
         xmp(r#"crs:CameraProfile="Camera Portrait" crs:PerspectiveUpright="0" crs:UprightTransformCount="6" crs:UprightTransform_1="0.9,0,0,0,0.95,0,0,0,1""#),
@@ -44,7 +40,7 @@ fn import_warnings_are_one_toast_line_and_a_window_that_selects_and_saves() {
     assert_eq!(r["result"]["scanning"], true, "{r}");
     h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
     assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], true);
-    // (the toast is read as soon as the import ends: it fades in a few seconds)
+
     h.step_until(SETTLE, |h| h.app.import.is_none() && h.app.ui.toast().is_some());
 
     let toast = h.app.ui.toast().cloned().expect("a toast").text;
@@ -55,7 +51,6 @@ fn import_warnings_are_one_toast_line_and_a_window_that_selects_and_saves() {
     assert_eq!(report.groups.len(), 1, "one reason, no Upright warning: {}", report.text());
     assert!(report.groups[0].title.contains("Camera Portrait"));
 
-    // Select These Photos: both photos, in All Photos
     h.settle(Duration::from_millis(300));
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:importWarnings.select.0"}), T)["ok"], true);
     h.settle(Duration::from_millis(300));
@@ -65,14 +60,12 @@ fn import_warnings_are_one_toast_line_and_a_window_that_selects_and_saves() {
     names.sort();
     assert_eq!(names, ["IMG_00.png", "IMG_01.png"]);
 
-    // the full list saves as text
     let out = dir.join("report.txt");
     let r = h.request("engine.execute", json!({"command": "file.saveImportWarnings", "params": {"path": out.to_string_lossy()}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("IMG_00.png") && text.contains("IMG_01.png") && !text.contains("IMG_02.png"), "{text}");
 
-    // Close, and File ▸ More Imports ▸ Import Warnings… opens it again
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:importWarnings.close"}), T)["ok"], true);
     h.settle(Duration::from_millis(300));
     assert!(!h.app.import_report.as_ref().unwrap().open);

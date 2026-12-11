@@ -1,6 +1,3 @@
-//! Never-crash (P6.2): a damaged or hand-edited `tether.json` is an error or a usable session,
-//! never a panic.
-
 use lcc_tether::{StudioSession, safe_session_name};
 
 #[test]

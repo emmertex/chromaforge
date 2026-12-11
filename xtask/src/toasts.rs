@@ -1,16 +1,4 @@
-//! `cargo xtask toasts` (a step of `ci`): every place the app raises an on-screen message is on the list in
-//! `crates/ui-egui/toasts.json`, every entry still has its place, and no text that came from an error reaches the
-//! screen through a plain toast. It reads the source only (`crates` and `apps`), outside test code.
-//!
-//! A site is a call of one of the entry points in [`CALLS`] or a `Toast::new` / `Toast::sticky`. Its key is the file,
-//! the function, the entry point and the message's first string literal (numbered when the same one repeats), so an
-//! edit above a site doesn't change its entry. `tools/toast_sites.py` writes the list and shares this key scheme:
-//! `python3 tools/toast_sites.py` adds new sites and drops gone ones, keeping the classes written by hand.
-//!
-//! Not seen: a `Toast { … }` struct literal (the only ones are in test modules) and an error that reaches a plain toast
-//! through a function parameter; the check follows names inside one function.
-//!
-//! Own design.
+//! `cargo xtask toasts`: verify every toast call in `crates/`/`apps/` is in `crates/ui-egui/toasts.json` and no error text leaks to a plain toast.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

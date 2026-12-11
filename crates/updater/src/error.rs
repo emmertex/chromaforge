@@ -1,36 +1,18 @@
-//! The one error type: everything a check, download or install can fail with, worded for a dialog
-//! (no panics, no placeholders).
-
-/// What a build without an update key answers to a download or an install.
 pub const NO_KEY: &str = "this build can't verify updates (it was made without an update key), so it does not download or install them; get the new version from its release page";
 
-/// Why an update check, download or install did not finish.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateError {
-    /// The machine's platform has no release artifact (nothing to update with).
     Unsupported(String),
-    /// The release feed could not be read at all.
     Net(String),
-    /// The server answered a status we can't use (`404`, `403` rate-limited…).
     Http { code: u16, what: String },
-    /// The feed is not the JSON we expect.
     Parse(String),
-    /// A feed, file or checksum list that is not `https://` (what, and where).
     Insecure(String),
-    /// The newest release has no file for this platform.
     NoAssetFor { version: String, target: String },
-    /// The download did not match its expected size or SHA-256.
     Verify(String),
-    /// The release's signed checksum list did not vouch for the file: missing, unreadable, not
-    /// signed by this build's key, or silent about the file.
     Signature(String),
-    /// This build carries no update key, so it cannot verify an update and installs none.
     NoKey,
-    /// Writing the downloaded file failed (permissions, disk space).
     Io(String),
-    /// Installing the downloaded file failed.
     Install(String),
-    /// The user cancelled.
     Cancelled,
 }
 

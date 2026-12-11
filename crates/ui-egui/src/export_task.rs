@@ -1,14 +1,3 @@
-//! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
-//! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
-//! thread ([`lcc_engine::export::prepare_export`]: cheap, ~17 µs per JPEG photo, but it needs the session;
-//! the lookup of the library's originals they are checked against is made by the worker's first check, not
-//! there, FX-232) and rendered, encoded and written on the worker (several side by side:
-//! [`run_batch_cancellable`]); its row in the
-//! activity stack shows the count, the file in progress and ✕ (issue #345).
-//!
-//! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
-//! synchronously as before.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -21,23 +10,20 @@ use crate::LccApp;
 
 pub struct ExportTask {
     pub total: usize,
-    /// Photos started so far and the file in progress.
+
     pub progress: Arc<Mutex<(usize, String)>>,
     pub cancel: Arc<AtomicBool>,
-    /// The files (per-photo results), what [`AfterExport`] did with them (`applePhotos`) and
-    /// whether the export was cancelled (as the worker saw it when the batch ended).
+
     rx: Receiver<Result<(Vec<Value>, Option<Value>, bool), String>>,
-    /// The export's row in the activity stack (`activity.cancel` sets `cancel`).
+
     guard: TaskGuard,
-    /// `app.export {pluginDestination}`: the plug-in export destination the files go to when done.
+
     pub plugin_destination: Option<Value>,
-    /// The JPEG quality asked for when a file-size limit is set: the toast says when the limit
-    /// settled below it ([`limit_quality_note`]).
+
     limit_from: Option<u8>,
 }
 
 impl ExportTask {
-    /// A task without a plug-in destination (contact sheets, timelapses).
     pub(crate) fn new(
         total: usize,
         progress: Arc<Mutex<(usize, String)>>,
@@ -48,34 +34,26 @@ impl ExportTask {
         Self { total, progress, cancel, rx, guard, plugin_destination: None, limit_from: None }
     }
 
-    /// `{total, done, current}` for `ui.inspect`.
     pub fn status(&self) -> Value {
         let (done, current) = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
         json!({"total": self.total, "done": done, "current": current})
     }
 }
 
-/// An image export asked for while another runs (issue #2965): it waits its turn instead of being refused, and
-/// starts when the exports before it have ended. Its photos are prepared when it is asked for, so it exports them
-/// as they were then. Its row in the activity stack says it is waiting; ✕ there drops it.
 pub struct Queued {
     items: Vec<PreparedExport>,
     opts: ExportOptions,
     to: Destination,
-    /// What to do with the files; `None`: decided when it starts, so a running export that holds the Apple Photos
-    /// import doesn't stop this one from waiting for it.
+
     after: Option<AfterExport>,
     then: Option<Then>,
     cancel: Arc<AtomicBool>,
-    /// The waiting row; dropped (gone from the stack) when the export starts or is dropped.
+
     row: TaskGuard,
-    /// `app.export {pluginDestination}`, handed to the task when it starts.
+
     pub plugin_destination: Option<Value>,
 }
 
-/// Start exporting `items` in the background, then do `after` with the files written (Add to Apple
-/// Photos; `None`: work it out from `opts` when the export starts). Errors per photo are collected, not fatal.
-/// While another export runs it is queued behind it ([`Queued`]); the result then says `queued: n`.
 pub fn start(
     app: &mut LccApp,
     items: Vec<PreparedExport>,
@@ -86,12 +64,8 @@ pub fn start(
     start_then(app, items, opts, to, after, None)
 }
 
-/// What a worker does with the files once the batch has written them (File ▸ Email Photo… hands
-/// them to the mail program): its result is added to the batch's results as one more entry, and it
-/// is not run for a cancelled batch.
 pub type Then = Box<dyn FnOnce(&[Value]) -> Option<Value> + Send>;
 
-/// [`start`] with a step to run on the worker when the files are written ([`Then`]).
 pub fn start_then(
     app: &mut LccApp,
     items: Vec<PreparedExport>,
@@ -113,10 +87,6 @@ pub fn start_then(
     start_now(app, items, opts, to, after, then)
 }
 
-/// The next queued export that hasn't been dropped, started now. One that adds to Apple Photos waits while another
-/// import holds Photos ([`poll`] tries again). The library may have grown while it waited, so what it writes is
-/// checked against the originals as they are now. One that can't start says why, on screen for longer, and the one
-/// after it is tried.
 fn start_next(app: &mut LccApp, ctx: &egui::Context) {
     app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
     while let Some(q) = app.export_queue.front() {
@@ -156,7 +126,6 @@ fn start_now(
     after: Option<AfterExport>,
     then: Option<Then>,
 ) -> Result<Value, String> {
-    // a queued export reserves Apple Photos now, when the one before it has let go of it
     let after = match after {
         Some(after) => after,
         None => app.session.after_export(&opts)?,
@@ -168,23 +137,23 @@ fn start_now(
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     let (p, c) = (progress.clone(), cancel.clone());
-    // one batch row: the photos done, the time left; the export says how it went itself
+
     let guard = app.session.activity.start_batch("export", "Exporting", Cancel::Flag(cancel.clone()));
     guard.reports_itself();
     guard.progress(0, total as u64);
     let row = guard.handle();
-    // video clips stop within a frame on ✕ and show how far the movie is
+
     if items.iter().any(PreparedExport::is_video) {
         let r = row.clone();
         let progress: lcc_engine::export_video::VideoProgress =
             Arc::new(move |name: &str, x: f64| r.detail(&format!("{name} {:.0}%", x.clamp(0.0, 1.0) * 100.0)));
         set_video_hooks(&mut items, &lcc_engine::export_video::VideoHooks { cancel: cancel.clone(), progress: Some(progress) });
     }
-    // translated here: the language is the UI thread's, and the worker would show English
+
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        // (the cancel flag is watched while photos render too: a cancel stops within a second)
+
         let flag = Some(c.clone());
         let r = run_batch_cancellable(
             items,
@@ -203,8 +172,6 @@ fn start_now(
         );
         let r = r.map(|files| {
             if !after.is_none() {
-                // Photos can't be stopped once asked: no ✕ from here, before the last look at
-                // the cancel flag, so a cancel either stops the export before Photos or is refused
                 row.set_cancellable(false);
                 if let Ok(mut g) = p.lock() {
                     g.1 = adding;
@@ -228,7 +195,6 @@ fn start_now(
     Ok(json!({"background": true, "total": total}))
 }
 
-/// Export a single paginated PDF with the same activity row and cancellation as image exports.
 pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
@@ -262,7 +228,7 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
                 }
                 Ok(vec![json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "contactSheet": true})])
             });
-        // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
+
         let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -275,8 +241,6 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     Ok(json!({"background": true, "total": total}))
 }
 
-/// Print the session's current print (`print.get`) to a PDF in the background, with the same
-/// activity row and cancellation as the other exports.
 pub fn start_print(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     use lcc_engine::print::{compose, output};
     if app.export.is_some() {
@@ -328,7 +292,6 @@ pub fn start_print(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     Ok(json!({"background": true, "total": total}))
 }
 
-/// The toast's account of [`AfterExport::run`]'s Apple Photos outcome.
 pub fn apple_photos_note(outcome: &Value) -> String {
     if let Some(e) = outcome.get("error").and_then(Value::as_str) {
         return crate::i18n::tr_format!("not added to Apple Photos: {e}", e = e);
@@ -350,8 +313,6 @@ pub fn apple_photos_note(outcome: &Value) -> String {
     m
 }
 
-/// Per frame: when an Apple Photos import that no export task reports finishes (`app.export`
-/// without `background`, `export.addToPhotos`), say how it went.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn poll_photos(app: &mut LccApp, ctx: &egui::Context) {
     let jobs = app.session.apple_photos_imports.all();
@@ -371,15 +332,11 @@ pub fn poll_photos(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// No Apple Photos on the web.
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LccApp, _: &egui::Context) {}
 
-/// Below this JPEG quality a file-size limit leaves smooth areas such as skies blotchy (issue #3033).
 const LOW_LIMIT_QUALITY: u64 = 40;
 
-/// The toast's account of a file-size limit set with quality `requested`: the lowest quality it
-/// settled on across `files`, and what to do when that is low. None when the limit lowered no file.
 pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
     let q = files.iter().filter_map(|f| f.get("quality").and_then(Value::as_u64)).filter(|&q| q < u64::from(requested)).min()?;
     Some(if q < LOW_LIMIT_QUALITY {
@@ -389,10 +346,8 @@ pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
     })
 }
 
-/// Per frame: keep the activity row up to date; when the batch finishes, report it.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.export else {
-        // nothing running, but an export waits (for Apple Photos): see whether it can start now
         if !app.export_queue.is_empty() {
             start_next(app, ctx);
         }
@@ -403,7 +358,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             let cancelled = matches!(&r, Ok((_, _, true)));
             let total = task.total;
             let limit_from = task.limit_from;
-            // the batch's summary (`activity.list` → finished): photos placed, the failures and why
+
             if let Ok((files, _, _)) = &r {
                 task.guard.progress(files.len() as u64, total as u64);
                 for f in files.iter().filter(|f| f.get("error").is_some()) {
@@ -417,7 +372,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             if let Ok((files, _, _)) = &r {
                 lcc_engine::export::mark_exported(&mut app.session, files);
             }
-            // Photos refused (permission, not installed…): leave the way out on screen longer
+
             let mut photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
             let export_failed = r.is_err();
             let msg = match r {
@@ -449,14 +404,13 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     if let Some(first) = failed.first() {
                         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
                     }
-                    // what the renders reported without failing (e.g. a skipped plug-in filter)
+
                     let warnings: Vec<&str> =
                         files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
                     if let Some(first) = warnings.first() {
                         m += &format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
                     }
-                    // File ▸ Email Photo…: how the hand-off to the mail program went (the photos are left
-                    // in their folder, shown, when it did not)
+
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
                         if let Some(first) = failed.first() {
@@ -476,7 +430,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         m += &apple_photos_note(photos);
                     }
                     app.last_export_result = Some(json!({"files": files, "cancelled": cancelled, "applePhotos": photos}));
-                    // P4.3: plug-in export hooks, G19: destination; on a worker, reported when they finish
+
                     #[cfg(not(target_arch = "wasm32"))]
                     if sheet.is_none() && timelapse.is_none() {
                         crate::panels::plugins::after_export(app, ctx, &files, destination.as_ref());
@@ -490,14 +444,14 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             } else {
                 app.toast(ctx, msg);
             }
-            // after this export's toast, so a waiting export that can't start is the one shown
+
             start_next(app, ctx);
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             let (done, current) = task.progress.lock().map(|g| g.clone()).unwrap_or_default();
             task.guard.progress(done as u64, task.total as u64);
             task.guard.detail(&current);
-            // a waiting export whose ✕ was pressed leaves the queue (and its row the stack)
+
             app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -535,8 +489,7 @@ mod contact_sheet_tests {
             })),
             ..Default::default()
         };
-        // Exercise the menu/picker/background PDF workflow with a small procedural original.
-        // A full-size demo makes this test's deadline depend on unrelated concurrent renders.
+
         let demo = lcc_engine::Session::with_demo();
         let id = demo.active().unwrap();
         let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
@@ -557,11 +510,9 @@ mod contact_sheet_tests {
         crate::pick::poll(&mut app, &ctx);
         assert!(app.pending_picks.is_empty());
         assert!(app.export.is_some(), "picker did not start export: {:?}", app.ui.toasts);
-        // a hang guard, not a speed check: the render queues behind other tests' demo scenes (generated one at a
-        // time process-wide), which on a loaded machine takes minutes
+
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
-            // Poll the real worker without starting unrelated gallery renders each frame.
             poll(&mut app, &ctx);
             if app.export.is_none() {
                 break;
@@ -616,8 +567,6 @@ mod contact_sheet_tests {
 mod tests {
     use super::*;
 
-    /// The toast names the quality a size limit settled on (the lowest of the batch), and nothing
-    /// when the limit lowered no file.
     #[test]
     fn a_size_limit_quality_is_reported_only_when_it_lowered_something() {
         assert_eq!(limit_quality_note(&[json!({"path": "a.jpg"}), json!({"path": "b.jpg", "quality": 90})], 90), None);
@@ -625,8 +574,6 @@ mod tests {
         assert!(limit_quality_note(&files, 90).is_some_and(|n| n.contains("12")));
     }
 
-    /// The toast's Apple Photos part (issue #236): the count and album, a partial import's
-    /// warning, an error with what to do, a cancelled export.
     #[test]
     fn apple_photos_outcomes_read_well() {
         assert_eq!(apple_photos_note(&json!({"imported": 3, "requested": 3, "ids": [], "album": null})), "3 added to Apple Photos");
@@ -639,8 +586,7 @@ mod tests {
         assert!(denied.starts_with("not added to Apple Photos: ") && denied.contains("Automation"), "{denied}");
         assert_eq!(apple_photos_note(&json!({"skipped": "the export was cancelled", "cancelled": true})), "not added to Apple Photos (cancelled)");
         assert_eq!(apple_photos_note(&json!({"skipped": "the export wrote no files"})), "not added to Apple Photos: the export wrote no files");
-        // decided on the `cancelled` flag, not the words (#1046): reworded it is still a cancel, and a
-        // reason that only mentions the word is shown as it is
+
         assert_eq!(apple_photos_note(&json!({"skipped": "Export abgebrochen", "cancelled": true})), "not added to Apple Photos (cancelled)");
         assert_eq!(
             apple_photos_note(&json!({"skipped": "an earlier, cancelled request is still running"})),

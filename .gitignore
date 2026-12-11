@@ -8,8 +8,9 @@
 /android-ui-preview/
 /target
 /target-*/
-# sdk/stamp is its own workspace: where its cargo runs put a build when CARGO_TARGET_DIR is unset (bin/ship sets it)
-/sdk/stamp/target/
+# Any cargo build dir at any depth: sdk/* are each their own workspace (sdk/stamp's was the only
+# one covered before, so sdk/plugin and sdk/examples/* leaked into commits)
+target/
 /dist
 # Play Store bundles and signing notes, built locally for a manual upload
 /play-store/
@@ -33,3 +34,4 @@ __pycache__/
 /docs/manual-site/dist
 /docs/manual-site/.astro
 /fidelity-refs
+.scratch/

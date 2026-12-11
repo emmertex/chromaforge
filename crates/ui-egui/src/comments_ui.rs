@@ -1,8 +1,3 @@
-//! Library ▸ Review Comments: the comments people left on published photos (Immich: the album's
-//! activity), per photo with author, date and text. The network asks run on a worker thread
-//! (`tasks::spawn`, an activity row while they run); Refresh asks again. A service without
-//! comments (Hard Drive, SFTP) says so. Fork-owned.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use chrono::DateTime;
@@ -20,16 +15,14 @@ pub const OPEN: &str = "dialog.reviewComments";
 
 pub const COMMANDS: &[UiCommand] = &[(OPEN, "Review Comments", None, "")];
 
-/// The task's label (one review at a time).
 const TASK: &str = "Loading comments";
-/// The activity row's kind.
+
 const KIND: &str = "comments";
 
-/// What the window shows.
 #[derive(Default)]
 pub struct View {
     pub open: bool,
-    /// The chosen published collection (an album id).
+
     pub collection: Option<u64>,
     pub state: State,
 }
@@ -46,14 +39,12 @@ pub enum State {
     Failed(String),
 }
 
-/// One published collection to choose from.
 struct Choice {
     album: u64,
     label: String,
     comments: bool,
 }
 
-/// The published collections, with whether their service has comments.
 fn choices(app: &mut LccApp) -> Vec<Choice> {
     let list = app.session.execute("publish.services", &json!({})).unwrap_or(Value::Null);
     let mut out = Vec::new();
@@ -73,7 +64,6 @@ fn choices(app: &mut LccApp) -> Vec<Choice> {
     out
 }
 
-/// A server's ISO 8601 date as `2026-11-01 09:00 +00:00`, the text as it came when it isn't one.
 pub fn format_date(iso: &str) -> String {
     match DateTime::parse_from_rfc3339(iso.trim()) {
         Ok(d) => d.format("%Y-%m-%d %H:%M %:z").to_string(),
@@ -81,7 +71,6 @@ pub fn format_date(iso: &str) -> String {
     }
 }
 
-/// Ask the service again for the chosen collection, on a worker thread.
 pub fn refresh(app: &mut LccApp) -> Result<(), String> {
     let Some(album) = app.review_comments.collection else { return Err(tr("No published collections yet").to_string()) };
     if app.tasks.is_running(TASK) {
@@ -91,7 +80,6 @@ pub fn refresh(app: &mut LccApp) -> Result<(), String> {
     app.review_comments.state = State::Loading;
     let work = move || job.fetch().map_err(|e| e.to_string());
     let done = move |app: &mut LccApp, ctx: &egui::Context, r: Result<CommentsReview, String>| {
-        // the user may have chosen another collection meanwhile: that answer is stale
         if app.review_comments.collection != Some(album) {
             if let Err(e) = refresh(app) {
                 app.review_comments.state = State::Failed(e);
@@ -113,7 +101,6 @@ pub fn refresh(app: &mut LccApp) -> Result<(), String> {
     )
 }
 
-/// Choose a collection (the first with comments by default) and ask.
 fn choose(app: &mut LccApp, album: Option<u64>) -> Result<(), String> {
     let all = choices(app);
     let pick = album.filter(|a| all.iter().any(|c| c.album == *a)).or_else(|| all.iter().find(|c| c.comments).or(all.first()).map(|c| c.album));
@@ -138,7 +125,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(Ok(json!({"collection": app.review_comments.collection})))
 }
 
-/// A photo's file name (its id when it left the catalog).
 fn photo_name(app: &LccApp, id: lcc_catalog::PhotoId) -> String {
     app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_else(|| format!("#{}", id.0))
 }
@@ -232,7 +218,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, id, shown.as_ref().map(|w| w.response.rect));
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }

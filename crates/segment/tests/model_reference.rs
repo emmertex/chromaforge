@@ -1,19 +1,3 @@
-//! Model references: our own inference with the real, openly licensed checkpoints on procedural
-//! `lcc-scenes` photos, against small numeric summaries stored in `tests/data/model-references.json`
-//! (per output: element count, mean, standard deviation, min, max and the share above the mask
-//! threshold), within the tolerances stored there. A regression net for the ports (a kernel,
-//! weight-loading or preprocessing change that moves the outputs shows up here), not a comparison
-//! with the upstream implementations (the `*_reference.rs` tests do that, by hand).
-//!
-//! Models (each in `<dir>/<model folder>`, as `examples/fetch_reference_models.rs` downloads them,
-//! pinned by size and SHA-256): SAM 2.1 Hiera-Tiny, BiRefNet_lite, EoMT-S COCO, MediaPipe Selfie
-//! Multiclass and the MediaPipe Face Landmarker (BlazeFace + FaceMesh). Everything runs on the CPU.
-//!
-//! `<PREFIX>_MODEL_REF_DIR=<dir> cargo test -p lcc-segment --release --test model_reference -- --nocapture`;
-//! each model is skipped (`lcc_testkit::skip!`) when its folder is missing. With
-//! `<PREFIX>_MODEL_REF_WRITE=1` the summaries of the models present are written back to the JSON
-//! file instead (after a deliberate change to a model's outputs; review the diff).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -26,7 +10,7 @@ use lcc_segment::{Click, Sam2, mediapipe, models, people};
 use serde_json::{Value, json};
 
 const REF_FILE: &str = "tests/data/model-references.json";
-/// The photos: procedural scenes (no faces or people in them; the outputs still exercise every op).
+
 const SCENES: &[(Kind, u32)] = &[(Kind::AlpineLake, 1), (Kind::Beach, 2), (Kind::MistyForest, 3)];
 const W: usize = 640;
 const H: usize = 427;
@@ -38,7 +22,6 @@ fn photo(kind: Kind, seed: u32) -> Vec<u8> {
     img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
 }
 
-/// Summary of one output: `[n, mean, std, min, max, share above threshold]`.
 fn summary(v: &[f32], threshold: f32) -> Value {
     assert!(v.iter().all(|x| x.is_finite()), "non-finite output");
     let n = v.len().max(1) as f64;
@@ -159,7 +142,7 @@ fn check(key: &str, folder: &str, run: fn(&Path) -> Outputs) {
         let (w, g) = (numbers(w), numbers(got.get(name).unwrap_or_else(|| panic!("{key}: no output {name}"))));
         assert!(w.len() == 6 && g.len() == 6, "{key} {name}: malformed summary");
         assert_eq!(g[0], w[0], "{key} {name}: element count");
-        // mean/std/min/max relative to the output's own range, the share in absolute terms
+
         let scale = w[2].abs().max(w[3].abs()).max(w[4].abs()).max(1e-3);
         for (i, label) in [(1, "mean"), (2, "std"), (3, "min"), (4, "max")] {
             let err = (g[i] - w[i]).abs() / scale;

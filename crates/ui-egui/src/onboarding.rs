@@ -1,30 +1,3 @@
-//! Getting Started (fork-owned): the guide a first start walks through once its library is open.
-//!
-//! The welcome dialog (`catalog_ui`) creates or opens the library; this guide follows it, one page
-//! at a time: the AI features (each a download that costs memory, and time on a computer without a
-//! graphics card), the interface (layout, appearance, text size, language, grading mode), a few key
-//! settings, a short tour of the modules, and a last page that says what will be downloaded.
-//!
-//! Nothing here is a setting of its own. The interface page runs the same commands as the menus
-//! (`view.modernLayout`, `view.compactLayout`, `view.appearance`, `view.theme`, `view.gradingMode`)
-//! and writes the same settings as Settings ▸ Interface, so a change shows at once; **Undo these
-//! changes** puts back how it looked when the guide opened. The key settings page writes the
-//! existing settings (`catalog.promptAtStartup`, `update.prefs`, `library.xmpPreferences`, Reduce
-//! motion). The AI choices are only remembered until **Finish**, which sends each ticked feature's
-//! own download command (`denoise.models.download`, `ai.models.download`, `faces.models.download`
-//! then `faces.enable`, `ml.models.download` then `ml.enable`, `lens.db.download`); they download
-//! in the background through the activity stack, so Finish never waits. An unticked feature is never
-//! downloaded, and **Skip** (or Esc) closes the guide having downloaded nothing.
-//!
-//! Which features are offered comes from the engine's own model lists (a build without a feature
-//! lists no row for it); which are ticked at first depends on the computer ([`preticked`]): nothing
-//! under 8 GB of memory, the light ones from 8 GB, the heavier masks only from 16 GB with a real
-//! graphics card. Faces and search are never ticked for the user: they scan the whole library.
-//!
-//! `AppSettings::onboarding_done` is set by Finish or Skip, so the guide follows a welcome dialog
-//! only once; Help ▸ Getting Started… (`app.gettingStarted`) opens it again at any time. The tour's
-//! pictures are drawn in code from the app's own icons (original work).
-
 use crate::popup_typeahead::PopupItems;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -34,18 +7,16 @@ use crate::i18n::tr;
 use crate::menus::UiCommand;
 use crate::widgets::register;
 
-/// The guide's command.
 pub const COMMANDS: &[UiCommand] = &[("app.gettingStarted", "Getting Started…", None, "Help")];
 
-/// The AI page.
 pub const STEP_AI: usize = 0;
-/// The interface page.
+
 pub const STEP_INTERFACE: usize = 1;
-/// The key settings page.
+
 pub const STEP_SETTINGS: usize = 2;
-/// The first tour page.
+
 pub const STEP_TOUR: usize = 3;
-/// The tour pages: (title, text, help topic, icon).
+
 const TOUR: &[(&str, &str, &str, crate::icons::Icon)] = &[
     (
         "Import",
@@ -84,28 +55,25 @@ const TOUR: &[(&str, &str, &str, crate::icons::Icon)] = &[
         crate::icons::Icon::Share,
     ),
 ];
-/// The last page.
+
 pub const STEP_FINISH: usize = STEP_TOUR + TOUR.len();
 
-/// One AI (or download) feature the AI page offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AiRow {
-    /// `denoise`, `superres`, `objects`, `subject`, `scene`, `faces`, `search` or `lens`.
     pub key: &'static str,
-    /// The download's size (bytes), when it is known.
+
     pub size: Option<u64>,
     /// The model's licence and where to read it.
     pub licence: String,
     pub licence_url: String,
-    /// Already on this computer: shown ticked, nothing to download.
+
     pub installed: bool,
-    /// Ticked.
+
     pub on: bool,
-    /// What Finish runs for it, in order.
+
     pub commands: Vec<(String, Value)>,
 }
 
-/// How the app looked when the guide opened (Undo these changes).
 #[derive(Clone, Debug, PartialEq)]
 struct Look {
     modern: bool,
@@ -148,35 +116,28 @@ impl Look {
     }
 }
 
-/// The guide, while it is open.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wizard {
     pub step: usize,
     pub rows: Vec<AiRow>,
-    /// This computer's memory (bytes) and graphics card, as the AI page says them.
+
     pub ram: Option<u64>,
     pub gpu: Option<String>,
-    /// The graphics card is a software one (or there is none): AI is slow here.
+
     pub slow_gpu: bool,
     look: Look,
 }
 
-/// The guide's state on [`LccApp`].
 #[derive(Default)]
 pub struct Onboarding {
     pub wizard: Option<Wizard>,
-    /// A welcome dialog was shown: the guide follows once its library is open (and only if the
-    /// guide was never finished or skipped).
+
     pub after_welcome: bool,
 }
 
-/// Whether a feature is ticked at first on a computer with `ram_gb` of memory (`None`: unknown) and,
-/// with `real_gpu`, a hardware graphics card. Nothing under 8 GB (or unknown); Denoise, Super
-/// Resolution, Object masks and lens profiles from 8 GB; Subject and scene masks from 16 GB with a
-/// real graphics card; face recognition and AI search never (they scan the whole library).
 pub fn preticked(key: &str, ram_gb: Option<f64>, real_gpu: bool) -> bool {
     let Some(gb) = ram_gb.filter(|g| g.is_finite()) else { return false };
-    // (a "8 GB" computer reports a little less)
+
     match key {
         "denoise" | "superres" | "objects" | "lens" => gb >= 7.5,
         "subject" | "scene" => gb >= 15.5 && real_gpu,
@@ -192,7 +153,6 @@ fn models(v: &Value) -> Vec<Value> {
     v.get("models").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-/// The features this build offers, from the engine's model lists, ticked for this computer.
 fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     let mut out: Vec<AiRow> = Vec::new();
     let mut push = |key: &'static str, size: Option<u64>, licence: &str, url: &str, installed: bool, commands: Vec<(String, Value)>| {
@@ -254,7 +214,6 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     }
     if let Ok(list) = app.session.execute("ml.models.list", &json!({}))
         && list.get("runtime").and_then(Value::as_bool) == Some(true)
-        // the known (downloadable) models come first in the list
         && let Some(m) = models(&list).into_iter().find(|m| str_of(m, "role") == "embedder")
     {
         let installed = m.get("installed").and_then(Value::as_bool).unwrap_or(false);
@@ -275,14 +234,12 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     out
 }
 
-/// The graphics card's name, when one is ready, and whether it is a real one (not a software adapter).
 fn graphics() -> (Option<String>, bool) {
     let on = lcc_engine::gpu::ready() && lcc_engine::gpu::available();
     let name = if on { lcc_engine::gpu::adapter_name() } else { None };
     (name, on && !lcc_engine::gpu::software_adapter())
 }
 
-/// Opens the guide at `step` (clamped to its pages).
 pub fn open(app: &mut LccApp, step: usize) {
     let ram = lcc_engine::memory::installed_ram().map(|b| b as u64);
     let ram_gb = ram.map(|b| b as f64 / f64::from(1u32 << 30));
@@ -292,13 +249,10 @@ pub fn open(app: &mut LccApp, step: usize) {
     app.onboarding.wizard = Some(Wizard { step: step.min(STEP_FINISH), rows, ram, gpu, slow_gpu: !real_gpu, look });
 }
 
-/// What Finish runs: the ticked features' download commands (installed ones need none).
 pub fn finish_commands(w: &Wizard) -> Vec<(String, Value)> {
     w.rows.iter().filter(|r| r.on && !r.installed).flat_map(|r| r.commands.iter().cloned()).collect()
 }
 
-/// Closes the guide; `finish`: start the ticked downloads first (`ran`: the commands sent, `errors`: those
-/// that refused). Either way it counts as seen.
 pub fn close(app: &mut LccApp, finish: bool) -> Result<Value, String> {
     let Some(w) = app.onboarding.wizard.take() else { return Ok(json!({"open": false})) };
     app.ui.settings.onboarding_done = true;
@@ -319,8 +273,6 @@ pub fn close(app: &mut LccApp, finish: bool) -> Result<Value, String> {
     Ok(json!({"open": false, "ran": ran, "errors": errors}))
 }
 
-/// `app.gettingStarted {step?, action?: next|back|skip|finish, tick?: {key: bool}}`: opens the
-/// guide (at the AI page, or `step`), or drives the open one → `{open, step, steps, rows}`.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id != "app.gettingStarted" {
         return None;
@@ -358,7 +310,6 @@ fn step_by(app: &mut LccApp, by: isize) {
     }
 }
 
-/// Opens the guide after a welcome dialog, once its library is open (never twice).
 fn follow_welcome(app: &mut LccApp) {
     #[cfg(not(target_arch = "wasm32"))]
     let welcoming = matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::Welcome { .. }));
@@ -407,17 +358,16 @@ fn mb(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / 1e6)
 }
 
-/// Draws the guide, when it is open (once a frame).
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     follow_welcome(app);
     let Some(mut w) = app.onboarding.wizard.take() else { return };
-    // the graphics card may come up after the guide opened (the ticks stay as they were)
+
     if w.gpu.is_none() {
         let (gpu, real) = graphics();
         w.gpu = gpu;
         w.slow_gpu = !real;
     }
-    // (read before drawing: a list Esc closes this frame is already shut afterwards)
+
     let popup_open = egui::Popup::is_any_open(ctx);
     let t = crate::theme::Tokens::get(ctx);
     let window_id = egui::Id::new("getting-started");
@@ -487,7 +437,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         w.look.restore(app);
     }
     app.onboarding.wizard = Some(w);
-    // Esc skips the guide, unless it is closing a list (the language picker) first
+
     if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         nav = Some("skip");
     }
@@ -549,7 +499,6 @@ fn ai_page(ui: &mut Ui, t: &crate::theme::Tokens, w: &mut Wizard) {
     ));
 }
 
-/// The interface page; true when Undo these changes was clicked.
 fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
     use crate::state::AppearanceMode;
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -680,7 +629,7 @@ fn settings_page(app: &mut LccApp, ui: &mut Ui, t: &crate::theme::Tokens) {
 
 fn tour_page(ui: &mut Ui, t: &crate::theme::Tokens, step: usize) -> Option<&'static str> {
     let (_, text, topic, icon) = TOUR.get(step.saturating_sub(STEP_TOUR))?;
-    // a code-drawn picture: the module's icon on a tinted card
+
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 96.0), egui::Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, t.radius(10.0), t.accent.gamma_multiply(0.18));

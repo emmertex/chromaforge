@@ -41,7 +41,6 @@ fn write_png(path: &str, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// A library holding `trip/a.png` and `other/b.png`.
 fn library(dir: &Scratch) -> Session {
     write_png(&dir.path("trip/a.png"), 1);
     write_png(&dir.path("other/b.png"), 2);

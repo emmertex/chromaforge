@@ -1,26 +1,14 @@
-//! Clean-up for people mattes made on a coarse grid (Selfie Multiclass's 256 × 256, SAM 2.1's
-//! silhouettes): enclosed specks filled ([`fill_small_holes`]), each person's region kept to the
-//! part joined to their face ([`clean_owners`]), and edges pulled onto the photo's own edges by a
-//! guided filter ([`guided_filter`], He, Sun and Tang, "Guided Image Filtering", 2010/2013).
-//!
-//! Own design (OneSlips); plain Rust on slices.
-
 use std::collections::VecDeque;
 
-/// No one's cell in an owner grid.
 pub const NOBODY: u16 = u16::MAX;
 
-/// Fill the holes of a `side × side` coverage grid that the outside can't reach (cells under
-/// 0.5 enclosed by cells at 0.5 or more) and that are at most `max_cells` large: the specks a
-/// coarse class map leaves in lace, sequins or a bouquet held in front. Larger enclosed gaps (the
-/// space between an arm and the body) stay. Filled cells take 1.0.
 pub fn fill_small_holes(cov: &mut [f32], side: usize, max_cells: usize) {
     let n = side.saturating_mul(side);
     if side == 0 || cov.len() < n {
         return;
     }
     let low = |c: f32| c.is_nan() || c < 0.5;
-    // 0 unvisited, 1 outside, 2 visited hole
+
     let mut seen = vec![0u8; n];
     let mut q = VecDeque::new();
     for i in 0..side {
@@ -73,11 +61,6 @@ fn flood(q: &mut VecDeque<usize>, seen: &mut [u8], side: usize, mark: u8, open: 
     }
 }
 
-/// An owner grid cleaned up: each person keeps only the cells of theirs joined to their face cell
-/// (`seeds`, one per person, `None` when off the grid); islands they claimed elsewhere (a SAM
-/// silhouette leaking onto a neighbour's lace dress) become [`NOBODY`], and then every unowned
-/// cell between one person's cells (two or more of its four neighbours theirs, none anyone
-/// else's) is given to them, a few passes over.
 pub fn clean_owners(owner: &mut [u16], side: usize, seeds: &[Option<usize>]) {
     let n = side.saturating_mul(side);
     if side == 0 || owner.len() < n {
@@ -103,7 +86,6 @@ pub fn clean_owners(owner: &mut [u16], side: usize, seeds: &[Option<usize>]) {
         }
     }
     for (o, k) in owner.iter_mut().zip(&keep) {
-        // a person without a seed on the grid keeps what they have
         let seeded = usize::from(*o) < seeds.len() && seeds.get(usize::from(*o)).is_some_and(Option::is_some);
         if *o != NOBODY && seeded && !*k {
             *o = NOBODY;
@@ -116,7 +98,7 @@ pub fn clean_owners(owner: &mut [u16], side: usize, seeds: &[Option<usize>]) {
             if snapshot[i] != NOBODY {
                 continue;
             }
-            // one person's cells on at least two sides and no one else's
+
             let mut who = NOBODY;
             let mut count = 0;
             let mut mixed = false;
@@ -143,8 +125,6 @@ pub fn clean_owners(owner: &mut [u16], side: usize, seeds: &[Option<usize>]) {
     }
 }
 
-/// Box sums of a `w × h` grid over `(2r + 1)²` windows (clipped at the edges), divided by the
-/// window's cell count: a mean filter.
 fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut integral = vec![0f64; (w + 1) * (h + 1)];
     for y in 0..h {
@@ -167,10 +147,6 @@ fn box_mean(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
-/// The guided filter of `p` (a `w × h` coverage) with the grey guide `g` (same size, 0..1),
-/// radius `r` cells and regulariser `eps`: where the guide has an edge the result follows it,
-/// elsewhere it is a smooth version of `p`. Clamped to 0..1. Inputs of the wrong size come back
-/// unchanged.
 pub fn guided_filter(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
     let n = w.saturating_mul(h);
     if n == 0 || p.len() != n || g.len() != n || r == 0 {
@@ -199,10 +175,6 @@ pub fn guided_filter(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps: f3
         .collect()
 }
 
-/// [`guided_filter`] with a colour guide (`g`: `w × h` RGB, 0..1, interleaved): an edge in colour
-/// alone — a white dress against pale skin of the same lightness — is followed too (He, Sun and
-/// Tang's colour guided filter: a 3 × 3 covariance per window). Inputs of the wrong size come back
-/// unchanged.
 pub fn guided_filter_rgb(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
     let n = w.saturating_mul(h);
     if n == 0 || p.len() != n || g.len() != n.saturating_mul(3) || r == 0 {
@@ -213,7 +185,7 @@ pub fn guided_filter_rgb(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps
     let mean_g: Vec<Vec<f32>> = gc.iter().map(|c| box_mean(c, w, h, r)).collect();
     let mean_p = box_mean(p, w, h, r);
     let corr_gp: Vec<Vec<f32>> = gc.iter().map(|c| box_mean(&c.iter().zip(p).map(|(a, b)| a * b).collect::<Vec<_>>(), w, h, r)).collect();
-    // the six distinct products of the colour channels
+
     let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
     let corr_gg: Vec<Vec<f32>> =
         pairs.iter().map(|(i, j)| box_mean(&gc[*i].iter().zip(&gc[*j]).map(|(a, b)| a * b).collect::<Vec<_>>(), w, h, r)).collect();
@@ -224,7 +196,7 @@ pub fn guided_filter_rgb(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps
         let s = |q: usize, i: usize, j: usize| corr_gg[q][k] - m[i] * m[j] + if i == j { eps } else { 0.0 };
         let (s00, s01, s02, s11, s12, s22) = (s(0, 0, 0), s(1, 0, 1), s(2, 0, 2), s(3, 1, 1), s(4, 1, 2), s(5, 2, 2));
         let cov = [corr_gp[0][k] - m[0] * mean_p[k], corr_gp[1][k] - m[1] * mean_p[k], corr_gp[2][k] - m[2] * mean_p[k]];
-        // the inverse of the symmetric 3 × 3 matrix, by cofactors
+
         let (c00, c01, c02) = (s11 * s22 - s12 * s12, s02 * s12 - s01 * s22, s01 * s12 - s02 * s11);
         let det = s00 * c00 + s01 * c01 + s02 * c02;
         let (ak, bk) = if det.abs() > 1e-12 && det.is_finite() {
@@ -253,9 +225,6 @@ pub fn guided_filter_rgb(p: &[f32], g: &[f32], w: usize, h: usize, r: usize, eps
         .collect()
 }
 
-/// The 4-connected regions of a `side × side` grid's cells at or above `thresh`: each cell's
-/// region number ([`u32::MAX`] below `thresh`) and the region count. Inputs of the wrong size give
-/// no regions.
 pub fn regions(cov: &[f32], side: usize, thresh: f32) -> (Vec<u32>, usize) {
     let n = side.saturating_mul(side);
     let mut label = vec![u32::MAX; n];
@@ -284,7 +253,6 @@ pub fn regions(cov: &[f32], side: usize, thresh: f32) -> (Vec<u32>, usize) {
     (label, count as usize)
 }
 
-/// Smooth step from `lo` (0) to `hi` (1).
 pub fn smoothstep(lo: f32, hi: f32, v: f32) -> f32 {
     if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
         return if v >= hi { 1.0 } else { 0.0 };
@@ -293,11 +261,6 @@ pub fn smoothstep(lo: f32, hi: f32, v: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The photo's colours averaged over each cell of a `side × side` grid laid over its part `rect`
-/// (normalized `[x0, y0, x1, y1]`) — the guide of [`refine_edges`] — as interleaved RGB in 0..1;
-/// `None` when `rgb` isn't a `w × h` photo or `rect` is empty. Averaging (not point sampling) keeps
-/// a fine texture (grass, lace) from aliasing into false edges when the photo is larger than the
-/// grid.
 pub fn cell_colours(rgb: &[u8], w: usize, h: usize, side: usize, rect: [f64; 4]) -> Option<Vec<f32>> {
     if w == 0 || h == 0 || side == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) {
         return None;
@@ -305,7 +268,7 @@ pub fn cell_colours(rgb: &[u8], w: usize, h: usize, side: usize, rect: [f64; 4])
     if !(rect.iter().all(|v| v.is_finite()) && rect[2] > rect[0] && rect[3] > rect[1]) {
         return None;
     }
-    // the photo pixel span of cell `i` along an axis of `len` pixels
+
     let span = |i: usize, lo: f64, hi: f64, len: usize| -> (usize, usize) {
         let a = (lo + (hi - lo) * i as f64 / side as f64) * len as f64;
         let b = (lo + (hi - lo) * (i + 1) as f64 / side as f64) * len as f64;
@@ -318,7 +281,6 @@ pub fn cell_colours(rgb: &[u8], w: usize, h: usize, side: usize, rect: [f64; 4])
     for j in 0..side {
         let (y0, y1) = span(j, rect[1], rect[3], h);
         for (i, &(x0, x1)) in xs.iter().enumerate() {
-            // at most 4 × 4 samples per cell: plenty for a guide, and bounded for huge cells
             let (sx, sy) = ((x1 - x0).div_ceil(4).max(1), (y1 - y0).div_ceil(4).max(1));
             let mut acc = [0f32; 3];
             let mut n = 0f32;
@@ -345,12 +307,6 @@ pub fn cell_colours(rgb: &[u8], w: usize, h: usize, side: usize, rect: [f64; 4])
     Some(out)
 }
 
-/// The edge refinement every AI mask shares (Sky, Subject, People, garments): a coarse coverage
-/// (`cov`, `side²` cells, already resampled to the grid) is pulled onto the photo's own edges by a
-/// colour guided filter (`guide`: [`cell_colours`] of the same grid) of radius `radius` cells —
-/// wide enough to reach across the coarse model's blur — then steepened, so the soft tail outside
-/// the object (the halo a low-resolution model leaves when stretched over a photo) goes and its
-/// inside stays whole. Inputs of the wrong size come back unchanged.
 pub fn refine_edges(cov: &[f32], guide: &[f32], side: usize, radius: usize) -> Vec<f32> {
     let n = side.saturating_mul(side);
     if n == 0 || cov.len() != n || guide.len() != n.saturating_mul(3) || radius == 0 {
@@ -359,7 +315,6 @@ pub fn refine_edges(cov: &[f32], guide: &[f32], side: usize, radius: usize) -> V
     guided_filter_rgb(cov, guide, side, side, radius, 1e-3).into_iter().map(|v| smoothstep(0.25, 0.75, v)).collect()
 }
 
-/// Bilinear resampling of a `w × h` grid of values to `side × side` cells over the same area.
 pub fn resample(v: &[f32], w: usize, h: usize, side: usize) -> Vec<f32> {
     if w == 0 || h == 0 || v.len() < w.saturating_mul(h) || side == 0 {
         return vec![0.0; side.saturating_mul(side)];
@@ -381,22 +336,13 @@ pub fn resample(v: &[f32], w: usize, h: usize, side: usize) -> Vec<f32> {
     out
 }
 
-/// Sky and foliage sorted by colour where they meet (`cov`: a refined sky coverage, `side²`
-/// cells; `guide`: the cells' colours; `foliage`: how much each cell is trees, 0..1). A coarse
-/// model paints the gaps between palm fronds and branches as tree, and the thin branches against
-/// the sky as sky. In and around the trees, each cell's colour is compared with the clear sky
-/// near it (the local mean of cells that are confidently sky, not trees and smooth, within
-/// `radius` cells; its spread kept between a hazy gradient's and a small step's): like the sky,
-/// it is sky; unlike it (a branch, a leaf), it is not. Only cells the trees reach change, so a
-/// white shirt or a roof beside the sky never becomes sky, and clouds away from the trees keep
-/// the model's answer. Inputs of the wrong size are left alone.
 pub fn fill_sky_holes(cov: &mut [f32], guide: &[f32], foliage: &[f32], side: usize, radius: usize) {
     let n = side.saturating_mul(side);
     if n == 0 || cov.len() != n || guide.len() != n.saturating_mul(3) || foliage.len() != n || radius == 0 {
         return;
     }
     let ch = |c: usize| -> Vec<f32> { guide.iter().skip(c).step_by(3).copied().collect() };
-    // smoothness: the local spread of luminance over 3 × 3 cells (a sky is smooth, a canopy isn't)
+
     let luma: Vec<f32> = (0..n).map(|k| guide.get(k * 3..k * 3 + 3).map_or(0.0, |p| 0.3 * p[0] + 0.59 * p[1] + 0.11 * p[2])).collect();
     let lm = box_mean(&luma, side, side, 1);
     let lmm = box_mean(&luma.iter().map(|l| l * l).collect::<Vec<_>>(), side, side, 1);
@@ -422,26 +368,18 @@ pub fn fill_sky_holes(cov: &mut [f32], guide: &[f32], foliage: &[f32], side: usi
         mean.push(m);
     }
     for k in 0..n {
-        // where the trees reach, and some clear sky is near enough to know its colour
         let reach = smoothstep(0.05, 0.2, foliage[k]) * smoothstep(0.002, 0.02, weight[k]);
         if reach <= 0.0 {
             continue;
         }
         let d2: f32 = (0..3).map(|c| (guide[k * 3 + c] - mean[c][k]).powi(2)).sum();
-        // the sky's own spread, between a gentle gradient's and a small step's
+
         let s2 = var[k].clamp(0.025 * 0.025, 0.06 * 0.06) * 4.0;
         let like = 1.0 - smoothstep(1.0, 3.0, d2 / s2);
         cov[k] = cov[k] * (1.0 - reach) + like * reach;
     }
 }
 
-/// A coarse model's probabilities (`probs`, `pw × ph` cells over the whole photo: EoMT's 160-pixel
-/// output for Sky, Landscape and its People) refined on the photo (`rgb`, `w × h`, the image the
-/// model saw) into a `side × side` coverage of it: resampled, its edges pulled onto the photo's
-/// own by [`refine_edges`] (radius: two of the coarse cells, so the whole blur is in reach), and,
-/// given `foliage` (the same grid as `probs`: how much each cell is trees and plants), the sky
-/// seen through the leaves filled in ([`fill_sky_holes`]). Without a usable photo, just the
-/// resampled probabilities.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_coarse(probs: &[f32], pw: usize, ph: usize, rgb: &[u8], w: usize, h: usize, side: usize, foliage: Option<&[f32]>) -> Vec<f32> {
     let cov = resample(probs, pw, ph, side);
@@ -460,8 +398,6 @@ pub fn refine_coarse(probs: &[f32], pw: usize, ph: usize, rgb: &[u8], w: usize, 
 mod tests {
     use super::*;
 
-    /// Two colours of the same lightness side by side (pale skin, a dress tinted the other way):
-    /// the colour guide sees the edge and pulls the soft edge onto it.
     #[test]
     fn the_colour_guided_filter_follows_an_edge_in_colour_alone() {
         let (w, h) = (40usize, 8usize);
@@ -473,12 +409,11 @@ mod tests {
         assert!(at(&q, 22) > at(&p, 22) + 0.05, "{} {}", at(&q, 22), at(&p, 22));
         assert!(q.iter().all(|v| (0.0..=1.0).contains(v)));
         assert_eq!(guided_filter_rgb(&p, &g[..10], w, h, 4, 1e-3), p);
-        // a flat guide: a smooth copy, no NaN
+
         let flat = vec![0.5f32; w * h * 3];
         assert!(guided_filter_rgb(&p, &flat, w, h, 4, 1e-4).iter().all(|v| v.is_finite()));
     }
 
-    /// A ring of coverage with a speck missing inside a blob, and a gap open to the outside.
     #[test]
     fn small_enclosed_holes_fill_and_open_gaps_stay() {
         let side = 20;
@@ -488,7 +423,7 @@ mod tests {
                 cov[y * side + x] = 1.0;
             }
         }
-        // a 2 × 2 speck inside, a 6 × 6 hole inside, a notch open to the outside
+
         for (x, y) in [(5, 5), (6, 5), (5, 6), (6, 6)] {
             cov[y * side + x] = 0.0;
         }
@@ -504,12 +439,11 @@ mod tests {
         assert_eq!(cov[5 * side + 5], 1.0, "the speck is filled");
         assert_eq!(cov[11 * side + 11], 0.0, "a large hole stays");
         assert_eq!(cov[3 * side + 3], 0.0, "a notch open to the outside stays");
-        // junk sizes never panic
+
         fill_small_holes(&mut cov, 0, 10);
         fill_small_holes(&mut [0.0; 3], 5, 10);
     }
 
-    /// A neighbour's claim inside a person's region becomes theirs; the neighbour keeps their own.
     #[test]
     fn islands_go_to_the_surrounding_person() {
         let side = 12;
@@ -519,7 +453,7 @@ mod tests {
                 owner[y * side + x] = if x < 6 { 0 } else { 1 };
             }
         }
-        // person 1 claims a 2 × 2 island inside person 0's half
+
         for (x, y) in [(2, 8), (3, 8), (2, 9), (3, 9)] {
             owner[y * side + x] = 1;
         }
@@ -530,12 +464,11 @@ mod tests {
         clean_owners(&mut [], 4, &[]);
     }
 
-    /// The filter pulls a soft edge onto the guide's sharp one and leaves flat areas alone.
     #[test]
     fn guided_filter_follows_the_guides_edge() {
         let (w, h) = (40usize, 8usize);
         let g: Vec<f32> = (0..w * h).map(|i| if i % w < 20 { 0.1 } else { 0.9 }).collect();
-        // coverage ramps over cells 14..26
+
         let p: Vec<f32> = (0..w * h).map(|i| (((i % w) as f32 - 14.0) / 12.0).clamp(0.0, 1.0)).collect();
         let q = guided_filter(&p, &g, w, h, 4, 1e-3);
         let at = |v: &[f32], x: usize| v[3 * w + x];
@@ -547,7 +480,6 @@ mod tests {
 
     #[test]
     fn regions_are_four_connected() {
-        // three blobs on a 4² grid, touching only at corners
         let cov = [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let (label, count) = regions(&cov, 4, 0.5);
         assert_eq!(count, 3);
@@ -559,13 +491,8 @@ mod tests {
         assert_eq!(regions(&cov, 5, 0.5).1, 0, "wrong size: no regions");
     }
 
-    /// Regression (client note 26): a sky from EoMT's 160-pixel output stretched over the photo
-    /// left a soft halo a dozen pixels wide over the horizon and the people. Refined on the photo,
-    /// the edge sits on the photo's own edge.
     #[test]
     fn a_coarse_mask_lands_on_the_photos_edge_without_a_halo() {
-        // the photo: blue sky above row 101 of 256, a darker ground below; the coarse model saw it
-        // at 16 × 16 with a soft step two cells wide around row 6.3
         let (w, h) = (256usize, 256usize);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -579,18 +506,15 @@ mod tests {
         let out = refine_coarse(&probs, 16, 16, &rgb, w, h, 256, None);
         assert_eq!(out.len(), 256 * 256);
         let at = |v: &[f32], y: usize| v[y * 256 + 128];
-        // the halo: the coarse mask is well above zero below the horizon, the refined one isn't
+
         assert!(at(&coarse, 106) > 0.2, "the coarse halo: {}", at(&coarse, 106));
         assert!(at(&out, 104) < 0.05, "no halo below the horizon: {}", at(&out, 104));
         assert!(at(&out, 97) > 0.95, "the sky is whole up to it: {}", at(&out, 97));
-        // nothing usable to refine on: the resampled probabilities
+
         assert_eq!(refine_coarse(&probs, 16, 16, &[], 0, 0, 64, None), resample(&probs, 16, 16, 64));
         assert_eq!(refine_edges(&[0.5; 4], &[0.0; 3], 2, 1), vec![0.5; 4], "wrong sizes: unchanged");
     }
 
-    /// Client note 26: the sky seen between palm fronds was tree in the Sky mask, and branches
-    /// against the sky were sky. Where the trees reach, a cell the colour of the clear sky near it
-    /// is sky and one unlike it is not; a white wall beside the sky (not trees) is untouched.
     #[test]
     fn sky_through_the_leaves_is_sky() {
         let side = 64;
@@ -602,7 +526,6 @@ mod tests {
                 let k = j * side + i;
                 let sky = [0.5, 0.7, 0.95];
                 let c = if j < 24 && (10..12).contains(&i) && (8..20).contains(&j) {
-                    // a branch against the sky, which the coarse model called sky
                     cov[k] = 1.0;
                     foliage[k] = 0.5;
                     [0.2, 0.15, 0.1]
@@ -610,11 +533,9 @@ mod tests {
                     cov[k] = 1.0;
                     sky
                 } else if i < 32 {
-                    // the palm: green fronds with sky-coloured gaps every fourth cell
                     foliage[k] = 1.0;
                     if (i + j) % 4 == 0 { sky } else { [0.15, 0.35, 0.1] }
                 } else {
-                    // a white wall
                     [0.95, 0.95, 0.95]
                 };
                 guide[k * 3..k * 3 + 3].copy_from_slice(&c);
@@ -622,7 +543,7 @@ mod tests {
         }
         let before = cov.clone();
         fill_sky_holes(&mut cov, &guide, &foliage, side, 8);
-        let gap = 28 * side + 12; // (12 + 28) % 4 == 0
+        let gap = 28 * side + 12;
         let frond = 28 * side + 13;
         let wall = 28 * side + 40;
         assert!(cov[gap] > 0.8, "the gap is sky: {}", cov[gap]);
@@ -631,7 +552,7 @@ mod tests {
         assert!(cov[60 * side + 12] < 0.05, "a gap too far from any sky stays as it was");
         assert!(cov[14 * side + 10] < 0.1, "the branch is not sky: {}", cov[14 * side + 10]);
         assert_eq!(cov[..8 * side], before[..8 * side], "clear sky stays");
-        // wrong sizes: left alone
+
         let mut short = vec![0.0; 4];
         fill_sky_holes(&mut short, &guide, &foliage, side, 8);
         assert_eq!(short, vec![0.0; 4]);
@@ -639,7 +560,6 @@ mod tests {
 
     #[test]
     fn cell_colours_average_and_reject_bad_input() {
-        // a 4 × 2 photo, left half black, right half white, over a 2-cell grid
         let mut rgb = vec![0u8; 4 * 2 * 3];
         for y in 0..2 {
             for x in 2..4 {

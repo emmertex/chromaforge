@@ -44,7 +44,6 @@ pub fn validate(token: &str) -> Result<String, String> {
     Ok(token.to_ascii_lowercase())
 }
 
-/// Hex-encode random bytes into a token.
 pub fn encode(bytes: &[u8; TOKEN_HEX_LEN / 2]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut token = String::with_capacity(TOKEN_HEX_LEN);

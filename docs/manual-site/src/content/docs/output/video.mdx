@@ -12,7 +12,8 @@ import { Aside } from '@astrojs/starlight/components';
 - **Import** clips like photos: MP4, MOV, M4V, MKV, WebM, MPEG-TS (.ts, .m2ts, .mts), MPEG (.mpg, .vob), MXF. The grid shows a poster frame; Info shows duration, frame rate, codec, resolution, audio.
 - Decoded: H.264, HEVC, VP9, AV1, ProRes, DNxHD / DNxHR, APV, MPEG-1/2. VP8 and MJPEG are listed but not played.
 - Search with `video:yes`.
-- **Play** in the loupe: Space plays / pauses, ← / → step a frame, drag the playhead to scrub. Sound plays on Linux, macOS and Windows.
+- **Play** in the loupe: the control bar's **Play** button, or drag the playhead to scrub. Sound plays on Linux, macOS and Windows.
+- **Keys**: a clip takes the keys only once you give them to it: click in its frame or on the playback bar, or press **Return**. A ring around the bar shows the playback controls have them. Then **Space** plays / pauses and **←** / **→** step a frame while paused (while it plays they do nothing); a click in the frame does nothing more. **Esc** or **Return** gives the keys back, as does a click outside the frame and the bar, or another photo shown. Until then, **←** / **→** go to the previous / next photo and **Space** zooms, as on a photo. With the Crop tool open, **Return** is its **Done**. `video.focus` (`{on: true|false}`, or none to switch) does the same from a script.
 - **Trim**: drag the start and end handles; **Photo ▸ Video ▸ Reset Trim** restores the whole clip. 🟡
 - **Poster frame** (the frame the grid and the loupe show for the clip): move the playhead to the frame, then **Set Poster Frame** in the control bar or **Photo ▸ Video**. Undo takes it back; `video.setPoster {time: null}` returns to the default, 10 % in.
 - **Capture Frame** (**Photo ▸ Video**) saves the frame as a JPEG, graded and framed like the clip, stacked with it.

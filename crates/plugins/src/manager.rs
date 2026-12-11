@@ -1,13 +1,6 @@
-//! [`Manager`]: installed plug-ins, their grants, enabled state, logs and data.
-//!
-//! On disk (a folder, usually `<settings>/plugins`): `<id>.wasm` per plug-in, `plugins.json` with
-//! each plug-in's `{enabled, grant, denied, signer?}` (what the user allowed, what they said no to,
-//! and the author key pinned at its first signed install, [`Pin`]), `data/<id>.json`, its metadata namespace (per library), and
-//! `settings/<id>.json`, its settings and remembered dialog values (for the whole app), and
-//! `previous/<id>.wasm` + `previous/<id>.json`, the version an update replaced, its settings and
-//! its signer (checked when it goes back), to
-//! go back to ([`Manager::rollback`]; nothing loads from that folder). A manager without a folder
-//! keeps everything in memory (tests, the web build).
+//! [`Manager`]: installed plug-ins, grants, enabled state, logs, and disk layout
+//! (`<id>.wasm`, `plugins.json`, `data/<id>.json`, `settings/<id>.json`, `previous/<id>.{wasm,json}` for rollback).
+//! No folder = in-memory only (tests, web).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -28,52 +21,32 @@ use crate::store::{NamespaceStore, write_atomic};
 use crate::updates::{CHECK_INTERVAL_SECS, Fetch, Net, Offer};
 use crate::{Error, Result};
 
-/// Log lines kept per plug-in.
 const MAX_LOG: usize = 500;
-/// Most plug-ins loaded from a folder.
 const MAX_PLUGINS: usize = 256;
-/// Most photos / files one hook request carries.
 const MAX_BATCH: usize = 10_000;
-/// Longest message a `prepare` hook may show.
 const MAX_PREPARE_MESSAGE: usize = 4096;
-/// Largest `previous/<id>.json` read back: the settings it keeps, and room for its version.
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 
-/// One installed plug-in.
 #[derive(Debug)]
 pub struct Installed {
     pub plugin: Arc<Plugin>,
     pub enabled: bool,
-    /// What the user granted (the effective set is this ∩ the manifest's request).
     pub grant: Permissions,
-    /// What the user said no to when asked, with the date: never asked again.
     pub denied: Vec<Denial>,
-    /// Folders the manifest asks for that can't be granted, with why ([`refused_root`]).
     refused: Vec<(String, String)>,
     pub log: VecDeque<LogLine>,
     store: Option<NamespaceStore>,
-    /// Its settings and remembered dialog values (shared with a call running off the lock).
     settings: Arc<Mutex<SettingsStore>>,
-    /// Set once [`Manager::uninstall`] removes its data (not with `keep_data`): a call that still
-    /// runs off the lock holds its namespace store and its settings, and must not save either back.
+    /// Set on uninstall (unless `keep_data`): prevents in-flight calls from writing back.
     data_gone: Arc<AtomicBool>,
-    /// A call is running off the manager's lock ([`Manager::begin`] … [`Manager::end`]): its store
-    /// is lent to it. What it is, for the error other calls get meanwhile.
+    /// Non-None while a call runs off-lock (`begin`..`end`), holding its namespace store.
     busy: Option<String>,
-    /// [`Installed::effective`] as of the last grant change (nothing while disabled or once
-    /// uninstalled), shared with a call running off the lock, so a job's next `{continue}` call
-    /// gets a revoke, a disable or a removal made while it runs.
+    /// Live effective permissions shared with off-lock jobs so revokes/disables apply on next `{continue}`.
     live: Arc<Mutex<Permissions>>,
-    /// Secret values its calls read or kept (`secrets.get` / `secrets.set`) or the user typed in
-    /// its Settings this session, kept in memory only: its log hides them ([`crate::redact`]).
     seen_secrets: Arc<Mutex<Vec<String>>>,
-    /// Its module file (`None` without a folder): `<id>.wasm`, or the file it was copied in as.
     path: Option<PathBuf>,
-    /// The author key pinned for it.
     pin: Pin,
-    /// The user turned its update check on (off by default).
     check_updates: bool,
-    /// Its last update check, kept until it is a day old or its version changes.
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
@@ -752,10 +725,10 @@ impl PendingCall {
     /// the plug-in's namespace data is saved. A call that isn't a job ignores `job`.
     pub fn run_with(&mut self, host: &mut dyn HostApi, job: &dyn JobReporter) -> crate::Outcome {
         if self.job.is_none() {
-            return self.call_once(host, None);
+            return self.call_once(host, None, None);
         }
         if self.slice {
-            let mut outcome = self.call_once(host, Some(job));
+            let mut outcome = self.call_once(host, Some(job), None);
             if outcome.value.is_err() && job.cancelled() {
                 outcome.value = Err(Error::Cancelled);
             }
@@ -763,7 +736,7 @@ impl PendingCall {
         }
         let mut logs: Vec<LogLine> = Vec::new();
         loop {
-            let outcome = self.call_once(host, Some(job));
+            let outcome = self.call_once(host, Some(job), None);
             logs.extend(outcome.logs);
             if logs.len() > MAX_LOG {
                 logs.drain(..logs.len() - MAX_LOG);
@@ -799,7 +772,18 @@ impl PendingCall {
         }
     }
 
-    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>) -> crate::Outcome {
+    /// [`PendingCall::run`] for a non-job call (a background hook), stopped by `stop`: once it reports cancelled, the
+    /// plug-in's host calls fail ("shutting down" when [`JobReporter::shutting_down`]) and a wait in one
+    /// (`program.run`, `fs.copy`, a transfer) ends. The plug-in's own code isn't interrupted. A job runs as
+    /// [`PendingCall::run_with`].
+    pub fn run_stoppable(&mut self, host: &mut dyn HostApi, stop: &dyn JobReporter) -> crate::Outcome {
+        if self.job.is_some() {
+            return self.run_with(host, stop);
+        }
+        self.call_once(host, None, Some(stop))
+    }
+
+    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>, stop: Option<&dyn JobReporter>) -> crate::Outcome {
         let plugin = self.plugin.clone();
         let manifest = plugin.manifest();
         // never more than this module's own manifest asks for: after an update the cell holds the
@@ -825,6 +809,7 @@ impl PendingCall {
             fields: &manifest.settings,
             read_only: self.read_only,
             job,
+            stop,
             askable: &self.askable,
             denied: &self.denied,
             asking: self.asking,

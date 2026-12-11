@@ -811,8 +811,6 @@ fn restart_segments(entropy: &[u8], n: usize) -> Option<Vec<&[u8]>> {
     Some(segments)
 }
 
-// ------------------------------------------------------------------------------------------------ encoder
-
 /// Build Huffman code lengths from frequencies (T.81 Annex K.2, Figures K.1–K.3), limited to 16 bits.
 fn code_lengths(freq_in: &[u32; 17]) -> ([u8; 16], Vec<u8>) {
     let mut freq = [0i64; 18];
@@ -1448,7 +1446,6 @@ pub(crate) mod tests {
         assert_eq!(f.data, HAND_SAMPLES);
         assert_eq!(decode_hasselblad(&enc, 8).unwrap().data, HAND_SAMPLES);
         assert!(matches!(decode(&enc, 7), Err(RawError::Limit(_))));
-        // selection value 8 reads little endian words
         // The same bits in plain byte order (not 32-bit little-endian words) are a different stream.
         {
             let mut plain = HAND_WORDS;
@@ -1457,7 +1454,6 @@ pub(crate) mod tests {
             let enc = hasselblad_stream(4, 2, &HAND_COUNTS, &HAND_VALUES, &plain);
             assert_ne!(decode(&enc, 8).map(|f| f.data).ok(), Some(HAND_SAMPLES.to_vec()));
         }
-        // selection value 8 round trips through the test writer
         {
             // extremes force SSSS 16 and wrap-around; noise exercises every other category
             let mut data = noise(10 * 7, 16, 9);

@@ -1,45 +1,26 @@
 //! Pre- and post-processing for Google's MediaPipe vision models (Apache-2.0): BlazeFace (face
-//! detection), FaceMesh-V2 (478 face landmarks) and Selfie Multiclass (hair, face skin, body skin,
-//! clothes), and the geometry that turns landmarks into face-part masks (eyes, irises, brows, lips,
-//! teeth). The networks themselves run on this crate's interpreter (the People masks drive them); everything here is plain Rust on
-//! slices, independent of the inference runtime.
-//!
-//! Original code (OneSlips). The landmark index lists ([`LIPS_OUTER`], …) are data from MediaPipe's
 //! `face_landmarks_connections` (Copyright 2023 The MediaPipe Authors, Apache License 2.0; see NOTICE).
 
-/// Side of BlazeFace's (short range) square input.
 pub const BLAZEFACE_INPUT: usize = 128;
-/// Side of FaceMesh-V2's square input.
 pub const MESH_INPUT: usize = 256;
-/// FaceMesh-V2's landmarks.
 pub const MESH_POINTS: usize = 478;
-/// Side of Selfie Multiclass's square input and output.
 pub const SELFIE_INPUT: usize = 256;
-/// Selfie Multiclass's classes, in output order.
 pub const SELFIE_CLASSES: [&str; 6] = ["background", "hair", "body skin", "face skin", "clothes", "others"];
 
-/// The outer lip line (closed).
 pub const LIPS_OUTER: [usize; 20] = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
-/// The inner lip line (the mouth opening, closed).
 pub const LIPS_INNER: [usize; 20] = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191];
-/// The eye openings (the image's left eye first: the person's right eye).
 pub const EYES: [[usize; 16]; 2] = [
     [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
     [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
 ];
-/// The brows: upper line then lower line, per brow.
 pub const BROWS: [([usize; 5], [usize; 5]); 2] =
     [([70, 63, 105, 66, 107], [46, 53, 52, 65, 55]), ([300, 293, 334, 296, 336], [276, 283, 282, 295, 285])];
-/// Iris centres and their four rim points, per eye (same order as [`EYES`]).
 pub const IRISES: [(usize, [usize; 4]); 2] = [(468, [469, 470, 471, 472]), (473, [474, 475, 476, 477])];
-/// The face oval.
 pub const FACE_OVAL: [usize; 36] = [
     10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234,
     127, 162, 21, 54, 103, 67, 109,
 ];
 
-/// A face BlazeFace found: its box and six keypoints (eyes, nose, mouth, ears), in the units of
-/// whatever image it is expressed in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
     pub x0: f32,
@@ -47,7 +28,6 @@ pub struct Detection {
     pub x1: f32,
     pub y1: f32,
     pub score: f32,
-    /// Right eye (the image's left), left eye, nose tip, mouth, right ear, left ear.
     pub keypoints: [[f32; 2]; 6],
 }
 
@@ -62,8 +42,6 @@ impl Detection {
         [(self.x0 + self.x1) / 2.0, (self.y0 + self.y1) / 2.0]
     }
 
-    /// Maps `self` from a window's normalized coordinates to the image: the window starts at
-    /// `(ox, oy)` and is `side` pixels.
     pub fn from_window(&self, ox: f32, oy: f32, side: f32) -> Detection {
         let m = |p: [f32; 2]| [ox + p[0] * side, oy + p[1] * side];
         Detection {
@@ -84,7 +62,6 @@ impl Detection {
         if a > 0.0 { inter / a } else { 0.0 }
     }
 
-    /// Overlap relative to the smaller box (a face found whole and again cut by a tile edge).
     fn overlap(&self, o: &Detection) -> f32 {
         let iw = (self.x1.min(o.x1) - self.x0.max(o.x0)).max(0.0);
         let ih = (self.y1.min(o.y1) - self.y0.max(o.y0)).max(0.0);
@@ -93,8 +70,6 @@ impl Detection {
     }
 }
 
-/// Whether a mesh still describes this detection, rather than a neighbour caught by a
-/// retry crop. Use the oval centre and size, not eye ordering (profiles and roll are valid).
 pub fn landmarks_match_detection(d: &Detection, lm: &[[f32; 2]]) -> bool {
     if lm.len() != MESH_POINTS || !lm.iter().flatten().all(|v| v.is_finite()) {
         return false;
@@ -115,8 +90,6 @@ pub fn landmarks_match_detection(d: &Detection, lm: &[[f32; 2]]) -> bool {
         && mesh_size <= size * 2.0
 }
 
-/// BlazeFace short range's 896 anchor centres (normalized): 16 × 16 cells × 2 at stride 8, then
-/// 8 × 8 cells × 6 at stride 16 (MediaPipe's SSD anchor options for this model).
 pub fn blazeface_anchors() -> Vec<[f32; 2]> {
     let mut out = Vec::with_capacity(896);
     for (grid, per) in [(16usize, 2usize), (8, 6)] {
@@ -135,31 +108,21 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x.clamp(-80.0, 80.0)).exp())
 }
 
-/// The faces in BlazeFace's raw outputs (`regressors` 896 × 16, `scores` 896 logits), scoring at
-/// least `min_score`, in the input's normalized coordinates, after weighted non-maximum
-/// suppression (MediaPipe's, IoU 0.3).
 pub fn decode_blazeface(regressors: &[f32], scores: &[f32], min_score: f32) -> Vec<Detection> {
     decode_with(regressors, scores, &blazeface_anchors(), BLAZEFACE_INPUT, min_score)
 }
 
-/// Side of BlazeFace full range's square input.
 pub const FAR_INPUT: usize = 192;
 
-/// BlazeFace full range's 2304 anchor centres (normalized): 48 × 48 cells at stride 4, one anchor
-/// each (MediaPipe's SSD anchor options for this model).
 pub fn far_anchors() -> Vec<[f32; 2]> {
     let g = FAR_INPUT / 4;
     (0..g * g).map(|i| [((i % g) as f32 + 0.5) / g as f32, ((i / g) as f32 + 0.5) / g as f32]).collect()
 }
 
-/// The faces in BlazeFace full range's raw outputs (`regressors` 2304 × 16, `scores` 2304 logits),
-/// as [`decode_blazeface`].
 pub fn decode_far(regressors: &[f32], scores: &[f32], min_score: f32) -> Vec<Detection> {
     decode_with(regressors, scores, &far_anchors(), FAR_INPUT, min_score)
 }
 
-/// SSD decoding shared by both BlazeFace models: box centre and size and six keypoints relative
-/// to each anchor, in input pixels.
 fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: usize, min_score: f32) -> Vec<Detection> {
     let s = input as f32;
     let mut raw = Vec::new();
@@ -182,8 +145,6 @@ fn decode_with(regressors: &[f32], scores: &[f32], anchors: &[[f32; 2]], input: 
     weighted_nms(raw, 0.3)
 }
 
-/// MediaPipe's weighted NMS: each cluster of boxes overlapping the best one by more than `iou`
-/// becomes their score-weighted average.
 fn weighted_nms(mut dets: Vec<Detection>, iou: f32) -> Vec<Detection> {
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut out = Vec::new();
@@ -205,8 +166,6 @@ fn weighted_nms(mut dets: Vec<Detection>, iou: f32) -> Vec<Detection> {
     out
 }
 
-/// Faces found in several overlapping windows, merged: a face seen twice keeps its best
-/// detection (overlap relative to the smaller box above `thr`).
 pub fn merge_windows(mut dets: Vec<Detection>, thr: f32) -> Vec<Detection> {
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut keep: Vec<Detection> = Vec::new();
@@ -218,9 +177,6 @@ pub fn merge_windows(mut dets: Vec<Detection>, thr: f32) -> Vec<Detection> {
     keep
 }
 
-/// The windows (left, top, side in pixels) BlazeFace short range looks at in a `w × h` image: the
-/// whole image (letterboxed to a square) and overlapping squares of 45 % of the short edge — it
-/// only finds faces of at least ~20 % of its input, and photos have smaller ones.
 pub fn face_windows(w: usize, h: usize) -> Vec<(usize, usize, usize)> {
     let mut out = vec![(0, 0, w.max(h))];
     let side = (w.min(h) * 45 / 100).max(1);
@@ -239,8 +195,6 @@ pub fn face_windows(w: usize, h: usize) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// `rgb` (`w × h`, 8-bit) box-averaged to `ow × oh` (each output pixel the mean of the input
-/// pixels it covers, so a large reduction doesn't alias).
 pub fn box_resize(rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(ow * oh * 3);
     if w == 0 || h == 0 || ow == 0 || oh == 0 {
@@ -273,21 +227,14 @@ pub fn box_resize(rgb: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u
     out
 }
 
-/// A 2 × 3 affine map (row-major): `[x', y'] = [a·x + b·y + c, d·x + e·y + f]`.
 pub type Affine = [f32; 6];
 
-/// The map from photo pixels to FaceMesh's 256 × 256 input for `det` (photo pixels): the box
-/// enlarged 1.5×, centred, rotated so the eyes are level, as MediaPipe's graph crops it.
 pub fn mesh_crop(det: &Detection) -> Affine {
     let [rx, ry] = det.keypoints[0];
     let [lx, ly] = det.keypoints[1];
     mesh_crop_with(det.center(), (ly - ry).atan2(lx - rx), 1.5 * det.width().max(det.height()).max(1.0))
 }
 
-/// The other crops FaceMesh is offered when it doesn't take [`mesh_crop`]'s (a face in 3/4 view
-/// or near profile, whose box the full-range detector draws loose or off centre): tighter boxes
-/// (0.8× and 1.1× the box, where the face fills the crop as FaceMesh expects), then a looser one
-/// centred on the eyes, nose and mouth, unrotated.
 pub fn mesh_crop_retries(det: &Detection) -> [Affine; 3] {
     let side = det.width().max(det.height()).max(1.0);
     let [rx, ry] = det.keypoints[0];
@@ -299,11 +246,6 @@ pub fn mesh_crop_retries(det: &Detection) -> [Affine; 3] {
     [mesh_crop_with(det.center(), angle, 0.8 * side), mesh_crop_with(det.center(), angle, 1.1 * side), mesh_crop_with(c, 0.0, 1.7 * side)]
 }
 
-/// The crop for a second FaceMesh pass from the first pass's landmarks (as MediaPipe's tracking
-/// does from one frame to the next): the landmarks' bounding box, enlarged 1.5×, levelled on the
-/// eyes' outer corners (33, 263). A detector box drawn loose or off centre (a face turned up or
-/// away) gives a first fit that is roughly right; the second, on a crop framed by the face
-/// itself, lands the eyes. `None` for landmarks that make no box.
 pub fn mesh_crop_from_landmarks(lm: &[[f32; 2]]) -> Option<Affine> {
     let pts: Vec<[f32; 2]> = lm.iter().copied().filter(|p| p.iter().all(|v| v.is_finite())).collect();
     if pts.len() < MESH_POINTS {
@@ -318,20 +260,16 @@ pub fn mesh_crop_from_landmarks(lm: &[[f32; 2]]) -> Option<Affine> {
     Some(mesh_crop_with([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0], (l[1] - r[1]).atan2(l[0] - r[0]), 1.5 * bw.max(bh)))
 }
 
-/// The map from photo pixels to FaceMesh's input for a crop centred on `(cx, cy)`, `side`
-/// pixels, rotated by `angle` (radians) so it comes out level.
 pub fn mesh_crop_with([cx, cy]: [f32; 2], angle: f32, side: f32) -> Affine {
     let angle = if angle.is_finite() { angle } else { 0.0 };
     let side = if side.is_finite() { side.max(1.0) } else { 1.0 };
     let s = MESH_INPUT as f32 / side;
     let (sin, cos) = (-angle).sin_cos();
-    // rotate by −angle about the centre, scale, move the centre to the crop's centre
     let (a, b, d, e) = (s * cos, -s * sin, s * sin, s * cos);
     let half = MESH_INPUT as f32 / 2.0;
     [a, b, half - (a * cx + b * cy), d, e, half - (d * cx + e * cy)]
 }
 
-/// The inverse of an affine map (identity-like garbage for a degenerate one is avoided: `None`).
 pub fn invert(m: &Affine) -> Option<Affine> {
     let [a, b, c, d, e, f] = *m;
     let det = a * e - b * d;
@@ -342,8 +280,6 @@ pub fn invert(m: &Affine) -> Option<Affine> {
     Some([ia, ib, -(ia * c + ib * f), id, ie, -(id * c + ie * f)])
 }
 
-/// Sample an `out × out` RGB crop of `rgb` (`w × h`, 8-bit) through `m` (photo → crop), bilinear,
-/// black outside, as `[out, out, 3]` floats in `lo..hi` (`0..1` or `−1..1`).
 pub fn warp(rgb: &[u8], w: usize, h: usize, m: &Affine, out: usize, lo: f32, hi: f32) -> Vec<f32> {
     let mut v = vec![lo; out * out * 3];
     let Some(inv) = invert(m) else { return v };
@@ -377,15 +313,12 @@ pub fn warp(rgb: &[u8], w: usize, h: usize, m: &Affine, out: usize, lo: f32, hi:
     v
 }
 
-/// A square window of `rgb` (left, top, side in pixels; black outside the image) resized to `out`
-/// for BlazeFace, as `[out, out, 3]` in −1..1.
 pub fn window(rgb: &[u8], w: usize, h: usize, (x, y, side): (usize, usize, usize), out: usize) -> Vec<f32> {
     let s = out as f32 / side.max(1) as f32;
     let m: Affine = [s, 0.0, -(x as f32) * s, 0.0, s, -(y as f32) * s];
     warp(rgb, w, h, &m, out, -1.0, 1.0)
 }
 
-/// FaceMesh's raw landmarks (crop pixels, `[478 × 3]`) back to photo pixels through the crop map.
 pub fn landmarks_to_photo(raw: &[f32], m: &Affine) -> Option<Vec<[f32; 2]>> {
     let inv = invert(m)?;
     let pts: Vec<[f32; 2]> = raw
@@ -398,21 +331,16 @@ pub fn landmarks_to_photo(raw: &[f32], m: &Affine) -> Option<Vec<[f32; 2]>> {
     (pts.len() == MESH_POINTS && pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())).then_some(pts)
 }
 
-/// A face part made from landmarks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacePart {
     Brows,
-    /// The whites of the eyes (the eye opening minus the iris).
     Sclera,
-    /// Iris and pupil.
     Iris,
     Lips,
     Teeth,
 }
 
 impl FacePart {
-    /// The part a Lightroom People part name means (`"Eyebrows"`, `"Eye Sclera"`, `"Iris and
-    /// Pupil"`, `"Lips"`, `"Teeth"`), case-insensitively.
     pub fn parse(name: &str) -> Option<FacePart> {
         let n = name.to_ascii_lowercase();
         if n.contains("brow") {
@@ -431,8 +359,6 @@ impl FacePart {
     }
 }
 
-/// A grid of `side × side` cells over the normalized rectangle `rect` (`[x0, y0, x1, y1]` of a
-/// `w × h` photo), as a stored segmentation covers it.
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
     pub side: usize,
@@ -442,12 +368,10 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// Photo pixel of cell `(i, j)`'s centre.
     pub fn centre(&self, i: usize, j: usize) -> [f32; 2] {
         self.photo(i, j, 0.5, 0.5)
     }
 
-    /// Photo pixel of cell `(i, j)`'s sub-sample `(sx, sy)` (0..1 within the cell).
     fn photo(&self, i: usize, j: usize, sx: f32, sy: f32) -> [f32; 2] {
         let u = (i as f64 + f64::from(sx)) / self.side as f64;
         let v = (j as f64 + f64::from(sy)) / self.side as f64;
@@ -456,8 +380,6 @@ impl Grid {
         [x as f32, y as f32]
     }
 
-    /// The cells whose area meets the photo-pixel box `bb` (`[x0, y0, x1, y1]`), as half-open
-    /// ranges of columns and rows (empty when it lies outside the grid).
     fn cells(&self, bb: [f32; 4]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
         let (rw, rh) = ((self.rect[2] - self.rect[0]) * self.w as f64, (self.rect[3] - self.rect[1]) * self.h as f64);
         if !(rw > 0.0 && rh > 0.0) || bb.iter().any(|v| !v.is_finite()) {
@@ -470,12 +392,10 @@ impl Grid {
     }
 }
 
-/// The bounding box of `pts` grown by `m` pixels.
 fn bbox(pts: &[[f32; 2]], m: f32) -> [f32; 4] {
     pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0] - m), b[1].min(p[1] - m), b[2].max(p[0] + m), b[3].max(p[1] + m)])
 }
 
-/// Whether `p` lies inside the closed polygon `poly` (even–odd rule).
 fn inside(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
     let mut c = false;
     let n = poly.len();
@@ -488,8 +408,6 @@ fn inside(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
     c
 }
 
-/// Coverage 0..1 of each grid cell inside the photo-pixel box `bb` by the region `f` (4 × 4
-/// samples per cell, for smooth edges).
 fn coverage(grid: &Grid, cov: &mut [f32], bb: [f32; 4], f: impl Fn([f32; 2]) -> bool) {
     const N: usize = 4;
     let (cols, rows) = grid.cells(bb);
@@ -514,7 +432,6 @@ fn points(lm: &[[f32; 2]], idx: &[usize]) -> Vec<[f32; 2]> {
     idx.iter().filter_map(|i| lm.get(*i).copied()).collect()
 }
 
-/// The iris disc of eye `e` (centre and radius in photo pixels).
 fn iris(lm: &[[f32; 2]], e: usize) -> Option<([f32; 2], f32)> {
     let (c, rim) = IRISES.get(e)?;
     let c = *lm.get(*c)?;
@@ -522,9 +439,6 @@ fn iris(lm: &[[f32; 2]], e: usize) -> Option<([f32; 2], f32)> {
     Some((c, r))
 }
 
-/// Accumulate face part `part` of one face (`lm`: its 478 landmarks in photo pixels) into the
-/// coverage grid `cov`. Teeth also need the photo (`rgb`, `w × h`): the bright, unsaturated pixels
-/// inside the mouth opening.
 pub fn rasterize(grid: &Grid, cov: &mut [f32], lm: &[[f32; 2]], part: FacePart, rgb: &[u8]) {
     if lm.len() < MESH_POINTS {
         return;
@@ -556,7 +470,6 @@ pub fn rasterize(grid: &Grid, cov: &mut [f32], lm: &[[f32; 2]], part: FacePart, 
         FacePart::Teeth => {
             let inner = points(lm, &LIPS_INNER);
             let (w, h) = (grid.w, grid.h);
-            // the mouth's brightness: teeth are the bright, unsaturated part of the opening
             let sample = |p: [f32; 2]| -> Option<(f32, f32)> {
                 let (x, y) = (p[0].round(), p[1].round());
                 if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
@@ -599,16 +512,12 @@ pub fn rasterize(grid: &Grid, cov: &mut [f32], lm: &[[f32; 2]], part: FacePart, 
     }
 }
 
-/// `poly` scaled about its centroid by `sx` horizontally and `sy` vertically.
 fn grown(poly: &[[f32; 2]], sx: f32, sy: f32) -> Vec<[f32; 2]> {
     let n = poly.len().max(1) as f32;
     let c = poly.iter().fold([0f32; 2], |a, p| [a[0] + p[0] / n, a[1] + p[1] / n]);
     poly.iter().map(|p| [c[0] + (p[0] - c[0]) * sx, c[1] + (p[1] - c[1]) * sy]).collect()
 }
 
-/// The ellipse an eye's cut-out takes (centre, unit axis from corner to corner, semi-axes along
-/// and across it, photo pixels): the eye's width plus a little for the corners and lashes, and at
-/// least a third of its width tall, wider when the eye is wide open. `None` for a degenerate eye.
 fn eye_ellipse(lm: &[[f32; 2]], eye: &[usize; 16]) -> Option<([f32; 2], [f32; 2], f32, f32)> {
     let (a, b) = (*lm.get(eye[0])?, *lm.get(eye[8])?);
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -620,16 +529,12 @@ fn eye_ellipse(lm: &[[f32; 2]], eye: &[usize; 16]) -> Option<([f32; 2], [f32; 2]
     let pts = points(lm, eye);
     let n = pts.len().max(1) as f32;
     let c = pts.iter().fold([0f32; 2], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
-    // the opening's height across the axis
     let across = pts.iter().map(|p| -(p[0] - c[0]) * ax[1] + (p[1] - c[1]) * ax[0]).fold((0f32, 0f32), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let open = across.1 - across.0;
     let semi_b = (0.8 * open).max(0.3 * w);
     (c.iter().all(|v| v.is_finite()) && semi_b.is_finite()).then_some((c, ax, 0.62 * w, semi_b))
 }
 
-/// A brow's cut-out: the band between its upper and lower lines, grown, and at least a fifth of
-/// its length thick (FaceMesh often draws thin or plucked brows as two lines close together, and
-/// the hairs beyond them are brow too).
 fn brow_band(upper: &[[f32; 2]], lower: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let len = upper.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f32>();
     let mut top = Vec::new();
@@ -648,13 +553,10 @@ fn brow_band(upper: &[[f32; 2]], lower: &[[f32; 2]]) -> Vec<[f32; 2]> {
     poly
 }
 
-/// Forehead landmarks the face's own skin is sampled at (mid forehead, above each brow).
 const FOREHEAD: [usize; 3] = [151, 108, 337];
-/// The top and bottom of the face oval (forehead top, chin).
 const OVAL_TOP: usize = 10;
 const CHIN: usize = 152;
 
-/// Mean and spread of the opponent colour (0..1 scale) in a disc of radius `r` around `c`.
 fn colour_stats(rgb: &[u8], w: usize, h: usize, pts: &[[f32; 2]], r: f32) -> Option<([f32; 3], [f32; 3])> {
     let mut v = Vec::new();
     for c in pts {
@@ -682,7 +584,6 @@ fn colour_stats(rgb: &[u8], w: usize, h: usize, pts: &[[f32; 2]], r: f32) -> Opt
     Some((mean, var.map(f32::sqrt)))
 }
 
-/// The photo's colour at `p` (3 × 3 mean) as opponent channels: lightness, red–green, yellow–blue.
 fn opponent_at(rgb: &[u8], w: usize, h: usize, p: [f32; 2]) -> Option<[f32; 3]> {
     let (cx, cy) = (p[0].round() as isize, p[1].round() as isize);
     if !(p[0].is_finite() && p[1].is_finite()) || cx < 1 || cy < 1 || cx + 1 >= w as isize || cy + 1 >= h as isize {
@@ -701,12 +602,6 @@ fn opponent_at(rgb: &[u8], w: usize, h: usize, p: [f32; 2]) -> Option<[f32; 3]> 
     Some([(s[0] + s[1] + s[2]) / 3.0, s[0] - s[1], (s[0] + s[1]) / 2.0 - s[2]])
 }
 
-/// Face skin up to the hairline (one face, `lm` in photo pixels): Selfie Multiclass's face-skin
-/// class fades out on the upper forehead (its 256-cell map, a high forehead, a receding hairline),
-/// so above the brows, inside the face oval stretched up to where the hair starts, cells coloured
-/// like the face's own forehead (sampled at [`FOREHEAD`]) and not hair (`hair(u, v)`: the class
-/// map's hair probability at a normalized point) are skin. Raises `skin` (coverage 0..1), never
-/// lowers it.
 pub fn forehead(grid: &Grid, skin: &mut [f32], lm: &[[f32; 2]], rgb: &[u8], hair: impl Fn(f32, f32) -> f32) {
     if lm.len() < MESH_POINTS || grid.w == 0 || grid.h == 0 {
         return;
@@ -718,13 +613,11 @@ pub fn forehead(grid: &Grid, skin: &mut [f32], lm: &[[f32; 2]], rgb: &[u8], hair
         return;
     }
     let up = [ux / face_h, uy / face_h];
-    // the brow line: the highest brow point along `up`
     let height = |p: [f32; 2]| (p[0] - chin[0]) * up[0] + (p[1] - chin[1]) * up[1];
     let brow = BROWS.iter().flat_map(|(u, _)| u.iter()).filter_map(|i| lm.get(*i)).map(|p| height(*p)).fold(f32::MIN, f32::max);
     if !brow.is_finite() {
         return;
     }
-    // the oval with its upper part stretched up by up to a fifth of the face's height
     let oval: Vec<[f32; 2]> = points(lm, &FACE_OVAL)
         .into_iter()
         .map(|p| {
@@ -734,7 +627,6 @@ pub fn forehead(grid: &Grid, skin: &mut [f32], lm: &[[f32; 2]], rgb: &[u8], hair
         })
         .collect();
     let Some((mean, spread)) = colour_stats(rgb, grid.w, grid.h, &points(lm, &FOREHEAD), (face_h * 0.03).max(1.5)) else { return };
-    // how far a colour may stray from the forehead's (lightness varies with the light across it)
     let tol = [spread[0].max(0.05) * 3.0, spread[1].max(0.02) * 3.0, spread[2].max(0.02) * 3.0];
     let (gw, gh) = (grid.w as f32, grid.h as f32);
     let like = |p: [f32; 2]| -> f32 {
@@ -758,8 +650,6 @@ pub fn forehead(grid: &Grid, skin: &mut [f32], lm: &[[f32; 2]], rgb: &[u8], hair
     }
 }
 
-/// Luminance (0..255) of the photo at `p`, and its spread (standard deviation) over the 5 × 5
-/// pixels around it — how textured the spot is.
 fn luma_texture(rgb: &[u8], w: usize, h: usize, p: [f32; 2]) -> Option<(f32, f32)> {
     let (cx, cy) = (p[0].round() as isize, p[1].round() as isize);
     if cx < 2 || cy < 2 || cx + 2 >= w as isize || cy + 2 >= h as isize {
@@ -782,16 +672,9 @@ fn luma_texture(rgb: &[u8], w: usize, h: usize, p: [f32; 2]) -> Option<(f32, f32
     Some((centre, (sq / 25.0 - mean * mean).max(0.0).sqrt()))
 }
 
-/// Cheek landmarks (one per side) whose surroundings are the face's reference skin.
 const CHEEKS: [usize; 2] = [205, 425];
-/// Below the nose (subnasale): the lower face, where beards and moustaches grow, starts here.
 const SUBNASALE: usize = 2;
 
-/// What face skin must leave out of one face (`lm`: its 478 landmarks in photo pixels), as
-/// coverage 0..1 into `holes`: the eye openings grown for the lashes and lash line, the brows, the
-/// mouth (the outer lip line filled: lips, teeth, tongue), and — in the lower face only — facial
-/// hair: pixels clearly darker *and* more textured than the cheeks (so skin in shadow, which is
-/// dark but smooth, stays). The nostrils stay in the skin (cutting them looked unnatural).
 pub fn feature_holes(grid: &Grid, holes: &mut [f32], lm: &[[f32; 2]], rgb: &[u8]) {
     if lm.len() < MESH_POINTS {
         return;
@@ -799,8 +682,6 @@ pub fn feature_holes(grid: &Grid, holes: &mut [f32], lm: &[[f32; 2]], rgb: &[u8]
     for eye in &EYES {
         let poly = grown(&points(lm, eye), 1.18, 1.6);
         coverage(grid, holes, bbox(&poly, 1.0), |p| inside(&poly, p));
-        // the whole eye, lids and lashes, however far it is open: a smiling or blinking eye's
-        // opening is a sliver, and the lashes and lid line around it aren't skin either
         if let Some((c, ax, a, b)) = eye_ellipse(lm, eye) {
             let r = a.max(b);
             coverage(grid, holes, [c[0] - r - 1.0, c[1] - r - 1.0, c[0] + r + 1.0, c[1] + r + 1.0], |p| {
@@ -816,7 +697,6 @@ pub fn feature_holes(grid: &Grid, holes: &mut [f32], lm: &[[f32; 2]], rgb: &[u8]
     }
     let mouth = grown(&points(lm, &LIPS_OUTER), 1.06, 1.1);
     coverage(grid, holes, bbox(&mouth, 1.0), |p| inside(&mouth, p));
-    // facial hair: compared with the cheeks' skin
     let (w, h) = (grid.w, grid.h);
     let oval = points(lm, &FACE_OVAL);
     let face_w = bbox(&oval, 0.0);
@@ -844,7 +724,6 @@ pub fn feature_holes(grid: &Grid, holes: &mut [f32], lm: &[[f32; 2]], rgb: &[u8]
     let spread = (cheek.iter().map(|v| (v.0 - mean).powi(2)).sum::<f32>() / n).sqrt();
     let texture = cheek.iter().map(|v| v.1).sum::<f32>() / n;
     let Some(top) = lm.get(SUBNASALE).map(|p| p[1]) else { return };
-    // (from just below the nose: the nostrils are dark and textured too, and stay skin)
     let start = top + 0.3 * r;
     let mut lower = bbox(&oval, 1.0);
     lower[1] = lower[1].max(start);
@@ -856,7 +735,6 @@ pub fn feature_holes(grid: &Grid, holes: &mut [f32], lm: &[[f32; 2]], rgb: &[u8]
     coverage(grid, holes, lower, hair);
 }
 
-/// A 3 × 3 box blur of a coverage grid (`side × side`): soft edges for the holes face features cut.
 pub fn soften(grid: &[f32], side: usize) -> Vec<f32> {
     let mut out = grid.to_vec();
     if side < 3 || grid.len() < side * side {
@@ -881,7 +759,6 @@ pub fn soften(grid: &[f32], side: usize) -> Vec<f32> {
     out
 }
 
-/// Coverage (0..1) to logits, clamped so a stored segmentation stays finite.
 pub fn coverage_to_logits(cov: &[f32]) -> Vec<f32> {
     cov.iter()
         .map(|p| {
@@ -891,7 +768,6 @@ pub fn coverage_to_logits(cov: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Softmax over the class axis of Selfie Multiclass's `[256, 256, 6]` logits.
 pub fn selfie_softmax(logits: &[f32]) -> Vec<f32> {
     let mut out = logits.to_vec();
     for px in out.as_chunks_mut::<6>().0 {
@@ -935,7 +811,6 @@ mod tests {
         assert_eq!(a.len(), 896);
         assert_eq!(a[0], [1.0 / 32.0, 1.0 / 32.0]);
         assert_eq!(a[512], [1.0 / 16.0, 1.0 / 16.0]);
-        // one confident box at anchor 100, a weaker duplicate next to it, the rest below threshold
         let mut reg = vec![0f32; 896 * 16];
         let mut cls = vec![-10f32; 896];
         for (i, score) in [(100usize, 5.0f32), (101, 3.0)] {
@@ -946,7 +821,6 @@ mod tests {
         let d = decode_blazeface(&reg, &cls, 0.5);
         assert_eq!(d.len(), 1, "duplicates merge");
         assert!((d[0].width() - 0.25).abs() < 1e-5 && d[0].score > 0.99);
-        // hostile outputs: short buffers, NaN boxes
         assert!(decode_blazeface(&reg[..10], &cls, 0.5).is_empty());
         let mut nan = reg.clone();
         nan[100 * 16 + 2] = f32::NAN;
@@ -986,8 +860,6 @@ mod tests {
         assert!(invert(&[0.0; 6]).is_none());
     }
 
-    /// The second pass's crop: centred on the landmarks' box, 1.5 times its long side, levelled
-    /// on the eyes' outer corners; junk landmarks give none, and the retries are real crops.
     #[test]
     fn crops_from_landmarks_and_retries() {
         let mut lm = vec![[150.0f32, 150.0]; MESH_POINTS];
@@ -999,7 +871,6 @@ mod tests {
         let ap = |p: [f32; 2]| [m[0] * p[0] + m[1] * p[1] + m[2], m[3] * p[0] + m[4] * p[1] + m[5]];
         let c = ap([150.0, 150.0]);
         assert!((c[0] - 128.0).abs() < 1e-3 && (c[1] - 128.0).abs() < 1e-3, "{c:?}");
-        // 100 pixels wide → a 150-pixel crop
         let (a, b) = (ap([100.0, 150.0]), ap([200.0, 150.0]));
         assert!(((b[0] - a[0]) - 256.0 / 1.5).abs() < 1e-2, "{a:?} {b:?}");
         assert!(mesh_crop_from_landmarks(&lm[..10]).is_none());
@@ -1013,7 +884,6 @@ mod tests {
 
     #[test]
     fn parts_rasterize_inside_their_landmarks() {
-        // a synthetic face: every landmark on a circle, the mouth opening a smaller one inside the lips
         let mut lm = vec![[500.0f32, 500.0]; MESH_POINTS];
         let ring = |idx: &[usize], cx: f32, cy: f32, r: f32, lm: &mut Vec<[f32; 2]>| {
             for (k, i) in idx.iter().enumerate() {
@@ -1030,14 +900,12 @@ mod tests {
         assert!(at(500, 555) > 0.9, "on the lips");
         assert!(at(500, 600) < 0.1, "the mouth opening is not lips");
         assert!(at(200, 200) == 0.0);
-        // teeth: a white mouth opening on a dark photo
         let rgb: Vec<u8> = (0..1000 * 1000)
             .flat_map(|i| if ((i % 1000) as f32 - 500.0).hypot((i / 1000) as f32 - 600.0) < 30.0 { [240, 240, 235] } else { [60, 40, 30] })
             .collect();
         let mut teeth = vec![0f32; 100 * 100];
         rasterize(&grid, &mut teeth, &lm, FacePart::Teeth, &rgb);
         assert!(teeth[60 * 100 + 50] > 0.9 && teeth[55 * 100 + 50] < 0.1);
-        // too few landmarks: nothing, no panic
         let mut none = vec![0f32; 100];
         rasterize(&Grid { side: 10, ..grid }, &mut none, &lm[..10], FacePart::Brows, &[]);
         assert!(none.iter().all(|v| *v == 0.0));

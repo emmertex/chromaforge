@@ -1,19 +1,6 @@
 // Built on RADcamProfiles' DCP builder (crates/engine/src/dcp.rs, commit dd8003f), Copyright (c) 2026 RAD Films -
 // Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author. Writes the app's DCP model instead of its own codec.
-//! A fitted [`Profile`] as a DNG Camera Profile, in the app's own DCP model
-//! ([`lcc_raw::dcp::Dcp`], written by [`lcc_raw::dcp::write`]).
-//!
-//! A DNG renderer takes a raw file through a profile as follows (DNG specification 1.6, chapter 6):
-//!
-//! ```text
-//! camera RGB --(neutral from the white balance)--> balanced camera RGB
-//!   --ForwardMatrix--> XYZ D50 --> linear ProPhoto, clipped to [0, 1]
-//!   --HueSatMap--> --exposure--> --LookTable--> --ProfileToneCurve--> output
-//! ```
-//!
-//! This module fills in `ColorMatrix1`, `ForwardMatrix1` and a 2.5D `ProfileHueSatMap` (one value
-//! division: the correction is exposure invariant) for the chart's illuminant. No tone curve is
-//! written: the app keeps the photo's own contrast for a profile without one.
+//! Converts a fitted [`Profile`] into [`lcc_raw::dcp::Dcp`] (`ColorMatrix1`, `ForwardMatrix1`, 2.5D `ProfileHueSatMap` with `vals = 1` for exposure invariance; no tone curve).
 
 use lcc_raw::dcp::Dcp;
 use lcc_raw::profile::{HsvTable, ProfileLook};
@@ -24,13 +11,12 @@ use crate::linalg::{Mat3, Vec3};
 use crate::profile::Profile;
 use crate::target::dng_d50;
 
-/// Default `HueSatMap` divisions: hue, saturation, value.
+/// Default `[hue, sat, val]` divisions.
 pub const HUE_SAT_DIMS: [usize; 3] = [90, 30, 1];
 
-/// Why a DCP could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DcpBuildError {
-    /// A matrix that must be inverted is singular, or a value is not finite.
+    /// Singular matrix, invalid dimensions, or non-finite value.
     Degenerate(String),
 }
 
@@ -44,7 +30,7 @@ impl core::fmt::Display for DcpBuildError {
 
 impl std::error::Error for DcpBuildError {}
 
-/// The DNG SDK's RGB to HSV: hue in `[0, 6)`, saturation and value in `[0, 1]` for in-gamut values.
+/// DNG SDK RGB → HSV: `h ∈ [0, 6)`, `s, v ∈ [0, 1]` when in-gamut.
 pub fn dng_rgb_to_hsv(rgb: Vec3) -> (f64, f64, f64) {
     let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
     let v = r.max(g).max(b);
@@ -66,7 +52,7 @@ pub fn dng_rgb_to_hsv(rgb: Vec3) -> (f64, f64, f64) {
     }
 }
 
-/// The DNG SDK's HSV to RGB, the inverse of [`dng_rgb_to_hsv`].
+/// DNG SDK HSV → RGB (inverse of [`dng_rgb_to_hsv`]).
 pub fn dng_hsv_to_rgb(h: f64, s: f64, v: f64) -> Vec3 {
     if s <= 0.0 {
         return Vec3::new(v, v, v);
@@ -87,10 +73,7 @@ pub fn dng_hsv_to_rgb(h: f64, s: f64, v: f64) -> Vec3 {
     }
 }
 
-/// Any exposure-invariant colour mapping as a DNG hue/saturation map: `map` takes the colour the
-/// forward matrix produces (XYZ relative to D50) to the colour the profile should produce instead.
-/// Node `(h, s)` sits at hue `h × 360 / hues` degrees and saturation `s / (sats − 1)` of linear
-/// ProPhoto HSV, where the DNG SDK reads it; grey is left alone, as the specification requires.
+/// Samples exposure-invariant D50-XYZ `map` into a ProPhoto HSV `HueSatMap` (`h ∈ [0, 360)` deg, `s ∈ [0, 1]`; `s = 0` identity).
 pub fn hue_sat_map_from_mapping(map: &dyn Fn(Vec3) -> Vec3, dims: [usize; 3]) -> Result<HsvTable, DcpBuildError> {
     let [hues, sats, vals] = dims;
     if hues == 0 || sats < 2 || vals == 0 || hues > 360 || sats > 256 || vals > 64 {
@@ -100,7 +83,7 @@ pub fn hue_sat_map_from_mapping(map: &dyn Fn(Vec3) -> Vec3, dims: [usize; 3]) ->
     let from_xyz = to_xyz.inverted_or_identity();
     let mut data = Vec::with_capacity(hues * sats * vals);
     for v in 0..vals {
-        // the correction does not depend on exposure: every value level gives the same entry
+        // exposure-invariant; clamp floor away from 0
         let value = if vals == 1 { 1.0 } else { (v as f64 / (vals - 1) as f64).max(0.05) };
         for h in 0..hues {
             let hue = h as f64 * 6.0 / hues as f64;
@@ -120,7 +103,7 @@ pub fn hue_sat_map_from_mapping(map: &dyn Fn(Vec3) -> Vec3, dims: [usize; 3]) ->
                     shift += 6.0;
                 }
                 let entry = [(shift * 60.0) as f32, (s2 / sat) as f32, (v2 / value) as f32];
-                // a colour the mapping cannot place keeps its own (identity entry)
+                // non-finite → identity
                 data.push(if entry.iter().all(|x| x.is_finite()) { [entry[0], entry[1].max(0.0), entry[2].max(0.0)] } else { [0.0, 1.0, 1.0] });
             }
         }
@@ -136,19 +119,16 @@ fn to_lc(m: &Mat3) -> Result<lcc_color::Mat3, DcpBuildError> {
     Ok(lcc_color::Mat3(rows))
 }
 
-/// The DCP of `prof` for the camera `camera_model` (`UniqueCameraModel`), named `name`.
+/// Builds a [`Dcp`] from `prof` for `camera_model` (`UniqueCameraModel`).
 pub fn build(prof: &Profile, camera_model: &str, name: &str) -> Result<Dcp, DcpBuildError> {
     let illuminant = ExifLightSource::from_name(prof.illuminant_name).unwrap_or(ExifLightSource::D50);
-    // With a hue/saturation map the map carries the profile's whole rendering, measured from the
-    // written forward matrix, so that matrix is the one that keeps every camera colour inside
-    // ProPhoto (`Profile::dcp_forward_matrix`). Without one the forward matrix is the rendering.
+    // When writing HueSatMap, use gamut-safe `dcp_forward_matrix` as base so the map carries the full rendering.
     let writes_map = prof.lut.as_ref().is_some_and(|t| !t.is_noop(1.0e-4) || prof.free.is_some());
     let (base, color_matrix) = match prof.dcp_forward_matrix {
         Some(base) if writes_map => (base, prof.color_matrix_for(&base)),
         _ => (prof.forward_matrix, prof.color_matrix),
     };
-    // the forward matrix is white-locked to D50; the DNG SDK states its D50 as a chromaticity, so
-    // adapt the matrix onto that exact white rather than let the renderer rescale its rows
+    // White-lock ForwardMatrix to DNG SDK D50 chromaticity.
     let white = base * Vec3::ONE;
     let adapt = bradford_map_white(white, dng_d50());
     let forward_matrix = adapt * base;
@@ -190,7 +170,6 @@ mod tests {
             assert!(e[0].abs() < 1e-3 && (e[1] - 1.0).abs() < 1e-4 && (e[2] - 1.0).abs() < 1e-4, "{e:?}");
         }
         assert!(hue_sat_map_from_mapping(&|xyz| xyz, [0, 5, 1]).is_err());
-        // a mapping that returns nonsense gives identity entries, not NaN
         let map = hue_sat_map_from_mapping(&|_| Vec3::new(f64::NAN, 0.0, 0.0), [4, 3, 1]).unwrap();
         assert!(map.data.iter().flatten().all(|v| v.is_finite()));
     }

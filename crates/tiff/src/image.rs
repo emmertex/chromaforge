@@ -1,16 +1,12 @@
-//! Image layout of an IFD: dimensions, sample format and the strip / tile chunks holding the pixels.
-
 use crate::{Ifd, Result, TiffError, tags};
 use serde::{Deserialize, Serialize};
 
-/// How pixel data is split into chunks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Strips { rows_per_strip: u32 },
     Tiles { tile_width: u32, tile_height: u32 },
 }
 
-/// Pixel layout description of an IFD (TIFF 6.0 §3–§8, §15).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageInfo {
     pub width: u32,
@@ -19,10 +15,8 @@ pub struct ImageInfo {
     pub samples_per_pixel: u16,
     pub compression: u16,
     pub photometric: u16,
-    /// 1 = chunky (interleaved), 2 = planar.
     pub planar: u16,
     pub predictor: u16,
-    /// 1 = unsigned int, 2 = signed int, 3 = IEEE float.
     pub sample_format: u16,
     pub new_subfile_type: u32,
     pub layout: Layout,
@@ -30,17 +24,13 @@ pub struct ImageInfo {
     pub byte_counts: Vec<u64>,
 }
 
-/// One strip or tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
     pub index: usize,
-    /// Top-left pixel of the chunk.
     pub x: u32,
     pub y: u32,
-    /// Nominal chunk size (tiles may extend past the image; strips are clipped to the image height).
     pub width: u32,
     pub height: u32,
-    /// Plane index for planar configuration 2 (else 0).
     pub plane: u16,
     pub offset: u64,
     pub len: u64,
@@ -92,17 +82,14 @@ impl ImageInfo {
         })
     }
 
-    /// Bits of the first sample.
     pub fn bits(&self) -> u16 {
         self.bits_per_sample.first().copied().unwrap_or(1)
     }
 
-    /// Whether this IFD is a reduced-resolution image (NewSubfileType bit 0).
     pub fn is_reduced(&self) -> bool {
         self.new_subfile_type & 1 != 0
     }
 
-    /// Number of chunks across and down per plane.
     pub fn grid(&self) -> (u32, u32) {
         match self.layout {
             Layout::Strips { rows_per_strip } => (1, self.height.div_ceil(rows_per_strip)),
@@ -110,7 +97,6 @@ impl ImageInfo {
         }
     }
 
-    /// Nominal chunk dimensions.
     pub fn chunk_size(&self) -> (u32, u32) {
         match self.layout {
             Layout::Strips { rows_per_strip } => (self.width, rows_per_strip),
@@ -118,9 +104,6 @@ impl ImageInfo {
         }
     }
 
-    /// The chunk count the image declares (offsets present, cut to the layout's plane capacity) with the
-    /// geometry `chunks` needs to place each one. No descriptors are built, so a pathological strip array
-    /// costs it a length check.
     fn chunk_grid(&self) -> (usize, u32, usize) {
         let (across, down) = self.grid();
         let per_plane = (across as usize).saturating_mul(down as usize);
@@ -132,8 +115,6 @@ impl ImageInfo {
         self.chunk_grid().0
     }
 
-    /// The one chunk when the image has exactly one, else `None` — and no descriptor vector beyond it. Preview
-    /// extraction only serves single-chunk images, so it asks here before serving a hostile multi-strip layout.
     pub fn single_chunk(&self, data_len: u64) -> Option<Chunk> {
         if self.declared_chunk_count() != 1 {
             return None;
@@ -141,13 +122,10 @@ impl ImageInfo {
         self.chunks(data_len).into_iter().next()
     }
 
-    /// All chunks that have an offset. Missing byte counts are inferred as "to the next offset / end of data"
-    /// using `data_len`.
     pub fn chunks(&self, data_len: u64) -> Vec<Chunk> {
         let (n, across, per_plane) = self.chunk_grid();
         let (cw, ch) = self.chunk_size();
         let mut out = Vec::with_capacity(n);
-        // the distinct offsets in order, for chunks without a byte count (sorted once, not scanned per chunk)
         let mut sorted: Vec<u64> = Vec::new();
         if (0..n).any(|i| self.byte_counts.get(i).is_none_or(|&l| l == 0)) {
             sorted = self.offsets.clone();
@@ -168,7 +146,6 @@ impl ImageInfo {
             let len = match self.byte_counts.get(i) {
                 Some(&l) if l > 0 => l,
                 _ => {
-                    // infer: up to the next larger offset, else end of data
                     let next = sorted.get(sorted.partition_point(|&o| o <= offset)).copied().unwrap_or(data_len);
                     next.saturating_sub(offset)
                 }
@@ -179,8 +156,6 @@ impl ImageInfo {
     }
 }
 
-/// The bytes of a chunk, clipped to the available data (truncated files yield a shorter slice).
-/// Returns `None` only when the chunk starts past the end of `data`.
 pub fn chunk_bytes<'a>(data: &'a [u8], c: &Chunk) -> Option<&'a [u8]> {
     let start = usize::try_from(c.offset).ok()?;
     if start >= data.len() {
@@ -212,12 +187,10 @@ mod tests {
         }
     }
 
-    /// One offset is one chunk, and `single_chunk` refuses to build descriptors when the image declares more.
     #[test]
     fn single_chunk_is_the_only_chunk() {
         let one = strips(vec![50], vec![10]);
         assert_eq!(one.single_chunk(100).map(|c| (c.index, c.offset, c.len)), one.chunks(100).first().map(|c| (c.index, c.offset, c.len)));
-        // the inferred length matches too, and never falls back past the data
         let inferred = strips(vec![70], vec![]);
         assert_eq!(inferred.single_chunk(100).map(|c| c.len), Some(30));
         assert!(strips(vec![50, 10], vec![10, 5]).single_chunk(100).is_none(), "a multi-chunk image has no single chunk");
@@ -231,8 +204,6 @@ mod tests {
         assert_eq!(lens, vec![20, 20, 5, 20, 30]);
     }
 
-    /// A million strips without byte counts (offsets in descending order) are measured in one sort, not one
-    /// scan of all offsets per strip.
     #[test]
     fn many_strips_without_byte_counts_are_fast() {
         let n = 1_000_000u64;

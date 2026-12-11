@@ -6,7 +6,7 @@ sidebar:
 ---
 
 - Chromaforge is pre-release. Every Classic module exists; the gaps are mostly quality and coverage, not missing buttons.
-- Source: the repository's `ROADMAP.md` and `docs/gaps.md`.
+- Source: the repository's `docs/gaps.md`.
 
 ## Raw and colour
 - **Camera colour is estimated**, not measured for every body (fits to the camera JPEG, a few bundled profiles, spectral and dcraw matrices).
