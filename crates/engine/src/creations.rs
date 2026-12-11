@@ -128,6 +128,25 @@ impl PhotoSource for PreparedPhotos {
     }
 }
 
+/// The longest side each photo `doc` places is rendered at: the largest a cell needs at `dpi`.
+fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
+    let k = dpi / lcc_layout::PT_PER_INCH;
+    let mut sizes: HashMap<String, usize> = HashMap::new();
+    for page in &doc.pages {
+        for c in &page.cells {
+            if let CellKind::Photo(p) = &c.kind
+                && let Some(id) = &p.photo
+            {
+                let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
+                let side = ((c.rect.w.max(c.rect.h) * k * zoom).ceil().max(16.0) as usize).min(MAX_SIDE);
+                let e = sizes.entry(id.clone()).or_insert(0);
+                *e = (*e).max(side);
+            }
+        }
+    }
+    sizes
+}
+
 /// Render jobs for every photo `doc` places, each at the largest size a cell needs at `dpi`.
 pub fn prepare_jobs(
     s: &mut Session,
@@ -144,20 +163,7 @@ pub fn prepare_jobs_depth(
     dpi: f32,
     depth: OutputDepth,
 ) -> std::result::Result<(Vec<(String, RenderJob)>, HashMap<String, PhotoInfo>), String> {
-    let k = dpi / lcc_layout::PT_PER_INCH;
-    let mut sizes: HashMap<String, usize> = HashMap::new();
-    for page in &doc.pages {
-        for c in &page.cells {
-            if let CellKind::Photo(p) = &c.kind
-                && let Some(id) = &p.photo
-            {
-                let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-                let side = ((c.rect.w.max(c.rect.h) * k * zoom).ceil().max(16.0) as usize).min(MAX_SIDE);
-                let e = sizes.entry(id.clone()).or_insert(0);
-                *e = (*e).max(side);
-            }
-        }
-    }
+    let sizes = photo_sides(doc, dpi);
     if sizes.len() > MAX_PHOTOS {
         return Err(format!("a layout renders at most {MAX_PHOTOS} photos"));
     }
@@ -538,6 +544,28 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most photos and pages in one `export.contactSheet`.
 pub const CONTACT_SHEET_MAX_PHOTOS: usize = 1_000;
 pub const CONTACT_SHEET_MAX_PAGES: usize = 100;
+/// Most memory the renders of one contact sheet may take (bytes): every distinct photo is kept as
+/// an 8-bit RGBA image until the PDF is written, and is counted here at its largest possible size
+/// (the longest side squared, four bytes a pixel; a 3:2 photo really takes two thirds of that).
+pub const CONTACT_SHEET_MAX_RENDER_BYTES: u64 = 2 << 30;
+/// Largest contact sheet PDF written (bytes). It is checked once the PDF is built, so it bounds
+/// the file written, not the memory spent making it (the renders are bounded by the budget above).
+pub const CONTACT_SHEET_MAX_PDF_BYTES: usize = 256 << 20;
+
+/// The two memory limits of one contact sheet. [`prepare_contact_sheet`] applies
+/// [`ContactSheetLimits::DEFAULT`]; tests give smaller ones to reach the refusals without
+/// rendering gigabytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactSheetLimits {
+    /// Most bytes the renders may take, as [`check_render_budget`] counts them.
+    pub render_bytes: u64,
+    /// Largest PDF written.
+    pub pdf_bytes: usize,
+}
+
+impl ContactSheetLimits {
+    pub const DEFAULT: Self = Self { render_bytes: CONTACT_SHEET_MAX_RENDER_BYTES, pdf_bytes: CONTACT_SHEET_MAX_PDF_BYTES };
+}
 /// Resolution the contact sheet's photos are placed at.
 const CONTACT_SHEET_DPI: f32 = 150.0;
 /// What `export.contactSheet` takes besides its settings.
@@ -603,6 +631,31 @@ impl ContactSheetOptions {
     }
 }
 
+/// An error when rendering `sides` (see `photo_sides`) would hold more than `cap` bytes.
+fn check_render_budget(sides: &HashMap<String, usize>, cap: u64) -> std::result::Result<(), String> {
+    let bytes = sides.values().fold(0u64, |sum, s| sum.saturating_add((*s as u64).saturating_mul(*s as u64).saturating_mul(4)));
+    if bytes > cap {
+        return Err(format!(
+            "this contact sheet needs about {} MB of renders (the limit is {} MB): select fewer photos or use a bigger grid",
+            bytes >> 20,
+            cap >> 20
+        ));
+    }
+    Ok(())
+}
+
+/// An error when a contact sheet PDF of `len` bytes is larger than `cap`.
+fn check_pdf_size(len: usize, cap: usize) -> std::result::Result<(), String> {
+    if len > cap {
+        return Err(format!(
+            "the contact sheet PDF would be {} MB (the limit is {} MB): select fewer photos or use a bigger grid",
+            len >> 20,
+            cap >> 20
+        ));
+    }
+    Ok(())
+}
+
 /// A contact sheet ready to render off the session (see [`prepare_contact_sheet`]).
 pub struct ContactSheetWork {
     doc: Document,
@@ -610,6 +663,7 @@ pub struct ContactSheetWork {
     jobs: Vec<(String, RenderJob)>,
     infos: HashMap<String, PhotoInfo>,
     photos: usize,
+    limits: ContactSheetLimits,
 }
 
 /// A finished contact sheet PDF.
@@ -617,12 +671,35 @@ pub struct ContactSheetPdf {
     pub bytes: Vec<u8>,
     pub pages: usize,
     pub photos: usize,
+    /// What went wrong without stopping the sheet: a photo that couldn't be added to the PDF is a
+    /// grey slot. (A photo that can't be rendered stops the sheet with an error instead.)
+    pub warnings: Vec<String>,
+}
+
+impl ContactSheetPdf {
+    /// The `export.contactSheet` reply for the sheet written to `path`: the one place its keys
+    /// are named (the command and the in-app export both send it).
+    pub fn reply(&self, path: &str) -> Value {
+        json!({"path": path, "pages": self.pages, "photos": self.photos, "bytes": self.bytes.len(), "warnings": self.warnings})
+    }
 }
 
 /// The contact sheet an `export.contactSheet` call asks for: settings checked, photos (`ids`, else
 /// the selection) laid out and their renders prepared with the current edits.
 pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<ContactSheetWork, String> {
+    prepare_contact_sheet_within(s, p, ContactSheetLimits::DEFAULT)
+}
+
+/// [`prepare_contact_sheet`] under `limits`.
+fn prepare_contact_sheet_within(s: &mut Session, p: &Value, limits: ContactSheetLimits) -> std::result::Result<ContactSheetWork, String> {
     let options = ContactSheetOptions::parse(p)?;
+    // the sheet is a PDF whatever the path says: a script still asking for the old `.jpg` is told.
+    // The path is not trimmed: the file is written under the path as given.
+    if let Some(path) = p.get("path").and_then(Value::as_str)
+        && !path.to_ascii_lowercase().ends_with(".pdf")
+    {
+        return Err("a contact sheet is a PDF: give a path ending in .pdf".into());
+    }
     if let Some(ids) = p.get("ids") {
         let a = ids.as_array().ok_or("ids must be an array of photo ids")?;
         if let Some(e) = crate::bad_ids_entry(a) {
@@ -642,8 +719,9 @@ pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<
     let settings = options.settings()?;
     let keys: Vec<String> = ids.iter().map(|i| i.0.to_string()).collect();
     let doc = settings.build(&keys).map_err(|e| e.to_string())?;
+    check_render_budget(&photo_sides(&doc, settings.job.dpi), limits.render_bytes)?;
     let (jobs, infos) = prepare_jobs(s, &doc, settings.job.dpi)?;
-    Ok(ContactSheetWork { doc, settings, jobs, infos, photos: ids.len() })
+    Ok(ContactSheetWork { doc, settings, jobs, infos, photos: ids.len(), limits })
 }
 
 impl ContactSheetWork {
@@ -675,17 +753,30 @@ impl ContactSheetWork {
             log::warn!("contact sheet: {w}");
         }
         let bytes = out.files.into_iter().next().ok_or("the contact sheet PDF was not written")?;
-        Ok(ContactSheetPdf { bytes, pages: out.pages, photos: self.photos })
+        check_pdf_size(bytes.len(), self.limits.pdf_bytes)?;
+        Ok(ContactSheetPdf { bytes, pages: out.pages, photos: self.photos, warnings: out.warnings })
     }
 
     /// [`Self::run`] on the calling thread with one activity row (✕, `activity.cancel`) counting
     /// the photos rendered; a cancelled sheet is an error and no document. The row ends with the run.
     pub fn run_with_row(self, activity: &crate::activity::Activity) -> std::result::Result<ContactSheetPdf, String> {
+        self.run_with_row_observed(activity, &|_| {})
+    }
+
+    /// [`Self::run_with_row`] that calls `observe(done)` from the run each time it is asked
+    /// whether to go on, before the row's cancel flag is read (a test cancels the row from
+    /// there, at a fixed point of the run).
+    fn run_with_row_observed(
+        self,
+        activity: &crate::activity::Activity,
+        observe: &(dyn Fn(usize) + Sync),
+    ) -> std::result::Result<ContactSheetPdf, String> {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let row = activity.start("export", "Exporting contact sheet", crate::activity::Cancel::Flag(cancel.clone()));
         let total = self.len() as u64;
         row.progress(0, total);
         self.run(&|done| {
+            observe(done);
             row.progress(done as u64, total);
             !cancel.load(std::sync::atomic::Ordering::Relaxed)
         })
@@ -701,7 +792,7 @@ pub fn contact_sheet_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = prepare_contact_sheet(s, p).and_then(|work| work.run_with_row(&s.activity)).map_err(|e| bad(ID, e))?;
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
     crate::export::write_file(path, &doc.bytes).map_err(|e| bad(ID, e))?;
-    Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
+    Ok(doc.reply(path))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -923,6 +1014,223 @@ mod tests {
         assert!(bytes.windows(9).any(|w| w == b"FontFile2" || w == b"FontFile3"), "captions are text");
         assert!(s.activity.list().is_empty(), "the row ends with the run");
         assert!(s.execute("export.contactSheet", &json!({"ids": ids})).is_err(), "missing path");
+    }
+
+    /// The limits of a contact sheet at their edges: grid 1–8 columns × 1–10 rows, 1–1000 photos,
+    /// at most 100 pages (a partly filled last page counts), and the sheet's fixed layout.
+    #[test]
+    fn contact_sheet_limits_and_layout_are_pinned_at_their_edges() {
+        let grid = |columns: usize, rows: usize| ContactSheetOptions { columns, rows, ..Default::default() }.settings().is_ok();
+        for (c, r, ok) in [
+            (1, 1, true),
+            (8, 10, true),
+            (8, 1, true),
+            (1, 10, true),
+            (0, 4, false),
+            (9, 4, false),
+            (3, 0, false),
+            (3, 11, false),
+            (usize::MAX, 4, false),
+            (3, usize::MAX, false),
+        ] {
+            assert_eq!(grid(c, r), ok, "{c} × {r}");
+        }
+        let mut s = Session::with_demo();
+        let id = s.catalog.photos().next().unwrap().id.0;
+        let mut sheet = |n: usize, columns: usize, rows: usize| {
+            prepare_contact_sheet(&mut s, &json!({"ids": vec![id; n], "columns": columns, "rows": rows, "captions": false}))
+                .map(|w| (w.photos, w.len()))
+        };
+        // photos: 1 to 1000 (the same photo twice is two cells and one render)
+        assert_eq!(sheet(1, 8, 10), Ok((1, 1)));
+        assert_eq!(sheet(CONTACT_SHEET_MAX_PHOTOS, 8, 10), Ok((CONTACT_SHEET_MAX_PHOTOS, 1)));
+        assert!(sheet(CONTACT_SHEET_MAX_PHOTOS + 1, 8, 10).is_err());
+        assert!(sheet(0, 8, 10).is_err());
+        assert_eq!(sheet(3, 3, 1), Ok((3, 1)), "duplicates are placed, not dropped");
+        // pages: 100 one-photo pages are fine, 101 are not; the last page may be partly filled
+        assert!(sheet(CONTACT_SHEET_MAX_PAGES, 1, 1).is_ok());
+        let e = sheet(CONTACT_SHEET_MAX_PAGES + 1, 1, 1).unwrap_err();
+        assert!(e.contains("100 pages"), "{e}");
+        assert!(sheet(199, 2, 1).is_ok() && sheet(200, 2, 1).is_ok(), "99.5 and 100 pages");
+        assert!(sheet(201, 2, 1).is_err(), "100.5 pages is 101");
+        // the file is a PDF: any other extension (or none) is refused, whatever the case
+        for (path, ok) in [
+            ("a.pdf", true),
+            ("A.PDF", true),
+            // the file is written under the path as given, so padding that hides the extension is refused
+            (" a.pdf", true),
+            (" a.pdf ", false),
+            ("a.pdf ", false),
+            ("a.jpg", false),
+            ("a.png", false),
+            ("a", false),
+            ("a.pdf.jpg", false),
+            ("", false),
+        ] {
+            let r = prepare_contact_sheet(&mut s, &json!({"path": path, "ids": [id]}));
+            assert_eq!(r.is_ok(), ok, "{path:?}");
+            if !ok {
+                assert!(r.err().is_some_and(|e| e.contains(".pdf")), "{path:?}");
+            }
+        }
+
+        // the fixed layout: A4, 0.5 in margins, 9 pt gutters, 150 ppi, file names on
+        let o = ContactSheetOptions::default();
+        assert_eq!((o.paper.as_str(), o.landscape, o.columns, o.rows, o.captions), ("a4", false, 3, 4, true));
+        let st = o.settings().unwrap();
+        assert_eq!(((st.page.size.w * 150.0 / 72.0).round(), (st.page.size.h * 150.0 / 72.0).round()), (1240.0, 1754.0), "A4 at 150 ppi");
+        assert_eq!(st.page.margins, lcc_layout::Insets::all(36.0));
+        assert_eq!(st.job.dpi, 150.0);
+        assert_eq!(st.options.photo_info.as_deref(), Some("{Filename}"));
+        let lcc_print::LayoutStyle::SingleImage { grid } = &st.layout else { panic!("not a Single Image layout") };
+        assert_eq!((grid.rows, grid.cols, grid.gutter_x, grid.gutter_y), (4, 3, 9.0, 9.0));
+        // captions off: no text cell on any page
+        let plain = ContactSheetOptions { captions: false, ..o }.settings().unwrap();
+        assert_eq!(plain.options.photo_info, None);
+        let doc = plain.build(&["1".to_string(), "2".to_string()]).unwrap();
+        assert!(doc.pages.iter().all(|p| p.cells.iter().all(|c| !matches!(c.kind, CellKind::Text(_)))));
+    }
+
+    #[test]
+    fn contact_sheet_render_memory_and_pdf_size_are_capped() {
+        let sides = |n: usize, side: usize| (0..n).map(|i| (i.to_string(), side)).collect::<HashMap<_, _>>();
+        // 1000 px squared × 4 bytes = 4,000,000 per photo
+        assert!(check_render_budget(&sides(2, 1000), 8_000_000).is_ok(), "at the cap");
+        let e = check_render_budget(&sides(2, 1000), 7_999_999).unwrap_err();
+        assert!(e.contains("fewer photos") && e.contains("bigger grid"), "{e}");
+        assert!(check_render_budget(&sides(0, 1000), 0).is_ok());
+        assert!(check_render_budget(&sides(1, usize::MAX), u64::MAX - 1).is_err(), "no overflow");
+        assert!(check_pdf_size(100, 100).is_ok() && check_pdf_size(101, 100).is_err());
+        // the real limits: a hundred A4 pages of one photo are inside them, a hundred big-paper
+        // pages are not (what the old sheet bounded with its 256 MiB PDF)
+        let sheet = |paper: &str, n: usize| {
+            let st = ContactSheetOptions { paper: paper.into(), columns: 1, rows: 1, ..Default::default() }.settings().unwrap();
+            let keys: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            check_render_budget(&photo_sides(&st.build(&keys).unwrap(), st.job.dpi), CONTACT_SHEET_MAX_RENDER_BYTES)
+        };
+        assert!(sheet("a4", 100).is_ok() && sheet("letter", 100).is_ok());
+        assert!(sheet("super-b", 100).is_err());
+        assert!(sheet("super-b", 10).is_ok());
+    }
+
+    /// The limits are applied by the command's own path, not only by their helpers: with the
+    /// limits at what the sheet needs it is made, one byte under it is refused (deleting either
+    /// check, or setting another cap, fails here), and the real caps are 2 GiB and 256 MiB.
+    #[test]
+    fn contact_sheet_limits_are_applied_to_the_sheet_and_its_pdf() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+        let p = json!({"ids": ids, "columns": 3, "rows": 4, "captions": false});
+        // what `export.contactSheet` runs under: 2 GiB of renders, a 256 MiB PDF
+        let work = prepare_contact_sheet(&mut s, &p).unwrap();
+        assert_eq!(work.limits, ContactSheetLimits { render_bytes: 2_147_483_648, pdf_bytes: 268_435_456 });
+        assert_eq!((CONTACT_SHEET_MAX_RENDER_BYTES, CONTACT_SHEET_MAX_PDF_BYTES), (2 << 30, 256 << 20));
+        // renders: three distinct photos, each counted at its longest side squared × 4 bytes
+        let need: u64 = photo_sides(&work.doc, work.settings.job.dpi).values().map(|side| (*side as u64) * (*side as u64) * 4).sum();
+        assert!(need > 0 && work.len() == 3);
+        let within = |s: &mut Session, render_bytes: u64| {
+            prepare_contact_sheet_within(s, &p, ContactSheetLimits { render_bytes, pdf_bytes: usize::MAX }).map(|_| ())
+        };
+        assert_eq!(within(&mut s, need), Ok(()), "at the budget");
+        let e = within(&mut s, need - 1).unwrap_err();
+        assert!(e.contains("fewer photos") && e.contains("renders"), "one byte over the budget: {e}");
+        assert!(within(&mut s, 0).is_err() && within(&mut s, u64::MAX).is_ok());
+        // the PDF: the real size is the boundary (the same sheet renders to the same bytes)
+        let len = prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| true).unwrap().bytes.len();
+        let run = |s: &mut Session, pdf_bytes: usize| {
+            prepare_contact_sheet_within(s, &p, ContactSheetLimits { render_bytes: u64::MAX, pdf_bytes })
+                .unwrap()
+                .run(&|_| true)
+                .map(|d| d.bytes.len())
+        };
+        assert_eq!(run(&mut s, len), Ok(len), "a PDF at the limit is written");
+        let e = run(&mut s, len - 1).unwrap_err();
+        assert!(e.contains("PDF") && e.contains("limit") && e.contains("fewer photos"), "{e}");
+        assert!(run(&mut s, 0).is_err());
+    }
+
+    /// A photo the PDF can't draw is a grey slot and a warning, and the reply carries the warnings.
+    #[test]
+    fn contact_sheet_warnings_reach_the_reply() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+        let p = json!({"ids": ids, "columns": 3, "rows": 4, "captions": false});
+        let ok = prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| true).unwrap();
+        assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+        // nothing rendered: every photo of the sheet is missing when the PDF is drawn
+        let mut work = prepare_contact_sheet(&mut s, &p).unwrap();
+        work.jobs.clear();
+        let doc = work.run(&|_| true).unwrap();
+        assert_eq!((doc.pages, doc.photos, doc.warnings.len()), (1, 3, 3), "{:?}", doc.warnings);
+        for (w, id) in doc.warnings.iter().zip(&ids) {
+            assert!(w.starts_with(&format!("photo {id}:")) && w.contains("not prepared"), "{w}");
+        }
+        let reply = doc.reply("out.pdf");
+        assert_eq!(reply["warnings"], json!(doc.warnings), "{reply}");
+        assert_eq!((reply["path"].as_str(), reply["pages"].as_u64(), reply["photos"].as_u64()), (Some("out.pdf"), Some(1), Some(3)));
+        assert_eq!(reply["bytes"].as_u64(), Some(doc.bytes.len() as u64));
+        let mut keys: Vec<&str> = reply.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bytes", "pages", "path", "photos", "warnings"]);
+    }
+
+    #[test]
+    fn contact_sheet_stops_at_once_and_ends_its_row_when_cancelled() {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.catalog.photos().take(10).map(|p| p.id.0).collect();
+        let p = json!({"ids": ids, "columns": 3, "rows": 3, "captions": false});
+        // stopped partway through the renders: nothing is asked after the stop, and there is no document
+        let calls = std::sync::Mutex::new(Vec::new());
+        let e = prepare_contact_sheet(&mut s, &p)
+            .unwrap()
+            .run(&|done| {
+                calls.lock().unwrap().push(done);
+                done < 3
+            })
+            .err()
+            .unwrap();
+        assert!(e.contains("cancelled"), "{e}");
+        let calls = calls.into_inner().unwrap();
+        assert!(calls.iter().filter(|d| **d >= 3).count() == 1 && calls.last().is_some_and(|d| *d >= 3), "{calls:?}");
+        // the activity row: one export row, cancellable, named; ✕ stops the run, and the row ends with it.
+        // The row is cancelled from inside the run, when it first asks whether to go on, so the
+        // cancel never races the renders.
+        let work = prepare_contact_sheet(&mut s, &p).unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let activity = s.activity.clone();
+        let e = work
+            .run_with_row_observed(&s.activity, &|done| {
+                let rows: Vec<_> = activity.list().into_iter().filter(|t| t.kind == "export").collect();
+                if let Some(row) = rows.first() {
+                    let ok = activity.cancel(row.id).is_ok();
+                    seen.lock().unwrap().push((done, rows.len(), row.label.clone(), row.cancellable, ok));
+                }
+            })
+            .err()
+            .expect("cancelled");
+        assert!(e.contains("cancelled"), "{e}");
+        assert_eq!(seen.into_inner().unwrap(), [(0, 1, "Exporting contact sheet".to_string(), true, true)], "cancelled once, at the first question");
+        assert!(s.activity.list().is_empty(), "the row ends after a cancel");
+        // the row ends after a finished run too
+        assert!(prepare_contact_sheet(&mut s, &p).unwrap().run_with_row(&s.activity).is_ok());
+        assert!(s.activity.list().is_empty());
+    }
+
+    #[test]
+    fn contact_sheet_command_waits_for_a_running_export() {
+        let mut s = Session::with_demo();
+        let id = s.catalog.photos().next().unwrap().id.0;
+        let dir = lcc_testkit::TempDir::new("lcc-contact-busy");
+        let path = dir.join("Busy.pdf");
+        let p = json!({"path": path.to_string_lossy(), "ids": [id]});
+        let busy = s.activity.start("export", "Exporting", crate::activity::Cancel::Yes);
+        let e = s.execute("export.contactSheet", &p).unwrap_err().to_string();
+        assert!(e.contains("already running"), "{e}");
+        assert!(!path.exists());
+        drop(busy);
+        let out = s.execute("export.contactSheet", &p).unwrap();
+        assert!(out["warnings"].as_array().is_some_and(Vec::is_empty), "{out}");
+        assert!(path.exists());
     }
 
     fn first_jpeg(bytes: &[u8]) -> Rgba8 {

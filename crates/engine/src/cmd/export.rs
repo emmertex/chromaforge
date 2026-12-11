@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
+            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, warnings: [text] (a photo the PDF couldn't draw is a grey slot)}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); path must end in .pdf (as given); at most 1000 photos, 100 pages, about 2 GB of photo renders and a 256 MB PDF (each refused with advice to select fewer photos or use a bigger grid); other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
             always, crate::creations::contact_sheet_cmd
         ),
         cmd!(

@@ -1,0 +1,2 @@
+### Contact sheets: limits and warnings
+- Contact sheets stop when their renders would take more than about 2 GB of memory or the PDF would pass 256 MB, with a message telling you to select fewer photos or use a bigger grid. `export.contactSheet` also reports warnings (a photo that could not be added), and refuses a path that does not end in `.pdf` (the sheet is always a PDF; a path padded with spaces is refused as given).
