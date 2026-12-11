@@ -1038,7 +1038,8 @@ impl Session {
             l.overlays = section(prefs.slide_overlays.clone());
             l.titles = section(prefs.slide_titles.clone());
         }
-        self.legacy_print = [crate::slideshow_legacy::list(prefs.print_templates.clone()), crate::slideshow_legacy::list(prefs.print_template_folders.clone())];
+        self.legacy_print =
+            [crate::slideshow_legacy::list(prefs.print_templates.clone()), crate::slideshow_legacy::list(prefs.print_template_folders.clone())];
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();

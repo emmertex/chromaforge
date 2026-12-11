@@ -339,7 +339,14 @@ mod tests {
         let p = g.reverse(LatLon::new(48.86, 2.34)).unwrap();
         assert_eq!(
             p,
-            Place { sublocation: String::new(), city: "Paris".into(), state: "Île-de-France".into(), country: "France".into(), iso: "FR".into(), distance: p.distance }
+            Place {
+                sublocation: String::new(),
+                city: "Paris".into(),
+                state: "Île-de-France".into(),
+                country: "France".into(),
+                iso: "FR".into(),
+                distance: p.distance
+            }
         );
         assert!(p.distance > 0.0 && p.distance < 2_000.0, "{}", p.distance);
         let l = g.reverse(LatLon::new(51.5, -0.1)).unwrap();

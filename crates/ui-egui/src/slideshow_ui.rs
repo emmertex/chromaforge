@@ -1315,7 +1315,6 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-
 /// A file name to suggest for a template called `name` in a save dialog: letters, digits, spaces
 /// and `-_()` kept (anything else becomes `_`), at most 64 characters; `None` when nothing is left.
 fn suggested_file_stem(name: &str) -> Option<String> {

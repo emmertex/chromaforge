@@ -98,7 +98,8 @@ impl StudioSession {
     /// The shots of `listing` (paths and sizes) that settled since the last look and weren't taken yet
     /// (the shared watched-folder rule, [`lcc_watch`]); they are taken now.
     pub fn fresh(&mut self, listing: &[(String, u64)]) -> Vec<String> {
-        let candidates = listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, n)| (p.clone(), lcc_watch::Sig::sized(*n)));
+        let candidates =
+            listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, n)| (p.clone(), lcc_watch::Sig::sized(*n)));
         let out: Vec<String> = self.settle.look(candidates).into_iter().map(|(p, _)| p).collect();
         if self.taken.len().saturating_add(out.len()) <= MAX_TAKEN {
             self.taken.extend(out.iter().cloned());
