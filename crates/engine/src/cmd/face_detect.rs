@@ -126,6 +126,49 @@ impl Finder {
             Err(NOT_AVAILABLE.into())
         }
     }
+
+    /// The five landmarks a recogniser aligns by (fractions of the picture, as [`Finder::detect`] gives them) for the
+    /// face inside a region box `[x0, y0, x1, y1]` (fractions of the picture) that no detection matched: a loose
+    /// sidecar box or a hand-drawn one. FaceMesh is run on the box as if the detector had found an upright face there;
+    /// `None` when it sees no face there, or one that is not the box's (a neighbour, a much smaller or larger face).
+    pub(crate) fn landmarks_in_box(&self, rgb: &[u8], w: usize, h: usize, rect: [f32; 4]) -> Option<[(f32, f32); 5]> {
+        #[cfg(feature = "sam")]
+        {
+            if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) || !rect.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let (wf, hf) = (w as f32, h as f32);
+            let [x0, y0, x1, y1] =
+                [rect[0].clamp(0.0, 1.0) * wf, rect[1].clamp(0.0, 1.0) * hf, rect[2].clamp(0.0, 1.0) * wf, rect[3].clamp(0.0, 1.0) * hf];
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            if bw.min(bh) < 24.0 {
+                return None;
+            }
+            // where BlazeFace puts an upright face's eyes, nose, mouth and ears in its box: only the eyes' slope (level)
+            // and the box itself steer where FaceMesh looks
+            let at = |u: f32, v: f32| [x0 + u * bw, y0 + v * bh];
+            let d = lcc_tflite::mediapipe::Detection {
+                x0,
+                y0,
+                x1,
+                y1,
+                score: 1.0,
+                keypoints: [at(0.3, 0.4), at(0.7, 0.4), at(0.5, 0.58), at(0.5, 0.76), at(0.05, 0.45), at(0.95, 0.45)],
+            };
+            let lm = self.model.landmarks(rgb, w, h, &d).ok()??;
+            if !lcc_tflite::mediapipe::landmarks_match_detection(&d, &lm) {
+                return None;
+            }
+            let found = crate::segment::FoundFace::from_pixels(&lcc_segment::people::Face { detection: d, landmarks: Some(lm) }, wf, hf);
+            let five = found.five();
+            five.iter().all(|(x, y)| x.is_finite() && y.is_finite()).then_some(five)
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = (rgb, w, h, rect);
+            None
+        }
+    }
 }
 
 /// Whether a detection scoring `score` is strong enough, the user's `floor` holding for every face and
