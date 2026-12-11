@@ -690,16 +690,10 @@ pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: boo
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
-    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
-    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
-    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
-    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
-    if photos.is_empty() && !clips.is_empty() {
-        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
-    }
+    // a clip turns like a photo: its frames are framed through the stored turn ([`lcc_pipeline::grade::video_framing`])
     let mut ops = Vec::new();
-    for id in photos {
+    for id in targets {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -707,11 +701,7 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    let mut out = json!({"changed": n});
-    if !clips.is_empty() {
-        out["skippedClips"] = json!(clips.len());
-    }
-    Ok(out)
+    Ok(json!({"changed": n}))
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -1990,7 +1980,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Left",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+["),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, false)
             )
@@ -2002,7 +1992,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Right",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+]"),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, true)
             )
