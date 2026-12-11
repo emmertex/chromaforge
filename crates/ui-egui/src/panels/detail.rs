@@ -480,6 +480,72 @@ fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
         .fold(egui::Vec2::ZERO, |acc, d| acc + d)
 }
 
+/// Net vertical scroll of Shift+wheel events, as (notches of a notched mouse wheel, points of a
+/// trackpad). Some systems (macOS) turn Shift+wheel into a sideways scroll, so a sideways delta
+/// counts when there is no vertical one.
+fn shift_wheel(events: &[egui::Event]) -> (f32, f32) {
+    let (mut notches, mut points) = (0.0_f32, 0.0_f32);
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e
+            && *modifiers == egui::Modifiers::SHIFT
+            && delta.is_finite()
+        {
+            let d = if delta.y != 0.0 { delta.y } else { delta.x };
+            match unit {
+                egui::MouseWheelUnit::Point => points += d,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => notches += d,
+            }
+        }
+    }
+    (notches, points)
+}
+
+/// Feather change (on its 0–100 scale) per Shift+wheel notch, or per
+/// [`crate::theme::WHEEL_LINE_POINTS`] of Shift+trackpad scroll.
+const FEATHER_PER_NOTCH: f32 = 5.0;
+
+/// Shift+wheel over the photo softens or hardens the edge of what is in hand (#2064, as in
+/// Lightroom Classic): the Masking, Remove or Lens Blur brush's Feather, else the selected mask's
+/// radial gradient's Feather. Whether it took the scroll.
+fn shift_wheel_feather(app: &mut LccApp, ui: &egui::Ui, is_brush: bool) -> bool {
+    let (notches, points) = ui.input(|i| shift_wheel(&i.events));
+    if notches == 0.0 && points == 0.0 {
+        return false;
+    }
+    // (as the plain wheel resizes the brush: a trackpad's natural scroll up is a negative delta)
+    let invert = if app.ui.settings.invert_brush_resize { -1.0 } else { 1.0 };
+    let step = ((notches - points / crate::theme::WHEEL_LINE_POINTS) * invert * FEATHER_PER_NOTCH).clamp(-100.0, 100.0);
+    if !step.is_finite() || step == 0.0 {
+        return false;
+    }
+    if is_brush {
+        crate::menus::adjust_brush(app, 1.0, step);
+    } else if app.ui.right == RightPanel::Masking
+        && let Some((mask, comp, shape)) = selected_radial(app)
+    {
+        let MaskShape::Radial { center, rx, ry, angle, feather, invert } = shape else { return false };
+        let feather = (feather + f64::from(step)).clamp(0.0, 100.0);
+        let shape = MaskShape::Radial { center, rx, ry, angle, feather, invert };
+        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": shape}));
+    } else {
+        return false;
+    }
+    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The selected mask's radial gradient: its active component when that is one, else its first.
+fn selected_radial(app: &LccApp) -> Option<(u32, usize, MaskShape)> {
+    let mask = app.session.active_mask?;
+    let d = app.session.develop_of(app.session.active()?)?;
+    let m = d.masks.iter().find(|m| m.id == mask)?;
+    let is_radial = |c: &lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Radial { .. });
+    let comp =
+        app.ui.active_mask_component.filter(|ci| m.components.get(*ci).is_some_and(is_radial)).or_else(|| m.components.iter().position(is_radial))?;
+    Some((mask, comp, m.components.get(comp)?.shape.clone()))
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 /// Brush resize per wheel notch (or [`crate::theme::WHEEL_LINE_POINTS`] of trackpad scroll), as
 /// a log-scale step: about +25 % per notch.
@@ -524,6 +590,11 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
     let is_brush = app.ui.tool == "brush" || app.ui.right == RightPanel::Remove || super::lens_blur::is_brush(&app.ui.tool);
     let space_held = ui.input(|i| i.key_down(egui::Key::Space)) || app.space_hand.is_some();
     let cmd_or_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+    // Shift+wheel: the brush's or the selected radial gradient's Feather, not a sideways pan (#2064)
+    if !space_held && shift_wheel_feather(app, ui, is_brush) {
+        return false;
+    }
 
     // With the Masking or Remove brush active, a plain wheel notch or two-finger trackpad scroll
     // resizes the brush (like `[` / `]`) instead of zooming or panning (Preferences → Interface).
@@ -7951,6 +8022,19 @@ mod wheel_zoom_tests {
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Line, 1.0, m)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, 40.0, egui::Modifiers::CTRL)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, f32::NAN, m)]), egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn shift_wheel_reads_shifted_events_only_and_skips_hostile_deltas() {
+        let s = egui::Modifiers::SHIFT;
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, s), wheel(egui::MouseWheelUnit::Point, -30.0, s)]), (1.0, -30.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::NONE)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::SHIFT | egui::Modifiers::CTRL)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, f32::NAN, s), wheel(egui::MouseWheelUnit::Point, f32::INFINITY, s)]), (0.0, 0.0));
+        // macOS: Shift turns the wheel sideways
+        let sideways =
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(2.0, 0.0), phase: egui::TouchPhase::Move, modifiers: s };
+        assert_eq!(shift_wheel(&[sideways]), (2.0, 0.0));
     }
 }
 
