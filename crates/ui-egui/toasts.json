@@ -1971,20 +1971,20 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
-   "class": "progress"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing {n} cable{}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
-   "class": "refusal"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
+   "class": "refusal"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>#2",
@@ -2070,22 +2070,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/settings_folders.rs::settings_tab::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast::<msg>",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast::Saved template {name}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2305,10 +2289,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast::paused",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>",
    "class": "failure"
   },
@@ -2335,21 +2315,16 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast_error::<msg>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast::<msg>",
-   "class": "result",
-   "mixed": "a failure (`failed`) is said with `toast_error` in the branch above; a plain toast is the success path"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast::<msg.clone()>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<msg.clone()>",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::play_keys::toast::paused",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::run_reporting::toast::<w.to_string()>",
@@ -2365,6 +2340,14 @@
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#4",
    "class": "failure"
   },
   {

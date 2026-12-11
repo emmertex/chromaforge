@@ -5034,7 +5034,6 @@ dependencies = [
  "lcc-raw",
  "lcc-scenes",
  "lcc-segment",
- "lcc-slideshow",
  "lcc-sync",
  "lcc-sysmem",
  "lcc-testkit",
@@ -5307,10 +5306,12 @@ name = "lcc-mcp"
 version = "26.50.1"
 dependencies = [
  "lcc-brand",
+ "lcc-classic-slideshow",
  "lcc-codecs",
  "lcc-engine",
  "lcc-meta",
  "lcc-raster",
+ "lcc-testkit",
  "lcc-video",
  "log",
  "serde_json",
@@ -5643,15 +5644,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lcc-slideshow"
-version = "26.50.1"
-dependencies = [
- "lcc-raster",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "lcc-surface"
 version = "26.50.1"
 dependencies = [
@@ -5768,7 +5760,6 @@ dependencies = [
  "lcc-publish",
  "lcc-raster",
  "lcc-raw",
- "lcc-slideshow",
  "lcc-surface",
  "lcc-sync",
  "lcc-testkit",

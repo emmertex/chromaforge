@@ -7813,7 +7813,6 @@ mod tests {
             view_cache: None,
             stages: None,
             display: None,
-            slide: None,
             preview_cut: None,
         };
         let k1 = super::hdr_view_job(base.clone(), Some(2.0)).key;

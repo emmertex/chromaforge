@@ -2128,9 +2128,6 @@ pub struct UiState {
     /// A preset folder being dragged (its path; onto another to nest it).
     #[serde(skip)]
     pub dragging_preset_group: Option<String>,
-    /// A running slideshow (full screen; see [`crate::panels::slideshow`]).
-    #[serde(skip)]
-    pub slideshow: Option<Box<crate::panels::slideshow::Run>>,
     /// The Slideshow module (templates, saved slideshows, the slide settings).
     pub slides: crate::slideshow_ui::SlideshowState,
     /// The Web module's templates, template folders and Show Guides.
@@ -2369,10 +2366,6 @@ pub enum Dialog {
     Print,
     ContactSheet {
         options: lcc_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lcc_engine::slideshow_export::ExportSettings,
     },
     /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
     /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
@@ -3272,7 +3265,6 @@ impl Default for UiState {
             caps_lock: false,
             alternatives_same_edit: true,
             fullscreen: false,
-            slideshow: None,
             slides: Default::default(),
             web: Default::default(),
             second_window: false,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::render::Slot;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -83,6 +84,17 @@ pub struct SlideshowState {
 
     #[serde(skip)]
     pub export_last: Option<Value>,
+
+    /// Photos a playing show has asked to render ([`crate::render::Slot::Show`]).
+    #[serde(skip)]
+    pub shown: Vec<PhotoId>,
+
+    /// The last `slideshow.export` (any export of the module), for `slideshow.exportStatus`.
+    #[serde(skip)]
+    pub export_run: Option<std::sync::Arc<lcc_classic_slideshow::request::ExportRun>>,
+
+    /// The retired slideshow settings have been looked at and brought over (once; #2065).
+    pub legacy_migrated: bool,
 }
 
 thread_local! {
@@ -113,12 +125,12 @@ pub fn photos(app: &mut LccApp) -> Vec<PhotoId> {
     }
 }
 
-fn plate_text(app: &LccApp) -> String {
+pub(crate) fn plate_text(app: &LccApp) -> String {
     let t = app.ui.identity_plate.text.trim();
     if t.is_empty() { lcc_brand::DISPLAY_NAME.to_string() } else { t.to_string() }
 }
 
-fn tidy_folders(app: &mut LccApp) {
+pub(crate) fn tidy_folders(app: &mut LccApp) {
     let s = &mut app.ui.slides;
     lcc_engine::template_folders::tidy_folders(&mut s.template_folders, &mut s.templates);
 }
@@ -132,13 +144,13 @@ const TEMPLATE_CMDS: crate::template_browser::Cmds = crate::template_browser::Cm
     delete_folder: "slideshow.deleteTemplateFolder",
 };
 
-fn all_templates(app: &LccApp) -> Vec<Template> {
+pub(crate) fn all_templates(app: &LccApp) -> Vec<Template> {
     let mut v = builtin_templates();
     v.extend(app.ui.slides.templates.iter().cloned());
     v
 }
 
-fn name_param(p: &Value) -> Result<String, String> {
+pub(crate) fn name_param(p: &Value) -> Result<String, String> {
     let n = p.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("missing name")?;
     Ok(n.chars().take(80).collect())
 }
@@ -180,7 +192,7 @@ fn open_saved(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(state_json(app))
 }
 
-fn state_json(app: &mut LccApp) -> Value {
+pub(crate) fn state_json(app: &mut LccApp) -> Value {
     let photos = photos(app).len();
     let s = &app.ui.slides;
     json!({
@@ -198,16 +210,43 @@ fn state_json(app: &mut LccApp) -> Value {
     })
 }
 
-fn now(app: &LccApp) -> f64 {
+pub(crate) fn now(app: &LccApp) -> f64 {
     app.tasks.repaint.as_ref().map_or(0.0, |c| c.input(|i| i.time))
 }
 
-fn stop(app: &mut LccApp) {
+pub(crate) fn stop(app: &mut LccApp) {
     app.ui.slides.playing = None;
     PLAYER.with(|p| p.borrow_mut().take());
+    release_show(app, &[]);
 }
 
-fn start_music(app: &mut LccApp, repeat: bool) -> Option<String> {
+/// Render `id` for a playing show at `long` pixels (its slide's cell, more with pan and zoom),
+/// once per size: [`Slot::Show`].
+fn request_show(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, long: usize, s: &Settings, priority: u32) {
+    let zoom = if s.playback.pan_zoom { 1.0 + 0.3 * s.playback.pan_zoom_amount.clamp(0.0, 1.0) } else { 1.0 };
+    let side = crate::panels::detail::texture_side(ctx).clamp(64, 8192);
+    let long = ((long as f32 * zoom) as usize).clamp(64, side);
+    if !app.ui.slides.shown.contains(&id) {
+        app.ui.slides.shown.push(id);
+    }
+    if let Some(job) = app.session.loupe_job(id, long, long, true)
+        && app.renderer.textures.get(&Slot::Show(id)).is_none_or(|t| t.key != job.key)
+        && !app.renderer.is_pending(Slot::Show(id))
+    {
+        app.renderer.request(Slot::Show(id), job, priority);
+    }
+}
+
+/// Drop the show's renders other than `keep`'s (the show moved on, or ended).
+fn release_show(app: &mut LccApp, keep: &[PhotoId]) {
+    let gone: Vec<PhotoId> = app.ui.slides.shown.iter().copied().filter(|id| !keep.contains(id)).collect();
+    for id in gone {
+        app.renderer.forget(Slot::Show(id));
+    }
+    app.ui.slides.shown.retain(|id| keep.contains(id));
+}
+
+pub(crate) fn start_music(app: &mut LccApp, repeat: bool) -> Option<String> {
     let m = app.ui.slides.settings.music.clone();
     if !m.enabled || m.tracks.is_empty() {
         return None;
@@ -241,18 +280,9 @@ fn start_music(app: &mut LccApp, repeat: bool) -> Option<String> {
 
 fn play(app: &mut LccApp, full: bool) -> Result<Value, String> {
     let ids = photos(app);
-    if ids.is_empty() {
-        return Err("no photos to show".into());
-    }
     let s = app.ui.slides.settings.clone();
-    let music = if s.music.enabled && s.music.fit_to_music { Some(lcc_classic_slideshow::music::total_duration(&s.music.tracks).0) } else { None };
     let seed = (now(app) * 1000.0) as u64 ^ ids.len() as u64;
-    let plan = Plan::new(ids.len(), &s, seed, music);
-    stop(app);
-    let warning = start_music(app, s.playback.repeat);
-    let n = plan.segments.len();
-    app.ui.slides.playing = Some(Playing { plan, photos: ids, start: now(app), paused_at: None, full });
-    Ok(json!({"slides": n, "full": full, "music": warning}))
+    crate::slideshow_show::play_ids(app, ids, &s, seed, full)
 }
 
 fn step(app: &mut LccApp, delta: i64) -> Result<Value, String> {
@@ -276,6 +306,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
 
 fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     migrate_saved(app);
+    crate::slideshow_show::migrate_legacy(app);
     tidy_folders(app);
     match id {
         "slideshow.get" => Ok(state_json(app)),
@@ -394,11 +425,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "slideshow.play" => play(app, true),
         "slideshow.preview" => play(app, false),
-        "slideshow.stop" => {
+        "slideshow.stop" | "slideshow.end" => {
             stop(app);
             Ok(Value::Null)
         }
-        "slideshow.pause" => {
+        "slideshow.pause" | "slideshow.togglePause" => {
             let t = now(app);
             let pl = app.ui.slides.playing.as_mut().ok_or("no slideshow is playing")?;
             match pl.paused_at.take() {
@@ -420,6 +451,20 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             m.enabled = true;
             Ok(json!({"seconds": d, "tracks": m.tracks}))
         }
+        "slideshow.addText" => {
+            let text = p
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .ok_or("missing `text` (tokens like {Caption} are filled per photo)")?;
+            let texts = &mut app.ui.slides.settings.overlays.texts;
+            if texts.len() >= 32 {
+                return Err("a slide takes at most 32 text overlays".into());
+            }
+            texts.push(TextOverlay { text: text.chars().take(2000).collect(), ..TextOverlay::default() });
+            Ok(state_json(app))
+        }
         "slideshow.clearMusic" => {
             app.ui.slides.settings.music.tracks.clear();
             Ok(state_json(app))
@@ -427,6 +472,15 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "slideshow.exportJpeg" => export(app, p, Out::Jpeg),
         "slideshow.exportPdf" => export(app, p, Out::Pdf),
         "slideshow.exportVideo" => export(app, p, Out::Video),
+        "slideshow.export" => {
+            let req = lcc_classic_slideshow::request::parse_export(p)?;
+            crate::slideshow_show::start_export(app, &req)
+        }
+        "slideshow.exportStatus" => Ok(crate::slideshow_show::export_status(app)),
+        "slideshow.renderSlide" => crate::slideshow_show::render_slide(app, p),
+        "slideshow.importTemplate" => crate::slideshow_show::import_template(app, p),
+        "slideshow.exportTemplate" => crate::slideshow_show::export_template(app, p),
+        "slideshow.renameTemplate" => crate::slideshow_show::rename_template(app, p),
         _ => Err(format!("unknown slideshow command: {id}")),
     }
 }
@@ -444,7 +498,7 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
         Out::Pdf => "slideshow.exportPdf",
         Out::Video => "slideshow.exportVideo",
     };
-    let Some(dir) = p.get("dir").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) else {
+    if p.get("dir").and_then(Value::as_str).is_none_or(|d| d.trim().is_empty()) {
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Export Slideshow"));
         return match crate::pick::ask(app, id, p, "dir", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])) {
             crate::pick::Picked::Now(v) => match v.into_iter().next() {
@@ -454,71 +508,28 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
             crate::pick::Picked::Later => Ok(Value::Null),
             crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}")),
         };
-    };
-    if app.ui.slides.export_busy {
-        return Err("a slideshow export is already running".into());
     }
-    let num = |k: &str, d: u64| p.get(k).and_then(Value::as_u64).unwrap_or(d);
-    let (w, h) = (num("width", 1920) as usize, num("height", 1080) as usize);
-    let quality = num("quality", 90).clamp(1, 100) as u8;
-    let name = p.get("name").and_then(Value::as_str).map(str::to_string).or_else(|| app.ui.slides.open.clone()).unwrap_or_else(|| "Slideshow".into());
-    let ids = photos(app);
-    let settings = app.ui.slides.settings.clone();
-    let plate = plate_text(app);
-    let dir_path = std::path::Path::new(dir);
-    let job = match out {
-        Out::Jpeg => lcc_classic_slideshow::export::prepare(&mut app.session, &ids, &settings, w, h, quality, dir_path, &name, &plate)?,
-        Out::Pdf => lcc_classic_slideshow::export::prepare_pdf(&mut app.session, &ids, &settings, w, h, quality, dir_path, &name, &plate)?,
+    // the toolbar's keys (`dir`, `width`/`height`, `quality`, `name`, video `fps` and `format`
+    // h264|prores) as a `slideshow.export` request
+    let mut q = serde_json::Map::new();
+    for k in ["dir", "width", "height", "size", "quality", "name", "fps", "ids", "wait"] {
+        if let Some(v) = p.get(k) {
+            q.insert(k.into(), v.clone());
+        }
+    }
+    let format = match out {
+        Out::Jpeg => "jpeg",
+        Out::Pdf => "pdf",
         Out::Video => {
-            let fps = num("fps", 30).clamp(1, 60) as u32;
-            let format = lcc_classic_slideshow::export::VideoFormat::parse(p.get("format").and_then(Value::as_str).unwrap_or("h264"))?;
-            lcc_classic_slideshow::export::prepare_video(&mut app.session, &ids, &settings, w, h, quality, fps, format, dir_path, &name, &plate)?
+            if let Some(c) = p.get("format") {
+                q.insert("codec".into(), c.clone());
+            }
+            "video"
         }
     };
-    let frames = job.len();
-    let warning = job.warning().map(str::to_string);
-    let dir = dir.to_string();
-    app.ui.slides.export_busy = true;
-    app.ui.slides.export_status = Some(crate::i18n::tr("Exporting…").to_string());
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = cancel.clone();
-    let started = crate::tasks::spawn_tracked(
-        app,
-        match out {
-            Out::Jpeg => "Exporting JPEG slideshow",
-            Out::Pdf => "Exporting PDF slideshow",
-            Out::Video => "Exporting slideshow video",
-        },
-        "export",
-        cancel,
-        // the row's ✕ and Quit stop it between frames
-        move |_| job.run(&mut |_, _| !stop.load(std::sync::atomic::Ordering::Relaxed)),
-        move |app, ctx, r: Result<Vec<String>, String>| {
-            app.ui.slides.export_busy = false;
-            match r {
-                Ok(files) => {
-                    let msg = match out {
-                        Out::Pdf => crate::i18n::tr_format!("PDF in {dir}", dir = dir),
-                        Out::Video => crate::i18n::tr_format!("Video in {dir}", dir = dir),
-                        Out::Jpeg => crate::i18n::tr_format!("{n} JPEGs in {dir}", n = files.len(), dir = dir),
-                    };
-                    app.toast(ctx, msg.clone());
-                    app.ui.slides.export_status = Some(msg);
-                    app.ui.slides.export_last = Some(json!({"frames": frames, "files": files}));
-                }
-                Err(e) => {
-                    app.ui.slides.export_status = Some(e.clone());
-                    app.ui.slides.export_last = Some(json!({"error": e}));
-                    app.toast_error(ctx, e);
-                }
-            }
-        },
-    );
-    if let Err(e) = started {
-        app.ui.slides.export_busy = false;
-        return Err(e);
-    }
-    Ok(json!({"background": true, "frames": frames, "music": warning}))
+    q.insert("format".into(), json!(format));
+    let req = lcc_classic_slideshow::request::parse_export(&Value::Object(q))?;
+    crate::slideshow_show::start_export(app, &req)
 }
 
 fn c32(c: [u8; 3], a: f32) -> Color32 {
@@ -604,8 +615,16 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
     let Some(&id) = photos.get(i) else { return };
     let ppp = ui.ctx().pixels_per_point();
     let g0 = geometry(frame.width() as usize, frame.height() as usize, 3, 2, &s);
-    crate::panels::grid::request_thumb(app, id, (g0.cell.w().max(g0.cell.h()) * ppp) as usize, 9);
-    let tex = app.renderer.thumb(id).map(|t| (t.id(), t.tex.size()));
+    let long = (g0.cell.w().max(g0.cell.h()) * ppp) as usize;
+    crate::panels::grid::request_thumb(app, id, long, 9);
+    // a playing show draws each photo rendered at the size its slide shows it (the thumbnail
+    // stands in until that render is in); the still preview in the module keeps the thumbnail
+    let tex = if app.ui.slides.playing.is_some() {
+        request_show(app, ui.ctx(), id, long, &s, 100);
+        app.renderer.textures.get(&Slot::Show(id)).filter(|t| t.photo == id).or_else(|| app.renderer.thumb(id)).map(|t| (t.id(), t.tex.size()))
+    } else {
+        app.renderer.thumb(id).map(|t| (t.id(), t.tex.size()))
+    };
     let (pw, ph) = tex.map_or((3, 2), |(_, sz)| (sz[0], sz[1]));
     let g: Geometry = geometry(frame.width().round() as usize, frame.height().round() as usize, pw, ph, &s);
     let at = frame.min;
@@ -729,6 +748,17 @@ fn paint_show(app: &mut LccApp, ui: &egui::Ui, frame: Rect) -> bool {
     let at = pl.paused_at.unwrap_or(t) - pl.start;
     let Some(f) = pl.plan.frame_at(at) else { return false };
     let s = app.ui.slides.settings.clone();
+    // the photos of this slide and the next are kept rendered; the next is asked for ahead
+    let photo_of = |k: usize| match pl.plan.segments.get(k) {
+        Some(Segment::Slide(i)) => pl.photos.get(*i).copied(),
+        _ => None,
+    };
+    let keep: Vec<PhotoId> = [photo_of(f.index), photo_of(f.index + 1)].into_iter().flatten().collect();
+    if let Some(next) = photo_of(f.index + 1) {
+        let g = geometry(frame.width() as usize, frame.height() as usize, 3, 2, &s);
+        request_show(app, ui.ctx(), next, (g.cell.w().max(g.cell.h()) * ui.ctx().pixels_per_point()) as usize, &s, 90);
+    }
+    release_show(app, &keep);
     ui.painter().rect_filled(frame, 0.0, Color32::BLACK);
     paint_segment(app, ui, frame, f.current, &pl.photos, f.progress, 1.0, false);
     if let Some((next, k)) = f.next {
@@ -761,7 +791,7 @@ fn paint_show(app: &mut LccApp, ui: &egui::Ui, frame: Rect) -> bool {
     true
 }
 
-fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
+pub(crate) fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
     let (esc, space, left, right) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
@@ -773,7 +803,9 @@ fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
     if esc {
         stop(app);
     } else if space {
-        let _ = app.run("slideshow.pause", json!({}));
+        if let Ok(v) = app.run("slideshow.pause", json!({})) {
+            app.toast(ctx, crate::i18n::tr(if v.get("paused") == Some(&Value::Bool(true)) { "Slideshow paused" } else { "Slideshow resumed" }));
+        }
     } else if right {
         let _ = app.run("slideshow.next", json!({}));
     } else if left {
@@ -781,7 +813,7 @@ fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
+pub(crate) fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("slideshow-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -873,12 +905,7 @@ fn run_reporting(app: &mut LccApp, ctx: &egui::Context, id: &str) {
 pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
-    if app.ui.slides.playing.is_some() {
-        play_keys(app, &ctx);
-    }
-    if app.ui.slides.playing.as_ref().is_some_and(|p| p.full) {
-        full_screen_show(app, &ctx);
-    }
+    // (the show's keys and the full-screen show are the app's, any module: slideshow_show)
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 8));
     if crate::module::module_edge(app, crate::module::Edge::Left) {
         let width = app.ui.left_width;
@@ -980,6 +1007,25 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
             && let Err(e) = app.run("slideshow.saveTemplate", json!({"name": draft}))
         {
             app.toast_error(ui.ctx(), e);
+        }
+    });
+    // template files: the dialogs pick the paths, the commands do the work
+    ui.horizontal(|ui| {
+        if app.services.pick_slideshow_templates.is_some() && ui.button(crate::i18n::tr("Import…")).clicked() {
+            let files = app.services.pick_slideshow_templates.as_mut().map(|pick| pick()).unwrap_or_default();
+            for path in files {
+                if let Err(e) = app.run("slideshow.importTemplate", json!({"path": path})) {
+                    app.toast_error(ui.ctx(), e);
+                }
+            }
+        }
+        if app.services.save_slideshow_template.is_some() && ui.button(crate::i18n::tr("Export…")).clicked() {
+            let stem = lcc_engine::print::template::file_stem(&current).unwrap_or_else(|| "Slideshow Template".into());
+            if let Some(path) = app.services.save_slideshow_template.as_mut().and_then(|save| save(&format!("{stem}.json")))
+                && let Err(e) = app.run("slideshow.exportTemplate", json!({"name": current, "path": path}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
         }
     });
     ui.add_space(10.0);

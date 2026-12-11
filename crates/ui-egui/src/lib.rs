@@ -141,7 +141,7 @@ mod settings_search;
 mod shell;
 pub mod shortcuts;
 pub mod sidebar;
-pub mod slideshow_export;
+pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
@@ -520,7 +520,7 @@ mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
 #[cfg(test)]
-mod tests_slideshow;
+mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
 #[cfg(test)]
@@ -778,7 +778,7 @@ pub struct Services {
     pub pick_list_file: Option<PickFiles>,
     /// Save dialog for a list file (the suggested name carries the extension).
     pub save_list_file: Option<SaveFile>,
-    /// Open dialog for slideshow template files (`.json`; Settings ▸ Slideshow ▸ Templates ▸ Import…).
+    /// Open dialog for slideshow template files (`.json`; Slideshow ▸ Import Template…).
     pub pick_slideshow_templates: Option<PickFiles>,
     /// Save dialog for an exported slideshow template (`.json`).
     pub save_slideshow_template: Option<SaveFile>,
@@ -1310,8 +1310,6 @@ pub struct LccApp {
     pub last_export_result: Option<Value>,
     /// The Modern layout's Settings and Export screens (`modern_sheets`).
     pub modern_sheets: modern_sheets::ModernSheets,
-    /// The last slideshow export's end has been told (a toast).
-    pub slideshow_export_reported: bool,
     /// The look the loupe shows while the pointer rests on a preset or profile (set by the
     /// panels each frame; nothing is committed, no history entry).
     pub hover_preview: Option<HoverPreview>,
@@ -1662,7 +1660,6 @@ impl LccApp {
             chart_profile: Default::default(),
             last_export_result: None,
             modern_sheets: Default::default(),
-            slideshow_export_reported: true,
             hover_preview: None,
             clipping_preview: false,
             clipping_hover: None,
@@ -2128,19 +2125,9 @@ impl LccApp {
         }
     }
 
-    /// Show a transient toast at the bottom of the canvas (like the reference app's HUD).
-    /// Advance a running slideshow.
-    fn slideshow_tick(&mut self, ctx: &egui::Context) {
-        panels::slideshow::tick(self, ctx);
-    }
-
     /// Leave the full-screen preview: a view or module switch asks for the app's chrome back (Esc
-    /// and F keep their own paths). A running slide show ends with the preview, as Esc ends it
-    /// (releasing its rendered slides).
+    /// and F keep their own paths).
     pub(crate) fn leave_fullscreen_preview(&mut self) {
-        if self.ui.slideshow.is_some() {
-            panels::slideshow::end(self);
-        }
         self.ui.fullscreen = false;
     }
 
@@ -2879,7 +2866,6 @@ impl LccApp {
         panels::update::poll(self, ctx);
         self.preview_build_status(ctx);
         self.save_status(ctx);
-        self.slideshow_tick(ctx);
         self.lap(&mut lap, "logic.status");
         panels::faces::pump(self, ctx);
         self.lap(&mut lap, "logic.faces");
@@ -3041,6 +3027,8 @@ impl LccApp {
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         if self.fonts_ready {
+            // a playing slideshow's Space, ←/→ and Esc come before the app's shortcuts
+            slideshow_show::keys(self, ctx);
             shortcuts::handle(self, ctx);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3638,11 +3626,9 @@ impl LccApp {
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
-            // quietly, top right — a slideshow plays undisturbed)
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                .show(ui, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
-            if self.ui.slideshow.is_none() {
+            // quietly, top right)
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ui, |ui| panels::detail::show(self, ui));
+            if !slideshow_show::full_screen_playing(self) {
                 panels::activity::fullscreen(self, &ctx);
             }
             panels::second::show(self, &ctx);
@@ -3655,6 +3641,8 @@ impl LccApp {
             help_link::poll(self, &ctx);
             panels::surface_osd::show(self, &ctx);
             panels::presets::picker_frame(self, &ctx);
+            // a slideshow playing full screen covers everything (any module, the impromptu show)
+            slideshow_show::frame(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
             self.widgets = widgets::take_registry(&ctx);
@@ -3722,7 +3710,6 @@ impl LccApp {
         render_dng_task::poll(self, &ctx);
         dng_update_task::poll(self, &ctx);
         machine_test::poll(self, &ctx);
-        slideshow_export::poll(self, &ctx);
         panels::activity::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
@@ -3734,6 +3721,8 @@ impl LccApp {
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);
+        // a slideshow playing full screen covers everything (any module, the impromptu show)
+        slideshow_show::frame(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
         self.lap(&mut lap, "panel.overlays");

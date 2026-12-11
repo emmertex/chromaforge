@@ -313,7 +313,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
         Dialog::BookPrefs { .. } => "Book Preferences",
         Dialog::EmailPhoto { .. } => "Email Photo",
-        Dialog::SlideshowExport { .. } => "Export Slideshow",
         Dialog::Print => "Print",
         Dialog::Merge { opts } => opts.title(),
         Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
@@ -456,7 +455,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
             // (the preset column beside a form: its label column, then the controls)
             Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
-            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::SlideshowExport { .. } | Dialog::EmailPhoto { .. } => 480.0,
+            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::EmailPhoto { .. } => 480.0,
             Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
             // (a wider column than most: the weight sliders sit beside their labels)
             Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
@@ -493,7 +492,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     | Dialog::CaptureTime { .. }
                     | Dialog::LabelNames { .. }
                     | Dialog::Watermark { .. }
-                    | Dialog::SlideshowExport { .. }
             );
             let search_choices =
                 if matches!(dlg, Dialog::AdvancedSearch { .. }) { crate::advanced_search::choices(app) } else { Default::default() };
@@ -1750,7 +1748,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // any setting of the copied photo, also one the copy left out (upstream #3148)
                     let _ = group_checklist(ui, "pasteGroup", groups, None);
                 }
-                Dialog::SlideshowExport { settings } => slideshow_export_body(app, ui, settings),
                 Dialog::CropOverlays { picked } => crop_overlays_body(ui, picked),
                 Dialog::BookPrefs { prefs } => book_prefs_body(ui, prefs),
                 Dialog::ContactSheet { options } => {
@@ -2358,7 +2355,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
                     Dialog::EmailPhoto { .. } => "Export",
-                    Dialog::SlideshowExport { .. } => "Export…",
                     Dialog::Print => "Print to PDF…",
                     Dialog::Merge { .. } => "Merge",
                     Dialog::PixelShiftOffer { .. } => "Pixel Shift",
@@ -2552,7 +2548,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::Timelapse { .. }
                         | Dialog::RunPresets { .. }
                         | Dialog::EmailPhoto { .. }
-                        | Dialog::SlideshowExport { .. }
                         | Dialog::Print
                         | Dialog::NewAlbum { .. }
                         | Dialog::NewSmartAlbum { .. }
@@ -3652,7 +3647,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::Timelapse { .. } => app.run("app.timelapse", crate::timelapse_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::RunPresets { .. } => app.run("app.runPresets", crate::run_presets_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::EmailPhoto { .. } => app.run("app.emailPhoto", crate::email_photo::dialog_params(dlg).unwrap_or_default()),
-        Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CropOverlays { picked } => app.run("view.cropOverlays", json!({"overlays": picked})),
         Dialog::BookPrefs { prefs } => app.run("book.preferences", json!(prefs)),
@@ -5495,59 +5489,6 @@ fn book_prefs_body(ui: &mut egui::Ui, prefs: &mut crate::book::BookPrefs) {
         let r = crate::dialog_frame::checkbox(ui, value, crate::i18n::tr(label));
         crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
     }
-}
-
-fn slideshow_export_body(app: &mut LccApp, ui: &mut egui::Ui, settings: &mut lcc_engine::slideshow_export::ExportSettings) {
-    use lcc_engine::slideshow_export::{ExportSettings, Format};
-    let t = Tokens::get(ui.ctx());
-    let photos = app.session.visible_cloned().len();
-    let slide = app.session.slideshow.slide_duration;
-    let (intro, ending) = app.session.slide_titles.durations(slide);
-    let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());
-    let seconds = photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0);
-    let summary = crate::i18n::tr_format!(
-        "{n} photos in view · {slides} slides · {time}",
-        n = photos,
-        slides = photos + titles,
-        time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64)
-    );
-    crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
-    let before = settings.format;
-    choices(ui, "Format", "slideshowExportFormat", &[(Format::Pdf, "PDF"), (Format::Jpeg, "JPEG"), (Format::Video, "Video")], &mut settings.format);
-    if settings.format != before {
-        *settings = ExportSettings { full_screen: settings.full_screen, ..ExportSettings::for_format(settings.format) };
-    }
-    match settings.format {
-        Format::Video => {
-            choices(ui, "Size", "slideshowExportSize", &[(720, "720p"), (1080, "1080p")], &mut settings.size);
-            choices(ui, "Frame rate", "slideshowExportFps", &[(24, "24 fps"), (30, "30 fps")], &mut settings.fps);
-            let mut webm = settings.container == "webm";
-            choices(ui, "Container", "slideshowExportContainer", &[(false, "MP4"), (true, "WebM")], &mut webm);
-            settings.container = if webm { "webm".into() } else { "mp4".into() };
-        }
-        _ => {
-            choices(ui, "Size", "slideshowExportSize", &[(1024, "1024 px"), (1920, "1920 px"), (3840, "3840 px")], &mut settings.size);
-        }
-    }
-    field(ui, "Quality", |ui| {
-        let r = ui.add(egui::Slider::new(&mut settings.quality, 1..=100));
-        crate::widgets::register(ui.ctx(), "slider:slideshowExportQuality", r.rect);
-    });
-    let note = match settings.format {
-        Format::Pdf => {
-            let r = crate::dialog_frame::checkbox(ui, &mut settings.full_screen, crate::i18n::tr("Automatically show full screen"));
-            crate::widgets::register(ui.ctx(), "check:slideshowExportFullScreen", r.rect);
-            "One page per slide (the long side in pixels = points), with the slide duration and fade for the viewer's presentation mode."
-        }
-        Format::Jpeg => "Numbered JPEG files (name-001.jpg…) in a new folder named in the next step.",
-        Format::Video => "AV1 video, each slide held for its duration with its fades. No sound: music is not exported yet.",
-    };
-    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
-    crate::dialog_frame::note(
-        ui,
-        egui::RichText::new(crate::i18n::tr("Slides use the slideshow's layout, overlays and intro and ending screens, in view order."))
-            .color(t.text_dim),
-    );
 }
 
 fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {

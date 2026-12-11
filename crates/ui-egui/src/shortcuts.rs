@@ -781,13 +781,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         }
     };
     for (id, params) in aliased {
-        // a slideshow: Space pauses / resumes
-        if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
-            if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
-                app.toast(ctx, crate::i18n::tr(if v.field("paused") == true { "Slideshow paused" } else { "Slideshow resumed" }));
-            }
-            continue;
-        }
         // over a tool on the photo, held Space is the view's hand; a tap toggles on its release
         if id == "view.zoomToggle" && crate::space_hand::begin(app, ctx) {
             continue;
@@ -816,11 +809,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     // X is both reject and swap crop aspect: when both fire in one press the swap runs once (issue #293)
     let rotate_fired = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
-        // a slideshow: ←/→ step (a cut)
-        if app.ui.slideshow.is_some() && matches!(f.as_str(), "library.next" | "library.previous") {
-            let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
-            continue;
-        }
         if let Some(plugin) = f.strip_prefix(PLUGIN_ADD) {
             // Add <filter>: on every selected photo that has none; the Develop panel's section opens
             match app.run("develop.pluginFilter.addTo", json!({"plugin": plugin})) {

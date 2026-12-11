@@ -82,10 +82,15 @@ pub struct Habits {
     pub label_sets: Vec<crate::cmd::manage::LabelSet>,
     pub keyword_sets: Vec<crate::cmd::keywords::KeywordSet>,
     pub keyword_set: Option<String>,
-    pub slideshow: crate::slideshow::PlaybackSettings,
-    pub slide_layout: crate::slide::SlideSettings,
-    pub slide_overlays: crate::slide_overlay::OverlaySettings,
-    pub slide_titles: crate::slide_title::TitleSettings,
+    /// The retired slideshow settings, kept as read ([`crate::slideshow_legacy`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slideshow: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slide_layout: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slide_overlays: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slide_titles: Option<Value>,
     pub hold_view: bool,
     /// The grid's sort (while the store is in use; a library keeping its own has it in view.json).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -771,25 +776,22 @@ impl Habits {
     /// Add what a library's `other` has: named presets by name; a single setting (last export, slideshow's…) only where
     /// this has none of its own → presets added.
     fn merge(&mut self, other: Habits) -> usize {
-        let d = Habits::default();
-        let same = |a: &dyn erased::Json, b: &dyn erased::Json| a.json() == b.json();
         if self.last_export.is_none() {
             self.last_export = other.last_export.clone();
         }
         for (k, v) in &other.last_merge {
             self.last_merge.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        if same(&self.slideshow, &d.slideshow) {
-            self.slideshow = other.slideshow.clone();
-        }
-        if same(&self.slide_layout, &d.slide_layout) {
-            self.slide_layout = other.slide_layout.clone();
-        }
-        if same(&self.slide_overlays, &d.slide_overlays) {
-            self.slide_overlays = other.slide_overlays.clone();
-        }
-        if same(&self.slide_titles, &d.slide_titles) {
-            self.slide_titles = other.slide_titles.clone();
+        // the retired slideshow settings: a library's only where the store has none
+        for (mine, theirs) in [
+            (&mut self.slideshow, &other.slideshow),
+            (&mut self.slide_layout, &other.slide_layout),
+            (&mut self.slide_overlays, &other.slide_overlays),
+            (&mut self.slide_titles, &other.slide_titles),
+        ] {
+            if mine.is_none() {
+                mine.clone_from(theirs);
+            }
         }
         self.hold_view |= other.hold_view;
         if self.grid_sort.is_none() {
@@ -1123,10 +1125,10 @@ impl Session {
             label_sets: self.label_sets.clone(),
             keyword_sets: self.keyword_sets.clone(),
             keyword_set: self.keyword_set.clone(),
-            slideshow: self.slideshow.clone(),
-            slide_layout: self.slide_layout.clone(),
-            slide_overlays: self.slide_overlays.clone(),
-            slide_titles: self.slide_titles.clone(),
+            slideshow: self.legacy_slideshow.playback.clone(),
+            slide_layout: self.legacy_slideshow.layout.clone(),
+            slide_overlays: self.legacy_slideshow.overlays.clone(),
+            slide_titles: self.legacy_slideshow.titles.clone(),
             hold_view: self.hold_view,
             grid_sort: self.uses_app_store().then_some(self.sort),
             dialogs: self.dialogs.clone(),
@@ -1163,10 +1165,14 @@ impl Session {
         self.label_sets = h.label_sets;
         self.keyword_sets = h.keyword_sets;
         self.keyword_set = h.keyword_set;
-        self.slideshow = h.slideshow.sanitized();
-        self.slide_layout = h.slide_layout.sanitized();
-        self.slide_overlays = h.slide_overlays.sanitized();
-        self.slide_titles = h.slide_titles.sanitized();
+        {
+            use crate::slideshow_legacy::section;
+            let l = &mut self.legacy_slideshow;
+            l.playback = section(h.slideshow);
+            l.layout = section(h.slide_layout);
+            l.overlays = section(h.slide_overlays);
+            l.titles = section(h.slide_titles);
+        }
         self.hold_view = h.hold_view;
         if let Some(sort) = h.grid_sort {
             self.sort = sort;
@@ -1737,6 +1743,11 @@ mod tests {
         let habits = Habits {
             grid_sort: Some(lcc_catalog::Sort::default()),
             dialogs: DialogMemory { preset_group: "x".into(), ..DialogMemory::default() },
+            // the retired slideshow sections are only written when a store holds them
+            slideshow: Some(serde_json::json!({})),
+            slide_layout: Some(serde_json::json!({})),
+            slide_overlays: Some(serde_json::json!({})),
+            slide_titles: Some(serde_json::json!({})),
             ..Habits::default()
         };
         let f = SharedFile { habits, ..SharedFile::default() };

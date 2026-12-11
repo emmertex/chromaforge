@@ -265,7 +265,7 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
                     }
                     if app.services.save_print_template.is_some() && text_button(ui, &format!("printTemplateExport-{i}"), "Export…", false).clicked()
                     {
-                        let stem = lcc_engine::slide_template::file_stem(name).unwrap_or_else(|| "Print Template".into());
+                        let stem = lcc_engine::print::template::file_stem(name).unwrap_or_else(|| "Print Template".into());
                         let file = format!("{stem}.{}", lcc_engine::print::template::FILE_EXT);
                         if let Some(path) = app.services.save_print_template.as_mut().and_then(|save| save(&file))
                             && let Some(r) = run(app, &ctx, "print.template.export", json!({"name": name, "path": path}))
