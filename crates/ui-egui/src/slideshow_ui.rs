@@ -1020,7 +1020,7 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
             }
         }
         if app.services.save_slideshow_template.is_some() && ui.button(crate::i18n::tr("Export…")).clicked() {
-            let stem = lcc_engine::print::template::file_stem(&current).unwrap_or_else(|| "Slideshow Template".into());
+            let stem = suggested_file_stem(&current).unwrap_or_else(|| "Slideshow Template".into());
             if let Some(path) = app.services.save_slideshow_template.as_mut().and_then(|save| save(&format!("{stem}.json")))
                 && let Err(e) = app.run("slideshow.exportTemplate", json!({"name": current, "path": path}))
             {
@@ -1313,6 +1313,15 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
             Err(e) => log::warn!("slideshow settings: {e}"),
         }
     }
+}
+
+
+/// A file name to suggest for a template called `name` in a save dialog: letters, digits, spaces
+/// and `-_()` kept (anything else becomes `_`), at most 64 characters; `None` when nothing is left.
+fn suggested_file_stem(name: &str) -> Option<String> {
+    let kept: String = name.trim().chars().take(64).map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).collect();
+    let kept = kept.trim();
+    (!kept.is_empty() && !kept.chars().all(|c| c == '_')).then(|| kept.to_string())
 }
 
 #[cfg(test)]

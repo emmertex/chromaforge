@@ -79,7 +79,7 @@ rows (previews', AI masks', skin queue's).
 | Export / contact sheet | `crates/ui-egui/src/export_task.rs` | Adopt flag, per-frame poll, `reports_itself()` batch |
 | Build Previews | `crates/engine/src/cmd/previews.rs` | Guard moved to worker; `Session::preview_queue`; `library.cancelPreviews` |
 | Background prep | `crates/engine/src/prep.rs`, `cmd/previews.rs` | Yields to screen/user work (`Activity::user_work`) |
-| Presets / contact sheet cmd | `run_presets.rs`, `contact_sheet.rs` | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
+| Presets / contact sheet cmd | `run_presets.rs`, `creations.rs` (`contact_sheet_cmd`) | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
 | Slideshow export | `crates/ui-egui/src/slideshow_show.rs`, `crates/classic-slideshow/src/request.rs` | `tasks::spawn_tracked_id` + `Cancel::Flag`; `ExportRun` for `slideshow.exportStatus` |
 | Folder metadata / missing / reload / recheck | `cmd/folder_metadata.rs`, `cmd/missing.rs`, `cmd/reload.rs`, `cmd/recheck.rs` | Per-frame pump or `tasks::spawn_tracked` + `Cancel::Flag` |
 | Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |

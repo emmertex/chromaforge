@@ -37,7 +37,6 @@ pub mod cmd;
 pub mod colour_export;
 pub mod concepts_store;
 pub mod config;
-pub mod contact_sheet;
 pub mod control_auth;
 pub mod creations;
 pub mod crs;
@@ -130,7 +129,6 @@ mod model_download;
 pub mod notice;
 pub mod open_path;
 pub mod originals;
-mod pdf;
 mod people_smart;
 pub mod people_store;
 pub mod phash;
@@ -145,9 +143,6 @@ pub mod preset_xmp;
 pub mod presets;
 mod presets_save;
 pub mod presets_smart;
-pub mod print;
-pub mod print_color;
-pub mod print_pdf;
 pub mod profile_bodies;
 pub mod profile_edits;
 pub mod profile_refs;
@@ -703,13 +698,6 @@ pub struct Session {
     pub last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     /// The user's export presets (built-ins: [`export::builtin_presets`]), persisted in prefs.json.
     pub export_presets: Vec<export::ExportPreset>,
-    /// The Print module's current layout, image settings, page, guides and job (`print.*`). Lives
-    /// with the session, so the app, CLI, control channel and MCP all see the same print.
-    pub print: print::template::PrintSettings,
-    pub print_templates: Vec<print::template::PrintTemplate>,
-    /// The Template Browser's folders besides [`template_folders::DEFAULT_FOLDER`], sorted by name
-    /// (`print.template.folder.*`), persisted in prefs.json.
-    pub print_template_folders: Vec<String>,
     pub metadata_presets: Vec<cmd::metadata::MetadataPreset>,
     /// Import presets: named sets of the Import tab's settings (persisted in prefs.json).
     pub import_presets: Vec<cmd::import_tab::ImportPreset>,
@@ -845,6 +833,10 @@ pub struct Session {
     /// The retired slideshow settings as `prefs.json` / the app store hold them, kept unchanged
     /// for the Slideshow module to bring over once ([`slideshow_legacy`], #2065).
     pub legacy_slideshow: slideshow_legacy::LegacySlideshow,
+    /// Templates and folders of the retired File ▸ Print dialog (`printTemplates`,
+    /// `printTemplateFolders`), kept exactly as read and written back unchanged (#2065): the
+    /// Print module doesn't use them, but a person's saved work is never dropped by a save.
+    pub legacy_print: [Option<serde_json::Value>; 2],
     /// Where smart previews are kept when not in the library folder (persisted in prefs.json).
     pub smart_previews_dir: Option<std::path::PathBuf>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
@@ -1068,9 +1060,6 @@ impl Session {
             previous_export: Vec::new(),
             last_merge: Default::default(),
             export_presets: Vec::new(),
-            print: Default::default(),
-            print_templates: Vec::new(),
-            print_template_folders: Vec::new(),
             metadata_presets: Vec::new(),
             import_presets: Vec::new(),
             filter_presets: Vec::new(),
@@ -1128,6 +1117,7 @@ impl Session {
             raw_decoders: Default::default(),
             cache_mb: 0,
             legacy_slideshow: Default::default(),
+            legacy_print: Default::default(),
             smart_previews_dir: None,
             forget_local_days: lcc_catalog::DEFAULT_FORGET_DAYS,
             preview_prefs: Default::default(),
@@ -3332,8 +3322,6 @@ mod tests_presets_scale;
 mod tests_preview_prep;
 #[cfg(test)]
 mod tests_previews;
-#[cfg(test)]
-mod tests_print;
 #[cfg(test)]
 mod tests_process;
 #[cfg(test)]

@@ -194,7 +194,6 @@ pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md
 pub(crate) fn window_id(dialog: &Dialog) -> egui::Id {
     let own = match dialog {
         Dialog::Import { .. } => "app-import-dialog",
-        Dialog::Print => "app-print-dialog",
         Dialog::Export { .. } => "app-export-dialog",
         // (its own id: the size the user gives it doesn't carry over to the other dialogs)
         Dialog::PresetsManager { .. } => crate::panels::presets_manager::WINDOW,
@@ -313,7 +312,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
         Dialog::BookPrefs { .. } => "Book Preferences",
         Dialog::EmailPhoto { .. } => "Email Photo",
-        Dialog::Print => "Print",
         Dialog::Merge { opts } => opts.title(),
         Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
         Dialog::ConfirmDeleteSources { .. } => "Delete Merge Sources",
@@ -369,8 +367,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // own so the size it is given doesn't carry over to the other dialogs. Its content scrolls
     // rather than growing the window when the options below the grid get taller (e.g. Copy).
     let import = matches!(dlg, Dialog::Import { .. });
-    // The Print dialog sizes itself to the window and scrolls its settings column on its own.
-    let print = matches!(dlg, Dialog::Print);
     // Export lays out its own columns (presets beside the settings, which scroll) and can be made
     // wider (a large UI font); its height follows its content, capped to the window.
     let export = matches!(dlg, Dialog::Export { .. });
@@ -447,7 +443,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::Update => 500.0,
             Dialog::About => 480.0,
             Dialog::WhatsNew => whats_new_width(screen.width()),
-            Dialog::Print => 1100.0,
             Dialog::FaceModel { .. } => 460.0,
             Dialog::LightroomCatalog { .. } => 440.0,
             Dialog::LightroomDestination { .. } => 480.0,
@@ -2269,10 +2264,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     });
                 }
-                Dialog::Print => crate::print_view::body(app, ui, &t),
             };
-            // the import review and Print size and scroll themselves
-            if import || print || export || presets {
+            // the import review sizes and scrolls itself
+            if import || export || presets {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2355,7 +2349,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
                     Dialog::EmailPhoto { .. } => "Export",
-                    Dialog::Print => "Print to PDF…",
                     Dialog::Merge { .. } => "Merge",
                     Dialog::PixelShiftOffer { .. } => "Pixel Shift",
                     Dialog::ConfirmDeleteSources { .. } => "Delete",
@@ -2548,7 +2541,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::Timelapse { .. }
                         | Dialog::RunPresets { .. }
                         | Dialog::EmailPhoto { .. }
-                        | Dialog::Print
                         | Dialog::NewAlbum { .. }
                         | Dialog::NewSmartAlbum { .. }
                         | Dialog::SmartRules { .. }
@@ -3647,7 +3639,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::Timelapse { .. } => app.run("app.timelapse", crate::timelapse_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::RunPresets { .. } => app.run("app.runPresets", crate::run_presets_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::EmailPhoto { .. } => app.run("app.emailPhoto", crate::email_photo::dialog_params(dlg).unwrap_or_default()),
-        Dialog::Print => app.run("app.print", json!({})),
         Dialog::CropOverlays { picked } => app.run("view.cropOverlays", json!({"overlays": picked})),
         Dialog::BookPrefs { prefs } => app.run("book.preferences", json!(prefs)),
         Dialog::CopySettings { groups, masks_off } => {
@@ -3765,15 +3756,13 @@ fn prompt_verb(command: &str) -> &'static str {
         | "mask.renameEffect"
         | "printui.renameTemplateFolder"
         | "slideshow.renameTemplateFolder"
-        | "app.renameLibrary"
-        | "print.template.folder.rename" => "Rename",
+        | "app.renameLibrary" => "Rename",
         "folder.create"
         | "mask.setEffectGroup"
         | "app.newLibrary"
         | "preset.createGroup"
         | "printui.createTemplateFolder"
-        | "slideshow.createTemplateFolder"
-        | "print.template.folder.create" => "Create",
+        | "slideshow.createTemplateFolder" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet"
         | "printui.saveCreation"

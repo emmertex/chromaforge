@@ -165,7 +165,7 @@ pub mod plugins {
 mod prefs;
 mod preset_files;
 pub mod previews;
-mod print;
+pub mod print;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 mod query;

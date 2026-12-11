@@ -426,6 +426,35 @@ fn retired_slideshow_settings_are_kept_as_read() {
     assert!(written.get("slideshow").is_none() && written.get("slideTitles").is_none(), "{written}");
 }
 
+/// Templates saved in the retired File ▸ Print dialog (#2065) are kept exactly as read and
+/// written back: the Print module doesn't use them, but a save never drops a person's work.
+/// Damaged ones (not a list) are dropped without costing the rest of the preferences.
+#[test]
+fn retired_print_dialog_templates_survive_a_save() {
+    let lib = temp_dir("print-legacy");
+    std::fs::create_dir_all(&*lib).unwrap();
+    let templates = json!([{"name": "Wedding 4x6", "folder": "Clients", "paper": "4x6", "future": {"x": 1}}]);
+    let prefs = json!({"printTemplates": templates, "printTemplateFolders": "not a list"});
+    std::fs::write(lib.join("prefs.json"), prefs.to_string()).unwrap();
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.legacy_print[0].as_ref(), Some(&templates));
+        assert_eq!(s.legacy_print[1], None, "not a list: dropped");
+        s.save_prefs().unwrap();
+    }
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(lib.join("prefs.json")).unwrap()).unwrap();
+    assert_eq!(written["printTemplates"], templates, "written back unchanged");
+    assert!(written.get("printTemplateFolders").is_none());
+    // a library that never had them writes none
+    let fresh = temp_dir("print-legacy-none");
+    let mut s = Session::new().with_fs();
+    s.open_library(&fresh, false).unwrap();
+    s.save_prefs().unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(fresh.join("prefs.json")).unwrap()).unwrap();
+    assert!(written.get("printTemplates").is_none(), "{written}");
+}
+
 #[test]
 fn a_photo_makes_its_optics_the_default_for_new_photos() {
     let before = temp_dir("newdefault-before");

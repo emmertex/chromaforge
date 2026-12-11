@@ -1,5 +1,5 @@
 //! Snapping a moved or resized cell to page edges, margins, the centre lines, guides and the
-//! other cells' edges.
+//! other cells' edges ([`SnapTargets::for_page`]), or to a regular grid ([`SnapTargets::grid`]).
 
 use crate::{Guide, Page, PageLayout, Rect};
 
@@ -37,6 +37,36 @@ impl SnapTargets {
         t.xs.retain(|v| v.is_finite());
         t.ys.retain(|v| v.is_finite());
         t
+    }
+}
+
+/// Most grid lines per axis [`SnapTargets::grid`] makes (a 0.01 pt step on a large page would
+/// otherwise be millions of lines).
+pub const MAX_GRID_LINES: usize = 4_000;
+
+impl SnapTargets {
+    /// Grid lines every `step` points across the area inside the margins, counted from its
+    /// top-left corner; its right and bottom edges are lines too. A step that isn't a positive
+    /// finite number gives no lines; a step so fine it would exceed [`MAX_GRID_LINES`] per axis is
+    /// coarsened to fit.
+    pub fn grid(page: &Page, step: f32) -> SnapTargets {
+        let area = page.content();
+        let finite = [area.x, area.y, area.w, area.h].iter().all(|v| v.is_finite());
+        if !(step.is_finite() && step > 0.0) || !finite {
+            return SnapTargets::default();
+        }
+        let axis = |start: f32, len: f32| -> Vec<f32> {
+            let len = len.max(0.0);
+            let step = if len / step > MAX_GRID_LINES as f32 { len / MAX_GRID_LINES as f32 } else { step };
+            let n = if step > 0.0 { ((len / step).floor() as usize).min(MAX_GRID_LINES) } else { 0 };
+            let mut v: Vec<f32> = (0..=n).map(|k| start + k as f32 * step).collect();
+            if v.last().is_none_or(|l| (start + len - l).abs() > 1e-3) {
+                v.push(start + len);
+            }
+            v.retain(|x| x.is_finite());
+            v
+        };
+        SnapTargets { xs: axis(area.x, area.w), ys: axis(area.y, area.h) }
     }
 }
 
@@ -104,5 +134,36 @@ mod tests {
         assert_eq!(rs.right(), 400.0);
         // hostile tolerance
         assert_eq!(snap_move(Rect::new(37.0, 37.0, 1.0, 1.0), &t, f32::NAN).0.x, 37.0);
+    }
+
+    #[test]
+    fn grid_lines_start_at_the_margin_and_snap_both_ways() {
+        let page = Page::new(Size::new(612.0, 792.0)).with_margins(Insets::all(36.0));
+        let g = SnapTargets::grid(&page, 18.0);
+        assert_eq!(g.xs.first(), Some(&36.0));
+        assert_eq!(g.xs.last(), Some(&576.0));
+        assert!(g.xs.contains(&54.0) && g.ys.contains(&72.0));
+        // a cell dragged near a grid crossing lands on it
+        let (r, _) = snap_move(Rect::new(55.0, 73.0, 108.0, 54.0), &g, 4.0);
+        assert_eq!((r.x, r.y), (54.0, 72.0));
+        // and its bottom-right corner snaps when resized
+        let r = snap_resize(Rect::new(54.0, 72.0, 105.0, 52.0), &g, 4.0);
+        assert_eq!((r.right(), r.bottom()), (162.0, 126.0));
+        // the far margin is a line even off the grid
+        let odd = SnapTargets::grid(&page, 100.0);
+        assert_eq!(odd.xs, vec![36.0, 136.0, 236.0, 336.0, 436.0, 536.0, 576.0]);
+    }
+
+    #[test]
+    fn hostile_grid_steps_give_no_or_bounded_lines() {
+        let page = Page::new(Size::new(612.0, 792.0));
+        for bad in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(SnapTargets::grid(&page, bad), SnapTargets::default(), "{bad}");
+        }
+        let fine = SnapTargets::grid(&page, 1e-6);
+        assert!(fine.xs.len() <= MAX_GRID_LINES + 2 && fine.ys.len() <= MAX_GRID_LINES + 2);
+        assert!(fine.xs.iter().all(|v| v.is_finite() && (0.0..=612.0 + 1e-2).contains(v)));
+        // a step larger than the page: its edges only
+        assert_eq!(SnapTargets::grid(&page, 10_000.0).xs, vec![0.0, 612.0]);
     }
 }

@@ -73,9 +73,6 @@ pub struct Habits {
     pub last_export: Option<Value>,
     /// Options of the last Photo Merge, per command.
     pub last_merge: BTreeMap<String, Value>,
-    pub print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// The Print Template Browser's folders (empty ones included).
-    pub print_template_folders: Vec<String>,
     pub metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     pub filter_presets: Vec<crate::cmd::filters::FilterPreset>,
     pub curve_presets: Vec<crate::cmd::curves::CurvePreset>,
@@ -91,6 +88,11 @@ pub struct Habits {
     pub slide_overlays: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slide_titles: Option<Value>,
+    /// The retired print dialog's templates and folders, kept as read (`Session::legacy_print`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_templates: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_template_folders: Option<Value>,
     pub hold_view: bool,
     /// The grid's sort (while the store is in use; a library keeping its own has it in view.json).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,8 +203,6 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "exportPresets",
     "lastExport",
     "lastMerge",
-    "printTemplates",
-    "printTemplateFolders",
     "metadataPresets",
     "filterPresets",
     "curvePresets",
@@ -213,6 +213,8 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "slideLayout",
     "slideOverlays",
     "slideTitles",
+    "printTemplates",
+    "printTemplateFolders",
     "holdView",
 ];
 
@@ -759,12 +761,6 @@ impl Habits {
     /// Add `other`'s named presets ([`merge_named`]) → how many were added.
     fn merge_named_presets(&mut self, other: Habits) -> usize {
         let mut n = merge_named(&mut self.export_presets, other.export_presets);
-        n += merge_named(&mut self.print_templates, other.print_templates);
-        // folders of the other store come along (a template of theirs may sit in one)
-        for f in other.print_template_folders {
-            let _ = crate::template_folders::create_folder(&mut self.print_template_folders, &f);
-        }
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         n += merge_named(&mut self.metadata_presets, other.metadata_presets);
         n += merge_named(&mut self.filter_presets, other.filter_presets);
         n += merge_named(&mut self.curve_presets, other.curve_presets);
@@ -788,6 +784,8 @@ impl Habits {
             (&mut self.slide_layout, &other.slide_layout),
             (&mut self.slide_overlays, &other.slide_overlays),
             (&mut self.slide_titles, &other.slide_titles),
+            (&mut self.print_templates, &other.print_templates),
+            (&mut self.print_template_folders, &other.print_template_folders),
         ] {
             if mine.is_none() {
                 mine.clone_from(theirs);
@@ -1117,8 +1115,6 @@ impl Session {
             export_presets: self.export_presets.clone(),
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             filter_presets: self.filter_presets.clone(),
             curve_presets: self.curve_presets.clone(),
@@ -1129,6 +1125,8 @@ impl Session {
             slide_layout: self.legacy_slideshow.layout.clone(),
             slide_overlays: self.legacy_slideshow.overlays.clone(),
             slide_titles: self.legacy_slideshow.titles.clone(),
+            print_templates: self.legacy_print[0].clone(),
+            print_template_folders: self.legacy_print[1].clone(),
             hold_view: self.hold_view,
             grid_sort: self.uses_app_store().then_some(self.sort),
             dialogs: self.dialogs.clone(),
@@ -1141,9 +1139,6 @@ impl Session {
         self.export_presets = h.export_presets;
         self.last_export = h.last_export;
         self.last_merge = h.last_merge;
-        self.print_templates = h.print_templates;
-        self.print_template_folders = h.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = h.metadata_presets;
         self.filter_presets = h.filter_presets;
         // as the commands could have made them (same rules as a library's own prefs.json); what's left out is said
@@ -1173,6 +1168,7 @@ impl Session {
             l.overlays = section(h.slide_overlays);
             l.titles = section(h.slide_titles);
         }
+        self.legacy_print = [crate::slideshow_legacy::list(h.print_templates), crate::slideshow_legacy::list(h.print_template_folders)];
         self.hold_view = h.hold_view;
         if let Some(sort) = h.grid_sort {
             self.sort = sort;
@@ -1748,6 +1744,8 @@ mod tests {
             slide_layout: Some(serde_json::json!({})),
             slide_overlays: Some(serde_json::json!({})),
             slide_titles: Some(serde_json::json!({})),
+            print_templates: Some(serde_json::json!([])),
+            print_template_folders: Some(serde_json::json!([])),
             ..Habits::default()
         };
         let f = SharedFile { habits, ..SharedFile::default() };

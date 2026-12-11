@@ -30,6 +30,12 @@ pub(crate) fn section(v: Option<Value>) -> Option<Value> {
     v.filter(Value::is_object)
 }
 
+/// A stored list worth keeping (the retired print dialog's templates and folders): a non-empty
+/// JSON array, kept as read; anything else is dropped.
+pub(crate) fn list(v: Option<Value>) -> Option<Value> {
+    v.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+}
+
 impl crate::Session {
     /// Name the old slideshow templates folder (`<config>/slideshow-templates`) so the
     /// Slideshow module can bring its templates over once (desktop, Android and CLI hosts).
