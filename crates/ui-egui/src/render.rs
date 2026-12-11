@@ -95,6 +95,9 @@ pub enum Slot {
     Duplicates(u32),
     /// The second window's view of the active photo.
     Second,
+    /// A photo of a playing slideshow, rendered at the size its slide draws it (the one up and the
+    /// next one; see [`crate::slideshow_ui`]). Released when the show moves on or ends.
+    Show(PhotoId),
     /// A tile of a zoomed view (see [`crate::region::TileCache`]): the pane it is shown in
     /// ([`PANE_AFTER`]…) and its place in the grid. Its result goes to [`Renderer::tiles`], not
     /// [`Renderer::textures`].
@@ -103,12 +106,6 @@ pub enum Slot {
         col: u16,
         row: u16,
     },
-    /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
-    /// [`crate::panels::slideshow`]): a photo's, or a title screen.
-    Slide(lcc_engine::slideshow::Item),
-    /// The small composed slide in Settings ▸ Slideshow (the active photo with the layout being
-    /// edited).
-    SlidePreview,
     /// A slider drag's live HDR histogram: a small full-quality render of an HDR edit, beside the
     /// drafts (which have no HDR histogram), with no texture ([`Renderer::live_hdr_histogram`]).
     HdrHistogram,
@@ -570,8 +567,6 @@ pub struct Renderer {
     variant_want: usize,
     /// Frames polled so far.
     frame: u64,
-    /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
-    slides_live: bool,
     /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -762,7 +757,6 @@ impl Renderer {
             variant_used: HashMap::new(),
             variant_want: 0,
             frame: 0,
-            slides_live: false,
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -935,7 +929,7 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::Compare(_) | Slot::Second | Slot::Slide(_))
+        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
@@ -1338,9 +1332,6 @@ impl Renderer {
 
     /// Request a render for `slot` (no-op if already current or pending at the same priority).
     pub fn request(&mut self, slot: Slot, job: RenderJob, priority: u32) {
-        if matches!(slot, Slot::Slide(_)) {
-            self.slides_live = true;
-        }
         let mut job = self.job_for(slot, job);
         if slot == Slot::Main && self.textures.get(&slot).is_none_or(|t| t.key != job.key) && self.take_kept_view(job.key, job.photo) {
             return;
@@ -1565,24 +1556,6 @@ impl Renderer {
         self.release(slot);
     }
 
-    /// Render a slideshow title screen into `slot` (once per screen key, like [`Self::request`]):
-    /// a slide with no photo, composed on a worker (on wasm: the job pool's inline runs, not the
-    /// offload, which only knows photo renders).
-    pub fn request_title(&mut self, slot: Slot, compose: Arc<lcc_engine::slide_title::TitleCompose>, priority: u32) {
-        if matches!(slot, Slot::Slide(_)) {
-            self.slides_live = true;
-        }
-        let key = compose.key();
-        if !self.request_needed(slot, key, priority) {
-            return;
-        }
-        self.pending.insert(slot, (key, priority));
-        let request_id = lcc_preview::next_tick();
-        self.requests.insert(slot, Requested { id: request_id, source: None });
-        let display = self.display.clone();
-        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || compose.result(request_id), &display, None)));
-    }
-
     /// Prepare a photo in the background (a [`Slot::Prefetch`] job runs once per key; a newer one
     /// replaces it while queued). Memory stays bounded by the engine's source caches.
     pub fn prefetch(&mut self, slot: Slot, job: RenderJob, priority: u32) {
@@ -1630,23 +1603,6 @@ impl Renderer {
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
     pub fn prefetch_asked(&self, slot: Slot, key: u64) -> bool {
         self.prefetched.get(&slot) == Some(&key)
-    }
-
-    /// Drop the slideshow slides other than `keep`: their textures and their requests that have
-    /// not started (a slide that is no longer near is not worth rendering).
-    pub fn release_slides(&mut self, keep: &[lcc_engine::slideshow::Item]) {
-        if !self.slides_live {
-            return;
-        }
-        let gone = |s: &Slot| matches!(s, Slot::Slide(id) if !keep.contains(id));
-        self.textures.retain(|s, _| !gone(s));
-        let _ = self.pool.reprioritize(|s, p| if gone(s) { None } else { Some(p) });
-        self.queue.retain(|q| !gone(&q.slot));
-        // (a render already running finishes unclaimed: its result is dropped)
-        self.pending.retain(|s, _| !gone(s));
-        self.requests.retain(|s, _| !gone(s));
-        self.failed.retain(|s, _| !gone(s));
-        self.slides_live = !keep.is_empty();
     }
 
     /// Is a request for `slot` queued or running?
@@ -2521,8 +2477,7 @@ impl Renderer {
                         | Slot::Before
                         | Slot::Compare(_)
                         | Slot::Second
-                        | Slot::Slide(_)
-                        | Slot::SlidePreview
+                        | Slot::Show(_)
                         | Slot::Variant(_)
                         | Slot::Import(_)
                         | Slot::Duplicates(_)
@@ -4645,7 +4600,6 @@ mod extended_linear_tests {
             view_cache: None,
             stages: None,
             display: None,
-            slide: None,
             preview_cut: None,
         };
 

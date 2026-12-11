@@ -121,7 +121,8 @@ fn xguided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workg
     }
 }
 
-// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0.
+// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0 when P[11] != 0 (V1–V12,
+// `local::wb_floors`; from V13 negative values pass through, issue #1718).
 @compute @workgroup_size(256)
 fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -136,7 +137,10 @@ fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
             pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
         );
     }
-    put_rgb(i, max(c * 1.0, vec3<f32>(0.0)));
+    if (pu(11u) != 0u) {
+        c = max(c, vec3<f32>(0.0));
+    }
+    put_rgb(i, c);
 }
 
 // Luminance NR: scale by 2^((f − l)·k·keep) (a: image, b: log luminance l, c: filtered f). P[1] = k, P[2] = the

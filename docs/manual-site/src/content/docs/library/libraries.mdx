@@ -10,9 +10,14 @@ import { Aside } from '@astrojs/starlight/components';
 ---
 
 import Shot from '../../../components/Shot.astro';
+import NeedsImage from '../../../components/NeedsImage.astro';
 
 - A **library** is a folder holding the catalog; one library is open at a time, and a second program is refused with who has it.
-- **File ▸ New Catalog…** (name, then location), **Open Catalog…**, **Open Recent** (last eight; missing ones greyed). The actions on the open catalog (export, back up, test, optimize, rename) are under **File ▸ Catalog**.
+- **File ▸ New Catalog…** (name, then location), **Open Catalog…**, **Open Recent** (last eight; missing ones greyed). The actions on the open catalog (export, back up, test, optimize, rename, show) are under **File ▸ Catalog**.
+- **File ▸ Catalog ▸ Show Catalog in Finder** (**Show Catalog in Explorer** on Windows, **Show Catalog in File Manager** on Linux) opens the library's folder in the file manager with the catalog file selected. It is greyed out for a library kept only in memory, and in the web version.
+
+<NeedsImage what="File ▸ Catalog submenu open, Show Catalog in Finder at its foot" />
+
 - **Settings ▸ General ▸ At launch**: reopen the last library or ask which. **Choose Library…** shows the chooser.
 - **Back Up Library…** and **Restore Library from Backup…**. **Test Library Integrity** and **Optimise** are in **File ▸ Catalog** too.
 - If some of the catalog's records can't be read when the library opens (for example after another version of the app wrote them), a notice says how many. The photos or collections they hold are left out, but the records stay in the catalog as they are: **Optimise** is refused for that library, and scheduled backups skip their optimise, because optimising would delete them. Open the library in the version that wrote them, or restore a backup.
@@ -24,6 +29,7 @@ import Shot from '../../../components/Shot.astro';
 - **Import from Another Library…**: merge it back, with a change preview. When the other library has records that couldn't be read (they are left out), changes in its log that couldn't be applied, or collections that name a photo or collection that is in neither library (those names are left out, never pointed at someone else's photo), the preview adds a row with the number of each; a sound library shows none of these rows.
 - Older catalogs are upgraded in place after a verified copy in `backups/`; a failure leaves the old version intact. The upgrade runs after the window appears, behind a small **Upgrading your catalog** (a v3 catalog) or **Opening your catalog** window with a progress bar; the bar moves by the bytes of the safety copy, which on a large catalog takes a little while after an update.
 - If the catalog's store is damaged so that its pages fail their checksums, opening it says the catalog is damaged and to restore it from a backup. That holds even when the damage is in the part of the store that says which app and version made it: it used to be reported as another app's catalog, or as one that needs a newer version. A catalog that really is another app's, or really is newer, is refused as that, and is left unchanged.
+- Every record in the catalog (a photo, a collection, a stack, a set of develop settings) also carries its own checksum. A record whose checksum doesn't match was damaged on disk, even when what it holds still looks sensible, so it is left out of what the library shows, and a notice says how many and to restore the catalog from a backup. Nothing is repaired or deleted, and Optimise refuses while such a record is in the store. Import from Another Catalog reads everything else from a damaged catalog, and its preview counts the damaged records under *Could not be read, left out*, so importing into a new library is a way to salvage one. A catalog from an earlier version gets its checksums once, when it is upgraded.
 - Scale: hundreds of thousands of photos open in about a second.
 - A library is the folder: its catalog is **`catalog.redb` together with `catalog.log`**. In the desktop and Android apps, closing a library you did not change writes nothing, and after a short session only appends to the log (the next open reads it back), so copy or move the whole folder, or both files together; `catalog.redb` alone can lag the log. (The web version, and a library in the older JSON format, save the whole catalog each time they close.)
 - Everything is undoable; catalog data is separate from your files, which are never changed without your say.

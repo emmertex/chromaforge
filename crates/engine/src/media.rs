@@ -316,13 +316,48 @@ pub type PreviewLoader = Arc<dyn Fn(&str, usize) -> Option<Rgba8> + Send + Sync>
 pub type MakeProduct = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
 /// A raw photo's cached AI-denoised picture (see [`crate::denoise`]): where the file is and the key it must have been
-/// made with. A file that is missing, damaged or made for something else is a cache miss, never an error.
-#[derive(Clone)]
+/// made with. A file that is missing, damaged or made for something else is a cache miss, never an error; a damaged
+/// one is also reported to `damage`, so the session can stop counting the photo as denoised (issue #1947).
+#[derive(Clone, Default)]
 pub struct DenoiseSpec {
     pub product: std::path::PathBuf,
     pub key: String,
     /// Run before the picture is read, by a job that must not render without it (an export).
     pub make: Option<MakeProduct>,
+    /// Where a read that finds the file damaged says so.
+    pub damage: DamageLog,
+}
+
+/// Cached denoised pictures that a read found damaged (a strip failing its checksum), with why, until the session
+/// takes them. Shared between the session's [`DenoiseIndex`] and the loads it starts; a poisoned lock is still used.
+#[derive(Clone, Default)]
+pub struct DamageLog(Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>>);
+
+impl DamageLog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<std::path::PathBuf, String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The picture at `path` is damaged (`why`). At most one entry a file: a second report replaces the first.
+    pub fn report(&self, path: &std::path::Path, why: String) {
+        let mut m = self.lock();
+        // (bounded: a session reads one picture at a time per job, and takes them every frame)
+        if m.len() < 4096 || m.contains_key(path) {
+            m.insert(path.to_path_buf(), why);
+        }
+    }
+
+    /// Every report so far, emptied.
+    pub fn take(&self) -> Vec<(std::path::PathBuf, String)> {
+        let mut v: Vec<_> = self.lock().drain().collect();
+        v.sort();
+        v
+    }
+
+    /// The report for `path`, removed.
+    pub fn take_path(&self, path: &std::path::Path) -> Option<String> {
+        self.lock().remove(path)
+    }
 }
 
 /// Decodes a raw file once and develops it twice: as usual, and from the denoised picture in `spec` when that can be
@@ -617,9 +652,32 @@ impl SourceRef {
                     None => true,
                 };
                 if made {
-                    pair(path, max_edge, spec, options.clone()).and_then(|(image, twin, info)| {
+                    let mut got = pair(path, max_edge, spec, options.clone());
+                    // An export that finds the cached picture damaged (issue #1947) removes it and makes it again, once:
+                    // it would have made it had it been missing, and the damaged file is of no use to anything.
+                    if let (Some(make), Ok((_, None, _))) = (&spec.make, &got)
+                        && spec.damage.take_path(&spec.product).is_some()
+                    {
+                        match std::fs::remove_file(&spec.product) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "the saved AI Denoise picture of this photo is damaged and could not be removed ({e}); delete {} and export again",
+                                    spec.product.display()
+                                ));
+                            }
+                        }
+                        if make()? {
+                            got = pair(path, max_edge, spec, options.clone());
+                        }
+                    }
+                    got.and_then(|(image, twin, info)| {
                         if spec.make.is_some() && twin.is_none() {
-                            return Err("the cached AI Denoise picture could not be read; clear the denoise cache and retry".into());
+                            let why = spec.damage.take_path(&spec.product).map_or_else(String::new, |w| format!(" ({w})"));
+                            return Err(format!(
+                                "the saved AI Denoise picture of this photo could not be read{why}; set its Denoise to 0 to export it without"
+                            ));
                         }
                         Ok(DecodedSource {
                             image: Arc::new(image),
@@ -820,6 +878,8 @@ pub struct DenoiseIndex {
     ready: std::collections::HashMap<PhotoId, DenoiseSpec>,
     /// Reads the pictures (`None`: this build cannot, and nothing is ever ready).
     pub loader: Option<PairLoader>,
+    /// Pictures found damaged when read: every spec the session makes reports here.
+    pub damage: DamageLog,
 }
 
 impl DenoiseIndex {
@@ -1345,8 +1405,6 @@ pub struct RenderJob {
     /// for others (a variant, a face tile, a hover preview).
     pub placement: Option<crate::placement::Placement>,
     pub display: Option<Arc<crate::display::Display>>,
-    /// Compose the render into a slideshow slide ([`Self::with_slide`]).
-    pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
     /// ([`crate::Session::face_job`]; `None` for every other job).
     pub preview_cut: Option<crate::face_tiles::PreviewCut>,
@@ -1476,8 +1534,8 @@ impl RenderJob {
     /// The result is only drawn (an interactive draft of a view): when the GPU renderer runs on the
     /// window's device it may hand back a texture ([`RenderResult::frame`]) instead of reading the
     /// pixels back. Ignored where pixels are needed: thumbnails (cached), a render kept as the view
-    /// preview (other than a drag's drawn-size one), a monitor profile (corrected on the CPU), a
-    /// slide, transparency and HDR texels. The display fit is then the window's drawing filter.
+    /// preview (other than a drag's drawn-size one), a monitor profile (corrected on the CPU),
+    /// transparency and HDR texels. The display fit is then the window's drawing filter.
     pub fn on_screen(mut self) -> Self {
         self.on_screen = true;
         self
@@ -1495,7 +1553,7 @@ impl RenderJob {
     /// The view render kept for this job's photo and settings ([`Self::view_cache`]), fitted to the
     /// size asked for, when it is at least that big (else `None`: render). Only for what the cached
     /// view is: a full-quality, 8-bit, whole-frame sRGB render of the photo (no HDR, display
-    /// profile, transparency or slide).
+    /// profile or transparency).
     pub fn cached_view(&self) -> Option<Rgba8> {
         let (cache, key) = self.view_cache.as_ref()?;
         if self.request.quality != Quality::Full
@@ -1506,7 +1564,6 @@ impl RenderJob {
             || self.display.is_some()
             || self.hdr_texels.is_some()
             || self.settings.hdr.enabled
-            || self.slide.is_some()
         {
             return None;
         }
@@ -1597,8 +1654,7 @@ impl RenderJob {
     /// Gets its own result key. Thumbnail jobs (rendered-thumbnail cache) are left as they are:
     /// [`crate::display::present`] converts their sRGB results.
     pub fn with_display(mut self, display: Option<Arc<crate::display::Display>>) -> Self {
-        // (a slide is composed in sRGB, backdrop colours included; the frontend presents it)
-        if self.cache.is_some() || self.slide.is_some() || self.request.depth != lcc_pipeline::OutputDepth::U8 {
+        if self.cache.is_some() || self.request.depth != lcc_pipeline::OutputDepth::U8 {
             return self;
         }
         let k = |d: &Option<Arc<crate::display::Display>>| d.as_ref().map_or(0, |d| d.id()).wrapping_mul(0xd6e8_feb8_6659_fd93);
@@ -1606,6 +1662,28 @@ impl RenderJob {
         self.request.display = display.as_ref().map(|d| d.space);
         self.display = display;
         self
+    }
+
+    /// [`Self::run`] on the processor, from a decode of this job's own: for a picture a model reads whose result
+    /// the photo's settings keep ([`Session::model_input_job`]). The graphics card's demosaic and render differ
+    /// from the processor's by a level here and there, and which of the two makes a picture depends on how busy
+    /// the card is, so each import of a photo found its faces slightly differently (issue #1938).
+    #[cfg(any(feature = "sam", test))]
+    pub(crate) fn run_for_edits(mut self) -> RenderResult {
+        lcc_gpu::on_cpu(|| {
+            // (not the shared decode: another job may be making that one on the graphics card)
+            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } = &self.source {
+                let own = crate::guard::catch("the decode", || {
+                    let fallback = fallback.as_deref().map(|proxy| (proxy, *fallback_fit));
+                    SourceRef::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref())
+                });
+                match own.and_then(|r| r) {
+                    Ok(decoded) => self.source = SourceRef::Loaded(Box::new(decoded)),
+                    Err(e) => return self.failed(e),
+                }
+            }
+            self.run()
+        })
     }
 
     /// Render. A panic inside (a decoder or pipeline bug) is this job's failure: the view waiting
@@ -1653,29 +1731,12 @@ impl RenderJob {
         }
     }
 
-    /// Compose the render into a slideshow slide (layout, options, backdrop): the result is the
-    /// slide, not the photo. Gets its own result key; the photo's cached view preview stays the
-    /// photo. The slide stays sRGB ([`Self::with_display`] leaves it alone).
-    pub fn with_slide(mut self, slide: Arc<crate::slide::SlideCompose>) -> Self {
-        let k = |s: &Option<Arc<crate::slide::SlideCompose>>| s.as_ref().map_or(0, |s| s.key()).wrapping_mul(0xa24b_aed4_963e_e407);
-        self.key ^= k(&self.slide);
-        self.key ^= k(&Some(slide.clone()));
-        self.slide = Some(slide);
-        self
-    }
-
-    /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
+    /// [`Self::run_photo`] inside [`Self::run`]'s guard.
     fn run_unguarded(self) -> RenderResult {
-        let slide = self.slide.clone();
-        let mut r = self.run_photo();
-        if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
-            rendered.image = slide.compose(&rendered.image);
-            rendered.deep = None;
-        }
-        r
+        self.run_photo()
     }
 
-    /// The photo's render (without slide composition).
+    /// The photo's render.
     fn run_photo(self) -> RenderResult {
         // the loupe: a cached view render of these settings at least this big is the render (a
         // built preview, or the render kept from an earlier visit, is not rendered again)
@@ -1841,7 +1902,6 @@ impl RenderJob {
                         && gpu
                         && self.cache.is_none()
                         && (self.display.is_none() || self.request.display.is_none())
-                        && self.slide.is_none()
                         && straight.is_none()
                         // (a draft is never kept as the view preview)
                         && (self.view_cache.is_none() || self.drawn_view_cache || self.request.quality != Quality::Full) =>
@@ -2792,7 +2852,6 @@ impl crate::Session {
             kept,
             placement,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,
@@ -2834,6 +2893,16 @@ impl crate::Session {
         job.kept = None;
         job.placement = None;
         job.key = settings.hash64() ^ ((max_w as u64) << 40) ^ ((max_h as u64) << 20) ^ (apply_crop as u64) ^ (job.level as u64) << 60;
+        Some(job)
+    }
+
+    /// The picture a model reads whose result the photo's settings keep (Smooth Skin, Retouch): a
+    /// [`Self::preview_job`] from the file, never from a picture in memory. Run it with
+    /// [`RenderJob::run_for_edits`].
+    pub(crate) fn model_input_job(&mut self, id: PhotoId, edge: usize, settings: &DevelopSettings) -> Option<RenderJob> {
+        let photo = self.rendered_photo_of(id)?;
+        let mut job = self.preview_job(id, edge, edge, false, settings)?;
+        job.source = self.media.source_ref_uncached(&photo, job.level);
         Some(job)
     }
 
@@ -2879,7 +2948,6 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,
@@ -2950,7 +3018,6 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut,
             display_fit: None,
             hdr_texels: None,
@@ -3240,7 +3307,8 @@ impl crate::Session {
     /// (unedited, uncropped): its stand-in is its own thumbnail for these settings, else its latest
     /// thumbnail or view with earlier settings when it may stand in, shrunk to the cell
     /// ([`QuickSource::Last`]), else a fast draft of its edit from the camera JPEG
-    /// ([`QuickSource::Draft`]). `None` when it has none of them: its render is the first picture.
+    /// ([`QuickSource::Draft`]), else the thumbnail render itself ([`QuickSource::Small`]: never an error where none
+    /// of those reads). `None` when it has none of them: its render is the first picture.
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
         let p = self.catalog.photo(job.photo)?.clone();
         let edge = job.request.max_w.max(job.request.max_h);
@@ -3274,7 +3342,10 @@ impl crate::Session {
                 embedded: None,
                 embedded_cache: None,
                 embedded_on_disk: false,
-                small: None,
+                // last resort: the thumbnail itself, so a latest picture that may not stand in (its look too far
+                // from this one, the browse-time picture of a raw imported with a preset) or a draft that fails
+                // never leaves the cell with an error mark (#1975)
+                small: Some(Box::new(job.clone())),
                 latest,
                 fit: Some((edge, edge)),
                 draft,
@@ -3778,6 +3849,42 @@ mod thumbnail_hash_tests {
         assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
     }
 
+    /// Issue #1975: an edited raw whose only picture is one that may not stand in for its look (a browse-time
+    /// thumbnail, then imported with a preset) gets its own thumbnail render as its grid stand-in, never the error
+    /// "no quick preview" that left the cell with a "!".
+    #[test]
+    fn an_edited_raw_whose_latest_picture_may_not_stand_in_shows_its_render() {
+        let mut s = crate::Session::new();
+        s.media.preview_loader = Some(Arc::new(|_: &str, _: usize| None));
+        s.media.file_loader = Some(Arc::new(|_: &str, _, _| Ok((lcc_raster::Rgb32f::new(48, 32), SourceInfo::default()))));
+        let mut raw = Photo::new(PhotoId(1), Source::File { path: "issue-1975.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+        // browsed: its thumbnail as shot is rendered (and kept as its latest picture)
+        assert!(s.thumb_job(PhotoId(1), 256).unwrap().run().rendered.is_ok());
+        // imported with a look far from that one
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        d.light.exposure = 3.0;
+        d.light.contrast = 80.0;
+        d.color.saturation = -100.0;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "preset".into(), edited: None }).unwrap();
+        let job = s.thumb_job(PhotoId(1), 256).unwrap();
+        let q = s.quick_thumb_job(&job).expect("a latest picture is there: a stand-in job");
+        let r = q.run();
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+        assert_eq!(r.quick, Some(QuickSource::Small), "the photo's own render, not the picture of another look");
+        // a broken decoder is the render's own error, never "no quick preview"
+        s.media.file_loader = Some(Arc::new(|_: &str, _, _| Err("unreadable".into())));
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        d.light.exposure = -3.0;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+        let job = s.thumb_job(PhotoId(1), 256).unwrap();
+        if let Some(q) = s.quick_thumb_job(&job) {
+            assert_ne!(q.run().rendered.err().as_deref(), Some("no quick preview"));
+        }
+    }
+
     /// Culling goes back and forth: a raw's rendered view is kept, so stepping back to it shows that render at once
     /// (from memory, no new render), and its camera JPEG is never read for a view, at the loupe's size or the 1:1
     /// view's; a file that is not a raw has no camera JPEG either.
@@ -4203,6 +4310,31 @@ mod thumbnail_hash_tests {
 mod tests {
     use super::*;
 
+    /// A file-exists probe that does not answer until dropped (or 30 s, as a backstop): the original's availability
+    /// is not known yet, and the check's worker ends with the test instead of sleeping on.
+    struct SlowProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl SlowProbe {
+        fn install(s: &mut crate::Session) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = stop.clone();
+            s.media.availability.set_probe(Arc::new(move |_| {
+                let start = std::time::Instant::now();
+                while !seen.load(std::sync::atomic::Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(30) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                false
+            }));
+            Self(stop)
+        }
+    }
+
+    impl Drop for SlowProbe {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// A session with one camera-sized photo (larger than the preview level) whose original is
     /// already decoded: a textured picture, made in milliseconds (a full-size demo scene takes
     /// ten seconds to generate).
@@ -4256,10 +4388,7 @@ mod tests {
             assert_eq!(r.rendered.unwrap().image.width, bucket);
             // not known yet: the worker's fallback for the original finds the preview, at the same size
             let mut s = session();
-            s.media.availability.set_probe(Arc::new(|_| {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                false
-            }));
+            let _release = SlowProbe::install(&mut s);
             s.media.availability.run_in_background(Arc::new(|| {}));
             let job = s.thumb_job(p.id, bucket).unwrap();
             assert!(matches!(job.source, SourceRef::File { .. }), "the original is tried first");
@@ -4326,10 +4455,7 @@ mod tests {
         let r = job.run();
         assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "decoded whole");
         let mut s = session();
-        s.media.availability.set_probe(Arc::new(|_| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            false
-        }));
+        let _release = SlowProbe::install(&mut s);
         s.media.availability.run_in_background(Arc::new(|| {}));
         let job = s.thumb_job(p.id, 256).unwrap();
         assert!(matches!(job.source, SourceRef::File { fallback_fit: false, .. }), "the original is tried first");
@@ -4593,7 +4719,7 @@ mod tests {
         // the denoised picture became ready while the render ran
         let pair: PairLoader = Arc::new(|_, _, _, _| Err("not read in this test".into()));
         s.media.denoise.loader = Some(pair);
-        s.media.denoise.set(id, DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), make: None });
+        s.media.denoise.set(id, DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), ..Default::default() });
         s.media.forget(id);
         s.accept_replaced(&r);
         assert!(!s.media.has_source(id, r.level), "the plain source is not kept");
@@ -4612,7 +4738,7 @@ mod tests {
         let id = s.active().unwrap();
         let pair: PairLoader = Arc::new(|_, _, _, _| Ok((Rgb32f::new(64, 64), Some(Rgb32f::new(64, 64)), SourceInfo::default())));
         s.media.denoise.loader = Some(pair.clone());
-        let spec = |key: &str| DenoiseSpec { product: format!("{key}.bin").into(), key: key.into(), make: None };
+        let spec = |key: &str| DenoiseSpec { product: format!("{key}.bin").into(), key: key.into(), ..Default::default() };
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic-twin.arw".into(),

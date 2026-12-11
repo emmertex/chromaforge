@@ -16,9 +16,13 @@ const MAX_SCAN: usize = 10_000;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Fault {
-    DiskFull { after: u64 },
+    DiskFull {
+        after: u64,
+    },
     Crash,
     FlushFails,
+    /// The copy reads back different from what was written (a failing drive).
+    Spoiled,
 }
 
 #[cfg(test)]
@@ -151,6 +155,14 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
     }
     crate::safe_file::sync_file(&out, false)?;
     drop(out);
+    #[cfg(test)]
+    if fault() == Some(Fault::Spoiled) {
+        let mut bytes = std::fs::read(dst)?;
+        if let Some(b) = bytes.first_mut() {
+            *b ^= 0xff;
+        }
+        std::fs::write(dst, bytes)?;
+    }
     if !same_bytes(src, dst)? {
         return Err(io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));
     }

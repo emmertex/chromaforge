@@ -26,6 +26,11 @@ pub enum ProductError {
     /// A product made from something else (another photo state, model or version).
     #[error("the denoised picture is out of date")]
     Stale,
+    /// A strip that fails its checksum: the file is the right shape but its bytes changed after it was written (a
+    /// flipped bit on a drive, a bad copy). Told apart from [`ProductError::Format`] so a caller can say the picture
+    /// is damaged and must be made again, rather than missing or made for something else.
+    #[error("not a usable denoised picture: strip {strip} is damaged")]
+    Damaged { strip: usize },
 }
 
 impl From<std::io::Error> for ProductError {
@@ -222,7 +227,7 @@ pub fn verify(path: &Path, key: &str) -> Result<(), ProductError> {
         let Some(buf) = packed.get_mut(..len) else { return Err(ProductError::Format("a strip is missing".into())) };
         f.read_exact(buf)?;
         if crc(buf) != expected {
-            return Err(ProductError::Format(format!("strip {s} is damaged")));
+            return Err(ProductError::Damaged { strip: s });
         }
     }
     Ok(())
@@ -249,7 +254,7 @@ const GROUP: usize = 8;
 /// One strip, checked and inflated: for each plane the low bytes of its half floats, then the high bytes.
 fn decode_strip(index: usize, packed: &[u8], expect_crc: u32, n: usize) -> Result<Vec<u8>, ProductError> {
     if crc(packed) != expect_crc {
-        return Err(ProductError::Format(format!("strip {index} is damaged")));
+        return Err(ProductError::Damaged { strip: index });
     }
     let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(packed, 6 * n).map_err(|e| ProductError::Format(format!("strip {index}: {e:?}")))?;
     if raw.len() != 6 * n {
@@ -314,7 +319,7 @@ pub fn read_window(path: &Path, key: &str, window: Option<Window>, factor: usize
         let mut packed = allocate(len, 0u8)?;
         f.read_exact(&mut packed)?;
         if crc(&packed) != expected {
-            return Err(ProductError::Format(format!("strip {s} is damaged")));
+            return Err(ProductError::Damaged { strip: s });
         }
     }
     let mut out = Rgb32f { width: ow, height: oh, data: allocate(ow * oh, [0.0; 3])? };
@@ -901,8 +906,8 @@ mod tests {
             bad[at] ^= 0x01;
             std::fs::write(&p, &bad).unwrap();
             assert!(is_current(&p, "k"), "the length and header still look right (byte {at})");
-            assert!(matches!(verify(&p, "k"), Err(ProductError::Format(why)) if why.contains("damaged")), "byte {at}");
-            assert!(matches!(read(&p, "k", 1), Err(ProductError::Format(why)) if why.contains("damaged")));
+            assert!(matches!(verify(&p, "k"), Err(ProductError::Damaged { .. })), "byte {at}");
+            assert!(matches!(read(&p, "k", 1), Err(ProductError::Damaged { .. })));
             assert_eq!(std::fs::read(&p).unwrap(), bad, "reading does not repair or remove the file");
         }
         // a zeroed tail of the same length (what an interrupted write on some media leaves)

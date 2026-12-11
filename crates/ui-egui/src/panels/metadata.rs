@@ -738,6 +738,10 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
             let _ = app.run("photo.clearAnalysis", json!({"ids": [p.id.0]}));
         }
     }
+    // the AI aesthetic score (#488) stands on its own: it comes from the index, not a culling run
+    if let Some(score) = p.analysis.and_then(|a| a.ai_aesthetic) {
+        ui.label(egui::RichText::new(crate::i18n::tr_format!("AI aesthetic {:.1} / 10", score)).color(t.text_dim));
+    }
     if let lcc_catalog::Source::File { path } = &p.source {
         let avail = &app.session.media.availability;
         let online = !avail.is_offline(path);

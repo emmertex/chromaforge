@@ -35,7 +35,12 @@ Shared queue/device/model backend (`crates/ml`, `lcc-ml`, L3) for semantic searc
   - `ml.orientation.fit {ids?, out?, steps?, wait?}`: full-batch softmax regression on upright library photos; 1-in-5 hash holdout picks lowest threshold achieving 98% accuracy, then refits all; saves `<models>/orientation-<model id>.json` (matched by exact `embedder` tag). `wait: false` runs async under `mlOrient` (Settings ▸ AI Models ▸ Orientation classifier).
   - `ml.orientation.clear`, `ml.orientation.status`; `lcc_ml::orient::builtin` slot exists (none bundled yet).
 
+## AI aesthetic score (#488)
+
+- **Head (`crates/ml/src/aesthetic.rs`):** `score = 1 + 9·sigmoid(w·e + b)` on the unit-length CLIP embedding the store already holds. **Prompts** head (zero-shot): mean good-caption minus mean bad-caption text embedding (`aesthetic::PROMPTS`, 5 pairs) × CLIP's logit scale 100, so `sigmoid` is the two-way softmax CLIP gives each pair (CLIP-IQA idea, Wang et al. 2023, reference only). **Fitted** head: ridge regression in logit space on the library's ratings (stars 1–5 → 2–10, reject → 1), pulled towards the prompts head (`λ·n·‖w − w0‖²`), λ chosen from a grid on a 1-in-5 hash holdout, exact Cholesky in `f64`, refitted on all; report: held-out Spearman, the prompts head's Spearman, MAE. ≥ 20 rated indexed photos, ≤ 20 000 sampled. JSON `aesthetic-<model id>.json` beside the models (version/shape/finite/embedder-tag checked, 1 MiB cap).
+- **Session (`crates/engine/src/ml_aesthetic.rs`):** prompts head made once per model tag by an `aesthetic:prompts` job; `ml.pump` scores new embeddings and, after a head change, every photo (≤ 20 000 per pump), writing `Analysis.ai_aesthetic` (catalog format 27) with `apply_unrecorded` (no undo step) only where the score moved by ≥ 0.005. Commands `ml.aesthetic.{score, fit, clear, status}`; the fit runs as `aesthetic:fit` with activity row `mlAesthetic`. Sort `aiAesthetic`, smart-album field `aiAesthetic`, Settings ▸ AI Models ▸ AI aesthetic score.
+
 ## Next & tests
 
-- **Next (#491):** Aesthetic head (#488), culling proposals (#489, user-confirmed only), built-in CLIP ViT-B/32 orientation classifier + import option.
+- **Next (#491):** culling proposals (#489, user-confirmed only), built-in CLIP ViT-B/32 orientation classifier + import option.
 - **Tests:** `crates/ml/src/tests.rs` + unit tests across `manifest.rs`/`known.rs`/`store.rs`/`encoder.rs`/`tokenizer.rs`/`weights.rs`/`clip.rs`; `crates/engine/src/tests_ml.rs`; `crates/ui-egui/src/tests_filter_search.rs`.

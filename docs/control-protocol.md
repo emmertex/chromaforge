@@ -48,9 +48,10 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 | `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png` |
 | `activity.list` / `activity.cancel` | — / `{id}` or `{all: true}` | Inspect/cancel background tasks |
 | `app.export` | `{preset?, dir?, path?, ids?, destinationMode?, subfolder?, background?, ...}` | Sync or background (`{background: true, total}`) export |
-| `slideshow.layout` / `overlays` / `titles` / `preview` | layout / overlay / screen fields / `{id?, title?, template?, width?, height?, path?}` | Slideshow config & preview (`width`/`height` 16–4096) |
-| `slideshow.templates.*` | `list`, `apply`, `save`, `update`, `rename`, `delete`, `import`, `export` | User templates in `<config>/slideshow-templates` (≤1000, ≤256 KB) |
-| `slideshow.export` / `exportStatus` / `app.slideshowExport` / `dialog.slideshowExport` | `{format: pdf\|jpeg\|video, path, size?, quality?, fps?, container?, fullScreen?, speed?, name?, ids?, wait?}` | PDF (64–8192 px), JPEG seq, or AV1 MP4/WebM (64–2160 px, ≤2h, no audio) |
+| `slideshow.get` / `set` / `renderSlide` | — / settings patch (`options`, `layout`, `overlays`, `backdrop`, `titles`, `playback`, `music`, `usePhotos`) / `{id? \| title?, size? \| width + height, template?, settings?, path?}` | Slideshow module settings; one slide as PNG (`docs/slideshow.md`) |
+| `slideshow.applyTemplate` / `saveTemplate` / `renameTemplate` / `deleteTemplate` / `importTemplate` / `exportTemplate` | `{name}` / `{name, to}` / `{path}` / `{name, path}` | Module templates (user templates in the UI state; files ≤256 KB) |
+| `view.slideshow` / `slideshow.play` / `preview` / `pause` / `next` / `previous` / `stop` | `{interval?, seed?, ids?}` / — | Impromptu show (photos in view, any module) / module playback |
+| `slideshow.export` / `exportStatus` / `app.slideshowExport` / `dialog.slideshowExport` | `{format: pdf\|jpeg\|video, path \| dir + name?, size? \| width + height, quality?, fps?, codec?: h264\|prores, ids?, template?, settings?, wait?}` / — / same / `{format}` | PDF, JPEG seq, or H.264+AAC MP4 / ProRes MOV with music (16–8192 px, ≤3 h); background with `taskId` unless `wait` |
 | `surface.*` | `hello`, `pair`, `icons`, `catalog`, `subscribe`, `unsubscribe`, `layout`, `watch`, `input` | Control surface protocol (`docs/control-surfaces.md`) |
 | `app.quit` | — | Quit app |
 

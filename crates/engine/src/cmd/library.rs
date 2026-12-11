@@ -283,10 +283,7 @@ fn saved_order(s: &Session, t: &CustomOrderSource) -> Vec<PhotoId> {
 
 /// Whether `t` has a Custom Order of its own yet: one set by hand.
 fn has_own_order(s: &Session, t: &CustomOrderSource) -> bool {
-    match t {
-        CustomOrderSource::Album(a) => s.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
-        CustomOrderSource::Folder(path) => s.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
-    }
+    s.has_own_custom_order(t)
 }
 
 /// The op that gives `t` the Custom Order `order`.
@@ -693,16 +690,10 @@ pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: boo
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
-    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
-    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
-    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
-    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
-    if photos.is_empty() && !clips.is_empty() {
-        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
-    }
+    // a clip turns like a photo: its frames are framed through the stored turn ([`lcc_pipeline::grade::video_framing`])
     let mut ops = Vec::new();
-    for id in photos {
+    for id in targets {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -710,11 +701,7 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    let mut out = json!({"changed": n});
-    if !clips.is_empty() {
-        out["skippedClips"] = json!(clips.len());
-    }
-    Ok(out)
+    Ok(json!({"changed": n}))
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -1002,6 +989,7 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad("library.source", format!("unknown source `{other}`"))),
     };
     s.switch_source_filter(left.0, left.1);
+    s.follow_custom_order();
     s.keep_active_in_view();
     Ok(json!({"count": s.visible().len()}))
 }
@@ -1434,7 +1422,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending)|aiAesthetic (the AI aesthetic score, `ml.aesthetic.*`; unscored photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -1471,6 +1459,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     seed = next_seed(seed, &(s.clock)());
                 }
                 s.sort = Sort { key, ascending, group, seed };
+                // a sort chosen here stays when the view moves on
+                s.sort_before_custom = None;
                 ok()
             }
         ),
@@ -1527,6 +1517,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     prev => next_seed(prev, &(s.clock)()),
                 };
                 s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.sort_before_custom = None;
                 ok()
             }
         ),
@@ -1989,7 +1980,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Left",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+["),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, false)
             )
@@ -2001,7 +1992,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Right",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+]"),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, true)
             )
@@ -2023,7 +2014,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face Box",
             [],
             None,
-            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo in the catalog; undoable. The XMP sidecar is never rewritten for this, even with auto-write on, so reading the metadata from the file brings the region back",
+            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo; undoable. Like every face edit but Detect Faces' own boxes, the change goes to the XMP sidecar with the photo's other metadata (auto-write or Save Metadata to File), issue #1799",
             always,
             |s, p| {
                 let id = s.photo_or_active(p, "photo.removeRegion")?;
@@ -2038,7 +2029,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let gone = meta.regions.remove(index);
                 s.commit("Remove Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"removed": gone.name}))
             }
         ),
@@ -2047,7 +2037,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -2072,7 +2062,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
                 region.rect = lcc_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),
@@ -2081,7 +2070,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Face Region",
             [],
             None,
-            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo in the catalog (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.addRegion";
@@ -2115,7 +2104,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let index = meta.regions.len();
                 meta.regions.push(lcc_meta::Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind, name, description: None });
                 s.commit("Add Face Region", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"index": index, "rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),
@@ -2919,22 +2907,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     .map_err(|e| bad("library.autoImportScan", e))?,
                 };
-                let mut fresh = Vec::new();
-                for (ps, size) in listing {
-                    if known.contains(&ps) {
-                        continue;
-                    }
-                    // each file is tried once at a size and modification time (a non-photo isn't
-                    // retried every scan); one that changed since (a partial copy that went on, #1302,
-                    // or one preallocated at its final size and filled in later) is tried again
-                    if s.auto_import_tried.get(&ps) == Some(&tried_stamp(&ps, size)) {
-                        continue;
-                    }
-                    let seen = s.auto_import_seen.insert(ps.clone(), size);
-                    if size > 0 && seen == Some(size) {
-                        fresh.push((ps, size));
-                    }
-                }
+                // each file is tried once at a size and modification time (a non-photo isn't
+                // retried every scan); one that changed since (a partial copy that went on, #1302,
+                // or one preallocated at its final size and filled in later) is tried again
+                let candidates: Vec<(String, lcc_watch::Sig)> = listing
+                    .into_iter()
+                    .filter(|(ps, size)| !known.contains(ps) && s.auto_import_tried.get(ps) != Some(&tried_stamp(ps, *size)))
+                    .map(|(ps, size)| (ps, lcc_watch::Sig::sized(size)))
+                    .collect();
+                let fresh: Vec<(String, u64)> = s.auto_import_settle.look(candidates).into_iter().map(|(ps, sig)| (ps, sig.size)).collect();
                 if fresh.is_empty() {
                     return Ok(json!({"imported": [], "folder": folder}));
                 }
@@ -3103,7 +3084,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;

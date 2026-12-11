@@ -193,6 +193,8 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "library.compact",
             "---",
             "app.renameLibrary",
+            "---",
+            "app.revealCatalog",
         ],
     ),
     (
@@ -478,6 +480,7 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "dialog.rename" => crate::i18n::tr("Rename Photo…").to_string(),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "app.revealCatalog" => crate::i18n::tr(crate::menus::catalog_reveal_label()).to_string(),
         // Classic names the module: "Develop Shortcuts"
         "module.help" => crate::i18n::tr_format!("{module} Shortcuts", module = crate::i18n::tr(app.ui.module.label())),
         _ => label.to_string(),
@@ -751,6 +754,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
                 ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))

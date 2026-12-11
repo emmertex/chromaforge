@@ -297,6 +297,8 @@ pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Resul
     })
 }
 
+/// Re-mosaic a non-Bayer (X-Trans) raw as RGGB, so Bayer-only consumers (AI denoise) can read it.
+/// Ported from upstream PR #1828 (`MIT`; see `NOTICE`) and adapted.
 ///
 /// `None` when the mosaic is not one this can rebuild: already demosaiced data (`cpp != 1`), no CFA, a
 /// CFA that is already Bayer (read that one as it is), a pattern whose size does not match its colours
