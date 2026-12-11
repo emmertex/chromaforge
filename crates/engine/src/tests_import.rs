@@ -281,13 +281,13 @@ fn local_twin_import_matches_the_library_photo_before_promoting() {
     let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
     assert_eq!(ids(&r, "imported"), 0);
     assert_eq!(r["duplicates"][0]["existing"], id);
+    // the library photo in Recently Deleted, its file still where it was: the twin is a file of
+    // its own (issue #2016), so it joins as itself and the trashed photo stays there
     s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [twin], "onDeleted": "skip"})).unwrap();
-    assert_eq!(ids(&r, "imported"), 0, "skip must not promote the local twin: {r}");
-    assert_eq!(r["duplicates"][0]["existingDeleted"], true);
-    let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
-    assert_eq!(r["restored"], json!([id]));
-    assert!(s.catalog.photo(local).unwrap().local);
+    assert_eq!(r["imported"], json!([local.0]), "{r}");
+    assert!(!s.catalog.photo(local).unwrap().local);
+    assert!(s.catalog.photo(PhotoId(id)).unwrap().deleted);
     assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(src);
 }

@@ -449,7 +449,7 @@ pub fn heals_from_edge(process: Process) -> bool {
         | Process::V9
         | Process::V10
         | Process::V11 => false,
-        Process::V12 => true,
+        Process::V12 | Process::V13 => true,
     }
 }
 
