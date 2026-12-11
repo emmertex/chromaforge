@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  დაზიანებულია დისკზე (საკონტროლო ჯამი არ ემთხვევა)",
   "  with changed metadata": "  შეცვლილი მეტამონაცემებით",
   "  with changed settings": "  შეცვლილი პარამეტრებით",
   " ({n} could not be read)": " ({n} ვერ წაიკითხა)",

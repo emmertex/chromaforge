@@ -865,7 +865,7 @@ pub(crate) fn stored_meta(dir: &Path, key: &str) -> Option<String> {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let r = db.begin_read().unwrap();
     let t = r.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta")).unwrap();
-    t.get(key).unwrap().map(|v| String::from_utf8(v.value().to_vec()).unwrap())
+    t.get(key).unwrap().map(|v| String::from_utf8(crate::sealed::json_of(v.value()).to_vec()).unwrap())
 }
 
 /// A library with photos in its store, then marked as an older build left it: `version` set to
