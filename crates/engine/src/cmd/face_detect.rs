@@ -420,9 +420,8 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(raw).ok_or_else(|| bad(C, format!("unknown device `{raw}`")))?;
                     let adapters = lcc_gpu::faces::available_devices();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad(C, format!("unknown graphics card `{raw}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
