@@ -874,8 +874,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters.key,
         // and film dust removal before them
         film_dust_key(info, s),
-        // the process picks Heal's recipe
-        spots::heals_from_edge(s.process.process()),
+        // the process picks Heal's recipe and whether the white balance floors at zero
+        (spots::heals_from_edge(s.process.process()), local::wb_floors(s.process.process())),
     ));
     // a generated patch whose file appears (or goes) changes the image
     let mut shown: Vec<bool> = genpatch::shown(&s.spots, info.generated.as_ref()).iter().map(Option::is_some).collect();
@@ -898,7 +898,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         film_dust_key(info, s),
         (&shown, &edge_fill_key),
         // (with the recipe Heal renders by)
-        (format!("{:?}", info.avoid), spots::heals_from_edge(s.process.process())),
+        // (and whether the white balance floors at zero)
+        (format!("{:?}", info.avoid), spots::heals_from_edge(s.process.process()), local::wb_floors(s.process.process())),
     ));
     // and the network that fills a Content-Aware spot: another model draws another picture from the same settings
     let fill_model = spots::fill_model_stamp(&s.spots);
@@ -1074,6 +1075,7 @@ fn colour_noise_key(
         (full_w, full_h),
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         format!("{:?}", s.wb),
+        local::wb_floors(s.process.process()),
         local_tone::enabled(info, s),
         lum,
         detail_scale.to_bits(),
@@ -1894,6 +1896,8 @@ mod tests_colour_map;
 mod tests_cpu_only_cost;
 #[cfg(test)]
 mod tests_curve_space;
+#[cfg(test)]
+mod tests_dark_noise;
 #[cfg(test)]
 mod tests_dead_controls;
 #[cfg(test)]
