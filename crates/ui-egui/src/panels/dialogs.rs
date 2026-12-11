@@ -5377,7 +5377,8 @@ const SIZE_MP: ControlSpec = ControlSpec { decimals: 1, ..spec("export.sizeMp", 
 const SIZE_PCT: ControlSpec = spec("export.sizePercent", "Percent", 1.0, 400.0, 50.0, 1.0);
 // the accepted ranges are the engine's (`lcc_engine::export::*_RANGE`, FX-238): the start number takes all of them (typed;
 // 0 names from 1 as 1 does), the sliders of the other options span the part of theirs a drag can use (a test keeps
-// them inside, so the dialog never writes what `app.export` refuses)
+// them inside, so the dialog never writes what `app.export` refuses); a value typed in ppi, file-size limit or pixels
+// may go past its slider up to the accepted range (`widgets::typed_range`, #1817)
 const START_NUMBER: ControlSpec = spec(
     "export.startNumber",
     "Start number",
@@ -6296,6 +6297,18 @@ mod export_range_tests {
         for s in [&SIZE_PX, &SIZE_W, &SIZE_H, &SIZE_MP, &SIZE_PCT] {
             inside(s, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1);
         }
+        // a value typed in a field may go past the slider, as far as the export accepts (#1817), and still passes
+        for (key, spec, typed, want) in
+            [("ppi", &PPI, "2400", 2400.0), ("ppi", &PPI, "99999", f64::from(PPI_RANGE.1)), ("limitKb", &LIMIT_KB, "50000", 50_000.0)]
+        {
+            let got = crate::widgets::typed_value(spec, typed);
+            assert_eq!(got, Some(want), "{key} typed {typed}");
+            let params = serde_json::json!({ key: want as u64 });
+            assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {want}");
+        }
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "40000"), Some(40_000.0));
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "3"), Some(16.0), "never below the slider's least");
+        assert_eq!(crate::widgets::typed_value(&QUALITY, "150"), Some(100.0), "other fields keep their sliders' range");
         // and what the dialog can write at either end passes the validator
         for (key, spec) in [("ppi", &PPI), ("limitKb", &LIMIT_KB), ("startNumber", &START_NUMBER)] {
             for v in [spec.min, spec.default, spec.max] {

@@ -293,7 +293,28 @@ pub fn typed_value(spec: &ControlSpec, text: &str) -> Option<f64> {
 
     let t = t.trim_end_matches(|c: char| c == '%' || c == 'K' || c == 'k' || c == '°' || c.is_whitespace());
     let v: f64 = t.parse().ok().filter(|v: &f64| v.is_finite())?;
-    Some(spec.snap(v))
+    match typed_range(spec.id) {
+        // on the control's steps, inside the wider range a typed value may take
+        Some((lo, hi)) => {
+            let step = spec.step.max(1e-9);
+            Some(((v.clamp(lo, hi) / step).round() * step).clamp(lo, hi))
+        }
+        None => Some(spec.snap(v)),
+    }
+}
+
+/// The range a typed value of control `id` may take when it is wider than the slider's drag range: the Export dialog's
+/// options whose sliders span only the part a drag can use, while a preset or `app.export` accepts more (#1817). A
+/// value typed there is kept as typed, up to what the export accepts.
+pub(crate) fn typed_range(id: &str) -> Option<(f64, f64)> {
+    use lcc_engine::export::{LIMIT_KB_RANGE, PPI_RANGE, RESIZE_VALUE_RANGE};
+    Some(match id {
+        "export.ppi" => (f64::from(PPI_RANGE.0), f64::from(PPI_RANGE.1)),
+        "export.limitKb" => (f64::from(LIMIT_KB_RANGE.0), f64::from(LIMIT_KB_RANGE.1)),
+        // (pixels: at least the slider's 16, as a drag gives; megapixels and percent keep their sliders' ranges)
+        "export.sizePx" | "export.sizeW" | "export.sizeH" => (16.0_f64.max(RESIZE_VALUE_RANGE.0), RESIZE_VALUE_RANGE.1),
+        _ => return None,
+    })
 }
 
 pub(crate) fn shown_value(spec: &ControlSpec, v: f64) -> String {
