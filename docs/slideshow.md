@@ -1,29 +1,38 @@
 # Slideshow
 
-Plays view photos full screen (Settings ▸ Slideshow / *Window ▸ Slideshow ▸ Slideshow Options…*, play via `⌥⌘↩`). No Slideshow module view yet.
+One slideshow: the **Slideshow module** (`crates/classic-slideshow` = `lcc-classic-slideshow`, UI in `crates/ui-egui/src/slideshow_ui.rs` and `slideshow_show.rs`). The upstream stack (`lcc-slideshow`, the engine's `slide*` modules, Settings ▸ Slideshow) was retired in #2065; its settings and templates are brought over once (below).
 
 | Component | Commands | Code |
 |---|---|---|
-| Playback (durations, fade colour, random, repeat, pre-render, manual) | `slideshow.playback`, `view.slideshow` | `crates/engine/src/slideshow.rs`, `crates/ui-egui/src/panels/slideshow.rs` |
-| Layout & backdrop (margins, aspect, zoom to fill, stroke, shadow, colour/wash, background photo) | `slideshow.layout` | `crates/slideshow`, `crates/engine/src/slide.rs` |
-| Overlays (identity plate, rating stars, text tokens, watermark) | `slideshow.overlays` | `crates/engine/src/slide_overlay.rs` |
-| Intro / ending screens | `slideshow.titles` | `crates/engine/src/slide_title.rs` |
-| Templates (built-in + `<settings>/slideshow-templates/*.json`) | `slideshow.templates.*` | `crates/engine/src/slide_template.rs` |
-| Single slide PNG | `slideshow.preview` | `crates/engine/src/cmd/slideshow.rs` |
-| Export (PDF, JPEG sequence, AV1 video) | `slideshow.export`, `slideshow.exportStatus` | `crates/engine/src/slideshow_export.rs`, `crates/codecs/src/video.rs` |
+| Settings (Options, Layout, Overlays, Backdrop, Titles, Playback, Music) and photos (`usePhotos`) | `slideshow.get`, `slideshow.set`, `slideshow.reset`, `slideshow.toggleGuides` | `crates/classic-slideshow/src/settings.rs` |
+| Templates (6 built-in + user templates in folders; files) | `slideshow.applyTemplate`, `saveTemplate`, `deleteTemplate`, `renameTemplate`, `moveTemplate`, `create/rename/deleteTemplateFolder`, `importTemplate`, `exportTemplate` | `settings.rs`, `legacy.rs`, `slideshow_show.rs` |
+| Saved slideshows (catalog creations) | `slideshow.saveSlideshow`, `openSaved`, `closeSaved`, `deleteSaved` | `crates/engine/src/creations.rs` |
+| Playback: module Preview / Play, and the impromptu show from any module | `slideshow.preview`, `slideshow.play`, `view.slideshow {interval?, seed?, ids?}`, `slideshow.pause` (= `togglePause`), `next`, `previous`, `stop` (= `end`) | `timeline.rs`, `slideshow_ui.rs` (`paint_show`) |
+| Music (WAV, FLAC, Ogg Vorbis; fit to music) | `slideshow.addMusic`, `slideshow.clearMusic` | `music.rs`, `lcc-audio-out` |
+| One slide as a PNG (as export composes it) | `slideshow.renderSlide {id? \| title?, size? \| width + height, template?, settings?, path?}` | `request.rs`, `compose.rs` |
+| Export (PDF, JPEG sequence, movie with music) | `slideshow.export`, `slideshow.exportStatus`; toolbar `exportPdf` / `exportJpeg` / `exportVideo`; `dialog.slideshowExport`, `app.slideshowExport` | `export.rs`, `request.rs`, `lcc-video-export` |
 
-Settings persist in library `prefs.json`. Sizes/offsets are fractions of shorter slide side; playback, preview, and export use the same composer.
+Settings live in the UI state (`ui.json`, `slides`), saved slideshows in the catalog. Sizes are fractions of the frame (margins of its width/height, the rest of its short edge), so preview, show and export look alike.
+
+## Playback
+
+`slideshow.play` / `view.slideshow` play full screen over any module (`slideshow_show::frame`, drawn after the panels; keys taken before the app's shortcuts: Space pauses, ←/→ step, Esc ends). `view.slideshow` plays the photos in view from the active one (unless random), with the module's settings; `interval` overrides the slide time once. The on-screen show draws thumbnails through the classic geometry; export composes full renders on the CPU (`compose.rs`).
 
 ## Export
 
-Exports view order + enabled intro/ending screens (ignores playback random/repeat/manual); aspect from Layout (Screen = 16:9).
-- **PDF (`crates/engine/src/pdf.rs`):** 1 JPEG page/slide (1024/1920/3840 px default, 64–8192 via command), `/Dur`, `/Trans` fade after page 1, optional `/PageMode /FullScreen`; streamed to disk.
-- **JPEG:** `<name>-001.jpg`, … in created target folder.
-- **Video:** AV1 (`rav1e` speed 10, 8-bit 4:2:0 BT.709 limited, no reordering, max 2 h) in MP4 (default) or WebM; 720p/1080p (64–2160 cmd), 24/30 fps (25/60 cmd); no audio (`LRC-SS-MUSIC` future). Variable frame rate: fades render per frame, held slides encode **1 keyframe** spanning hold duration.
-  - Custom muxers (`crates/codecs/src/video.rs`, ISO/IEC 14496-12 + AV1-ISOBMFF / Matroska): MP4 (`ftyp`, 64-bit `mdat`, `moov`/`av01`/`av1C`/`colr nclx`/`pasp`/`stts`/`stss`), WebM (EBML, Segment, SeekHead, Info, `V_AV1`/`av1C`, Clusters of SimpleBlocks + final BlockGroup, Cues); temporal units strip temporal delimiters. Checked structurally by tests + manual browser/ffmpeg playback.
-  - Benchmark (2026-10-11, 32-thread Linux loaded, 15 slides × 4 s w/ 1 s fades @ 30 fps = 435 frames): 35 s (720p), 74 s (1080p).
-- **Safety:** Worker thread with cancellable activity row (`activity.cancel {id: taskId}`). Atomic `<file>.part` rename at end; missing/unreadable photos skipped into `warnings`; `check_write_target` prevents overwriting originals.
+`slideshow.export {format: pdf|jpeg|video, path | dir + name?, size? (long side, 16–8192, default 1920) | width + height, quality?, fps? (1–60), codec?: h264|prores, ids?, template?, settings?, wait?}` (`request::parse_export`). `path` is the `.pdf` / `.mp4` / `.mov` file, or for JPEG the folder (files `<folder name>-001.jpg`…). Without `wait` it runs on a worker with an activity row (`activity.cancel` stops it) and replies `{taskId, background: true, frames, …}`; `slideshow.exportStatus` reads progress and the result. One export at a time.
 
-## Not Yet Implemented
+- **PDF:** a page per frame (96 ppi, `lcc-pdf`).
+- **Movie:** one pass timed like playback (fades, colour fades, pan and zoom, titles), H.264 + AAC MP4 or ProRes 422 + PCM MOV via `lcc-video-export`'s `SequenceWriter`, with the mixed music; at most 3 h. Written to `.partial` and renamed.
+- **Without a window** (`chromaforge-cli mcp` headless): `slideshow.export`, `exportStatus` and `renderSlide` run through the same code with the default settings, a built-in `template` and `settings` changes (`crates/mcp/src/slideshow.rs`), and always finish before replying.
+- AV1 / WebM slideshow movies (the retired stack's) are no longer made; `crates/codecs/src/video.rs` (the AV1 muxers) is now unused by the app.
 
-Dedicated Slideshow module view (template browser, draggable guides/overlays), music & beat sync, pan & zoom, H.264 export, saved slideshow albums, export presets.
+## Migration from the retired stack (#2065)
+
+- A library's `prefs.json` and the app store's `shared.json` keep `slideshow`, `slideLayout`, `slideOverlays`, `slideTitles` exactly as read (`crates/engine/src/slideshow_legacy.rs`); nothing writes new ones.
+- Once per app (`slides.legacyMigrated` in the UI state), on the first slideshow command: those settings become the user template "Earlier Slideshow Settings" (and the module's settings, if never changed), and `<config>/slideshow-templates/*.json` become user templates, all in the **Imported** folder (`lcc_classic_slideshow::legacy`). The old files are never written or deleted. Unreadable or oversized files (256 KB, at most 1000) are logged and skipped.
+- Mapping: durations (the old slide time included the fade), fade colour, order, repeat, manual; margins (old fractions of the short side, converted at the slide's aspect), aspect, zoom to fill, stroke, shadow, backdrop, wash, background photo (as its file); identity plate text/size/opacity/anchor, rating stars, text overlays (tokens renamed: `{file}` → `{Filename}`…), shown watermark text; intro/ending colour, plate or text, text colour, scale. Dropped: overlay offsets, plate images, watermark styling, per-screen durations, "prepare previews".
+
+## Not yet implemented
+
+MP3/AAC music, beat sync, export presets, draggable guides/overlays on the slide.

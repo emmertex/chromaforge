@@ -37,6 +37,10 @@ use crate::cmd::bad;
 #[path = "ml_orient.rs"]
 pub(crate) mod orient;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_aesthetic.rs"]
+pub(crate) mod aesthetic;
+
 /// What a job hands back; its owner (known by the job's key) downcasts it.
 pub(crate) type Output = Box<dyn Any + Send>;
 
@@ -394,6 +398,9 @@ pub(crate) struct State {
     /// Orientation detection runs (`photo.autoOrient`, `ml.orientation.fit`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) orient: orient::State,
+    /// The AI aesthetic score (#488): its heads, the photos left to score, a fit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) aesthetic: aesthetic::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -464,6 +471,8 @@ impl Default for State {
             queue: None,
             #[cfg(not(target_arch = "wasm32"))]
             orient: orient::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            aesthetic: aesthetic::State::default(),
             query_queue: None,
             preference: None,
             device_choice: Arc::new(Mutex::new(None)),
@@ -982,7 +991,7 @@ impl Session {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(parsed) = lcc_gpu::cards::AdapterKey::parse(&saved)
-                    && lcc_gpu::adapters().iter().any(|a| a.usable && (a.key == parsed || a.key.same_model(&parsed)))
+                    && lcc_gpu::cards::find_card(&lcc_gpu::adapters(), &parsed, |a| a.usable).is_some()
                 {
                     self.ml.set_chosen_device(Some(saved));
                     self.ml.preference = Some(Preference::Auto);
@@ -1032,9 +1041,8 @@ impl Session {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(dev_str).ok_or_else(|| bad("ml.status", format!("unknown device `{dev_str}`")))?;
                     let adapters = lcc_gpu::adapters();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad("ml.status", format!("unknown graphics card `{dev_str}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
@@ -1719,6 +1727,16 @@ impl Session {
         let mut last_failure = None;
         for f in finished {
             #[cfg(not(target_arch = "wasm32"))]
+            if f.key == aesthetic::PROMPTS_KEY {
+                self.aesthetic_prompts_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if f.key == aesthetic::FIT_KEY {
+                self.aesthetic_fit_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if f.key == orient::FIT_TRAIN_KEY {
                 self.orient_fit_train_finished(f.outcome);
                 continue;
@@ -1748,6 +1766,8 @@ impl Session {
                         {
                             added += 1;
                             self.ml.fail_streak = 0;
+                            #[cfg(not(target_arch = "wasm32"))]
+                            self.ml.aesthetic.embedded(out.photo_id);
                         }
                     }
                     Outcome::Failed(why) => {
@@ -1775,6 +1795,8 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.orient_check_cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.aesthetic_check_cancel();
         if self.ml.fail_streak >= FAIL_STREAK_PAUSE && !self.ml.paused {
             log::warn!(
                 "ml: {} photos in a row could not be indexed; background indexing pauses until it is resumed (last: {})",
@@ -1960,6 +1982,7 @@ impl Session {
         let (added, _) = self.drain_ml_results();
 
         let mut ready = false;
+        let mut aesthetic_scored = 0usize;
         if self.ml_enabled()
             && !self.ml.paused_by_user
             && let Ok(enc) = self.ensure_ml_encoder(false)
@@ -1967,6 +1990,8 @@ impl Session {
             ready = true;
             if pace != Pace::Pause {
                 let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                // the AI aesthetic score keeps up with the index (#488)
+                aesthetic_scored = self.aesthetic_pump(&enc);
             }
         }
         let indexed = self.ml.store.as_ref().map_or(0, Store::len);
@@ -2002,7 +2027,11 @@ impl Session {
         let oriented = std::mem::take(&mut self.ml.orient.turned_unseen);
         let orient_busy = self.ml.orient.busy();
         let orient_fit_done = self.ml.orient.fit_done_unseen.take();
+        let aesthetic_fit_done = self.ml.aesthetic.fit_done_unseen.take();
         Ok(json!({
+            "aestheticScored": aesthetic_scored,
+            "aestheticBusy": self.ml.aesthetic.busy(),
+            "aestheticFitDone": aesthetic_fit_done,
             "oriented": oriented,
             "orientBusy": orient_busy,
             "orientFitDone": orient_fit_done,
@@ -2417,6 +2446,31 @@ impl Session {
 
     pub(crate) fn ml_orientation_clear(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("ml.orientation.clear", "AI orientation detection is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_score(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.score", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_fit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.fit", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_clear(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.clear", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(json!({
+            "modelInstalled": false,
+            "head": {"available": false, "reason": "the AI aesthetic score is not available in the web build"},
+            "scoredPhotos": 0,
+            "ratedPhotos": 0,
+            "minRatedPhotos": 20,
+            "backlog": 0,
+            "fitting": false,
+            "lastFit": null,
+        }))
     }
 
     pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {

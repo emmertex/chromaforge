@@ -202,7 +202,7 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
     let guard = app.session.original_guard();
-    let prepared = lcc_engine::contact_sheet::prepare(&mut app.session, params)?;
+    let prepared = lcc_engine::creations::prepare_contact_sheet(&mut app.session, params)?;
     let total = prepared.len();
     let write = app.services.write_shared.clone();
     let progress = Arc::new(Mutex::new((0, String::new())));
@@ -211,9 +211,9 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     let (tx, rx) = channel();
     let work = move || {
         let result = prepared
-            .run(&mut |done, name| {
+            .run(&|done| {
                 if let Ok(mut g) = p.lock() {
-                    *g = (done, name.to_string());
+                    g.0 = done;
                 }
                 !c.load(Ordering::Relaxed)
             })
@@ -236,57 +236,6 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     #[cfg(target_arch = "wasm32")]
     work();
     let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
-    row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
-    Ok(json!({"background": true, "total": total}))
-}
-
-pub fn start_print(app: &mut LccApp, params: &Value) -> Result<Value, String> {
-    use lcc_engine::print::{compose, output};
-    if app.export.is_some() {
-        return Err("an export is already running".into());
-    }
-    let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
-    app.session.check_write_target(&path)?;
-    let guard = app.session.original_guard();
-    let settings = app.session.print.clone();
-    let ids = app.session.targets(params).map_err(|e| e.to_string())?;
-    let prepared = compose::prepare(&mut app.session, &settings, &ids)?;
-    let total = prepared.len();
-    let title = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
-    let write = app.services.write_shared.clone();
-    let progress = Arc::new(Mutex::new((0, String::new())));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (p, c) = (progress.clone(), cancel.clone());
-    let (tx, rx) = channel();
-    let photos = ids.len();
-    let work = move || {
-        let result = prepared
-            .run(&mut |done, name| {
-                if let Ok(mut g) = p.lock() {
-                    *g = (done, name.to_string());
-                }
-                !c.load(Ordering::Relaxed)
-            })
-            .and_then(|pages| {
-                if c.load(Ordering::Relaxed) {
-                    return Err("Print cancelled".into());
-                }
-                let bytes = output::write(&pages, &settings.job, &title)?;
-                guard.check(std::path::Path::new(&path))?;
-                match write {
-                    Some(write) => write(&path, &bytes)?,
-                    None => lcc_engine::export::write_file(&path, &bytes)?,
-                }
-                Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
-            });
-        let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
-    #[cfg(target_arch = "wasm32")]
-    work();
-    let row = app.session.activity.start("export", "Printing to PDF", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
@@ -526,8 +475,11 @@ mod contact_sheet_tests {
         assert_eq!(req[0].filter.as_ref().unwrap().1, &["pdf"]);
         assert_eq!(req[0].file_name.as_deref(), Some("Contact Sheet.pdf"));
         let b = bytes.lock().unwrap();
-        assert!(b.starts_with(b"%PDF-1.4"));
-        assert!(String::from_utf8_lossy(&b).contains("/MediaBox [0 0 792.00 612.00]"));
+        assert!(b.starts_with(b"%PDF-"));
+        // US Letter turned landscape, through the Print module's page setup
+        let text = String::from_utf8_lossy(&b);
+        let media = text.split("/MediaBox [").nth(1).unwrap_or_default();
+        assert!(media.starts_with("0 0 792 612"), "{}", media.get(..40).unwrap_or(media));
         assert_eq!(result["files"][0]["photos"], 1);
     }
 

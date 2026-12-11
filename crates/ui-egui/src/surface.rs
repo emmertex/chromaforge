@@ -498,6 +498,8 @@ impl Host for AppHost<'_> {
             "tool.brush" => app.ui.tool == "brush",
             "tool.linear" => app.ui.tool == "linear",
             "tool.radial" => app.ui.tool == "radial",
+            "tool.path" => app.ui.tool == "path",
+            "tool.lasso" => app.ui.tool == "lasso",
             "tool.wbPicker" => app.ui.tool == "wbPicker",
             "tool.fringe" => app.ui.tool == "fringe",
             "photo.rate" => photo.is_some_and(|p| params.get("rating").and_then(Value::as_u64) == Some(u64::from(p.rating))),

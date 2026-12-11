@@ -5008,7 +5008,6 @@ dependencies = [
  "lcc-fuzzkit",
  "lcc-genfill",
  "lcc-geo",
- "lcc-geocode",
  "lcc-geom",
  "lcc-gpu",
  "lcc-hash",
@@ -5034,7 +5033,6 @@ dependencies = [
  "lcc-raw",
  "lcc-scenes",
  "lcc-segment",
- "lcc-slideshow",
  "lcc-sync",
  "lcc-sysmem",
  "lcc-testkit",
@@ -5044,6 +5042,7 @@ dependencies = [
  "lcc-updater",
  "lcc-video",
  "lcc-video-export",
+ "lcc-watch",
  "lcc-webgallery",
  "libc",
  "log",
@@ -5088,11 +5087,9 @@ name = "lcc-fetch"
 version = "26.50.2"
 dependencies = [
  "lcc-brand",
+ "lcc-net",
  "log",
- "rustls",
- "rustls-rustcrypto",
  "sha2 0.10.9",
- "webpki-roots",
 ]
 
 [[package]]
@@ -5139,7 +5136,7 @@ version = "26.50.2"
 dependencies = [
  "lcc-brand",
  "lcc-color",
- "lcc-fetch",
+ "lcc-net",
  "lcc-raster",
  "log",
  "miniz_oxide 0.8.9",
@@ -5160,14 +5157,6 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "lcc-geocode"
-version = "26.50.2"
-dependencies = [
- "miniz_oxide 0.8.9",
- "serde",
 ]
 
 [[package]]
@@ -5307,10 +5296,12 @@ name = "lcc-mcp"
 version = "26.50.2"
 dependencies = [
  "lcc-brand",
+ "lcc-classic-slideshow",
  "lcc-codecs",
  "lcc-engine",
  "lcc-meta",
  "lcc-raster",
+ "lcc-testkit",
  "lcc-video",
  "log",
  "serde_json",
@@ -5643,15 +5634,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lcc-slideshow"
-version = "26.50.2"
-dependencies = [
- "lcc-raster",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "lcc-surface"
 version = "26.50.2"
 dependencies = [
@@ -5688,6 +5670,7 @@ version = "26.50.2"
 dependencies = [
  "lcc-fuzzkit",
  "lcc-testkit",
+ "lcc-watch",
  "nusb",
  "serde",
  "serde_json",
@@ -5769,7 +5752,6 @@ dependencies = [
  "lcc-publish",
  "lcc-raster",
  "lcc-raw",
- "lcc-slideshow",
  "lcc-surface",
  "lcc-sync",
  "lcc-testkit",
@@ -5849,6 +5831,13 @@ dependencies = [
  "lcc-testkit",
  "lcc-video",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lcc-watch"
+version = "26.50.2"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

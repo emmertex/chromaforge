@@ -105,6 +105,63 @@ impl PersonSort {
     pub const ALL: [PersonSort; 5] = [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize];
 }
 
+/// How the People view's Confirmed category orders its person cards (`people.sort`, issue #1691): the people in the
+/// most photos first (the default, what it showed before), by name, or the people photographed most recently first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeopleSort {
+    #[default]
+    Count,
+    Name,
+    Recent,
+}
+
+impl PeopleSort {
+    /// What the control channel and the picker's widget ids use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "count",
+            PeopleSort::Name => "name",
+            PeopleSort::Recent => "recent",
+        }
+    }
+
+    /// The sort `id` names, if it names one.
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The picker's labels, in English (translated where they are shown).
+    pub const fn title(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "Most Photos",
+            PeopleSort::Name => "Name",
+            PeopleSort::Recent => "Most Recent",
+        }
+    }
+
+    /// Every sort, in the picker's order.
+    pub const ALL: [PeopleSort; 3] = [PeopleSort::Count, PeopleSort::Name, PeopleSort::Recent];
+
+    /// `sort`'s order for two person cards. Every way ends in the name (case aside), then the name as written, so the
+    /// order never depends on the order the library listed them in.
+    pub fn order(self, a: &lcc_catalog::Person, b: &lcc_catalog::Person) -> std::cmp::Ordering {
+        let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+        match self {
+            PeopleSort::Count => b.count.cmp(&a.count).then_with(by_name),
+            PeopleSort::Name => by_name().then_with(|| b.count.cmp(&a.count)),
+            // the newest photo first; someone with no dated photo has no place on the timeline and comes last
+            PeopleSort::Recent => match (&a.latest, &b.latest) {
+                (Some(x), Some(y)) => y.cmp(x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(by_name),
+        }
+    }
+}
+
 impl ViewMode {
     /// The two Library grids ([`Self::PhotoGrid`], [`Self::SquareGrid`]).
     pub fn is_grid(self) -> bool {
@@ -1644,6 +1701,13 @@ pub struct UiState {
     /// (mask, component, the drag's start in image coordinates).
     #[serde(skip)]
     pub mask_drawing: Option<(u32, usize, lcc_geom::Point)>,
+    /// The Path tool's drag in hand (#1613): mask, component, anchor, and what is dragged
+    /// ([`crate::panels::path_tool::PathPart`]).
+    #[serde(skip)]
+    pub path_drag: Option<(u32, usize, usize, crate::panels::path_tool::PathPart)>,
+    /// The Lasso's trace while it is drawn (normalized, in the coordinates of the mask it goes into).
+    #[serde(skip)]
+    pub lasso_trace: Vec<lcc_geom::Point>,
     /// Mask IDs whose sub-actions are collapsed in the masking panel.
     #[serde(default)]
     pub collapsed_masks: std::collections::HashSet<u32>,
@@ -1720,6 +1784,9 @@ pub struct UiState {
     /// How the person's page orders their faces (issue #1691).
     #[serde(default)]
     pub person_sort: PersonSort,
+    /// How the People view orders its person cards (issue #1691).
+    #[serde(default)]
+    pub people_sort: PeopleSort,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid).
     #[serde(skip)]
@@ -1846,9 +1913,12 @@ pub struct UiState {
     /// The Set Role row under a People component, while open: (role, person).
     #[serde(skip)]
     pub role_draft: Option<(String, String)>,
-    /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
+    /// The People picker under Create New Mask, while open: (the people picked, none = everyone; parts).
     #[serde(skip)]
-    pub people_pick: Option<(u32, Vec<String>)>,
+    pub people_pick: Option<(Vec<u32>, Vec<String>)>,
+    /// The People picker's Create separate masks: a mask for each person and part picked instead of one for all.
+    #[serde(skip)]
+    pub people_separate: bool,
     /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
     #[serde(skip)]
     pub people_pick_photo: Option<lcc_catalog::PhotoId>,
@@ -1907,7 +1977,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lcc_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove".
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "path", "lasso", "wbPicker", "straighten", "remove".
     pub tool: String,
     /// The panel layout a picker ([`is_picker`]) was armed in: when it changes (another tab, mixer mode, curve
     /// channel or panel) the picker is put away.
@@ -2130,9 +2200,6 @@ pub struct UiState {
     /// A preset folder being dragged (its path; onto another to nest it).
     #[serde(skip)]
     pub dragging_preset_group: Option<String>,
-    /// A running slideshow (full screen; see [`crate::panels::slideshow`]).
-    #[serde(skip)]
-    pub slideshow: Option<Box<crate::panels::slideshow::Run>>,
     /// The Slideshow module (templates, saved slideshows, the slide settings).
     pub slides: crate::slideshow_ui::SlideshowState,
     /// The Web module's templates, template folders and Show Guides.
@@ -2228,9 +2295,6 @@ pub struct UiState {
     /// The start-up update check is currently in flight.
     #[serde(skip)]
     pub startup_update_checking: bool,
-    /// The Print dialog's page, selection and drag.
-    #[serde(skip)]
-    pub print: crate::print_view::PrintUi,
 }
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
@@ -2300,6 +2364,7 @@ impl Dialog {
             max_per_person: 0,
             rebuild_embeddings: false,
             recognize_after: true,
+            skip_unlikely: false,
         }
     }
 }
@@ -2366,15 +2431,8 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
-    /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
-    /// and the selected cell are [`UiState::print`].
-    Print,
     ContactSheet {
-        options: lcc_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lcc_engine::slideshow_export::ExportSettings,
+        options: lcc_engine::creations::ContactSheetOptions,
     },
     /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
     /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
@@ -2631,6 +2689,9 @@ pub enum Dialog {
         /// Run a suggestion recognition pass immediately after prototype training completes.
         #[serde(default = "default_true")]
         recognize_after: bool,
+        /// Leave out the detailed search where a quick look at the whole photo finds no face (issue #2030).
+        #[serde(default)]
+        skip_unlikely: bool,
     },
     /// Library ▸ Image Quality Scanner… (issue #1313): score photos for technical
     /// quality (blur, noise, exposure, JPEG blockiness) in the background and flag them Pick /
@@ -2908,6 +2969,11 @@ pub enum Dialog {
         /// How many originals would be moved to the trash by "Delete from Disk".
         #[serde(default)]
         disk_files: usize,
+        /// The photos the dialog asks about. Its buttons act on these, not on whatever is
+        /// selected when they are clicked: a background import or an agent can change the
+        /// selection while the dialog is open (issue #1588, entry 4).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Confirm removing photos from the library for good: the selection in Recently Deleted
     /// (`photo.deletePermanently`), or `all` of it (`library.emptyRecentlyDeleted`).
@@ -3082,6 +3148,8 @@ impl Default for UiState {
             tool_photo: None,
             mask_held: None,
             mask_drawing: None,
+            path_drag: None,
+            lasso_trace: Vec::new(),
             collapsed_masks: Default::default(),
             expanded_masks: Default::default(),
             view: ViewMode::Detail,
@@ -3164,6 +3232,7 @@ impl Default for UiState {
             face_focus: None,
             person_page: None,
             person_sort: PersonSort::default(),
+            people_sort: PeopleSort::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,
@@ -3209,6 +3278,7 @@ impl Default for UiState {
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_separate: false,
             people_pick_photo: None,
             people_asked: None,
             concept_pick: false,
@@ -3274,7 +3344,6 @@ impl Default for UiState {
             caps_lock: false,
             alternatives_same_edit: true,
             fullscreen: false,
-            slideshow: None,
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
@@ -3357,7 +3426,6 @@ impl Default for UiState {
             update_checked_at: 0.0,
             update_pending: None,
             startup_update_checking: false,
-            print: Default::default(),
         }
     }
 }

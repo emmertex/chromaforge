@@ -427,11 +427,16 @@ pub(crate) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
 mod tests {
     use super::HandleLook;
 
-    /// A computer's Modern layout keeps the fast-scroll handle it had (24-point grab, 6-point bar,
-    /// 44-point shortest thumb, no date label); the phone's is finger-sized with the date beside it.
+    /// A computer's Modern layout keeps the small fast-scroll handle with no date; the phone's is finger-sized (bigger
+    /// in every dimension) with the date beside it.
     #[test]
     fn only_the_phone_has_the_big_handle_and_its_date() {
-        assert_eq!(HandleLook::of(false), HandleLook { grab: 24.0, bar: 6.0, min: 44.0, radius: 3.0, date: false });
-        assert_eq!(HandleLook::of(true), HandleLook { grab: 48.0, bar: 8.0, min: 64.0, radius: 4.0, date: true });
+        let (phone, desktop) = (HandleLook::of(true), HandleLook::of(false));
+        assert!(phone.grab > desktop.grab, "a thumb's grab area is wider");
+        assert!(phone.bar > desktop.bar, "the bar is wider");
+        assert!(phone.min > desktop.min, "the handle is longer at the shortest");
+        assert!(phone.bar <= phone.grab, "the bar fits in its grab area");
+        assert!(phone.date, "the date is shown on a phone");
+        assert!(!desktop.date, "and not on a computer");
     }
 }

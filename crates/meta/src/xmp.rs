@@ -607,12 +607,84 @@ fn parse_one_region(item: &XmpValue, px_dims: Option<(f64, f64)>) -> Option<Regi
     let description = item.field("mwg-rs:Description").and_then(XmpValue::text).map(str::to_string).filter(|s| !s.is_empty());
     let kind = match item.field("mwg-rs:Type").and_then(XmpValue::text).unwrap_or("") {
         t if t.eq_ignore_ascii_case("face") => RegionKind::Face,
+        // the app's own marker for a face the user ignored (issue #1799); MWG has no such type
+        t if t.eq_ignore_ascii_case(IGNORED_FACE_TYPE) => RegionKind::IgnoredFace,
         t if t.eq_ignore_ascii_case("pet") => RegionKind::Pet,
         t if t.eq_ignore_ascii_case("focus") => RegionKind::Focus,
         t if t.eq_ignore_ascii_case("barcode") => RegionKind::BarCode,
         t => RegionKind::Other(t.to_string()),
     };
     Some(Region { rect, kind, name, description })
+}
+
+/// The `mwg-rs:Type` the app writes for a face the user ignored, and reads back as [`RegionKind::IgnoredFace`]
+/// (any case). MWG has no type for it; other apps keep it as an unknown type.
+pub const IGNORED_FACE_TYPE: &str = "IgnoredFace";
+
+/// The `mwg-rs:Type` the app writes for a region kind; `None` for an unknown kind read without a type.
+fn region_type(kind: &RegionKind) -> Option<&str> {
+    match kind {
+        RegionKind::Face => Some("Face"),
+        RegionKind::IgnoredFace => Some(IGNORED_FACE_TYPE),
+        RegionKind::Pet => Some("Pet"),
+        RegionKind::Focus => Some("Focus"),
+        RegionKind::BarCode => Some("BarCode"),
+        RegionKind::Other(t) => Some(t.as_str()).filter(|t| !t.trim().is_empty()),
+    }
+}
+
+/// `regions` as an `mwg-rs:Regions` element (MWG Region Guidelines, element form), for a packet's
+/// `rdf:Description` that declares the `mwg-rs`, `stArea` and `stDim` namespaces ([`write_xmp_filters`] does). Each
+/// box is written by its center, normalized to the upright frame the regions are kept in; `upright` (the photo's
+/// upright pixel size) goes in `mwg-rs:AppliedToDimensions`, so a reader never takes the boxes for ones drawn on the
+/// pixels as stored. Boxes that are not finite or empty are left out. `None` when there is no region to write.
+pub fn regions_element(regions: &[Region], upright: Option<(u32, u32)>) -> Option<String> {
+    let num = |v: f64| {
+        let t = format!("{:.6}", v.clamp(0.0, 1.0));
+        let t = t.trim_end_matches('0').trim_end_matches('.');
+        if t.is_empty() || t == "-" { "0".to_string() } else { t.to_string() }
+    };
+    let mut items = String::new();
+    for r in regions {
+        // (checked before clipping: `f64::max` takes a NaN for the other side)
+        if ![r.rect.x0, r.rect.y0, r.rect.x1, r.rect.y1].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let rect = r.rect.intersect(&Rect::UNIT);
+        if rect.is_empty() {
+            continue;
+        }
+        let c = rect.center();
+        items.push_str("      <rdf:li rdf:parseType=\"Resource\">\n");
+        items.push_str(&format!(
+            "       <mwg-rs:Area rdf:parseType=\"Resource\" stArea:x=\"{}\" stArea:y=\"{}\" stArea:w=\"{}\" stArea:h=\"{}\" stArea:unit=\"normalized\"/>\n",
+            num(c.x),
+            num(c.y),
+            num(rect.width()),
+            num(rect.height())
+        ));
+        if let Some(t) = region_type(&r.kind) {
+            items.push_str(&format!("       <mwg-rs:Type>{}</mwg-rs:Type>\n", escape(t)));
+        }
+        if let Some(n) = r.name.as_deref().filter(|n| !n.trim().is_empty()) {
+            items.push_str(&format!("       <mwg-rs:Name>{}</mwg-rs:Name>\n", escape(n)));
+        }
+        if let Some(d) = r.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            items.push_str(&format!("       <mwg-rs:Description>{}</mwg-rs:Description>\n", escape(d)));
+        }
+        items.push_str("      </rdf:li>\n");
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut x = String::from("   <mwg-rs:Regions rdf:parseType=\"Resource\">\n");
+    if let Some((w, h)) = upright.filter(|(w, h)| *w > 0 && *h > 0) {
+        x.push_str(&format!("    <mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\" stDim:w=\"{w}\" stDim:h=\"{h}\" stDim:unit=\"pixel\"/>\n"));
+    }
+    x.push_str("    <mwg-rs:RegionList>\n     <rdf:Bag>\n");
+    x.push_str(&items);
+    x.push_str("     </rdf:Bag>\n    </mwg-rs:RegionList>\n   </mwg-rs:Regions>\n");
+    Some(x)
 }
 
 /// A finite, whole, non-negative number that fits `u32`; anything else (fractional, huge, NaN) is not a
@@ -1565,6 +1637,47 @@ mod tests {
             assert_eq!(gps("90,0N", "180,0E"), Some(Gps { latitude: 90.0, longitude: 180.0, altitude: None }));
             assert_eq!(gps("90,0S", "180,0W"), Some(Gps { latitude: -90.0, longitude: -180.0, altitude: None }));
         }
+    }
+
+    /// The app's regions written as `mwg-rs:Regions` read back as they were (issue #1799): kinds (an ignored face as
+    /// `IgnoredFace`), names with markup in them, boxes; boxes that are not finite or are empty are left out, and a list
+    /// with nothing to write is no element at all.
+    #[test]
+    fn regions_element_round_trips_and_skips_bad_boxes() {
+        let region = |x0, y0, x1, y1, kind: RegionKind, name: Option<&str>| Region {
+            rect: Rect::new(x0, y0, x1, y1),
+            kind,
+            name: name.map(str::to_string),
+            description: None,
+        };
+        let good = vec![
+            region(0.1, 0.2, 0.3, 0.5, RegionKind::Face, Some("Zoë </x> & \"co\"")),
+            region(0.5, 0.5, 0.9, 0.9, RegionKind::IgnoredFace, None),
+            region(0.0, 0.0, 1.0, 1.0, RegionKind::Pet, Some("Rex")),
+            region(0.2, 0.2, 0.4, 0.4, RegionKind::Other("Thing".into()), None),
+        ];
+        let mut all = good.clone();
+        all.push(region(f64::NAN, 0.0, 0.5, 0.5, RegionKind::Face, None));
+        all.push(region(0.5, 0.5, 0.5, 0.9, RegionKind::Face, None));
+        all.push(region(2.0, 2.0, 3.0, 3.0, RegionKind::Face, None));
+        all.push(region(0.0, 0.0, f64::INFINITY, 0.5, RegionKind::Face, None));
+        let el = regions_element(&all, Some((4000, 3000))).unwrap();
+        let x = write_xmp(&Metadata::default(), None).replace("  </rdf:Description>", &format!("{el}  </rdf:Description>"));
+        let d = parse_xmp(&x).unwrap();
+        assert_eq!(d.regions_drawn_on(), Some((4000.0, 3000.0)));
+        let back = &d.metadata.regions;
+        assert_eq!(back.len(), good.len(), "{x}");
+        for (b, g) in back.iter().zip(&good) {
+            assert_eq!((&b.kind, &b.name), (&g.kind, &g.name));
+            let (r, w) = (b.rect, g.rect);
+            assert!([r.x0 - w.x0, r.y0 - w.y0, r.x1 - w.x1, r.y1 - w.y1].iter().all(|v| v.abs() < 1e-6), "{r:?} vs {w:?}");
+        }
+        assert!(regions_element(&[], None).is_none());
+        assert!(regions_element(&all[good.len()..], Some((0, 0))).is_none(), "only bad boxes: nothing to write");
+        // any case of the marker reads as an ignored face
+        assert!(x.contains("<mwg-rs:Type>IgnoredFace</mwg-rs:Type>"));
+        let lower = parse_xmp(&x.replace(">IgnoredFace<", ">ignoredface<")).unwrap();
+        assert_eq!(lower.metadata.regions[1].kind, RegionKind::IgnoredFace);
     }
 
     /// MWG Region Guidelines v2.0, element form (`rdf:parseType="Resource"`, self-closing `Area`) — how

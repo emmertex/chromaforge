@@ -54,8 +54,8 @@ fn a_checkbox_s_text_and_a_hint_keep_their_section_listed() {
     search(&mut h, "use the gpu for rendering");
     assert!(listed(&h, "performance"), "a checkbox's text");
     assert!(!listed(&h, "interface"), "a page without it is dropped");
-    search(&mut h, "stays up for its duration");
-    assert!(listed(&h, "slideshow"), "a hint's text");
+    search(&mut h, "new raw photos start from");
+    assert!(listed(&h, "import"), "a hint's text");
     assert!(!listed(&h, "interface"), "a page without it is dropped");
     assert!(!listed(&h, "general"));
 }
@@ -97,9 +97,9 @@ fn a_command_id_finds_the_section_of_its_control() {
 #[test]
 fn the_open_page_stays_open_when_the_search_hides_it() {
     let mut h = open("display");
-    search(&mut h, "stays up for its duration");
+    search(&mut h, "new raw photos start from");
     assert!(!listed(&h, "display"), "the open section has no match, so the list drops it");
-    assert!(listed(&h, "slideshow"));
+    assert!(listed(&h, "import"));
     assert_eq!(open_tab(&h), "display", "the search never switches the page");
 }
 

@@ -28,6 +28,8 @@ lcc-sysmem = { workspace = true }
 lcc-diag = { workspace = true }
 lcc-catalog = { workspace = true }
 lcc-geo = { workspace = true }
+# watched folders: the one "file has settled" rule (Auto Import, plug-in watch folders)
+lcc-watch = { workspace = true }
 lcc-hash = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-print = { workspace = true }
@@ -53,10 +55,8 @@ lcc-cable = { workspace = true }
 lcc-genfill = { workspace = true }
 # Crop ▸ Fill Edges: content-aware fill of a crop's area past the photo
 lcc-inpaint = { workspace = true }
-lcc-geocode = { workspace = true }
 lcc-psd = { workspace = true }
 lcc-actions = { workspace = true }
-lcc-slideshow = { workspace = true }
 tiff = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
@@ -83,6 +83,7 @@ chrono = { workspace = true }
 # OS change notifications for folder polling (folder_watch::os)
 notify = { workspace = true }
 lcc-fetch = { workspace = true }
+lcc-net = { workspace = true }
 lcc-genfill = { workspace = true, features = ["cloud"] }
 # auto updates: the release feed, the download, and starting the install
 lcc-updater = { workspace = true }
@@ -147,8 +148,6 @@ name = "subject_bench"
 required-features = ["sam"]
 
 [dev-dependencies]
-# tests/net_fetch_parity.rs runs both HTTP stacks on the same inputs
-lcc-net = { workspace = true }
 # EXR export tests read the files back
 exr = { workspace = true }
 lcc-fuzzkit = { workspace = true }

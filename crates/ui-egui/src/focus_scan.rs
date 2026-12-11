@@ -27,10 +27,19 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         && let Ok(v) = app.session.execute("ml.pump", &json!({"pace": pace}))
     {
         let busy = v.field("orientBusy") == true
+            || v.field("aestheticBusy") == true
             || (v.field("active") == true && (v.field("pendingPhotos").as_u64().unwrap_or(0) > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0));
         app.caches.ml_next_pump = now + if busy { 0.05 } else { 1.0 };
-        if v.field("added").as_u64().unwrap_or(0) > 0 || v.field("oriented").as_u64().unwrap_or(0) > 0 {
+        if v.field("added").as_u64().unwrap_or(0) > 0
+            || v.field("oriented").as_u64().unwrap_or(0) > 0
+            || v.field("aestheticScored").as_u64().unwrap_or(0) > 0
+        {
             ctx.request_repaint();
+        }
+        if let Some(fit_done) = v.get("aestheticFitDone").filter(|d| !d.is_null()) {
+            crate::panels::ml_models::invalidate_aesthetic_cache(ctx);
+            ctx.request_repaint();
+            report_aesthetic_fit(app, ctx, fit_done);
         }
         if let Some(fit_done) = v.get("orientFitDone").filter(|d| !d.is_null()) {
             crate::panels::ml_models::invalidate_orientation_cache(ctx);
@@ -40,6 +49,17 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+}
+
+fn report_aesthetic_fit(app: &mut LccApp, ctx: &egui::Context, done: &Value) {
+    if done.field("ok").as_bool() == Some(true) {
+        let photos = done.field("photos").as_u64().unwrap_or(0);
+        app.toast(ctx, tr_format!("AI aesthetic score fitted to {n} rated photos", n = photos));
+    } else if done.field("cancelled").as_bool() == Some(true) {
+        app.toast(ctx, tr("AI aesthetic score fit cancelled"));
+    } else if let Some(why) = done.field("error").as_str().filter(|s| !s.is_empty()) {
+        app.toast_error(ctx, tr_format!("Could not fit the AI aesthetic score: {why}", why = why));
     }
 }
 

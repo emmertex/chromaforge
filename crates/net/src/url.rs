@@ -91,6 +91,11 @@ impl Url {
         format!("{}://{}", if self.tls { "https" } else { "http" }, self.host_header())
     }
 
+    /// The URL for messages and logs: without the query string, which may hold a key.
+    pub fn display(&self) -> String {
+        format!("{}{}", self.origin(), self.path.split('?').next().unwrap_or("/"))
+    }
+
     /// Resolve a `Location` header against this URL (RFC 3986 section 5.2). Another scheme
     /// (`ftp:`, `file:`, `data:`, …) is an error; whether an `https` → `http` redirect is followed is
     /// the client's call.

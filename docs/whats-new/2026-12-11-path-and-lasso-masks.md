@@ -1,0 +1,3 @@
+### Path and Lasso masks
+- Masking has two new tools, **Path** and **Lasso**. With Path, click to place points joined by straight edges, or press and drag to pull out a curve; drag points and handles to refine the outline, and click an edge to add a point on it. With Lasso, drag round what you want and the trace becomes a smooth Path you can edit.
+- A Path has its own **Feather** (a soft band centred on the outline), **Grow** (moves the edge out or in) and **Density**, plus **Straighten**, **Undo Point** and **Clear**. Use one from a mask's Add or Subtract to refine another selection, such as cutting a building out of a Sky mask.
