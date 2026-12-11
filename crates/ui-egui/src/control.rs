@@ -942,7 +942,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             && let Some(ctx) = app.tasks.repaint.clone()
         {
             let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
-            app.toast_error(&ctx, e);
+            app.toast_error(&ctx, e.clone());
         }
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);
         let files = outcome.files;
