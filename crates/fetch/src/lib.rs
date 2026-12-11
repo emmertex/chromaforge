@@ -1,20 +1,24 @@
-//! Resumable, SHA-256-verified model downloader over HTTP(S) (native only; empty on wasm32).
+//! Resumable, SHA-256-verified model downloader from mirrors (native only; empty on wasm32).
+//!
+//! A layer over `lcc-net`, the one HTTP stack: this crate adds mirror lists (and local-folder
+//! mirrors), pinned sizes and SHA-256, resuming a `.part` file across tries and mirrors, a bearer
+//! token for the configured host only, and https-only for files without a pinned hash. Requests,
+//! TLS, timeouts and URL handling are `lcc-net`'s.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod http;
-
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use http::{HttpError, Limits, Url};
+use lcc_net::{Client, ClientConfig, NetError, Url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSpec<'a> {
@@ -174,8 +178,42 @@ fn download_source(
     if mirrors.is_empty() {
         return Err(DownloadError::NoMirrors);
     }
+    // no redirects inside the client: they are followed here, where the token and https-only rules are kept
+    let client = Client::new(ClientConfig {
+        connect_timeout: opts.connect_timeout,
+        stall_timeout: opts.stall_timeout,
+        max_redirects: 0,
+        ..ClientConfig::default()
+    })
+    .map_err(|e| DownloadError::Invalid(e.to_string()))?;
+    lcc_net::with_cancel(cancel, |shared| {
+        let net = Net { client: &client, cancel: shared };
+        fetch_all(files, &todo, total, mirrors, dir, opts, deadline, cancel, &net, progress, exact_urls)
+    })
+}
+
+/// The HTTP client and the cancel flag it watches (following the caller's).
+struct Net<'a> {
+    client: &'a Client,
+    cancel: Arc<AtomicBool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_all(
+    files: &[FileSpec<'_>],
+    todo: &[&FileSpec<'_>],
+    total: u64,
+    mirrors: &[String],
+    dir: &Path,
+    opts: &Options,
+    deadline: Option<Instant>,
+    cancel: &AtomicBool,
+    net: &Net<'_>,
+    progress: &mut dyn FnMut(&Progress),
+    exact_urls: bool,
+) -> Result<(), DownloadError> {
     let mut before: u64 = files.iter().filter(|f| !todo.contains(f)).filter_map(|f| f.size).sum();
-    for f in todo {
+    for &f in todo {
         let mut errors = Vec::new();
         let mut ok = false;
         'mirrors: for m in mirrors {
@@ -196,7 +234,7 @@ fn download_source(
                         mirror,
                     })
                 };
-                match fetch_file(f, &url, dir, opts, deadline, cancel, &mut report) {
+                match fetch_file(f, &url, dir, opts, deadline, net, &mut report) {
                     Ok(()) => {
                         ok = true;
                         break 'mirrors;
@@ -332,7 +370,7 @@ fn fetch_file(
     dir: &Path,
     opts: &Options,
     deadline: Option<Instant>,
-    cancel: &AtomicBool,
+    net: &Net<'_>,
     report: &mut dyn FnMut(u64, u64),
 ) -> Result<(), Fail> {
     let part = part_path(dir, f.name);
@@ -351,9 +389,8 @@ fn fetch_file(
     let local = local_path(url);
     let fetched = local.is_some() || f.size != Some(have) || have == 0;
     if let Some(src) = local {
-        copy_local(&src, &part, limit, f.size, cancel, report)?;
+        copy_local(&src, &part, limit, f.size, &net.cancel, report)?;
     } else if fetched {
-        let limits = Limits { connect: opts.connect_timeout, stall: opts.stall_timeout, cancel };
         let mut url = Url::parse(url).map_err(|e| Fail::NextMirror(e.to_string()))?;
         let origin = (url.host.clone(), url.port);
         let mut redirects = 0;
@@ -363,15 +400,15 @@ fn fetch_file(
             if f.sha256.is_none() && !url.tls && !is_loopback(&url.host) {
                 return Err(Fail::NextMirror("a file without a pinned SHA-256 is downloaded over https only".into()));
             }
-            let mut headers = vec![];
+            let mut req = net.client.get(&url.to_string()).identity_encoding().cancel(net.cancel.clone());
             if have > 0 {
-                headers.push(("Range", format!("bytes={have}-")));
+                req = req.header("Range", &format!("bytes={have}-"));
             }
             // a token for the configured host only (never sent on to a redirect's host)
             if let Some(t) = bearer(opts.token_env.and_then(lcc_brand::env).as_deref(), &url, (&origin.0, origin.1)) {
-                headers.push(("Authorization", format!("Bearer {t}")));
+                req = req.bearer(t);
             }
-            let r = http::get(&url, &headers, &limits).map_err(http_fail)?;
+            let r = req.send().map_err(http_fail)?;
             match r.status {
                 301 | 302 | 303 | 307 | 308 => {
                     redirects += 1;
@@ -422,7 +459,7 @@ fn fetch_file(
         report(have, announced);
         let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = match resp.read(&mut buf, &limits) {
+            let n = match resp.read(&mut buf).map_err(NetError::from) {
                 Ok(n) => n,
                 Err(e) => {
                     let _ = file.flush();
@@ -547,11 +584,13 @@ fn copy_local(src: &Path, part: &Path, limit: u64, size: Option<u64>, cancel: &A
     out.sync_all().map_err(disk)
 }
 
-fn http_fail(e: HttpError) -> Fail {
+/// A failed request or read: a dropped or stalled connection resumes on the same mirror; anything
+/// about the mirror itself (its address, certificate, answer) moves on to the next.
+fn http_fail(e: NetError) -> Fail {
     match e {
-        HttpError::Cancelled => Fail::Cancelled,
-        HttpError::Stalled | HttpError::Io(_) | HttpError::Protocol(_) => Fail::Retry(e.to_string()),
-        HttpError::BadUrl(_) | HttpError::Connect(_) | HttpError::Tls(_) | HttpError::TlsAlert(_) => Fail::NextMirror(e.to_string()),
+        NetError::Cancelled => Fail::Cancelled,
+        NetError::Stalled | NetError::Io(_) | NetError::Protocol(_) => Fail::Retry(e.to_string()),
+        _ => Fail::NextMirror(e.to_string()),
     }
 }
 
