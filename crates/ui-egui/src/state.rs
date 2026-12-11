@@ -105,6 +105,63 @@ impl PersonSort {
     pub const ALL: [PersonSort; 5] = [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize];
 }
 
+/// How the People view's Confirmed category orders its person cards (`people.sort`, issue #1691): the people in the
+/// most photos first (the default, what it showed before), by name, or the people photographed most recently first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeopleSort {
+    #[default]
+    Count,
+    Name,
+    Recent,
+}
+
+impl PeopleSort {
+    /// What the control channel and the picker's widget ids use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "count",
+            PeopleSort::Name => "name",
+            PeopleSort::Recent => "recent",
+        }
+    }
+
+    /// The sort `id` names, if it names one.
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The picker's labels, in English (translated where they are shown).
+    pub const fn title(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "Most Photos",
+            PeopleSort::Name => "Name",
+            PeopleSort::Recent => "Most Recent",
+        }
+    }
+
+    /// Every sort, in the picker's order.
+    pub const ALL: [PeopleSort; 3] = [PeopleSort::Count, PeopleSort::Name, PeopleSort::Recent];
+
+    /// `sort`'s order for two person cards. Every way ends in the name (case aside), then the name as written, so the
+    /// order never depends on the order the library listed them in.
+    pub fn order(self, a: &lcc_catalog::Person, b: &lcc_catalog::Person) -> std::cmp::Ordering {
+        let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+        match self {
+            PeopleSort::Count => b.count.cmp(&a.count).then_with(by_name),
+            PeopleSort::Name => by_name().then_with(|| b.count.cmp(&a.count)),
+            // the newest photo first; someone with no dated photo has no place on the timeline and comes last
+            PeopleSort::Recent => match (&a.latest, &b.latest) {
+                (Some(x), Some(y)) => y.cmp(x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(by_name),
+        }
+    }
+}
+
 impl ViewMode {
     /// The two Library grids ([`Self::PhotoGrid`], [`Self::SquareGrid`]).
     pub fn is_grid(self) -> bool {
@@ -1720,6 +1777,9 @@ pub struct UiState {
     /// How the person's page orders their faces (issue #1691).
     #[serde(default)]
     pub person_sort: PersonSort,
+    /// How the People view orders its person cards (issue #1691).
+    #[serde(default)]
+    pub people_sort: PeopleSort,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid).
     #[serde(skip)]
@@ -1846,9 +1906,12 @@ pub struct UiState {
     /// The Set Role row under a People component, while open: (role, person).
     #[serde(skip)]
     pub role_draft: Option<(String, String)>,
-    /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
+    /// The People picker under Create New Mask, while open: (the people picked, none = everyone; parts).
     #[serde(skip)]
-    pub people_pick: Option<(u32, Vec<String>)>,
+    pub people_pick: Option<(Vec<u32>, Vec<String>)>,
+    /// The People picker's Create separate masks: a mask for each person and part picked instead of one for all.
+    #[serde(skip)]
+    pub people_separate: bool,
     /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
     #[serde(skip)]
     pub people_pick_photo: Option<lcc_catalog::PhotoId>,
@@ -2911,6 +2974,11 @@ pub enum Dialog {
         /// How many originals would be moved to the trash by "Delete from Disk".
         #[serde(default)]
         disk_files: usize,
+        /// The photos the dialog asks about. Its buttons act on these, not on whatever is
+        /// selected when they are clicked: a background import or an agent can change the
+        /// selection while the dialog is open (issue #1588, entry 4).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Confirm removing photos from the library for good: the selection in Recently Deleted
     /// (`photo.deletePermanently`), or `all` of it (`library.emptyRecentlyDeleted`).
@@ -3176,6 +3244,7 @@ impl Default for UiState {
             face_focus: None,
             person_page: None,
             person_sort: PersonSort::default(),
+            people_sort: PeopleSort::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,
@@ -3221,6 +3290,7 @@ impl Default for UiState {
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_separate: false,
             people_pick_photo: None,
             people_asked: None,
             concept_pick: false,

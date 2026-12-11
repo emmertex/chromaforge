@@ -36,4 +36,4 @@ Every AI model has a pure-Rust reference runner (used on web and Android). Deskt
 
 - **Licences:** ORT & WebGPU EP: MIT; Dawn: BSD 3-Clause; `dxcompiler.dll` (Windows): NCSA; crates (`ort`, `ort-sys`: MIT OR Apache-2.0; `libloading`: ISC) pass `deny.toml`. Listed in `NOTICE` with shipped licence files.
 - **Tests:** `crates/onnxrt/src/tests.rs` (synthetic `Mul`+`Relu`, hostile models, shapes, lookup, GPU; uses `lcc_testkit::skip!` if absent); `crates/denoise/src/ort.rs` (synthetic U-Net vs CPU).
-- **Next:** Move `lcc-faces`, CLIP text tower, SAM, and MediaPipe to `lcc-onnxrt` (CPU-checked); use ORT CPU provider where faster; aesthetic scoring (#488) with commercially licensable model.
+- **Next:** Move `lcc-faces`, CLIP text tower, SAM, and MediaPipe to `lcc-onnxrt` (CPU-checked); use ORT CPU provider where faster. (Aesthetic scoring, #488, reuses the CLIP embeddings with its own linear head: no second model.)

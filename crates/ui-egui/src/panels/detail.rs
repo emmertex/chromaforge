@@ -480,6 +480,72 @@ fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
         .fold(egui::Vec2::ZERO, |acc, d| acc + d)
 }
 
+/// Net vertical scroll of Shift+wheel events, as (notches of a notched mouse wheel, points of a
+/// trackpad). Some systems (macOS) turn Shift+wheel into a sideways scroll, so a sideways delta
+/// counts when there is no vertical one.
+fn shift_wheel(events: &[egui::Event]) -> (f32, f32) {
+    let (mut notches, mut points) = (0.0_f32, 0.0_f32);
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e
+            && *modifiers == egui::Modifiers::SHIFT
+            && delta.is_finite()
+        {
+            let d = if delta.y != 0.0 { delta.y } else { delta.x };
+            match unit {
+                egui::MouseWheelUnit::Point => points += d,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => notches += d,
+            }
+        }
+    }
+    (notches, points)
+}
+
+/// Feather change (on its 0–100 scale) per Shift+wheel notch, or per
+/// [`crate::theme::WHEEL_LINE_POINTS`] of Shift+trackpad scroll.
+const FEATHER_PER_NOTCH: f32 = 5.0;
+
+/// Shift+wheel over the photo softens or hardens the edge of what is in hand (#2064, as in
+/// Lightroom Classic): the Masking, Remove or Lens Blur brush's Feather, else the selected mask's
+/// radial gradient's Feather. Whether it took the scroll.
+fn shift_wheel_feather(app: &mut LccApp, ui: &egui::Ui, is_brush: bool) -> bool {
+    let (notches, points) = ui.input(|i| shift_wheel(&i.events));
+    if notches == 0.0 && points == 0.0 {
+        return false;
+    }
+    // (as the plain wheel resizes the brush: a trackpad's natural scroll up is a negative delta)
+    let invert = if app.ui.settings.invert_brush_resize { -1.0 } else { 1.0 };
+    let step = ((notches - points / crate::theme::WHEEL_LINE_POINTS) * invert * FEATHER_PER_NOTCH).clamp(-100.0, 100.0);
+    if !step.is_finite() || step == 0.0 {
+        return false;
+    }
+    if is_brush {
+        crate::menus::adjust_brush(app, 1.0, step);
+    } else if app.ui.right == RightPanel::Masking
+        && let Some((mask, comp, shape)) = selected_radial(app)
+    {
+        let MaskShape::Radial { center, rx, ry, angle, feather, invert } = shape else { return false };
+        let feather = (feather + f64::from(step)).clamp(0.0, 100.0);
+        let shape = MaskShape::Radial { center, rx, ry, angle, feather, invert };
+        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": shape}));
+    } else {
+        return false;
+    }
+    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The selected mask's radial gradient: its active component when that is one, else its first.
+fn selected_radial(app: &LccApp) -> Option<(u32, usize, MaskShape)> {
+    let mask = app.session.active_mask?;
+    let d = app.session.develop_of(app.session.active()?)?;
+    let m = d.masks.iter().find(|m| m.id == mask)?;
+    let is_radial = |c: &lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Radial { .. });
+    let comp =
+        app.ui.active_mask_component.filter(|ci| m.components.get(*ci).is_some_and(is_radial)).or_else(|| m.components.iter().position(is_radial))?;
+    Some((mask, comp, m.components.get(comp)?.shape.clone()))
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 /// Brush resize per wheel notch (or [`crate::theme::WHEEL_LINE_POINTS`] of trackpad scroll), as
 /// a log-scale step: about +25 % per notch.
@@ -524,6 +590,11 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
     let is_brush = app.ui.tool == "brush" || app.ui.right == RightPanel::Remove || super::lens_blur::is_brush(&app.ui.tool);
     let space_held = ui.input(|i| i.key_down(egui::Key::Space)) || app.space_hand.is_some();
     let cmd_or_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+
+    // Shift+wheel: the brush's or the selected radial gradient's Feather, not a sideways pan (#2064)
+    if !space_held && shift_wheel_feather(app, ui, is_brush) {
+        return false;
+    }
 
     // With the Masking or Remove brush active, a plain wheel notch or two-finger trackpad scroll
     // resizes the brush (like `[` / `]`) instead of zooming or panning (Preferences → Interface).
@@ -1965,7 +2036,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
         // while the name box is open and recognition is not set up, the box offers the next step
         let setup = if app.ui.name_edit.is_some() { super::faces::setup(app, ui.ctx()) } else { super::faces::Setup::Running };
-        match region_overlay(ui, &p, &map, &photo, d.orientation, hints.as_deref(), &people, &mut app.ui.name_edit, setup) {
+        // zoomed in, a drag on a box pans the photo as everywhere else; at Fit it moves the box
+        let movable = img_rect.width() <= canvas.width() + 1.0 && img_rect.height() <= canvas.height() + 1.0;
+        match region_overlay(ui, &p, &map, &photo, d.orientation, hints.as_deref(), &people, &mut app.ui.name_edit, setup, movable) {
             Some(RegionEdit::Focus(index)) => app.ui.face_focus = Some((id.0, index)),
             Some(RegionEdit::SetUp) => {
                 app.ui.name_edit = None;
@@ -1982,6 +2055,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
             }
             None => {}
+        }
+        if app.ui.module == crate::module::ModuleId::Library && !fullscreen && !browsing {
+            let below = if photo.preview_only.is_some() { 34.0 } else { 0.0 };
+            add_face_pill(app, ui, canvas, img_rect, below);
         }
     }
     if app.ui.settings.focus_point && !crop_tool {
@@ -2347,11 +2424,50 @@ fn draw_face_overlay(
     }
 }
 
+/// With face boxes shown in the Library's loupe, a pill at the top of the photo adds a face the scan missed (issue
+/// #1998): a click turns Photo ▸ People ▸ Draw Face Regions on, and while it is on the pill says how to draw and a
+/// click on it leaves the mode (widget `loupe:addFace`). Styled as the filter pill.
+fn add_face_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, over: Rect, below: f32) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let on = app.ui.draw_faces;
+    let text = if on { crate::i18n::tr("Drag around a face to add it · Esc when done") } else { crate::i18n::tr("Add face") };
+    let g = p.layout_no_wrap(text.to_string(), t.font(12.0), Color32::from_gray(225));
+    let lead = if on { 10.0 } else { 24.0 };
+    let tail = if on { 24.0 } else { 10.0 };
+    let size = vec2(g.size().x + lead + tail, FILTER_PILL_HEIGHT);
+    let over = if over.is_positive() { over.intersect(canvas) } else { canvas };
+    let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { FILTER_PILL_INSET + 6.0 };
+    let r = Rect::from_min_size(pos2(over.center().x - size.x / 2.0, canvas.top() + top + below), size);
+    let resp = ui.interact(r, egui::Id::new("loupe-add-face-pill"), Sense::click());
+    crate::widgets::announce(&resp, text);
+    register(ui.ctx(), "loupe:addFace", r);
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(if resp.hovered() { 225 } else { 185 }));
+    let ink = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(200) };
+    if on {
+        // a × to leave the mode, as the filter pill clears its filters
+        let (c, m) = (pos2(r.right() - 13.0, r.center().y), 3.0);
+        p.line_segment([c - vec2(m, m), c + vec2(m, m)], Stroke::new(1.3, ink));
+        p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], Stroke::new(1.3, ink));
+    } else {
+        let (c, m) = (pos2(r.left() + 13.0, r.center().y), 4.0);
+        p.line_segment([c - vec2(m, 0.0), c + vec2(m, 0.0)], Stroke::new(1.4, ink));
+        p.line_segment([c - vec2(0.0, m), c + vec2(0.0, m)], Stroke::new(1.4, ink));
+    }
+    p.galley(pos2(r.left() + lead, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    let tip = if on { crate::i18n::tr("Click to stop adding faces") } else { crate::i18n::tr("Draw a box around a face the scan missed") };
+    if resp.on_hover_text(tip).clicked()
+        && let Err(e) = app.run(crate::face_menu::DRAW_REGIONS, json!({"on": !on}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
 /// What the user did to a face box this frame.
 enum RegionEdit {
     /// The × was clicked.
     Remove(usize),
-    /// A handle drag ended: the region's new box (normalized, upright frame).
+    /// A handle or move drag ended: the region's new box (normalized, upright frame).
     Resize(usize, lcc_geom::Rect),
     /// A name was typed or picked for the face.
     Name(usize, String),
@@ -2388,6 +2504,7 @@ fn region_overlay(
     people: &[String],
     editing: &mut Option<crate::state::NameEdit>,
     setup: super::faces::Setup,
+    movable: bool,
 ) -> Option<RegionEdit> {
     let t = Tokens::get(p.ctx());
     let clip = p.clip_rect();
@@ -2405,6 +2522,32 @@ fn region_overlay(
         p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
         if dragging.is_some() || (live.is_none() && pointer.is_some_and(|h| rect.expand(8.0).contains(h))) {
+            // a drag inside the box moves it (under the handles and the ×, which are hit first)
+            let inner = rect.shrink(7.0);
+            if movable && inner.is_positive() {
+                let resp = ui.interact(inner, egui::Id::new(("region-move", index)), Sense::drag());
+                crate::widgets::announce(&resp, crate::i18n::tr("Drag to move this face box"));
+                register(ui.ctx(), format!("regionMove:{index}"), inner);
+                if resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if resp.dragged() {
+                    let shift = resp.drag_delta();
+                    let (a, b) = (map.norm(rect.min + shift), map.norm(rect.max + shift));
+                    if let Some(shown) = moved_within(lcc_geom::Rect { x0: a.x.min(b.x), y0: a.y.min(b.y), x1: a.x.max(b.x), y1: a.y.max(b.y) }) {
+                        ui.data_mut(|d| d.insert_temp(drag_key, (index, orient.inverse().map_norm_rect(shown))));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if resp.drag_stopped() {
+                    if let Some((i, new)) = ui.data(|d| d.get_temp::<(usize, lcc_geom::Rect)>(drag_key)) {
+                        edit = Some(RegionEdit::Resize(i, new));
+                    }
+                    ui.data_mut(|d| d.remove_temp::<(usize, lcc_geom::Rect)>(drag_key));
+                }
+            }
             for (h, (fx, fy, cursor)) in REGION_HANDLES.iter().enumerate() {
                 let c = pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height());
                 let resp = ui.interact(Rect::from_center_size(c, vec2(14.0, 14.0)), egui::Id::new(("region-handle", index, h)), Sense::drag());
@@ -2524,6 +2667,19 @@ fn region_overlay(
         }
     }
     edit.or(focus.map(RegionEdit::Focus))
+}
+
+/// A moved box (normalized), slid back inside the photo where the move took it past an edge; its size is kept.
+/// `None` for a box with no size or not a number.
+fn moved_within(r: lcc_geom::Rect) -> Option<lcc_geom::Rect> {
+    let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (w, h) = (w.min(1.0), h.min(1.0));
+    let x0 = r.x0.clamp(0.0, 1.0 - w);
+    let y0 = r.y0.clamp(0.0, 1.0 - h);
+    Some(lcc_geom::Rect { x0, y0, x1: x0 + w, y1: y0 + h })
 }
 
 /// The filter pill's inset from the canvas' top-left corner and its height (the same inset from
@@ -7449,6 +7605,19 @@ fn straighten_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response
 
 #[cfg(test)]
 mod tests {
+    /// A face box moved past an edge slides back inside the photo with its size kept; a box with no size or
+    /// not a number is no box (issue #1998).
+    #[test]
+    fn a_moved_face_box_stays_inside_the_photo() {
+        use super::moved_within;
+        let r = moved_within(lcc_geom::Rect { x0: 0.9, y0: -0.2, x1: 1.2, y1: 0.1 }).unwrap();
+        assert!((r.x0 - 0.7).abs() < 1e-9 && r.x1 <= 1.0 && r.y0 == 0.0 && (r.y1 - 0.3).abs() < 1e-9, "{r:?}");
+        assert!(moved_within(lcc_geom::Rect { x0: 0.5, y0: 0.5, x1: f64::NAN, y1: 0.6 }).is_none());
+        assert!(moved_within(lcc_geom::Rect { x0: 0.5, y0: 0.5, x1: 0.5, y1: 0.6 }).is_none());
+        let huge = moved_within(lcc_geom::Rect { x0: -1.0, y0: -1.0, x1: 2.0, y1: 2.0 }).unwrap();
+        assert!(huge.x0 == 0.0 && huge.x1 == 1.0 && huge.y0 == 0.0 && huge.y1 == 1.0, "{huge:?}");
+    }
+
     /// A mask on the photo (`Mask::on_photo`) is placed through the frame's warp: a point taken
     /// from the screen lands back where it was, and on the photo it is not the corrected-frame
     /// point (the warp moves it).
@@ -7853,6 +8022,19 @@ mod wheel_zoom_tests {
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Line, 1.0, m)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, 40.0, egui::Modifiers::CTRL)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, f32::NAN, m)]), egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn shift_wheel_reads_shifted_events_only_and_skips_hostile_deltas() {
+        let s = egui::Modifiers::SHIFT;
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, s), wheel(egui::MouseWheelUnit::Point, -30.0, s)]), (1.0, -30.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::NONE)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::SHIFT | egui::Modifiers::CTRL)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, f32::NAN, s), wheel(egui::MouseWheelUnit::Point, f32::INFINITY, s)]), (0.0, 0.0));
+        // macOS: Shift turns the wheel sideways
+        let sideways =
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(2.0, 0.0), phase: egui::TouchPhase::Move, modifiers: s };
+        assert_eq!(shift_wheel(&[sideways]), (2.0, 0.0));
     }
 }
 

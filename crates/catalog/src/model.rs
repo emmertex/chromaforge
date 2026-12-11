@@ -574,6 +574,10 @@ pub struct Analysis {
     /// Combined 0..1 cull score from classical measures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cull_score: Option<f32>,
+    /// AI aesthetic score 1..10 (issue #488; catalog format 27): the photo's CLIP embedding through a linear head
+    /// (zero-shot from caption pairs, or fitted to the user's ratings). Absent until the photo is indexed and scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_aesthetic: Option<f32>,
     /// Suggested star rating 1..=5 from the cull score (bulk culling's starting point; the engine
     /// never applies it over a rating the user set). Absent until a run suggested one.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -2000,7 +2000,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(what);
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
                 }
-                Dialog::ConfirmDelete { count, disk_files } => {
+                Dialog::ConfirmDelete { count, disk_files, .. } => {
                     let what = if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
                     if *disk_files > 0 && app.session.trash.is_some() {
                         ui.label(if *count == 1 {
@@ -2331,13 +2331,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::LightroomResult { .. } => "Close",
                     _ => "Cancel",
                 };
-                if let Dialog::ConfirmDelete { disk_files, .. } = &dlg
+                if let Dialog::ConfirmDelete { disk_files, ids, .. } = &dlg
                     && *disk_files > 0
                     && app.session.trash.is_some()
                 {
                     // (on the left of the row: Cancel and the confirm sit on the right)
                     if crate::button::Button::new("Delete from Disk").widget("button:dialogDeleteFromDisk").show(ui).clicked() {
-                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true})) {
+                        // the photos the dialog asked about, not the selection now (issue #1588)
+                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
                             app.toast_error(ui.ctx(), e);
                         }
                         close = true;
@@ -3705,6 +3706,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::ConfirmDeleteSources { id, .. } => crate::merge::delete_sources(app, *id),
         Dialog::Enhance { opts } => crate::enhance_ui::confirm(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        // the photos the dialog asked about, not the selection now (issue #1588); a dialog restored
+        // from an older state file has none and falls back to the selection
+        Dialog::ConfirmDelete { ids, .. } if !ids.is_empty() => app.run("photo.delete", json!({"ids": ids})),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::ConfirmPurge { all: true, .. } => app.run("library.emptyRecentlyDeleted", json!({})),
         Dialog::ConfirmPurge { .. } => app.run("photo.deletePermanently", json!({})),

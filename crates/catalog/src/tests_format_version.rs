@@ -246,8 +246,9 @@ fn op_variants_are_versioned() {
     /// `MergeSources.registration`; v23: `FolderRecord.photo_order` (a folder's Custom Order); v24:
     /// `Photo.companion_jpeg` (the raw's companion JPEG, issue #1692); v25: `Meta.source_colour` (the source file's bits
     /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996); v27:
+    /// `Analysis.ai_aesthetic` (the AI aesthetic score, issue #488); v28:
     /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000).
-    const NEWEST_FIELDS: u32 = 27;
+    const NEWEST_FIELDS: u32 = 28;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
     let _vignetting = since(&Op::AddVignettingMap {
@@ -326,6 +327,17 @@ fn v14_analysis_json_gains_optional_score_fields() {
     let a: crate::Analysis = serde_json::from_str(r#"{"sharpness":50.0,"clipped":0.01,"group":null,"best":false}"#).unwrap();
     assert!(a.eyes_open.is_none() && a.aesthetic.is_none() && a.cull_score.is_none());
     assert_eq!(a.sharpness, 50.0);
+}
+
+/// A format-26 `Analysis` without the AI aesthetic score still loads, and a scored one round-trips (format 27).
+#[test]
+fn v26_analysis_json_gains_the_ai_aesthetic_score() {
+    let a: crate::Analysis = serde_json::from_str(r#"{"sharpness":50.0,"clipped":0.01,"aesthetic":6.0}"#).unwrap();
+    assert!(a.ai_aesthetic.is_none());
+    assert!(!serde_json::to_string(&a).unwrap().contains("ai_aesthetic"), "an unscored photo writes no score");
+    let scored = crate::Analysis { ai_aesthetic: Some(7.25), ..a };
+    let back: crate::Analysis = serde_json::from_str(&serde_json::to_string(&scored).unwrap()).unwrap();
+    assert_eq!(back.ai_aesthetic, Some(7.25));
 }
 
 /// Upstream #3962: `catalog.snap` at stamp `version` holding `base`, with `extra` spliced in as

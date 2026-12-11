@@ -38,7 +38,7 @@ pub struct FolderRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub photo_order: Vec<PhotoId>,
     /// The folder's path as spelled on disk, when Folders lists it while no photo is in it: a
-    /// folder made with `folder.create` (issue #2000, format v27). `None` for a folder the library
+    /// folder made with `folder.create` (issue #2000, format v28). `None` for a folder the library
     /// knows only by its photos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,

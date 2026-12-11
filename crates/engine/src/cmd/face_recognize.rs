@@ -1238,6 +1238,8 @@ mod imp {
                     s.faces.index.insert_with_view(d.id.0, &rect, v, &view);
                     embedded += 1;
                 }
+                // left out of matching on purpose (the face model could not line the face up): not a failure
+                None if d.unaligned.contains(&rect) => s.faces.index.skip(d.id.0, &rect),
                 _ => {
                     s.faces.index.skip(d.id.0, &rect);
                     failed += 1;
@@ -1253,7 +1255,7 @@ mod imp {
         let (mut embedded, mut failed) = (0usize, 0usize);
         for d in finished {
             let id = d.id;
-            let photo_failed = (d.detect_wanted && d.found.is_none()) || d.results.iter().any(|(_, e, _)| e.is_none());
+            let photo_failed = (d.detect_wanted && d.found.is_none()) || d.results.iter().any(|(r, e, _)| e.is_none() && !d.unaligned.contains(r));
             let follow_detection = d.detect_wanted && d.found.is_some();
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
@@ -3395,6 +3397,7 @@ mod imp {
                 redetect: false,
                 replace_detections: false,
                 found,
+                unaligned: Vec::new(),
             }
         }
 
@@ -3524,6 +3527,98 @@ mod imp {
             assert!(done.found.is_none(), "nothing was searched for");
             assert_eq!(done.results[0].2, scan.2, "cut by the detector's landmarks, as the background scan does");
             assert_eq!(done.results[0].1, scan.1, "and so the same face");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// A region no detection overlaps by [`crate::faces_worker::MATCH_IOU`] (a loose sidecar or hand-drawn box) is
+        /// aligned by the landmarks FaceMesh places inside it, so it is the same face as the detector's, not one cut by
+        /// its box (issue #1616). Same models and photo as the test above; skipped without them.
+        #[cfg(feature = "sam")]
+        #[test]
+        fn a_loose_region_is_aligned_by_the_landmarks_inside_it() {
+            let (Some(_), Some(photo)) = (std::env::var_os("LC_AI_MODELS_TEST_DIR"), std::env::var_os("LC_RETOUCH_TEST_PHOTO")) else {
+                lcc_testkit::skip!(Model, "set LC_AI_MODELS_TEST_DIR and LC_RETOUCH_TEST_PHOTO");
+                return;
+            };
+            let d = temp("loose");
+            let mut s = Session::new().with_fs();
+            s.face_models_dir = Some(d.join("models"));
+            let model = d.join("tiny64.onnx");
+            std::fs::write(&model, lcc_faces::synthetic::tiny_embedder_model(64)).unwrap();
+            let p = json!({"path": model.to_string_lossy(), "acknowledged": true, "enable": true});
+            s.execute("faces.models.install", &p).unwrap();
+            if !install_face_model(&mut s) {
+                lcc_testkit::skip!(Model, "the face model in LC_AI_MODELS_TEST_DIR could not be loaded");
+                return;
+            }
+            let r = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+            let id = PhotoId(r["imported"][0].as_u64().unwrap());
+            let r = s.execute("faces.detect", &json!({"ids": [id.0], "wait": true, "apply": false})).unwrap();
+            let faces = r["photos"][0]["faces"].as_array().cloned().unwrap_or_default();
+            assert!(!faces.is_empty(), "the detector finds the face: {r}");
+            let f = &faces[0]["rect"];
+            let (x0, y0, x1, y1) = (f["x0"].as_f64().unwrap(), f["y0"].as_f64().unwrap(), f["x1"].as_f64().unwrap(), f["y1"].as_f64().unwrap());
+            // the detector's box grown about its centre (and kept inside the photo)
+            let grown = |k: f64| {
+                let (cx, cy, hw, hh) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0 * k, (y1 - y0) / 2.0 * k);
+                Rect { x0: (cx - hw).max(0.0), y0: (cy - hh).max(0.0), x1: (cx + hw).min(1.0), y1: (cy + hh).min(1.0) }
+            };
+            let embedder = current(&mut s, "faces.index").unwrap();
+            let embed = |s: &mut Session, rect: Rect, detector: bool| {
+                set_regions(s, id, vec![Region { rect, ..region(0.0, None) }]);
+                let mut job = prepare(s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the face needs embedding");
+                assert!(job.detector.is_some(), "the detector is there to align the face");
+                if !detector {
+                    job.detector = None;
+                }
+                process(job, &embedder).results.remove(0).1.expect("the face is embedded")
+            };
+            // a snug region borrows the detection's landmarks; a loose one (overlap under the bar) finds its own
+            let snug = embed(&mut s, grown(1.1), true);
+            let loose = grown(1.9);
+            let det_rect = Rect { x0, y0, x1, y1 };
+            let iou = {
+                let (iw, ih) = ((loose.x1.min(x1) - loose.x0.max(x0)).max(0.0), (loose.y1.min(y1) - loose.y0.max(y0)).max(0.0));
+                let inter = iw * ih;
+                inter / ((loose.x1 - loose.x0) * (loose.y1 - loose.y0) + (x1 - x0) * (y1 - y0) - inter)
+            };
+            assert!(iou < f64::from(crate::faces_worker::MATCH_IOU), "the loose region does not match the detection: {iou} {det_rect:?}");
+            let aligned = embed(&mut s, loose, true);
+            let boxed = embed(&mut s, loose, false);
+            let cos = |a: &[f32], b: &[f32]| lcc_faces::matching::cosine(a, b).unwrap();
+            assert!(cos(&aligned, &snug) > 0.98, "aligned inside the loose box: the detector's face ({})", cos(&aligned, &snug));
+            assert!(
+                cos(&boxed, &snug) < cos(&aligned, &snug),
+                "cut by the box, it is further from it ({} / {})",
+                cos(&boxed, &snug),
+                cos(&aligned, &snug)
+            );
+            // a box with no face in it (the photo's top-left corner, well away from the face): left out, not cut by its box
+            let empty = Rect { x0: 0.0, y0: 0.0, x1: 0.12, y1: 0.12 };
+            if empty.x1 < x0 || empty.y1 < y0 {
+                set_regions(&mut s, id, vec![Region { rect: empty, ..region(0.0, None) }]);
+                let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the box needs embedding");
+                let done = process(job, &embedder);
+                assert!(done.results[0].1.is_none() && done.unaligned == vec![empty], "left out of matching");
+                let mut job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the box needs embedding");
+                job.detector = None;
+                let done = process(job, &embedder);
+                assert!(done.results[0].1.is_some() && done.unaligned.is_empty(), "without the face model it is cut by its box");
+            }
+            // hostile boxes: no landmarks, never a panic
+            set_regions(&mut s, id, vec![Region { rect: grown(1.3), ..region(0.0, None) }]);
+            let finder = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).and_then(|j| j.detector);
+            {
+                let finder = finder.expect("the detector is attached");
+                let rgb = vec![128u8; 64 * 64 * 3];
+                for rect in
+                    [[f32::NAN, 0.0, 1.0, 1.0], [0.6, 0.6, 0.4, 0.4], [0.0, 0.0, 0.0, 0.0], [-5.0, -5.0, 9.0, 9.0], [0.0, 0.0, f32::INFINITY, 1.0]]
+                {
+                    assert!(finder.landmarks_in_box(&rgb, 64, 64, rect).is_none(), "{rect:?}");
+                }
+                assert!(finder.landmarks_in_box(&rgb, 0, 0, [0.0, 0.0, 1.0, 1.0]).is_none());
+                assert!(finder.landmarks_in_box(&rgb[..10], 64, 64, [0.0, 0.0, 1.0, 1.0]).is_none());
+            }
             let _ = std::fs::remove_dir_all(&d);
         }
 
