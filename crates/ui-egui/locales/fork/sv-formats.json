@@ -108,6 +108,8 @@
   "Exports, previews and thumbnails also use {card}.": "Exporter, förhandsvisningar och miniatyrer använder även {card}.",
   "Eye focus: {}": "Ögonskärpa: {}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Öppna ögon kunde inte bedömas för vissa foton ({photos}): ansiktsmodellen misslyckades.",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "Ansiktssökning klar: {scanned} foton genomsökta, {skipped} överhoppade eftersom de redan sökts igenom, {unlikely} utan troliga ansikten.",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "Ansiktssökning startad: {photos} foton att söka igenom, {skipped} överhoppade eftersom de redan sökts igenom.",
   "Faces {first}–{last} of {total}": "Ansikten {first}–{last} av {total}",
   "Faces: {spec}": "Ansikten: {spec}",
   "Fill Edges failed: {e}": "Kantfyllning misslyckades: {e}",

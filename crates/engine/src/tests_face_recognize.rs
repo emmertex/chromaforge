@@ -1466,6 +1466,41 @@ fn selected_face_recognition_invalidates_only_its_suggestion() {
 }
 
 #[test]
+fn a_maintenance_pass_counts_the_photos_it_leaves_out() {
+    // issue #2030: a large pass says how many photos it scanned and how many needed nothing
+    let d = temp("maintenance-skipped");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let done = region(0.1, None);
+    let todo = region(0.5, None);
+    set_regions(&mut s, a, vec![done.clone()]);
+    set_regions(&mut s, b, vec![todo]);
+    s.faces.index.insert(a.0, &done.rect, unit64(&[(0, 1.0)]));
+    let ids = json!([a.0, b.0]);
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "ids": ids})).unwrap();
+    assert_eq!(r["total"], 1, "only the photo with a face still to embed is queued: {r}");
+    assert_eq!(r["skipped"], 1, "the photo whose face is embedded already is skipped: {r}");
+    assert_eq!(r["unlikely"], 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn skipping_unlikely_photos_is_only_for_a_search() {
+    let d = temp("maintenance-skip-unlikely");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    for mode in ["recognize", "rebuild"] {
+        let e = s.execute("faces.maintain", &json!({"mode": mode, "skipUnlikely": true})).unwrap_err().to_string();
+        assert!(e.contains("skipUnlikely"), "{mode}: {e}");
+    }
+    assert!(s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": "yes"})).is_err());
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": false})).unwrap();
+    assert!(r["skipped"].is_u64(), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn unnamed_listing_can_request_more_than_the_default_page() {
     let mut s = Session::with_demo();
     let (id, _) = two_photos(&s);

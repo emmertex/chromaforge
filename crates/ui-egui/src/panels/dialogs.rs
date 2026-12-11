@@ -894,6 +894,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     max_per_person,
                     rebuild_embeddings,
                     recognize_after,
+                    skip_unlikely,
                 } => {
                     ui.label(egui::RichText::new(crate::i18n::tr("Named, ignored, and manually drawn face regions are preserved by scans.")).color(t.text_label));
                     ui.add_space(4.0);
@@ -1090,6 +1091,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     .fixed_decimals(2),
                             );
                             crate::widgets::register(ui.ctx(), "field:faceMaintenanceMinScore", r.rect);
+                        }
+                        if matches!(mode.as_str(), "detect" | "new") {
+                            ui.add_space(4.0);
+                            let r = crate::dialog_frame::checkbox(ui, skip_unlikely, crate::i18n::tr("Skip photos unlikely to have faces"));
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceSkipUnlikely", r.rect);
+                            if *skip_unlikely {
+                                crate::dialog_frame::note(
+                                    ui,
+                                    egui::RichText::new(crate::i18n::tr(
+                                        "Each photo is looked at whole first; where that finds no face, the slower search for small faces is left out. Rescan and Merge searches them in full.",
+                                    ))
+                                    .color(t.text_dim),
+                                );
+                            }
                         }
                         if mode == "rescan" {
                             ui.add_space(4.0);
@@ -2602,6 +2617,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 {
                     let total = r.field("total").as_u64().unwrap_or(0);
                     app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+                } else if r.field("state").as_str() == Some("complete") {
+                    // nothing in scope needed work: say so now, the background pump has no run to report
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(ctx, crate::panels::faces::scan_summary(&r));
+                } else if r.field("state").as_str() == Some("scanning") {
+                    let (total, skipped) = (r.field("total").as_u64().unwrap_or(0), r.field("skipped").as_u64().unwrap_or(0));
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.",
+                            photos = total,
+                            skipped = skipped
+                        ),
+                    );
                 }
                 close = true;
             }
@@ -3488,6 +3517,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             max_per_person,
             rebuild_embeddings,
             recognize_after,
+            skip_unlikely,
         } => {
             if mode == "reset" {
                 let result = app.run("faces.reset", json!({"confirmed": confirm_reset}))?;
@@ -3549,6 +3579,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             if mode == "rescan" {
                 *params.field_mut("behavior") = json!(behavior);
+            }
+            if matches!(mode.as_str(), "detect" | "new") && *skip_unlikely {
+                *params.field_mut("skipUnlikely") = json!(true);
             }
             let result = app.run("faces.maintain", params)?;
             app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);

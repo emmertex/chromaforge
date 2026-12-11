@@ -730,6 +730,10 @@ pub(crate) struct FaceScanStatus {
     pub task_id: Option<u64>,
     pub trained_faces: Option<usize>,
     pub people_updated: Option<usize>,
+    /// Photos in the scope that needed nothing (already searched, nothing left to embed): never queued.
+    pub skipped: u64,
+    /// Photos the quick check found no face in, so the detailed search was left out (`skipUnlikely`).
+    pub unlikely: u64,
 }
 
 impl FaceScanStatus {
@@ -744,6 +748,9 @@ impl FaceScanStatus {
             "failed": self.failed,
             "cancelled": self.cancelled,
             "taskId": self.task_id,
+            "skipped": self.skipped,
+            "unlikely": self.unlikely,
+            "scanned": self.done.min(self.total).saturating_sub(self.unlikely),
         });
         if let (Some(trained), Some(people)) = (self.trained_faces, self.people_updated)
             && let Some(map) = out.as_object_mut()
@@ -775,6 +782,12 @@ pub(crate) struct FaceScanRun {
     pub failed: u64,
     pub cancelled: bool,
     pub task: crate::activity::TaskGuard,
+    /// Photos in the scope left out because they needed nothing (already searched, nothing left to embed).
+    pub skipped: u64,
+    /// Search only where a quick look at the whole photo finds a face: no detailed search for small faces otherwise.
+    pub skip_unlikely: bool,
+    /// Photos the quick look found no face in.
+    pub unlikely: u64,
 }
 
 impl FaceScanRun {
@@ -790,6 +803,8 @@ impl FaceScanRun {
             task_id: Some(self.task.id()),
             trained_faces: None,
             people_updated: None,
+            skipped: self.skipped,
+            unlikely: self.unlikely,
         }
     }
 }

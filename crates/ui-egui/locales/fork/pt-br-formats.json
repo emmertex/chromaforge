@@ -103,6 +103,8 @@
   "Exports, previews and thumbnails also use {card}.": "Exportações, prévias e miniaturas também usam {card}.",
   "Eye focus: {}": "Foco dos olhos: {}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Não foi possível avaliar olhos abertos em algumas fotos ({photos}): o modelo de rostos falhou.",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "Busca de rostos concluída: {scanned} fotos analisadas, {skipped} puladas por já terem sido analisadas, {unlikely} sem rostos prováveis.",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "Busca de rostos iniciada: {photos} fotos a analisar, {skipped} puladas por já terem sido analisadas.",
   "Faces {first}–{last} of {total}": "Rostos {first}–{last} de {total}",
   "Faces: {spec}": "Rostos: {spec}",
   "Fill Edges failed: {e}": "Falha ao preencher bordas: {e}",

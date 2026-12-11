@@ -101,6 +101,8 @@
   "Exports, previews and thumbnails also use {card}.": "Les exports, aperçus et vignettes utilisent aussi {card}.",
   "Eye focus: {}": "Netteté des yeux : {}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "« Yeux ouverts » n'a pas pu être évalué pour certaines photos ({photos}) : le modèle de visages a échoué.",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "Analyse des visages terminée : {scanned} photos analysées, {skipped} ignorées car déjà analysées, {unlikely} sans visage probable.",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "Analyse des visages lancée : {photos} photos à analyser, {skipped} ignorées car déjà analysées.",
   "Faces {first}–{last} of {total}": "Visages {first}–{last} sur {total}",
   "Faces: {spec}": "Visages : {spec}",
   "Fill Edges failed: {e}": "Échec du remplissage des bords : {e}",

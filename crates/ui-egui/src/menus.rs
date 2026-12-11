@@ -2861,6 +2861,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 max_per_person,
                 rebuild_embeddings,
                 recognize_after,
+                skip_unlikely,
                 ..
             } = &mut dialog
             {
@@ -2909,6 +2910,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
                 if let Some(value) = p.get("recognizeAfter").and_then(Value::as_bool) {
                     *recognize_after = value;
+                }
+                if let Some(value) = p.get("skipUnlikely").and_then(Value::as_bool) {
+                    *skip_unlikely = value;
                 }
                 if let Some(value) = p.get("folder").and_then(Value::as_str) {
                     *folders = value.to_string();

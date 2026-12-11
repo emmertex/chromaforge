@@ -2363,6 +2363,7 @@ impl Dialog {
             max_per_person: 0,
             rebuild_embeddings: false,
             recognize_after: true,
+            skip_unlikely: false,
         }
     }
 }
@@ -2694,6 +2695,9 @@ pub enum Dialog {
         /// Run a suggestion recognition pass immediately after prototype training completes.
         #[serde(default = "default_true")]
         recognize_after: bool,
+        /// Leave out the detailed search where a quick look at the whole photo finds no face (issue #2030).
+        #[serde(default)]
+        skip_unlikely: bool,
     },
     /// Library ▸ Image Quality Scanner… (issue #1313): score photos for technical
     /// quality (blur, noise, exposure, JPEG blockiness) in the background and flag them Pick /

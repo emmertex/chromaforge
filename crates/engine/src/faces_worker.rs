@@ -169,6 +169,9 @@ pub(crate) struct Prepared {
     pub replace_detections: bool,
     /// Minimum detector confidence for new face regions.
     pub min_score: f32,
+    /// A photo searched for faces (not re-detected) is first looked at whole; when that finds no face, the detailed
+    /// search in tiles (for the small faces of group photos, most of the cost) is left out.
+    pub quick: bool,
     /// The face model, when the user has installed it: faces are aligned by its landmarks, and it finds the faces of
     /// photos that have none. Without it a scan only embeds the faces the photos already have, cut by their boxes.
     pub detector: Option<Arc<Finder>>,
@@ -190,6 +193,8 @@ pub(crate) struct Done {
     pub replace_detections: bool,
     /// What the detector found (their embeddings are in `results`); `None` when the photo could not be searched.
     pub found: Option<Vec<Rect>>,
+    /// The quick look ([`Prepared::quick`]) found no face, so the detailed search was left out.
+    pub unlikely: bool,
     /// Regions left out of matching on purpose: the face model is installed but could not line their face up, and a
     /// face cut by its box matches strangers far too often (issue #1616). Their `results` entry has no embedding;
     /// they are not failures.
@@ -215,7 +220,9 @@ fn face_rect(f: &Face) -> Option<Rect> {
 
 /// Do the work for one photo. Never panics: whatever goes wrong, its faces come back as `None`.
 pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
-    let Prepared { tag, epoch, id, content, job, preview, todo, detect, redetect, replace_detections, min_score, detector } = p;
+    let Prepared { tag, epoch, id, content, job, preview, todo, detect, redetect, replace_detections, min_score, quick, detector } = p;
+    // only a plain search of a photo with no boxes to align: a rescan must not lose faces to the quick look
+    let quick = quick && detect && !redetect && todo.is_empty();
     let fallback = |todo: Vec<Rect>| todo.into_iter().map(|r| (r, None, r)).collect::<Vec<_>>();
     let rects = todo.clone();
     let run = catch_unwind(AssertUnwindSafe(|| {
@@ -224,13 +231,23 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
             Some(img) => img,
             None => match job.run().rendered {
                 Ok(rendered) => rendered.image,
-                Err(_) => return (fallback(todo), None, Vec::new()),
+                Err(_) => return (fallback(todo), None, false, Vec::new()),
             },
         };
         let (w, h) = (image.width, image.height);
         let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
         // the detector's landmarks, where it finds the same face: faces are aligned by them, not cut by a box
-        let detected = detector.as_deref().and_then(|d| d.detect(&rgb, w, h, true).ok());
+        let mut unlikely = false;
+        let detected = detector.as_deref().and_then(|d| {
+            if quick {
+                let whole = d.detect(&rgb, w, h, false).ok()?;
+                if whole.is_empty() {
+                    unlikely = true;
+                    return Some(whole);
+                }
+            }
+            d.detect(&rgb, w, h, true).ok()
+        });
         let found = detected.clone().unwrap_or_default();
         let img = Rgb { data: &rgb, width: w, height: h };
         let (iw, ih) = embedder.input_size();
@@ -293,10 +310,10 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
             if tag.ends_with(crate::faces_index::MIRROR_TAG) { embedder.embed_faces(&crops) } else { embedder.embed_batch(&crops) }.into_iter();
         let results: Vec<(Rect, Option<Vec<f32>>, Rect)> =
             faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().and_then(Result::ok)), view)).collect();
-        (results, new_faces, unaligned)
+        (results, new_faces, unlikely, unaligned)
     }));
-    let (results, found, unaligned) = run.unwrap_or_else(|_| (fallback(rects), None, Vec::new()));
-    Done { tag, epoch, id, content, results, detect_wanted: detect, redetect, replace_detections, found, unaligned }
+    let (results, found, unlikely, unaligned) = run.unwrap_or_else(|_| (fallback(rects), None, false, Vec::new()));
+    Done { tag, epoch, id, content, results, detect_wanted: detect, redetect, replace_detections, found, unlikely, unaligned }
 }
 
 type Job = (Arc<Embedder>, Prepared);

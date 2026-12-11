@@ -106,6 +106,8 @@
   "Exports, previews and thumbnails also use {card}.": "Viennit, esikatselut ja pikkukuvat käyttävät myös: {card}.",
   "Eye focus: {}": "Silmien tarkennus: {}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Avoimia silmiä ei voitu arvioida joissakin kuvissa ({photos}): kasvomalli epäonnistui.",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "Kasvohaku valmis: {scanned} kuvaa haettu, {skipped} ohitettu jo haettuina, {unlikely} ilman todennäköisiä kasvoja.",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "Kasvohaku aloitettu: {photos} kuvaa haettavana, {skipped} ohitettu jo haettuina.",
   "Faces {first}–{last} of {total}": "Kasvot {first}–{last} / {total}",
   "Faces: {spec}": "Kasvot: {spec}",
   "Fill Edges failed: {e}": "Reunojen täyttö epäonnistui: {e}",

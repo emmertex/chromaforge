@@ -103,6 +103,8 @@
   "Exports, previews and thumbnails also use {card}.": "导出、预览和缩略图也使用 {card}。",
   "Eye focus: {}": "眼睛对焦：{}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "有些照片（{photos} 张）无法评估睁眼情况：人脸模型运行失败。",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "人脸扫描已完成：已扫描 {scanned} 张照片，已扫描而跳过 {skipped} 张，{unlikely} 张不太可能有人脸。",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "人脸扫描已开始：待扫描 {photos} 张照片，已扫描而跳过 {skipped} 张。",
   "Faces {first}–{last} of {total}": "人脸 {first}–{last}，共 {total} 个",
   "Faces: {spec}": "人脸：{spec}",
   "Fill Edges failed: {e}": "填充边缘失败：{e}",
