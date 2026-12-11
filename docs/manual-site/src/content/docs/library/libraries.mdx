@@ -10,9 +10,14 @@ import { Aside } from '@astrojs/starlight/components';
 ---
 
 import Shot from '../../../components/Shot.astro';
+import NeedsImage from '../../../components/NeedsImage.astro';
 
 - A **library** is a folder holding the catalog; one library is open at a time, and a second program is refused with who has it.
-- **File ▸ New Catalog…** (name, then location), **Open Catalog…**, **Open Recent** (last eight; missing ones greyed). The actions on the open catalog (export, back up, test, optimize, rename) are under **File ▸ Catalog**.
+- **File ▸ New Catalog…** (name, then location), **Open Catalog…**, **Open Recent** (last eight; missing ones greyed). The actions on the open catalog (export, back up, test, optimize, rename, show) are under **File ▸ Catalog**.
+- **File ▸ Catalog ▸ Show Catalog in Finder** (**Show Catalog in Explorer** on Windows, **Show Catalog in File Manager** on Linux) opens the library's folder in the file manager with the catalog file selected. It is greyed out for a library kept only in memory, and in the web version.
+
+<NeedsImage what="File ▸ Catalog submenu open, Show Catalog in Finder at its foot" />
+
 - **Settings ▸ General ▸ At launch**: reopen the last library or ask which. **Choose Library…** shows the chooser.
 - **Back Up Library…** and **Restore Library from Backup…**. **Test Library Integrity** and **Optimise** are in **File ▸ Catalog** too.
 - If some of the catalog's records can't be read when the library opens (for example after another version of the app wrote them), a notice says how many. The photos or collections they hold are left out, but the records stay in the catalog as they are: **Optimise** is refused for that library, and scheduled backups skip their optimise, because optimising would delete them. Open the library in the version that wrote them, or restore a backup.
