@@ -183,33 +183,40 @@ fn clip_in(s: &mut Session) -> lcc_catalog::PhotoId {
     id
 }
 
-/// Rotate on a clip is refused (a clip's frames are never turned, so a stored turn would only turn its crop under a
-/// picture that did not move); in a selection with photos, the photos turn and the clip is left as it was.
+/// Rotate turns a clip like a photo (issue #2107): its crop turns with it, and a mixed selection turns everything.
 #[test]
-fn a_clip_is_not_rotated() {
+fn a_clip_is_rotated() {
     let mut s = Session::with_demo();
     let photo = s.active().unwrap();
     let clip = clip_in(&mut s);
     let mut d = DevelopSettings::default();
     d.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.2, 0.6, 0.9);
     s.set_develop(clip, d.clone(), "Crop").unwrap();
-    for name in ["photo.rotateRight", "photo.rotateLeft"] {
-        let err = s.execute(name, &json!({"ids": [clip.0]})).unwrap_err().to_string();
-        assert!(err.contains("video clip can't be rotated"), "{err}");
-        assert_eq!(s.develop_of(clip).unwrap().crop.geometry.rect, d.crop.geometry.rect, "the clip's crop is as it was");
-    }
-    // a mixed selection: the photo turns, the clip does not, and the answer says so
-    let out = s.execute("photo.rotateRight", &json!({"ids": [photo.0, clip.0]})).unwrap();
+    let out = s.execute("photo.rotateRight", &json!({"ids": [clip.0]})).unwrap();
     assert_eq!(out["changed"], 1);
-    assert_eq!(out["skippedClips"], 1);
+    let now = s.develop_of(clip).unwrap();
+    assert_eq!(now.orientation, lcc_geom::Orientation::Rotate90);
+    assert_ne!(now.crop.geometry.rect, d.crop.geometry.rect, "the crop turns with the clip");
+    s.execute("photo.rotateLeft", &json!({"ids": [clip.0]})).unwrap();
+    let back = s.develop_of(clip).unwrap();
+    assert_eq!(back.orientation, lcc_geom::Orientation::Normal);
+    assert!(near_rect(back.crop.geometry.rect, d.crop.geometry.rect), "a turn back restores the crop: {:?}", back.crop.geometry.rect);
+    // a mixed selection: both turn
+    let out = s.execute("photo.rotateRight", &json!({"ids": [photo.0, clip.0]})).unwrap();
+    assert_eq!(out["changed"], 2);
+    assert!(out.get("skippedClips").is_none());
     assert_ne!(s.develop_of(photo).unwrap().orientation, lcc_geom::Orientation::Normal);
-    assert_eq!(s.develop_of(clip).unwrap().crop.geometry.rect, d.crop.geometry.rect);
+    assert_ne!(s.develop_of(clip).unwrap().orientation, lcc_geom::Orientation::Normal);
 }
 
-/// A paste or sync that carries another orientation onto a clip turns nothing of the clip (Rotate refuses clips because
-/// its frames are never turned): its own Transform and Upright stay as they were.
+fn near_rect(a: lcc_geom::Rect, b: lcc_geom::Rect) -> bool {
+    [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-9)
+}
+
+/// A paste or sync that carries another orientation onto a clip turns the clip, and its own Transform and Upright guides
+/// turn with it, as on a photo.
 #[test]
-fn a_sync_that_turns_a_photo_does_not_turn_a_clips_stores() {
+fn a_sync_that_turns_a_clip_turns_its_stores() {
     let mut s = Session::with_demo();
     let clip = clip_in(&mut s);
     let mut own = DevelopSettings::default();
@@ -220,7 +227,6 @@ fn a_sync_that_turns_a_photo_does_not_turn_a_clips_stores() {
     synced.orientation = own.orientation.rotated(true);
     s.set_develop(clip, synced, "Sync Settings").unwrap();
     let now = (*s.develop_of(clip).unwrap()).clone();
-    assert!((now.geometry.vertical - 30.0).abs() < 1e-9 && now.geometry.horizontal == 0.0, "the Transform stays: {now:?}");
-    assert!(near(now.geometry.guides[0].0, own.geometry.guides[0].0), "the guides stay");
-    assert_eq!(now.orientation, lcc_geom::Orientation::Normal, "a clip takes no orientation");
+    assert_eq!(now.orientation, own.orientation.rotated(true), "the clip takes the orientation");
+    assert!(!near(now.geometry.guides[0].0, own.geometry.guides[0].0), "the guides turn with it: {:?}", now.geometry.guides);
 }

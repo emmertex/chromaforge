@@ -15,7 +15,7 @@ pub struct Headless {
     pub session: Session,
     progress: Option<ProgressHook>,
     /// The caller is the user at a shell (`run`), not an agent (`mcp`): it may choose the program
-    /// Edit In starts. Off unless set.
+    /// Edit In starts, and a quality scan it left running is measured to its end at exit. Off unless set.
     pub trusted: bool,
 }
 
@@ -26,6 +26,9 @@ impl Drop for Headless {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.wait_for_photos_imports();
+        // nothing pumps a background quality scan without a window: end it with its scores written (#1768) — the
+        // user's `run` measures the rest, an agent's server stops it between batches
+        let _ = self.session.finish_quality_scan_before_exit(self.trusted);
         let _ = self.session.close_library();
     }
 }

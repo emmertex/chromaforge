@@ -290,7 +290,6 @@
   "Version {version}": "Version {version}",
   "Version {version} is available": "Version {version} finns",
   "Version {version} is available.": "Version {version} finns tillgänglig.",
-  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Videoklipp roterades inte ({n}): deras bildrutor visas som de spelades in.",
   "Video in {dir}": "Video i {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Vinjetteringskalibrering användes inte på {n} foton: ingen referens för deras kamera, objektiv och bländare",
   "Waiting for {names} to stop…": "Väntar på att {names} ska stoppas…",
