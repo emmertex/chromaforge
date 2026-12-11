@@ -1465,6 +1465,15 @@
    "note": "a drop that is not allowed"
   },
   {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_onto_folder::toast::<why>",
+   "class": "refusal",
+   "note": "a folder drop that is not allowed"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_onto_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/left.rs::say_nothing_moved::toast::Already in “{}”",
    "class": "refusal"
   },

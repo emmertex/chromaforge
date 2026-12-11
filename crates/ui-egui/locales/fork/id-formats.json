@@ -161,6 +161,8 @@
   "Measured as part of a roll of {n}": "Diukur sebagai bagian dari rol berisi {n} foto",
   "Module: {size} KB": "Modul: {size} KB",
   "Move saved location {name}": "Pindahkan lokasi tersimpan {name}",
+  "Move the folder “{}” into “{}”?": "Pindahkan folder “{}” ke dalam “{}”?",
+  "Move “{}” into “{}”": "Pindahkan “{}” ke dalam “{}”",
   "Moved {name} to {folder}": "{name} dipindahkan ke {folder}",
   "Name this face {who}": "Beri nama wajah ini {who}",
   "Name {} faces": "Beri nama {} wajah",

@@ -328,3 +328,62 @@ fn folder_labels_and_the_keyword_list_go_across_catalogs() {
     assert_eq!(mine.folder_color_label("/pics/trip"), Some(ColorLabel::Blue));
     assert_eq!(mine.keyword_info("Places|beach"), Some(&KeywordInfo::default()));
 }
+
+fn row<'a>(nodes: &'a [FolderNode], path: &str) -> Option<&'a FolderNode> {
+    nodes.iter().find_map(|n| if n.path == path { Some(n) } else { row(&n.children, path) })
+}
+
+#[test]
+fn a_kept_folder_is_listed_without_photos_and_follows_its_folder() {
+    // issue #2000: a folder made in the app shows in Folders before a photo is in it
+    let mut c = library();
+    let op = c.folder_keep_op("/pics/trip/Selects").unwrap();
+    c.apply(op).unwrap();
+    let tree = c.folder_tree();
+    let kept = row(&tree, "/pics/trip/Selects").expect("listed");
+    assert_eq!((kept.count, kept.own), (0, 0));
+    assert_eq!(row(&tree, "/pics/trip").unwrap().count, 2, "the folder it is in counts its photos only");
+    // it goes along when the folder it is in moves, keeping its own spelling
+    let ops = c.folder_records_follow("/pics/trip", "/pics/home/Trip");
+    c.apply(Op::Batch { ops }).unwrap();
+    let moved = c.folder_record("/pics/home/Trip/Selects").and_then(|r| r.kept.clone()).expect("carried");
+    assert_eq!(std::path::Path::new(&moved), std::path::Path::new("/pics/home/Trip/Selects"));
+    assert!(c.folder_record("/pics/trip/Selects").is_none());
+    // it stops being listed, and what else is known about it stays
+    label(&mut c, "/pics/home/Trip/Selects", Some(ColorLabel::Red));
+    let ops = c.folder_unkeep_ops("/pics/home");
+    assert_eq!(ops.len(), 1);
+    c.apply(Op::Batch { ops }).unwrap();
+    assert!(row(&c.folder_tree(), "/pics/home/Trip/Selects").is_none());
+    assert_eq!(c.folder_color_label("/pics/home/Trip/Selects"), Some(ColorLabel::Red));
+}
+
+#[test]
+fn a_kept_folder_survives_reopening_the_library() {
+    let mut c = library();
+    let op = c.folder_keep_op("/pics/trip/Selects").unwrap();
+    c.apply(op).unwrap();
+    let back = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    assert!(row(&back.folder_tree(), "/pics/trip/Selects").is_some());
+}
+
+#[test]
+fn hostile_kept_paths_never_panic_and_never_land_outside_the_moved_folder() {
+    let mut c = library();
+    assert!(c.folder_keep_op("relative/dir").is_none(), "only an absolute folder is kept");
+    assert!(c.folder_keep_op("").is_none());
+    let deep = format!("/pics/trip/{}", vec!["d"; 500].join("/"));
+    for kept in ["", "relative", "/pics/trip/../../etc", "/pics/trip/C:evil", "/", "//", "\\\\", "C:", "/pics/trip/\u{0}x", deep.as_str()] {
+        let record = FolderRecord { kept: Some(kept.to_string()), ..Default::default() };
+        c.apply(Op::SetFolderRecord { folder: "/pics/trip/x".into(), record: Some(record) }).unwrap();
+        let _ = c.folder_tree();
+        let ops = c.folder_records_follow("/pics/trip", "/pics/home/trip");
+        let mut moved = c.clone();
+        moved.apply(Op::Batch { ops }).unwrap();
+        let _ = moved.folder_tree();
+        if let Some(k) = moved.folder_record("/pics/home/trip/x").and_then(|r| r.kept.clone()) {
+            assert!(!k.contains(".."), "{kept} → {k}");
+        }
+        let _ = c.folder_unkeep_ops("/pics");
+    }
+}

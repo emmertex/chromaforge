@@ -152,6 +152,8 @@
   "Measured as part of a roll of {n}": "作为 {n} 张一卷的一部分测量",
   "Module: {size} KB": "模块：{size} KB",
   "Move saved location {name}": "移动存储的位置 {name}",
+  "Move the folder “{}” into “{}”?": "将文件夹“{}”移到“{}”中？",
+  "Move “{}” into “{}”": "将“{}”移到“{}”中",
   "Moved {name} to {folder}": "已将 {name} 移至 {folder}",
   "Name this face {who}": "为此人脸命名 {who}",
   "Name {} faces": "命名 {} 张人脸",

@@ -157,6 +157,8 @@
   "Measured as part of a roll of {n}": "Změřeno jako součást filmu (fotek: {n})",
   "Module: {size} KB": "Modul: {size} KB",
   "Move saved location {name}": "Přesunout uložené místo {name}",
+  "Move the folder “{}” into “{}”?": "Přesunout složku „{}“ do „{}“?",
+  "Move “{}” into “{}”": "Přesunout „{}“ do „{}“",
   "Moved {name} to {folder}": "{name} přesunuto do složky {folder}",
   "Name this face {who}": "Pojmenovat tuto tvář {who}",
   "Name {} faces": "Pojmenovat obličeje: {}",

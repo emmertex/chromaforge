@@ -157,6 +157,8 @@
   "Measured as part of a roll of {n}": "Zmierzono jako część rolki (zdjęcia: {n})",
   "Module: {size} KB": "Moduł: {size} KB",
   "Move saved location {name}": "Przesuń zapisaną lokalizację {name}",
+  "Move the folder “{}” into “{}”?": "Przenieść folder „{}” do „{}”?",
+  "Move “{}” into “{}”": "Przenieś „{}” do „{}”",
   "Moved {name} to {folder}": "Przeniesiono {name} do {folder}",
   "Name this face {who}": "Nazwij tę twarz {who}",
   "Name {} faces": "Nazwij twarze: {}",

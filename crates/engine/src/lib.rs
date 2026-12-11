@@ -2812,10 +2812,11 @@ impl Session {
     }
 
     /// Whether the library still holds a photo imported from the folder a `LibraryFolder` source
-    /// shows.
+    /// shows, or still lists it while it is empty (a folder made in the app, issue #2000).
     fn folder_holds_photos(&self) -> bool {
-        let f = Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-        self.library_folder.is_some() && !self.catalog.query(&f, &Sort::default()).is_empty()
+        let Some(folder) = self.library_folder.as_deref() else { return false };
+        let f = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        self.catalog.folder_kept_within(folder) || !self.catalog.query(&f, &Sort::default()).is_empty()
     }
 
     /// Whether the view asks something of the photos it lists (Picks, a smart album's rules), so that a held view may
