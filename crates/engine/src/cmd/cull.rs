@@ -95,7 +95,9 @@ fn note_eyes(outcome: Option<std::result::Result<Option<f32>, String>>, gap: &mu
 }
 
 /// The suggested stars and flag (0 none, 1 pick, 2 reject) for a cull score. No score, no
-/// suggestion: a photo whose measures are not numbers is neither one star nor a reject.
+/// suggestion: a photo whose measures are not numbers is neither one star nor a reject. (A run spreads its stars by
+/// rank, [`lcc_pipeline::cull::spread_stars`]; this is one photo's own suggestion.)
+#[cfg(test)]
 fn suggestion(score: Option<f32>) -> (Option<u8>, u8) {
     (score.and_then(lcc_pipeline::cull::suggested_stars), score.map_or(0, lcc_pipeline::cull::suggested_flag))
 }
@@ -902,7 +904,15 @@ fn apply_batch_ops(
             Some(CullBadge::Reject) => reject_stars.or(if apply_ratings && !use_suggested { Some(1) } else { None }),
             None => None,
         }
-        .or_else(|| if apply_ratings && use_suggested { lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)) } else { None });
+        .or_else(|| {
+            // the stars the run suggested (spread by rank, issue #1769), else the report's own score's
+            let run = photo.analysis.and_then(|a| a.suggested);
+            if apply_ratings && use_suggested {
+                run.or_else(|| lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)))
+            } else {
+                None
+            }
+        });
         if let Some(stars) = want_stars
             && (overwrite || photo.rating == 0)
             && photo.rating != stars
@@ -1309,6 +1319,24 @@ impl Session {
         let mut out = Vec::with_capacity(rows.len());
         let mut report_map: HashMap<PhotoId, CullReport> = HashMap::with_capacity(rows.len());
         let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
+        // every photo's cull score first, so the run's suggested stars can be spread by rank (issue #1769)
+        let scores: Vec<Option<f32>> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let g = group_of.get(i).copied().flatten();
+                let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
+                lcc_pipeline::cull::cull_score(
+                    row.report.subject_focus,
+                    row.report.clipped,
+                    is_best,
+                    g.is_some(),
+                    row.legacy_eyes,
+                    row.report.aesthetic,
+                )
+            })
+            .collect();
+        let spread = lcc_pipeline::cull::spread_stars(&scores);
 
         for (i, row) in rows.iter_mut().enumerate() {
             let g = group_of.get(i).copied().flatten();
@@ -1324,8 +1352,9 @@ impl Session {
             let sharp = row.report.subject_focus;
             let clip = row.report.clipped;
             let aesthetic = row.report.aesthetic;
-            let score = lcc_pipeline::cull::cull_score(sharp, clip, is_best, g.is_some(), row.legacy_eyes, aesthetic);
-            let (stars, suggest) = suggestion(score);
+            let score = scores.get(i).copied().flatten();
+            let stars = spread.get(i).copied().flatten();
+            let suggest = score.map_or(0, |v| lcc_pipeline::cull::spread_flag(v, stars));
 
             let photo = self.catalog.photo(row.id);
             let next_analysis = Analysis {
