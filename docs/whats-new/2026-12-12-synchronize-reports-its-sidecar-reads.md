@@ -1,0 +1,5 @@
+### Synchronize Folder and sidecars
+- Reading a sidecar through **Synchronize** (the dialog's "Read metadata updates", or `readMetadata: true`) no longer rewrites it when XMP auto-write is on, as Read Metadata from File already did not: the file stays as the other app saved it, so that app's next edits are still taken.
+- `folder.synchronize` now counts the sidecars its automatic read took in `read`, lists the ones it could not take, or left alone because the library has no record of the last sync with them, in `failed`, and reports what a read carried over only in part in `warnings` (a foreign camera profile, unmapped fields). If the automatic read fails as a whole, the report of the rest of the synchronize still comes back, and the whole run, import included, is one undo step.
+- A sidecar another app saved with only quality or culling scores changed is now listed as a metadata update.
+- `readMetadata: null` is the same as leaving it out, and `folder.watchPreferences` refuses a `poll` that is not true or false instead of ignoring it.

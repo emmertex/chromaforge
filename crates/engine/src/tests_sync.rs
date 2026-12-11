@@ -1300,3 +1300,126 @@ fn a_sync_import_of_a_new_file_with_unreadable_saved_settings_reports_it_in_the_
     assert_eq!(r["imported"], 1, "{r}");
     assert!(r.get("warnings").is_none(), "{r}");
 }
+
+/// A sidecar with only `crs:` develop settings, as LRTimelapse writes them (issue #934), saved now.
+fn write_crs_sidecar(png: &str, exposure: &str, extra_attrs: &str) {
+    let xmp = Path::new(png).with_extension("xmp");
+    let text = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="15.0" {extra_attrs} crs:Exposure2012="{exposure}"/></rdf:RDF></x:xmpmeta>"#
+    );
+    std::fs::write(&xmp, text).unwrap();
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now()).unwrap();
+}
+
+fn exposure_of(s: &Session, file: &str) -> f64 {
+    s.catalog.photos().find(|p| p.file_name == file).unwrap().develop.light.exposure
+}
+
+/// Issue #934 on Synchronize Folder's read (the old `folder.sync` route that kept clear of it is gone): with auto-write on,
+/// reading a sidecar another app saved leaves the file byte for byte (the library's `lc:settings` added to it would be
+/// preferred by later reads over that app's `crs:` edits), and that app's next edit is taken at the next read.
+#[test]
+fn synchronize_reading_a_sidecar_does_not_rewrite_it_with_auto_write_on() {
+    let dir = Scratch::new("read-no-autowrite");
+    let mut s = library(&dir);
+    let sidecar = Path::new(&dir.path("trip/a.png")).with_extension("xmp");
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", "");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let before = std::fs::read(&sidecar).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    assert_eq!(exposure_of(&s, "a.png"), 0.5, "the sidecar was read");
+    let now = std::fs::read(&sidecar).unwrap();
+    assert!(now == before, "reading leaves the sidecar byte for byte, but it is now:\n{}", String::from_utf8_lossy(&now));
+    // the other app edits the file as it is now: the next read takes it
+    let text = std::fs::read_to_string(&sidecar).unwrap();
+    write_crs_sidecar(&dir.path("trip/a.png"), "1.2", "");
+    assert_ne!(std::fs::read_to_string(&sidecar).unwrap(), text);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    assert_eq!(exposure_of(&s, "a.png"), 1.2, "the other app's next edit is not ignored");
+    // an edit made here afterwards is still written
+    s.execute(
+        "develop.set",
+        &json!({"ids": [s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0], "control": "light.exposure", "value": 0.9}),
+    )
+    .unwrap();
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("lc:settings"), "only the read is exempt");
+}
+
+/// The same read as the app runs it: each step committed by itself, as a command of its own.
+#[test]
+fn the_apps_steps_reading_a_sidecar_do_not_rewrite_it_with_auto_write_on() {
+    let dir = Scratch::new("read-no-autowrite-steps");
+    let mut s = library(&dir);
+    let sidecar = Path::new(&dir.path("trip/a.png")).with_extension("xmp");
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", "");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let before = std::fs::read(&sidecar).unwrap();
+    let changes = crate::sync::scan(&mut s, &dir.path("trip"), false).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: false, read_metadata: true, ..Default::default() };
+    let (work, mut commit) = crate::sync::SyncJob::start(&mut s, changes, choice).unwrap();
+    let mut steps = Vec::new();
+    work.run(&crate::sync::SyncProgress::default(), |step| {
+        steps.push(step);
+        true
+    });
+    for step in steps {
+        s.execute_fn("folder.synchronize", |s| {
+            commit.apply(s, step);
+            Ok(Value::Null)
+        })
+        .unwrap();
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(r.read, 1, "{r:?}");
+    assert_eq!(exposure_of(&s, "a.png"), 0.5);
+    assert!(std::fs::read(&sidecar).unwrap() == before, "the sidecar was rewritten");
+}
+
+/// What a sidecar read could not carry over whole is in the report beside the settings that were unreadable: a foreign camera
+/// profile, as `photo.readMetadataFromFile` and an import say it.
+#[test]
+fn a_sync_read_names_a_camera_profile_it_could_not_carry_over() {
+    let dir = Scratch::new("read-profile-warning");
+    let mut s = library(&dir);
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", r#"crs:CameraProfile="Camera Faithful""#);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!(r.read, 1, "{r:?}");
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0;
+    assert_eq!(r.warnings.len(), 1, "{r:?}");
+    let w = &r.warnings[0];
+    assert_eq!(
+        (w.code, w.profile.as_deref(), w.photo),
+        (crate::import::ImportWarningCode::CameraProfile, Some("Camera Faithful"), Some(id)),
+        "{w:?}"
+    );
+    assert!(w.path.ends_with("a.png"), "{w:?}");
+}
+
+fn analysed(sharpness: f32) -> lcc_catalog::Analysis {
+    lcc_catalog::Analysis { sharpness, ..Default::default() }
+}
+
+/// A sidecar another machine saved with only the quality scores changed is a metadata update; the library's own sidecar,
+/// which writes the scores rounded, is not (the scores differ in the digits it cuts off).
+#[test]
+fn a_sidecar_that_changes_only_the_scores_is_a_metadata_update() {
+    let dir = Scratch::new("meta-scores");
+    let mut s = library(&dir);
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    s.execute("library.xmpPreferences", &json!({"writeAnalysis": true})).unwrap();
+    // the library's score has digits the sidecar cuts off (40.04 is written as 40)
+    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(40.04)) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let r = scan(&mut s, &dir.path("trip"));
+    assert!(paths(&r, "metadata").is_empty(), "the library's own scores are no news: {r}");
+    // another machine scored it again: the library's scores are now the older ones
+    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(40.5)) }).unwrap();
+    let r = scan(&mut s, &dir.path("trip"));
+    assert_eq!(paths(&r, "metadata"), vec![dir.path("trip/a.png")], "{r}");
+    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(80.0)) }).unwrap();
+    let r = scan(&mut s, &dir.path("trip"));
+    assert_eq!(paths(&r, "metadata"), vec![dir.path("trip/a.png")], "{r}");
+}

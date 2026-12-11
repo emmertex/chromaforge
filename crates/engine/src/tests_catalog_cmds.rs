@@ -419,6 +419,136 @@ fn folder_sync_auto_reads_unless_turned_off() {
     assert_eq!(s.catalog.photo(id).unwrap().rating, 1);
 }
 
+/// The folder a `synced_photo` lives in.
+fn folder_of(side: &Path) -> String {
+    side.parent().unwrap().to_string_lossy().to_string()
+}
+
+/// With the automatic read, the reply counts the sidecars it read and the whole run, import included, is one undo step.
+#[test]
+fn folder_sync_counts_what_the_auto_read_read_and_is_one_undo_step() {
+    let (_lib, src, mut s, id, side) = synced_photo("xmpautosync-count");
+    let folder = folder_of(&side);
+    write_png(&src.join("fresh.png"), 9);
+    rerate_on_disk(&side, 1);
+    let r = s.execute("folder.synchronize", &json!({"path": folder})).unwrap();
+    assert_eq!((r["imported"].as_u64(), r["read"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((r["failed"].clone(), r["conflicts"].clone()), (json!([]), json!([])), "{r}");
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.len()), (1, 2));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.len()), (5, 1), "the import and the read are one step");
+}
+
+/// `readMetadata` given as false or true is that choice; absent or null leaves it to the library's automatic read.
+#[test]
+fn folder_sync_read_metadata_given_unset_or_null() {
+    for (i, (param, read, rating, conflicts)) in [
+        (json!({"readMetadata": false}), 0, 5, false),
+        (json!({"readMetadata": true}), 1, 1, false),
+        (json!({"readMetadata": null}), 1, 1, true),
+        (json!({}), 1, 1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_lib, _src, mut s, id, side) = synced_photo(&format!("xmpautosync-param{i}"));
+        rerate_on_disk(&side, 1);
+        let mut params = json!({"path": folder_of(&side), "importNew": false});
+        params.as_object_mut().unwrap().extend(param.as_object().unwrap().clone());
+        let r = s.execute("folder.synchronize", &params).unwrap();
+        assert_eq!(r["read"].as_u64(), Some(read), "{param}: {r}");
+        assert_eq!(s.catalog.photo(id).unwrap().rating, rating, "{param}: {r}");
+        assert_eq!(r.get("conflicts").is_some(), conflicts, "`conflicts` is the automatic read's: {param}: {r}");
+    }
+}
+
+/// A photo changed here and in its sidecar is a conflict of the synchronize: reported, nothing read over the edit.
+#[test]
+fn folder_sync_reports_a_conflict_and_keeps_the_edit() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-conflict");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    rerate_on_disk(&side, 2);
+    let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4, "the catalog's change is kept");
+}
+
+/// A sidecar the automatic read cannot take is told, not dropped: one cut off (still being written) as a failure of that
+/// file; one whose saved settings are partly unreadable still read, with its warning in the reply.
+#[test]
+fn folder_sync_reports_what_the_auto_read_could_not_take() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-failed");
+    let folder = folder_of(&side);
+    rerate_on_disk(&side, 1);
+    s.execute("folder.scanChanges", &json!({"path": folder})).unwrap();
+    // cut off after the scan found it whole
+    let whole = std::fs::read_to_string(&side).unwrap();
+    std::fs::write(&side, &whole[..whole.len() / 2]).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": folder, "scanned": true})).unwrap();
+    assert_eq!(r["read"].as_u64(), Some(0), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert!(failed[0][0].as_str().unwrap().ends_with("p0.png") && failed[0][1].as_str().unwrap().contains("incomplete"), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "nothing read from it");
+    // whole again, with settings the library cannot read all of
+    let meta = lcc_meta::Metadata { rating: Some(2), ..Default::default() };
+    std::fs::write(&side, lcc_meta::write_xmp(&meta, Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#))).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["failed"].clone()), (Some(1), json!([])), "{r}");
+    let w = r["warnings"].as_array().expect("the reply says what the read dropped");
+    assert_eq!((w[0]["code"].clone(), w[0]["fields"].clone()), (json!("settingsUnreadable"), json!(["lc:settings.light"])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 2);
+}
+
+/// A photo the library never read from or wrote to its sidecar can't tell which side changed: a newer sidecar is left alone
+/// and named in `failed`, where it used to vanish from the reply.
+#[test]
+fn folder_sync_names_a_newer_sidecar_it_has_no_record_of() {
+    let (_lib, src, mut s) = library("xmpautosync-unstamped", 1);
+    let id = ids(&s)[0];
+    assert_eq!(s.xmp_status(id), XmpStatus::Unknown);
+    let meta = lcc_meta::Metadata { rating: Some(4), ..Default::default() };
+    std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, None)).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "importNew": false})).unwrap();
+    assert_eq!(r["read"].as_u64(), Some(0), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 0, "not read over what the library holds");
+    let failed = r["failed"].as_array().unwrap();
+    assert!(failed.len() == 1 && failed[0][0].as_str().unwrap().ends_with("p0.png") && failed[0][1].as_str().unwrap().contains("no record"), "{r}");
+}
+
+/// The automatic read failing as a whole (writes to the folder still running on a slow share) does not throw away what the
+/// synchronize did before it: the report comes back, with the failure in it.
+#[cfg(unix)]
+#[test]
+fn folder_sync_keeps_its_report_when_the_auto_read_fails() {
+    let (_lib, src, mut s, id, side) = synced_photo("xmpautosync-stuck");
+    let folder = folder_of(&side);
+    // a second photo whose automatic write is stuck (a share that stopped answering)
+    write_png(&src.join("p1.png"), 7);
+    s.execute("folder.synchronize", &json!({"path": folder})).unwrap();
+    let other = ids(&s).into_iter().find(|i| *i != id).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    s.flush_sidecar_writes();
+    s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+    let held = src.join("p1.xmp");
+    let _ = std::fs::remove_file(&held);
+    crate::sidecar_writer::stall::hold(&held);
+    s.execute("photo.rate", &json!({"ids": [other.0], "rating": 3})).unwrap();
+    // new file to import, and the first photo's sidecar changed by another app
+    write_png(&src.join("fresh.png"), 9);
+    rerate_on_disk(&side, 1);
+    let r = s.execute("folder.synchronize", &json!({"path": folder}));
+    crate::sidecar_writer::stall::release(&held);
+    s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+    s.set_background_sidecar_writes(false);
+    let r = r.expect("the synchronize was done: its report is not an error");
+    assert_eq!(r["imported"].as_u64(), Some(1), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert!(failed.iter().any(|f| f[1].as_str().is_some_and(|m| m.contains("still running"))), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "nothing was read");
+}
+
 #[test]
 fn previous_export_source_shows_the_last_exported_photos() {
     let (lib, _src, mut s) = library("prevexport", 3);

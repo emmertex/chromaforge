@@ -699,12 +699,70 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
     let mut q = p.clone();
     crate::sidecar::merge_into(&mut q, &sc, "");
     (q.rating, q.flag, q.label, &q.meta, &q.captured, &q.develop) != (p.rating, p.flag, p.label, &p.meta, &p.captured, &p.develop)
+        || scores_differ(p.analysis.as_ref(), q.analysis.as_ref())
+}
+
+/// How far a score may be from the one a sidecar holds before they are two scores: a sidecar writes them rounded (a decimal
+/// for most, three for the 0..1 ones), so the library's own sidecar reads back a hair off the exact value it was written from.
+const SCORE_ROUNDING: f32 = 0.06;
+
+/// Whether the quality and culling scores `b` (a sidecar's, merged onto the photo) are other than the photo's own `a`: the
+/// ones a sidecar carries, within [`SCORE_ROUNDING`]. (The burst group and what a scan wrote here stay the photo's.)
+fn scores_differ(a: Option<&lcc_catalog::Analysis>, b: Option<&lcc_catalog::Analysis>) -> bool {
+    fn near(x: f32, y: f32) -> bool {
+        (x - y).abs() <= SCORE_ROUNDING
+    }
+    fn near_opt(x: Option<f32>, y: Option<f32>) -> bool {
+        match (x, y) {
+            (None, None) => true,
+            (Some(x), Some(y)) => near(x, y),
+            _ => false,
+        }
+    }
+    match (a, b) {
+        (None, None) => false,
+        (Some(a), Some(b)) => {
+            let quality = match (a.quality, b.quality) {
+                (None, None) => true,
+                (Some(x), Some(y)) => {
+                    x.verdict == y.verdict
+                        && near(x.score, y.score)
+                        && near(x.sharpness, y.sharpness)
+                        && near(x.noise, y.noise)
+                        && near(x.exposure, y.exposure)
+                        && near_opt(x.compression, y.compression)
+                }
+                _ => false,
+            };
+            !(quality
+                && near(a.sharpness, b.sharpness)
+                && near(a.clipped, b.clipped)
+                && near_opt(a.eyes_open, b.eyes_open)
+                && near_opt(a.aesthetic, b.aesthetic)
+                && near_opt(a.cull_score, b.cull_score)
+                && near_opt(a.ai_aesthetic, b.ai_aesthetic)
+                && a.suggested == b.suggested)
+        }
+        _ => true,
+    }
 }
 
 /// Act on `changes` as `choice` says, as one undo step ("Synchronize Folder"). A missing photo
 /// whose file is back by now is left alone. Once the import is in, a part that fails is
 /// reported in `failed` and the rest is still done (and still one step).
 pub fn synchronize(s: &mut Session, changes: FolderChanges, choice: SyncChoice) -> Result<SyncReport> {
+    synchronize_and_read(s, changes, choice, Vec::new()).map(|(report, _)| report)
+}
+
+/// [`synchronize`], and then the automatic read ([`SyncCommit::auto_read`]) of the sidecars of `auto_read`, still one undo
+/// step: what it read is in the report's `read`, what it could not take or left alone in `failed` and `warnings`. With some
+/// `auto_read`, the photos it left as conflicts come back too (`None`: no automatic read was asked for).
+pub fn synchronize_and_read(
+    s: &mut Session,
+    changes: FolderChanges,
+    choice: SyncChoice,
+    auto_read: Vec<u64>,
+) -> Result<(SyncReport, Option<Vec<u64>>)> {
     let (work, mut commit) = SyncJob::start(s, changes, choice)?;
     let mut steps = Vec::new();
     work.run(&SyncProgress::default(), |step| {
@@ -714,7 +772,8 @@ pub fn synchronize(s: &mut Session, changes: FolderChanges, choice: SyncChoice) 
     for step in steps {
         commit.apply(s, step);
     }
-    Ok(commit.finish(s))
+    let conflicts = (!auto_read.is_empty()).then(|| commit.auto_read(s, auto_read));
+    Ok((commit.finish(s), conflicts))
 }
 
 /// Synchronizing in halves, so no file is touched on the UI thread: [`SyncJob::start`] takes what
@@ -918,10 +977,16 @@ impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+        self.within(s, |c, s| c.apply_step(s, step));
+    }
+
+    /// Run `run` as a piece of this synchronize: its commits are steps of the run, which [`SyncCommit::finish`] folds into
+    /// one. `None` (and nothing run) when another catalog was opened meanwhile.
+    fn within<R>(&mut self, s: &mut Session, run: impl FnOnce(&mut Self, &mut Session) -> R) -> Option<R> {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.hold = None;
             self.report.failed.push((String::new(), "another catalog was opened: the rest of the synchronize was dropped".into()));
-            return;
+            return None;
         }
         let commits = s.commits();
         if self.after_last.is_none() {
@@ -936,11 +1001,65 @@ impl SyncCommit {
             // (a step that commits nothing, a failed batch, would leave the history uncut)
             s.trim_undo();
         }
-        s.run_step(|s| self.apply_step(s, step));
+        let out = s.run_step(|s| run(self, s));
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
             self.after_last = Some((s.undo.len(), s.commits()));
         }
+        Some(out)
+    }
+
+    /// Read the sidecars of `ids`, the photos a scan found news in, as the library's automatic read does
+    /// (`photo.autoReadMetadata`): one another app changed while the photo stood still here is read, one changed in both places
+    /// is left as it is. It is one more step of this run (one undo step in all), and what it did is in the report: the
+    /// sidecars read in `read`; those it could not read, or left alone for want of a record of the last sync, in `failed`;
+    /// what it carried over only in part in `warnings`. A read that fails as a whole is reported too and leaves the rest of the
+    /// run as it was. Returns the photos left as conflicts.
+    pub fn auto_read(&mut self, s: &mut Session, ids: Vec<u64>) -> Vec<u64> {
+        self.within(s, |c, s| c.read_changed(s, ids)).unwrap_or_default()
+    }
+
+    fn read_changed(&mut self, s: &mut Session, mut ids: Vec<u64>) -> Vec<u64> {
+        // (one the earlier steps removed has nothing to read)
+        ids.retain(|id| s.catalog.photo(PhotoId(*id)).is_some_and(|p| p.in_library()));
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let file_of = |s: &Session, id: Option<u64>| {
+            id.and_then(|id| s.catalog.photo(PhotoId(id))).and_then(|p| crate::sidecar::file_path(p)).unwrap_or_default().to_string()
+        };
+        let a = match s.execute("photo.autoReadMetadata", &serde_json::json!({"ids": ids})) {
+            Ok(a) => a,
+            Err(e) => {
+                self.report.failed.push((String::new(), format!("the sidecars other apps changed were not read: {e}")));
+                return Vec::new();
+            }
+        };
+        let listed = |key: &str| a.get(key).and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let id_of = |v: &serde_json::Value| v.get("id").and_then(serde_json::Value::as_u64);
+        let read: std::collections::HashSet<u64> = listed("read").iter().filter_map(id_of).collect();
+        self.report.read = self.report.read.saturating_add(read.len());
+        let mut left: std::collections::HashSet<u64> = listed("conflicts").iter().filter_map(serde_json::Value::as_u64).collect();
+        let conflicts: Vec<u64> = ids.iter().copied().filter(|id| left.contains(id)).collect();
+        for f in listed("failed") {
+            let id = id_of(f);
+            left.extend(id);
+            let why = f.get("error").and_then(serde_json::Value::as_str).unwrap_or("could not be read");
+            self.report.failed.push((file_of(s, id), why.to_string()));
+        }
+        if let Some(w) = a.get("warnings") {
+            match serde_json::from_value::<Vec<crate::import::ImportWarning>>(w.clone()) {
+                Ok(w) => self.report.warnings.extend(w),
+                Err(e) => log::warn!("synchronize: the automatic read's warnings are not typed warnings: {e}"),
+            }
+        }
+        // a sidecar the scan found newer that the library has no record of having read or written (never stamped) is neither
+        // read nor a conflict nor a failure of the read: said, rather than dropped
+        for id in ids.iter().filter(|id| !read.contains(id) && !left.contains(id)) {
+            let why = "the sidecar looks newer, but the library has no record that it matches this photo's last sync, so nothing was read: use Read Metadata from File";
+            self.report.failed.push((file_of(s, Some(*id)), why.to_string()));
+        }
+        conflicts
     }
 
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
@@ -980,27 +1099,42 @@ impl SyncCommit {
             }
             SyncStep::Sidecars(read) => {
                 let mut ops = Vec::new();
+                let mut ids = Vec::new();
                 let mut fields = Vec::new();
                 for (id, path, sc) in read {
                     if let Ok(sc) = &sc {
                         if !sc.plugin_fields.is_empty() {
                             fields.push((id, sc.plugin_fields.clone()));
                         }
-                        if let Some(mut w) = sc.settings_warning(|| format!("sync {path}")) {
+                        // what the sidecar says that could not be carried over whole (as `photo.readMetadataFromFile` reports it)
+                        let others = sc.warnings.iter().filter(|w| w.code != crate::import::ImportWarningCode::SettingsUnreadable).cloned();
+                        let settings = sc.settings_warning(|| format!("sync {path}"));
+                        for mut w in others.chain(settings) {
                             w.path = path.clone();
                             w.photo = Some(id.0);
                             report.warnings.push(w);
                         }
                     }
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
-                        Ok(op) => ops.push(op),
+                        Ok(op) => {
+                            ops.push(op);
+                            ids.push(id);
+                        }
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
                 let n = ops.len();
                 if n > 0 {
                     match s.commit("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => report.read += n,
+                        Ok(()) => {
+                            report.read += n;
+                            // what was just read is what the catalog holds: in step with the file. And, as
+                            // `photo.readMetadataFromFile` does, no automatic write of the sidecars just read: it would add
+                            // our `lc:settings` to one that had only another app's `crs:` settings, and later reads prefer
+                            // `lc:settings`, so that app's next edits would be ignored (issue #934)
+                            s.record_xmp_stamps(&ids, false);
+                            s.skip_auto_write = true;
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }
