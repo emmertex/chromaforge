@@ -541,8 +541,7 @@ fn call_with(
             Ok(r) => return Ok(r),
             Err(f) => f,
         };
-        let again = lcc_net::transient(&e)
-            && if method == Method::Get { tries < READ_TRIES } else { tries < 2 && lcc_net::not_delivered(&e, stage) };
+        let again = lcc_net::transient(&e) && if method == Method::Get { tries < READ_TRIES } else { tries < 2 && lcc_net::not_delivered(&e, stage) };
         if !again {
             return Err(net(e, tries));
         }
