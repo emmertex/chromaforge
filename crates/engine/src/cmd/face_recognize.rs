@@ -3587,7 +3587,7 @@ mod imp {
             let embedder = current(&mut s, "faces.index").unwrap();
             let embed = |s: &mut Session, rect: Rect, detector: bool| {
                 set_regions(s, id, vec![Region { rect, ..region(0.0, None) }]);
-                let mut job = prepare(s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the face needs embedding");
+                let mut job = prepare(s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the face needs embedding");
                 assert!(job.detector.is_some(), "the detector is there to align the face");
                 if !detector {
                     job.detector = None;
@@ -3618,17 +3618,18 @@ mod imp {
             let empty = Rect { x0: 0.0, y0: 0.0, x1: 0.12, y1: 0.12 };
             if empty.x1 < x0 || empty.y1 < y0 {
                 set_regions(&mut s, id, vec![Region { rect: empty, ..region(0.0, None) }]);
-                let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the box needs embedding");
+                let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the box needs embedding");
                 let done = process(job, &embedder);
                 assert!(done.results[0].1.is_none() && done.unaligned == vec![empty], "left out of matching");
-                let mut job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the box needs embedding");
+                let mut job =
+                    prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the box needs embedding");
                 job.detector = None;
                 let done = process(job, &embedder);
                 assert!(done.results[0].1.is_some() && done.unaligned.is_empty(), "without the face model it is cut by its box");
             }
             // hostile boxes: no landmarks, never a panic
             set_regions(&mut s, id, vec![Region { rect: grown(1.3), ..region(0.0, None) }]);
-            let finder = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).and_then(|j| j.detector);
+            let finder = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).and_then(|j| j.detector);
             {
                 let finder = finder.expect("the detector is attached");
                 let rgb = vec![128u8; 64 * 64 * 3];
