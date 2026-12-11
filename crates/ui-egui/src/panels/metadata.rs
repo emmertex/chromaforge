@@ -992,13 +992,17 @@ fn quality_card(ui: &mut egui::Ui, q: &lcc_catalog::QualityScan) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let score = if q.has_score() && q.score.is_finite() { format!("{:.1}/100", q.score.clamp(0.0, 100.0)) } else { "—".into() };
                     ui.label(egui::RichText::new(score).font(t.semibold(11.5)).color(t.text));
-                    egui::Frame::NONE.fill(color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
-                        ui.label(egui::RichText::new(crate::i18n::tr(verdict)).font(t.semibold(10.5)).color(color));
-                    });
+                    egui::Frame::NONE.fill(color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
+                        ui,
+                        |ui| {
+                            ui.label(egui::RichText::new(crate::i18n::tr(verdict)).font(t.semibold(10.5)).color(color));
+                        },
+                    );
                 });
             });
             ui.add_space(6.0);
-            let factors = [("Sharpness", Some(q.sharpness)), ("Noise", Some(q.noise)), ("Exposure", Some(q.exposure)), ("Compression", q.compression)];
+            let factors =
+                [("Sharpness", Some(q.sharpness)), ("Noise", Some(q.noise)), ("Exposure", Some(q.exposure)), ("Compression", q.compression)];
             for (label, value) in factors {
                 match value.filter(|v| v.is_finite()) {
                     Some(v) => {

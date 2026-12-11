@@ -2507,8 +2507,17 @@ mod tests {
         use lcc_catalog::{Analysis, Op, QualityScan, QualityVerdict};
         let mut s = Session::with_demo();
         let id = *s.visible_cloned().first().unwrap();
-        let scan = QualityScan { sharpness: 28.4, noise: 84.2, exposure: 96.9, compression: Some(100.0), score: 71.9, verdict: QualityVerdict::Accepted, ..Default::default() };
-        let both = Analysis { sharpness: 40.0, cull_score: Some(0.8), suggested: Some(5), aesthetic: Some(6.5), quality: Some(scan), ..Default::default() };
+        let scan = QualityScan {
+            sharpness: 28.4,
+            noise: 84.2,
+            exposure: 96.9,
+            compression: Some(100.0),
+            score: 71.9,
+            verdict: QualityVerdict::Accepted,
+            ..Default::default()
+        };
+        let both =
+            Analysis { sharpness: 40.0, cull_score: Some(0.8), suggested: Some(5), aesthetic: Some(6.5), quality: Some(scan), ..Default::default() };
         s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
         s.execute("photo.flag", &json!({"ids": [id.0], "flag": "pick"})).unwrap();
 
