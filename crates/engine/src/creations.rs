@@ -35,7 +35,9 @@ const MAX_SIDE: usize = 12_000;
 pub fn photo_info(p: &Photo) -> PhotoInfo {
     let m = &p.meta;
     PhotoInfo {
-        filename: p.file_name.clone(),
+        // a file name is one line of caption text, whatever characters it holds (controls and the
+        // Unicode line and paragraph separators)
+        filename: p.file_name.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect(),
         folder: String::new(),
         date: p.captured.clone().unwrap_or_default(),
         title: m.title.clone(),
@@ -46,7 +48,7 @@ pub fn photo_info(p: &Photo) -> PhotoInfo {
         camera: m.camera.clone(),
         lens: m.lens.clone(),
         iso: m.iso,
-        shutter: parse_shutter(&m.shutter),
+        shutter: m.shutter_seconds(),
         aperture: m.aperture.map(f64::from),
         focal: m.focal_mm.map(f64::from),
         rating: Some(p.rating).filter(|r| *r > 0),
@@ -54,16 +56,6 @@ pub fn photo_info(p: &Photo) -> PhotoInfo {
         dimensions: Some((p.width, p.height)).filter(|(w, h)| *w > 0 && *h > 0),
         ..PhotoInfo::default()
     }
-}
-
-/// `1/250`, `1/250 s`, `0.5`, `2"` → seconds.
-pub fn parse_shutter(s: &str) -> Option<f64> {
-    let s = s.trim().trim_end_matches('s').trim_end_matches('"').trim();
-    let v = match s.split_once('/') {
-        Some((a, b)) => a.trim().parse::<f64>().ok()? / b.trim().parse::<f64>().ok()?,
-        None => s.parse::<f64>().ok()?,
-    };
-    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// Photos rendered ahead (the session isn't borrowed while pages are drawn).
@@ -305,7 +297,13 @@ fn templates(_: &mut Session, p: &Value) -> Result<Value> {
 fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result<Value> {
     let doc = document_from(s, c, p, Some(kind))?;
     let path = p.get("path").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).ok_or_else(|| bad(c, "missing path"))?;
-    let dpi = p.get("dpi").and_then(Value::as_f64).unwrap_or(150.0) as f32;
+    let dpi = match p.get("dpi") {
+        None | Some(Value::Null) => 150.0,
+        Some(v) => v.as_f64().ok_or_else(|| bad(c, "dpi must be a number"))? as f32,
+    };
+    if !(dpi.is_finite() && dpi > 0.0) {
+        return Err(bad(c, "dpi must be a positive number"));
+    }
     let opt = RenderOptions {
         dpi,
         include_bleed: p.get("bleed").and_then(Value::as_bool).unwrap_or(false),
@@ -313,39 +311,76 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         ..RenderOptions::default()
     };
     if path.to_ascii_lowercase().ends_with(".pdf") {
-        // vector PDF: photos at `dpi`, shaped text with embedded fonts, optional crop marks
+        // vector PDF: photos at `dpi` (36–1200), shaped text with embedded fonts, optional crop marks.
+        // The call has no print settings, so its page is a Single Image: `cropMarks` always applies.
         s.check_write_target(path).map_err(|e| bad(c, e))?;
         let mut settings = lcc_print::PrintSettings::default();
-        settings.job.dpi = dpi.clamp(36.0, 1200.0);
+        settings.job.dpi = dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI);
         settings.options.crop_marks = p.get("cropMarks").and_then(Value::as_bool).unwrap_or(false);
         let (jobs, infos) = prepare_jobs(s, &doc, settings.job.dpi).map_err(|e| bad(c, e))?;
         let photos = run_jobs(jobs, infos).map_err(|e| bad(c, e))?;
         let out = lcc_print::output::to_pdf(&doc, &settings, &photos, &lcc_print::text::ShapedText::new(), &Default::default(), &mut |_, _| true)
             .map_err(|e| bad(c, e.to_string()))?;
-        let bytes = out.files.into_iter().next().unwrap_or_default();
+        let bytes = out.files.into_iter().next().ok_or_else(|| bad(c, "the PDF was not written"))?;
+        // checked again: the render took a while
+        s.check_write_target(path).map_err(|e| bad(c, e))?;
         crate::export::write_file(path, &bytes).map_err(|e| bad(c, e))?;
         return Ok(json!({"pages": [{"path": path, "pages": out.pages, "bytes": bytes.len()}], "warnings": out.warnings}));
     }
+    // refused here, before any photo is rendered (`render_page` checks it after them)
+    if dpi > lcc_layout::render::MAX_DPI {
+        return Err(bad(c, format!("dpi must be at most {} for JPEG and PNG pages", lcc_layout::render::MAX_DPI)));
+    }
     let format = if path.to_ascii_lowercase().ends_with(".png") { ExportFormat::Png } else { ExportFormat::Jpeg };
     let pages = render_document(s, &doc, &opt).map_err(|e| bad(c, e))?;
+    // every file is checked before the first is written: a page numbered onto an original leaves no partial set
+    let targets = page_paths(path, pages.len(), 3, None);
+    for target in &targets {
+        s.check_write_target(target).map_err(|e| bad(c, e))?;
+    }
     let mut written = Vec::new();
     let mut warnings = Vec::new();
-    for (i, page) in pages.iter().enumerate() {
-        let target = if pages.len() == 1 {
-            path.to_string()
-        } else {
-            match path.rfind('.') {
-                Some(dot) => format!("{}-{:03}{}", path.get(..dot).unwrap_or(path), i + 1, path.get(dot..).unwrap_or("")),
-                None => format!("{path}-{:03}", i + 1),
-            }
-        };
-        s.check_write_target(&target).map_err(|e| bad(c, e))?;
+    for (page, target) in pages.iter().zip(targets) {
         let bytes = encode_image(&page.image, &ExportOptions { format, quality: 92, ..Default::default() }).map_err(|e| bad(c, e))?;
         crate::export::write_file(&target, &bytes).map_err(|e| bad(c, e))?;
         warnings.extend(page.warnings.iter().cloned());
         written.push(json!({"path": target, "width": page.image.width, "height": page.image.height}));
     }
     Ok(json!({"pages": written, "warnings": warnings}))
+}
+
+/// The file of page `page` (1-based) of a numbered set: `path` with `-NN` before its extension,
+/// the number padded with zeros to `width` digits. The one rule for every page file the app
+/// writes (`print.render`, the Print module's JPEG destination):
+/// - the extension is what follows the last dot of the file name (the part after the last `/` or
+///   `\`), so a dot in a folder name is not an extension (`/a.b/out` → `/a.b/out-001`);
+/// - a leading dot is part of the name, not an extension (`.hidden` → `.hidden-001`, `.jpg` →
+///   `.jpg-001`), and a name with no dot or none after the folder (`out`, `dir/`) has none;
+/// - the extension keeps its case (`x.JPG` → `x-002.JPG`) and only its last part counts
+///   (`a.tar.gz` → `a.tar-005.gz`);
+/// - a name ending in a dot has an empty extension: it becomes `default_ext` when given
+///   (`Print.` → `Print-1.jpg`), else stays empty (`x.` → `x-001.`);
+/// - a name without an extension gets `default_ext` when given, else none.
+pub fn numbered_page_path(path: &str, page: usize, width: usize, default_ext: Option<&str>) -> String {
+    // the split is the library's own (`split_file_name`: the folder, then `safe_file::split_extension`)
+    let (folder, stem, ext) = crate::export::split_file_name(path);
+    let ext = match (ext, default_ext) {
+        (Some(""), Some(d)) | (None, Some(d)) => Some(d),
+        (e, _) => e,
+    };
+    match ext {
+        Some(e) => format!("{folder}{stem}-{page:0width$}.{e}"),
+        None => format!("{folder}{stem}-{page:0width$}"),
+    }
+}
+
+/// The files `pages` pages are written to: `path` itself for one page, else
+/// [`numbered_page_path`] of each page (1 to `pages`).
+pub fn page_paths(path: &str, pages: usize, width: usize, default_ext: Option<&str>) -> Vec<String> {
+    if pages == 1 {
+        return vec![path.to_string()];
+    }
+    (1..=pages).map(|n| numbered_page_path(path, n, width, default_ext)).collect()
 }
 
 fn creation_kind(c: &str, p: &Value) -> Result<CreationKind> {
@@ -708,7 +743,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
         cmd!(query "print.render", "Render Print Pages", [], None,
-            "{path (.jpg or .png; several pages get -001, -002…), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (150), bleed?, guides?} → {pages: [{path, width, height}], warnings}",
+            "{path (.jpg, .png or .pdf, anything else is JPEG; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
             always, |s, p| render_cmd(s, p, "print.render", CreationKind::Print)),
         cmd!(query "book.render", "Render Book Pages", [], None,
             "as print.render, for book layouts",
@@ -740,13 +775,39 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
 
+    /// `{Shutter}` and `{Filename}` come from the catalog's own parsing: every shutter spelling the
+    /// catalog reads (capital S, ′ quotes, an exact exposure time) and one-line file names.
     #[test]
-    fn shutter_strings_parse() {
-        assert_eq!(parse_shutter("1/250"), Some(0.004));
-        assert_eq!(parse_shutter("1/250 s"), Some(0.004));
-        assert_eq!(parse_shutter("2\""), Some(2.0));
-        assert_eq!(parse_shutter("1/0"), None);
-        assert_eq!(parse_shutter("fast"), None);
+    fn photo_info_reads_shutter_and_file_name_like_the_catalog() {
+        let info = |shutter: &str, exposure: Option<f64>, name: &str| {
+            let mut p = Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, name, "JPG", 10, 10, "2026-10-01T00:00:00");
+            p.meta.shutter = shutter.into();
+            p.meta.exposure_time = exposure;
+            photo_info(&p)
+        };
+        for (text, want) in [
+            ("1/250", Some(0.004)),
+            ("1/250 s", Some(0.004)),
+            ("1/250 S", Some(0.004)),
+            ("2\"", Some(2.0)),
+            ("2\u{2033}", Some(2.0)),
+            ("30'", Some(30.0)),
+            ("0.5", Some(0.5)),
+        ] {
+            assert_eq!(info(text, None, "a.jpg").shutter, want, "{text}");
+        }
+        for text in ["1/0", "0/250", "-1/250", "fast", "", "0", "1/-4"] {
+            assert_eq!(info(text, None, "a.jpg").shutter, None, "{text:?}");
+        }
+        // the exact exposure time wins while the text still shows it (1/2.8 s is shown as 0.3571 s)
+        let exact = info("0.3571", Some(1.0 / 2.8), "a.jpg").shutter.unwrap();
+        assert!((exact - 1.0 / 2.8).abs() < 1e-12, "{exact}");
+        // control characters in a file name become spaces
+        assert_eq!(info("", None, "café\n.jpg").filename, "café .jpg");
+        assert_eq!(info("", None, "tab\there\r\u{7}.jpg").filename, "tab here  .jpg");
+        // the Unicode line and paragraph separators (not control characters) and NEL (a control one) too
+        assert_eq!(info("", None, "a\u{2028}b\u{2029}c\u{85}d.jpg").filename, "a b c d.jpg");
+        assert_eq!(info("", None, "写真 ünï.jpg").filename, "写真 ünï.jpg");
     }
 
     #[test]
@@ -941,5 +1002,201 @@ mod tests {
         let mean =
             |img: &Rgba8| img.data.iter().map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() / img.data.len().max(1) as u64;
         assert!(mean(&bright) > mean(&plain), "the sheet ignored the develop settings");
+    }
+
+    /// Page numbers go before the extension of the file name, not of a folder. The same rule
+    /// names the Print module's JPEG pages (width 1, `.jpg` by default) and `print.render`'s
+    /// (width 3, no default).
+    #[test]
+    fn numbered_paths_keep_the_extension_last() {
+        // (path, page) → print.render's names: three digits, an extension only when there is one
+        for (path, page, want) in [
+            ("out.jpg", 2, "out-002.jpg"),
+            ("/tmp/a.b/out.png", 12, "/tmp/a.b/out-012.png"),
+            ("/tmp/my.dir/out", 3, "/tmp/my.dir/out-003"),
+            ("out", 1, "out-001"),
+            ("no_ext", 2, "no_ext-002"),
+            ("C:\\x.y\\out", 4, "C:\\x.y\\out-004"),
+            ("C:\\x.y\\out.TIF", 4, "C:\\x.y\\out-004.TIF"),
+            ("a.tar.gz", 5, "a.tar-005.gz"),
+            ("x.JPG", 2, "x-002.JPG"),
+            ("", 1, "-001"),
+            ("dir/", 1, "dir/-001"),
+            ("a.b/", 1, "a.b/-001"),
+            ("é.写真/ü.jpg", 9, "é.写真/ü-009.jpg"),
+            // a leading dot is part of the name, not an extension (the `dot > 0` boundary)
+            (".hidden", 2, ".hidden-002"),
+            ("/x/.hidden", 2, "/x/.hidden-002"),
+            (".jpg", 2, ".jpg-002"),
+            ("out/.jpg", 2, "out/.jpg-002"),
+            ("C:\\x\\.jpg", 2, "C:\\x\\.jpg-002"),
+            (".a.jpg", 2, ".a-002.jpg"),
+            // a name ending in a dot has an empty extension
+            ("x.", 2, "x-002."),
+            ("/y.z/x.", 2, "/y.z/x-002."),
+        ] {
+            assert_eq!(numbered_page_path(path, page, 3, None), want, "{path:?} page {page}");
+        }
+        // the width pads with zeros and never cuts a number
+        assert_eq!(numbered_page_path("out.jpg", 5, 1, None), "out-5.jpg");
+        assert_eq!(numbered_page_path("out.jpg", 5, 0, None), "out-5.jpg");
+        assert_eq!(numbered_page_path("out.jpg", 1000, 3, None), "out-1000.jpg");
+        assert_eq!(numbered_page_path("out.jpg", 7, 5, None), "out-00007.jpg");
+        // a default extension fills in a missing or empty one and never replaces a given one
+        for (path, want) in [
+            ("Print", "Print-2.jpg"),
+            ("Print.", "Print-2.jpg"),
+            ("Print.jpg", "Print-2.jpg"),
+            ("Print.PNG", "Print-2.PNG"),
+            ("dir.v2/Print", "dir.v2/Print-2.jpg"),
+            ("dir/", "dir/-2.jpg"),
+            (".jpg", ".jpg-2.jpg"),
+            ("/x/.jpg", "/x/.jpg-2.jpg"),
+            (".hidden", ".hidden-2.jpg"),
+            ("a.tar.gz", "a.tar-2.gz"),
+        ] {
+            assert_eq!(numbered_page_path(path, 2, 1, Some("jpg")), want, "{path:?}");
+        }
+        // both callers split a name the same way: only the padding and the default differ
+        for path in ["out.jpg", "a.b/out", "a.b/", "", ".jpg", "/x/.jpg", ".hidden", "x.", "x.JPG", "a.tar.gz", "C:\\a.b\\c"] {
+            let engine = numbered_page_path(path, 1, 3, None);
+            let module = numbered_page_path(path, 1, 1, None);
+            assert_eq!(engine.replacen("-001", "-1", 1), module, "{path:?}");
+        }
+        // one page keeps its path whatever it is; several are numbered from 1; none are none
+        assert_eq!(page_paths("any.thing/.x.", 1, 3, None), ["any.thing/.x."]);
+        assert_eq!(page_paths("out.png", 3, 3, None), ["out-001.png", "out-002.png", "out-003.png"]);
+        assert_eq!(page_paths("Print", 2, 1, Some("jpg")), ["Print-1.jpg", "Print-2.jpg"]);
+        assert!(page_paths("out.png", 0, 3, None).is_empty());
+    }
+
+    /// A square print layout of `side` points holding one photo.
+    fn square_doc(photo: u64, side: f32) -> Value {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: side, h: side }));
+        let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, side, side));
+        if let Some(p) = cell.as_photo_mut() {
+            p.photo = Some(photo.to_string());
+        }
+        doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        serde_json::from_str(&doc.to_json().unwrap()).unwrap()
+    }
+
+    /// The text of a PDF file (its objects are written as plain text apart from the streams).
+    fn pdf_text(path: &std::path::Path) -> String {
+        String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned()
+    }
+
+    /// The numbers after `key` (`/Width `, `/MediaBox [0 0 `…) in a PDF's text.
+    fn numbers_after(text: &str, key: &str) -> Vec<f64> {
+        text.split(key).skip(1).filter_map(|t| t.split(|c: char| !(c.is_ascii_digit() || c == '.')).next()?.parse().ok()).collect()
+    }
+
+    #[test]
+    fn print_render_takes_a_numeric_dpi_only() {
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lcc-render-dpi");
+        let path = dir.join("page.png");
+        let mut call = |dpi: Value| s.execute("print.render", &json!({"template": "2×2 Cells, A4", "path": path.to_string_lossy(), "dpi": dpi}));
+        for bad in [json!("high"), json!(true), json!([150]), json!({})] {
+            let e = call(bad.clone()).unwrap_err().to_string();
+            assert!(e.contains("dpi must be a number"), "{bad}: {e}");
+        }
+        for out_of_range in [json!(f64::MAX), json!(0), json!(-5)] {
+            let e = call(out_of_range.clone()).unwrap_err().to_string();
+            assert!(e.contains("positive number"), "{out_of_range}: out-of-range dpi is an error, not a clamp: {e}");
+        }
+        assert!(call(json!(30)).is_ok());
+        assert!(call(Value::Null).is_ok(), "null is the default");
+    }
+
+    /// JPEG and PNG pages refuse a dpi above 2400 before any photo is rendered (the layout's own
+    /// check comes only after the renders, with another message); 2400 itself is accepted. PDF
+    /// pages clamp the dpi to 36–1200 instead, as the Print module's resolution does.
+    #[test]
+    fn print_render_dpi_limits_differ_by_format_and_are_pinned() {
+        let mut s = Session::with_demo();
+        let photo = s.catalog.photos().next().unwrap().id.0;
+        let dir = lcc_testkit::TempDir::new("lcc-render-dpi-limits");
+        // 30 pt is 1000 px at 2400 ppi; 100 pt is 50 px at 36 ppi and 1667 px at 1200
+        let (small, large) = (square_doc(photo, 30.0), square_doc(photo, 100.0));
+        let mut render = |name: &str, dpi: f64| {
+            let path = dir.join(name);
+            let doc = if name.ends_with(".pdf") { &large } else { &small };
+            s.execute("print.render", &json!({"document": doc, "path": path.to_string_lossy(), "dpi": dpi})).map(|_| path)
+        };
+        for name in ["a.png", "a.jpg"] {
+            for dpi in [2401.0, 2400.5, 1e6] {
+                let e = render(name, dpi).unwrap_err().to_string();
+                assert!(e.contains("at most 2400"), "{name} at {dpi}: {e}");
+            }
+            let path = render(name, 2400.0).unwrap_or_else(|e| panic!("{name} at 2400: {e}"));
+            assert!(path.exists(), "{name}");
+            assert!(render(name, 0.5).is_ok(), "{name}: a low dpi is a small page, not an error");
+        }
+        // PDF: 5000 is 1200 and 10 is 36 (the photos are placed at that many pixels), 36 and 1200 are themselves
+        let width = |path: &std::path::Path| numbers_after(&pdf_text(path), "/Width ").into_iter().fold(0.0, f64::max);
+        let (w36, w1200) = (width(&render("p36.pdf", 36.0).unwrap()), width(&render("p1200.pdf", 1200.0).unwrap()));
+        assert!(w36 > 16.0 && w1200 > 20.0 * w36, "100 pt at 36 and 1200 ppi: {w36} and {w1200} px");
+        assert_eq!(width(&render("p10.pdf", 10.0).unwrap()), w36, "below 36 ppi is 36");
+        assert_eq!(width(&render("p5000.pdf", 5000.0).unwrap()), w1200, "above 1200 ppi is 1200");
+        assert!(render("p0.pdf", 0.0).is_err() && render("pn.pdf", f64::MAX).is_err());
+    }
+
+    /// `print.render` has no print settings, so a PDF is always a Single Image page and
+    /// `cropMarks` always applies: the page grows by the marks (unlike a package page in the
+    /// Print module, which ignores the flag).
+    #[test]
+    fn print_render_pdf_crop_marks_enlarge_the_page_by_the_marks() {
+        let mut s = Session::with_demo();
+        let photo = s.catalog.photos().next().unwrap().id.0;
+        let dir = lcc_testkit::TempDir::new("lcc-render-marks");
+        let doc = square_doc(photo, 100.0);
+        let mut media = |name: &str, marks: Option<bool>| {
+            let path = dir.join(name);
+            let mut p = json!({"document": doc, "path": path.to_string_lossy(), "dpi": 36});
+            if let Some(m) = marks {
+                p["cropMarks"] = json!(m);
+            }
+            s.execute("print.render", &p).unwrap();
+            numbers_after(&pdf_text(&path), "/MediaBox [0 0 ").first().copied().unwrap()
+        };
+        assert_eq!(media("none.pdf", None), 100.0, "marks are off unless asked for");
+        assert_eq!(media("off.pdf", Some(false)), 100.0);
+        let with = media("on.pdf", Some(true));
+        assert!(with > 100.0 + 2.0 * 18.0, "room for marks on both sides: {with}");
+    }
+
+    /// Every page file is checked against the originals before the first is written: a page
+    /// numbered onto an original leaves no partial set behind.
+    #[test]
+    fn print_render_checks_every_page_file_before_writing_any() {
+        use lcc_catalog::Source;
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.catalog.photos().take(5).map(|p| p.id.0).collect();
+        let dir = lcc_testkit::TempDir::new("lcc-render-pages");
+        // an original that page 2 of `sheet.png` would be written over
+        let original = dir.join("sheet-002.png");
+        let photo =
+            Photo::new(PhotoId(99_001), Source::File { path: original.to_string_lossy().to_string() }, "sheet-002.png", "PNG", 10, 10, "2026-01-01");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let path = dir.join("sheet.png");
+        let call = |s: &mut Session, p: &std::path::Path| {
+            s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": p.to_string_lossy(), "dpi": 30}))
+        };
+        let e = call(&mut s, &path).unwrap_err().to_string();
+        assert!(e.contains("original"), "{e}");
+        assert!(!dir.join("sheet-001.png").exists() && !original.exists(), "nothing was written");
+        // the same five photos to a free name are two pages, numbered from 001
+        let free = call(&mut s, &dir.join("free.png")).unwrap();
+        assert_eq!(free["pages"].as_array().map(Vec::len), Some(2), "{free}");
+        assert!(dir.join("free-001.png").exists() && dir.join("free-002.png").exists());
+        // a PDF over an original is refused as well
+        let pdf = dir.join("sheet-002.pdf");
+        let photo =
+            Photo::new(PhotoId(99_002), Source::File { path: pdf.to_string_lossy().to_string() }, "sheet-002.pdf", "PDF", 10, 10, "2026-01-01");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let e = s.execute("print.render", &json!({"template": "2×2 Cells, A4", "ids": ids, "path": pdf.to_string_lossy(), "dpi": 36})).unwrap_err();
+        assert!(e.to_string().contains("original"), "{e}");
+        assert!(!pdf.exists());
     }
 }
