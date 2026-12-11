@@ -278,9 +278,35 @@ impl GenfillState {
         std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// Whether the user accepted `provider`'s terms (the consent dialog).
+    /// Whether the user accepted `provider`'s terms (the consent dialog). Generating on this computer sends nothing,
+    /// so it needs no consent.
     pub fn consented(&self, provider: &str) -> bool {
-        self.consent_file().accepted.contains_key(provider)
+        provider == "local" || self.consent_file().accepted.contains_key(provider)
+    }
+
+    /// Whether `provider` is ready to use: a service with the user's key, or this computer with its model installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn configured(&self, provider: lcc_genfill::cloud::Provider) -> bool {
+        if provider.is_local() { lcc_genfill::local::available() } else { self.keys.status(provider) != lcc_genfill::cloud::keys::KeySource::None }
+    }
+
+    /// What generating with `provider` needs before anything runs: the key (a service whose terms the user accepted), or
+    /// nothing (this computer, once its model is installed and the build can run it). An error says what is missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn credentials(&self, provider: lcc_genfill::cloud::Provider) -> Result<String, String> {
+        if provider.is_local() {
+            if !lcc_onnxrt::compiled_in() {
+                return Err("this build can't generate on this computer (it has no ONNX Runtime)".into());
+            }
+            if !lcc_genfill::local::available() {
+                return Err("FLUX.2 klein is not installed: download it in Settings ▸ AI Models (about 6.7 GB)".into());
+            }
+            return Ok(String::new());
+        }
+        if !self.consented(provider.info().id) {
+            return Err(format!("accept {}'s terms first (the consent dialog, or genfill.consent)", provider.info().name));
+        }
+        self.keys.get(provider).map(|(k, _)| k).ok_or_else(|| lcc_genfill::cloud::GenError::NoKey.to_string())
     }
 
     pub fn set_consent(&mut self, provider: &str, accept: bool, today: &str) -> Result<(), String> {
@@ -764,7 +790,13 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
         variations: n,
         seed,
     };
-    let out = generate(w.provider, &w.key, &w.endpoint, &req, &ctl).map_err(|e| e.to_string())?;
+    // this computer reports every step; a service is one request
+    let out = if w.provider.is_local() {
+        lcc_genfill::local::generate(&req, cancel, progress)
+    } else {
+        generate(w.provider, &w.key, &w.endpoint, &req, &ctl)
+    }
+    .map_err(|e| e.to_string())?;
     progress(total, total);
     let count = out.len().min(n as usize);
     if count == 0 {
@@ -953,10 +985,7 @@ impl crate::Session {
         if self.genfill.running() {
             return Err("a generative fill is already running; wait for it or cancel it".into());
         }
-        if !self.genfill.consented(pid) {
-            return Err(format!("accept {}'s terms first (the consent dialog, or genfill.consent)", provider.info().name));
-        }
-        let (key, _) = self.genfill.keys.get(provider).ok_or_else(|| lcc_genfill::cloud::GenError::NoKey.to_string())?;
+        let key = self.genfill.credentials(provider)?;
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         let spot = p.develop.spots.get(index).cloned().ok_or("no such spot")?;
         if spot.points.is_empty() {

@@ -306,6 +306,8 @@ impl Segmenter {
             ai::set_model_file(ai::Kind::MiGan, file("migan", "migan.onnx", pinned_size(reg::MIGAN_FILES)));
             ai::set_model_file(ai::Kind::Lama, file("lama", "lama_fp32.onnx", pinned_size(reg::LAMA_FILES)));
             ai::set_choice(if self.fill_model == FillModel::Lama { ai::Choice::Lama } else { ai::Choice::MiGan });
+            // Generative Fill on this computer (FLUX.2 klein) reads its folder when a fill runs
+            lcc_genfill::local::set_model_dir(self.open_model_dir("flux2-klein"));
         }
     }
 

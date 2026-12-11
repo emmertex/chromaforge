@@ -24,7 +24,7 @@ fn every_provider_round_trips_through_the_mock() {
     let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
     let at = Endpoint::mock(&mock.base).unwrap();
     let cancel = AtomicBool::new(false);
-    for p in ALL {
+    for p in SERVICES {
         for (prompt, intent) in [("", Intent::Erase), ("green lawn", Intent::Fill)] {
             let r = request_as(96, 64, prompt, 2, intent);
             let out = generate(p, KEY, &at, &r, &ctl(&cancel)).unwrap_or_else(|e| panic!("{p:?} {prompt:?}: {e}"));
@@ -66,7 +66,7 @@ fn a_wrong_key_is_refused_and_never_echoed() {
     let at = Endpoint::mock(&mock.base).unwrap();
     let cancel = AtomicBool::new(false);
     let wrong = "wrong-key-abcdefghijkl";
-    for p in ALL {
+    for p in SERVICES {
         let e = generate(p, wrong, &at, &request(64, 64, "", 1), &ctl(&cancel)).unwrap_err();
         assert!(matches!(e, GenError::Unauthorized(_)), "{p:?}: {e}");
         assert!(!e.to_string().contains(wrong));
@@ -103,12 +103,18 @@ fn the_mock_endpoint_must_be_local_and_follow_ups_must_stay_with_the_provider() 
 
 #[test]
 fn provider_facts_are_complete() {
-    for p in ALL {
+    for p in SERVICES {
         let i = p.info();
         assert_eq!(Provider::from_id(i.id), Some(p));
         assert!(i.max_side >= 1024 && i.usd_per_image > 0.0 && i.policy.url.starts_with("https://") && i.key_url.starts_with("https://"));
         assert!(!i.policy.summary.is_empty());
     }
+    // this computer: listed first, free, no key page, its policy page the model's
+    let l = Provider::Local.info();
+    assert_eq!(ALL[0], Provider::Local);
+    assert_eq!(Provider::from_id("local"), Some(Provider::Local));
+    assert!(Provider::Local.is_local() && !SERVICES.iter().any(|p| p.is_local()));
+    assert!(l.usd_per_image == 0.0 && l.key_url.is_empty() && l.policy.url.starts_with("https://") && !l.policy.trains_by_default);
     assert_eq!(requests_for(Provider::OpenAi, 3, true), 1);
     assert_eq!(requests_for(Provider::Stability, 3, true), 3);
     assert_eq!(openai_size(300, 100), "1536x1024");

@@ -224,15 +224,20 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             }
         }
     });
+    let local = current.field("local") == true;
     let Some((index, sp)) = spot else {
-        ui.label(
-            RichText::new(crate::i18n::tr_format!(
+        let how = if local {
+            crate::i18n::tr("Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says).").to_string()
+        } else {
+            crate::i18n::tr_format!(
                 "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.",
                 usd = format!("{usd_each:.2}")
-            ))
-            .size(11.0)
-            .color(t.text_dim),
-        );
+            )
+        };
+        ui.label(RichText::new(how).size(11.0).color(t.text_dim));
+        if local {
+            ui.label(RichText::new(crate::i18n::tr("Runs on this computer: nothing is sent or paid for.")).size(11.0).color(t.text_label));
+        }
         error_box(app, ui, &t, None);
         earlier_fills(app, ui, &t);
         return;
@@ -266,12 +271,16 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         let areas = plan.field("areas").as_u64().unwrap_or(1).max(1);
         let requests = plan.field("requests").as_u64().unwrap_or(1) * areas;
         let usd = plan.field("usd").as_f64().unwrap_or(0.0) * areas as f64;
-        let line = crate::i18n::tr_format!(
-            "About ${usd} · {requests} request(s), billed to your {name} account",
-            usd = format!("{usd:.2}"),
-            requests = requests,
-            name = name
-        );
+        let line = if local {
+            crate::i18n::tr("Runs on this computer: nothing is sent or paid for.").to_string()
+        } else {
+            crate::i18n::tr_format!(
+                "About ${usd} · {requests} request(s), billed to your {name} account",
+                usd = format!("{usd:.2}"),
+                requests = requests,
+                name = name
+            )
+        };
         ui.label(RichText::new(line).size(11.0).color(t.text_label));
         if plan.field("soft") == true && sp.generated.is_none() {
             ui.label(
@@ -566,6 +575,10 @@ fn strengths(id: &str) -> (&'static str, &'static str) {
             "Removing things without a prompt (Erase), and large areas: up to 3072 px per request, so big areas stay sharper. Fast and cheap.",
             "Follows written prompts less well. Uses uploads for training unless you switch it off in your account.",
         ),
+        "local" => (
+            "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.",
+            "Smaller and less exact than the online services; at most 1024 px per fill, so large areas come out softer. Quick only with a graphics card with about 8 GB of memory.",
+        ),
         "bfl" => (
             "Photographic realism: re-creating textures, extending a scene. Up to 2048 px per request.",
             "Its terms let it train on uploads, with no opt-out. Not for photos of children.",
@@ -596,6 +609,9 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     if !good.is_empty() {
         row(ui, "Best at:", crate::i18n::tr(good).to_string());
         row(ui, "Weak spots:", crate::i18n::tr(weak).to_string());
+    }
+    if p["local"] == true {
+        return;
     }
     row(
         ui,
@@ -642,6 +658,24 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let name = p.field("name").as_str().unwrap_or_default().to_string();
         super::settings::heading(ui, t, &name);
         provider_card(ui, t, &p);
+        if p.field("local") == true {
+            // this computer: no key or consent, only its model
+            super::settings::hint(
+                ui,
+                t,
+                crate::i18n::tr(
+                    "Generate on this computer with FLUX.2 klein: nothing is sent anywhere and nothing is paid for. Download the model (about 6.7 GB) in Settings ▸ AI Models.",
+                ),
+            );
+            crate::dialog_frame::control_row(ui, |ui| {
+                let installed = p.field("configured") == true;
+                ui.label(RichText::new(crate::i18n::tr(if installed { "Installed" } else { "Not installed" })).color(t.text_label));
+                if text_button(ui, "genfillLocalModels", crate::i18n::tr("Open AI Models"), false).clicked() {
+                    let _ = app.run("app.settings", json!({"tab": "ai"}));
+                }
+            });
+            continue;
+        }
         let status = match p.field("keySource").as_str() {
             Some("settings") => crate::i18n::tr_format!("Key saved (ends in {})", p.field("keyHint").as_str().unwrap_or_default()),
             Some("env") => crate::i18n::tr_format!("Key from the environment variable {}", p.field("keyEnv").as_str().unwrap_or_default()),

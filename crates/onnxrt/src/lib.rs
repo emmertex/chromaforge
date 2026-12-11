@@ -220,12 +220,54 @@ pub fn check_shape(shape: &[usize], len: usize) -> Result<(), Error> {
     }
 }
 
+/// A tensor element type a model's inputs and outputs may have. Callers hand over `f32` (converted to `f16` where the
+/// model wants half precision) or `i64`; outputs come back as `f32` whatever the model stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    F32,
+    F16,
+    I64,
+}
+
+/// One input of [`Session::run_inputs`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// Floating point (sent as `f16` to a model input declared half precision).
+    F32(Tensor),
+    /// 64-bit integers (token ids, positions).
+    I64 { shape: Vec<usize>, data: Vec<i64> },
+}
+
+impl Input {
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Input::F32(t) => &t.shape,
+            Input::I64 { shape, .. } => shape,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Input::F32(t) => t.data.len(),
+            Input::I64 { data, .. } => data.len(),
+        }
+    }
+
+    /// A checked integer input (see [`Tensor::new`]).
+    pub fn i64(shape: Vec<usize>, data: Vec<i64>) -> Result<Input, Error> {
+        check_shape(&shape, data.len())?;
+        Ok(Input::I64 { shape, data })
+    }
+}
+
 /// A model loaded into ONNX Runtime. Runs are serialised (one per session at a time), as DirectML needs.
 pub struct Session {
     inner: imp::Session,
     provider: Provider,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    /// Each input's element type and declared dimensions (-1: free).
+    input_types: Vec<(Elem, Vec<i64>)>,
 }
 
 impl std::fmt::Debug for Session {
@@ -261,8 +303,32 @@ impl Session {
             return Err(Error::Load(format!("an input shape with {} dimensions", shape.len())));
         }
         let rt = runtime()?;
-        let (inner, provider, inputs, outputs) = imp::load(rt, bytes, want, shape)?;
-        Ok(Session { inner, provider, inputs, outputs })
+        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::Bytes(bytes), want, shape)?;
+        Ok(Session { inner, provider, inputs, outputs, input_types })
+    }
+
+    /// Load the model at `path` with ONNX Runtime reading the file itself, so weights kept in files beside it
+    /// (external data: `model.onnx.data`, `model-00000.data`…, named inside the model) are found and memory-mapped.
+    /// For models larger than [`MAX_MODEL_BYTES`]; the `.onnx` file itself is still capped at that size.
+    pub fn load_file(path: &Path, want: Want) -> Result<Session, Error> {
+        let meta = std::fs::metadata(path).map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
+            return Err(Error::Load(format!("{} is not a model file of at most {} MiB", path.display(), MAX_MODEL_BYTES / (1024 * 1024))));
+        }
+        let rt = runtime()?;
+        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::File(path), want, &[])?;
+        Ok(Session { inner, provider, inputs, outputs, input_types })
+    }
+
+    /// The element type of each input, in the model's order.
+    pub fn input_types(&self) -> Vec<Elem> {
+        self.input_types.iter().map(|(t, _)| *t).collect()
+    }
+
+    /// Input `name`'s declared dimensions (-1 where the model leaves one free), if the model has that input.
+    pub fn input_dims(&self, name: &str) -> Option<&[i64]> {
+        let i = self.inputs.iter().position(|n| n == name)?;
+        self.input_types.get(i).map(|(_, d)| d.as_slice())
     }
 
     pub fn provider(&self) -> Provider {
@@ -287,13 +353,26 @@ impl Session {
 
     /// Run on `inputs` (the model's input order); every output, in the model's order.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+        let inputs: Vec<Input> = inputs.iter().cloned().map(Input::F32).collect();
+        self.run_inputs(&inputs)
+    }
+
+    /// [`Session::run`] with inputs of any [`Input`] type; each must match the model's declared type
+    /// ([`Session::input_types`]: `f32` goes to an `f32` or `f16` input, `i64` to an `i64` one).
+    pub fn run_inputs(&self, inputs: &[Input]) -> Result<Vec<Tensor>, Error> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::Input(format!("the model takes {} inputs, {} were given", self.inputs.len(), inputs.len())));
         }
-        for t in inputs {
-            check_shape(&t.shape, t.data.len())?;
+        for (i, (t, (want, _))) in inputs.iter().zip(&self.input_types).enumerate() {
+            check_shape(t.shape(), t.len())?;
+            let fits = matches!((t, want), (Input::F32(_), Elem::F32 | Elem::F16) | (Input::I64 { .. }, Elem::I64));
+            if !fits {
+                let name = self.inputs.get(i).map_or("?", String::as_str);
+                return Err(Error::Input(format!("input `{name}` takes {want:?} values")));
+            }
         }
-        let out = imp::run(&self.inner, &self.inputs, inputs)?;
+        let types = self.input_types();
+        let out = imp::run(&self.inner, &self.inputs, &types, inputs)?;
         if out.len() != self.outputs.len() {
             return Err(Error::Run(format!("the model gave {} outputs, it names {}", out.len(), self.outputs.len())));
         }

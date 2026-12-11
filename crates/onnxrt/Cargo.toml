@@ -12,7 +12,7 @@ workspace = true
 default = []
 # ONNX Runtime through the `ort` crate. The library (onnxruntime.dll / libonnxruntime.so / .dylib, MIT) is loaded when
 # first needed, so the build stays pure Rust and nothing is downloaded at build time. Desktop only.
-ort = ["dep:ort"]
+ort = ["dep:ort", "dep:half"]
 
 [dependencies]
 lcc-brand = { workspace = true }
@@ -20,7 +20,10 @@ thiserror = { workspace = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 log = { workspace = true }
-ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24", "directml", "coreml", "cuda"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24", "directml", "coreml", "cuda", "half"] }
+# f32 ↔ f16 for half-precision model inputs and outputs
+half = { workspace = true, optional = true }
 
 [dev-dependencies]
 lcc-testkit = { workspace = true }
+half = { workspace = true }

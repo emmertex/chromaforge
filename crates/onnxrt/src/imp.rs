@@ -8,7 +8,7 @@ use ort::ep::{self, ExecutionProvider};
 use ort::session::Session as OrtSession;
 use ort::value::{Tensor as OrtTensor, TensorElementType, ValueType};
 
-use crate::{Error, MAX_ELEMENTS, MAX_RANK, Provider, Runtime, Tensor, Want};
+use crate::{Elem, Error, Input, MAX_ELEMENTS, MAX_RANK, Provider, Runtime, Tensor, Want};
 
 struct Loaded {
     runtime: Runtime,
@@ -166,12 +166,26 @@ fn providers(env: &ort::environment::Environment) -> Vec<Provider> {
 
 pub(crate) struct Session(Mutex<OrtSession>);
 
-type LoadedSession = (Session, Provider, Vec<String>, Vec<String>);
+/// The session, its provider, input and output names, and each input's element type and declared dimensions (-1:
+/// free).
+type LoadedSession = (Session, Provider, Vec<String>, Vec<String>, Vec<(Elem, Vec<i64>)>);
 
-pub(crate) fn load(rt: &Runtime, bytes: &[u8], want: Want, shape: &[usize]) -> Result<LoadedSession, Error> {
+/// Where a model comes from: bytes read by the caller, or a file ONNX Runtime opens itself (so it finds the weight
+/// files kept beside it).
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -> Result<LoadedSession, Error> {
     let env = env()?;
-    let fixed = if shape.is_empty() { Vec::new() } else { guarded("reading the model", || fixed_dimensions(env, bytes, shape))? };
-    let session = |p, threads| session(env, bytes, p, threads, &fixed);
+    let fixed = match src {
+        _ if shape.is_empty() => Vec::new(),
+        Source::Bytes(bytes) => guarded("reading the model", || fixed_dimensions(env, bytes, shape))?,
+        Source::File(_) => return Err(Error::Load("fixed input sizes are only taken with a model read into memory".into())),
+    };
+    let session = |p, threads| session(env, src, p, threads, &fixed);
     match want {
         Want::Gpu => {
             let mut why = Vec::new();
@@ -238,7 +252,7 @@ fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[
 
 fn session(
     env: &ort::environment::Environment,
-    bytes: &[u8],
+    src: Source<'_>,
     provider: Provider,
     threads: usize,
     fixed: &[(String, i64)],
@@ -269,36 +283,70 @@ fn session(
         Provider::Cpu if threads > 0 => b.with_intra_threads(threads).map_err(load)?,
         Provider::Cpu => b,
     };
-    let s = b.commit_from_memory(bytes).map_err(|e| Error::Load(e.to_string()))?;
-    let names = |outlets: &[ort::value::Outlet]| -> Result<Vec<String>, Error> {
+    let s = match src {
+        Source::Bytes(bytes) => b.commit_from_memory(bytes),
+        Source::File(path) => b.commit_from_file(path),
+    }
+    .map_err(|e| Error::Load(e.to_string()))?;
+    let typed = |outlets: &[ort::value::Outlet], ints: bool| -> Result<Vec<(String, Elem, Vec<i64>)>, Error> {
         outlets
             .iter()
-            .map(|o| match o.dtype() {
-                ValueType::Tensor { ty: TensorElementType::Float32, .. } => Ok(o.name().to_string()),
-                other => Err(Error::Load(format!("`{}` is a {other}, only float32 tensors are supported", o.name()))),
+            .map(|o| {
+                let ValueType::Tensor { ty, shape, .. } = o.dtype() else {
+                    return Err(Error::Load(format!("`{}` is a {}, which this app does not pass", o.name(), o.dtype())));
+                };
+                let elem = match ty {
+                    TensorElementType::Float32 => Elem::F32,
+                    TensorElementType::Float16 => Elem::F16,
+                    TensorElementType::Int64 if ints => Elem::I64,
+                    other => return Err(Error::Load(format!("`{}` holds {other} values, which this app does not pass", o.name()))),
+                };
+                Ok((o.name().to_string(), elem, shape.iter().copied().take(MAX_RANK).collect()))
             })
             .collect()
     };
-    let inputs = names(s.inputs())?;
-    let outputs = names(s.outputs())?;
+    let inputs = typed(s.inputs(), true)?;
+    let outputs = typed(s.outputs(), false)?;
     if inputs.is_empty() || outputs.is_empty() {
         return Err(Error::Load("the model has no inputs or no outputs".into()));
     }
-    Ok((Session(Mutex::new(s)), provider, inputs, outputs))
+    let types = inputs.iter().map(|(_, t, d)| (*t, d.clone())).collect();
+    let inputs = inputs.into_iter().map(|(n, ..)| n).collect();
+    let outputs = outputs.into_iter().map(|(n, ..)| n).collect();
+    Ok((Session(Mutex::new(s)), provider, inputs, outputs, types))
 }
 
-pub(crate) fn run(s: &Session, names: &[String], inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input]) -> Result<Vec<Tensor>, Error> {
     guarded("running the model", || {
-        let mut values = Vec::with_capacity(inputs.len());
-        for (name, t) in names.iter().zip(inputs) {
-            let v = OrtTensor::from_array((t.shape.clone(), t.data.clone())).map_err(|e| Error::Input(e.to_string()))?;
+        let mut values: Vec<(&str, ort::value::DynValue)> = Vec::with_capacity(inputs.len());
+        let input = |e: ort::Error| Error::Input(e.to_string());
+        for ((name, t), ty) in names.iter().zip(inputs).zip(types) {
+            let v = match (t, ty) {
+                (Input::F32(t), Elem::F16) => {
+                    let h: Vec<half::f16> = t.data.iter().map(|&v| half::f16::from_f32(v)).collect();
+                    OrtTensor::from_array((t.shape.clone(), h)).map_err(input)?.into_dyn()
+                }
+                (Input::F32(t), _) => OrtTensor::from_array((t.shape.clone(), t.data.clone())).map_err(input)?.into_dyn(),
+                (Input::I64 { shape, data }, _) => OrtTensor::from_array((shape.clone(), data.clone())).map_err(input)?.into_dyn(),
+            };
             values.push((name.as_str(), v));
         }
         let mut session = s.0.lock().unwrap_or_else(PoisonError::into_inner);
         let outputs = session.run(values).map_err(|e| Error::Run(e.to_string()))?;
         let mut out = Vec::with_capacity(outputs.len());
         for (_, value) in &outputs {
-            let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| Error::Run(e.to_string()))?;
+            let halves;
+            let (shape, data): (&ort::value::Shape, &[f32]) = match value.try_extract_tensor::<f32>() {
+                Ok(t) => t,
+                Err(_) => {
+                    let (shape, h) = value.try_extract_tensor::<half::f16>().map_err(|e| Error::Run(e.to_string()))?;
+                    if h.len() > MAX_ELEMENTS {
+                        return Err(Error::Run(format!("an output of {} values is larger than the runtime takes", h.len())));
+                    }
+                    halves = h.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
+                    (shape, halves.as_slice())
+                }
+            };
             if shape.len() > MAX_RANK {
                 return Err(Error::Run(format!("an output with {} dimensions", shape.len())));
             }

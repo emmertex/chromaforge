@@ -1,8 +1,8 @@
 //! Writes ONNX models (`.onnx` protobuf bytes) from Rust, so a model whose weights we hold in another form (CLIP's
 //! `.safetensors`) runs through ONNX Runtime without a second download or a Python export step.
 //!
-//! Only what our exports need: float32 and int64 initializers, nodes with int, ints and float attributes, and float32
-//! graph inputs and outputs whose dimensions are fixed or named. Field numbers are those of ONNX's `onnx.proto`
+//! Only what our exports need: float32 and int64 initializers, nodes with int, ints and float attributes, float32 or
+//! int64 graph inputs and float32 outputs whose dimensions are fixed or named. Field numbers are those of ONNX's `onnx.proto`
 //! (Apache-2.0; the message layout is read as a reference, nothing is copied). Pure safe Rust, no `ort`: builds in
 //! every target including the web, and its output can be checked by any ONNX reader.
 
@@ -58,6 +58,10 @@ fn float(out: &mut Vec<u8>, field: u64, v: f32) {
 }
 
 fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
+    typed_value_info(name, dims, FLOAT)
+}
+
+fn typed_value_info(name: &str, dims: &[Dim], data_type: u64) -> Vec<u8> {
     let mut shape = Vec::new();
     for d in dims {
         let mut dim = Vec::new();
@@ -68,7 +72,7 @@ fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
         bytes(&mut shape, 1, &dim);
     }
     let mut tensor = Vec::new();
-    int(&mut tensor, 1, FLOAT as i64);
+    int(&mut tensor, 1, data_type as i64);
     bytes(&mut tensor, 2, &shape);
     let mut ty = Vec::new();
     bytes(&mut ty, 1, &tensor);
@@ -183,6 +187,11 @@ impl Graph {
     /// A float32 graph input.
     pub fn input(&mut self, name: &str, dims: &[Dim]) {
         self.inputs.push(value_info(name, dims));
+    }
+
+    /// An int64 graph input (token ids, positions).
+    pub fn input_i64(&mut self, name: &str, dims: &[Dim]) {
+        self.inputs.push(typed_value_info(name, dims, INT64));
     }
 
     /// A float32 graph output.

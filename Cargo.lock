@@ -5140,12 +5140,16 @@ dependencies = [
  "lcc-brand",
  "lcc-color",
  "lcc-fetch",
+ "lcc-onnxrt",
  "lcc-raster",
+ "lcc-testkit",
  "log",
  "miniz_oxide 0.8.9",
  "png 0.18.1",
+ "regex",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -5395,6 +5399,7 @@ version = "26.50.1"
 name = "lcc-onnxrt"
 version = "26.50.1"
 dependencies = [
+ "half",
  "lcc-brand",
  "lcc-testkit",
  "log",
@@ -7150,6 +7155,7 @@ version = "2.0.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
 dependencies = [
+ "half",
  "libloading 0.9.1",
  "ndarray",
  "ort-sys",

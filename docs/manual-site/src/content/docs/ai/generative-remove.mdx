@@ -1,6 +1,6 @@
 ---
 title: Generative remove and fill
-description: Erase, edit or invent inside an area with a cloud image model, using your own account.
+description: Erase, edit or invent inside an area with an image model on this computer, or a cloud model with your own account.
 sidebar:
   order: 6
 ---
@@ -11,15 +11,16 @@ import { Aside } from '@astrojs/starlight/components';
 
 <Shot name="ai-remove" menu="the Remove tool in the Develop panels" alt="Remove tool with Fill Selected Mask and Generate into Selected Mask" />
 
-<Aside type="caution" title="This one is not local">
-Generative remove uploads a crop of your photo (never the whole photo or its metadata) to the service you pick. It costs money on your account and some services may train on uploads. The consent dialog shows the cost and policy before the first use of each service.
+<Aside type="caution" title="Local or online: your choice">
+With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing is paid for. The online services upload a crop of your photo (never the whole photo or its metadata) to the service you pick; they cost money on your account and some may train on uploads. The consent dialog shows an online service's cost and policy before its first use.
 </Aside>
 
 - **Where**: Edit ▸ **Remove**, the Generative tool (cloud icon). Paint over the area, then choose what happens inside it: **Remove** erases it (leave the text box empty) or follows your text as an instruction ("remove the glare", "make the shirt white"); **Generate** adds what your text says ("add a tree", "add a shadow", "add sun flare"). Either one changes only the area you painted. Or select a mask and click **Generate into Selected Mask**.
-- **Off until set up**: Settings ▸ **Generative Fill**. Paste an API key per service and **Save Key**. The Remove panel offers only services that have a key.
-- **Services**: OpenAI (default) and Black Forest Labs do all three jobs (erase, follow your text, add from your text). Stability AI and fal.ai erase only; a text request needs OpenAI or Black Forest Labs. Settings ▸ Generative Fill lists what each is best at, its limits, price per fill, whether it trains on uploads and what marks it adds. Model names live in one table in the source, so a service's newer model is a one-line change.
+- **Off until set up**: either download **FLUX.2 klein 4B** in Settings ▸ **AI Models** (about 6.7 GB, once), or paste an API key per online service in Settings ▸ **Generative Fill** and **Save Key**. The Remove panel offers only what is set up.
+- **This computer (FLUX.2 klein)**: an open model (Apache-2.0) run through ONNX Runtime, on the graphics card when it can. It does all three jobs, needs no key or consent and costs nothing. It is quick with about 8 GB of graphics memory; on the processor alone a fill takes minutes. It works at up to 1024 px per fill, so large areas come out softer, and it is less exact than the online services. The first fill after starting the app loads the model, which takes a little longer.
+- **Online services**: OpenAI (default) and Black Forest Labs do all three jobs (erase, follow your text, add from your text). Stability AI and fal.ai erase only; a text request needs OpenAI or Black Forest Labs. Settings ▸ Generative Fill lists what each is best at, its limits, price per fill, whether it trains on uploads and what marks it adds. Model names live in one table in the source, so a service's newer model is a one-line change.
 - **First Generate per service** shows the crop, its size and the cost; **Remove** or **Generate** records consent for that service. Settings withdraws it.
-- **Variations**: 1 to 4, each a paid result. Generate Again keeps earlier results; **Restore** brings back any past fill.
+- **Variations**: 1 to 4, each a paid result with an online service. Generate Again keeps earlier results; **Restore** brings back any past fill.
 - **One request or none.** An area too large for one request is refused before anything is sent. A large area is downscaled and the patch comes out softer (the panel says so).
 - **Keys** are kept in the settings folder with owner-only permissions on macOS and Linux, never in the catalog, XMP, exports or logs.
 - **Provenance**: only the pixels of the filled area are kept; hidden watermarks in the pixels may survive.
@@ -31,7 +32,7 @@ Generative remove uploads a crop of your photo (never the whole photo or its met
 
 ## Limits
 
-- Partial: no on-device generative model. Only OpenAI has been tried with a real account.
+- Partial: only OpenAI has been tried with a real account. The on-device model is new: report fills that come out wrong.
 - Adobe Firefly is not offered.
 
 <Aside type="note" title="Modern layout">
