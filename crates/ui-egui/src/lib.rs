@@ -1978,14 +1978,6 @@ impl LccApp {
                         )),
                     }
                 }
-                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
-                "photo.rotateLeft" | "photo.rotateRight" => r
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("skippedClips"))
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n > 0)
-                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
@@ -2739,6 +2731,13 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_logic` in the in-flight file)
+        let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_logic", lcc_diag::Class::Top, &[]);
+        self.logic_frame(ctx);
+        span.finish(lcc_diag::Outcome::Ok);
+    }
+
+    fn logic_frame(&mut self, ctx: &egui::Context) {
         popup_typeahead::navigate(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
@@ -3488,6 +3487,14 @@ impl LccApp {
         if self.perf.update_ms < SLOW_FRAME_MS || pass <= 10 {
             return;
         }
+        // (the recorder keeps the timings only: what ran is free text, and stays in the log)
+        let whole_ms = |ms: f64| lcc_diag::Val::U64(if ms.is_finite() && ms > 0.0 { ms.round() as u64 } else { 0 });
+        lcc_diag::event_at(
+            lcc_diag::Level::Normal,
+            lcc_diag::Subsystem::Ui,
+            "slow_frame",
+            &[("ms", whole_ms(self.perf.update_ms)), ("logic_ms", whole_ms(self.perf.logic_ms)), ("layout_ms", whole_ms(self.perf.frame_ms))],
+        );
         let ran = std::mem::take(&mut self.frame_log);
         log::warn!(
             "slow frame: {:.0} ms on the UI thread (logic {:.0} ms, layout {:.0} ms); ran: {}",
@@ -3600,8 +3607,11 @@ impl LccApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
+        let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
         self.layout(ui);
         popup_typeahead::settle(ui.ctx());
+        span.finish(lcc_diag::Outcome::Ok);
     }
 
     fn layout(&mut self, ui: &mut egui::Ui) {

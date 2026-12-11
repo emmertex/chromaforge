@@ -3,12 +3,11 @@
 //! steps: today's results, order and names; an abandoned copy's "outcome unknown"; a panicking
 //! copy; cancel and a stall at the Copy as DNG step.
 //!
-//! Unix only (Linux, macOS): Windows reads no mount list and keys a volume by its drive
-//! (`key_in`'s drive prefix shortcut), so injected mount points under one drive cannot make two
-//! volumes there and these scenarios have no Windows form yet (issue tracking Windows-native
-//! I/O coverage).
+//! On Windows the temp folders are under a drive (`C:\...`): the injected mount points are then
+//! volumes mounted in a folder of that drive (a Windows mounted folder), which
+//! `lcc_catalog::folders::volume_key` keys apart from the drive, so the same scenarios run there.
 
-#![cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+#![cfg(not(target_arch = "wasm32"))]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +26,22 @@ fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-io-transfers-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    plain(d)
+}
+
+/// `path` as the tests spell it on Windows: canonical (long names, not a temp folder's 8.3
+/// short name that a canonical path elsewhere would not match) without the verbatim `\\?\`
+/// prefix; elsewhere as given.
+fn plain(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let Ok(c) = std::fs::canonicalize(&path) else { return path };
+    let s = c.to_string_lossy().into_owned();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => c,
+    }
 }
 
 /// A scheduler context whose volumes are `mounts`, with a fake clock.
@@ -35,7 +49,7 @@ fn context(mounts: &[&Path]) -> (Arc<FakeClock>, Arc<IoContext>) {
     let points: Vec<String> = std::iter::once("/".to_string()).chain(mounts.iter().map(|p| p.to_string_lossy().into_owned())).collect();
     let clock = Arc::new(FakeClock::default());
     clock.advance(1000 * SEC);
-    let reader: crate::io_sched::mounts::MountReader = Arc::new(move || Some(Mounts::from_points(points.clone(), false)));
+    let reader: crate::io_sched::mounts::MountReader = Arc::new(move || Some(Mounts::from_points(points.clone(), Mounts::platform_folds_case())));
     (clock.clone(), Arc::new(IoContext::new(clock, reader, Duration::from_millis(1))))
 }
 
