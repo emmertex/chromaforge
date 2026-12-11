@@ -10,6 +10,18 @@ pub const VERSION: u32 = 3;
 pub const MAX_ITEMS: usize = 400;
 pub const CHUNK: usize = 1 << 20;
 pub const MAX_BLOB: u64 = 64 << 30;
+/// The largest thumbnail sent: a 512 px smart preview (its tail's decoder facts and mattes included) is
+/// a small fraction of this, so a bigger one is not a thumbnail (a hostile size is refused like
+/// [`MAX_BLOB`]'s, before any byte is read or any space is reserved).
+pub const MAX_THUMB: u64 = 32 << 20;
+
+/// The largest file sent at `depth`: [`MAX_THUMB`] for a thumbnail, else [`MAX_BLOB`].
+pub fn max_blob(depth: Depth) -> u64 {
+    match depth {
+        Depth::Thumb => MAX_THUMB,
+        Depth::None | Depth::Preview | Depth::Full => MAX_BLOB,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,5 +189,48 @@ mod tests {
         }
         assert!(serde_json::from_str::<Msg>(r#"{"t":"batch","items":[{"later":{}}]}"#).is_err());
         assert!(serde_json::from_str::<Msg>(r#"{"t":"batch"}"#).is_ok());
+    }
+
+    /// The thumbnail level adds a depth name to `Get`, `Blob` and `NotHere`, and a size cap of its own:
+    /// a wrong depth, a cut-off or garbage message is an error (never a panic), and a thumbnail is
+    /// held to [`MAX_THUMB`] where any other file is held to [`MAX_BLOB`].
+    #[test]
+    fn hostile_thumbnail_messages_are_errors_not_panics() {
+        for bad in [
+            r#"{"t":"gets","wants":[{"key":"k","depth":"thumbs"}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":"Thumb"}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":"THUMB"}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":1}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":null}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k"}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":"thumb","offset":-1}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":"thumb","offset":18446744073709551616}]}"#,
+            r#"{"t":"gets","wants":[{"key":"k","depth":["thumb"]}]}"#,
+            r#"{"t":"blob","key":"k","depth":"tiny","size":1,"offset":0}"#,
+            r#"{"t":"blob","key":"k","depth":"thumb","size":-5,"offset":0}"#,
+            r#"{"t":"blob","key":"k","depth":"thumb","size":1e99,"offset":0}"#,
+            r#"{"t":"blob","key":"k","depth":"thumb","size":"big","offset":0}"#,
+            r#"{"t":"notHere","key":"k","depth":"thumbnail","later":false}"#,
+        ] {
+            assert!(serde_json::from_str::<Msg>(bad).is_err(), "{bad}");
+        }
+        // every prefix of a good message, and bytes that aren't text, are errors or messages, never a panic
+        let good = serde_json::to_string(&Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 7 }] }).unwrap();
+        for n in 0..good.len() {
+            assert!(serde_json::from_str::<Msg>(&good[..n]).is_err(), "{n} bytes of {good}");
+        }
+        for garbage in [&[0xFFu8, 0xFE, 0x00][..], b"\0\0\0", b"{\"t\":\"gets\",\"wants\":[{\"key\":\"\xFF\"}]}", &[b'['; 10_000]] {
+            assert!(serde_json::from_slice::<Msg>(garbage).is_err());
+        }
+        // a thumbnail's size is capped well below the largest file; the other depths keep the old cap
+        assert_eq!(max_blob(Depth::Thumb), MAX_THUMB);
+        const { assert!(MAX_THUMB < MAX_BLOB) };
+        for d in [Depth::None, Depth::Preview, Depth::Full] {
+            assert_eq!(max_blob(d), MAX_BLOB);
+        }
+        // a hostile thumbnail's size is read as a number and then refused by the cap, not allocated
+        let huge = format!(r#"{{"t":"blob","key":"k","depth":"thumb","size":{},"offset":0}}"#, u64::MAX);
+        let Ok(Msg::Blob { size, depth, .. }) = serde_json::from_str::<Msg>(&huge) else { panic!("{huge}") };
+        assert!(size > max_blob(depth));
     }
 }

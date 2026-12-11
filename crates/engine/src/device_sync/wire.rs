@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use lcc_peer::Channel;
 use lcc_sync::pill::Depth;
-use lcc_sync::proto::{self, Batch, CHUNK, Get, Hello, MAX_BLOB, MAX_GETS, Msg, Refusal};
+use lcc_sync::proto::{self, Batch, CHUNK, Get, Hello, MAX_GETS, Msg, Refusal, max_blob};
 use lcc_sync::replica::Outgoing;
 
 use super::{Hub, Job, Link, Want, lock};
@@ -353,7 +353,7 @@ fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want
                     continue;
                 }
                 Msg::Blob { key, depth, size, offset }
-                    if key == w.key && depth == w.depth && size <= MAX_BLOB && offset <= size && (offset == 0 || offset == g.offset) =>
+                    if key == w.key && depth == w.depth && size <= max_blob(w.depth) && offset <= size && (offset == 0 || offset == g.offset) =>
                 {
                     (size, offset)
                 }
@@ -440,7 +440,7 @@ fn serve(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, wants: Vec<Get>) ->
             send(ch, &not_here(false))?;
             continue;
         };
-        if size > MAX_BLOB {
+        if size > max_blob(g.depth) {
             send(ch, &not_here(false))?;
             continue;
         }

@@ -325,6 +325,19 @@ mod tests {
         assert!(c.may_fetch("phone", Depth::Thumb) && c.may_fetch("phone", Depth::Preview));
     }
 
+    /// A take a peer writes is one of the five names; any other (the thumbnail level's spelled wrong, a
+    /// number, nothing) is an error, never a panic or a guess.
+    #[test]
+    fn hostile_takes_are_errors() {
+        for bad in ["thumbnail", "Thumbnails", "THUMBNAILS", "thumb", "", " thumbnails"] {
+            assert_eq!(Take::parse(bad), None, "{bad:?}");
+            assert!(serde_json::from_value::<Take>(serde_json::json!(bad)).is_err(), "{bad:?}");
+        }
+        for bad in [serde_json::json!(1), serde_json::json!(null), serde_json::json!(["thumbnails"]), serde_json::json!({"thumbnails": 1})] {
+            assert!(serde_json::from_value::<Take>(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn serve_gives_originals_but_only_the_owner_adds() {
         let mut c = coll(Grant::Serve);

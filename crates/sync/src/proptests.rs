@@ -3,6 +3,7 @@ use proptest::prelude::*;
 use crate::clock::{Lww, Stamp};
 use crate::model::{Collection, CollectionKind, CollectionMeta, DeviceInfo, Grant, Group, Mode, Take};
 use crate::pill::Depth;
+use crate::proto::Msg;
 use crate::replica::{Item, Ref, Replica};
 
 const OWNER: &str = "o";
@@ -181,6 +182,29 @@ proptest! {
         if !c.shares_with("p") {
             let out = owner.outgoing("p", 1000);
             prop_assert!(out.refs.iter().all(|r| !matches!(r, Ref::Member(..) | Ref::Photo(_))), "{:?}", out.refs);
+        }
+    }
+
+    /// Whatever bytes a peer sends, reading them as a message is an error or a message, never a panic;
+    /// and a `Gets` or `Blob` names a depth only by one of its four names.
+    #[test]
+    fn hostile_bytes_and_depth_names_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..256), depth in "[A-Za-z0-9 _-]{0,12}") {
+        let _ = serde_json::from_slice::<Msg>(&bytes);
+        for text in [
+            format!(r#"{{"t":"gets","wants":[{{"key":"k","depth":"{depth}"}}]}}"#),
+            format!(r#"{{"t":"blob","key":"k","depth":"{depth}","size":1,"offset":0}}"#),
+        ] {
+            let parsed = serde_json::from_str::<Msg>(&text);
+            prop_assert_eq!(parsed.is_ok(), ["none", "thumb", "preview", "full"].contains(&depth.as_str()), "{}", text);
+        }
+    }
+
+    /// A file's size is held to the cap of its depth: thumbnails to `MAX_THUMB`, the rest to `MAX_BLOB`.
+    #[test]
+    fn a_size_over_the_depth_cap_is_over(size in any::<u64>()) {
+        for d in [Depth::None, Depth::Thumb, Depth::Preview, Depth::Full] {
+            let cap = if d == Depth::Thumb { crate::proto::MAX_THUMB } else { crate::proto::MAX_BLOB };
+            prop_assert_eq!(size > crate::proto::max_blob(d), size > cap);
         }
     }
 }
