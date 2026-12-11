@@ -249,19 +249,40 @@ fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, to
             return Some(Reply::Ready(json!({"ok": false, "error": "this port serves control surfaces only (surface.* methods)"})));
         }
         let pipelined = PIPELINED.contains(&method.as_str());
+        // one step per request, from arrival to reply (issue #1363): a hung request names its method
+        let span = lcc_diag::span_at(
+            lcc_diag::Level::Detail,
+            lcc_diag::Subsystem::Control,
+            "request",
+            lcc_diag::Class::Top,
+            &[("method", lcc_diag::Val::text(diag_method(&method)))],
+        );
         let (req, rrx) = ControlRequest::new(method, params);
         let req = req.on_connection(conn, sink.clone());
         let state = Arc::clone(&req.state);
         tx.send(req).ok()?;
         ctx.request_repaint();
         let ctx = ctx.clone();
-        let wait: Waiter =
-            Box::new(move || await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, REPLY_TIMEOUT));
+        let wait: Waiter = Box::new(move || {
+            let reply = await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, REPLY_TIMEOUT);
+            let ok = reply.get("ok").and_then(Value::as_bool) != Some(false);
+            span.finish(if ok { lcc_diag::Outcome::Ok } else { lcc_diag::Outcome::Failed });
+            reply
+        });
         Some(if pipelined { Reply::Pipelined(wait) } else { Reply::Wait(wait) })
     });
     open.store(false, Ordering::SeqCst);
     drop(sink);
     let _ = pump.join();
+}
+
+/// A request's method as the diagnostics recorder may keep it: a protocol name (`engine.execute`), or `other` for
+/// anything that isn't one, so a client's free text never reaches the record.
+fn diag_method(method: &str) -> &str {
+    let protocol_name = !method.is_empty()
+        && method.len() <= lcc_diag::TEXT_MAX_CHARS
+        && method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if protocol_name { method } else { "other" }
 }
 
 /// Wait for a request's reply. While the app has not picked the request up and `frames` (its
@@ -606,6 +627,15 @@ mod tests {
         let r = await_reply(&rrx, &state, || n.fetch_add(1, Ordering::SeqCst), || {}, Duration::from_millis(30), Duration::from_secs(10));
         assert_eq!(r["ok"], true, "{r}");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn only_protocol_names_reach_the_diagnostics_record() {
+        assert_eq!(diag_method("engine.execute"), "engine.execute");
+        assert_eq!(diag_method("ui.inspect_2"), "ui.inspect_2");
+        for hostile in ["", "/home/someone/photo.jpg", "a b", "é", "x\n", &"a".repeat(lcc_diag::TEXT_MAX_CHARS + 1)] {
+            assert_eq!(diag_method(hostile), "other", "{hostile:?}");
+        }
     }
 
     fn timeouts() -> Timeouts {
