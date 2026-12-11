@@ -497,12 +497,16 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    slideshow: crate::slideshow::PlaybackSettings,
-    slide_layout: crate::slide::SlideSettings,
-    /// Slideshow overlays.
-    slide_overlays: crate::slide_overlay::OverlaySettings,
-    /// Slideshow intro and ending screens.
-    slide_titles: crate::slide_title::TitleSettings,
+    /// The retired slideshow settings (playback, layout, overlays, titles), kept as read for the
+    /// Slideshow module to bring over once ([`crate::slideshow_legacy`]); never made anew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slideshow: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_layout: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_overlays: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_titles: Option<serde_json::Value>,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
     /// Folder polling (issue #123).
@@ -1027,10 +1031,14 @@ impl Session {
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        self.slideshow = prefs.slideshow.sanitized();
-        self.slide_layout = prefs.slide_layout.sanitized();
-        self.slide_overlays = prefs.slide_overlays.sanitized();
-        self.slide_titles = prefs.slide_titles.sanitized();
+        {
+            use crate::slideshow_legacy::section;
+            let l = &mut self.legacy_slideshow;
+            l.playback = section(prefs.slideshow.clone());
+            l.layout = section(prefs.slide_layout.clone());
+            l.overlays = section(prefs.slide_overlays.clone());
+            l.titles = section(prefs.slide_titles.clone());
+        }
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -1658,10 +1666,10 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow: self.slideshow.clone(),
-            slide_layout: self.slide_layout.clone(),
-            slide_overlays: self.slide_overlays.clone(),
-            slide_titles: self.slide_titles.clone(),
+            slideshow: self.legacy_slideshow.playback.clone(),
+            slide_layout: self.legacy_slideshow.layout.clone(),
+            slide_overlays: self.legacy_slideshow.overlays.clone(),
+            slide_titles: self.legacy_slideshow.titles.clone(),
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),

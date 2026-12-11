@@ -394,44 +394,36 @@ fn reopening_a_library_retires_the_old_cache_so_its_jobs_cannot_write_after_a_cl
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The retired slideshow settings (#2065) are read for the Slideshow module and written back as
+/// they were; damaged ones are dropped without costing the rest of the preferences.
 #[test]
-fn slideshow_playback_settings_persist_with_the_library() {
-    let lib = temp_dir("slideshow");
+fn retired_slideshow_settings_are_kept_as_read() {
+    let lib = temp_dir("slideshow-legacy");
+    std::fs::create_dir_all(&*lib).unwrap();
+    let playback = json!({"slideDuration": 6, "fadeColor": "#000000", "someday": [1, 2]});
+    let prefs = json!({"slideshow": playback, "slideLayout": {"marginTop": 0.2}, "slideOverlays": 7, "slideTitles": null});
+    std::fs::write(lib.join("prefs.json"), prefs.to_string()).unwrap();
     {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
-        let r = s.execute("slideshow.playback", &json!({})).unwrap();
-        assert_eq!(r["slideDuration"], 4.0, "defaults: {r}");
-        let r = s
-            .execute(
-                "slideshow.playback",
-                &json!({"slideDuration": 6, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "manual": true}),
-            )
-            .unwrap();
-        assert_eq!(r["fadeColor"], "#000000");
-        // a hostile value changes nothing
-        assert!(s.execute("slideshow.playback", &json!({"slideDuration": "soon", "repeat": true})).is_err());
-        assert!(!s.slideshow.repeat);
-        drop(s);
+        let l = &s.legacy_slideshow;
+        assert_eq!(l.playback.as_ref(), Some(&playback));
+        assert_eq!(l.layout, Some(json!({"marginTop": 0.2})));
+        assert_eq!((l.overlays.as_ref(), l.titles.as_ref()), (None, None), "not objects: dropped");
+        s.save_prefs().unwrap();
+        assert!(s.execute("slideshow.layout", &json!({})).is_err(), "the retired commands are gone");
     }
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(lib.join("prefs.json")).unwrap()).unwrap();
+    assert_eq!(written["slideshow"], playback, "written back unchanged");
+    assert_eq!(written["slideLayout"], json!({"marginTop": 0.2}));
+    assert!(written.get("slideOverlays").is_none());
+    // a library that never had them writes none
+    let fresh = temp_dir("slideshow-none");
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    let r = s.execute("slideshow.playback", &json!({})).unwrap();
-    assert_eq!(
-        r,
-        json!({"slideDuration": 6.0, "fadeDuration": 2.5, "fadeColor": "#000000", "randomOrder": true, "repeat": false, "preparePreviews": true, "manual": true})
-    );
-    drop(s);
-    // out-of-range values written by hand are clamped when the library opens
-    std::fs::write(lib.join("prefs.json"), r#"{"slideshow": {"slideDuration": 1e9, "fadeDuration": -3}}"#).unwrap();
-    let s = {
-        let mut s = Session::new().with_fs();
-        s.open_library(&lib, false).unwrap();
-        s
-    };
-    assert_eq!((s.slideshow.slide_duration, s.slideshow.fade_duration), (120.0, 0.0));
-    drop(s);
-    let _ = std::fs::remove_dir_all(&lib);
+    s.open_library(&fresh, false).unwrap();
+    s.save_prefs().unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(fresh.join("prefs.json")).unwrap()).unwrap();
+    assert!(written.get("slideshow").is_none() && written.get("slideTitles").is_none(), "{written}");
 }
 
 #[test]

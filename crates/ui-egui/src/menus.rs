@@ -320,11 +320,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
     ("app.slideshowExport", "Export Slideshow", None, ""),
-    // the slideshow's playback controls (Space, ←/→ and Esc while it plays)
-    ("slideshow.togglePause", "Pause / Resume Slideshow", None, ""),
-    ("slideshow.next", "Next Slide", None, ""),
-    ("slideshow.previous", "Previous Slide", None, ""),
-    ("slideshow.end", "End Slideshow", None, ""),
     ("view.secondWindow", "Second Window", Some("Cmd+F11"), "Window"),
     ("tool.keywordPainter", "Keyword Painter", None, ""),
     ("tool.painter", "Painter", Some("Cmd+Alt+K"), "Library"),
@@ -911,12 +906,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         crate::i18n::set_language(app.ui.language);
         return Some(Ok(json!(app.ui.language)));
     }
-    // ←/→ in the full-screen slideshow (View ▸ Slideshow) step its playback; otherwise these ids are
-    // the Slideshow module's (`slideshow_ui`), which shares them
-    if app.ui.slideshow.is_some() && matches!(id, "slideshow.next" | "slideshow.previous") {
-        let now = app.tasks.repaint.clone().unwrap_or_default().input(|i| i.time);
-        return Some(crate::panels::slideshow::command(app, id, now));
-    }
     if let Some(r) = fork::run(app, id, p) {
         return Some(r);
     }
@@ -1281,7 +1270,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.lib.painter = None;
             } else if app.ui.fullscreen {
                 app.ui.fullscreen = false;
-                app.ui.slideshow = None;
             } else if !app.ui.tool.is_empty() || app.ui.mask_new.is_some() {
                 if app.ui.right == RightPanel::Masking {
                     crate::panels::masking::disarm(app);
@@ -1324,27 +1312,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.slideshow" => {
-            // the photos in view, full screen, with the playback settings (see panels::slideshow)
-            let now = ctx.input(|i| i.time);
-            let r = crate::panels::slideshow::start(app, p, now);
+            // the photos in view, full screen, with the Slideshow module's settings (slideshow_show)
+            let r = crate::slideshow_show::impromptu(app, p);
             if r.is_ok() {
                 app.toast(&ctx, crate::i18n::tr("Slideshow · Space pauses · Esc ends"));
             }
             r
         }
-        "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => {
-            let now = ctx.input(|i| i.time);
-            crate::panels::slideshow::command(app, id, now)
-        }
-        "view.slideshowOptions" => {
-            app.ui.dialog = Some(Dialog::Settings { tab: "slideshow".into() });
-            Ok(Value::Null)
-        }
+        // the slideshow's settings are the Slideshow module's panels
+        "view.slideshowOptions" => crate::module::switch(app, crate::module::ModuleId::Slideshow),
         "view.fullScreenPreview" => {
             app.ui.fullscreen = !app.ui.fullscreen;
-            if !app.ui.fullscreen {
-                app.ui.slideshow = None;
-            }
             if app.ui.fullscreen {
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
@@ -2627,16 +2605,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.dialog = Some(Dialog::CopySettings { groups, masks_off: Vec::new() });
             Ok(Value::Null)
         }
-        "dialog.slideshowExport" => {
-            let format = match p.get("format").and_then(Value::as_str) {
-                Some("jpeg") => lcc_engine::slideshow_export::Format::Jpeg,
-                Some("video") => lcc_engine::slideshow_export::Format::Video,
-                _ => lcc_engine::slideshow_export::Format::Pdf,
-            };
-            app.ui.dialog = Some(Dialog::SlideshowExport { settings: lcc_engine::slideshow_export::ExportSettings::for_format(format) });
-            Ok(Value::Null)
-        }
-        "app.slideshowExport" => crate::slideshow_export::start(app, id, p),
+        // the Slideshow module's exports (they ask for the folder) with its settings
+        "dialog.slideshowExport" => match p.get("format").and_then(Value::as_str) {
+            Some("jpeg") => app.run("slideshow.exportJpeg", json!({})),
+            Some("video") => app.run("slideshow.exportVideo", json!({})),
+            _ => app.run("slideshow.exportPdf", json!({})),
+        },
+        "app.slideshowExport" => app.run("slideshow.export", p.clone()),
         "dialog.contactSheet" => {
             app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::contact_sheet::Options::default() });
             Ok(Value::Null)
@@ -4010,7 +3985,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none()
         }
         "dialog.slideshowExport" | "app.slideshowExport" => {
-            !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
+            !cfg!(target_arch = "wasm32") && !app.ui.slides.export_busy && !app.ui.slides.export_run.as_ref().is_some_and(|r| r.running())
         }
         s if s.starts_with("panel.")
             || s.starts_with("tool.")
@@ -4073,7 +4048,6 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "app.clearRecentLibraries" => !app.ui.settings.recent_libraries.is_empty(),
         "compare.swap" | "compare.makeSelect" | "compare.set" => app.ui.view == ViewMode::Compare,
-        "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => app.ui.slideshow.is_some(),
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
             app.session.selected_with_stacks().len() >= 2 && app.merge.final_task.is_none()
         }

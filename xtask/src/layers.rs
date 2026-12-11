@@ -100,9 +100,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ml", Class::Layer(3)),
     ("video", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // the Slideshow module's logic (the one slideshow since #2065)
     ("classic-slideshow", Class::Layer(4)),
-    // slide layout and the CPU slide composer (upstream's crate; the Classic module is `classic-slideshow`)
-    ("slideshow", Class::Layer(1)),
     ("ui-egui", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
     ("surface", Class::Layer(2)),

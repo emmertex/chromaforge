@@ -1217,7 +1217,7 @@ fn unopened_session() -> Session {
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there.
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread.
     s.apple_photos_background = true;
@@ -1225,8 +1225,8 @@ fn unopened_session() -> Session {
     s
 }
 
-/// The library session with the folders face models (`<config>/models`) and slideshow templates
-/// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
+/// The library session with the folders face models (`<config>/models`) and the retired slideshow
+/// templates (`<config>/slideshow-templates`, brought into the Slideshow module once) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: bool) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
@@ -1238,7 +1238,7 @@ fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: b
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread

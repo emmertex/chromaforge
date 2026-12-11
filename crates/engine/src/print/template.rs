@@ -133,6 +133,20 @@ impl PrintTemplate {
     }
 }
 
+/// A file name (no extension) made from a template's `name`: letters, digits, spaces and `-_()`
+/// kept, anything else `_`, at most 64 characters, never a reserved Windows device name; `None`
+/// when nothing usable is left.
+pub fn file_stem(name: &str) -> Option<String> {
+    let kept: String = name.trim().chars().take(64).map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).collect();
+    let kept = kept.trim();
+    if kept.chars().all(|c| c == '_') {
+        return None;
+    }
+    let device = kept.to_ascii_uppercase();
+    let numbered = (device.starts_with("COM") || device.starts_with("LPT")) && device.len() == 4 && device.ends_with(|c: char| c.is_ascii_digit());
+    Some(if numbered || ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str()) { format!("{kept}_") } else { kept.to_string() })
+}
+
 /// `name` if no template in `taken` has it (in any case), else the first free `name (2)`,
 /// `name (3)`…, with `name` shortened to keep the result within [`MAX_NAME`] characters.
 pub fn unique_name(name: &str, taken: &[PrintTemplate]) -> String {

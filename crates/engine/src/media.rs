@@ -1345,8 +1345,6 @@ pub struct RenderJob {
     /// for others (a variant, a face tile, a hover preview).
     pub placement: Option<crate::placement::Placement>,
     pub display: Option<Arc<crate::display::Display>>,
-    /// Compose the render into a slideshow slide ([`Self::with_slide`]).
-    pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
     /// ([`crate::Session::face_job`]; `None` for every other job).
     pub preview_cut: Option<crate::face_tiles::PreviewCut>,
@@ -1476,8 +1474,8 @@ impl RenderJob {
     /// The result is only drawn (an interactive draft of a view): when the GPU renderer runs on the
     /// window's device it may hand back a texture ([`RenderResult::frame`]) instead of reading the
     /// pixels back. Ignored where pixels are needed: thumbnails (cached), a render kept as the view
-    /// preview (other than a drag's drawn-size one), a monitor profile (corrected on the CPU), a
-    /// slide, transparency and HDR texels. The display fit is then the window's drawing filter.
+    /// preview (other than a drag's drawn-size one), a monitor profile (corrected on the CPU),
+    /// transparency and HDR texels. The display fit is then the window's drawing filter.
     pub fn on_screen(mut self) -> Self {
         self.on_screen = true;
         self
@@ -1495,7 +1493,7 @@ impl RenderJob {
     /// The view render kept for this job's photo and settings ([`Self::view_cache`]), fitted to the
     /// size asked for, when it is at least that big (else `None`: render). Only for what the cached
     /// view is: a full-quality, 8-bit, whole-frame sRGB render of the photo (no HDR, display
-    /// profile, transparency or slide).
+    /// profile or transparency).
     pub fn cached_view(&self) -> Option<Rgba8> {
         let (cache, key) = self.view_cache.as_ref()?;
         if self.request.quality != Quality::Full
@@ -1506,7 +1504,6 @@ impl RenderJob {
             || self.display.is_some()
             || self.hdr_texels.is_some()
             || self.settings.hdr.enabled
-            || self.slide.is_some()
         {
             return None;
         }
@@ -1597,8 +1594,7 @@ impl RenderJob {
     /// Gets its own result key. Thumbnail jobs (rendered-thumbnail cache) are left as they are:
     /// [`crate::display::present`] converts their sRGB results.
     pub fn with_display(mut self, display: Option<Arc<crate::display::Display>>) -> Self {
-        // (a slide is composed in sRGB, backdrop colours included; the frontend presents it)
-        if self.cache.is_some() || self.slide.is_some() || self.request.depth != lcc_pipeline::OutputDepth::U8 {
+        if self.cache.is_some() || self.request.depth != lcc_pipeline::OutputDepth::U8 {
             return self;
         }
         let k = |d: &Option<Arc<crate::display::Display>>| d.as_ref().map_or(0, |d| d.id()).wrapping_mul(0xd6e8_feb8_6659_fd93);
@@ -1653,29 +1649,12 @@ impl RenderJob {
         }
     }
 
-    /// Compose the render into a slideshow slide (layout, options, backdrop): the result is the
-    /// slide, not the photo. Gets its own result key; the photo's cached view preview stays the
-    /// photo. The slide stays sRGB ([`Self::with_display`] leaves it alone).
-    pub fn with_slide(mut self, slide: Arc<crate::slide::SlideCompose>) -> Self {
-        let k = |s: &Option<Arc<crate::slide::SlideCompose>>| s.as_ref().map_or(0, |s| s.key()).wrapping_mul(0xa24b_aed4_963e_e407);
-        self.key ^= k(&self.slide);
-        self.key ^= k(&Some(slide.clone()));
-        self.slide = Some(slide);
-        self
-    }
-
-    /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
+    /// [`Self::run_photo`] inside [`Self::run`]'s guard.
     fn run_unguarded(self) -> RenderResult {
-        let slide = self.slide.clone();
-        let mut r = self.run_photo();
-        if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
-            rendered.image = slide.compose(&rendered.image);
-            rendered.deep = None;
-        }
-        r
+        self.run_photo()
     }
 
-    /// The photo's render (without slide composition).
+    /// The photo's render.
     fn run_photo(self) -> RenderResult {
         // the loupe: a cached view render of these settings at least this big is the render (a
         // built preview, or the render kept from an earlier visit, is not rendered again)
@@ -1841,7 +1820,6 @@ impl RenderJob {
                         && gpu
                         && self.cache.is_none()
                         && (self.display.is_none() || self.request.display.is_none())
-                        && self.slide.is_none()
                         && straight.is_none()
                         // (a draft is never kept as the view preview)
                         && (self.view_cache.is_none() || self.drawn_view_cache || self.request.quality != Quality::Full) =>
@@ -2792,7 +2770,6 @@ impl crate::Session {
             kept,
             placement,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,
@@ -2879,7 +2856,6 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,
@@ -2950,7 +2926,6 @@ impl crate::Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut,
             display_fit: None,
             hdr_texels: None,

@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 lcc-brand = { workspace = true }
 lcc-engine = { workspace = true }
+lcc-classic-slideshow = { workspace = true }
 lcc-codecs = { workspace = true }
 lcc-raster = { workspace = true }
 serde_json = { workspace = true }
@@ -19,6 +20,7 @@ log = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # reusable presets end to end (tests/e2e.rs): read the exported files' metadata back
 lcc-meta = { workspace = true }
+lcc-testkit = { workspace = true }
 
 # M14: end-to-end video tests encode a synthetic clip in-test and re-decode the export
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.lcc-video]

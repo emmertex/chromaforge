@@ -1,8 +1,7 @@
 //! A minimal PDF 1.4 writer for image pages: one JPEG XObject per page, explicit byte lengths and
-//! a classic cross-reference table. Used by the contact sheet ([`crate::contact_sheet`]) and the
-//! slideshow PDF export ([`crate::slideshow_export`]). It streams into any writer, so a long
-//! slideshow is never held in memory; the page tree and catalog are written last, once the
-//! number of pages is known.
+//! a classic cross-reference table. Used by the contact sheet ([`crate::contact_sheet`]). It
+//! streams into any writer, so a long document is never held in memory; the page tree and
+//! catalog are written last, once the number of pages is known.
 
 use std::io::Write;
 
@@ -32,10 +31,6 @@ impl<W: Write> Pdf<W> {
     /// Bytes written so far.
     pub(crate) fn len(&self) -> usize {
         self.pos
-    }
-
-    pub(crate) fn pages(&self) -> usize {
-        self.pages.len()
     }
 
     fn put(&mut self, b: &[u8]) -> Result<(), String> {

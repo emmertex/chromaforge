@@ -57,7 +57,6 @@ lcc-genfill = { workspace = true }
 lcc-inpaint = { workspace = true }
 lcc-psd = { workspace = true }
 lcc-actions = { workspace = true }
-lcc-slideshow = { workspace = true }
 tiff = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
