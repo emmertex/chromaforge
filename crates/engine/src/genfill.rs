@@ -209,9 +209,46 @@ pub struct Generated {
     pub warnings: Vec<String>,
 }
 
+/// A removal that was refused until the user confirms it (a mask over a tenth of the photo, or one nobody
+/// named): the app asks `question` and, on yes, runs `spot.fromMask` with `confirm`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRemoval {
+    pub mask: u32,
+    /// `fill` or `generate`.
+    pub mode: String,
+    pub question: String,
+}
+
+/// The prompt as sent: trimmed. `mode` decides its meaning (`Intent::of`): never guessed from the words.
+pub fn effective_prompt(prompt: &str) -> String {
+    // the button decides (Remove edits by instruction, Generate paints the description): the words are never guessed at
+    prompt.trim().to_string()
+}
+
+/// A Generate spot waiting for its turn: one job runs at a time, so a photo's other areas follow the first.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct QueuedGen {
+    pub photo: PhotoId,
+    /// The spot, found again by its stroke (spots are added and removed meanwhile).
+    pub stroke: u64,
+    pub provider: lcc_genfill::cloud::Provider,
+    pub prompt: String,
+    /// Generative Fill (`mode: fill`), else Remove.
+    pub fill: bool,
+    pub variations: u32,
+}
+
 /// The session's generative fill state.
 #[derive(Default)]
 pub struct GenfillState {
+    /// The photo's other areas still to generate after the running job (Generate on several areas).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub queue: std::collections::VecDeque<QueuedGen>,
+    /// Areas of the current run that failed, with the error (stroke key, message).
+    pub failed: Vec<(u64, String)>,
+    /// The removal waiting for the user's yes ([`PendingRemoval`]).
+    pub pending_removal: Option<PendingRemoval>,
     #[cfg(not(target_arch = "wasm32"))]
     pub keys: lcc_genfill::cloud::keys::KeyStore,
     consent_path: Option<PathBuf>,
@@ -769,6 +806,9 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
             p.scale * 100.0
         ));
     }
+    // a fall back to another model is said in plain words
+    #[cfg(not(target_arch = "wasm32"))]
+    warnings.extend(lcc_genfill::cloud::take_model_note());
     if w.endpoint.is_mock() {
         warnings.push("made by the local mock server (<PREFIX>_GENFILL_MOCK), not a provider".into());
     }
@@ -907,6 +947,9 @@ impl crate::Session {
             return Err("Generative Fill needs a prompt: write what to add inside the selection".into());
         }
         let pid = provider.info().id;
+        // an instruction to remove something goes to the service as a Remove, not as a description of what to paint
+        let prompt = effective_prompt(prompt);
+        let prompt = prompt.as_str();
         if self.genfill.running() {
             return Err("a generative fill is already running; wait for it or cancel it".into());
         }
@@ -1072,7 +1115,47 @@ impl crate::Session {
         };
         self.genfill.job = None;
         self.genfill.last = Some(out.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.genfill_next(&job, &out);
         Some(out)
+    }
+
+    /// After a job: start the next queued area. A failed area is noted and the rest go on; Cancel drops the rest.
+    /// When the last one is done, a failure among them is what the panel shows (with its Retry).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn genfill_next(&mut self, job: &Job, out: &Result<Generated, String>) {
+        if matches!(out, Err(e) if e == "cancelled") {
+            self.genfill.queue.clear();
+            return;
+        }
+        if let Err(e) = out {
+            self.genfill.failed.push((job.stroke, e.clone()));
+        }
+        while let Some(q) = self.genfill.queue.pop_front() {
+            let index =
+                self.develop_of(q.photo).and_then(|d| d.spots.iter().position(|s| s.stroke_key() == q.stroke && s.mode == SpotMode::Generate));
+            let Some(index) = index else { continue };
+            match self.genfill_start(q.photo, index, q.provider, &q.prompt, q.fill, q.variations) {
+                Ok(_) => return,
+                Err(e) => self.genfill.failed.push((q.stroke, e)),
+            }
+        }
+        if let Some((_, first)) = self.genfill.failed.first() {
+            let n = self.genfill.failed.len();
+            self.genfill.last = Some(Err(format!("{n} area{} could not be generated: {first}", if n == 1 { "" } else { "s" })));
+        }
+    }
+
+    /// The photo's Generate spots that have no fill yet (their strokes), `first` excluded: what Generate on several
+    /// areas sends after it.
+    pub fn genfill_waiting(&self, id: PhotoId, first: usize) -> Vec<u64> {
+        let Some(d) = self.develop_of(id) else { return Vec::new() };
+        d.spots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != first && s.mode == SpotMode::Generate && s.generated.is_none() && !s.points.is_empty())
+            .map(|(_, s)| s.stroke_key())
+            .collect()
     }
 
     /// Put a finished generation on its spot (one undo step). It always lands: on the spot it was made for, wherever

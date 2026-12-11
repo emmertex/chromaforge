@@ -29,6 +29,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 fn three_spots() -> Headless {
     let mut h = detail("panel.remove");
     assert_eq!(h.app.ui.right, RightPanel::Remove);
+    h.app.ui.spot_pins = true;
     for (x, y) in [(0.25, 0.3), (0.5, 0.6), (0.75, 0.3)] {
         exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, y]], "size": 0.03}));
     }
@@ -254,11 +255,11 @@ fn esc_deselects_spot_without_leaving_remove_tool() {
     let mut h = three_spots();
     assert_eq!(h.app.session.active_spot, Some(2));
     assert_eq!(h.app.ui.right, RightPanel::Remove);
-    assert_eq!(h.app.ui.tool, "remove");
+    assert_eq!(h.app.ui.tool, "heal", "the selected spot's tool is armed");
 
     exec(&mut h, "view.back", json!({}));
     assert_eq!(h.app.session.active_spot, None, "Esc deselects the spot");
-    assert_eq!(h.app.ui.tool, "remove", "Esc does not drop active Remove tool while a spot is selected");
+    assert_eq!(h.app.ui.tool, "heal", "Esc does not drop the armed tool while a spot is selected");
 
     exec(&mut h, "view.back", json!({}));
     assert!(h.app.ui.tool.is_empty(), "Second Esc drops the active tool mode");
@@ -323,4 +324,120 @@ fn auto_hides_the_spots_while_the_pointer_is_on_the_remove_panel() {
     h.app.ui.dragging_control = None;
     h.step();
     assert_eq!(spot_pins(&h), Vec::<String>::new());
+}
+
+/// Spot pins are hidden until H shows them. Hidden, the spot under the pointer shows its pin.
+#[test]
+fn a_clones_source_and_destination_move_on_their_own() {
+    let mut h = detail("panel.remove");
+    h.app.ui.spot_pins = true;
+    exec(&mut h, "spot.add", json!({"mode": "clone", "points": [[0.3, 0.5]], "size": 0.04}));
+    exec(&mut h, "spot.update", json!({"index": 0, "source": [0.3, 0.0]}));
+    h.settle(Duration::from_secs(120));
+    let spot = |h: &Headless| {
+        let id = h.app.session.active().expect("active photo");
+        h.app.session.develop_of(id).unwrap_or_default().spots[0].clone()
+    };
+    let drag = |h: &mut Headless, from: (f64, f64), to: (f64, f64)| {
+        let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": from.0, "y": from.1}, {"kind": "drag", "x": mid.0, "y": mid.1}, {"kind": "drag", "x": to.0, "y": to.1}, {"kind": "up", "x": to.0, "y": to.1}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(Duration::from_secs(120));
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    let places = |h: &Headless| {
+        let s = spot(h);
+        let (p, o) = (s.points[0], s.source_offset.expect("a clone has a source"));
+        ((p.x, p.y), (p.x + o.x, p.y + o.y))
+    };
+    drag(&mut h, (0.3, 0.5), (0.3, 0.7));
+    let (target, source) = places(&h);
+    assert!(near(target, (0.3, 0.7)) && near(source, (0.6, 0.5)), "the destination moved alone: {target:?} {source:?}");
+    drag(&mut h, (0.6, 0.5), (0.7, 0.3));
+    let (target, source) = places(&h);
+    assert!(near(target, (0.3, 0.7)) && near(source, (0.7, 0.3)), "the source moved alone: {target:?} {source:?}");
+}
+
+#[test]
+fn spot_pins_are_hidden_until_h_and_show_under_the_pointer() {
+    let mut h = detail("panel.remove");
+    exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.25, 0.3]], "size": 0.03}));
+    assert!(!h.app.ui.spot_pins, "hidden by default");
+    hover(&mut h, true);
+    assert!(spot_pins(&h).is_empty(), "nothing over the photo: {:?}", spot_pins(&h));
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.25, "y": 0.3}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(spot_pins(&h), vec!["spotPin:0".to_string()], "the hovered spot");
+    let r = h.request("ui.key", json!({"key": "H"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.ui.spot_pins, "H shows them");
+    assert_eq!(h.app.ui.right, RightPanel::Remove, "and the panel stays");
+}
+
+/// With a Remove spot selected a stroke adds to its selection; after + New (nothing selected) a stroke is a new spot.
+#[test]
+fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
+    let mut h = detail("panel.remove");
+    exec(&mut h, "spot.add", json!({"mode": "fill", "points": [[0.25, 0.3]], "size": 0.03}));
+    h.settle(Duration::from_secs(120));
+    let spots = |h: &Headless| {
+        let id = h.app.session.active().expect("active photo");
+        h.app.session.develop_of(id).unwrap_or_default().spots.clone()
+    };
+    let stroke = |h: &mut Headless, x: f64| {
+        let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": x, "y": 0.7}, {"kind": "drag", "x": x + 0.05, "y": 0.7}, {"kind": "up", "x": x + 0.05, "y": 0.7}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(Duration::from_secs(120));
+    };
+    stroke(&mut h, 0.6);
+    let s = spots(&h);
+    assert_eq!(s.len(), 1, "added to the selected spot");
+    assert_eq!(s[0].selection.as_ref().map(|s| s.parts.len()), Some(2), "the painted stroke and the new one");
+    exec(&mut h, "spot.select", json!({"index": null}));
+    stroke(&mut h, 0.3);
+    assert_eq!(spots(&h).len(), 2);
+    // Clone makes a clone of every stroke, whichever selection tool was picked for Remove
+    exec(&mut h, "spot.select", json!({"index": null}));
+    h.app.ui.remove_sel_tool = Some("object".into());
+    h.app.ui.tool = "clone".into();
+    h.app.ui.remove_tool = "clone".into();
+    h.settle(Duration::from_secs(120));
+    stroke(&mut h, 0.45);
+    let s = spots(&h);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.last().map(|s| (s.mode, s.selection.is_some())), Some((lcc_develop::SpotMode::Clone, false)));
+    // picking a spot arms its tool
+    exec(&mut h, "spot.select", json!({"index": 0}));
+    h.settle(Duration::from_secs(120));
+    assert_eq!(h.app.ui.tool, "fill");
+}
+
+/// Content-Aware offers its model (MI-GAN or LaMa) in the Remove panel, and it is the Settings ▸ AI Models choice.
+#[test]
+fn content_aware_offers_its_model_in_the_remove_panel() {
+    let mut h = detail("panel.remove");
+    h.step();
+    let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(!shown(&h, "button:removeFillModel-lama"), "the Remove tool has no model choice");
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeMode-fill"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(shown(&h, "button:removeFillModel-migan") && shown(&h, "button:removeFillModel-lama"));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeFillModel-lama"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.segmenter.fill_model().key(), "lama");
+    assert!(shown(&h, "button:removeGetLama"), "LaMa is not downloaded here: the panel says where to get it");
+    // the other way round: a choice made in Settings is the one the panel shows
+    exec(&mut h, "ai.models.setFillModel", json!({"model": "migan"}));
+    h.step();
+    h.step();
+    assert!(!shown(&h, "button:removeGetLama"));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeMode-heal"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(!shown(&h, "button:removeFillModel-lama"), "Heal has no model choice");
 }

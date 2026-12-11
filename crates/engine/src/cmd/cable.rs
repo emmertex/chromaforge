@@ -57,6 +57,7 @@ fn spot_of(cable: &lcc_cable::Cable, w: usize, h: usize, to_norm: &lcc_geom::Aff
         source_offset: None,
         auto: None,
         generated: None,
+        selection: None,
     })
 }
 

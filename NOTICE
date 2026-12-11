@@ -40,6 +40,7 @@ Per-file asset list: `assets/ATTRIBUTION.md`.
   OF THIS SOFTWARE.
   ```
 - `crates/raw/src/spectral_table.rs`: matrices fitted via `tools/spectral_camera_table.py` (LightCraft contributors, 2026) from `rawtoaces-data` v1.1.0 (https://github.com/AcademySoftwareFoundation/rawtoaces-data, `Apache-2.0`) and CIE 1931 CMFs (`CC-BY-4.0`). See `assets/ATTRIBUTION.md`.
+- `crates/inpaint/src/nn` (original): small ONNX interpreter for the two Content-Aware networks, which are not part of this software and are downloaded only on use/request: MI-GAN (andraniksargsyan/migan, Picsart AI Research, code + weights `MIT`, https://github.com/Picsart-AI-Research/MI-GAN) and LaMa (big-lama weights, Suvorov et al., "Resolution-robust Large Mask Inpainting with Fourier Convolutions", `Apache-2.0`, https://github.com/advimman/lama; ONNX export Carve/LaMa-ONNX). Both trained on Places2 (Zhou et al., MIT CSAIL).
 - `crates/surface`, `crates/ui-egui` / `apps/lightcraft` control-surface support, `assets/surface-icons`: ports TactileBridge, Portions Copyright (c) 2026 RAD Films - Roman Alurkoff (`MIT`; `assets/surface-icons/LICENSE.txt`). No Capture One material included.
 - `crates/develop/src/levels_table.rs`: midtone table & stage order from black-box measurement of Capture One Levels on a synthetic grey ramp (numbers only; no Capture One files/assets).
 - `crates/raw/src/vendor/nef.rs` (`MEASURED_BODIES` Nikon D7100 rows, #1248): black-box homography fit to Lightroom Classic JPEG exports of `zjqc/photographing-art` NEFs (`DSC_1316`, `DSC_2763`, `DSC_1486`); offsets only.

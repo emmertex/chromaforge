@@ -7,6 +7,10 @@ const OBJECT_MODELS: &[(&str, &str)] = &[("auto", "Automatic"), ("sam3", "SAM 3"
 
 const SCENE_MODELS: &[(&str, &str)] = &[("analysis", "Photo analysis"), ("eomt", "EoMT")];
 
+/// The Content-Aware fill choices: (command value, label).
+pub(crate) const FILL_MODELS: &[(&str, &str)] = &[("migan", "MI-GAN"), ("lama", "LaMa")];
+
+/// Settings ▸ AI Models: every AI model in one place, with its download, and where SAM 3 is kept.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let key = egui::Id::new("ai-models-error");
     let mut error: Option<String> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
@@ -175,6 +179,23 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
         ui,
         egui::RichText::new(crate::i18n::tr(
             "The photo analysis needs no download. EoMT is used once it is installed; until then the photo analysis stands in.",
+        ))
+        .color(t.text_dim),
+    );
+    crate::dialog_frame::group_end(ui);
+    crate::dialog_frame::group_begin(ui, Some("Content-Aware fill uses"));
+    let current = app.session.segmenter.fill_model().key();
+    let items: Vec<(&str, &str)> = FILL_MODELS.iter().map(|(k, l)| (*l, *k)).collect();
+    let active = FILL_MODELS.iter().position(|(k, _)| *k == current);
+    if let Some(i) = choice_row(ui, "aiFillModel", &items, active)
+        && let Some((k, _)) = FILL_MODELS.get(i)
+    {
+        *error = app.run("ai.models.setFillModel", json!({"model": k})).err();
+    }
+    crate::dialog_frame::note(
+        ui,
+        egui::RichText::new(crate::i18n::tr(
+            "MI-GAN is small and fast, and is fetched the first time Content-Aware runs. LaMa is larger and slower and can fill big areas better; it takes over once it is downloaded above.",
         ))
         .color(t.text_dim),
     );

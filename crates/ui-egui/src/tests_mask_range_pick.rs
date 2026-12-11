@@ -123,6 +123,7 @@ fn luminance_range_picks_from_the_photo() {
 #[test]
 fn a_hovered_spot_shows_both_pins() {
     let mut h = detail("panel.remove");
+    h.app.ui.spot_pins = true;
     let path: Vec<[f64; 2]> = (0..60).map(|i| [0.2 + i as f64 * 0.005, 0.5]).collect();
     exec(&mut h, "spot.add", json!({"mode": "heal", "points": path, "size": 0.02}));
     exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.8, 0.2]], "size": 0.02}));

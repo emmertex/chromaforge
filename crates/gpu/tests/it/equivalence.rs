@@ -2746,10 +2746,13 @@ fn spots_match() {
         ),
     ];
     for (name, spots) in sets {
-        let mut s = DevelopSettings::default();
-        typical(&mut s);
-        s.spots = spots;
-        check(&format!("spots: {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        // both Heal recipes: V11 blurs the surroundings in a shader, V12 reads the stroke's edge
+        for process in [lcc_develop::Process::V11, lcc_develop::Process::V12] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            typical(&mut s);
+            s.spots = spots.clone();
+            check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
     }
 }
 

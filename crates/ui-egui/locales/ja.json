@@ -2876,5 +2876,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "選んだフォルダの写真をこのフォルダにコピーします。レビューで変更できます",
   "Add to My Photos…": "マイフォトに追加…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "このフォルダの写真をレビューしてから、そのままの場所でカタログに追加します。ファイルには触れません",
-  "Base curve": "ベースカーブ"
+  "Base curve": "ベースカーブ",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "空欄のままにすると、塗った部分を取り除きます。文字を入れると、そこに描くものを指定できます。",
+  "Add to the Remove Selection": "削除の選択範囲に追加",
+  "Clear the Remove Selection": "削除の選択範囲を消去",
+  "Undo Remove Selection Step": "削除の選択範囲の操作を取り消す",
+  "Describe what to paint, or use Remove to erase.": "描く内容を説明してください。消す場合は「削除」を使います。",
+  "Show Spot Pins": "スポットのピンを表示",
+  "Show Spot Pins (H)": "スポットのピンを表示 (H)",
+  "+ New": "+ 新規",
+  "Start another Remove": "別の削除を始める"
 }

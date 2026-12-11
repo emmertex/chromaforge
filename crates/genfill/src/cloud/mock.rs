@@ -53,6 +53,8 @@ struct State {
     /// Paths whose next requests are read whole then dropped without a reply (connection breaks
     /// after the request arrived), with remaining counts.
     drops: Mutex<Vec<(String, usize)>>,
+    /// OpenAI models answered with `400 The model '…' does not exist`.
+    rejected: Mutex<Vec<String>>,
 }
 
 /// Running mock server; stops when dropped.
@@ -111,6 +113,7 @@ impl MockServer {
             next: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drops: Mutex::new(Vec::new()),
+            rejected: Mutex::new(Vec::new()),
         });
         let st = state.clone();
         std::thread::Builder::new().name("genfill-mock".into()).spawn(move || {
@@ -132,6 +135,11 @@ impl MockServer {
     /// reading them whole (counted as seen): a failure after the request reached the provider.
     pub fn drop_next(&self, prefix: &str, times: usize) {
         self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).push((prefix.to_string(), times));
+    }
+
+    /// Answer OpenAI edits that ask for `model` with the 400 the real service gives for a model the account cannot use.
+    pub fn reject_model(&self, model: &str) {
+        self.state.rejected.lock().unwrap_or_else(PoisonError::into_inner).push(model.to_string());
     }
 
     /// Requests seen so far.
@@ -254,7 +262,11 @@ fn handle(mut s: TcpStream, st: &State) {
                 return reply_json(&mut s, 400, &json!({"error": {"message": "image and mask must be PNGs of the same size"}}));
             };
             seen.image = Some((w, h));
+            let refused = seen.model.clone().filter(|m| openai && st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
+            if let Some(m) = refused {
+                return reply_json(&mut s, 400, &json!({"error": {"message": format!("The model '{m}' does not exist.")}}));
+            }
             if openai {
                 let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
                 // like the real endpoint: result has the requested size

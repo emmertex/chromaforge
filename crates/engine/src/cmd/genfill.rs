@@ -106,6 +106,8 @@ pub fn plan_json(
         "provider": pr.info().id,
         "requests": requests,
         "images": images,
+        // Generate sends every area of the photo that has no fill yet, one request set each
+        "areas": 1 + s.genfill_waiting(id, index).len(),
         "usd": (f64::from(images) * pr.info().usd_per_image * 100.0).round() / 100.0,
         "scale": plan.scale,
         "soft": plan.scale < 0.95,
@@ -196,7 +198,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider? (openai), mode?: remove|fill (remove), variations?: 1..4 (1), prompt? (mode remove: empty erases, text is an instruction edit inside the selection; mode fill: required, what to add inside the selection)}: send the spot's context crop, in one request (an area too large for one is refused before anything is sent), to the provider with YOUR key (after you accepted its terms) and store the results as patches of the photo's own pixels; the spot becomes Generative (one undo step). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Never journaled or replayed.", has_active, |s, p| {
+        cmd!(query "spot.generate", "Generate Fill", [], None, "{index? (the selected spot), provider? (openai), mode?: remove|fill (remove), variations?: 1..4 (1), prompt? (mode remove: empty erases, text is an instruction edit inside the selection; mode fill: required, what to add inside the selection), confirm?: bool (needed when it takes more than one paid request), all?: bool (also generate the photo's other Generate areas without a fill, one after the other)}: send the spot's context crop, in one request (an area too large for one is refused before anything is sent), to the provider with YOUR key (after you accepted its terms) and store the results as patches of the photo's own pixels; the spot becomes Generative (one undo step). In the app it runs in the background (activity row with ✕) → {started}; elsewhere it waits → {generated: {id, variants, scale}, warnings}. Never journaled or replayed.", has_active, |s, p| {
             let c = "spot.generate";
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -205,7 +207,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 let pr = provider(p, c)?;
                 let prompt = str_param(p, "prompt").unwrap_or_default().to_string();
                 let n = f64_or(p, "variations", 1.0).clamp(1.0, f64::from(crate::genfill::MAX_VARIATIONS)) as u32;
-                match s.genfill_start(id, i, pr, &prompt, fill_param(p, c)?, n).map_err(|e| bad(c, e))? {
+                let fill = fill_param(p, c)?;
+                // more than one paid request is confirmed first (the panel shows the estimate and sends `confirm`)
+                // Generate on every area of the photo still without a fill, not only the selected one
+                let waiting = if bool_or(p, "all", false) { s.genfill_waiting(id, i) } else { Vec::new() };
+                let ready = s.genfill.consented(pr.info().id) && s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None;
+                if ready && !bool_or(p, "confirm", false) {
+                    let (v, _) = plan_json(s, id, i, pr, n, lcc_genfill::cloud::Intent::of(fill, &prompt) == lcc_genfill::cloud::Intent::Erase).map_err(|e| bad(c, e))?;
+                    let requests = v["requests"].as_u64().unwrap_or(1) * (1 + waiting.len() as u64);
+                    if requests > 1 {
+                        return Err(bad(c, format!("This takes {requests} paid requests to {}. Confirm it (confirm: true), or ask for fewer variations or a smaller area.", pr.info().name)));
+                    }
+                }
+                s.genfill.failed.clear();
+                s.genfill.queue = waiting
+                    .into_iter()
+                    .map(|stroke| crate::genfill::QueuedGen { photo: id, stroke, provider: pr, prompt: prompt.clone(), fill, variations: n })
+                    .collect();
+                match s.genfill_start(id, i, pr, &prompt, fill, n).inspect_err(|_| s.genfill.queue.clear()).map_err(|e| bad(c, e))? {
                     None => Ok(json!({"started": true})),
                     Some(g) => Ok(json!({"generated": {"id": g.fill.id, "variants": g.fill.variants, "scale": g.fill.scale}, "warnings": g.warnings})),
                 }
@@ -315,27 +334,33 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Masked Area",
             [],
             None,
-            "{mask: id (the selected mask), mode?: fill|generate (fill), deleteMask?: bool (true)}: turn a mask (an Object selection, a brushed mask…) into a Fill or Generative spot covering it (slightly grown to take in edges and shadows); one undo step → {index, dabs}",
+            "{mask: id (a mask made for this removal; a selected mask is never assumed unless confirm), mode?: fill|generate (fill), deleteMask?: bool (true), confirm?: bool (a mask over 10 % of the photo, or one not named in `mask`, is refused until confirmed)}: turn a mask (an Object selection, a brushed mask…) into a Fill or Generative spot covering it (slightly grown to take in edges and shadows); one undo step → {index, dabs}",
             has_active,
             |s, p| {
                 let c = "spot.fromMask";
                 let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let mid = p
-                    .get("mask")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32)
-                    .or(s.active_mask)
-                    .ok_or_else(|| bad(c, "no mask selected (give `mask`)"))?;
+                let named = p.get("mask").and_then(Value::as_u64).map(|v| v as u32);
+                let mid = named.or(s.active_mask).ok_or_else(|| bad(c, "no mask selected (give `mask`)"))?;
+                let d = s.develop_of(id).ok_or_else(|| bad(c, "no photo"))?;
+                let Some(mask) = d.masks.iter().find(|m| m.id == mid) else { return Err(bad(c, "no such mask")) };
+                let mask_name = mask.name.clone();
                 let mode = match str_param(p, "mode").unwrap_or("fill") {
                     "fill" => SpotMode::Fill,
                     "generate" => SpotMode::Generate,
                     m => return Err(bad(c, format!("mode must be fill or generate, not `{m}`"))),
                 };
-                let d = s.develop_of(id).ok_or_else(|| bad(c, "no photo"))?;
-                if !d.masks.iter().any(|m| m.id == mid) {
-                    return Err(bad(c, "no such mask"));
+                let (spot, share) = spot_from_mask(s, id, mid, mode).map_err(|e| bad(c, e))?;
+                // a removal the user did not ask for by name, or one that takes a big part of the photo, is confirmed first
+                if !bool_or(p, "confirm", false)
+                    && let Some(why) = large_removal(&mask_name, share, named.is_some())
+                {
+                    s.genfill.pending_removal = Some(crate::genfill::PendingRemoval {
+                        mask: mid,
+                        mode: str_param(p, "mode").unwrap_or("fill").to_string(),
+                        question: why.clone(),
+                    });
+                    return Err(bad(c, why));
                 }
-                let spot = spot_from_mask(s, id, mid, mode).map_err(|e| bad(c, e))?;
                 let mut d = (*d).clone();
                 if bool_or(p, "deleteMask", true) {
                     d.masks.retain(|m| m.id != mid);
@@ -391,8 +416,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 match s.execute("spot.fromMask", &json!({"mask": mid, "mode": mode, "deleteMask": true})) {
                     Ok(v) => Ok(v),
                     Err(e) => {
-                        // nothing was found under the stroke: leave no empty mask behind
-                        let _ = s.execute("mask.delete", &json!({"id": mid}));
+                        // nothing was found under the stroke: leave no empty mask behind (a removal waiting for the
+                        // user's yes keeps its mask)
+                        if s.genfill.pending_removal.as_ref().is_none_or(|p| p.mask != mid) {
+                            let _ = s.execute("mask.delete", &json!({"id": mid}));
+                        }
                         Err(e)
                     }
                 }
@@ -415,13 +443,29 @@ fn prompt_points(stroke: &[[f64; 2]]) -> Vec<[f64; 2]> {
     (0..MAX_PROMPT_POINTS).filter_map(|i| stroke.get(i * last / (MAX_PROMPT_POINTS - 1)).copied()).collect()
 }
 
+/// A removal covering more than this share of the photo is asked about before it is made.
+pub const LARGE_REMOVAL: f64 = 0.10;
+
+/// The question to put to the user before a removal that takes `share` of the photo (0..1) from mask `name`,
+/// or `None` when it is small and was asked for by name.
+pub fn large_removal(name: &str, share: f64, named: bool) -> Option<String> {
+    let pct = (share * 100.0).round();
+    if share > LARGE_REMOVAL {
+        Some(format!("Remove the whole '{name}' mask area, {pct}% of the photo? Paint a smaller area, or confirm it (confirm: true)."))
+    } else if !named {
+        Some(format!("Remove the selected '{name}' mask area ({pct}% of the photo)? Choose the area to remove, or confirm it (confirm: true)."))
+    } else {
+        None
+    }
+}
+
 /// Most dabs a spot made from a mask gets.
 const MAX_DABS: usize = 900;
 /// Long edge of the render the mask is read from.
 const MASK_EDGE: usize = 1024;
 
 /// A spot whose dabs cover mask `mid` of photo `id` (read at [`MASK_EDGE`] px, uncropped).
-fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode) -> std::result::Result<Spot, String> {
+fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode) -> std::result::Result<(Spot, f64), String> {
     use lcc_pipeline::{MaskView, Overlay};
     let mut job = s.render_job(id, MASK_EDGE, MASK_EDGE, false, false).ok_or("no photo")?;
     job.request.overlay =
@@ -453,5 +497,6 @@ fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode)
         }
     }
     let size = (r / w.max(h) as f64).clamp(super::masks::SPOT_SIZE.0, super::masks::SPOT_SIZE.1);
-    Ok(Spot { mode, points, size, feather: 30.0, opacity: 100.0, source_offset: None, auto: None, generated: None })
+    let share = area as f64 / (w * h).max(1) as f64;
+    Ok((Spot { mode, points, size, feather: 30.0, opacity: 100.0, source_offset: None, auto: None, generated: None, selection: None }, share))
 }

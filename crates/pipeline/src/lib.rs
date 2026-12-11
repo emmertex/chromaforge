@@ -874,6 +874,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters.key,
         // and film dust removal before them
         film_dust_key(info, s),
+        // the process picks Heal's recipe
+        spots::heals_from_edge(s.process.process()),
     ));
     // a generated patch whose file appears (or goes) changes the image
     let mut shown: Vec<bool> = genpatch::shown(&s.spots, info.generated.as_ref()).iter().map(Option::is_some).collect();
@@ -895,9 +897,13 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters.key,
         film_dust_key(info, s),
         (&shown, &edge_fill_key),
-        format!("{:?}", info.avoid),
+        // (with the recipe Heal renders by)
+        (format!("{:?}", info.avoid), spots::heals_from_edge(s.process.process())),
     ));
-    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid)));
+    // and the network that fills a Content-Aware spot: another model draws another picture from the same settings
+    let fill_model = spots::fill_model_stamp(&s.spots);
+    let frame_lin_key = hash_of((frame_lin_key, fill_model));
+    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid), fill_model));
     // a draft's colour NR may take the half-resolution blur: its result is never a final render's
     // (the joint colour NR of V8 has no draft form)
     // (the process's filter, not whether it runs at this size: the key moves with the process even where nothing is drawn)
@@ -1200,7 +1206,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     // or its file is missing): no content-aware stand-in that looks like a poor AI result
     let skip: Vec<bool> = s.spots.iter().zip(&patches).map(|(sp, p)| p.is_some() || sp.mode == lcc_develop::SpotMode::Generate).collect();
     let avoid = genpatch::avoid_boxes(info.avoid.as_deref().map_or(&[][..], Vec::as_slice), &p.frame, img.width, img.height);
-    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid);
+    spots::apply_skipping(img, &s.spots, &p.frame, p.px_per_long, &skip, &avoid, s.process.process());
     redeye::apply(img, &p.eyes);
 }
 

@@ -174,6 +174,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.maskOverlayMode", "Cycle Mask Overlay Mode", None, "View>Tool Overlay"),
     ("view.maskOverlayColor", "Cycle Mask Overlay Color", None, "View>Tool Overlay"),
     ("view.maskPins", "Show Mask Pins", None, "View>Tool Overlay"),
+    // {show?}: the Remove tool's pins and outlines (H in the Remove panel)
+    ("view.spotPins", "Show Spot Pins", None, "View>Tool Overlay"),
     ("view.maskOverlayAuto", "Automatically Toggle Mask Overlay", None, "View>Tool Overlay"),
     ("view.maskUnselectedPins", "Show Unselected Mask Pins", Some("Alt+V"), "View>Tool Overlay"),
     // {mode?: auto | always | selected | never}: when spot and mask pins show (steps to the next
@@ -1962,6 +1964,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.mask_pins = !app.ui.mask_pins;
             }
             Ok(json!({"maskPins": app.ui.mask_pins, "unselected": app.ui.mask_unselected_pins}))
+        }
+        "view.spotPins" => {
+            app.ui.spot_pins = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.spot_pins);
+            Ok(json!({"spotPins": app.ui.spot_pins}))
         }
         "view.maskOverlayAuto" => {
             app.ui.mask_overlay_auto = p.get("auto").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay_auto);
