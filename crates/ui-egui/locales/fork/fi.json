@@ -599,6 +599,7 @@
   "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.": "Poistaa kohinaa raw-kuvista ennen kuvan muodostamista: Tarkastelu-osion tekoälykohinanpoiston määrä -liukusäädin määrää, kuinka paljon siitä näkyy. Tiedostojasi ei koskaan muuteta eikä kirjastoon tehdä lisätiedostoja: puhdistettu kuva on välimuistidataa, joka tehdään tarvittaessa uudelleen.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Poistaa kohinaa korkean ISO:n raw-kuvista. Käyttää työn aikana 1–2 Gt muistia: näytönohjaimella sekunteja kuvaa kohden, ilman minuutteja.",
   "Clear All Groups": "Tyhjennä kaikki ryhmät",
+  "Clear Analysis Results": "Tyhjennä analyysin tulokset",
   "Clear Badge": "Tyhjennä merkki",
   "Clear Body's Camera Profile": "Tyhjennä rungon kameraprofiili",
   "Clear Color Label": "Tyhjennä värimerkintä",

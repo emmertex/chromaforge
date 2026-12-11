@@ -567,6 +567,7 @@
   "Cleans noise out of raw photos and, with a model made for them, JPEG and other finished pictures (the AI Denoise Amount slider under Detail). Without a model the built-in denoiser is used.": "Прибирає шум із raw-фотографій, а з відповідною моделлю також і з JPEG та інших готових зображень (повзунок «Сила ШІ-усунення шуму» в розділі «Деталі»). Без моделі використовується вбудований шумоподавлювач.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Прибирає шум із raw-фото з високим ISO. Під час роботи використовує 1–2 ГБ пам’яті: з відеокартою секунди на фото, без неї хвилини.",
   "Clear All Groups": "Очистити всі групи",
+  "Clear Analysis Results": "Очистити результати аналізу",
   "Clear Badge": "Очистити позначку",
   "Clear Body's Camera Profile": "Очистити профіль камери корпуса",
   "Clear Color Label": "Очистити кольорову мітку",

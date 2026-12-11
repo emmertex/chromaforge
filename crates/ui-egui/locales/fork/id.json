@@ -598,6 +598,7 @@
   "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.": "Membersihkan noise dari foto raw sebelum gambar dibentuk: penggeser Jumlah pengurangan noise AI di Detail menentukan seberapa banyak hasilnya terlihat. File Anda tidak pernah diubah dan tidak ada file tambahan yang dibuat di pustaka: gambar yang sudah dibersihkan adalah data cache yang dibuat ulang bila diperlukan.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Membersihkan derau pada foto raw ber-ISO tinggi. Memakai memori 1–2 GB saat bekerja: hitungan detik per foto dengan kartu grafis, menit tanpanya.",
   "Clear All Groups": "Hapus Semua Grup",
+  "Clear Analysis Results": "Hapus hasil analisis",
   "Clear Badge": "Hapus lencana",
   "Clear Body's Camera Profile": "Hapus profil kamera bodi",
   "Clear Color Label": "Hapus label warna",

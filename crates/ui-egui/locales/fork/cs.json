@@ -574,6 +574,7 @@
   "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.": "Odstraňuje šum z fotografií raw ještě před vytvořením obrazu: posuvník Míra redukce šumu pomocí AI v části Detail určuje, nakolik se projeví. Vaše soubory se nikdy nemění a v knihovně nevznikají žádné další soubory: vyčištěný obraz je uložen v mezipaměti a v případě potřeby se vytvoří znovu.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Odstraní šum z raw fotek s vysokým ISO. Při práci využívá 1–2 GB paměti: s grafickou kartou sekundy na fotku, bez ní minuty.",
   "Clear All Groups": "Vymazat všechny skupiny",
+  "Clear Analysis Results": "Vymazat výsledky analýzy",
   "Clear Badge": "Vymazat štítek",
   "Clear Body's Camera Profile": "Zrušit profil fotoaparátu těla",
   "Clear Color Label": "Zrušit barevný štítek",

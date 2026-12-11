@@ -638,6 +638,7 @@
   "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.": "Khử nhiễu ảnh raw trước khi dựng ảnh: thanh trượt Độ mạnh khử nhiễu AI trong Chi tiết quyết định mức bạn thấy. Tệp của bạn không bao giờ bị thay đổi và không có tệp nào được tạo thêm trong thư viện: ảnh đã khử nhiễu là dữ liệu đệm, được tạo lại khi cần.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Làm sạch nhiễu trong ảnh raw ISO cao. Dùng 1–2 GB bộ nhớ khi chạy: vài giây mỗi ảnh nếu có card đồ họa, vài phút nếu không.",
   "Clear All Groups": "Xóa tất cả nhóm",
+  "Clear Analysis Results": "Xóa kết quả phân tích",
   "Clear Badge": "Xóa nhãn",
   "Clear Body's Camera Profile": "Xóa hồ sơ máy ảnh của thân máy",
   "Clear Color Label": "Xóa nhãn màu",

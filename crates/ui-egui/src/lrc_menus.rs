@@ -133,6 +133,7 @@ const LIBRARY: &[&str] = &[
     "---",
     "dialog.cull",
     "dialog.qualityScan",
+    "photo.clearAnalysis",
     "---",
     "library.toggleFilters=Enable Filters",
     "@Filter by Preset",
