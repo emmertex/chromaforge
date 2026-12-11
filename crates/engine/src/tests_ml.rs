@@ -661,7 +661,7 @@ fn search_indexing_pauses_resumes_clears_restarts_and_semantic_search_switches_o
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A fault that fails every photo (here: originals that can't be read) pauses background indexing after a run of
+/// A fault that fails every photo (here: a model whose weights have gone) pauses background indexing after a run of
 /// failures instead of going through the whole library, on every start; the row says why on hover, and resuming tries
 /// again.
 #[test]
@@ -676,19 +676,21 @@ fn a_run_of_failures_pauses_background_indexing() {
     for (i, p) in paths.iter().enumerate() {
         write_solid_png(p, [(i * 7) as u8, 100, 50, 255]);
     }
-    {
-        let mut s = Session::new().with_fs();
-        s.open_library(&lib_dir, false).unwrap();
-        let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        s.execute("library.import", &json!({"paths": list})).unwrap();
-    }
-    for p in &paths {
-        std::fs::write(p, b"not an image").unwrap();
-    }
     let mut s = Session::new().with_fs();
     s.ml_models_dir = Some(models_dir.clone());
     s.open_library(&lib_dir, false).unwrap();
     s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    // the model loads (its weights are read on first use), then its weights go
+    assert_eq!(s.execute("ml.pump", &json!({"pace": "full"})).unwrap()["ready"], true);
+    let weights = std::fs::read_dir(&models_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("model.safetensors"))
+        .find(|p| p.is_file())
+        .expect("the installed model's weights");
+    std::fs::remove_file(&weights).unwrap();
+    let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": list})).unwrap();
 
     let v = pump_ml_until(&mut s, |v| v["paused"] == true);
     assert_eq!(v["paused"], true, "{v}");
@@ -705,6 +707,50 @@ fn a_run_of_failures_pauses_background_indexing() {
     drop(again);
 
     assert_eq!(s.execute("ml.resume", &json!({})).unwrap()["paused"], false);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Photos whose pictures can't be read (corrupt originals), however many in a row, are skipped and the rest of the
+/// library is indexed: indexing doesn't pause on them (#2066), and each failure names the file.
+#[test]
+fn photos_that_cant_be_read_are_skipped_and_indexing_goes_on() {
+    let d = temp_dir("unreadable");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let bad = crate::ml::FAIL_STREAK_PAUSE as usize * 2;
+    let good = 3usize;
+    let paths: Vec<PathBuf> = (0..bad + good).map(|i| d.join("photos").join(format!("p{i:03}.png"))).collect();
+    for (i, p) in paths.iter().enumerate() {
+        write_solid_png(p, [(i * 7) as u8, 100, 50, 255]);
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib_dir, false).unwrap();
+        let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        s.execute("library.import", &json!({"paths": list})).unwrap();
+    }
+    for p in &paths[..bad] {
+        std::fs::write(p, b"not an image").unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(models_dir);
+    s.open_library(&lib_dir, false).unwrap();
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+
+    let v = pump_ml_until(&mut s, |v| v["paused"] == true || (v["indexedPhotos"] == good && v["inFlight"] == 0));
+    assert_eq!(v["paused"], false, "{v}");
+    assert_eq!(v["indexedPhotos"], good, "{v}");
+    for _ in 0..5 {
+        assert_eq!(s.execute("ml.pump", &json!({"pace": "full"})).unwrap()["paused"], false);
+    }
+    assert_eq!(s.execute("ml.indexStatus", &json!({})).unwrap()["paused"], false);
+    // the failures name the file, so it can be found
+    let live = rows(&s).into_iter().find(|t| t.failed > 0).and_then(|t| t.first_failure);
+    let ended = s.activity.finished().into_iter().find(|b| b.kind == ROW_KIND && b.failed > 0).and_then(|b| b.reasons.first().cloned());
+    let why = live.or(ended).unwrap_or_default();
+    assert!(why.contains(".png"), "{why}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

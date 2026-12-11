@@ -23,7 +23,7 @@ pub(crate) fn stand_in_shows(app: &LccApp, id: PhotoId, slot: Slot) -> bool {
     slot != Slot::Before || app.session.catalog.photo(id).is_some_and(|ph| *ph.develop == app.session.before_settings(ph))
 }
 
-/// A clip's whole decoded frame drawn into `r` through the loupe's [`Frame`]: the crop, its
+/// A clip's whole decoded frame drawn into `r` through the loupe's [`Frame`]: the quarter turns, the crop, its
 /// straighten angle and the flips pick the part of the texture that shows (the uncropped frame
 /// while the Crop tool is open). Lens corrections and perspective (Upright, Transform) bend the
 /// mapping, so a warped frame is drawn as a grid of [`VIDEO_MESH_CELLS`]² cells, each corner
@@ -32,15 +32,17 @@ fn video_frame_mesh(tex: egui::TextureId, r: Rect, frame: &Frame) -> egui::Shape
     let (w, h) = ((r.width().round() as usize).max(1), (r.height().round() as usize).max(1));
     let to_uv = frame.out_to_norm(w, h);
     let (ow, oh) = (frame.ow.max(1.0), frame.oh.max(1.0));
+    // output → the turned photo (through the warp) → the decoded frame, which is never turned itself
     let uv_of = |x: f64, y: f64| -> Point {
         let n = to_uv.apply(Point::new(x, y));
-        match &frame.warp {
+        let on_photo = match &frame.warp {
             Some(warp) => {
                 let s = warp.to_source(Point::new(n.x * ow, n.y * oh), 1);
                 if s.x.is_finite() && s.y.is_finite() { Point::new(s.x / ow, s.y / oh) } else { n }
             }
             None => n,
-        }
+        };
+        frame.photo_to_source(on_photo)
     };
     let cells = if frame.warp.is_some() { VIDEO_MESH_CELLS } else { 1 };
     let mut mesh = egui::epaint::Mesh::with_texture(tex);

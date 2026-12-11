@@ -2088,7 +2088,7 @@ impl Session {
     fn denoise_spec_with(&self, p: &Photo, mosaic: &MosaicRepair) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_active_for(p)?);
         let key = product_key(&active.fingerprint, p, mosaic);
-        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
+        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None, damage: self.media.denoise.damage.clone() }, key))
     }
 
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
@@ -2099,6 +2099,7 @@ impl Session {
         self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
         let running: Vec<PhotoId> = self.denoise.running.iter().map(|r| r.photo).collect();
         let mut now: HashMap<PhotoId, DenoiseSpec> = HashMap::new();
+        let damage = self.media.denoise.damage.clone();
         if let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active()) {
             let names: HashSet<String> =
                 products_in(&dir).into_iter().filter_map(|(p, _, _)| p.file_stem().and_then(|s| s.to_str()).map(str::to_string)).collect();
@@ -2107,7 +2108,7 @@ impl Session {
                     let Some(active) = self.denoise_active_for(p) else { continue };
                     let key = product_key(&active.fingerprint, p, &mosaic_of(p));
                     if names.contains(&key) {
-                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
+                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None, damage: damage.clone() });
                     }
                 }
             }
@@ -2475,6 +2476,42 @@ impl Session {
         self.denoise.generation += 1;
     }
 
+    /// Take in the pictures that a read found damaged (issue #1947). Each such photo stops counting as denoised (its
+    /// slider would otherwise do nothing while it says Ready), its damaged file is removed so the next request makes
+    /// it again instead of finding it "current", and the photo shows a failure that says so, with Try again. Nothing
+    /// is made again on its own: one failing disk must not queue a model run for every photo on it. Logged once a file.
+    pub(crate) fn denoise_take_damage(&mut self) {
+        let reports = self.media.denoise.damage.take();
+        if reports.is_empty() {
+            return;
+        }
+        for (path, why) in reports {
+            let ids: Vec<PhotoId> =
+                self.media.denoise.ids().into_iter().filter(|id| self.media.denoise.spec(*id).is_some_and(|s| s.product == path)).collect();
+            let Some(&first) = ids.first() else { continue };
+            let Some(key) = self.media.denoise.spec(first).map(|s| s.key.clone()) else { continue };
+            let removed = match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            let name = self.catalog.photo(first).map(|p| p.file_name.clone()).unwrap_or_default();
+            log::warn!("denoise: the cached denoised picture of {name} ({}) is damaged: {why}; removed: {removed:?}", path.display());
+            let why = match removed {
+                Ok(()) => "its saved AI Denoise picture was damaged on disk and was removed; Try again makes it again".to_string(),
+                Err(e) => {
+                    format!("its saved AI Denoise picture is damaged on disk and could not be removed ({e}); delete {} and try again", path.display())
+                }
+            };
+            for id in ids {
+                self.media.denoise.remove(id);
+                self.media.forget(id);
+                self.denoise.failed.insert(id, Failure { key: key.clone(), why: why.clone(), unsupported: false });
+            }
+            self.denoise.generation += 1;
+        }
+    }
+
     /// Delete every product of this library (they are made again when wanted).
     pub(crate) fn denoise_clear(&mut self) -> (usize, u64) {
         self.denoise_cancel(None, true);
@@ -2503,6 +2540,7 @@ impl Session {
         if self.denoise.dirty || stale {
             self.denoise_reindex();
         }
+        self.denoise_take_damage();
         self.denoise_poll();
         if !self.denoise_any_active() || self.denoise_products_dir().is_none() {
             return;
@@ -2670,7 +2708,7 @@ impl Session {
             Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
-        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make), damage: self.media.denoise.damage.clone() }, loader)))
     }
 }
 

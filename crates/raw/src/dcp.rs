@@ -72,6 +72,8 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
     if !crate::color::has_matrix(&color) {
         return Err("the profile has no colour matrix".into());
     }
+    color.raw_baseline_exposure = baseline_tag(ifd, RAW_BASELINE_EXPOSURE).unwrap_or(0.0);
+    color.dng_baseline_exposure = baseline_tag(ifd, DNG_BASELINE_EXPOSURE);
     let finite = |m: &Option<crate::Mat3>| m.as_ref().is_none_or(|m| m.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 64.0));
     if !color.color_matrix.iter().all(finite) || !color.forward_matrix.iter().all(finite) {
         return Err("the profile's colour matrices are out of range".into());
@@ -87,16 +89,36 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
 /// `ProfileCopyright` (DNG 1.2).
 const PROFILE_COPYRIGHT: u16 = 50942;
 
+/// Private tags (the TIFF range 65000-65535 is free for private use, and other readers skip unknown tags) that
+/// carry a calibration's raw and DNG baselines ([`ColorData::raw_baseline_exposure`],
+/// [`ColorData::dng_baseline_exposure`]) through a `.dcp`, so a fitted profile used as a file renders raws and
+/// converted DNGs alike as its calibration does (issue #1485). One SRATIONAL each.
+const RAW_BASELINE_EXPOSURE: u16 = 65101;
+const DNG_BASELINE_EXPOSURE: u16 = 65102;
+
+/// Largest raw or DNG baseline (EV either way) a profile's private tags may state; anything else is ignored.
+const MAX_BASELINE: f64 = 2.0;
+
+/// The first value of a private baseline tag if it is finite and at most [`MAX_BASELINE`] either way.
+fn baseline_tag(ifd: &lcc_tiff::Ifd, tag: u16) -> Option<f64> {
+    ifd.f64s(tag)?.first().copied().filter(|v| v.is_finite() && v.abs() <= MAX_BASELINE)
+}
+
 impl Dcp {
     /// Replace a raw's colour model with this profile's: matrices, illuminants, baseline exposure
     /// offset, hue/saturation map, look table and tone curve. The file's own white balance
     /// (`AsShotNeutral`, vendor multipliers, analog balance) is kept; its per-unit
     /// `CameraCalibration` is dropped, as it belongs to the file's own profile. A raw without colour tags of its own
     /// (no `BaselineExposure` either) gets the profile's per-camera raw baseline ([`ColorData::raw_baseline_exposure`]),
-    /// so it renders as bright as a converted DNG of the same photo (issue #1485).
+    /// so it renders as bright as a converted DNG of the same photo; a file with them gets the profile's DNG baseline
+    /// ([`ColorData::dng_baseline_exposure`]) in place of its own where the profile has one (issue #1485).
     pub fn apply(&self, color: &mut ColorData) {
         let p = &self.color;
-        if !crate::color::has_matrix(color) && p.raw_baseline_exposure.is_finite() {
+        if crate::color::has_matrix(color) {
+            if let Some(b) = p.dng_baseline_exposure.filter(|b| b.is_finite() && b.abs() <= MAX_BASELINE) {
+                color.baseline_exposure = b;
+            }
+        } else if p.raw_baseline_exposure.is_finite() && p.raw_baseline_exposure.abs() <= MAX_BASELINE {
             color.baseline_exposure += p.raw_baseline_exposure;
         }
         color.illuminant = p.illuminant;
@@ -503,7 +525,8 @@ pub fn resolve_camera_file(choice: &str, camera: &str, own_matrix: bool) -> Opti
 
 /// Write `dcp` as a `.dcp` file (little-endian, `IIRC`): `UniqueCameraModel`, the colour and forward matrices with
 /// their illuminants, `ProfileName`, the hue/saturation maps, look table and tone curve, `ProfileEmbedPolicy` (no
-/// restrictions), `ProfileCopyright` and `BaselineExposureOffset` (the colour's `baseline_exposure`). [`parse`] reads
+/// restrictions), `ProfileCopyright`, `BaselineExposureOffset` (the colour's `baseline_exposure`) and the private
+/// raw/DNG baseline tags of a calibration ([`RAW_BASELINE_EXPOSURE`], [`DNG_BASELINE_EXPOSURE`]). [`parse`] reads
 /// it back. Sources: DNG specification 1.7 chapter 6 (camera profile tags).
 pub fn write(dcp: &Dcp) -> Result<Vec<u8>, String> {
     let (model, name, copyright, color) = (dcp.model.as_str(), dcp.name.as_str(), dcp.copyright.as_str(), &dcp.color);
@@ -571,6 +594,13 @@ pub fn write(dcp: &Dcp) -> Result<Vec<u8>, String> {
     }
     if color.baseline_exposure != 0.0 && color.baseline_exposure.is_finite() {
         tags.push((51109, V::SRational(vec![color.baseline_exposure])));
+    }
+    let usable = |b: f64| b.is_finite() && b.abs() <= MAX_BASELINE;
+    if color.raw_baseline_exposure != 0.0 && usable(color.raw_baseline_exposure) {
+        tags.push((RAW_BASELINE_EXPOSURE, V::SRational(vec![color.raw_baseline_exposure])));
+    }
+    if let Some(b) = color.dng_baseline_exposure.filter(|b| usable(*b)) {
+        tags.push((DNG_BASELINE_EXPOSURE, V::SRational(vec![b])));
     }
     tags.sort_by_key(|(t, _)| *t);
 
@@ -754,10 +784,50 @@ mod tests {
         d.apply(&mut dng);
         assert!((dng.baseline_exposure - 0.35).abs() < 1e-12, "{}", dng.baseline_exposure);
         // a hostile value adds nothing
-        d.color.raw_baseline_exposure = f64::NAN;
-        let mut cr2 = ColorData::default();
+        for hostile in [f64::NAN, f64::INFINITY, 1e9] {
+            d.color.raw_baseline_exposure = hostile;
+            let mut cr2 = ColorData::default();
+            d.apply(&mut cr2);
+            assert!((cr2.baseline_exposure - 0.1).abs() < 1e-12);
+        }
+    }
+
+    /// Issue #1485: a profile fitted on raws alone (DNG baseline 0) has a converted DNG drop its own `BaselineExposure`,
+    /// which its tone already holds, so the DNG renders as its CR2 does; a raw is left as it was. A hostile value
+    /// leaves the DNG's own.
+    #[test]
+    fn dng_baseline_replaces_only_a_converted_dngs_own() {
+        let mut d = parse(&tiny_dcp("Canon EOS 6D")).unwrap();
+        d.color.dng_baseline_exposure = Some(0.0);
+        let dng = || ColorData { color_matrix: [Some(lcc_color::Mat3::IDENTITY), None], baseline_exposure: 0.25, ..Default::default() };
+        let (mut cr2, mut converted) = (ColorData::default(), dng());
         d.apply(&mut cr2);
-        assert!((cr2.baseline_exposure - 0.1).abs() < 1e-12);
+        d.apply(&mut converted);
+        assert_eq!(cr2.baseline_exposure, 0.0);
+        assert_eq!(converted.baseline_exposure, 0.0, "the DNG's 0.25 is dropped");
+        for hostile in [f64::NAN, f64::NEG_INFINITY, -1e9] {
+            d.color.dng_baseline_exposure = Some(hostile);
+            let mut converted = dng();
+            d.apply(&mut converted);
+            assert!((converted.baseline_exposure - 0.25).abs() < 1e-12, "{hostile}: {}", converted.baseline_exposure);
+        }
+    }
+
+    /// A calibration's raw and DNG baselines survive a `.dcp` written by [`write`], and hostile tag values read as none.
+    #[test]
+    fn baselines_round_trip_through_a_dcp_file() {
+        let mut d = parse(&tiny_dcp("Canon EOS 6D")).unwrap();
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert_eq!((back.color.raw_baseline_exposure, back.color.dng_baseline_exposure), (0.0, None), "none written");
+        d.color.raw_baseline_exposure = 0.3;
+        d.color.dng_baseline_exposure = Some(0.0);
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert!((back.color.raw_baseline_exposure - 0.3).abs() < 1e-4);
+        assert_eq!(back.color.dng_baseline_exposure, Some(0.0));
+        d.color.raw_baseline_exposure = 7.0;
+        d.color.dng_baseline_exposure = Some(f64::NAN);
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert_eq!((back.color.raw_baseline_exposure, back.color.dng_baseline_exposure), (0.0, None), "out of range");
     }
 
     #[test]

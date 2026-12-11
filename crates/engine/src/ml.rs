@@ -17,7 +17,7 @@ use std::sync::mpsc::{TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lcc_catalog::{Photo, PhotoId};
+use lcc_catalog::{Photo, PhotoId, Source};
 #[cfg(not(target_arch = "wasm32"))]
 use lcc_develop::DevelopSettings;
 use lcc_ml::{
@@ -81,6 +81,10 @@ pub(crate) const PAUSE_POLL: Duration = Duration::from_millis(25);
 /// Photos in a row that fail to index, with none indexed between them, before background indexing pauses itself: a
 /// fault that fails every photo (a model or device that can't run here) would otherwise read and decode the whole
 /// library, at full speed, on every start. Resuming (the row's button, `ml.resume`) tries again.
+///
+/// Only failures of the model count. A photo whose picture can't be read (a corrupt or unsupported original, a file
+/// that has gone) is skipped and indexing goes on (#2066): such photos come in runs of thousands in a large library
+/// (one bad card, one old camera), and pausing on them stopped overnight indexing for nothing the model could fix.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const FAIL_STREAK_PAUSE: u32 = 25;
 
@@ -434,6 +438,10 @@ pub(crate) struct State {
     pub failed_photos: HashSet<(u64, u64)>,
     /// Photos that failed in a row since one was last indexed ([`FAIL_STREAK_PAUSE`]).
     fail_streak: u32,
+    /// Photos whose job failed because their picture couldn't be read, not because of the model: their failures
+    /// don't count towards [`FAIL_STREAK_PAUSE`]. Jobs add to it, `drain_ml_results` takes from it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    unreadable: Arc<Mutex<HashSet<u64>>>,
     /// Failures this session (for [`FAILURES_LOGGED`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     failures_seen: u32,
@@ -478,6 +486,7 @@ impl Default for State {
             in_flight: HashSet::new(),
             failed_photos: HashSet::new(),
             fail_streak: 0,
+            unreadable: Arc::default(),
             failures_seen: 0,
             last_saved: None,
             last_checked: None,
@@ -1743,7 +1752,10 @@ impl Session {
                     }
                     Outcome::Failed(why) => {
                         failed += 1;
-                        self.ml.fail_streak = self.ml.fail_streak.saturating_add(1);
+                        let unreadable = self.ml.unreadable.lock().unwrap_or_else(PoisonError::into_inner).remove(&raw_id);
+                        if !unreadable {
+                            self.ml.fail_streak = self.ml.fail_streak.saturating_add(1);
+                        }
                         self.ml.failures_seen = self.ml.failures_seen.saturating_add(1);
                         let n = self.ml.failures_seen;
                         if n <= FAILURES_LOGGED || n.is_multiple_of(100) {
@@ -1853,6 +1865,11 @@ impl Session {
             let mut render_job = Some(render_job);
             let mut decoded: Option<RgbImage> = None;
             let preview = self.scan_preview_of(&photo);
+            let place = match &photo.source {
+                Source::File { path } => path.clone(),
+                Source::Demo { .. } => photo.file_name.clone(),
+            };
+            let unreadable = Arc::clone(&self.ml.unreadable);
             let enc = Arc::clone(encoder);
             let job_tag = tag.clone();
             let pace_ref = Arc::clone(&self.ml.pace);
@@ -1873,12 +1890,24 @@ impl Session {
                 let rgb_img = if let Some(img) = decoded.as_ref() {
                     img.clone()
                 } else {
-                    let rgba = preview
+                    let embedded = preview
                         .as_ref()
                         .and_then(|(path, load)| load(path, EMBED_PREVIEW_EDGE))
-                        .filter(|img| img.width.max(img.height) >= MIN_RAW_PREVIEW_EDGE)
-                        .or_else(|| render_job.take().and_then(|j| j.run().rendered.ok().map(|r| r.image)))
-                        .ok_or_else(|| JobError::Failed(format!("cannot decode preview for photo {}", id.0)))?;
+                        .filter(|img| img.width.max(img.height) >= MIN_RAW_PREVIEW_EDGE);
+                    let rgba = match embedded {
+                        Some(img) => img,
+                        None => {
+                            let rendered = render_job.take().map_or_else(|| Err("it was tried already".to_string()), |j| j.run().rendered);
+                            match rendered {
+                                Ok(r) => r.image,
+                                Err(why) => {
+                                    // the photo's fault, not the model's: skip it and go on (#2066)
+                                    unreadable.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0);
+                                    return Err(JobError::Failed(format!("cannot read the picture of photo {} ({place}): {why}", id.0)));
+                                }
+                            }
+                        }
+                    };
                     ctx.check()?;
 
                     let mut rgb = Vec::with_capacity(rgba.data.len() * 3);

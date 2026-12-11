@@ -38,6 +38,17 @@ pub const CANCELLED: &str = "export cancelled";
 /// How much of an Original's (or a DNG export's) file is read between two cancel checks.
 const SOURCE_READ_CHUNK: u64 = 8 << 20;
 
+/// An Original export of a file this large or larger is copied file to file when it is written ([`Exported::copy_of`])
+/// rather than read into memory, when nothing in the file has to be checked first (#1662).
+/// (Tests use a smaller size so they don't write hundreds of megabytes; [`SOURCE_READ_CHUNK`]'s tests stay below it.)
+const ORIGINAL_COPY_FROM: u64 = if cfg!(test) { 32 << 20 } else { 256 << 20 };
+
+/// Whether an Original export of `path` is copied file to file ([`ORIGINAL_COPY_FROM`]): from this computer's disk, as
+/// it is (not re-encoded as DNG), with no location check that reads the file.
+fn copies_original(path: &str, read_by_host: bool, dng: bool, location_checked: bool) -> bool {
+    !read_by_host && !dng && !location_checked && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= ORIGINAL_COPY_FROM)
+}
+
 /// The whole file at `path` (the source of an Original or DNG export), read in
 /// [`SOURCE_READ_CHUNK`] pieces with `check` before each, so a cancelled export stops within a
 /// large file (a movie) rather than after it. Its buffer is reserved for the file's size
@@ -2834,6 +2845,9 @@ pub struct Exported {
     /// A video clip's movie, in a temporary file (`bytes` is then empty): moved into place instead
     /// of written ([`Exported::save`]).
     pub video_file: Option<crate::export_video::TempFile>,
+    /// A large Original export's file (`bytes` is then empty): copied into place, never read into memory
+    /// ([`ORIGINAL_COPY_FROM`]).
+    pub copy_of: Option<String>,
 }
 
 impl Exported {
@@ -2850,6 +2864,9 @@ impl Exported {
 
     /// The exported file's size in bytes.
     pub fn len(&self) -> u64 {
+        if let Some(src) = &self.copy_of {
+            return std::fs::metadata(src).map_or(0, |m| m.len());
+        }
         self.video_file.as_ref().map_or(self.bytes.len() as u64, |f| f.len())
     }
 
@@ -2861,8 +2878,12 @@ impl Exported {
     /// [`MAX_MOVIE_IN_MEMORY`]: a longer one is an error saying so, never a cut or empty file). For consumers that
     /// take the file as bytes (publish services); writing to disk is [`Self::save`].
     pub fn contents(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-        let Some(f) = &self.video_file else { return Ok(std::borrow::Cow::Borrowed(&self.bytes)) };
-        match crate::bounded_read::read_bounded(&f.0, MAX_MOVIE_IN_MEMORY) {
+        let file = match (&self.video_file, &self.copy_of) {
+            (Some(f), _) => f.0.clone(),
+            (None, Some(src)) => std::path::PathBuf::from(src),
+            (None, None) => return Ok(std::borrow::Cow::Borrowed(&self.bytes)),
+        };
+        match crate::bounded_read::read_bounded(&file, MAX_MOVIE_IN_MEMORY) {
             Ok(b) => Ok(std::borrow::Cow::Owned(b)),
             Err(crate::bounded_read::ReadError::TooLarge(n)) => Err(format!(
                 "{}: the movie is {} MB, more than the {} MB that can be sent in one piece; export it to a folder instead",
@@ -3113,11 +3134,16 @@ fn prepare_as(
         }
         let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
         // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
-        let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
+        let read = session.media.file_bytes.clone();
+        let location_checked =
+            removes_location(p, &session.catalog, o) || p.meta.gps_removed.is_some() || session.catalog.saved_locations().any(|l| l.private);
+        // a large original copied file to file holds none of its bytes ([`copies_original`])
+        let held = if copies_original(path, read.is_some(), dng.is_some(), location_checked) { 0 } else { p.file_size as usize };
+        let weight = held.saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
         let work = Work::File {
             camera: p.develop.profile.camera.clone(),
             path: path.clone(),
-            read: session.media.file_bytes.clone(),
+            read,
             // the edits, and the metadata the export's choices let out (as a rendered file's, FX-137)
             packet: crate::sidecar::export_packet(p, &session.catalog, o),
             dng,
@@ -3580,6 +3606,7 @@ impl PreparedExport {
                     limit_quality: None,
                     warnings: Vec::new(),
                     video_file: Some(out.file),
+                    copy_of: None,
                 })
             }
             Work::Render(w) => {
@@ -3603,7 +3630,18 @@ impl PreparedExport {
                 lap("encode", &mut t);
                 warnings.extend(too_long);
                 warnings.extend(metadata_left_out(&opts, meta.as_ref(), &file_name));
-                Ok(Exported { file_name, bytes, width, height, sidecars: Vec::new(), gpu_fallback, limit_quality, warnings, video_file: None })
+                Ok(Exported {
+                    file_name,
+                    bytes,
+                    width,
+                    height,
+                    sidecars: Vec::new(),
+                    gpu_fallback,
+                    limit_quality,
+                    warnings,
+                    video_file: None,
+                    copy_of: None,
+                })
             }
 
             Work::File {
@@ -3624,6 +3662,22 @@ impl PreparedExport {
             } => {
                 if let Some(why) = refusal {
                     return Err(why);
+                }
+                let location_checked = remove_location || gps_cleared || !private_places.is_empty();
+                if copies_original(&path, read.is_some(), dng.is_some(), location_checked) {
+                    // copied file to file when written: a long movie is never held in memory, and nothing reads it here
+                    return Ok(Exported {
+                        file_name,
+                        bytes: Vec::new(),
+                        width: size.0,
+                        height: size.1,
+                        sidecars: vec![("xmp", packet.into_bytes())],
+                        gpu_fallback: None,
+                        limit_quality: None,
+                        warnings: Vec::new(),
+                        video_file: None,
+                        copy_of: Some(path),
+                    });
                 }
                 let bytes = match &read {
                     Some(r) => r(&path)?,
@@ -3677,6 +3731,7 @@ impl PreparedExport {
                         limit_quality: None,
                         warnings: Vec::new(),
                         video_file: None,
+                        copy_of: None,
                     });
                 };
                 if lcc_raw::probe(&bytes).is_none() {
@@ -3711,6 +3766,7 @@ impl PreparedExport {
                     limit_quality: None,
                     warnings: Vec::new(),
                     video_file: None,
+                    copy_of: None,
                 })
             }
         }
@@ -4867,9 +4923,10 @@ const NEW_NAME_TRIES: usize = 100;
 /// what is at that name is left as it is. Otherwise the sidecars written.
 fn write_group_new(write_new: NewFileWrite, e: &Exported, files: &[String]) -> Result<Option<Vec<String>>, String> {
     let Some(main) = files.first() else { return Err("no file name to write".into()) };
-    let wrote = match &e.video_file {
-        Some(f) => f.move_new_to(main)?,
-        None => write_new(main, &e.bytes)?,
+    let wrote = match (&e.video_file, &e.copy_of) {
+        (Some(f), _) => f.move_new_to(main)?,
+        (None, Some(src)) => copy_file_new(src, main)?,
+        (None, None) => write_new(main, &e.bytes)?,
     };
     if !wrote {
         return Ok(None);
@@ -4890,6 +4947,44 @@ fn write_group_new(write_new: NewFileWrite, e: &Exported, files: &[String]) -> R
         sidecars.push(sc.clone());
     }
     Ok(Some(sidecars))
+}
+
+/// Copy `src` beside `dest` (its folder made if needed) under a temporary name, for [`copy_file_replacing`] and
+/// [`copy_file_new`] to give it the name: a failed copy never leaves a cut file at `dest`.
+fn copy_beside(src: &str, dest: &str) -> Result<std::path::PathBuf, String> {
+    let d = std::path::Path::new(dest);
+    if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let part = std::path::PathBuf::from(format!("{dest}.partial"));
+    if let Err(e) = std::fs::copy(src, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{dest}: {e}"));
+    }
+    Ok(part)
+}
+
+/// A large Original's copy ([`Exported::copy_of`]) at `dest`, replacing a file there.
+fn copy_file_replacing(src: &str, dest: &str) -> Result<(), String> {
+    let part = copy_beside(src, dest)?;
+    std::fs::rename(&part, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{dest}: {e}")
+    })
+}
+
+/// [`copy_file_replacing`] for a copy that must be a new file (Unique and Skip): `Ok(false)` when the name is taken,
+/// also by a file that appeared after the caller looked.
+fn copy_file_new(src: &str, dest: &str) -> Result<bool, String> {
+    let part = copy_beside(src, dest)?;
+    let r = match lcc_catalog::safe_file::publish_new(&part, std::path::Path::new(dest)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("{dest}: {e}")),
+    };
+    // (a hard link leaves the temporary name behind; a rename has taken it)
+    let _ = std::fs::remove_file(&part);
+    r
 }
 
 /// Remove the files [`write_group_new`] just created for one photo (`main` and `sidecars`): a
@@ -4941,9 +5036,10 @@ fn write_group_replacing(
     let Some(main) = files.first() else { return Err(GroupFailed { error: "no file name to write".into(), kept: Vec::new() }) };
     // (a name that is a link counts as there: it is replaced through, not created)
     let was_there: Vec<bool> = files.iter().map(|f| std::fs::symlink_metadata(f).is_ok()).collect();
-    let first = match &e.video_file {
-        Some(f) => f.move_to(main),
-        None => write(main, &e.bytes),
+    let first = match (&e.video_file, &e.copy_of) {
+        (Some(f), _) => f.move_to(main),
+        (None, Some(src)) => copy_file_replacing(src, main),
+        (None, None) => write(main, &e.bytes),
     };
     first.map_err(|error| GroupFailed { error, kept: Vec::new() })?;
     let mut written = vec![main.clone()];
