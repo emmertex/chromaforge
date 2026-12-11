@@ -3240,7 +3240,8 @@ impl crate::Session {
     /// (unedited, uncropped): its stand-in is its own thumbnail for these settings, else its latest
     /// thumbnail or view with earlier settings when it may stand in, shrunk to the cell
     /// ([`QuickSource::Last`]), else a fast draft of its edit from the camera JPEG
-    /// ([`QuickSource::Draft`]). `None` when it has none of them: its render is the first picture.
+    /// ([`QuickSource::Draft`]), else the thumbnail render itself ([`QuickSource::Small`]: never an error where none
+    /// of those reads). `None` when it has none of them: its render is the first picture.
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
         let p = self.catalog.photo(job.photo)?.clone();
         let edge = job.request.max_w.max(job.request.max_h);
@@ -3274,7 +3275,10 @@ impl crate::Session {
                 embedded: None,
                 embedded_cache: None,
                 embedded_on_disk: false,
-                small: None,
+                // last resort: the thumbnail itself, so a latest picture that may not stand in (its look too far
+                // from this one, the browse-time picture of a raw imported with a preset) or a draft that fails
+                // never leaves the cell with an error mark (#1975)
+                small: Some(Box::new(job.clone())),
                 latest,
                 fit: Some((edge, edge)),
                 draft,
@@ -3776,6 +3780,42 @@ mod thumbnail_hash_tests {
         assert!(s.quick_thumb_job(&thumb).is_none(), "nothing rendered yet: the grid's first picture is the render of the edit");
         assert_eq!(thumb.settings.light.exposure, 0.3);
         assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
+    }
+
+    /// Issue #1975: an edited raw whose only picture is one that may not stand in for its look (a browse-time
+    /// thumbnail, then imported with a preset) gets its own thumbnail render as its grid stand-in, never the error
+    /// "no quick preview" that left the cell with a "!".
+    #[test]
+    fn an_edited_raw_whose_latest_picture_may_not_stand_in_shows_its_render() {
+        let mut s = crate::Session::new();
+        s.media.preview_loader = Some(Arc::new(|_: &str, _: usize| None));
+        s.media.file_loader = Some(Arc::new(|_: &str, _, _| Ok((lcc_raster::Rgb32f::new(48, 32), SourceInfo::default()))));
+        let mut raw = Photo::new(PhotoId(1), Source::File { path: "issue-1975.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+        // browsed: its thumbnail as shot is rendered (and kept as its latest picture)
+        assert!(s.thumb_job(PhotoId(1), 256).unwrap().run().rendered.is_ok());
+        // imported with a look far from that one
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        d.light.exposure = 3.0;
+        d.light.contrast = 80.0;
+        d.color.saturation = -100.0;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "preset".into(), edited: None }).unwrap();
+        let job = s.thumb_job(PhotoId(1), 256).unwrap();
+        let q = s.quick_thumb_job(&job).expect("a latest picture is there: a stand-in job");
+        let r = q.run();
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+        assert_eq!(r.quick, Some(QuickSource::Small), "the photo's own render, not the picture of another look");
+        // a broken decoder is the render's own error, never "no quick preview"
+        s.media.file_loader = Some(Arc::new(|_: &str, _, _| Err("unreadable".into())));
+        let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+        d.light.exposure = -3.0;
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+        let job = s.thumb_job(PhotoId(1), 256).unwrap();
+        if let Some(q) = s.quick_thumb_job(&job) {
+            assert_ne!(q.run().rendered.err().as_deref(), Some("no quick preview"));
+        }
     }
 
     /// Culling goes back and forth: a raw's rendered view is kept, so stepping back to it shows that render at once
