@@ -581,9 +581,10 @@ impl Session {
         self.segmenter.skin.pending.iter().any(|k| k.photo == id)
     }
 
-    /// Hand queued skin requests to the pool for up to [`PUMP_BUDGET`] (on-screen photo first).
+    /// Hand queued skin requests to the pool for up to [`PUMP_BUDGET`] (on-screen photo first). `web_time`: runs every
+    /// frame on the web too, where `std::time::Instant::now` panics.
     pub(crate) fn skin_pump(&mut self, polled: &mut super::Polled) {
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let on_screen = self.active();
         if let Some(i) = self.segmenter.skin.queued.iter().position(|(k, _)| Some(k.photo) == on_screen)
             && let Some(first) = self.segmenter.skin.queued.remove(i)
