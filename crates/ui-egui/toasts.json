@@ -1021,6 +1021,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/detail.rs::add_face_pill::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/detail.rs::general_interaction::toast::<crate::i18n::tr(&message)>",
    "class": "refusal",
    "note": "a spot that cannot be read"
