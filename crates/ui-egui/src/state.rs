@@ -1616,6 +1616,10 @@ pub struct UiState {
     /// together (`view.histogram.second`).
     #[serde(default, deserialize_with = "lenient")]
     pub histogram_second: String,
+    /// The histogram (with its second one) floats in a window of its own over the photo instead of
+    /// sitting at the top of the right panel, which keeps a slim bar to dock it back
+    /// (`view.histogram.float`, issue #2097).
+    pub histogram_floating: bool,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lcc_engine::pipeline::Proof,
@@ -3207,6 +3211,7 @@ impl Default for UiState {
             histogram_mode: lcc_raster::HistogramMode::default().name().into(),
             histogram_scale: lcc_raster::HistogramScale::default().name().into(),
             histogram_second: String::new(),
+            histogram_floating: false,
             soft_proof: false,
             proof: lcc_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
