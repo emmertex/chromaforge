@@ -159,6 +159,8 @@
   "Measured as part of a roll of {n}": "作為 {n} 張整卷底片的一部分測量",
   "Module: {size} KB": "模組：{size} KB",
   "Move saved location {name}": "移動儲存的位置 {name}",
+  "Move the folder “{}” into “{}”?": "將資料夾「{}」移到「{}」中？",
+  "Move “{}” into “{}”": "將「{}」移到「{}」中",
   "Moved {name} to {folder}": "已將 {name} 移至 {folder}",
   "Name this face {who}": "為此人臉命名 {who}",
   "Name {} faces": "命名 {} 張人臉",

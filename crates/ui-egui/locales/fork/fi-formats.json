@@ -169,6 +169,8 @@
   "Measured as part of a roll of {n}": "Mitattu osana filmirullaa (kuvia: {n})",
   "Module: {size} KB": "Moduuli: {size} KB",
   "Move saved location {name}": "Siirrä tallennettua sijaintia {name}",
+  "Move the folder “{}” into “{}”?": "Siirretäänkö kansio ”{}” kansioon ”{}”?",
+  "Move “{}” into “{}”": "Siirrä ”{}” kansioon ”{}”",
   "Moved {name} to {folder}": "{name} siirretty kansioon {folder}",
   "Name this face {who}": "Nimeä nämä kasvot {who}",
   "Name {} faces": "Nimeä {} kasvot",

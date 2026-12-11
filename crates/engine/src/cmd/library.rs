@@ -975,7 +975,8 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
             let ids = s.catalog.query(&f, &Sort::default());
-            if ids.is_empty() {
+            // (a folder made in the app is listed, and chosen, before a photo is in it: issue #2000)
+            if ids.is_empty() && !s.catalog.folder_kept_within(path) {
                 return Err(bad("library.source", format!("{path}: no photo in the catalog was imported from it")));
             }
             if covers_other_disks(s, path, &ids) {
@@ -1280,13 +1281,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
                 let ids = s.catalog.query(&f, &Sort::default());
-                if ids.is_empty() {
+                // folders made in the app are listed without photos (issue #2000): they go too
+                let unkeep = s.catalog.folder_unkeep_ops(path);
+                if ids.is_empty() && unkeep.is_empty() {
                     return Err(bad(C, format!("{path}: no photo in the catalog was imported from it")));
                 }
                 if covers_other_disks(s, path, &ids) && !bool_or(p, "disk", false) {
                     return Err(bad(C, format!("{path} holds whole disks: pass `disk: true` to remove everything on them")));
                 }
-                mark_deleted(s, &ids, "Remove Folder from Catalog")?;
+                let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
+                ops.extend(s.catalog.remove_from_stacks_ops(&ids));
+                ops.extend(unkeep);
+                s.commit("Remove Folder from Catalog", Op::Batch { ops })?;
                 if s.filter.library_folder.as_deref().is_some_and(|c| lcc_catalog::query::folder_within(c, path)) {
                     s.filter.library_folder = None;
                 }
@@ -1327,7 +1333,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // taking a label off always works, also once the folder's photos are gone
                 let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-                if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() {
+                if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() && !s.catalog.folder_kept_within(path) {
                     return Err(bad(C, format!("{path}: no photo in the catalog was imported from it")));
                 }
                 if label.is_none() && s.catalog.folder_record(path).is_none() {
