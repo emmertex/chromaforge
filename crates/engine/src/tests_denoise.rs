@@ -468,25 +468,80 @@ fn a_model_that_fails_fails_the_export_and_is_not_retried_by_the_queue() {
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// Flip one bit in the last strip of the product at `path`: its header and length still look current (issue #1947).
+fn flip_one_bit(path: &Path, key: &str) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    std::fs::write(path, bytes).unwrap();
+    assert!(lcc_denoise::product::is_current(path, key), "header/length still look current");
+}
+
 #[test]
 fn a_corrupt_cache_with_a_current_header_never_silently_exports_the_plain_photo() {
     let mut x = setup("corrupt-export", true);
     let id = photo(&x.s);
     set_amount(&mut x.s, 100.0);
     let options = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
-    export_photo(&mut x.s, id, &options, 1).unwrap();
+    let decode = |bytes: &[u8]| {
+        let d = lcc_codecs::decode(bytes, lcc_codecs::DecodeOptions::fit(160, 160)).unwrap();
+        let w = d.to_working();
+        w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / (w.data.len() * 3) as f64
+    };
+    let good = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     let spec = x.s.media.denoise.spec(id).unwrap().clone();
-    let mut bytes = std::fs::read(&spec.product).unwrap();
-    for byte in bytes.iter_mut().rev().take(64) {
-        *byte ^= 0xff;
-    }
-    std::fs::write(&spec.product, bytes).unwrap();
-    assert!(lcc_denoise::product::is_current(&spec.product, &spec.key), "header/length still look current");
+    flip_one_bit(&spec.product, &spec.key);
     x.s.media.forget(id);
-    let error = export_photo(&mut x.s, id, &options, 1).err().unwrap();
-    assert!(error.contains("AI Denoise picture could not be read"), "{error}");
+    // the export finds the damage, throws the file away and makes it again (as it would a missing one)
+    let runs = x.runs.load(Ordering::Relaxed);
+    let again = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
+    assert!(x.runs.load(Ordering::Relaxed) > runs, "the model ran again");
+    assert!((again - good).abs() < 1e-3, "denoised as before: {again} vs {good}");
+    assert!(lcc_denoise::product::verify(&spec.product, &spec.key).is_ok(), "the file made again is intact");
+    // the export dealt with it: the photo is not reported damaged afterwards
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Issue #1947: a cached picture damaged on disk (one bit, length and header intact) no longer counts as ready. The
+/// read that meets it reports it; the photo then says so, the file is removed (not "current" any more), nothing is
+/// made again on its own, and Try again makes it again so the Amount slider works once more.
+#[test]
+fn a_damaged_cached_picture_is_reported_and_made_again_only_when_asked() {
+    let mut x = setup("damaged-render", true);
+    let id = photo(&x.s);
+    let plain = rendered_mean(&mut x.s, id);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let denoised = rendered_mean(&mut x.s, id);
+    assert!(denoised < plain - 3.0, "denoised {denoised} vs plain {plain}");
+    let spec = x.s.media.denoise.spec(id).unwrap().clone();
+    flip_one_bit(&spec.product, &spec.key);
+    // as after a restart: the decoded pictures are gone, the index still lists the file
+    x.s.media.forget(id);
+    let _ = rendered_mean(&mut x.s, id);
+    let runs = x.runs.load(Ordering::Relaxed);
+    for _ in 0..20 {
+        x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    }
+    match x.s.denoise_photo_state(id) {
+        PhotoState::Failed { why, unsupported } => assert!(why.contains("damaged") && !unsupported, "{why}"),
+        other => panic!("a damaged picture is not ready: {other:?}"),
+    }
+    assert!(!spec.product.exists(), "the damaged file is removed, so it is not taken for current again");
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "the render no longer claims it");
+    assert!((rendered_mean(&mut x.s, id) - plain).abs() < 0.01, "honestly plain");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "nothing is made again on its own");
+    assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["ready"], 0);
+    // Try again
+    let r = x.s.execute("denoise.queue", &json!({"ids": [id.0], "retry": true})).unwrap();
+    assert_eq!(r["added"], 1, "{r}");
+    pump_until_ready(&mut x.s, 1);
+    assert!(x.runs.load(Ordering::Relaxed) > runs);
+    assert!((rendered_mean(&mut x.s, id) - denoised).abs() < 0.01, "the slider works again");
+    let _ = std::fs::remove_dir_all(&x.dir);
 }
 
 #[test]
@@ -682,7 +737,7 @@ fn an_x_trans_photo_shows_its_denoised_picture_binned_and_at_full_size() {
         repair: Default::default(),
     };
     assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
-    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), make: None };
+    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), ..Default::default() };
     for (max_edge, binned) in [(128, true), (100_000, false)] {
         let (plain, denoised, _) = crate::files::load_vec_pair(bytes.clone(), max_edge, &twin, crate::media::LoadOptions::default()).unwrap();
         assert_eq!(plain.width < 371, binned, "max_edge {max_edge}: {}×{}", plain.width, plain.height);
@@ -1631,7 +1686,7 @@ fn a_photo_with_a_gain_map_shows_its_denoised_picture_binned_and_at_full_size() 
         repair: Default::default(),
     };
     assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
-    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), make: None };
+    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), ..Default::default() };
     for (max_edge, binned) in [(128, true), (100_000, false)] {
         let (plain, denoised, _) = crate::files::load_vec_pair(bytes.clone(), max_edge, &twin, crate::media::LoadOptions::default()).unwrap();
         assert_eq!(plain.width < 370, binned, "max_edge {max_edge}: {}×{}", plain.width, plain.height);

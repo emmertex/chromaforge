@@ -27,6 +27,7 @@ Requirements: ≥20 raws of one camera model across varied lighting (daylight, s
    - Outputs `out/<Make>_<Model>.json` (for submission) and `out/<Make>_<Model>.<look>.dcp` (local testing only via `camera.importDcp`; never publish).
    - Prints held-out ΔE00 vs current renderer. If camera-JPEG fit beats calibration on raws without matrices, sets `"ownMatrixOnly": true` (default only for own-matrix DNGs; looks remain selectable).
    - **Mixed raw + converted DNG set** (≥3 each): fits `raw_baseline_exposure` so raws match DNGs' `BaselineExposure` (issue #1485; omitted if unmixed).
+   - **Raws only** (no converted DNG): writes `dng_baseline_exposure: 0`, so converted DNGs drop their own `BaselineExposure`, which the fitted tone already holds (issue #1485). The `.dcp` files carry both values in private tags 65101/65102.
 6. Submit JSON (Discord calibration thread or repo issue); `--contributor` optional.
 
 ## Other editors
@@ -41,7 +42,7 @@ Requirements: ≥20 raws of one camera model across varied lighting (daylight, s
 
 ## Output JSON & privacy
 
-Allow-listed aggregate numbers only (checked on write & `add`): make/model, 2 color + 2 forward matrices, optional hue/sat maps, `raw_baseline_exposure`, per-look exposure offset + tone curve + optional look table, evidence (photo/sample counts, WB buckets, hue coverage, held-out ΔE00), optional contributor + tool version. No image content, filenames, dates, serials, locations, or lens data.
+Allow-listed aggregate numbers only (checked on write & `add`): make/model, 2 color + 2 forward matrices, optional hue/sat maps, `raw_baseline_exposure`, `dng_baseline_exposure`, per-look exposure offset + tone curve + optional look table, evidence (photo/sample counts, WB buckets, hue coverage, held-out ΔE00), optional contributor + tool version. No image content, filenames, dates, serials, locations, or lens data.
 
 ## Developer commands
 

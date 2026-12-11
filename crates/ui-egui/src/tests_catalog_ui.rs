@@ -383,9 +383,22 @@ fn file_splits_recent_catalogs_from_the_actions_on_the_open_catalog() {
             );
         }
         let catalog = ids("Catalog");
-        for id in ["dialog.exportCatalog", "catalog.backup", "catalog.checkIntegrity", "library.compact", "app.renameLibrary"] {
+        for id in ["dialog.exportCatalog", "catalog.backup", "catalog.checkIntegrity", "library.compact", "app.renameLibrary", "app.revealCatalog"] {
             assert!(catalog.iter().any(|c| c == id), "Catalog ▸ lists {id} (modern: {modern}): {catalog:?}");
         }
+        let reveal = file.iter().find_map(|n| match n {
+            MenuNode::Submenu { label, children, .. } if label == "Catalog" => children.iter().find_map(|c| match c {
+                MenuNode::Item { id, label, .. } if id == "app.revealCatalog" => Some(label.clone()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(
+            reveal.as_deref(),
+            Some(crate::i18n::tr(crate::menus::catalog_reveal_label())),
+            "Catalog ▸ names the file manager (modern: {modern})"
+        );
+        assert_ne!(reveal.as_deref(), Some(crate::i18n::tr(crate::menus::reveal_label())), "worded apart from Photo ▸ Show in Finder");
         assert!(!file.iter().any(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Libraries")), "no Libraries submenu is left");
         groups.push((heads, recent, catalog));
     }

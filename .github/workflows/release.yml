@@ -1143,43 +1143,10 @@ jobs:
           DISPLAY_NAME: ${{ needs.version.outputs.display_name }}
           REPO: ${{ github.repository }}
         run: |
-          # the files are named under brand.toml's release_repository when set (the old name,
-          # after a rename: what installed builds accept; GitHub redirects it), else this repository
-          # (this step runs in out/, beside the checkout: read the key from ../brand.toml directly)
-          release_repo="$(awk -F'"' '/^\[/ { in_product = ($0 == "[product]") } in_product && $1 ~ /^release_repository *= */ { print $2; exit }' ../brand.toml)"
-          if [ -n "$release_repo" ]; then
-            REPO="${release_repo#https://github.com/}"
-            REPO="${REPO%/}"
-          fi
-          rm -f latest.json latest.json.new
-          notes="$(gh release view "$TAG" --json body --jq .body)"
-          jq -n --arg version "$VERSION" --arg name "$DISPLAY_NAME v$VERSION" \
-                --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-                --arg tag "$TAG" --arg repo "$REPO" --arg notes "$notes" \
-                --argjson pre "$PRERELEASE" '{
-            version: $version,
-            name: $name,
-            pub_date: $date,
-            notes: $notes,
-            releases: [{
-              tag: $tag,
-              name: $name,
-              notes: $notes,
-              date: $date,
-              prerelease: $pre,
-              assets: []
-            }]
-          }' > latest.json
-          # every asset on the draft (the platforms' files) becomes an entry, with its size and SHA-256
-          while read -r f size; do
-            sha="$(awk -v name="$f" '$2 == name { print $1; exit }' SHA256SUMS.txt)"
-            [ -n "$sha" ] || { echo "::error::no checksum for $f"; exit 1; }
-            jq --arg name "$f" --arg url "https://github.com/$REPO/releases/download/$TAG/$f" \
-               --arg sha "$sha" --argjson size "$size" \
-               '.releases[0].assets += [{name: $name, url: $url, size: $size, sha256: $sha}]' \
-               latest.json > latest.json.new
-            /bin/mv -f latest.json.new latest.json
-          done <assets.txt
-          jq -e '.version != "" and (.releases[0].assets | length) > 0' latest.json >/dev/null
+          # packaging/latest-json.sh writes it (crates/updater's tests run the same script and read
+          # its output with the updater's parser); the files are named under brand.toml's
+          # release_repository when set, else this repository
+          notes_file="$RUNNER_TEMP/latest-notes.md"
+          gh release view "$TAG" --json body --jq .body >"$notes_file"
+          NOTES_FILE="$notes_file" BRAND_TOML=../brand.toml bash ../packaging/latest-json.sh .
           gh release upload "$TAG" --clobber latest.json
-          jq -r '.releases[0].assets[] | "\(.name) \(.size) \(.sha256)"' latest.json

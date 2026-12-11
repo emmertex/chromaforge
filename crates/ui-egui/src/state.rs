@@ -870,7 +870,7 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
-/// The graphics interface for GPU rendering (`AppSettings::gpu_backend`).
+/// The graphics interface for GPU rendering and the window (`AppSettings::gpu_backend`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuBackend {
@@ -2042,6 +2042,10 @@ pub struct UiState {
     /// kept location; it stays while browsing below it (see `panels::left::local_places`).
     #[serde(skip)]
     pub local_browse_root: Option<String>,
+    /// A folder chosen for the Export module's settings column while no Export dialog was open
+    /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_folder: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -2093,8 +2097,6 @@ pub struct UiState {
     /// What the secondary window shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's own filter bar (its grid and filmstrip).
-    pub second_filter: crate::panels::second::SecondFilter,
     /// The secondary window's filmstrip.
     pub second_filmstrip: bool,
     /// The grid cell under the pointer (the secondary window's Live loupe).
@@ -3299,7 +3301,6 @@ impl Default for UiState {
             book: Default::default(),
             second_mode: Default::default(),
             second_locked: None,
-            second_filter: Default::default(),
             second_filmstrip: true,
             hovered_photo: None,
             lib: Default::default(),
@@ -3329,6 +3330,7 @@ impl Default for UiState {
             confirmed_suggestions: Default::default(),
             local_roots: Vec::new(),
             local_browse_root: None,
+            export_module_folder: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),
