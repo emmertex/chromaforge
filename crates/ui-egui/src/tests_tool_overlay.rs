@@ -204,7 +204,7 @@ fn mask_pins_follow_the_tool_overlay_and_show_pins() {
     assert_eq!(h.app.session.active_mask, Some(2));
     let both = vec!["maskPin:1:0".to_string(), "maskPin:2:0".to_string()];
     hover(&mut h, false);
-    assert!(pins(&h, "maskPin:").is_empty(), "Auto: hidden with the pointer away");
+    assert_eq!(pins(&h, "maskPin:"), both, "Auto: mask pins stay with the pointer away");
     hover(&mut h, true);
     assert_eq!(pins(&h, "maskPin:"), both);
     exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
