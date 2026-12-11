@@ -291,6 +291,7 @@ const WINDOW: &[&str] = &[
     "view.slideshow=Impromptu Slideshow",
     "---",
     "@Panels",
+    "@Second Histogram",
     "@Screen Mode",
     "@Lights Out",
     "@Secondary Display",

@@ -319,6 +319,8 @@ mod tests_histogram_drag;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
+mod tests_histogram_panel;
+#[cfg(test)]
 mod tests_hover_pointer;
 #[cfg(test)]
 mod tests_i18n_coverage;
@@ -1803,6 +1805,7 @@ impl LccApp {
         if id == "develop.beginInteraction" {
             self.end_midi_interaction();
         }
+        folder_poll::let_go_for(self, id);
         if let Some(r) = edit_in::intercept(self, id, &params) {
             return r.map_err(CommandError::from);
         }
@@ -3733,6 +3736,7 @@ impl LccApp {
         camera_roll::poll(self, &ctx);
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
+        panels::left::folder_drag_feedback(self, &ctx);
         panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);

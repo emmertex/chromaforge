@@ -1492,7 +1492,7 @@ pub fn auto_scroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
 /// pointer is near its top or bottom edge, so rows beyond the visible part can be reached. Call
 /// inside the scroll area.
 fn drag_auto_scroll(app: &LccApp, ui: &egui::Ui) {
-    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() {
+    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() && app.ui.dragging_folder.is_none() {
         return;
     }
     let view = ui.clip_rect();
@@ -2160,8 +2160,15 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
         Some(b) => (b.as_str(), format!("{spoken}, {b}")),
         None => (name, spoken),
     };
-    let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, Sense::click(), mark);
+    // a folder (not a disk, nor a row covering several) can be dragged onto another to move it there
+    let movable = n.selectable && !n.volume;
+    let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
+    let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, sense, mark);
+    if movable && resp.drag_started_by(egui::PointerButton::Primary) {
+        app.ui.dragging_folder = Some(n.path.clone());
+    }
     folder_drop_target(app, ui, &resp, n, key, open_id, open);
+    folder_onto_folder(app, ui, &resp, n, key, open_id, open);
     let mut toggled = false;
     if !n.children.is_empty() {
         let tr = tree_toggle(app, ui, &resp, indent, key, open_id, open, format!("libraryFolderToggle:{}", n.path));
@@ -2272,6 +2279,113 @@ fn spring_open(app: &mut LccApp, ui: &egui::Ui, n: &FolderNode, key: &str, open_
     } else {
         // keep the clock running while the pointer rests
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Why the folder `dragged` can't be dropped on the Folders row `target`, translated: a row covering
+/// several disks, the folder itself or one inside it, or the folder it is in already. `None`: it can.
+pub(crate) fn folder_drop_refused(dragged: &str, target: &FolderNode) -> Option<String> {
+    let parent = std::path::Path::new(dragged).parent().map(|p| p.to_string_lossy().to_string());
+    if !target.selectable {
+        Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it").to_string())
+    } else if lcc_catalog::query::folder_within(&target.path, dragged) {
+        Some(crate::i18n::tr("A folder can't move into itself").to_string())
+    } else if parent.is_some_and(|p| same_folder(&p, &target.path)) {
+        Some(crate::i18n::tr_format!("Already in “{}”", target.name))
+    } else {
+        None
+    }
+}
+
+/// A Folders row while another folder is dragged (issue #2000): a release moves the dragged folder
+/// into this one on disk (`folder.move`, one undo step), asked first as a drop of photos is
+/// (Settings → Confirm before moving). Held over a closed row, it opens; a row it can't go into
+/// stays dark and a release there says why.
+fn folder_onto_folder(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, n: &FolderNode, key: &str, open_id: egui::Id, open: &mut bool) {
+    let Some(dragged) = app.ui.dragging_folder.clone() else { return };
+    if !pointer_over_row(ui, resp.rect) {
+        return;
+    }
+    let released = ui.input(|i| i.pointer.primary_released());
+    // the row it was picked up from: nothing to say there
+    if same_folder(&dragged, &n.path) {
+        if released {
+            app.ui.dragging_folder = None;
+        }
+        return;
+    }
+    spring_open(app, ui, n, key, open_id, open);
+    let leaf = |p: &str| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+    let (name, into_name) = (leaf(&dragged), leaf(&n.path));
+    if let Some(why) = folder_drop_refused(&dragged, n) {
+        super::grid::drag_hint(ui.ctx(), crate::i18n::tr("Can't be moved here").to_string());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        if released {
+            app.ui.dragging_folder = None;
+            app.toast(ui.ctx(), why);
+        }
+        return;
+    }
+    super::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Move “{}” into “{}”", name, into_name));
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_stroke(resp.rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    if released {
+        app.ui.dragging_folder = None;
+        if app.ui.settings.ask_before_move {
+            app.ui.dialog = Some(crate::state::Dialog::MoveFolder { path: dragged, into: n.path.clone(), name, into_name, dont_ask: false });
+        } else if let Err(e) = move_folder(app, &dragged, &n.path) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
+/// While a Folders row is dragged: its name (or where a drop would put it) at the pointer; the
+/// drag ends when the button is up or on Esc (the drop targets act on the release frame, before
+/// this runs).
+pub fn folder_drag_feedback(app: &mut LccApp, ctx: &egui::Context) {
+    let Some(path) = app.ui.dragging_folder.clone() else { return };
+    let (released, down, pos, esc) =
+        ctx.input(|i| (i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos(), i.key_pressed(egui::Key::Escape)));
+    if released || !down || esc {
+        app.ui.dragging_folder = None;
+        return;
+    }
+    let Some(pos) = pos else { return };
+    let frame = ctx.cumulative_frame_nr();
+    let hint = ctx.data(|d| d.get_temp::<(u64, String)>(egui::Id::new("drag-photos-hint"))).filter(|(f, _)| *f == frame).map(|(_, text)| text);
+    let text = hint.unwrap_or_else(|| lcc_catalog::folders::folder_label(&path));
+    let t = Tokens::get(ctx);
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    egui::Area::new(egui::Id::new("drag-folder")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(ctx, |ui| {
+        egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
+            let label = ui.add(egui::Label::new(egui::RichText::new(text).color(egui::Color32::WHITE).font(t.semibold(12.0))).extend());
+            register(ui.ctx(), "dragFolder", label.rect);
+        });
+    });
+}
+
+/// Move the folder `path` into the folder `into` on disk (`folder.move`, one undo step), then
+/// bring its row into view in its new place (what the grid shows stays as it was).
+pub(crate) fn move_folder(app: &mut LccApp, path: &str, into: &str) -> Result<serde_json::Value, String> {
+    let r = app.run("folder.move", json!({"path": path, "into": into}))?;
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    if let Some(row) = r.field("path").as_str().and_then(|to| folder_row_of(&tree, to)) {
+        app.ui.reveal_folder = Some(row.path.clone());
+    }
+    Ok(r)
+}
+
+/// Show the folder `dir` as a click on its Folders row does, and bring the row into view (the
+/// folders above it open and the sidebar scrolls to it). Nothing when Folders has no row for it.
+/// The app does it, not the person: it is no step of Undo, whose next step stays what made the
+/// folder.
+pub(crate) fn show_folder(app: &mut LccApp, dir: &str) {
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    let Some(path) = folder_row_of(&tree, dir).map(|n| n.path.clone()) else { return };
+    let shown = app.without_view_steps(|app| app.run("library.source", json!({"kind": "libraryFolder", "path": path})));
+    if shown.is_ok() {
+        app.ui.left_panel = true;
+        app.ui.reveal_folder = Some(path);
     }
 }
 
@@ -2743,11 +2857,9 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                     crate::pick::ask(app, "folder.move", &params, "into", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
                 if let crate::pick::Picked::Now(v) = picked
                     && let Some(into) = v.into_iter().next()
+                    && let Err(e) = move_folder(app, path, &into)
                 {
-                    match app.run("folder.move", json!({"path": path, "into": into})) {
-                        Ok(_) => {}
-                        Err(e) => app.toast_error(ui.ctx(), e),
-                    }
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }

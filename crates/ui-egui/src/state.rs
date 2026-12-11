@@ -1616,6 +1616,10 @@ pub struct UiState {
     /// together (`view.histogram.second`).
     #[serde(default, deserialize_with = "lenient")]
     pub histogram_second: String,
+    /// The histogram (with its second one) floats in a window of its own over the photo instead of
+    /// sitting at the top of the right panel, which keeps a slim bar to dock it back
+    /// (`view.histogram.float`, issue #2097).
+    pub histogram_floating: bool,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lcc_engine::pipeline::Proof,
@@ -1952,6 +1956,9 @@ pub struct UiState {
     /// An album or folder row being dragged in the sidebar (dropped on a folder to move it there).
     #[serde(skip)]
     pub dragging_album: Option<u64>,
+    /// A Folders row being dragged (its path): dropped on another folder, it moves there on disk.
+    #[serde(skip)]
+    pub dragging_folder: Option<String>,
     /// A sidebar section being dragged by its header (dropped between sections to move it there).
     #[serde(skip)]
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
@@ -2999,6 +3006,15 @@ pub enum Dialog {
         /// numbered per library, so in another one they name other photos.
         library: u64,
     },
+    /// Confirm moving a folder dropped on another Folders row into that folder on disk
+    /// (`folder.move`). `name` and `into_name`: what the question calls the two.
+    MoveFolder {
+        path: String,
+        into: String,
+        name: String,
+        into_name: String,
+        dont_ask: bool,
+    },
     /// Photo ▸ Delete Rejected Photos…: how many rejects the view has, and whether their files go
     /// to the system trash too (`library.deleteRejected`).
     DeleteRejected {
@@ -3195,6 +3211,7 @@ impl Default for UiState {
             histogram_mode: lcc_raster::HistogramMode::default().name().into(),
             histogram_scale: lcc_raster::HistogramScale::default().name().into(),
             histogram_second: String::new(),
+            histogram_floating: false,
             soft_proof: false,
             proof: lcc_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -3288,6 +3305,7 @@ impl Default for UiState {
             reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
+            dragging_folder: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
             mask_curve_channel: "master".into(),

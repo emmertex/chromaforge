@@ -1703,16 +1703,24 @@ enum ClearWhat {
 
 /// A photo's analysis with `what` taken out (`None` when nothing is left). Clearing culling keeps a quality scan and the
 /// sharpness it measured; clearing quality keeps culling's measures, and drops the whole record when it held only the scan.
+/// The AI aesthetic score (#488) is neither: it comes from the semantic index, so every clear keeps it.
 fn cleared_analysis(a: Option<Analysis>, what: ClearWhat) -> Option<Analysis> {
     let a = a?;
-    match what {
-        ClearWhat::All => None,
+    let ai = Analysis { ai_aesthetic: a.ai_aesthetic, ..Analysis::default() };
+    let next = match what {
+        ClearWhat::All => ai,
         ClearWhat::Quality => {
+            // a record that held only the scan (and the sharpness it measured) goes with it
             let has_cull = a.cull_score.is_some() || a.suggested.is_some() || a.aesthetic.is_some() || a.group.is_some() || a.eyes_open.is_some();
-            has_cull.then_some(Analysis { quality: None, ..a })
+            if has_cull { Analysis { quality: None, ..a } } else { ai }
         }
-        ClearWhat::Culling => a.quality.map(|q| Analysis { sharpness: q.sharpness, quality: Some(q), ..Analysis::default() }),
-    }
+        ClearWhat::Culling => match a.quality {
+            Some(q) => Analysis { sharpness: q.sharpness, quality: Some(q), ..ai },
+            None => ai,
+        },
+    };
+    // nothing left but defaults: no record at all
+    (next != Analysis::default()).then_some(next)
 }
 
 /// Remove stored Image Quality Scanner and/or Assisted Culling results (issue #1769) in one undo step. Flags, ratings,
@@ -2570,6 +2578,14 @@ mod tests {
         s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
         let p = s.catalog.photo(id).unwrap();
         assert_eq!((p.analysis, p.flag), (None, Flag::Pick), "the results go, the flag stays");
+        // the AI aesthetic score is not a scan result: it stays
+        let with_ai = Analysis { ai_aesthetic: Some(7.0), ..both };
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(with_ai) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().analysis, Some(Analysis { ai_aesthetic: Some(7.0), ..Analysis::default() }));
+        s.undo_step().unwrap();
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
         s.undo_step().unwrap();
         assert_eq!(s.catalog.photo(id).unwrap().analysis, Some(both), "one undo brings everything back");
 

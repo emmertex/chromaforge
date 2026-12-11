@@ -159,6 +159,8 @@
   "Measured as part of a roll of {n}": "{n} 枚のロールの一部として測定",
   "Module: {size} KB": "モジュール: {size} KB",
   "Move saved location {name}": "保存済みの場所 {name} を移動",
+  "Move the folder “{}” into “{}”?": "フォルダー「{}」を「{}」の中に移動しますか？",
+  "Move “{}” into “{}”": "「{}」を「{}」の中に移動",
   "Moved {name} to {folder}": "{name} を {folder} に移動しました",
   "Name this face {who}": "この顔に名前を付ける {who}",
   "Name {} faces": "{} 件の顔に名前を付ける",
