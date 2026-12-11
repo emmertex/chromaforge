@@ -690,6 +690,9 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
     if count("readLeftOut") > 0 {
         rows.push((crate::i18n::tr("Could not be read, left out").to_string(), count("readLeftOut").to_string()));
     }
+    if count("readDamaged") > 0 {
+        rows.push((crate::i18n::tr("  damaged on disk (failed checksum)").to_string(), count("readDamaged").to_string()));
+    }
     if count("readEventsFailed") > 0 {
         rows.push((crate::i18n::tr("Changes that could not be applied").to_string(), count("readEventsFailed").to_string()));
     }

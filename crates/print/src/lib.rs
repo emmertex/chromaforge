@@ -14,7 +14,7 @@ pub mod testprinter;
 pub mod text;
 
 pub use job::{
-    Destination, ImageSettings, LayoutStyle, PackageSpec, PageOptions, PrintColor, PrintIntent, PrintMedia, PrintSettings, PrintSharpening,
+    CutGuides, Destination, ImageSettings, LayoutStyle, PackageSpec, PageOptions, PrintColor, PrintIntent, PrintMedia, PrintSettings, PrintSharpening,
 };
 
 /// Errors from building, rendering or sending a print.

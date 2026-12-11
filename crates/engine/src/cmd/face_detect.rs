@@ -6,7 +6,8 @@
 //! made do not matter), the detector runs on it, and the faces come back as fractions of the photo's width
 //! and height, the same frame face regions from XMP use. Unless `apply` is false, they are added to the photo as
 //! unnamed face regions in one undoable step; earlier detections are replaced, and regions that came from XMP (or
-//! that you drew or named) are never touched. Like every region edit it is catalog-only: no sidecar is written.
+//! that you drew or named) are never touched. Its unnamed boxes stay in the catalog: they are never written to a sidecar
+//! (`crate::sidecar`), which is not rewritten for them.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -419,9 +420,8 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(raw).ok_or_else(|| bad(C, format!("unknown device `{raw}`")))?;
                     let adapters = lcc_gpu::faces::available_devices();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad(C, format!("unknown graphics card `{raw}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
@@ -861,7 +861,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Detect Faces",
             ["Library", "Faces"],
             None,
-            "{ids?, wait?: bool (false: runs in the background, an activity row, and `faces.detectPump` takes the results), apply?: bool (default true), score?: 0.65, maxFaces?: 200, fine?: bool (true: also looks in tiles, for the small faces of group photos)} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the open MediaPipe face model (Apache-2.0; download it first: `ai.models.download {id: \"face\", acknowledged: true}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
+            "{ids?, wait?: bool (false: runs in the background, an activity row, and `faces.detectPump` takes the results), apply?: bool (default true), score?: 0.65, maxFaces?: 200, fine?: bool (true: also looks in tiles, for the small faces of group photos)} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the open MediaPipe face model (Apache-2.0; download it first: `ai.models.download {id: \"face\", acknowledged: true}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; unnamed detections are never written to the sidecar, which is not touched",
             has_selection,
             detect
         ),

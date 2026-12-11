@@ -258,6 +258,7 @@ impl Journal {
         // the load did is protective: the id counters lie past every key in the store, unreadable records included.
         // What a repair WOULD change is found on a copy and reported.
         report.misfiled = db.misfiled();
+        report.checksum_failed = db.damaged();
         report.damage_found = catalog.damage_found();
         if db.counters_lifted() {
             report.damage_found.push(crate::RepairNote {

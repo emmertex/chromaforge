@@ -26,7 +26,7 @@ sidebar:
 - **The Image Quality Scanner scores technical quality only**: sharpness, noise, exposure and JPEG artifacts. A sharp, clean photo of a dull subject still scores high there: aesthetic judgement is the separate [AI aesthetic score](../../ai/aesthetic/) (on the CLIP model) and Assisted Culling's Aesthetic and Suggested Stars.
 - **Lightroom catalog import** is one-way and approximate; some rules and settings do not carry over.
 - **Tethered capture** over USB is untested on real camera bodies; not on Android.
-- **Slideshow video export** and sound on Linux/BSD are unfinished; print colour management is partial; no CMYK printer profiles (by decision).
+- **Slideshow movies** are H.264 or ProRes only (no AV1 or WebM); print colour management is partial; no CMYK printer profiles (by decision).
 - **Multi-photo metadata editing** does not show "mixed" values.
 - **Folder-watch URL scheme** is not registered with the operating system.
 

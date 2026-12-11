@@ -1701,6 +1701,13 @@ pub struct UiState {
     /// (mask, component, the drag's start in image coordinates).
     #[serde(skip)]
     pub mask_drawing: Option<(u32, usize, lcc_geom::Point)>,
+    /// The Path tool's drag in hand (#1613): mask, component, anchor, and what is dragged
+    /// ([`crate::panels::path_tool::PathPart`]).
+    #[serde(skip)]
+    pub path_drag: Option<(u32, usize, usize, crate::panels::path_tool::PathPart)>,
+    /// The Lasso's trace while it is drawn (normalized, in the coordinates of the mask it goes into).
+    #[serde(skip)]
+    pub lasso_trace: Vec<lcc_geom::Point>,
     /// Mask IDs whose sub-actions are collapsed in the masking panel.
     #[serde(default)]
     pub collapsed_masks: std::collections::HashSet<u32>,
@@ -1973,7 +1980,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lcc_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove".
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "path", "lasso", "wbPicker", "straighten", "remove".
     pub tool: String,
     /// The panel layout a picker ([`is_picker`]) was armed in: when it changes (another tab, mixer mode, curve
     /// channel or panel) the picker is put away.
@@ -2196,9 +2203,6 @@ pub struct UiState {
     /// A preset folder being dragged (its path; onto another to nest it).
     #[serde(skip)]
     pub dragging_preset_group: Option<String>,
-    /// A running slideshow (full screen; see [`crate::panels::slideshow`]).
-    #[serde(skip)]
-    pub slideshow: Option<Box<crate::panels::slideshow::Run>>,
     /// The Slideshow module (templates, saved slideshows, the slide settings).
     pub slides: crate::slideshow_ui::SlideshowState,
     /// The Web module's templates, template folders and Show Guides.
@@ -2294,9 +2298,6 @@ pub struct UiState {
     /// The start-up update check is currently in flight.
     #[serde(skip)]
     pub startup_update_checking: bool,
-    /// The Print dialog's page, selection and drag.
-    #[serde(skip)]
-    pub print: crate::print_view::PrintUi,
 }
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
@@ -2366,6 +2367,7 @@ impl Dialog {
             max_per_person: 0,
             rebuild_embeddings: false,
             recognize_after: true,
+            skip_unlikely: false,
         }
     }
 }
@@ -2432,15 +2434,8 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
-    /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
-    /// and the selected cell are [`UiState::print`].
-    Print,
     ContactSheet {
-        options: lcc_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lcc_engine::slideshow_export::ExportSettings,
+        options: lcc_engine::creations::ContactSheetOptions,
     },
     /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
     /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
@@ -2697,6 +2692,9 @@ pub enum Dialog {
         /// Run a suggestion recognition pass immediately after prototype training completes.
         #[serde(default = "default_true")]
         recognize_after: bool,
+        /// Leave out the detailed search where a quick look at the whole photo finds no face (issue #2030).
+        #[serde(default)]
+        skip_unlikely: bool,
     },
     /// Library ▸ Image Quality Scanner… (issue #1313): score photos for technical
     /// quality (blur, noise, exposure, JPEG blockiness) in the background and flag them Pick /
@@ -3162,6 +3160,8 @@ impl Default for UiState {
             tool_photo: None,
             mask_held: None,
             mask_drawing: None,
+            path_drag: None,
+            lasso_trace: Vec::new(),
             collapsed_masks: Default::default(),
             expanded_masks: Default::default(),
             view: ViewMode::Detail,
@@ -3357,7 +3357,6 @@ impl Default for UiState {
             caps_lock: false,
             alternatives_same_edit: true,
             fullscreen: false,
-            slideshow: None,
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
@@ -3440,7 +3439,6 @@ impl Default for UiState {
             update_checked_at: 0.0,
             update_pending: None,
             startup_update_checking: false,
-            print: Default::default(),
         }
     }
 }

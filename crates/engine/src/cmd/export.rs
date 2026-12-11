@@ -223,16 +223,8 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original; one activity row (✕ stops it between photos, and then no file is written); refused while another export is running",
-            always, |s, p| {
-                let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                crate::export::ensure_none_running(&s.activity).map_err(|e| bad("export.contactSheet", e))?;
-                let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run_with_row(&s.activity)).map_err(|e| bad("export.contactSheet", e))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
-                Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
-            }
+            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
+            always, crate::creations::contact_sheet_cmd
         ),
         cmd!(
             "export.presets",

@@ -892,6 +892,13 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 crate::i18n::tr_format!("Trained prototypes from {faces} confirmed faces across {people} people.", faces = trained, people = people),
             );
         }
+    } else if maintenance.field("state").as_str() == Some("complete") {
+        // a scan's summary, once (issue #2030): how many photos were scanned and how many were left out
+        let task_id = maintenance.field("taskId").as_u64();
+        if task_id.is_some() && task_id != app.caches.faces_maintenance_notified {
+            app.caches.faces_maintenance_notified = task_id;
+            app.toast(ctx, scan_summary(maintenance));
+        }
     }
     app.caches.faces_peak = v.field("peak").as_u64().unwrap_or(0);
     let busy = app.caches.faces_active && (app.caches.faces_pending > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0);
@@ -911,6 +918,17 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(secs) = wait {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs));
     }
+}
+
+/// What a finished Face Maintenance scan did: photos scanned, skipped as already scanned, and left out by the quick look.
+pub(crate) fn scan_summary(status: &Value) -> String {
+    let n = |key: &str| status.field(key).as_u64().unwrap_or(0);
+    crate::i18n::tr_format!(
+        "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.",
+        scanned = n("scanned"),
+        skipped = n("skipped"),
+        unlikely = n("unlikely")
+    )
 }
 
 fn due(rows: &[Value], watched: Vec<String>) -> (Vec<String>, Vec<String>) {
