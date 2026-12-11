@@ -3,7 +3,10 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`).
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`),
+//! and the photo's regions (`mwg-rs:Regions`: named faces, faces ignored here as `IgnoredFace`,
+//! pets, focus; not the unnamed faces Detect Faces found) when they differ from the sidecar's own
+//! list (issue #1799).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
 //! otherwise the save fails.
 //!
@@ -316,9 +319,9 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
             .then(|| lcc_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords)),
         // A sidecar that has `mwg-rs:Regions` at all (even an empty list) was written by an app that
         // knows about regions, so it's authoritative: its list, empty or not, replaces the catalog's.
-        // One without it (most writers, the app's own included, which keeps another app's
-        // `mwg-rs:Regions` byte for byte but never writes one) says nothing about regions, and the
-        // photo's are kept.
+        // One without it (most writers) says nothing about regions, and the photo's are kept. The
+        // app writes the photo's own list ([`REGIONS`]); faces ignored here that a list leaves out
+        // are kept on read ([`keep_own_faces`]).
         regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
         regions_drawn_on: d.regions_drawn_on(),
         regions_turn: d.regions_drawn_on().map(|_| d.regions_turn()),
@@ -484,6 +487,25 @@ fn calibrated_look_for(props: &crate::crs::Props, name: &str) -> bool {
     }
 }
 
+/// The faces the user ignored here and the unnamed ones Detect Faces found (`before`) that the sidecar's list leaves
+/// out, added back to it (`regions`): both are the app's own, and a sidecar another app wrote, or one written before the
+/// app wrote faces, doesn't know them (the app doesn't write detections: [`written_regions`]), so reading one must not
+/// lose that work and bring an ignored face back to detection (issue #1799). A face the list has a region for at the
+/// same place (half of the smaller box shared) is the list's, whatever it says of it.
+fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Region>) {
+    let same_place = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| {
+        let shared = a.intersect(b);
+        let smaller = a.area().min(b.area());
+        !shared.is_empty() && smaller > 0.0 && shared.area() >= smaller * 0.5
+    };
+    let kept: Vec<lcc_meta::Region> = before
+        .into_iter()
+        .filter(|o| o.kind == lcc_meta::RegionKind::IgnoredFace || crate::cmd::face_detect::is_detected(o))
+        .filter(|o| !regions.iter().any(|n| same_place(&n.rect, &o.rect)))
+        .collect();
+    regions.extend(kept);
+}
+
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     // (a date import guessed from the file's modification time is no capture time: the sidecar's wins)
     if p.captured_stated().is_none() && sc.captured.is_some() {
@@ -540,7 +562,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         m.keywords = k.clone();
     }
     if let Some(r) = &sc.regions {
-        m.regions = r.clone();
+        let before = std::mem::replace(&mut m.regions, r.clone());
         // (the photo's size is the upright one)
         if let Some(drawn_on) = sc.regions_drawn_on {
             match sc.orientation {
@@ -555,6 +577,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
                 }
             }
         }
+        keep_own_faces(&mut m.regions, before);
     }
     // a clip's trim and poster, when the photo is a probed clip and the values fit it (bad ones are ignored)
     if let Some(v) = p.video.as_mut() {
@@ -1045,7 +1068,62 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         }
     }
     let video: Vec<(&str, &str)> = video.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters)
+    let x = lcc_meta::write_xmp_filters(&meta, &lc, &fields, &video, &filters);
+    // the photo's regions (named and ignored faces too) go in its sidecar, so they outlive the catalog (issue #1799);
+    // an export writes no people
+    match export {
+        None => with_regions(x, p),
+        Some(_) => x,
+    }
+}
+
+/// `packet` with the photo's regions (`mwg-rs:Regions`) at the end of its description; unchanged when there are none.
+fn with_regions(packet: String, p: &Photo) -> String {
+    let Some(el) = lcc_meta::regions_element(&written_regions(p), Some((p.width, p.height))) else { return packet };
+    match packet.rfind("  </rdf:Description>") {
+        Some(at) => {
+            let mut out = packet;
+            out.insert_str(at, &el);
+            out
+        }
+        None => packet,
+    }
+}
+
+/// The regions a sidecar gets: all of the photo's but the unnamed faces Detect Faces found, which it finds again and
+/// which would otherwise put a box in the sidecar of every photo with a face; named and ignored faces, boxes drawn by
+/// hand or read from a file, pets and focus areas all go.
+fn written_regions(p: &Photo) -> Vec<lcc_meta::Region> {
+    p.meta.regions.iter().filter(|r| !crate::cmd::face_detect::is_detected(r)).cloned().collect()
+}
+
+/// Whether the photo's regions differ from those `old` (a sidecar's packet) states: only then does a save write
+/// `mwg-rs:Regions`, so another app's list that says the same (its extensions and rotations included) stays byte for
+/// byte. A packet without the property and a photo without regions agree.
+fn regions_differ(old: &str, p: &Photo) -> bool {
+    let Ok(d) = lcc_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)) else { return true };
+    let ours = written_regions(p);
+    if !d.values.contains_key("mwg-rs:Regions") {
+        return !ours.is_empty();
+    }
+    // the list as a read puts it on the photo ([`merge_into`]): one drawn on the pixels as stored is turned upright
+    let mut theirs = d.metadata.regions.clone();
+    if let Some(drawn_on) = d.regions_drawn_on() {
+        match d.metadata.orientation {
+            Some(o) if o.swaps_axes() => {
+                lcc_meta::upright_regions(&mut theirs, drawn_on, o, (p.height, p.width));
+            }
+            _ => {
+                lcc_meta::regions_onto_turned_pixels(&mut theirs, drawn_on, (p.width, p.height), d.regions_turn());
+            }
+        }
+    }
+    let same_rect = |a: &lcc_meta::Rect, b: &lcc_meta::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|v| v.abs() < 1.0e-5);
+    theirs.len() != ours.len()
+        || theirs
+            .iter()
+            .zip(&ours)
+            .any(|(a, b)| a.kind != b.kind || a.name != b.name || a.description != b.description || !same_rect(&a.rect, &b.rect))
 }
 
 /// `settings` as the JSON a sidecar's `lc:settings` carries. A value that can't be serialised (a map keyed by
@@ -1100,6 +1178,10 @@ pub const OWNED: &[&str] = &[
     "lcpf:*",
 ];
 
+/// The photo's regions (faces named and ignored, pets, focus): owned, but replaced only when the photo's differ from
+/// the sidecar's ([`regions_differ`]), so a list another app wrote that says the same is kept as it wrote it.
+pub const REGIONS: &str = "mwg-rs:Regions";
+
 /// Properties replaced only when the app has a value (capture time, GPS): otherwise the
 /// sidecar's own value stays. Anything else the app
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
@@ -1149,7 +1231,13 @@ impl SavePacket {
 fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<String, lcc_meta::XmpError> {
     let gps = GpsOnSave::of(p, old);
     let partial_capture = p.captured.as_deref().and_then(lcc_catalog::dates::partial_capture).is_some();
-    let owned: Vec<&str> = OWNED.iter().chain(gps.owned_tags()).copied().chain(partial_capture.then_some("exif:DateTimeOriginal")).collect();
+    let owned: Vec<&str> = OWNED
+        .iter()
+        .chain(gps.owned_tags())
+        .copied()
+        .chain(partial_capture.then_some("exif:DateTimeOriginal"))
+        .chain(regions_differ(old, p).then_some(REGIONS))
+        .collect();
     let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
     lcc_meta::merge_xmp(old, fresh, rules)

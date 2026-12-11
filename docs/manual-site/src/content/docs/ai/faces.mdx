@@ -35,7 +35,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Limits
 
-- Unknown face groups are suggestions based on similarity, not confirmed identities. Review groups before naming or ignoring; faces without embeddings remain separate. Regions are never written back to the sidecar.
+- Unknown face groups are suggestions based on similarity, not confirmed identities. Review groups before naming or ignoring; faces without embeddings remain separate.
+- Named faces, ignored faces and the boxes you drew go into the photo's XMP sidecar as MWG regions (an ignored face as `IgnoredFace`) whenever the sidecar is written (auto-write or **Save Metadata to File**), so they survive a lost catalog or a move to another app; the unnamed boxes **Detect Faces** found are not written, since it finds them again. Reading a sidecar that leaves out faces you ignored keeps them ignored.
 - Detection is a replacement for the earlier detector, whose training data had a restrictive licence; an old one is listed so you can remove it.
 - Not a Lightroom feature set: accuracy is unmeasured against Lightroom.
 
