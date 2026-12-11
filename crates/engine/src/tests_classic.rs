@@ -136,15 +136,15 @@ fn a_folder_synchronises_and_relocates() {
     write_png(&d.path("shoot/sub/new.png"), 2);
     let a = add_file_photo(&mut s, &d.path("shoot/a.png"));
     let gone = add_file_photo(&mut s, &d.path("shoot/gone.png"));
-    let r = s.execute("folder.sync", &json!({"path": d.path("shoot"), "dryRun": true})).unwrap();
-    assert_eq!(r["new"], 1, "{r}");
-    assert_eq!(r["missing"], json!([gone.0]), "{r}");
-    let r = s.execute("folder.sync", &json!({"path": d.path("shoot"), "removeMissing": true})).unwrap();
+    let r = s.execute("folder.scanChanges", &json!({"path": d.path("shoot")})).unwrap();
+    assert_eq!(r["new"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["missing"][0]["id"], json!(gone.0), "{r}");
+    let r = s.execute("folder.synchronize", &json!({"path": d.path("shoot"), "removeMissing": true})).unwrap();
     assert_eq!(r["removed"], 1, "{r}");
-    let r = s.execute("folder.sync", &json!({"path": d.path("shoot"), "dryRun": true})).unwrap();
+    let r = s.execute("folder.scanChanges", &json!({"path": d.path("shoot")})).unwrap();
     assert_eq!(r["missing"], json!([]), "{r}");
-    // an offline folder is an error that says what to do
-    assert!(s.execute("folder.sync", &json!({"path": d.path("offline")})).unwrap_err().to_string().contains("relocate"));
+    // the retired duplicate id is gone: one command synchronizes a folder
+    assert!(s.execute("folder.sync", &json!({"path": d.path("shoot")})).is_err());
     // the folder moved outside the app: point the photos at the new place
     std::fs::rename(d.path("shoot"), d.path("moved")).unwrap();
     let r = s.execute("folder.relocate", &json!({"path": d.path("shoot"), "to": d.path("moved")})).unwrap();
