@@ -406,6 +406,15 @@ impl PrintSettings {
         {
             return Err(PrintError::Invalid("identity plate size must be 2–400 pt".into()));
         }
+        if let LayoutStyle::CustomPackage { pages } = &self.layout {
+            // bounded here, before any page is copied for the photos
+            if pages.len() > lcc_layout::MAX_PAGES {
+                return Err(PrintError::Invalid(format!("a custom package has at most {} pages", lcc_layout::MAX_PAGES)));
+            }
+            for p in pages {
+                p.validate()?;
+            }
+        }
         Ok(())
     }
 
@@ -456,7 +465,15 @@ impl PrintSettings {
                     grid.caption = None;
                 }
                 let base = grid.layout(&self.page, fit)?;
-                pages = fill(&[base], photos, self.image.repeat_one);
+                // a grid is up to 100 × 100 cells: bounded before `fill` copies it once per photo
+                if base.cells.len() > lcc_layout::MAX_CELLS {
+                    return Err(PrintError::Invalid(format!(
+                        "a grid of {} cells is more than the {} a page holds",
+                        base.cells.len(),
+                        lcc_layout::MAX_CELLS
+                    )));
+                }
+                pages = fill(&[base], photos, self.image.repeat_one)?;
             }
             LayoutStyle::PicturePackage(spec) => {
                 let package = lcc_layout::package::package_pages(&self.page, &spec.cells, spec.gap)?;
@@ -479,7 +496,7 @@ impl PrintSettings {
                 if custom.is_empty() {
                     return Err(PrintError::Invalid("a custom package needs a page".into()));
                 }
-                pages = fill(custom, photos, self.image.repeat_one);
+                pages = fill(custom, photos, self.image.repeat_one)?;
             }
         }
         if pages.len() > lcc_layout::MAX_PAGES {
@@ -581,14 +598,20 @@ impl PrintSettings {
 }
 
 /// `templates` filled with `photos`: empty photo cells take the photos in order and the pages
-/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell.
-fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<PageLayout> {
+/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell. More
+/// than [`lcc_layout::MAX_PAGES`] pages is an error: with `repeat_one` found before any page is
+/// copied, otherwise as soon as the page past the limit would be made (at most that many copies).
+fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
+    let too_many = || PrintError::Invalid("too many pages".into());
     let slots: usize = templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).sum();
     if photos.is_empty() || slots == 0 {
-        return templates.to_vec();
+        return Ok(templates.to_vec());
     }
     let mut out = Vec::new();
     if repeat_one {
+        if photos.len().checked_mul(templates.len()).is_none_or(|n| n > lcc_layout::MAX_PAGES) {
+            return Err(too_many());
+        }
         for photo in photos {
             for t in templates {
                 let mut p = t.clone();
@@ -596,14 +619,17 @@ fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<Pa
                 out.push(p);
             }
         }
-        return out;
+        return Ok(out);
     }
     let mut next = photos.iter();
     let mut left = photos.len();
-    while left > 0 && out.len() <= lcc_layout::MAX_PAGES {
+    while left > 0 {
         for t in templates {
             if left == 0 {
                 break;
+            }
+            if out.len() >= lcc_layout::MAX_PAGES {
+                return Err(too_many());
             }
             let mut p = t.clone();
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()) {
@@ -615,7 +641,7 @@ fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<Pa
             out.push(p);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Built-in print templates (own designs): (name, settings).
@@ -843,10 +869,137 @@ mod tests {
     #[test]
     fn japanese_papers_answer_to_their_customary_names() {
         assert_eq!(paper("L判").map(|p| p.key), Some("l"));
+        assert_eq!(paper("l判").map(|p| p.key), Some("l"), "any case");
         assert_eq!(paper(" はがき ").map(|p| p.key), Some("postcard"));
         assert_eq!(paper("2L").map(|p| p.key), Some("2l"));
         let card = paper("名刺").unwrap().size;
         assert!((card.w - 55.0 * 72.0 / 25.4).abs() < 0.01 && card.h > card.w);
         assert!(paper("nope").is_none());
+        assert!(paper("").is_none() && paper("  ").is_none());
+        // every customary name resolves to a paper that exists, and every paper answers to its key
+        for (alias, key) in PAPER_ALIASES {
+            assert_eq!(paper(alias).map(|p| p.key), Some(*key), "alias {alias}");
+        }
+        for p in PAPERS {
+            assert_eq!(paper(p.key), Some(*p), "{}", p.key);
+            assert_eq!(paper(&p.key.to_uppercase()), Some(*p), "{} in capitals", p.key);
+        }
+        let keys: Vec<&str> = PAPERS.iter().map(|p| p.key).collect();
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "paper keys are unique");
+    }
+
+    /// The Japanese photo and card sizes, in millimetres, by their customary names.
+    #[test]
+    fn japanese_paper_sizes_are_the_customary_ones() {
+        for (name, w, h) in [
+            ("L判", 89.0, 127.0),
+            ("2L判", 127.0, 178.0),
+            ("KG判", 102.0, 152.0),
+            ("はがき", 100.0, 148.0),
+            ("往復はがき", 148.0, 200.0),
+            ("六切", 203.0, 254.0),
+            ("四切", 254.0, 305.0),
+            ("名刺", 55.0, 91.0),
+        ] {
+            let p = paper(name).unwrap_or_else(|| panic!("{name}"));
+            let mm = |pt: f32| pt * 25.4 / 72.0;
+            assert!((mm(p.size.w) - w).abs() < 0.01 && (mm(p.size.h) - h).abs() < 0.01, "{name}: {:?}", p.size);
+            assert!(p.label.contains(&format!("{w:.0} × {h:.0} mm")), "{name}: label {}", p.label);
+        }
+    }
+
+    /// The numeric limits of the settings: at, just below and just above each.
+    #[test]
+    fn settings_limits_are_pinned_at_their_edges() {
+        let ok = |f: &dyn Fn(&mut PrintSettings)| {
+            let mut s = PrintSettings::default();
+            f(&mut s);
+            s.validate().is_ok()
+        };
+        // resolution 36–1200 ppi
+        assert!(!ok(&|s| s.job.dpi = 35.99) && ok(&|s| s.job.dpi = 36.0) && ok(&|s| s.job.dpi = 36.01));
+        assert!(ok(&|s| s.job.dpi = 1199.99) && ok(&|s| s.job.dpi = 1200.0) && !ok(&|s| s.job.dpi = 1200.01));
+        assert!(!ok(&|s| s.job.dpi = f32::INFINITY) && !ok(&|s| s.job.dpi = f32::NEG_INFINITY) && !ok(&|s| s.job.dpi = 0.0));
+        // copies 1–999
+        assert!(!ok(&|s| s.job.copies = 0) && ok(&|s| s.job.copies = 1) && ok(&|s| s.job.copies = 2));
+        assert!(ok(&|s| s.job.copies = 998) && ok(&|s| s.job.copies = 999) && !ok(&|s| s.job.copies = 1000));
+        assert!(!ok(&|s| s.job.copies = u32::MAX));
+        // print adjustment −100–100 and font size 2–72 pt
+        assert!(ok(&|s| s.job.color.brightness = 100.0) && !ok(&|s| s.job.color.brightness = 100.01));
+        assert!(ok(&|s| s.job.color.brightness = -100.0) && !ok(&|s| s.job.color.brightness = -100.01) && ok(&|s| s.job.color.brightness = 99.99));
+        assert!(ok(&|s| s.job.color.contrast = -100.0) && !ok(&|s| s.job.color.contrast = -100.01));
+        assert!(ok(&|s| s.job.color.contrast = 100.0) && !ok(&|s| s.job.color.contrast = 100.01) && ok(&|s| s.job.color.contrast = -99.99));
+        assert!(!ok(&|s| s.job.color.brightness = f32::NAN) && !ok(&|s| s.job.color.brightness = f32::INFINITY));
+        assert!(!ok(&|s| s.options.font_size = 1.99) && ok(&|s| s.options.font_size = 2.0));
+        assert!(ok(&|s| s.options.font_size = 72.0) && !ok(&|s| s.options.font_size = 72.01));
+        // identity plate size 2–400 pt, opacity a finite number
+        let plate = |size: f32, opacity: f32| IdentityPlate { text: "x".into(), size, opacity, ..Default::default() };
+        assert!(!ok(&|s| s.options.identity_plate = Some(plate(1.99, 1.0))) && ok(&|s| s.options.identity_plate = Some(plate(2.0, 1.0))));
+        assert!(ok(&|s| s.options.identity_plate = Some(plate(400.0, 1.0))) && !ok(&|s| s.options.identity_plate = Some(plate(400.01, 1.0))));
+        assert!(!ok(&|s| s.options.identity_plate = Some(plate(10.0, f32::NAN))) && !ok(&|s| s.options.identity_plate = Some(plate(f32::NAN, 1.0))));
+        assert!(ok(&|s| s.options.identity_plate = Some(plate(10.0, 5.0))), "an opacity past 1 is clamped, not refused");
+        // a custom package: at most MAX_PAGES pages, each within the cell limit
+        let pages = |n: usize| LayoutStyle::CustomPackage { pages: vec![PageLayout::default(); n] };
+        assert!(ok(&|s| s.layout = pages(lcc_layout::MAX_PAGES)) && !ok(&|s| s.layout = pages(lcc_layout::MAX_PAGES + 1)));
+        let cells = |n: usize| LayoutStyle::CustomPackage {
+            pages: vec![PageLayout { cells: vec![Cell::photo(Rect::new(0.0, 0.0, 10.0, 10.0)); n], guides: Vec::new() }],
+        };
+        assert!(ok(&|s| s.layout = cells(lcc_layout::MAX_CELLS)) && !ok(&|s| s.layout = cells(lcc_layout::MAX_CELLS + 1)));
+        let json = serde_json::to_string(&PrintSettings { layout: pages(lcc_layout::MAX_PAGES + 1), ..PrintSettings::default() }).unwrap();
+        assert!(PrintSettings::from_json(&json).is_err(), "hostile settings are refused when read");
+    }
+
+    /// Photos × pages is bounded before any page is copied: a hostile package and a long photo
+    /// list can't ask for millions of page copies, and the page limit itself is the boundary.
+    #[test]
+    fn page_count_is_capped_before_pages_are_copied() {
+        let one = vec![PageLayout { cells: vec![Cell::photo(Rect::new(0.0, 0.0, 10.0, 10.0))], guides: Vec::new() }];
+        let many = vec![one[0].clone(); 2_000];
+        // repeat one: photos × templates over the limit is refused outright (10 million pages)
+        assert!(fill(&many, &ids(5_000), true).is_err());
+        assert!(fill(&many, &ids(1), true).is_ok_and(|p| p.len() == 2_000));
+        assert!(fill(&many, &ids(2), true).is_err());
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES), true).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES + 1), true).is_err());
+        // one photo per cell: the same boundary
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES), false).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES + 1), false).is_err());
+        // through build: a grid of one cell, 2000 photos and 2001
+        let s = PrintSettings::default();
+        assert_eq!(s.build(&ids(lcc_layout::MAX_PAGES)).unwrap().pages.len(), lcc_layout::MAX_PAGES);
+        assert!(s.build(&ids(lcc_layout::MAX_PAGES + 1)).is_err());
+        // several templates alternate past the limit in the second pass too
+        let two = vec![one[0].clone(), one[0].clone()];
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES), false).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES + 1), false).is_err());
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES / 2), true).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES / 2 + 1), true).is_err());
+        let mut rep = PrintSettings { layout: LayoutStyle::CustomPackage { pages: one }, ..PrintSettings::default() };
+        rep.image.repeat_one = true;
+        assert!(rep.build(&ids(lcc_layout::MAX_PAGES)).is_ok() && rep.build(&ids(lcc_layout::MAX_PAGES + 1)).is_err());
+    }
+
+    /// A Single Image grid holds at most MAX_CELLS cells a page: refused before the page is copied
+    /// once per photo (a 100 × 100 grid, repeated for 2000 photos, would be 20 million cells).
+    #[test]
+    fn a_grid_past_the_cell_limit_is_refused_before_it_is_copied() {
+        let grid = |rows: u32, cols: u32, repeat: bool| {
+            let mut s = PrintSettings { layout: LayoutStyle::SingleImage { grid: Grid::new(rows, cols) }, ..PrintSettings::default() };
+            s.image.repeat_one = repeat;
+            s
+        };
+        // 100 × 20 = 2000 cells is the limit, 100 × 21 is one row over (one photo cell past it)
+        assert_eq!(grid(100, 20, false).build(&ids(1)).unwrap().pages[0].cells.len(), lcc_layout::MAX_CELLS);
+        let e = grid(100, 21, false).build(&ids(1)).unwrap_err().to_string();
+        assert!(e.contains("2100") && e.contains("2000"), "{e}");
+        assert!(grid(100, 21, false).build(&[]).is_err(), "even with no photos to place");
+        // the hostile case: the largest grid, a photo per page, the most photos
+        let start = std::time::Instant::now();
+        for repeat in [true, false] {
+            assert!(grid(100, 100, repeat).build(&ids(MAX_PHOTOS)).is_err(), "repeat {repeat}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused up front: {:?}", start.elapsed());
+        // 40 × 50 is the limit too: a page of them still repeats a photo per page
+        assert_eq!(grid(40, 50, true).build(&ids(3)).unwrap().pages.len(), 3);
     }
 }
