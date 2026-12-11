@@ -2193,9 +2193,6 @@ pub struct UiState {
     /// A preset folder being dragged (its path; onto another to nest it).
     #[serde(skip)]
     pub dragging_preset_group: Option<String>,
-    /// A running slideshow (full screen; see [`crate::panels::slideshow`]).
-    #[serde(skip)]
-    pub slideshow: Option<Box<crate::panels::slideshow::Run>>,
     /// The Slideshow module (templates, saved slideshows, the slide settings).
     pub slides: crate::slideshow_ui::SlideshowState,
     /// The Web module's templates, template folders and Show Guides.
@@ -2291,9 +2288,6 @@ pub struct UiState {
     /// The start-up update check is currently in flight.
     #[serde(skip)]
     pub startup_update_checking: bool,
-    /// The Print dialog's page, selection and drag.
-    #[serde(skip)]
-    pub print: crate::print_view::PrintUi,
 }
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
@@ -2430,15 +2424,8 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
-    /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
-    /// and the selected cell are [`UiState::print`].
-    Print,
     ContactSheet {
-        options: lcc_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lcc_engine::slideshow_export::ExportSettings,
+        options: lcc_engine::creations::ContactSheetOptions,
     },
     /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
     /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
@@ -3348,7 +3335,6 @@ impl Default for UiState {
             caps_lock: false,
             alternatives_same_edit: true,
             fullscreen: false,
-            slideshow: None,
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
@@ -3431,7 +3417,6 @@ impl Default for UiState {
             update_checked_at: 0.0,
             update_pending: None,
             startup_update_checking: false,
-            print: Default::default(),
         }
     }
 }

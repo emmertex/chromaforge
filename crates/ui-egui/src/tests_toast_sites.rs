@@ -130,8 +130,6 @@ fn a_map_job_ends_in_the_kind_of_message_its_outcome_calls_for() {
     };
     finish(&mut h, done(Ok(Vec::new()), Job::Search), "a search with no result", ToastKind::Message);
     finish(&mut h, done(Err("the search service is down".into()), Job::Search), "a failed search", ToastKind::Error);
-    finish(&mut h, done(Ok(1200), Job::Download), "a finished download", ToastKind::Message);
-    finish(&mut h, done(Err("no network".into()), Job::Download), "a failed download", ToastKind::Error);
     finish(&mut h, done(Err("lookup refused".into()), Job::Geocode), "a failed lookup", ToastKind::Error);
     assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("lookup refused")), "a failure carries the error text: {:?}", h.app.ui.toasts);
     finish(&mut h, done(Ok(json!({"provider": "given", "places": []})), Job::Geocode), "a lookup that filled nothing", ToastKind::Message);

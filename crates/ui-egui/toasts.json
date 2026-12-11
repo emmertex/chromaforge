@@ -422,6 +422,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/map/side.rs::start_download::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::No place found",
    "class": "refusal"
   },
@@ -439,14 +443,6 @@
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Downloaded {n} place names (GeoNames, CC-BY 4.0)",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#4",
    "class": "failure"
   },
   {
@@ -2109,22 +2105,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast::<msg>",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::act::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast::Saved template {name}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/slide_templates.rs::section::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/suggested.rs::apply::toast_error::<error>",
    "class": "failure"
   },
@@ -2285,22 +2265,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/print_view.rs::run::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Imported {name}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Exported to {path}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Moved {name} to {folder}",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/quality_scan.rs::pump::Toast::new::<text>",
    "class": "result"
   },
@@ -2341,10 +2305,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/shortcuts.rs::handle::toast::paused",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>",
    "class": "failure"
   },
@@ -2371,21 +2331,16 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast_error::<msg>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast::<msg>",
-   "class": "result",
-   "mixed": "a failure (`failed`) is said with `toast_error` in the branch above; a plain toast is the success path"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast::<msg.clone()>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<msg.clone()>",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::play_keys::toast::paused",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::run_reporting::toast::<w.to_string()>",
@@ -2401,6 +2356,14 @@
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#4",
    "class": "failure"
   },
   {

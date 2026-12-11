@@ -9,7 +9,8 @@ sidebar:
 - **Esc** with the cursor in a text box (the search field or a setting's box) leaves the box, and in most of them also takes back what you typed since you entered it; Settings stays open. Esc again closes Settings. With a list open, Esc closes the list first. In the Modern layout, Back does the same.
 - The **?** beside a group or a setting opens this manual at the part about it.
 - **App settings** (layout, theme, GPU, shortcuts…) are this computer's. **Catalog settings** (import defaults, XMP
-  sidecars, thumbnail cache, slideshow playback) travel with the catalog.
+  sidecars, thumbnail cache) travel with the catalog. Slideshow settings are in the
+  [Slideshow module](../../output/slideshow/).
 - **Search settings** (the field above the list of pages) finds a page by any text on it, in the app's language: a
   heading, a setting's name or choices, or a note under it. Several words must all be on the page, in any order, whatever
   their case. It also takes the whole id of a setting (`settings.gpu`); part of an id with no dot in it finds nothing. The list keeps only the pages that match; the
@@ -207,12 +208,6 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - **Persistent** messages are about something that is still true: changes that could not be written to disk, XMP
   sidecars waiting for an offline folder, and a control surface asking to pair. They stay until you close them with
   their ✕ or the problem is gone. Once you close one, it stays away until the problem has ended and come back.
-
-## Slideshow
-- Templates, **Playback** (slide and fade durations, the fade, random order, repeat, preparing slides in advance;
-  saved with the catalog), the slide layout, overlays, title screens
-  and **Export** (PDF, JPEG sequence or video), with a live preview of the slide beside them. See
-  [Slideshow](../../output/slideshow/).
 
 ## Faces
 - **Recognise faces (experimental)**, off until you switch it on; the face detector download; recognition models;

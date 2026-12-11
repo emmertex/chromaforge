@@ -37,7 +37,7 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 
 ## Auto-reading external sidecar changes
 
-- `library.xmpPreferences {autoRead}` (**on by default**): triggers `photo.autoReadMetadata` (1 undo step, journaled) when grid badge worker or `folder.sync` (without `readMetadata`) detects `changedOnDisk` and catalog is unchanged since last sync. `conflict` (both changed) keeps badge and skips auto-read.
+- `library.xmpPreferences {autoRead}` (**on by default**): triggers `photo.autoReadMetadata` (1 undo step, journaled) when grid badge worker or `folder.synchronize` (without `readMetadata`) detects `changedOnDisk` and catalog is unchanged since last sync. `conflict` (both changed) keeps badge and skips auto-read.
 
 ## Preserving existing sidecars on save
 

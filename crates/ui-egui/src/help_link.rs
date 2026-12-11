@@ -42,7 +42,6 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("detailView", "reference/settings#detail-view-and-eye-focus-strip"),
     ("changeOverlay", "reference/settings#image-and-library-edits"),
     ("notifications", "reference/settings#messages"),
-    ("slideshow", "reference/settings#slideshow"),
     ("faces", "ai/faces"),
     ("faceScan", "reference/settings#face-scan"),
     ("profiles", "reference/settings#profiles"),

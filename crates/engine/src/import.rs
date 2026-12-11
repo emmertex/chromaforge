@@ -3800,7 +3800,6 @@ impl Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,

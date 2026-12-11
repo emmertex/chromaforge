@@ -37,7 +37,6 @@ pub mod cmd;
 pub mod colour_export;
 pub mod concepts_store;
 pub mod config;
-pub mod contact_sheet;
 pub mod control_auth;
 pub mod creations;
 pub mod crs;
@@ -130,7 +129,6 @@ mod model_download;
 pub mod notice;
 pub mod open_path;
 pub mod originals;
-mod pdf;
 mod people_smart;
 pub mod people_store;
 pub mod phash;
@@ -145,9 +143,6 @@ pub mod preset_xmp;
 pub mod presets;
 mod presets_save;
 pub mod presets_smart;
-pub mod print;
-pub mod print_color;
-pub mod print_pdf;
 pub mod profile_bodies;
 pub mod profile_edits;
 pub mod profile_refs;
@@ -166,12 +161,7 @@ pub mod sensor_maps;
 pub mod sidecar;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
-pub mod slide;
-pub mod slide_overlay;
-pub mod slide_template;
-pub mod slide_title;
-pub mod slideshow;
-pub mod slideshow_export;
+pub mod slideshow_legacy;
 pub mod smart;
 pub mod smart_masks;
 mod source_colour;
@@ -712,13 +702,6 @@ pub struct Session {
     pub last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     /// The user's export presets (built-ins: [`export::builtin_presets`]), persisted in prefs.json.
     pub export_presets: Vec<export::ExportPreset>,
-    /// The Print module's current layout, image settings, page, guides and job (`print.*`). Lives
-    /// with the session, so the app, CLI, control channel and MCP all see the same print.
-    pub print: print::template::PrintSettings,
-    pub print_templates: Vec<print::template::PrintTemplate>,
-    /// The Template Browser's folders besides [`template_folders::DEFAULT_FOLDER`], sorted by name
-    /// (`print.template.folder.*`), persisted in prefs.json.
-    pub print_template_folders: Vec<String>,
     pub metadata_presets: Vec<cmd::metadata::MetadataPreset>,
     /// Import presets: named sets of the Import tab's settings (persisted in prefs.json).
     pub import_presets: Vec<cmd::import_tab::ImportPreset>,
@@ -770,9 +753,9 @@ pub struct Session {
     pub lut_profiles_unloaded: Vec<cmd::lut_profiles::UnloadedLut>,
     /// The target album B adds to (`None` = the Quick Collection).
     pub target_album: Option<lcc_catalog::AlbumId>,
-    /// Auto import: files seen in the watched folder and their size then (a file is imported once
-    /// its size held between two scans).
-    pub auto_import_seen: std::collections::HashMap<String, u64>,
+    /// Auto import: files of the watched folder not yet settled (the watched-folder rule shared with
+    /// tethered capture and plug-in watch folders, [`lcc_watch`]).
+    pub auto_import_settle: lcc_watch::Settle<String>,
     /// Auto import: files handed to an import and their size then. Such a file is not tried again
     /// while its size stays the same (a non-photo isn't retried every scan), but one that changes
     /// (a partial copy that went on growing, issue #1302) or is released by
@@ -813,7 +796,6 @@ pub struct Session {
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
     pub upright_jobs: upright_jobs::UprightJobs,
-    pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// Generative fill: keys, consent, the running generation, the patch cache ([`genfill`]).
     pub genfill: genfill::GenfillState,
     /// Crop ▸ Fill Edges: the running fill of a crop's area past the photo ([`expand`]).
@@ -852,24 +834,13 @@ pub struct Session {
     pub raw_decoders: std::collections::BTreeMap<String, raw_decoder::Decoder>,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
     pub cache_mb: u32,
-    pub slideshow: slideshow::PlaybackSettings,
-    /// Slideshow slide layout: Layout, Options and Backdrop (`slideshow.layout`; persisted in
-    /// prefs.json).
-    pub slide_layout: slide::SlideSettings,
-    /// Slideshow overlays (identity plate, rating stars, text overlays, watermark).
-    pub slide_overlays: slide_overlay::OverlaySettings,
-    /// Slideshow intro and ending screens (`slideshow.titles`; persisted in prefs.json).
-    pub slide_titles: slide_title::TitleSettings,
-    /// Where user slideshow templates are kept (`<config>/slideshow-templates`;
-    /// [`Session::with_default_slide_templates`]). `None`: the built-in templates only.
-    pub slide_templates_dir: Option<std::path::PathBuf>,
-    /// The slideshow settings before the last template was applied ("Previous settings"; this
-    /// session only: library preferences have no undo).
-    pub slide_templates_previous: Option<slide_template::SlideLook>,
-    /// The templates as last listed.
-    pub(crate) slide_templates_cache: slide_template::Cache,
-    /// The background image the slides last rendered (shared by slide jobs: rendered once).
-    pub slide_backdrop: std::sync::Arc<slide::BackdropCache>,
+    /// The retired slideshow settings as `prefs.json` / the app store hold them, kept unchanged
+    /// for the Slideshow module to bring over once ([`slideshow_legacy`], #2065).
+    pub legacy_slideshow: slideshow_legacy::LegacySlideshow,
+    /// Templates and folders of the retired File ▸ Print dialog (`printTemplates`,
+    /// `printTemplateFolders`), kept exactly as read and written back unchanged (#2065): the
+    /// Print module doesn't use them, but a person's saved work is never dropped by a save.
+    pub legacy_print: [Option<serde_json::Value>; 2],
     /// Where smart previews are kept when not in the library folder (persisted in prefs.json).
     pub smart_previews_dir: Option<std::path::PathBuf>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
@@ -932,7 +903,7 @@ impl Session {
         let missing: Vec<&String> = paths.iter().filter(|p| !known.contains(p.as_str())).collect();
         for p in missing {
             self.auto_import_tried.remove(p);
-            self.auto_import_seen.remove(p);
+            self.auto_import_settle.forget(p);
         }
     }
 
@@ -1094,9 +1065,6 @@ impl Session {
             previous_export: Vec::new(),
             last_merge: Default::default(),
             export_presets: Vec::new(),
-            print: Default::default(),
-            print_templates: Vec::new(),
-            print_template_folders: Vec::new(),
             metadata_presets: Vec::new(),
             import_presets: Vec::new(),
             filter_presets: Vec::new(),
@@ -1121,7 +1089,7 @@ impl Session {
             lut_profiles: Vec::new(),
             lut_profiles_unloaded: Vec::new(),
             target_album: None,
-            auto_import_seen: Default::default(),
+            auto_import_settle: Default::default(),
             auto_import_tried: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
@@ -1148,20 +1116,13 @@ impl Session {
             finishing: None,
             finish_pending: None,
             cache_drive_free: std::sync::Mutex::new(None),
-            slideshow_export: None,
             sensor_job: None,
             import_defaults: import::ImportDefaults::default(),
             camera_profile_defaults: Default::default(),
             raw_decoders: Default::default(),
             cache_mb: 0,
-            slideshow: slideshow::PlaybackSettings::default(),
-            slide_layout: slide::SlideSettings::default(),
-            slide_overlays: slide_overlay::OverlaySettings::default(),
-            slide_titles: slide_title::TitleSettings::default(),
-            slide_templates_dir: None,
-            slide_templates_previous: None,
-            slide_templates_cache: None,
-            slide_backdrop: Default::default(),
+            legacy_slideshow: Default::default(),
+            legacy_print: Default::default(),
             smart_previews_dir: None,
             forget_local_days: lcc_catalog::DEFAULT_FORGET_DAYS,
             preview_prefs: Default::default(),
@@ -3397,8 +3358,6 @@ mod tests_preview_prep;
 #[cfg(test)]
 mod tests_previews;
 #[cfg(test)]
-mod tests_print;
-#[cfg(test)]
 mod tests_process;
 #[cfg(test)]
 mod tests_profile_manager;
@@ -3428,10 +3387,6 @@ mod tests_sensor;
 mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
-#[cfg(test)]
-mod tests_slide;
-#[cfg(test)]
-mod tests_slideshow_export;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_source_colour_scan;
