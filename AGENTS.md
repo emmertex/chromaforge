@@ -36,7 +36,8 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 
 ## Licence and derivation
 - **Dependencies:** GPL, LGPL, AGPL, Apache-2.0, MIT, BSD, ISC, Zlib, CC BY, CC BY-SA, CC0/public domain (`cargo deny` enforces `deny.toml`).
-- **Adopted code:** GPL-3.0-compatible or Apache-2.0; MIT only as isolated module/plugin, never merged into core (`GPL-3.0-or-later` only).
+- **Why GPL (anti-rug-pull):** contributors' work must never be taken closed. Core is `GPL-3.0-or-later`; no CLA, no copyright assignment, never relicense anyone's contribution without their consent.
+- **Adopted code:** any GPL-3.0-compatible licence (GPL, LGPL, Apache-2.0, MIT, BSD, ISC, Zlib) may go into core; the file keeps its original notice (header + `NOTICE` entry with licence text) and the combined work is GPL. Upstream stays ideas-only (above).
 - **Forbidden:** CC BY-NC, CC BY-ND, research-only/non-commercial, no licence, Adobe files (DCP/LCP, presets, assets).
 - **Provenance:** name source in commit `Sources:` line, module docs (`translated from`/`read as a reference`), `NOTICE` credit + licence text.
 - **Adobe boundaries (absolute):** never open/disassemble Adobe app bundles; observing installed Lightroom is read-only; never ship Adobe assets, Adobe-converted DNG camera matrices (check `Software` tag), or Adobe-rendered images; user `.dcp`/XMP import at runtime only (never commit/bundle/fixture).

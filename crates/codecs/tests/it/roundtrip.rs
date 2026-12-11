@@ -1113,6 +1113,27 @@ fn jxl_lossless_exact_with_metadata() {
     assert!(max_diff(&d.image, &want.image) < 1e-5, "16-bit lossless differs by {}", max_diff(&d.image, &want.image));
 }
 
+/// #1800: a lossless HDR (PQ) JPEG XL keeps its whole XMP and Exif when decoded, however the
+/// metadata boxes fall against the decoder's input chunks.
+#[test]
+#[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
+fn jxl_lossless_hdr_keeps_its_whole_xmp() {
+    let exif = minimal_exif(1);
+    let body: String = (0..60).map(|i| format!("<dc:k{i}>keyword number {i}</dc:k{i}>")).collect();
+    let xmp = format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF>{body}</rdf:RDF></x:xmpmeta>"#);
+    assert!(xmp.len() > 2000);
+    let meta = EncodeMeta { exif: Some(&exif), xmp: Some(&xmp), ..Default::default() };
+    let o = JxlOptions { lossless: true, colour: JxlColour::Rec2020Pq, ..Default::default() };
+    for (w, h) in [(40u32, 30u32), (257, 193), (640, 480)] {
+        let px: Vec<u16> = (0..w * h * 3).map(|i| (i.wrapping_mul(2741) % 65536) as u16).collect();
+        let b = encode_jxl(&EncodeImage::new(w, h, 3, Samples::U16(&px)), &o, &meta).unwrap();
+        let d = decode(&b, DecodeOptions::default()).unwrap();
+        assert_eq!(d.xmp.as_deref().map(str::len), Some(xmp.len()), "{w}x{h}: XMP cut short");
+        assert_eq!(d.xmp.as_deref(), Some(xmp.as_str()), "{w}x{h}");
+        assert_eq!(d.exif.as_deref(), Some(&exif[..]), "{w}x{h}");
+    }
+}
+
 /// #1517: the pixel limit rejects an oversized image; selected truncations never panic.
 #[test]
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]

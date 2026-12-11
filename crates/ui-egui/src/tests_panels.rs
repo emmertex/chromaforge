@@ -3597,3 +3597,26 @@ fn two_side_columns_in_a_narrow_window_leave_the_photo_area_its_minimum() {
         assert!(l.width() >= LEFT_WIDTH.min - 0.5 && r.width() >= RIGHT_WIDTH.min - 0.5, "{module}: {l:?} {r:?}");
     }
 }
+
+/// Face Maintenance's scope choices wrap whole onto a new row when the dialog is too narrow for all of them: the last
+/// one ("Collection") never gets squeezed into the sliver left at the end of a row with its label a letter per line
+/// (issue #1994).
+#[test]
+fn face_maintenance_scope_choices_wrap_whole() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.settle(SETTLE);
+    let result = crate::menus::run_ui_command(&mut h.app, "dialog.faceMaintenance", &json!({"mode": "detect"}));
+    assert!(matches!(result, Some(Ok(_))));
+    h.settle(SETTLE);
+    let mut seen = 0;
+    for value in ["visible", "selected", "people", "confirmed", "all", "folder", "album"] {
+        let id = format!("faceMaintenance:scope:{value}");
+        let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == id).map(|(_, r)| *r) else { continue };
+        seen += 1;
+        assert!(r.height() < 30.0, "{id} is one line high, not wrapped: {r:?}");
+        assert!(r.width() > r.height(), "{id} is wider than it is high: {r:?}");
+    }
+    assert_eq!(seen, 7, "every scope choice is shown");
+}
