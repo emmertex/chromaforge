@@ -1,6 +1,6 @@
 //! Bring-your-own-key generative fill providers (`docs/generative-fill.md`): each provider's
-//! request/response shapes, costs, upload policies, and a client over [`lcc_fetch::http`]
-//! (pure-Rust TLS).
+//! request/response shapes, costs, upload policies, and a client over [`lcc_net`] (pure-Rust
+//! TLS).
 //!
 //! Nothing runs unattended: the engine calls [`generate`] only after the user clicked Generate and
 //! accepted the provider's terms in the consent dialog. Requests carry only the context crop and
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lcc_fetch::http::{self, HttpError, Limits, Url};
+use lcc_net::{Client, ClientConfig, Method, NetError, Stage, Url};
 use serde_json::{Value, json};
 
 use util::{Multipart, b64_decode, b64_encode, data_uri_bytes, png_decode_rgb, png_encode};
@@ -464,18 +464,16 @@ impl Control<'_> {
     }
 }
 
-impl Control<'_> {
-    fn limits(&self) -> Limits<'_> {
-        Limits { connect: Duration::from_secs(20), stall: self.stall, cancel: self.cancel }
-    }
-}
-
 /// Largest response read (base64 images of a few MP).
 const MAX_RESPONSE: usize = 96 * 1024 * 1024;
 
-fn net(e: HttpError, tries: u32) -> GenError {
+/// Largest request body sent (a generative-fill upload is a few MB).
+const MAX_REQUEST: usize = 64 * 1024 * 1024;
+
+fn net(e: NetError, tries: u32) -> GenError {
     match e {
-        HttpError::Cancelled => GenError::Cancelled,
+        NetError::Cancelled => GenError::Cancelled,
+        NetError::TooLarge(n) => GenError::Network(format!("the reply is over {} MB", n >> 20)),
         e if tries > 1 => GenError::Network(format!(
             "{e} (tried {tries} times, each on a new connection; if this keeps happening, a VPN, proxy or antivirus that inspects secure connections may be in the way)"
         )),
@@ -491,25 +489,63 @@ const READ_TRIES: u32 = 3;
 /// when it certainly never reached the provider (broke while sending, or the provider's TLS layer
 /// refused it), so it is never paid for twice.
 fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, ctl: &Control) -> Result<(u16, Vec<u8>), GenError> {
-    let limits = ctl.limits();
+    let verb = match method {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "DELETE" => Method::Delete,
+        _ => return Err(GenError::Network(format!("unsupported request method {method}"))),
+    };
+    if body.is_some_and(|b| b.len() > MAX_REQUEST) {
+        return Err(GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)));
+    }
+    // no redirects: a provider's answer is read as it is
+    let client = Client::new(ClientConfig {
+        connect_timeout: Duration::from_secs(20),
+        stall_timeout: ctl.stall,
+        max_redirects: 0,
+        max_body: MAX_RESPONSE as u64,
+        ..ClientConfig::default()
+    })
+    .map_err(|e| net(e, 1))?;
+    lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag))
+}
+
+fn call_with(
+    client: &Client,
+    method: Method,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    ctl: &Control,
+    flag: &std::sync::Arc<AtomicBool>,
+) -> Result<(u16, Vec<u8>), GenError> {
     let mut tries = 0u32;
     loop {
         tries += 1;
-        let once = || -> Result<(u16, Vec<u8>), (HttpError, http::Stage)> {
-            let mut r = http::request_staged(method, url, headers, body, &limits)?;
+        let once = || -> Result<(u16, Vec<u8>), (NetError, Stage)> {
+            let mut req = client.request(method, &url.to_string()).identity_encoding().cancel(flag.clone());
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            if let Some(b) = body {
+                // (the caller names the Content-Type in `headers`)
+                req = req.body("application/octet-stream", b.to_vec());
+            }
+            let r = req.send_staged()?;
             let status = r.status;
-            let bytes = r.read_to_end(MAX_RESPONSE, &limits).map_err(|e| (e, http::Stage::Receive))?;
+            let bytes = r.bytes().map_err(|e| (e, Stage::Receive))?;
             Ok((status, bytes))
         };
         let (e, stage) = match once() {
             Ok(r) => return Ok(r),
             Err(f) => f,
         };
-        let again = http::transient(&e) && if method == "GET" { tries < READ_TRIES } else { tries < 2 && http::not_delivered(&e, stage) };
+        let again = lcc_net::transient(&e) && if method == Method::Get { tries < READ_TRIES } else { tries < 2 && lcc_net::not_delivered(&e, stage) };
         if !again {
             return Err(net(e, tries));
         }
-        log::warn!("generative fill: {method} {} failed ({e}); trying again on a new connection", url.display());
+        log::warn!("generative fill: {} {} failed ({e}); trying again on a new connection", method.as_str(), url.display());
         // backoff before the next try, cancellable
         let until = Instant::now() + Duration::from_millis(400 * u64::from(tries));
         while Instant::now() < until {

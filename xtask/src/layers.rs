@@ -129,8 +129,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
-    &["brand", "fetch"],
-    &["brand", "net"],
+    // the model downloader is a layer over the one HTTP stack
+    &["brand", "net", "fetch"],
     &["brand", "onnxrt"],
     // the updater reads the release feed over the network crate, for the brand's repository
     &["brand", "net", "updater"],
