@@ -711,8 +711,8 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Virtual copy “{name}” of {of}", name = name, of = of)).color(t.text_label));
     }
     if let Some(report) = p.cull_report.as_deref() {
-        cull_card(app, ui, p.id, report);
-    } else if let Some(a) = p.analysis {
+        cull_card(app, ui, p.id, report, p.analysis.as_ref());
+    } else if let Some(a) = p.analysis.filter(has_cull_measures) {
         let mut line = crate::i18n::tr_format!("Focus {:.0}", a.sharpness);
         if a.clipped > 0.02 {
             line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
@@ -723,11 +723,20 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
         if let Some(eyes) = a.eyes_open {
             line.push_str(&crate::i18n::tr_format!(" · eyes {:.0}%", eyes * 100.0));
         }
-        if let Some(aest) = a.aesthetic {
-            line.push_str(&crate::i18n::tr_format!(" · aesthetic {:.1}", aest));
-        }
         ui.add_space(4.0);
         ui.label(egui::RichText::new(line).color(t.text_dim));
+        ui.add_space(2.0);
+        suggestion_rows(ui, &t, &a);
+    }
+    if let Some(q) = p.analysis.and_then(|a| a.quality) {
+        quality_card(ui, &q);
+    }
+    if p.cull_report.is_some() || p.analysis.is_some() {
+        let clear = text_button(ui, "clearAnalysis", crate::i18n::tr("Clear Analysis Results"), false);
+        register(ui.ctx(), "button:clearAnalysis", clear.rect);
+        if clear.clicked() {
+            let _ = app.run("photo.clearAnalysis", json!({"ids": [p.id.0]}));
+        }
     }
     if let lcc_catalog::Source::File { path } = &p.source {
         let avail = &app.session.media.availability;
@@ -918,8 +927,94 @@ fn cull_bar_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value_text: &str, fr
     ui.add_space(4.0);
 }
 
+/// Whether an analysis holds Assisted Culling's measures (not only an Image Quality Scanner result, whose sharpness the
+/// quality card already shows).
+fn has_cull_measures(a: &lcc_catalog::Analysis) -> bool {
+    a.cull_score.is_some() || a.suggested.is_some() || a.aesthetic.is_some() || a.group.is_some() || a.eyes_open.is_some() || a.quality.is_none()
+}
+
+/// The stars a culling run suggested as text, ★ filled and ☆ empty.
+pub(crate) fn stars_text(stars: u8) -> String {
+    let n = usize::from(stars.min(5));
+    format!("{}{}", "★".repeat(n), "☆".repeat(5 - n))
+}
+
+/// The Pick Flag a suggested star rating stands for (the cull ladder's cuts: five is a pick, one a reject).
+fn suggested_flag_label(stars: u8) -> &'static str {
+    match stars {
+        5 => "Pick",
+        1 => "Reject",
+        _ => "Unflagged",
+    }
+}
+
+/// Assisted Culling's combined score, suggested stars and flag, and aesthetic (1..10) as Info rows (issue #1769).
+fn suggestion_rows(ui: &mut egui::Ui, t: &Tokens, a: &lcc_catalog::Analysis) {
+    if let Some(cs) = a.cull_score.filter(|v| v.is_finite()) {
+        let pct = (cs * 100.0).clamp(0.0, 100.0);
+        cull_bar_row(ui, t, crate::i18n::tr("Cull Score"), &format!("{pct:.0}/100"), pct / 100.0, t.accent, false);
+    }
+    if let Some(stars) = a.suggested {
+        let flag = crate::i18n::tr(suggested_flag_label(stars));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Suggested")).size(11.5).color(t.text_label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{} · {flag}", stars_text(stars))).size(11.5).color(t.text));
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(aes) = a.aesthetic.filter(|v| v.is_finite()) {
+        let aes = aes.clamp(0.0, 10.0);
+        cull_bar_row(ui, t, crate::i18n::tr("Aesthetic"), &format!("{aes:.1}/10"), aes / 10.0, t.text_dim, false);
+    }
+}
+
+/// The Image Quality Scanner's result in the Info panel (issue #1769): the score out of 100, its verdict, and the four
+/// factors it was made of (compression is not measured on a raw).
+fn quality_card(ui: &mut egui::Ui, q: &lcc_catalog::QualityScan) {
+    let t = Tokens::get(ui.ctx());
+    let (verdict, color) = match q.verdict {
+        lcc_catalog::QualityVerdict::Accepted => ("Accepted", t.pick),
+        lcc_catalog::QualityVerdict::Rejected => ("Rejected", t.reject),
+        lcc_catalog::QualityVerdict::Pending => ("Pending", t.caution),
+    };
+    ui.add_space(6.0);
+    let card = egui::Frame::NONE
+        .fill(t.canvas)
+        .corner_radius(6.0)
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr("Image Quality")).font(t.semibold(12.0)).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let score = if q.has_score() && q.score.is_finite() { format!("{:.1}/100", q.score.clamp(0.0, 100.0)) } else { "—".into() };
+                    ui.label(egui::RichText::new(score).font(t.semibold(11.5)).color(t.text));
+                    egui::Frame::NONE.fill(color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
+                        ui.label(egui::RichText::new(crate::i18n::tr(verdict)).font(t.semibold(10.5)).color(color));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            let factors = [("Sharpness", Some(q.sharpness)), ("Noise", Some(q.noise)), ("Exposure", Some(q.exposure)), ("Compression", q.compression)];
+            for (label, value) in factors {
+                match value.filter(|v| v.is_finite()) {
+                    Some(v) => {
+                        let v = v.clamp(0.0, 100.0);
+                        cull_bar_row(ui, &t, crate::i18n::tr(label), &format!("{v:.0}"), v / 100.0, t.text_dim, false);
+                    }
+                    None => cull_bar_row(ui, &t, crate::i18n::tr(label), "—", 0.0, t.text_dim, false),
+                }
+            }
+        });
+    register(ui.ctx(), "panel:qualityScan", card.response.rect);
+    ui.add_space(6.0);
+}
+
 /// Assisted Culling score & per-face breakdown card inside the Info / Metadata panel (issue #1996).
-fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::CullReport) {
+fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::CullReport, analysis: Option<&lcc_catalog::Analysis>) {
     let t = Tokens::get(ui.ctx());
     let (badge_label, badge_color) = match r.effective_badge() {
         Some(lcc_catalog::CullBadge::Select) => (crate::i18n::tr("Select"), t.pick),
@@ -1016,6 +1111,11 @@ fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::
                             .size(11.0)
                             .color(if r.reasons.has_hard_reject() { t.reject } else { t.caution }),
                     );
+                }
+
+                if let Some(a) = analysis {
+                    ui.add_space(4.0);
+                    suggestion_rows(ui, &t, a);
                 }
 
                 if let Some(gid) = r.burst_group {

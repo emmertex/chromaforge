@@ -589,6 +589,7 @@
   "Cleans noise out of raw photos and, with a model made for them, JPEG and other finished pictures (the AI Denoise Amount slider under Detail). Without a model the built-in denoiser is used.": "RAW 写真のノイズを除去し、対応するモデルがあれば JPEG などの仕上がった画像のノイズも除去します（詳細の「AI ノイズ除去の量」スライダー）。モデルがない場合は内蔵のノイズ除去が使われます。",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "高 ISO の raw 写真のノイズを除去します。処理中は 1〜2 GB のメモリを使います。グラフィックカードがあれば 1 枚数秒、なければ数分です。",
   "Clear All Groups": "すべてのグループをクリア",
+  "Clear Analysis Results": "分析結果を消去",
   "Clear Badge": "バッジをクリア",
   "Clear Body's Camera Profile": "カメラ本体のカメラプロファイルを解除",
   "Clear Color Label": "カラーラベルを解除",

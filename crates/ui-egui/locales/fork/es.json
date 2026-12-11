@@ -588,6 +588,7 @@
   "Cleans noise out of raw photos and, with a model made for them, JPEG and other finished pictures (the AI Denoise Amount slider under Detail). Without a model the built-in denoiser is used.": "Elimina el ruido de las fotos raw y, con un modelo hecho para ellas, de JPEG y otras imágenes terminadas (el control Cantidad de reducción de ruido con IA en Detalle). Sin modelo se usa el reductor de ruido integrado.",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "Limpia el ruido de las fotos raw con ISO alto. Usa de 1 a 2 GB de memoria mientras trabaja: segundos por foto con tarjeta gráfica, minutos sin ella.",
   "Clear All Groups": "Borrar todos los grupos",
+  "Clear Analysis Results": "Borrar resultados del análisis",
   "Clear Badge": "Borrar insignia",
   "Clear Body's Camera Profile": "Quitar el perfil de cámara del cuerpo",
   "Clear Color Label": "Quitar etiqueta de color",

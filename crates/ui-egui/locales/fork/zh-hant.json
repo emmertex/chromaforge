@@ -589,6 +589,7 @@
   "Cleans noise out of raw photos and, with a model made for them, JPEG and other finished pictures (the AI Denoise Amount slider under Detail). Without a model the built-in denoiser is used.": "去除 raw 照片的雜訊；有專用模型時，也可去除 JPEG 等成品圖片的雜訊（細節下的「AI 降噪量」滑桿）。沒有模型時使用內建降噪器。",
   "Cleans up noise in high-ISO raw photos. Uses 1–2 GB of memory while it works: seconds per photo with a graphics card, minutes without.": "清除高 ISO raw 照片中的雜訊。執行時使用 1–2 GB 記憶體：有顯示卡時每張幾秒，沒有則需幾分鐘。",
   "Clear All Groups": "清除所有群組",
+  "Clear Analysis Results": "清除分析結果",
   "Clear Badge": "清除標記",
   "Clear Body's Camera Profile": "清除機身的相機描述檔",
   "Clear Color Label": "清除色彩標籤",
