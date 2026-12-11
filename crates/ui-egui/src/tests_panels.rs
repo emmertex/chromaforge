@@ -2928,12 +2928,12 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
 
     // ⌫ and Photo ▸ Delete Photo ask; Cancel keeps the photo
     h.request("ui.key", json!({"key": "delete"}), T);
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the key asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "the key asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
     // (what a click on the menu bar's item runs; `ui.menu.invoke` is the agents' engine.execute)
     crate::menubar::run_item(&mut h.app, "photo.delete", json!({})).unwrap();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "the menu asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
 
@@ -2941,7 +2941,11 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     let thumb = format!("thumb:{}", photo.0);
     right_click(&mut h, &thumb);
     click(&mut h, "button:contextDeletePhoto");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the right-click menu asks");
+    assert!(
+        matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })),
+        "the right-click menu asks: {:?}",
+        h.app.ui.dialog
+    );
     assert!(!deleted(&h), "nothing deleted before the answer");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -3066,7 +3070,7 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     exec(&mut h, "library.select", json!({"ids": [id.0]}));
     h.request("ui.key", json!({"key": "delete"}), T);
 
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1 }));
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "{:?}", h.app.ui.dialog);
     h.step();
     assert!(has(&h, "button:dialogDeleteFromDisk"));
 
@@ -3082,12 +3086,78 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     h.app.ui.settings.confirm_delete = false;
     exec(&mut h, "library.select", json!({"ids": [id.0]}));
     crate::menubar::run_item(&mut h.app, "photo.deleteFromDisk", json!({})).unwrap();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1 }), "the menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "the menu asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(h.app.session.catalog.photo(id).is_some(), "cancel keeps the photo");
     // and an agent calling the command directly has to confirm
     assert!(h.app.session.execute("photo.deleteFromDisk", &json!({})).is_err());
     assert!(h.app.session.catalog.photo(id).is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #1588 (entry 4): the Delete dialog acts on the photos it asked about. The selection can
+/// change while it is open (a background import selects its first new photo, an agent selects
+/// another): Delete from Disk then still trashes only the confirmed photo's file, and Remove only
+/// takes the confirmed photo out of the library.
+#[test]
+fn delete_dialog_acts_on_the_photos_it_asked_about() {
+    use crate::state::Dialog;
+    let tmp = lcc_testkit::TempDir::new("lcc-test-ui-delete-confirmed");
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut add = |name: &str| {
+        let file = tmp.join(name);
+        std::fs::write(&file, b"content").unwrap();
+        let id = h.app.session.catalog.alloc_photo_id();
+        let op = lcc_catalog::Op::AddPhoto {
+            photo: Box::new(lcc_catalog::Photo::new(
+                id,
+                lcc_catalog::Source::File { path: file.to_string_lossy().to_string() },
+                name,
+                "JPEG",
+                100,
+                100,
+                "2026-01-01",
+            )),
+        };
+        h.app.session.commit("Add photo", op).unwrap();
+        (id, file)
+    };
+    let (asked, asked_file) = add("asked.jpg");
+    let (other, other_file) = add("other.jpg");
+    let (third, _) = add("third.jpg");
+    let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let t_clone = trashed.clone();
+    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        t_clone.lock().unwrap().push(p.to_path_buf());
+        Ok(())
+    }));
+
+    // Delete from Disk
+    exec(&mut h, "library.select", json!({"ids": [asked.0]}));
+    h.request("ui.key", json!({"key": "delete"}), T);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "{:?}", h.app.ui.dialog);
+    h.step();
+    exec(&mut h, "library.select", json!({"ids": [other.0]}));
+    click(&mut h, "button:dialogDeleteFromDisk");
+    assert_eq!(h.app.ui.dialog, None);
+    let gone = trashed.lock().unwrap().clone();
+    assert_eq!(gone, vec![asked_file], "only the confirmed photo's file goes to the trash");
+    assert!(!gone.contains(&other_file));
+    assert!(h.app.session.catalog.photo(asked).is_none());
+    assert!(h.app.session.catalog.photo(other).is_some(), "the photo selected meanwhile stays");
+
+    // Remove (the dialog's confirm)
+    exec(&mut h, "library.select", json!({"ids": [other.0]}));
+    h.request("ui.key", json!({"key": "delete"}), T);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "{:?}", h.app.ui.dialog);
+    exec(&mut h, "library.select", json!({"ids": [third.0]}));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.session.catalog.photo(other).unwrap().deleted, "the confirmed photo is removed");
+    assert!(!h.app.session.catalog.photo(third).unwrap().deleted, "the photo selected meanwhile stays");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

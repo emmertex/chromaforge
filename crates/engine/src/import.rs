@@ -3637,13 +3637,18 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
     }
 }
 
-/// Move, after the commit: save the library, then remove each source whose destination is
-/// still intact. Nothing is removed when the library can't be saved.
+/// Move, after the commit: save the library and wait until the save is on disk, then remove each
+/// source whose destination is still intact. Nothing is removed when the library can't be saved.
 fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist() {
+    // `persist` hands the import's records to the catalog log, which natively writes them on a thread of
+    // its own: they are on disk only once it has synced. The card originals go only after that, or a
+    // crash or power cut in between would leave the card empty and the library without the photos
+    // (issue #1588, entry 7). A failed log write is saved by the next snapshot, but not yet: keep them.
+    let saved = s.persist().and_then(|()| s.flush_catalog());
+    if let Err(e) = saved {
         for p in placed {
             let reason = format!("the catalog could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });

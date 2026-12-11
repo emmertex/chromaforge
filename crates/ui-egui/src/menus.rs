@@ -4183,7 +4183,8 @@ fn open_delete_dialog(app: &mut LccApp) -> bool {
         return false;
     }
     let (_, disk_files) = lcc_engine::disk_delete::preview(&app.session.catalog, &targets);
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count, disk_files });
+    let ids = targets.iter().map(|id| id.0).collect();
+    app.ui.dialog = Some(Dialog::ConfirmDelete { count, disk_files, ids });
     true
 }
 
