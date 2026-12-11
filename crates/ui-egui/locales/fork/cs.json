@@ -1,4 +1,5 @@
 {
+  "  damaged on disk (failed checksum)": "  poškozeno na disku (chybný kontrolní součet)",
   "  with changed metadata": "  se změněnými metadaty",
   "  with changed settings": "  se změněným nastavením",
   " ({n} could not be read)": " ({n} nelze přečíst)",
