@@ -521,6 +521,7 @@ fn zoomed_tiles(
         texture_side,
         crop_tool: false,
         interacting: app.session.interaction.is_some() && app.session.active() == Some(id),
+        still: false,
         look,
         holding,
         overlay: lcc_pipeline::Overlay::None,

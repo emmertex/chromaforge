@@ -191,6 +191,8 @@ mod tests_background_clicks;
 #[cfg(test)]
 mod tests_background_prep;
 #[cfg(test)]
+mod tests_loupe_area;
+#[cfg(test)]
 mod tests_backgrounds;
 #[cfg(test)]
 mod tests_bar_buttons;
