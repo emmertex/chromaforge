@@ -234,6 +234,14 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast_error::<text>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/focus_scan.rs::report_orient_fit::toast::<msg>",
    "class": "result"
   },

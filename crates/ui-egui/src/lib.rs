@@ -1999,6 +1999,24 @@ impl LccApp {
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
+                } else if id == "photo.aiKeywords" {
+                    let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
+                    if e.kind == ErrorKind::ModelMissing(AiModel::Clip) {
+                        let text = crate::i18n::tr("Finding keywords with AI needs the CLIP model. Download it in Settings ▸ AI Models.").to_string();
+                        let until = now + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
+                        self.ui.toast_action = Some(state::ToastAction {
+                            text,
+                            button: crate::i18n::tr("AI Models…").to_string(),
+                            command: "app.settings".into(),
+                            params: serde_json::json!({"section": "semanticSearch"}),
+                            until,
+                        });
+                        if let Some(ctx) = self.tasks.repaint.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        self.ui.show_toast(Toast::new(ToastKind::Error, e.message.clone(), now));
+                    }
                 } else if id == "photo.autoOrient" {
                     let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
                     match e.kind {
@@ -2040,6 +2058,10 @@ impl LccApp {
                 }
             }
             Ok(v) if id == "photo.autoOrient" && v["done"] == false => {
+                self.caches.ml_next_pump = 0.0;
+            }
+            // (its answer is told when `ml.pump` reports it, the same for a run that finished at once)
+            Ok(_) if id == "photo.aiKeywords" => {
                 self.caches.ml_next_pump = 0.0;
             }
             Ok(v) if matches!(id, "faces.detect" | "faces.clearAndRescan") && v["done"] == false => {

@@ -27,6 +27,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         && let Ok(v) = app.session.execute("ml.pump", &json!({"pace": pace}))
     {
         let busy = v.field("orientBusy") == true
+            || v.field("keywordsBusy") == true
             || (v.field("active") == true && (v.field("pendingPhotos").as_u64().unwrap_or(0) > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0));
         app.caches.ml_next_pump = now + if busy { 0.05 } else { 1.0 };
         if v.field("added").as_u64().unwrap_or(0) > 0 || v.field("oriented").as_u64().unwrap_or(0) > 0 {
@@ -37,10 +38,31 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             ctx.request_repaint();
             report_orient_fit(app, ctx, fit_done);
         }
+        if let Some(done) = v.get("keywordsDone").filter(|d| !d.is_null()) {
+            match keywords_summary(done) {
+                Ok(text) => app.toast(ctx, text),
+                Err(text) => app.toast_error(ctx, text),
+            }
+            ctx.request_repaint();
+        }
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
+}
+
+/// What a finished `photo.aiKeywords` run tells the user (`Err`: it failed).
+fn keywords_summary(done: &Value) -> Result<String, String> {
+    if done.field("cancelled").as_bool() == Some(true) {
+        return Ok(tr("AI keywords stopped").to_string());
+    }
+    if let Some(why) = done.field("error").as_str().filter(|s| !s.is_empty()) {
+        return Err(tr_format!("Could not add AI keywords: {why}", why = why));
+    }
+    Ok(match done.field("taggedCount").as_u64().unwrap_or(0) {
+        0 => tr("No new AI keywords").to_string(),
+        n => tr_format!("Added AI keywords to {n} photos", n = n),
+    })
 }
 
 fn report_orient_fit(app: &mut LccApp, ctx: &egui::Context, done: &Value) {

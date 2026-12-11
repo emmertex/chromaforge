@@ -1,0 +1,39 @@
+---
+title: AI keywords
+description: Give photos keywords chosen on this computer by the CLIP model, and write them to the files' XMP sidecars.
+sidebar:
+  order: 11
+---
+
+import NeedsImage from '../../../components/NeedsImage.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<NeedsImage what="Metadata menu with Find Keywords with AI, and the Keywording panel showing the keywords it added" />
+
+- **Where**: select photos in the Library grid or the filmstrip, then **Metadata ▸ Find Keywords with AI**.
+- **What it does**: it compares each photo with a list of words (about 330 everyday subjects, places, activities, light and moods: *dog*, *beach*, *sunset*, *wedding*, *black and white*…) and adds the few that stand out to the photo's keywords. A word has to fit the photo well *and* fit it much better than the rest of the list, so a busy photo does not collect every word.
+- **Already tagged photos are skipped**: a photo that has keywords is left alone, so running it again over a folder only does the photos that are new.
+- **One undo step**: all the keywords one run adds are one **Edit ▸ Undo**.
+- **In the files too**: with **XMP auto-write** on (Settings ▸ Metadata), the keywords are written to each photo's XMP sidecar at once, where other apps read them. Otherwise **Metadata ▸ Save Metadata to File** writes them, as for keywords you type.
+- **In the background**: an activity row "Finding keywords · 3 of 20" shows progress; its **✕** stops the run, and then nothing is added. Photos not yet in the search index are indexed first.
+- **Needs** the CLIP model (`clip-vit-b32-laion2b`, MIT) from Settings ▸ **AI Models** ▸ Semantic search, the same one AI search uses. Semantic search itself may be off. Nothing leaves this computer.
+
+## Your own words
+
+The word list, and how choosy it is, are kept beside the models (`ai-keywords.json`) and changed with `ml.keywords.settings` (from a script, the control channel or `chromaforge-cli run`):
+
+- `extra`: your own words, tried as well as the built-in ones (`"red kite, harbour seal"`).
+- `banned`: words never given.
+- `builtin: false`: only your own words.
+- `maxKeywords` (default 8), `minScore` (the least CLIP similarity, default 0.20) and `minZ` (how far above the photo's average a word must be, default 2.0).
+- `parent`: a keyword to put the AI keywords inside, so they are easy to review or remove (`"AI"` gives `AI › dog`).
+
+## Limits
+
+- English words only; the CLIP model reads English.
+- Captions are not written yet.
+- The web build cannot run the CLIP model, so AI keywords are not there.
+
+<Aside type="note" title="Scripts and agents">
+`photo.aiKeywords {ids?, skipTagged?, apply?, writeFiles?, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, wait?}` is the same command. `apply: false` only reports the words and their scores; `writeFiles: true` writes the sidecars whatever the auto-write setting; `wait: true` returns the answer.
+</Aside>

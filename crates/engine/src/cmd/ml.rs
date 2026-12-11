@@ -178,6 +178,24 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| s.ml_orientation_clear(p)
         ),
         cmd!(
+            "photo.aiKeywords",
+            "Find Keywords with AI",
+            ["Metadata"],
+            None,
+            "{ids?, skipTagged?: true, apply?: true, writeFiles?: false, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?: false, budgetMs?: 120000} → {done, checked, total, taggedCount, skipped, words, photos: [{id, keywords: [{keyword, score, z}], added: [keyword]}], failed: [{id, error}], written: [path], fileErrors: [{id, error}]} (or {done: false, queued, skipped} while it runs; {done, cancelled} when stopped): give the selected photos (or `ids`) keywords chosen on this machine by the active CLIP model: each word of the vocabulary (the built-in list of everyday subjects plus your own words, without banned ones; see ml.keywords.settings) is compared with the photo's search embedding, and the words that stand out are added to its keywords in one undoable \"AI Keywords\" step. Photos that already have keywords are skipped (`skipTagged: false` does them too). The keywords are written to the photos' XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlKeywords` row in the activity stack (its ✕ stops it, nothing is added) and finishes via `ml.pump` (`keywordsDone`); `wait: true` waits for the answer; `apply: false` only reports. The other fields override the saved settings for this run. Needs the CLIP model (Settings ▸ AI Models); not in the web build",
+            super::has_selection,
+            |s, p| s.photo_ai_keywords(p)
+        ),
+        cmd!(
+            query "ml.keywords.settings",
+            "AI Keyword Settings",
+            [],
+            None,
+            "{builtin?: bool, extra?: [word] | \"a, b\", banned?: [word] | \"a, b\", maxKeywords?: 1..50, minScore?: -1..1, minZ?: 0..10, parent?: keyword | null, reset?: false} → {builtin, builtinWords, extra, banned, maxKeywords, minScore, minZ, parent, words, running, last}: read or change what photo.aiKeywords uses, saved beside the AI models (`ai-keywords.json`): the built-in word list on or off, your own words, words never given, at most how many keywords a photo gets (default 8), the least CLIP similarity a word needs (default 0.20), how far above the photo's average similarity over all the words it must be in standard deviations (default 2.0), and a keyword to put the AI keywords inside (`AI` gives `AI|dog`; default none)",
+            super::always,
+            |s, p| s.ml_keywords_settings(p)
+        ),
+        cmd!(
             query "search.semantic",
             "Semantic Photo Search",
             [],
