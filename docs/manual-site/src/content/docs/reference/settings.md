@@ -91,6 +91,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 ### XMP sidecars
 - **Automatically write changes into XMP sidecars**, and **read sidecars other apps changed** (for photos unchanged
   here).
+- **Write quality and culling scores into XMP sidecars** (off by default): the Image Quality Scanner's and Assisted
+  Culling's scores go into each photo's sidecar in the app's own namespace (not as keywords), so another catalog that
+  imports the photos reads them back. Exports never carry them. With it on, a scan rewrites the sidecars of the photos
+  it scores.
 - **Sidecar names**: how sidecars are named beside the raw.
 
 ### Folder polling and drag and drop
