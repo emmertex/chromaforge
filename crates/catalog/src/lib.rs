@@ -31,6 +31,7 @@ pub mod query;
 pub mod remote;
 pub mod rules;
 pub mod safe_file;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod sealed;
 pub(crate) mod settings_ref;
 pub mod stacks;
