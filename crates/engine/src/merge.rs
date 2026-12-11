@@ -1331,49 +1331,19 @@ impl Session {
     /// the merge was started from, select it and apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
-        let output_hash = lcc_preview::hash_bytes(&out.dng).to_string();
-        // Import deduplicates by content. Reuse an existing merge only while its live source has
-        // matching bytes; stale, missing or deleted rows fail before another file is published.
-        let candidates: Vec<(PhotoId, String, bool)> = self
-            .catalog
-            .photos()
-            .filter_map(|p| {
-                if p.content_hash.as_deref() != Some(output_hash.as_str()) {
-                    return None;
-                }
-                let Source::File { path } = &p.source else { return None };
-                Some((p.id, path.clone(), p.deleted))
-            })
-            .collect();
-        let valid_existing = candidates
-            .iter()
-            .find(|(_, path, deleted)| {
-                if *deleted {
-                    return false;
-                }
-                let bytes = match &self.media.file_bytes {
-                    Some(read) => read(path).ok(),
-                    None => std::fs::read(path).ok(),
-                };
-                bytes.is_some_and(|bytes| lcc_preview::hash_bytes(&bytes).to_string() == output_hash)
-            })
-            .cloned();
-        let (id, path, reused) = if let Some((id, path, _)) = valid_existing {
+        let target = merge_target(first, job.finish.output_dir.as_deref());
+        // a plain merge of a series has its own name beside the registered one; either takes the next free number
+        // when its name is taken (a file is never replaced)
+        let suffix = match (&job.kind, out.info.get("method").and_then(Value::as_str)) {
+            (MergeKind::PixelShift { .. }, Some("plain")) => "PixelShift-Plain",
+            _ => job.kind.suffix(),
+        };
+        // Import deduplicates by content: a repeated identical merge reuses (or restores) the result it already made
+        let existing = self.existing_merge_result(&out.dng, "merge result", || output_names(&target, suffix))?;
+        let (id, path, reused) = if let Some((id, path)) = existing {
             (id, path, true)
-        } else if let Some((id, path, deleted)) = candidates.first() {
-            let state = if *deleted { "deleted" } else { "missing or changed" };
-            return Err(EngineError::Other(format!(
-                "existing merge result {id:?} has a {state} source at {path}; relink or remove it before repeating the merge"
-            )));
         } else {
             // A new file under a free name (never replacing one), complete and synced before it appears.
-            let target = merge_target(first, job.finish.output_dir.as_deref());
-            // a plain merge of a series has its own name beside the registered one; either takes the next free number
-            // when its name is taken (a file is never replaced)
-            let suffix = match (&job.kind, out.info.get("method").and_then(Value::as_str)) {
-                (MergeKind::PixelShift { .. }, Some("plain")) => "PixelShift-Plain",
-                _ => job.kind.suffix(),
-            };
             let path = lcc_catalog::safe_file::write_new_unique(&mut output_names(&target, suffix), &out.dng)
                 .map_err(|e| EngineError::Other(format!("could not write the merged DNG next to {first}: {e}")))?
                 .to_string_lossy()
@@ -1472,8 +1442,79 @@ impl Session {
         Ok(info)
     }
 
-    /// Write a Merge to Layers document next to `first` under a free name and import it.
+    /// The library's photo whose content is exactly `bytes` (a merge result made before: merges are deterministic), so a
+    /// repeated merge reuses it instead of writing a copy that import would refuse as a duplicate. A row whose live file
+    /// still has those bytes is reused as it is. A row whose file is gone is restored: the file is written again under
+    /// its old name, or under the first free name from `names` (the photo relinked to it) when the old one can't be
+    /// written. A file that exists but changed, or a result in Recently Deleted, is an error: an existing file is never
+    /// replaced. `None` when the library holds no such photo.
+    fn existing_merge_result<I: Iterator<Item = std::path::PathBuf>>(
+        &mut self,
+        bytes: &[u8],
+        what: &str,
+        names: impl FnOnce() -> I,
+    ) -> Result<Option<(PhotoId, String)>> {
+        let hash = lcc_preview::hash_bytes(bytes).to_string();
+        let candidates: Vec<(PhotoId, String, bool)> = self
+            .catalog
+            .photos()
+            .filter_map(|p| {
+                if p.content_hash.as_deref() != Some(hash.as_str()) {
+                    return None;
+                }
+                let Source::File { path } = &p.source else { return None };
+                Some((p.id, path.clone(), p.deleted))
+            })
+            .collect();
+        let live = |path: &str| match &self.media.file_bytes {
+            Some(read) => read(path).ok(),
+            None => std::fs::read(path).ok(),
+        };
+        if let Some((id, path, _)) =
+            candidates.iter().find(|(_, path, deleted)| !*deleted && live(path).is_some_and(|b| lcc_preview::hash_bytes(&b).to_string() == hash))
+        {
+            return Ok(Some((*id, path.clone())));
+        }
+        // a file gone from disk (not one that changed, nor one hidden behind a link) is written again
+        let gone =
+            |path: &str| self.media.file_bytes.is_none() && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if let Some((id, path, _)) = candidates.iter().find(|(_, path, deleted)| !*deleted && gone(path)).cloned() {
+            let restored = match lcc_catalog::safe_file::write_new(std::path::Path::new(&path), bytes) {
+                Ok(()) => path.clone(),
+                Err(_) => lcc_catalog::safe_file::write_new_unique(&mut names(), bytes)
+                    .map_err(|e| EngineError::Other(format!("could not restore the {what} {path}: {e}")))?
+                    .to_string_lossy()
+                    .to_string(),
+            };
+            if restored == path {
+                // the same bytes at the same place: drop whatever was decoded (or found missing) meanwhile
+                self.media.forget(id);
+            } else {
+                let file_name =
+                    std::path::Path::new(&restored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| restored.clone());
+                let relink = lcc_catalog::Op::Relink { id, file_name, source: Source::File { path: restored.clone() }, format: None };
+                if let Err(e) = self.commit("Restore Merge Result", relink) {
+                    let _ = std::fs::remove_file(&restored);
+                    return Err(e);
+                }
+            }
+            return Ok(Some((id, restored)));
+        }
+        if let Some((id, path, deleted)) = candidates.first() {
+            let state = if *deleted { "deleted" } else { "missing or changed" };
+            return Err(EngineError::Other(format!(
+                "existing {what} {id:?} has a {state} source at {path}; relink or remove it before repeating the merge"
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Write a Merge to Layers document next to `first` under a free name and import it, or reuse (restoring its file
+    /// when it is gone) the identical document a repeated merge made before.
     fn add_merge_layers(&mut self, first: &str, bytes: &[u8], ext: &'static str) -> Result<(PhotoId, String)> {
+        if let Some(found) = self.existing_merge_result(bytes, "layered result", || output_names_ext(first, "HDR-Layers", ext))? {
+            return Ok(found);
+        }
         let path = lcc_catalog::safe_file::write_new_unique(&mut output_names_ext(first, "HDR-Layers", ext), bytes)
             .map_err(|e| EngineError::Other(format!("could not write the layered file next to {first}: {e}")))?
             .to_string_lossy()

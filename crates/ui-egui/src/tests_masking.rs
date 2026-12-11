@@ -2932,12 +2932,29 @@ fn people_and_remembered_tiles_open_their_pickers() {
         }
         prev = Some(r);
     }
-    h.app.ui.people_pick = Some((2, vec!["Clothes".into()]));
+    h.app.ui.people_pick = Some((vec![2], vec!["Clothes".into()]));
     click(&mut h, "button:maskPeople:create");
     assert!(h.app.ui.people_pick.is_none(), "closed after Create Mask");
     let d = develop(&h);
     let shape = d.masks.last().map(|m| m.components[0].shape.clone());
     assert!(matches!(&shape, Some(MaskShape::People { person: 2, parts, .. }) if parts == &["Clothes".to_string()]), "{shape:?}");
+    // several people and parts: one mask for them all, or (Create separate masks) one each (#1108)
+    let before = develop(&h).masks.len();
+    click(&mut h, "maskNew:people");
+    h.app.ui.people_pick = Some((vec![1, 2], vec!["Hair".into(), "Lips".into()]));
+    h.settle(SETTLE);
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "maskPeople:separate"), "the separate-masks choice shows for more than one");
+    click(&mut h, "button:maskPeople:create");
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), before + 1, "one mask");
+    assert_eq!(d.masks.last().map(|m| m.components.len()), Some(2), "a component per person");
+    click(&mut h, "maskNew:people");
+    h.app.ui.people_pick = Some((vec![1, 2], vec!["Hair".into(), "Lips".into()]));
+    h.settle(SETTLE);
+    click(&mut h, "maskPeople:separate");
+    assert!(h.app.ui.people_separate, "ticked");
+    click(&mut h, "button:maskPeople:create");
+    assert_eq!(develop(&h).masks.len(), before + 5, "four more: each person's hair and lips");
     click(&mut h, "maskNew:concept");
     assert!(h.app.ui.concept_pick && h.app.ui.people_pick.is_none(), "one picker at a time");
     click(&mut h, "button:maskConcept:cancel");
@@ -3740,4 +3757,53 @@ fn the_brush_size_keys_work_with_alt_held() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!((h.app.ui.brush_size - 20.0).abs() < 1e-3, "Alt+[ shrinks it: {}", h.app.ui.brush_size);
+}
+
+/// #2064: Shift+wheel over the photo changes the brush's Feather (not its size, nor the view), and a
+/// selected radial gradient's Feather; a sideways Shift+scroll (macOS) counts as the same.
+#[test]
+fn shift_wheel_changes_brush_and_radial_feather() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    let shift_wheel = |h: &mut Headless, unit: egui::MouseWheelUnit, delta: egui::Vec2| {
+        h.events.push(egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::SHIFT });
+        for _ in 0..10 {
+            h.step();
+        }
+    };
+
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    pointer(&mut h, json!([{"kind": "move", "x": 0.5, "y": 0.5}]));
+    h.settle(SETTLE);
+    exec(&mut h, "brush.featherLess", json!({}));
+    let (size, f0, zoom) = (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.zoom);
+    shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0));
+    let f1 = h.app.ui.brush_feather;
+    assert!(f1 > f0, "Shift+wheel up adds feather: {f0} -> {f1}");
+    assert_eq!(h.app.ui.brush_size, size, "the size stays");
+    assert_eq!(h.app.ui.zoom, zoom, "the view stays");
+    shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(0.0, -1.0));
+    assert!(h.app.ui.brush_feather < f1, "Shift+wheel down takes feather away");
+    // macOS reports Shift+wheel as a sideways scroll
+    let f2 = h.app.ui.brush_feather;
+    shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(1.0, 0.0));
+    assert!(h.app.ui.brush_feather > f2, "a sideways Shift+scroll counts too");
+
+    // a selected radial gradient
+    h.app.ui.tool.clear();
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "add", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2, "angle": 0}));
+    h.app.ui.tool.clear();
+    h.settle(SETTLE);
+    let feather = |h: &Headless| match &develop(h).masks.last().map(|m| m.components[1].shape.clone()) {
+        Some(MaskShape::Radial { feather, .. }) => *feather,
+        other => panic!("radial: {other:?}"),
+    };
+    pointer(&mut h, json!([{"kind": "move", "x": 0.5, "y": 0.5}]));
+    let r0 = feather(&h);
+    shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(0.0, -2.0));
+    let r1 = feather(&h);
+    assert!(r1 < r0, "Shift+wheel down hardens the radial: {r0} -> {r1}");
+    shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0));
+    assert!(feather(&h) > r1, "Shift+wheel up softens it");
 }

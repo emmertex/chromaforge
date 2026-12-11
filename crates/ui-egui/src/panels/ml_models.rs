@@ -341,6 +341,140 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.data_mut(|d| d.insert_temp(ask_clear_id, asking_clear));
     crate::dialog_frame::group_end(ui);
 }
+fn aesthetic_status_cache_id() -> egui::Id {
+    egui::Id::new("ml-aesthetic-status-cache")
+}
+
+/// Clears the cached `ml.aesthetic.status` so the next frame reads the latest state from the engine.
+pub fn invalidate_aesthetic_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(f64, Value)>(aesthetic_status_cache_id()));
+}
+
+fn cached_aesthetic_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    if let Some((at, v)) = ctx.data(|d| d.get_temp::<(f64, Value)>(aesthetic_status_cache_id())) {
+        let ttl = if v.field("fitting") == true { 0.15 } else { REFRESH_SECS };
+        if now - at < ttl {
+            return v;
+        }
+    }
+    let v = app.session.execute("ml.aesthetic.status", &json!({})).unwrap_or(Value::Null);
+    ctx.data_mut(|d| d.insert_temp(aesthetic_status_cache_id(), (now, v.clone())));
+    v
+}
+
+/// Settings ▸ AI Models ▸ AI aesthetic score (#488): which head scores the photos, and fitting it to the user's ratings.
+pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    let list = cached_list(app, &ctx);
+    let models: Vec<Value> = list.field("models").as_array().cloned().unwrap_or_default();
+    if list.field("dir").is_null() || models.is_empty() {
+        return;
+    }
+    let status = cached_aesthetic_status(app, &ctx);
+    let head = status.field("head");
+    let model_installed = status.field("modelInstalled") == true || list.field("selected").is_string();
+    let fitting = status.field("fitting") == true;
+    let fitted = head.field("origin").as_str() == Some("fitted");
+    crate::dialog_frame::group_begin_help(ui, Some("AI aesthetic score"), Some("aiAesthetic"));
+    let r = ui.label(tr(
+        "Scores every indexed photo 1–10 for how good it looks, using the CLIP model above: sort by AI Aesthetic, or filter on AI Aesthetic Score in a smart collection. Fit it to your star ratings and rejects to follow your taste; only the fitted numbers are kept.",
+    ));
+    register(ui.ctx(), "section:aiAesthetic", r.rect);
+    if app.ui.settings_section.as_deref() == Some("aiAesthetic") {
+        r.scroll_to_me(Some(egui::Align::TOP));
+        app.ui.settings_section = None;
+    }
+    if !model_installed {
+        super::settings::hint(ui, t, "Download the CLIP model in Semantic search above first; photos are then scored as they are indexed.");
+        crate::dialog_frame::group_end(ui);
+        return;
+    }
+    let state_line = if fitting {
+        tr("Fitting…")
+    } else if fitted {
+        tr("Fitted to your ratings")
+    } else {
+        tr("From captions")
+    };
+    super::settings::row(ui, t, "Status", |ui| {
+        let r = ui.label(RichText::new(state_line).color(t.accent));
+        register(ui.ctx(), "aesthetic:status", r.rect);
+    });
+    let scored = status.field("scoredPhotos").as_u64().unwrap_or(0);
+    let rated = status.field("ratedPhotos").as_u64().unwrap_or(0);
+    let need = status.field("minRatedPhotos").as_u64().unwrap_or(20);
+    super::settings::row(ui, t, "Details", |ui| {
+        ui.label(RichText::new(tr_format!("{n} photos scored", n = scored)).color(t.text));
+    });
+    if fitted
+        && let Some(report) = head.get("report").filter(|v| v.is_object())
+        && let (Some(fit_r), Some(prior_r)) = (report.field("holdoutSpearman").as_f64(), report.field("priorSpearman").as_f64())
+    {
+        let photos = report.field("photos").as_u64().unwrap_or(0) + report.field("holdoutPhotos").as_u64().unwrap_or(0);
+        let line = tr_format!(
+            "Fitted on {n} rated photos · agrees {fit} with your ratings (captions alone: {prior})",
+            n = photos,
+            fit = format!("{fit_r:.2}"),
+            prior = format!("{prior_r:.2}")
+        );
+        ui.add(egui::Label::new(RichText::new(line).font(t.font(11.5)).color(t.text_dim)).wrap());
+    }
+    if fitting {
+        crate::progress::Progress::new(None).widget("aesthetic:progress").show(ui);
+        crate::dialog_frame::control_row(ui, |ui| {
+            if crate::button::Button::new("Cancel").small().widget("button:aestheticFitCancel").show(ui).clicked()
+                && let Some(task) = app.session.activity.list().into_iter().find(|task| task.kind == "mlAesthetic")
+            {
+                let _ = app.run("activity.cancel", json!({"id": task.id}));
+                invalidate_aesthetic_cache(&ctx);
+                app.caches.ml_next_pump = 0.0;
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    } else {
+        if rated < need {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr_format!(
+                        "Rate at least {need} photos (stars, or reject the bad ones) to fit the score to your taste; {n} rated so far.",
+                        need = need,
+                        n = rated
+                    ))
+                    .font(t.font(11.5))
+                    .color(t.text_dim),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(why) = status.field("lastFit").field("error").as_str().filter(|s| !s.is_empty()) {
+            ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let label = if fitted { "Re-fit to My Ratings" } else { "Fit to My Ratings" };
+            if crate::button::Button::new(label).small().enabled(rated >= need).widget("button:aestheticFit").show(ui).clicked() {
+                match app.run("ml.aesthetic.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_aesthetic_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+            if fitted && crate::button::Button::new("Reset to Captions").small().widget("button:aestheticClear").show(ui).clicked() {
+                match app.run("ml.aesthetic.clear", json!({})) {
+                    Ok(_) => {
+                        invalidate_aesthetic_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+        });
+    }
+    crate::dialog_frame::group_end(ui);
+}
 pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, status: &Value) {
     let auto = tr("Automatic").to_string();
     let cpu = tr("CPU").to_string();

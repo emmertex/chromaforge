@@ -143,6 +143,8 @@ pub enum SortKey {
     Custom,
     /// Quality score (#1313); unscanned photos rank first ascending (last descending).
     Quality,
+    /// AI aesthetic score (#488); unscored photos rank first ascending (last descending).
+    AiAesthetic,
 }
 
 impl SortKey {
@@ -175,6 +177,7 @@ impl Sort {
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
             SortKey::Quality => quality_rank(a).cmp(&quality_rank(b)),
+            SortKey::AiAesthetic => ai_aesthetic_rank(a).cmp(&ai_aesthetic_rank(b)),
         }
         .then_with(|| if self.key.ties_by_name() { cmp_name(&a.file_name, &b.file_name) } else { std::cmp::Ordering::Equal })
         .then(a.id.cmp(&b.id));
@@ -186,6 +189,14 @@ impl Sort {
 fn quality_rank(p: &Photo) -> u64 {
     match p.analysis.and_then(|a| a.quality) {
         Some(q) if q.has_score() && q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        _ => 0,
+    }
+}
+
+/// Unscored = 0; scored = `round(clamp(0, 10) * 1000) + 1`.
+fn ai_aesthetic_rank(p: &Photo) -> u64 {
+    match p.analysis.and_then(|a| a.ai_aesthetic) {
+        Some(v) if v.is_finite() => (v.clamp(0.0, 10.0) * 1_000.0).round() as u64 + 1,
         _ => 0,
     }
 }
@@ -289,7 +300,8 @@ pub(crate) struct SortCache {
     structural: u64,
     /// Any other sort key changed (rating, edit time, file size).
     other: u64,
-    /// A photo's Image Quality scan changed (the Quality order reads nothing else of a photo).
+    /// A photo's analysis changed: its Image Quality scan or AI aesthetic score (the Quality and AI Aesthetic orders
+    /// read nothing else of a photo).
     quality: u64,
     entries: std::sync::Mutex<Vec<std::sync::Arc<Sorted>>>,
 }
@@ -363,7 +375,7 @@ impl SortCache {
         }
     }
 
-    /// The Image Quality scans changed: the kept Quality order is retired, the other kept orders are not.
+    /// The photos' analyses changed: the kept Quality and AI Aesthetic orders are retired, the other kept orders are not.
     pub(crate) fn bump_quality(&mut self) {
         self.quality = self.quality.wrapping_add(1);
     }
@@ -379,7 +391,7 @@ impl SortCache {
         // what each key's order reads, beyond which photos exist, their capture times and file names (`structural`)
         let current = match key {
             SortKey::CaptureDate | SortKey::ImportDate | SortKey::Random => true,
-            SortKey::Quality => e.quality == self.quality,
+            SortKey::Quality | SortKey::AiAesthetic => e.quality == self.quality,
             SortKey::EditDate | SortKey::FileName | SortKey::Rating | SortKey::FileSize | SortKey::Custom => e.other == self.other,
         };
         e.key == key && (key != SortKey::Random || e.seed == seed) && e.len == len && e.structural == self.structural && current
@@ -504,6 +516,7 @@ fn sort_photos<'a>(v: Vec<&'a Photo>, sort: &Sort) -> Vec<PhotoId> {
         SortKey::FileSize => (none, none, |p, _| p.file_size),
         SortKey::Random => (none, none, |p, seed| shuffle_rank(seed, p.id)),
         SortKey::Quality => (none, none, |p, _| quality_rank(p)),
+        SortKey::AiAesthetic => (none, none, |p, _| ai_aesthetic_rank(p)),
         SortKey::FileName => {
             let mut keyed: Vec<(String, u64)> = v.into_iter().map(|p| (p.file_name.to_lowercase(), p.id.0)).collect();
             keyed.sort_unstable_by(|a, b| {
@@ -1829,11 +1842,18 @@ impl Catalog {
                 let key = name.to_lowercase();
                 // the face's size in pixels of the photo
                 let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
-                let (person, best) =
-                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
+                let (person, best) = m
+                    .entry(key.clone())
+                    .or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect, latest: None }, area));
                 if !seen.contains(&key) {
                     person.count += 1;
                     seen.push(key);
+                    // their newest photo's capture time (a partial one as the start of its period, as the grid sorts it)
+                    if let Some(c) = p.captured.as_deref().map(crate::dates::capture_start)
+                        && person.latest.as_deref().is_none_or(|l| *l < *c)
+                    {
+                        person.latest = Some(c.into_owned());
+                    }
                 }
                 if area > *best || (area == *best && p.id < person.photo) {
                     (person.photo, person.face, *best) = (p.id, r.rect, area);
@@ -1855,6 +1875,9 @@ pub struct Person {
     /// The photo with their largest face, and that face (normalized, in the photo's upright frame).
     pub photo: PhotoId,
     pub face: lcc_meta::Rect,
+    /// The capture time of the newest photo they are in (ISO 8601; a partial one as the start of its
+    /// period); `None` when none of their photos has one. The People view's "Most Recent" sort.
+    pub latest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

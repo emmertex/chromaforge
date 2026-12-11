@@ -23,6 +23,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
 pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
+        "path" | "lasso" => super::mask_path::path_shape(kind, p),
         "linear" => {
             MaskShape::Linear { start: point(p, "start").unwrap_or(Point::new(0.5, 0.25)), end: point(p, "end").unwrap_or(Point::new(0.5, 0.6)) }
         }
@@ -98,7 +99,7 @@ pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             return Err(bad(
                 c,
                 format!(
-                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
+                    "unknown mask kind `{other}` (brush|linear|radial|path|lasso|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
                 ),
             ));
         }
@@ -143,7 +144,7 @@ const PEOPLE_PARTS: &[&str] =
     &["Entire Person", "Face Skin", "Body Skin", "Eyebrows", "Eye Sclera", "Iris and Pupil", "Eyes", "Lips", "Teeth", "Hair", "Clothes"];
 
 /// `[[x, y], …]` normalized points under `key`.
-fn points(p: &Value, key: &str) -> Vec<Point> {
+pub(super) fn points(p: &Value, key: &str) -> Vec<Point> {
     p.get(key)
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
@@ -232,6 +233,115 @@ pub(crate) fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Res
     Ok(Later::Nothing)
 }
 
+/// Most people `mask.addPeople` takes at once.
+const MAX_PEOPLE_PICKED: usize = 64;
+
+/// The person entries of `mask.addPeople` as `mask.add` People params (`person`, or `who` with person 0).
+fn people_picked(p: &Value) -> Result<Vec<Value>> {
+    let c = "mask.addPeople";
+    let list = match p.get("people") {
+        None | Some(Value::Null) => return Ok(vec![json!({"person": 0})]),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad(c, "`people` is a list of person numbers or {name}")),
+    };
+    if list.len() > MAX_PEOPLE_PICKED {
+        return Err(bad(c, format!("at most {MAX_PEOPLE_PICKED} people at once")));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for v in list {
+        let one = match v {
+            Value::Number(n) => {
+                let n = n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(c, "a person number is 0 or more"))?;
+                json!({"person": n})
+            }
+            Value::Object(o) if o.contains_key("name") || o.contains_key("role") => json!({"person": 0, "who": v}),
+            _ => return Err(bad(c, "each of `people` is a person number or {name}")),
+        };
+        if !out.contains(&one) {
+            out.push(one);
+        }
+    }
+    // everyone covers each person picked with it
+    if out.is_empty() || out.iter().any(|o| o == &json!({"person": 0})) {
+        return Ok(vec![json!({"person": 0})]);
+    }
+    Ok(out)
+}
+
+/// `mask.addPeople`: masks from the people and parts picked, as one mask or a mask for each.
+fn add_people(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "mask.addPeople";
+    let people = people_picked(p)?;
+    let parts: Vec<Value> = match p.get("parts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().filter(|v| v.as_str() != Some("Entire Person")).cloned().collect(),
+        Some(_) => return Err(bad(c, "`parts` is a list of People parts")),
+    };
+    let separate = bool_or(p, "separate", false);
+    // each new mask: its components' shapes
+    let mut groups: Vec<Vec<MaskShape>> = Vec::new();
+    let shape = |who: &Value, parts: Vec<Value>| {
+        let mut q = who.clone();
+        q["parts"] = Value::Array(parts);
+        shape_from("people", &q, c)
+    };
+    if separate {
+        for who in &people {
+            if parts.is_empty() {
+                groups.push(vec![shape(who, Vec::new())?]);
+            }
+            for part in &parts {
+                groups.push(vec![shape(who, vec![part.clone()])?]);
+            }
+        }
+    } else {
+        groups.push(people.iter().map(|who| shape(who, parts.clone())).collect::<Result<_>>()?);
+    }
+    let photo = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let have = s.develop_of(photo).map_or(0, |d| d.masks.len());
+    if have.saturating_add(groups.len()) > MAX_MASKS {
+        return Err(bad(c, format!("a photo holds at most {MAX_MASKS} masks ({have} already, {} more asked)", groups.len())));
+    }
+    if groups.iter().any(|g| g.len() > MAX_MASK_COMPONENTS) {
+        return Err(bad(c, format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+    }
+    let mut recompute = false;
+    for shape in groups.iter_mut().flatten() {
+        recompute |= matches!(resolve_ai(s, shape, c)?, Later::Recompute);
+    }
+    let adjust = super::mask_effects::new_mask_adjust(s, "people");
+    let mut next = s.next_mask_id_here();
+    let mut ids: Vec<u32> = Vec::new();
+    let out = masks_edit(s, c, "Add Masks", |masks, active| {
+        for components in groups {
+            while masks.iter().any(|m| m.id == next) {
+                next = next.checked_add(1).ok_or_else(|| bad(c, "no mask id left"))?;
+            }
+            let feather = components.first().map_or(0.0, default_feather);
+            masks.push(Mask {
+                id: next,
+                name: format!("Mask {next}"),
+                components: components
+                    .into_iter()
+                    .map(|shape| MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape })
+                    .collect(),
+                adjust,
+                feather,
+                ..Default::default()
+            });
+            ids.push(next);
+        }
+        *active = ids.first().copied();
+        Ok(())
+    })?;
+    if recompute {
+        s.want_missing_masks(photo);
+    }
+    let mut out = out;
+    out["masks"] = json!(ids);
+    Ok(out)
+}
+
 /// Queue what a new AI component (component `comp` of mask `mask`) still needs.
 fn queue_later(s: &mut Session, later: Later, mask: u32, comp: usize, mut out: Value) -> Result<Value> {
     if let Later::Recompute = later {
@@ -273,10 +383,15 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 
 /// A mask selects nothing when it has no components, or every component is a brush without a stroke.
 pub(crate) fn mask_is_empty(m: &Mask) -> bool {
-    m.components.iter().all(|c| matches!(&c.shape, MaskShape::Brush { strokes, .. } if strokes.is_empty()))
+    m.components.iter().all(|c| match &c.shape {
+        MaskShape::Brush { strokes, .. } => strokes.is_empty(),
+        // a path outlines nothing until it has three points
+        MaskShape::Path { nodes, .. } => nodes.len() < 3,
+        _ => false,
+    })
 }
 
-fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+pub(super) fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let before = d.masks.clone();
@@ -362,7 +477,7 @@ pub(crate) fn mask_id_param(p: &Value, c: &str) -> Result<Option<u32>> {
     }
 }
 
-fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
+pub(super) fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
     mask_id_param(p, c)?.or(active).ok_or_else(|| bad(c, "no mask selected (give `id`)"))
 }
 
@@ -417,7 +532,7 @@ fn mixer_values(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
         .collect()
 }
 
-fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
+pub(super) fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
     masks.iter().position(|m| m.id == id).ok_or_else(|| bad(c, format!("no mask {id}")))
 }
 
@@ -544,7 +659,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|path|lasso|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; path: points [[x,y],…] corner anchors or nodes [{at, h_in?, h_out?}], feather? 0..100, grow? -100..100, density? 0..100; lasso: points, a freehand trace smoothed into anchors, tolerance?; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -583,6 +698,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 })?;
                 queue_later(s, later, next, 0, out)
             }
+        ),
+        cmd!(
+            "mask.addPeople",
+            "Create Masks from Selected People",
+            [],
+            None,
+            "{people?: [n (the n-th person from the left; 0 everyone) | {name} | {role}, …] (none: everyone), parts?: [People part, …] (none: Entire Person), separate?: bool}: one mask selecting every chosen person and part (one Add component per person), or with `separate` a mask for each chosen person and part → {activeMask, masks: [id, …]}; the first new mask is selected and the whole lot is one undo step",
+            has_active,
+            add_people
         ),
         cmd!(
             "mask.addComponent",

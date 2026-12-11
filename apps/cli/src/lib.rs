@@ -1210,7 +1210,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
                 .with_default_face_models()
                 .with_default_lens_profiles()
                 .with_default_sam3_model()
-                .with_default_slide_templates()
+                .with_legacy_slideshow_templates()
                 .with_default_app_store();
             catalog_migrate::migrate_with_progress(dir)?;
             s.open_library(dir, false).map_err(|e| library_error(dir, e))?;
@@ -1225,7 +1225,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             .with_default_face_models()
             .with_default_lens_profiles()
             .with_default_sam3_model()
-            .with_default_slide_templates(),
+            .with_legacy_slideshow_templates(),
         None => Session::new()
             .with_fs()
             .with_default_denoise_models()
@@ -1235,7 +1235,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             .with_default_face_models()
             .with_default_lens_profiles()
             .with_default_sam3_model()
-            .with_default_slide_templates(),
+            .with_legacy_slideshow_templates(),
     };
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;

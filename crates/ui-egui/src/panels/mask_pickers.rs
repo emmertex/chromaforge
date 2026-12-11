@@ -21,11 +21,18 @@ fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
         .filter(|n| !n.trim().is_empty())
 }
 
+/// How many masks Create separate masks makes for `people` (none: everyone) and `parts` (none: the entire person).
+pub(crate) fn separate_count(people: &[u32], parts: &[String]) -> usize {
+    people.len().max(1).saturating_mul(parts.len().max(1))
+}
+
+/// The People picker under Create New Mask: the people (Everyone, or any of those found) and parts picked make one
+/// mask, or with Create separate masks a mask for each person and part (#1108).
 pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
-    let Some((mut person, mut parts)) = app.ui.people_pick.clone() else { return };
+    let Some((mut people, mut parts)) = app.ui.people_pick.clone() else { return };
     // "Person 2" on the photo it was picked on is somebody else (or nobody) on another one
     if app.ui.people_pick_photo.is_some_and(|p| p != photo) {
-        person = 0;
+        people.clear();
     }
     app.ui.people_pick_photo = Some(photo);
     let t = Tokens::get(ui.ctx());
@@ -48,10 +55,10 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     };
     let mut names: Vec<Option<String>> = Vec::new();
     ui.horizontal_wrapped(|ui| {
-        let r = ui.pick_label(person == 0, tr("Everyone"));
+        let r = ui.pick_label(people.is_empty(), tr("Everyone"));
         register(ui.ctx(), "maskPeople:person:0", r.rect);
         if r.clicked() {
-            person = 0;
+            people.clear();
         }
         let count = match &faces {
             Some(Ok(f)) => f.len(),
@@ -67,10 +74,16 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
                 Some(name) => name,
                 None => crate::i18n::tr_format!("Person {n}", n = n),
             };
-            let r = ui.pick_label(person == k, label);
+            // each person is picked or left out on its own (several make one mask, or one each)
+            let r = ui.pick_label(people.contains(&k), label);
             register(ui.ctx(), format!("maskPeople:person:{n}"), r.rect);
             if r.clicked() {
-                person = k;
+                if people.contains(&k) {
+                    people.retain(|p| *p != k);
+                } else {
+                    people.push(k);
+                    people.sort_unstable();
+                }
             }
         }
     });
@@ -87,6 +100,7 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
         }
         _ => {}
     }
+    let combining = app.mask_pick_op.is_some() && app.session.active_mask.is_some();
     ui.scope(|ui| {
         ui.add_space(4.0);
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -111,9 +125,21 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
             }
         }
         ui.add_space(4.0);
+        // more than one person or part: one mask for all of them, or one each (not when adding to the selected mask)
+        let n = separate_count(&people, &parts);
+        if n > 1 && !combining {
+            let mut sep = app.ui.people_separate;
+            let r = ui.checkbox(&mut sep, crate::i18n::tr_format!("Create {n} separate masks", n = n));
+            register(ui.ctx(), "maskPeople:separate", r.rect);
+            app.ui.people_separate = sep;
+            ui.add_space(4.0);
+        }
     });
+    let separate = app.ui.people_separate && !combining && separate_count(&people, &parts) > 1;
     ui.horizontal(|ui| {
-        let create = text_button(ui, "maskPeople:create", tr("Create Mask"), false);
+        let label =
+            if separate { crate::i18n::tr_format!("Create {n} Masks", n = separate_count(&people, &parts)) } else { tr("Create Mask").to_string() };
+        let create = text_button(ui, "maskPeople:create", &label, false);
         let cancel = text_button(ui, "maskPeople:cancel", tr("Cancel"), false);
         if cancel.clicked() {
             app.ui.people_pick = None;
@@ -121,19 +147,47 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
             return;
         }
         if create.clicked() {
-            let mut p = json!({"kind": "people", "person": person, "parts": parts});
-            if let Some(name) = person.checked_sub(1).and_then(|i| names.get(i as usize).cloned().flatten()) {
-                crate::json_set(&mut p, "who", json!({"name": name}));
-                crate::json_set(&mut p, "person", json!(0));
-            }
+            // a person the catalog names is found by name (it may stand elsewhere on a re-edit or a synced copy)
+            let who: Vec<serde_json::Value> = people
+                .iter()
+                .map(|k| match k.checked_sub(1).and_then(|i| names.get(i as usize).cloned().flatten()) {
+                    Some(name) => json!({"name": name}),
+                    None => json!(k),
+                })
+                .collect();
             app.ui.people_pick = None;
-            if let Err(e) = add_picked(app, p) {
+            if let Err(e) = create_people(app, who, &parts, separate) {
                 app.ai_error(ui.ctx(), e, None);
             }
             return;
         }
-        app.ui.people_pick = Some((person, parts));
+        app.ui.people_pick = Some((people, parts));
     });
+}
+
+/// Make the People mask(s) the picker asks for: added to the selected mask (a component per person, by the
+/// picker's Add / Subtract / Intersect), or new masks (`mask.addPeople`: one, or one per person and part).
+fn create_people(app: &mut LccApp, who: Vec<serde_json::Value>, parts: &[String], separate: bool) -> Result<serde_json::Value, String> {
+    if app.mask_pick_op.is_some() && app.session.active_mask.is_some() {
+        let one = |w: &serde_json::Value| match w {
+            serde_json::Value::Number(_) => json!({"kind": "people", "person": w, "parts": parts}),
+            _ => json!({"kind": "people", "person": 0, "who": w, "parts": parts}),
+        };
+        let mut picks: Vec<serde_json::Value> = who.iter().map(one).collect();
+        if picks.is_empty() {
+            picks.push(json!({"kind": "people", "person": 0, "parts": parts}));
+        }
+        let op = app.mask_pick_op.clone();
+        let mut out = json!({});
+        for p in picks {
+            app.mask_pick_op.clone_from(&op);
+            out = add_picked(app, p)?;
+        }
+        app.mask_pick_op = None;
+        return Ok(out);
+    }
+    app.mask_pick_op = None;
+    app.run("mask.addPeople", json!({"people": who, "parts": parts, "separate": separate}))
 }
 
 /// Remembered objects for the picker, or why there are none (unreadable concepts file is reported, not shown as empty

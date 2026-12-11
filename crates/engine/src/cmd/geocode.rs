@@ -1,5 +1,5 @@
 //! Reverse geocoding (issue #582): fill City / State / Country from a photo's GPS position, offline, with the
-//! GeoNames place names ([`lcc_geocode`]). The place names (CC-BY 4.0) are not shipped with the app: the user
+//! GeoNames place names ([`lcc_geo::geocode`], shared with the Map module's `map.reverseGeocode`). The place names (CC-BY 4.0) are not shipped with the app: the user
 //! downloads them once (`metadata.downloadPlaceNames`, ~3 MB from download.geonames.org) into the settings folder;
 //! after that every lookup is local and no position ever leaves the machine.
 //!
@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use lcc_catalog::{Op, PhotoId};
-use lcc_geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames, LatLon};
+use lcc_geo::LatLon;
+use lcc_geo::geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_selection, str_param};
 use crate::activity::Cancel;
@@ -75,7 +76,7 @@ impl PlaceNames {
     }
 
     /// The gazetteer in `dir`, parsed once and re-read only when the cities file's size or time changes.
-    fn load(&mut self, dir: &Path) -> std::result::Result<Arc<GeoNames>, lcc_geocode::GeocodeError> {
+    pub(crate) fn load(&mut self, dir: &Path) -> std::result::Result<Arc<GeoNames>, lcc_geo::GeoError> {
         let file = dir.join(GEONAMES_FILES[0]);
         let meta = std::fs::metadata(&file).ok();
         let (len, mtime) = (meta.as_ref().map_or(0, |m| m.len()), meta.as_ref().and_then(|m| m.modified().ok()));
@@ -105,12 +106,12 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
     };
     Ok(json!({
         "downloaded": size.is_some(), "bytes": size, "path": dir, "downloading": sh.running, "lastDownload": last, "lastError": error,
-        "attribution": GEONAMES_ATTRIBUTION, "source": lcc_geocode::GEONAMES_BASE,
+        "attribution": GEONAMES_ATTRIBUTION, "source": lcc_geo::geocode::GEONAMES_BASE,
     }))
 }
 
 /// Which place fields to write: a field is filled when it is empty, or always with `overwrite`.
-fn fill(meta: &mut lcc_catalog::Meta, place: &lcc_geocode::Place, overwrite: bool) {
+fn fill(meta: &mut lcc_catalog::Meta, place: &lcc_geo::geocode::Place, overwrite: bool) {
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
         (&mut meta.city, &place.city),
@@ -191,13 +192,13 @@ mod download {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use lcc_geocode::{GEONAMES_BASE, GEONAMES_ZIP};
+    use lcc_geo::geocode::{GEONAMES_BASE, GEONAMES_ZIP};
 
     use super::*;
     use crate::activity::Unit;
 
     const MAX_ZIP: u64 = 64 * 1024 * 1024;
-    const MAX_TEXT: usize = 256 * 1024 * 1024;
+    const MAX_TEXT: u64 = 256 * 1024 * 1024;
 
     fn get(name: &str, base: &str, dir: &Path, cancel: &AtomicBool, task: &crate::activity::TaskHandle) -> std::result::Result<(), String> {
         let _ = std::fs::remove_file(dir.join(name));
@@ -214,7 +215,7 @@ mod download {
         std::fs::create_dir_all(&staging).map_err(|e| format!("could not create {}: {e}", staging.display()))?;
         get(GEONAMES_ZIP, base, &staging, cancel, task)?;
         let zip = std::fs::read(staging.join(GEONAMES_ZIP)).map_err(|e| e.to_string())?;
-        let cities = lcc_geocode::unzip::extract(&zip, GEONAMES_FILES[0], MAX_TEXT).map_err(|e| e.to_string())?;
+        let cities = lcc_geo::unzip::extract(&zip, GEONAMES_FILES[0], MAX_TEXT).map_err(|e| e.to_string())?;
         let places = GeoNames::parse(&String::from_utf8_lossy(&cities), None, None).len();
         if places == 0 {
             return Err("the downloaded place list is empty".into());
@@ -247,7 +248,7 @@ mod download {
     /// server). The URL is parsed and its real host checked (a prefix match let
     /// `http://127.0.0.1:80@evil.example/` through); user info is refused outright.
     pub(super) fn base_allowed(base: &str) -> bool {
-        match lcc_fetch::http::Url::parse(base) {
+        match lcc_net::Url::parse(base) {
             Ok(u) => u.tls || u.host == "127.0.0.1",
             Err(_) => false,
         }
@@ -467,7 +468,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let zip = lcc_geocode::unzip::make(GEONAMES_FILES[0], CITIES.as_bytes());
+        let zip = lcc_geo::unzip::make(GEONAMES_FILES[0], CITIES.as_bytes());
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let Ok(mut c) = conn else { continue };

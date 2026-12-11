@@ -37,7 +37,7 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 
 ## Auto-reading external sidecar changes
 
-- `library.xmpPreferences {autoRead}` (**on by default**): triggers `photo.autoReadMetadata` (1 undo step, journaled) when grid badge worker or `folder.sync` (without `readMetadata`) detects `changedOnDisk` and catalog is unchanged since last sync. `conflict` (both changed) keeps badge and skips auto-read.
+- `library.xmpPreferences {autoRead}` (**on by default**): triggers `photo.autoReadMetadata` (1 undo step, journaled) when grid badge worker or `folder.synchronize` (without `readMetadata`) detects `changedOnDisk` and catalog is unchanged since last sync. `conflict` (both changed) keeps badge and skips auto-read.
 
 ## Preserving existing sidecars on save
 
@@ -53,10 +53,13 @@ Under stem naming, `Session::sidecar_naming` assigns `<stem>.xmp` to one owner p
 
 ## Face regions (`mwg-rs:Regions`)
 
-Read-only (`http://www.metadataworkinggroup.com/schemas/regions/`, face/pet/focus/barcode) from sidecars and embedded XMP; saving preserves untouched.
+Read (`http://www.metadataworkinggroup.com/schemas/regions/`, face/pet/focus/barcode) from sidecars and embedded XMP, and written to sidecars (issue #1799).
+- Written: every region of the photo except unnamed `Detect Faces` boxes (description `Detected by …`), element form, `stArea` center + size normalized to the upright frame, `AppliedToDimensions` = upright pixel size; ignored faces as `mwg-rs:Type` `IgnoredFace` (read back in any case). Not in exports.
+- `mwg-rs:Regions` is replaced only when the photo's list differs from the sidecar's; a list that reads the same (another app's, with its extensions or `mwg-rs:Rotation`) stays byte for byte.
 - `stArea:x/y/w/h` normalized (`pixel` units divided by `mwg-rs:AppliedToDimensions`, dropped if missing); clipped to bounds; invalid/empty boxes skipped.
 - `mwg-rs:Rotation` (`−π/2`, `+π/2`, `±π`) un-rotated to upright frame (mirrored orientations 2/4/5/7 taken as-is); tracks Rotate/Flip; uprighted iPhone photos (`AppliedToDimensions` swapped) rotated via `apple-fi:AngleInfoRoll` (~90 → CCW, else CW).
-- Presence of `mwg-rs:Regions` (even empty) replaces photo regions on re-read; absence leaves existing regions intact.
+- Presence of `mwg-rs:Regions` (even empty) replaces photo regions on re-read, except ignored faces and unnamed detections the list has no region for (half the smaller box shared), which are kept; absence leaves existing regions intact.
+- Face edits (name, ignore, add/resize/remove box, rename/merge person) auto-write like any edit; Detect Faces, background recognition and Reset All Face Data don't.
 
 ## Reading `crs:` develop fields
 

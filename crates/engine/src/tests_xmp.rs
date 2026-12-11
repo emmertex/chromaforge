@@ -762,8 +762,7 @@ fn faces_drawn_before_the_pixels_were_turned_land_on_the_faces() {
     }
 }
 
-/// A hand-drawn face region is a normal face region: undoable, catalog-only (the sidecar is untouched), listed
-/// with the rest, and refused when it is not a real box.
+/// A hand-drawn face region is a normal face region: undoable, listed with the rest, and refused when it is not a real box.
 #[test]
 fn adding_a_region_draws_a_face_and_refuses_bad_boxes() {
     let src = temp_dir("region-add");
@@ -800,10 +799,10 @@ fn adding_a_region_draws_a_face_and_refuses_bad_boxes() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Removing a face box is a catalog-only, undoable edit: it never rewrites the sidecar (Lightroom's
-/// regions and everything else in it stay byte for byte), even with auto-write on.
+/// Removing a face box is an undoable edit that reaches the sidecar like any other (issue #1799): with auto-write on,
+/// the sidecar no longer states the box, so reading it again doesn't bring the box back.
 #[test]
-fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
+fn removing_a_region_is_undoable_and_reaches_the_sidecar() {
     let src = temp_dir("region-remove");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -819,21 +818,21 @@ fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
     let r = s.execute("photo.removeRegion", &json!({"index": 0})).unwrap();
     assert_eq!(r["removed"], "Jane Doe");
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n - 1);
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
-    // an ordinary edit still auto-writes (the guard is per command)
-    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
-    assert_ne!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "auto-write still works for other edits");
-    // undo brings the region back
+    let after = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    assert_ne!(after.as_bytes(), before.as_slice(), "the sidecar was written");
+    assert!(lcc_meta::parse_xmp(&after).unwrap().metadata.regions.is_empty(), "{after}");
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n - 1, "reading it again doesn't bring the box back");
     s.execute("edit.undo", &json!({})).unwrap();
+    // undo brings the region back
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n);
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Resizing a face box is a catalog-only, undoable edit with strict input handling; it leaves the
-/// sidecar alone like removal does.
+/// Resizing a face box is an undoable edit with strict input handling; like removal, it reaches the sidecar.
 #[test]
-fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
+fn resizing_a_region_validates_clamps_undoes_and_reaches_the_sidecar() {
     let src = temp_dir("region-resize");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -841,7 +840,6 @@ fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
     s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
-    let before = std::fs::read(src.join("portrait.xmp")).unwrap();
     let original = s.catalog.photo(id).unwrap().meta.regions[0].rect;
     let set = |s: &mut Session, rect: serde_json::Value| s.execute("photo.setRegion", &json!({"index": 0, "rect": rect}));
     // hostile input is an error and changes nothing
@@ -862,7 +860,11 @@ fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
     assert_eq!(r["rect"], json!({"x0": 0.0, "y0": 0.2, "x1": 0.6, "y1": 1.0}));
     let now = s.catalog.photo(id).unwrap().meta.regions[0].rect;
     assert_eq!((now.x0, now.y0, now.x1, now.y1), (0.0, 0.2, 0.6, 1.0));
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
+    let written = lcc_meta::parse_xmp(&std::fs::read_to_string(src.join("portrait.xmp")).unwrap()).unwrap().metadata.regions;
+    assert_eq!(written.len(), 1);
+    let w = written[0].rect;
+    assert!([w.x0, w.y0 - 0.2, w.x1 - 0.6, w.y1 - 1.0].iter().all(|d| d.abs() < 1e-5), "the sidecar has the new box: {w:?}");
+    assert_eq!(written[0].name.as_deref(), Some("Jane Doe"));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions[0].rect, original);
     let _ = std::fs::remove_dir_all(&src);
@@ -909,6 +911,88 @@ fn rereading_a_sidecar_clears_regions_only_when_it_states_them() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), 1);
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Named and ignored faces go into the sidecar (issue #1799) as MWG regions, an ignored one as `IgnoredFace`; the
+/// unnamed boxes Detect Faces found don't. A library that has lost its catalog gets them all back from the sidecar.
+#[test]
+fn faces_named_and_ignored_are_written_to_the_sidecar_and_read_back() {
+    let src = temp_dir("region-write");
+    write_png(&src.join("portrait.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "name": "Ann <&> Bo"})).unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.6, "y0": 0.1, "x1": 0.8, "y1": 0.4}})).unwrap();
+    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 1}]})).unwrap();
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let detected = format!("{}{}", crate::cmd::face_detect::MARK, crate::cmd::face_detect::LABEL);
+    meta.regions.push(lcc_meta::Region {
+        rect: lcc_geom::Rect::new(0.4, 0.6, 0.5, 0.8),
+        kind: lcc_meta::RegionKind::Face,
+        name: None,
+        description: Some(detected),
+    });
+    s.apply_system(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let xmp = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    let regions = lcc_meta::parse_xmp(&xmp).unwrap().metadata.regions;
+    assert_eq!(regions.len(), 2, "the detection is not written: {xmp}");
+    assert_eq!((regions[0].kind.clone(), regions[0].name.as_deref()), (lcc_meta::RegionKind::Face, Some("Ann <&> Bo")));
+    assert_eq!(regions[1].kind, lcc_meta::RegionKind::IgnoredFace);
+    assert!(xmp.contains("<mwg-rs:Type>IgnoredFace</mwg-rs:Type>"), "{xmp}");
+    // a new library, from the files alone
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let p = fresh.catalog.photos().next().unwrap().clone();
+    let kinds: Vec<_> = p.meta.regions.iter().map(|r| (r.kind.clone(), r.name.clone())).collect();
+    assert_eq!(kinds, vec![(lcc_meta::RegionKind::Face, Some("Ann <&> Bo".to_string())), (lcc_meta::RegionKind::IgnoredFace, None)]);
+    let a = p.meta.regions[0].rect;
+    assert!([a.x0 - 0.1, a.y0 - 0.1, a.x1 - 0.3, a.y1 - 0.4].iter().all(|d| d.abs() < 1e-5), "{a:?}");
+    // saving again what the sidecar already says leaves its list as it is: one list, the same regions
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let again = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    assert_eq!(again.matches("<mwg-rs:Regions").count(), 1, "{again}");
+    assert_eq!(lcc_meta::parse_xmp(&again).unwrap().metadata.regions, regions);
+}
+
+/// Another app's region list that says what the photo has is kept as that app wrote it (its own form, extensions
+/// and all) when the app writes the sidecar.
+#[test]
+fn an_unchanged_region_list_from_another_app_is_kept_byte_for_byte() {
+    let src = temp_dir("region-keep");
+    write_png(&src.join("portrait.png"), 9);
+    std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let after = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    let start = MWG_REGIONS.find("   <mwg-rs:Regions>").unwrap();
+    let end = MWG_REGIONS.find("</mwg-rs:Regions>").unwrap();
+    assert!(after.contains(&MWG_REGIONS[start..end]), "{after}");
+    assert_eq!(after.matches("mwg-rs:Regions>").count(), 2, "one list: {after}");
+}
+
+/// Reading a sidecar whose region list leaves out faces ignored here (one another tool wrote, issue #1799) keeps
+/// them, so they aren't detected again; one the list has a region for at the same place is the list's.
+#[test]
+fn reading_a_sidecar_keeps_faces_ignored_here() {
+    let src = temp_dir("region-ignored");
+    write_png(&src.join("portrait.png"), 9);
+    std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    // Jane Doe's box is 0.35..0.65 × 0.3..0.7: one ignored face elsewhere, one on her
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.0, "y0": 0.0, "x1": 0.1, "y1": 0.1}})).unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.36, "y0": 0.31, "x1": 0.64, "y1": 0.69}})).unwrap();
+    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 1}, {"photo": id.0, "index": 2}]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    let regions = s.catalog.photo(id).unwrap().meta.regions.clone();
+    let kinds: Vec<_> = regions.iter().map(|r| r.kind.clone()).collect();
+    assert_eq!(kinds, vec![lcc_meta::RegionKind::Face, lcc_meta::RegionKind::IgnoredFace], "{regions:?}");
+    assert!(regions[1].rect.x1 <= 0.1 + 1e-9, "the ignored face away from the list's is kept: {regions:?}");
 }
 
 fn synthetic_dng(xmp: &str) -> Vec<u8> {
