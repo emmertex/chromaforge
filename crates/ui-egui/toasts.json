@@ -1613,6 +1613,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/masking.rs::path_controls::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/masking.rs::start_object::toast::Click the object to select it · ⌥-click leaves a part out",
    "class": "guidance"
   },
@@ -1637,7 +1641,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick the tones · drag over an area for its range",
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side",
    "class": "guidance"
   },
   {
@@ -1645,7 +1649,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to make a Depth Range mask",
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Drag round what to select; the outline closes when you let go",
    "class": "guidance"
   },
   {
@@ -1653,7 +1657,23 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick the tones · drag over an area for its range",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to make a Depth Range mask",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#7",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1694,6 +1714,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/notifications.rs::settings_tab::toast_as::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/path_tool.rs::interact::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/path_tool.rs::placed::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1971,20 +1999,20 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
-   "class": "progress"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing {n} cable{}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
-   "class": "refusal"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
+   "class": "refusal"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>#2",

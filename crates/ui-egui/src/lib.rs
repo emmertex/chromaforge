@@ -394,6 +394,8 @@ mod tests_mask_menus;
 #[cfg(test)]
 mod tests_mask_overlay_rule;
 #[cfg(test)]
+mod tests_mask_path_tool;
+#[cfg(test)]
 mod tests_mask_pins;
 #[cfg(test)]
 mod tests_mask_range_pick;

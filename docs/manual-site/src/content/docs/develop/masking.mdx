@@ -43,7 +43,12 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 - **Overlay**: the mask tint, outlines and handles follow **Tool Overlay** and **Show Pins**; an overlay you switch off stays off.
 
 - **Create from the photo**: Object, Describe (text prompt), Subject, Sky, Background, People, Remembered (reuse a saved selection). AI selections need their model installed.
-- **Draw**: Brush, Linear, Radial.
+- **Draw**: Brush, Linear, Radial, Path, Lasso.
+  - **Path**: click the photo to place points joined by straight edges; press and drag to place a point and pull out its curve handles. Click an edge to put a point on it, drag a point or a handle end to move it, `Alt`-drag (`Option` on macOS) a handle to bend one side alone, and `Alt`-click a point to make it a sharp corner again. The outline closes back to the first (filled) point once it has three points.
+  - **Lasso**: drag round what you want; when you let go the trace becomes a smooth Path, which you can then edit point by point.
+  - A Path's settings: **Feather** softens a band centred on the outline (the dashed lines show where it starts and ends), **Grow** moves the edge out or in, **Density** sets how much of the effect it carries. **Straighten** turns every curve into a straight edge, **Undo Point** removes the last point, **Clear** starts over. Use a Path or Lasso from a mask's **Add** or **Subtract** to add to or cut from another selection, for example to take a building out of a Sky mask. Commands: `mask.pathPoint`, `mask.pathMove`, `mask.pathRemovePoint`, `mask.pathStraighten`, `mask.pathClear`, `mask.pathLasso`.
+
+  <NeedsImage what="A Path sub-mask on a sky mask: square points, a curve handle and the dashed feather lines" />
   - Resize the brush (with Masks open) with `[` / `]`, the mouse wheel, or two-finger trackpad scrolling (scrolling up enlarges the brush, matching Lightroom Classic). To turn the scroll gesture the other way, enable **Invert brush resize direction** under **Settings ▸ Interface**.
   - By keyboard: Tab to the brush handle on the photo, **Return** puts the brush down and the arrow keys paint ([Accessibility](../../platforms/accessibility/)).
 - **Style Brush** (from Capture One): under the Create New Mask tiles, once you have saved an effect preset. Pick an effect and a new Brush mask starts with its sliders (and its brush settings) already set; paint, and the effect goes where you paint. One undo removes the empty mask again. Command: `mask.styleBrush`.

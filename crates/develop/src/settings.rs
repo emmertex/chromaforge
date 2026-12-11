@@ -2448,6 +2448,21 @@ pub enum MaskShape {
         feather: f64,
         invert: bool,
     },
+    /// A closed outline drawn anchor by anchor (straight edges or Bézier curves) or traced freehand (a lasso,
+    /// smoothed into anchors): everything inside is selected ([`crate::path_mask`]). Feather 0..100 softens the
+    /// edge over a band centred on the outline (up to [`crate::path_mask::PATH_FEATHER_MAX`] of the long edge),
+    /// Grow −100..100 moves the edge out or in (up to [`crate::path_mask::PATH_GROW_MAX`]), Density 0..100 scales
+    /// the selection (the sub-mask's opacity).
+    Path {
+        #[serde(deserialize_with = "capped::<{ crate::path_mask::MAX_PATH_NODES }, _, _>")]
+        nodes: Vec<crate::PathNode>,
+        #[serde(default)]
+        feather: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        grow: f64,
+        #[serde(default = "full_density")]
+        density: f64,
+    },
     /// Colour range: sampled OkLab colours with a refine amount 0..100.
     ColorRange {
         #[serde(deserialize_with = "capped::<MAX_COLOR_SAMPLES, _, _>")]
@@ -2567,6 +2582,19 @@ impl MaskShape {
                 *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
                 *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
             }
+            MaskShape::Path { nodes, feather, grow, density } => {
+                for n in nodes.iter_mut() {
+                    point(&mut n.at);
+                    // a handle reaches at most as far as a point may lie from the photo
+                    for h in [&mut n.h_in, &mut n.h_out] {
+                        h.x = clamp_finite(h.x, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                        h.y = clamp_finite(h.y, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                    }
+                }
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+                *grow = clamp_finite(*grow, -100.0, 100.0, 0.0);
+                *density = clamp_finite(*density, 0.0, 100.0, 100.0);
+            }
             MaskShape::ColorRange { samples, refine, areas } => {
                 *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
                 for v in samples.iter_mut().flatten() {
@@ -2663,6 +2691,10 @@ pub struct Mask {
     /// Sync off, stays as it is. Empty: not linked (every mask from before links existed).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub link: String,
+}
+
+fn full_density() -> f64 {
+    100.0
 }
 
 fn is_zero(v: &f64) -> bool {

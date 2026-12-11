@@ -48,6 +48,7 @@ pub mod navigator;
 pub mod notices;
 pub mod notifications;
 pub mod pane_size;
+pub mod path_tool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod peer_sync;
 pub mod people;

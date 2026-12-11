@@ -23,6 +23,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
 pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
+        "path" | "lasso" => super::mask_path::path_shape(kind, p),
         "linear" => {
             MaskShape::Linear { start: point(p, "start").unwrap_or(Point::new(0.5, 0.25)), end: point(p, "end").unwrap_or(Point::new(0.5, 0.6)) }
         }
@@ -98,7 +99,7 @@ pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             return Err(bad(
                 c,
                 format!(
-                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
+                    "unknown mask kind `{other}` (brush|linear|radial|path|lasso|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
                 ),
             ));
         }
@@ -143,7 +144,7 @@ const PEOPLE_PARTS: &[&str] =
     &["Entire Person", "Face Skin", "Body Skin", "Eyebrows", "Eye Sclera", "Iris and Pupil", "Eyes", "Lips", "Teeth", "Hair", "Clothes"];
 
 /// `[[x, y], …]` normalized points under `key`.
-fn points(p: &Value, key: &str) -> Vec<Point> {
+pub(super) fn points(p: &Value, key: &str) -> Vec<Point> {
     p.get(key)
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
@@ -273,10 +274,15 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 
 /// A mask selects nothing when it has no components, or every component is a brush without a stroke.
 pub(crate) fn mask_is_empty(m: &Mask) -> bool {
-    m.components.iter().all(|c| matches!(&c.shape, MaskShape::Brush { strokes, .. } if strokes.is_empty()))
+    m.components.iter().all(|c| match &c.shape {
+        MaskShape::Brush { strokes, .. } => strokes.is_empty(),
+        // a path outlines nothing until it has three points
+        MaskShape::Path { nodes, .. } => nodes.len() < 3,
+        _ => false,
+    })
 }
 
-fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+pub(super) fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let before = d.masks.clone();
@@ -362,7 +368,7 @@ pub(crate) fn mask_id_param(p: &Value, c: &str) -> Result<Option<u32>> {
     }
 }
 
-fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
+pub(super) fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
     mask_id_param(p, c)?.or(active).ok_or_else(|| bad(c, "no mask selected (give `id`)"))
 }
 
@@ -417,7 +423,7 @@ fn mixer_values(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
         .collect()
 }
 
-fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
+pub(super) fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
     masks.iter().position(|m| m.id == id).ok_or_else(|| bad(c, format!("no mask {id}")))
 }
 
@@ -544,7 +550,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|path|lasso|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; path: points [[x,y],…] corner anchors or nodes [{at, h_in?, h_out?}], feather? 0..100, grow? -100..100, density? 0..100; lasso: points, a freehand trace smoothed into anchors, tolerance?; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();

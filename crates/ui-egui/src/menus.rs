@@ -261,6 +261,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
+    // {new?: bool, toggle?: bool}: arms the Path (points and curves) or Lasso (a freehand outline) for a new mask (#1613)
+    ("tool.path", "Path Mask", None, "Window>Tools"),
+    ("tool.lasso", "Lasso Mask", None, "Window>Tools"),
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     ("tool.object", "Object Selection", None, "Window>Tools"),
     // Tools > Fringe Color Selector: arms the eyedropper; a click points Defringe at the colour under it
@@ -2320,7 +2323,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "brush".into();
                 }
-                "linear" | "radial" => {
+                "linear" | "radial" | "path" | "lasso" => {
                     if p.get("toggle").and_then(Value::as_bool) == Some(true) && app.ui.tool == tool {
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": tool})));
