@@ -1,3 +1,0 @@
-## Performance
-
-- **Optional TensorRT:** Settings ▸ Performance selects and probes an externally installed TensorRT-enabled ONNX Runtime (with NVIDIA adapter detection) without bundling it; desktop ONNX sessions and opted-in face-recognition ONNX models can use TensorRT with content/shape/runtime/device-keyed FP16 engine caches and a checked Rust/wgpu fallback (#2031). Face detection and FaceMesh remain on TFLite. Thanks @1234destiny1234.
