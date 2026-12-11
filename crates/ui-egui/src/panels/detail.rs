@@ -1268,6 +1268,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let before_img = in_pane(before_area, img_rect);
     let before_target = in_pane(before_area, target_rect);
     app.image_rect = Some(img_rect);
+    #[cfg(not(target_arch = "wasm32"))]
     sync_view(app, ui, id, (canvas, main_area, areas.len() > 1), display_aspect, native);
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let brush_released = if right == RightPanel::Masking && !navigating && resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Brush { .. })) {
@@ -2192,6 +2193,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
         preview_only_pill(ui, canvas, why, top);
     }
+    // (device sync isn't in the web build)
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(state) = app.session.sync_preview_state(id).filter(|_| !fullscreen) {
         // (below the preview-only pill when both show)
         let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
@@ -2804,6 +2807,7 @@ fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str, top: f32) {
 }
 
 /// The words of the badge on a photo that is only a thumbnail on this device ([`thumbnail_pill`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn thumbnail_text(state: lcc_engine::device_sync::PreviewFetch) -> &'static str {
     use lcc_engine::device_sync::PreviewFetch;
     match state {
@@ -2816,6 +2820,7 @@ pub(crate) fn thumbnail_text(state: lcc_engine::device_sync::PreviewFetch) -> &'
 /// A small pill at the canvas' top centre while the photo on screen is only a thumbnail on this device (device
 /// sync): says so, and whether its smart preview is on the way. Edits made meanwhile are kept and sync back as
 /// usual, and it goes once the preview is here (registered as `notice:syncThumbnail:loupe`).
+#[cfg(not(target_arch = "wasm32"))]
 fn thumbnail_pill(ui: &egui::Ui, canvas: Rect, state: lcc_engine::device_sync::PreviewFetch, top: f32) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
@@ -3909,6 +3914,7 @@ fn wb_loupe(app: &LccApp, ui: &egui::Ui, q: Pos2, img: Rect, canvas: Rect) {
 /// little over the fit size (a pinch let go of just short of Fit) still shows the whole photo inside the pane's
 /// margin, so a swipe moves on and every photo flicked past counted as zoomed in and was downloaded at once. Map
 /// lookups; a frame is drawn when the delay ends.
+#[cfg(not(target_arch = "wasm32"))]
 fn sync_view(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, views: (Rect, Rect, bool), aspect: f32, native: [usize; 2]) {
     let (pane, area, split) = views;
     let ppp = ui.ctx().pixels_per_point();
