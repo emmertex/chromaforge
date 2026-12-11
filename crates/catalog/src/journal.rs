@@ -73,6 +73,9 @@
 //! | 24 | Raw + JPEG companions: a JPEG beside its raw imports as the raw's companion, not a photo of its own (issue #1692) | `Op::SetCompanion`, `Photo.companion_jpeg` |
 //! | 25 | Source colour: the file's bits per channel, colour model and ICC profile name, for the Bits Per Channel, Source Color Mode and Source Color Profile smart-album fields | `Meta.source_colour` |
 //! | 26 | Assisted Culling report: subject/eye focus, per-face eyes-open/uncertain state, misfire/exposure/document reject categories, cached burst signatures, and manual overrides (issue #1996) | `Op::SetCullReport`, `Photo.cull_report` |
+//! | 27 | AI aesthetic score (issue #488) | `Analysis.ai_aesthetic` |
+//! | 28 | checksummed records in the v4 store: every JSON value carries a CRC32 over table, key and value, so a bit flipped on disk is caught on open and on import (issue #1903); upgrading seals the older records in the same transaction | `crate::sealed` (store layout, no new field) |
+//! | 29 | a folder made in the app is listed in Folders before a photo is in it (issue #2000) | `FolderRecord.kept` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -105,7 +108,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 29;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -164,6 +167,10 @@ pub struct LoadReport {
     /// Collections and stacks of the v4 store filed under a key other than their own id: left in the store, not loaded
     /// (the record under the real key, when there is one, is the one kept), and counted in [`Self::unreadable`] too.
     pub misfiled: usize,
+    /// Of [`Self::unreadable`], the records of the v4 store that failed their checksum (format 28, `crate::sealed`): damaged
+    /// on disk or read from the wrong place, so what they hold can't be trusted even where it still decodes. Left out and
+    /// kept in the store as the other unreadable records are.
+    pub checksum_failed: usize,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr

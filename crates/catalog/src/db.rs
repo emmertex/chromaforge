@@ -34,6 +34,7 @@ use lcc_develop::DevelopSettings;
 use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use crate::remote::{PreviewEntry, RemoteIdentity, RemoteTable};
+use crate::sealed;
 use crate::settings_ref::{self, Resolver};
 use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, Result, Stack, StackId};
 
@@ -43,15 +44,23 @@ pub(crate) const FORMAT: &str = crate::journal::V4_FORMAT;
 /// a bigger one is refused with what it says about itself, so a failed open never fills the temporary folder.
 const DAMAGE_CHECK_MAX_BYTES: u64 = 16 << 30;
 
-pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const PHOTOS: TableDefinition<u64, &[u8]> = TableDefinition::new("photos");
-const SETTINGS: TableDefinition<u128, &[u8]> = TableDefinition::new("develop_settings");
-const COLLECTIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("collections");
-const STACKS: TableDefinition<u64, &[u8]> = TableDefinition::new("stacks");
-const PREVIEWS: TableDefinition<u64, &[u8]> = TableDefinition::new("previews");
+const T_META: &str = "meta";
+pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new(T_META);
+const T_PHOTOS: &str = "photos";
+const T_SETTINGS: &str = "develop_settings";
+const T_COLLECTIONS: &str = "collections";
+const T_STACKS: &str = "stacks";
+const T_PREVIEWS: &str = "previews";
+const T_VIGNETTING: &str = "vignetting_maps";
+const T_REMOTE: &str = "remote_identity";
+const PHOTOS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_PHOTOS);
+const SETTINGS: TableDefinition<u128, &[u8]> = TableDefinition::new(T_SETTINGS);
+const COLLECTIONS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_COLLECTIONS);
+const STACKS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_STACKS);
+const PREVIEWS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_PREVIEWS);
 /// Flat-field maps by id (format 18; absent from older stores until their first checkpoint).
-const VIGNETTING_CALIBRATION: TableDefinition<&str, &[u8]> = TableDefinition::new("vignetting_maps");
-const REMOTE: TableDefinition<(u64, &str, &str), &[u8]> = TableDefinition::new("remote_identity");
+const VIGNETTING_CALIBRATION: TableDefinition<&str, &[u8]> = TableDefinition::new(T_VIGNETTING);
+const REMOTE: TableDefinition<(u64, &str, &str), &[u8]> = TableDefinition::new(T_REMOTE);
 const REMOTE_BY_REMOTE: TableDefinition<(&str, &str, &str), u64> = TableDefinition::new("remote_identity_by_remote");
 const FOLDERS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("folders");
 const KEYWORDS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("keywords");
@@ -200,6 +209,8 @@ pub struct CatalogDb {
     unreadable: usize,
     /// Of those, the photos, collections and stacks filed under a key other than their own id.
     misfiled: usize,
+    /// Of those, the records that failed their checksum ([`crate::sealed`]).
+    damaged: usize,
     /// Whether the last load moved an id counter past the keys in the store.
     counters_lifted: bool,
     /// Whether the head record on disk is still behind the counters in memory (the load lifted them and no checkpoint has
@@ -414,6 +425,7 @@ impl CatalogDb {
             last: CheckpointStats::default(),
             unreadable: 0,
             misfiled: 0,
+            damaged: 0,
             counters_lifted: false,
             head_behind: false,
             stored_seq: 0,
@@ -521,6 +533,11 @@ impl CatalogDb {
         let generation = current.wrapping_add(1);
         let db = self.handle()?;
         let txn = db.begin_write().map_err(dberr)?;
+        // (a store from before format 28 gets its records checksummed in the same transaction: from then on a record
+        // without one is damage, see `crate::sealed`)
+        if self.version < sealed::SEALED_SINCE {
+            seal_unsealed(&txn)?;
+        }
         {
             let mut meta = txn.open_table(META).map_err(dberr)?;
             meta.insert("version", version.as_bytes()).map_err(dberr)?;
@@ -547,11 +564,15 @@ impl CatalogDb {
         };
         let r = db.begin_read().map_err(dberr)?;
         let mut bad = 0usize;
+        // (of `bad`, the records that failed their checksum: see `crate::sealed`)
+        let mut damaged = 0usize;
+        let strict = version >= sealed::SEALED_SINCE;
         let mut cat = Catalog::new();
 
         let meta = r.open_table(META).map_err(dberr)?;
         if let Some(h) = meta.get("head").map_err(dberr)? {
-            let head: Head = serde_json::from_slice(h.value()).map_err(|e| corrupt(format!("head: {e}")))?;
+            let json = sealed::open_at::<&str>(T_META, &"head", h.value(), strict).map_err(|b| corrupt(format!("head: {b}")))?;
+            let head: Head = serde_json::from_slice(json).map_err(|e| corrupt(format!("head: {e}")))?;
             cat.next_photo = head.next_photo;
             cat.next_album = head.next_album;
             cat.next_stack = head.next_stack;
@@ -568,7 +589,15 @@ impl CatalogDb {
         let mut raw: Vec<(u128, Vec<u8>)> = Vec::with_capacity((st.len().map_err(dberr)? as usize).min(1 << 16));
         for e in st.iter().map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
-            raw.push((k.value(), v.value().to_vec()));
+            let h = k.value();
+            match sealed::open_at::<u128>(T_SETTINGS, &h, v.value(), strict) {
+                Ok(json) => raw.push((h, json.to_vec())),
+                Err(b) => {
+                    log::warn!("catalog: develop settings {h:032x} left out: {b}");
+                    bad += 1;
+                    damaged += 1;
+                }
+            }
         }
         let decoded = par_map(&raw, 256, |(h, json)| (*h, serde_json::from_slice::<DevelopSettings>(json)))?;
         drop(raw);
@@ -617,8 +646,16 @@ impl CatalogDb {
         for e in pt.iter().map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
             // (the largest key counts whether or not the record reads: its id is in use)
-            last_photo = last_photo.max(Some(k.value()));
-            batch.push((k.value(), v.value().to_vec()));
+            let id = k.value();
+            last_photo = last_photo.max(Some(id));
+            match sealed::open_at::<u64>(T_PHOTOS, &id, v.value(), strict) {
+                Ok(json) => batch.push((id, json.to_vec())),
+                Err(b) => {
+                    log::warn!("catalog: photo record {id} left out: {b}");
+                    bad += 1;
+                    damaged += 1;
+                }
+            }
             if batch.len() >= 65_536 {
                 flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
             }
@@ -628,18 +665,31 @@ impl CatalogDb {
         /// Read the records of `t`; `put` gets each one with its key and says whether it is filed under the id it holds
         /// (a record that isn't is left alone in the store and counted, never put over the record of the real key).
         /// Returns the largest key, read or not.
+        #[allow(clippy::too_many_arguments)]
         fn each<V: serde::de::DeserializeOwned>(
             t: &impl ReadableTable<u64, &'static [u8]>,
+            (table, strict): (&str, bool),
             what: &str,
             bad: &mut usize,
             misfiled: &mut usize,
+            damaged: &mut usize,
             mut put: impl FnMut(u64, V) -> bool,
         ) -> Result<Option<u64>> {
             let mut last: Option<u64> = None;
             for e in t.iter().map_err(dberr)? {
                 let (k, v) = e.map_err(dberr)?;
-                last = last.max(Some(k.value()));
-                match serde_json::from_slice::<V>(v.value()) {
+                let key = k.value();
+                last = last.max(Some(key));
+                let json = match sealed::open_at::<u64>(table, &key, v.value(), strict) {
+                    Ok(json) => json,
+                    Err(b) => {
+                        log::warn!("catalog: {what} record {key} left out: {b}");
+                        *bad += 1;
+                        *damaged += 1;
+                        continue;
+                    }
+                };
+                match serde_json::from_slice::<V>(json) {
                     Ok(x) => {
                         if !put(k.value(), x) {
                             log::warn!("catalog: {what} record {} holds another id; skipped", k.value());
@@ -655,24 +705,38 @@ impl CatalogDb {
             }
             Ok(last)
         }
-        let last_album = each::<Album>(&r.open_table(COLLECTIONS).map_err(dberr)?, "collection", &mut bad, &mut misfiled, |key, a| {
-            let ok = a.id.0 == key;
-            if ok {
-                cat.albums.insert(a.id, a);
-            }
-            ok
-        })?;
-        let last_stack = each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, "stack", &mut bad, &mut misfiled, |key, s| {
-            let ok = s.id.0 == key;
-            if ok {
-                cat.stacks.insert(s.id, s);
-            }
-            ok
-        })?;
+        let last_album = each::<Album>(
+            &r.open_table(COLLECTIONS).map_err(dberr)?,
+            (T_COLLECTIONS, strict),
+            "collection",
+            &mut bad,
+            &mut misfiled,
+            &mut damaged,
+            |key, a| {
+                let ok = a.id.0 == key;
+                if ok {
+                    cat.albums.insert(a.id, a);
+                }
+                ok
+            },
+        )?;
+        let last_stack =
+            each::<Stack>(&r.open_table(STACKS).map_err(dberr)?, (T_STACKS, strict), "stack", &mut bad, &mut misfiled, &mut damaged, |key, s| {
+                let ok = s.id.0 == key;
+                if ok {
+                    cat.stacks.insert(s.id, s);
+                }
+                ok
+            })?;
         let pv = r.open_table(PREVIEWS).map_err(dberr)?;
         for e in pv.iter().map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
-            match serde_json::from_slice::<PreviewEntry>(v.value()) {
+            let Ok(json) = sealed::open_at::<u64>(T_PREVIEWS, &k.value(), v.value(), strict) else {
+                bad += 1;
+                damaged += 1;
+                continue;
+            };
+            match serde_json::from_slice::<PreviewEntry>(json) {
                 Ok(x) => {
                     cat.previews.insert(PhotoId(k.value()), x);
                 }
@@ -684,8 +748,14 @@ impl CatalogDb {
             Ok(t) => {
                 for e in t.iter().map_err(dberr)? {
                     let (k, v) = e.map_err(dberr)?;
-                    let row =
-                        serde_json::from_slice::<serde_json::Value>(v.value()).ok().and_then(|j| crate::vignetting_maps::read_row(k.value(), &j));
+                    let opened = sealed::open_at::<&str>(T_VIGNETTING, &k.value(), v.value(), strict);
+                    if opened.is_err() {
+                        damaged += 1;
+                    }
+                    let row = opened
+                        .ok()
+                        .and_then(|json| serde_json::from_slice::<serde_json::Value>(json).ok())
+                        .and_then(|j| crate::vignetting_maps::read_row(k.value(), &j));
                     match row {
                         Some((id, rec)) => {
                             cat.vignetting_maps.insert(id, Arc::new(rec));
@@ -703,8 +773,13 @@ impl CatalogDb {
         let rt = r.open_table(REMOTE).map_err(dberr)?;
         let mut links = Vec::new();
         for e in rt.iter().map_err(dberr)? {
-            let (_, v) = e.map_err(dberr)?;
-            match serde_json::from_slice::<RemoteIdentity>(v.value()) {
+            let (k, v) = e.map_err(dberr)?;
+            let Ok(json) = sealed::open_at::<(u64, &str, &str)>(T_REMOTE, &k.value(), v.value(), strict) else {
+                bad += 1;
+                damaged += 1;
+                continue;
+            };
+            match serde_json::from_slice::<RemoteIdentity>(json) {
                 Ok(x) => links.push(x),
                 Err(_) => bad += 1,
             }
@@ -725,6 +800,7 @@ impl CatalogDb {
         self.head_behind = (cat.next_photo, cat.next_album, cat.next_stack) != as_stored;
         self.unreadable = bad;
         self.misfiled = misfiled;
+        self.damaged = damaged;
         self.stored_seq = seq;
         self.base = Baseline {
             photos: cat.photos.iter().map(|(k, v)| (*k, v.clone())).collect(),
@@ -766,7 +842,9 @@ impl CatalogDb {
                                 p.id.0
                             )));
                         }
-                        serde_json::to_vec(p.as_ref()).map(|j| (p.id.0, j)).map_err(|e| CatalogError::Io(format!("encode photo: {e}")))
+                        sealed::seal_json(T_PHOTOS, &p.id.0.to_le_bytes(), p.as_ref())
+                            .map(|j| (p.id.0, j))
+                            .map_err(|e| CatalogError::Io(format!("encode photo: {e}")))
                     })
                     .collect::<Result<Vec<_>>>()
             })
@@ -855,10 +933,10 @@ impl CatalogDb {
     fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {
         let t0 = web_time::Instant::now();
         let mut stats = CheckpointStats::default();
-        let current = match self.check_format() {
-            Ok((_, g, _)) => g,
+        let (current, stored_version) = match self.check_format() {
+            Ok((_, g, v)) => (g, v),
             Err(e) if !full => return Err(e),
-            Err(_) => 0,
+            Err(_) => (0, crate::journal::VERSION),
         };
         if !full && current != self.generation {
             // written by someone else since we read it: our baseline says nothing about it. Rewritten whole from
@@ -917,6 +995,11 @@ impl CatalogDb {
                 txn.delete_multimap_table(t).map_err(dberr)?;
             }
         }
+        // (this write sets the store's version to this build's: records an older build left as they were get their
+        // checksums now, or the next load would take them for damaged ones)
+        if !full && stored_version < sealed::SEALED_SINCE {
+            seal_unsealed(&txn)?;
+        }
         let generation = current.wrapping_add(1);
         {
             let mut meta = txn.open_table(META).map_err(dberr)?;
@@ -934,13 +1017,13 @@ impl CatalogDb {
                         "the catalog holds a value that can't be saved (`{field}` is not a finite number); nothing was written"
                     )));
                 }
-                let j = serde_json::to_vec(&head).map_err(|e| CatalogError::Io(e.to_string()))?;
+                let j = sealed::seal_json(T_META, b"head", &head).map_err(|e| CatalogError::Io(e.to_string()))?;
                 meta.insert("head", j.as_slice()).map_err(dberr)?;
             }
 
             let mut st = txn.open_table(SETTINGS).map_err(dberr)?;
             for (h, json) in &new_settings {
-                st.insert(*h, json.as_slice()).map_err(dberr)?;
+                st.insert(*h, sealed::seal_at::<u128>(T_SETTINGS, h, json).as_slice()).map_err(dberr)?;
             }
             stats.settings_written = new_settings.len();
 
@@ -982,14 +1065,14 @@ impl CatalogDb {
             stats.photos_written = records.len();
             stats.photos_removed = removed.len();
 
-            sync_map(&mut txn.open_table(COLLECTIONS).map_err(dberr)?, &self.base.albums, &cat.albums, |k| k.0, full)?;
-            sync_map(&mut txn.open_table(STACKS).map_err(dberr)?, &self.base.stacks, &cat.stacks, |k| k.0, full)?;
-            sync_map(&mut txn.open_table(PREVIEWS).map_err(dberr)?, &self.base.previews, &cat.previews, |k| k.0, full)?;
+            sync_map(&mut txn.open_table(COLLECTIONS).map_err(dberr)?, T_COLLECTIONS, &self.base.albums, &cat.albums, |k| k.0, full)?;
+            sync_map(&mut txn.open_table(STACKS).map_err(dberr)?, T_STACKS, &self.base.stacks, &cat.stacks, |k| k.0, full)?;
+            sync_map(&mut txn.open_table(PREVIEWS).map_err(dberr)?, T_PREVIEWS, &self.base.previews, &cat.previews, |k| k.0, full)?;
             // vignetting maps: added or changed (withdrawn, in use again), never removed (the table only grows)
             let mut ff = txn.open_table(VIGNETTING_CALIBRATION).map_err(dberr)?;
             for (id, rec) in &cat.vignetting_maps {
                 if full || !self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, rec)) {
-                    let j = serde_json::to_vec(rec.as_ref()).map_err(|e| CatalogError::Io(e.to_string()))?;
+                    let j = sealed::seal_json(T_VIGNETTING, id.as_str().as_bytes(), rec.as_ref()).map_err(|e| CatalogError::Io(e.to_string()))?;
                     ff.insert(id.as_str(), j.as_slice()).map_err(dberr)?;
                 }
             }
@@ -1006,8 +1089,10 @@ impl CatalogDb {
                 }
                 for new in cat.remote.iter() {
                     if full || self.base.remote.get(&new.key()) != Some(new) {
-                        let j = serde_json::to_vec(new).map_err(|e| CatalogError::Io(e.to_string()))?;
-                        rt.insert((new.photo_id.0, new.service.as_str(), new.account_id.as_str()), j.as_slice()).map_err(dberr)?;
+                        let key = (new.photo_id.0, new.service.as_str(), new.account_id.as_str());
+                        let j = sealed::seal_json(T_REMOTE, <(u64, &str, &str) as redb::Value>::as_bytes(&key).as_ref(), new)
+                            .map_err(|e| CatalogError::Io(e.to_string()))?;
+                        rt.insert(key, j.as_slice()).map_err(dberr)?;
                         rr.insert((new.service.as_str(), new.account_id.as_str(), new.remote_id.as_str()), new.photo_id.0).map_err(dberr)?;
                     }
                 }
@@ -1098,8 +1183,10 @@ impl CatalogDb {
     fn read_photo_inner(&self, id: PhotoId) -> Result<Option<Photo>> {
         let db = self.handle()?;
         let r = db.begin_read().map_err(dberr)?;
+        let strict = self.version >= sealed::SEALED_SINCE;
         let Some(v) = r.open_table(PHOTOS).map_err(dberr)?.get(id.0).map_err(dberr)? else { return Ok(None) };
-        let value: serde_json::Value = serde_json::from_slice(v.value()).map_err(|e| corrupt(format!("photo {}: {e}", id.0)))?;
+        let json = sealed::open_at::<u64>(T_PHOTOS, &id.0, v.value(), strict).map_err(|b| corrupt(format!("photo {}: {b}", id.0)))?;
+        let value: serde_json::Value = serde_json::from_slice(json).map_err(|e| corrupt(format!("photo {}: {e}", id.0)))?;
         // the settings it refers to
         let mut refs = Vec::new();
         let mut take = |v: Option<&serde_json::Value>| {
@@ -1118,7 +1205,8 @@ impl CatalogDb {
         let mut map = HashMap::new();
         for h in refs {
             if let Some(j) = st.get(h).map_err(dberr)? {
-                let s: DevelopSettings = serde_json::from_slice(j.value()).map_err(|e| corrupt(format!("settings {h:032x}: {e}")))?;
+                let json = sealed::open_at::<u128>(T_SETTINGS, &h, j.value(), strict).map_err(|b| corrupt(format!("settings {h:032x}: {b}")))?;
+                let s: DevelopSettings = serde_json::from_slice(json).map_err(|e| corrupt(format!("settings {h:032x}: {e}")))?;
                 map.insert(h, Arc::new(s));
             }
         }
@@ -1185,13 +1273,16 @@ impl CatalogDb {
         let db = self.handle()?;
         let r = db.begin_read().map_err(dberr)?;
         let t = r.open_table(REMOTE).map_err(dberr)?;
+        let strict = self.version >= sealed::SEALED_SINCE;
         let mut out = Vec::new();
         for e in t.range((id.0, "", "")..).map_err(dberr)? {
             let (k, v) = e.map_err(dberr)?;
             if k.value().0 != id.0 {
                 break;
             }
-            out.push(serde_json::from_slice(v.value()).map_err(|e| corrupt(format!("remote link: {e}")))?);
+            let json =
+                sealed::open_at::<(u64, &str, &str)>(T_REMOTE, &k.value(), v.value(), strict).map_err(|b| corrupt(format!("remote link: {b}")))?;
+            out.push(serde_json::from_slice(json).map_err(|e| corrupt(format!("remote link: {e}")))?);
         }
         Ok(out)
     }
@@ -1317,6 +1408,11 @@ impl CatalogDb {
         self.misfiled
     }
 
+    /// Of [`CatalogDb::unreadable`], the records that failed their checksum: damaged on disk ([`crate::sealed`]).
+    pub fn damaged(&self) -> usize {
+        self.damaged
+    }
+
     /// Whether the last load moved an id counter past the keys in the store (the head record was behind them).
     pub fn counters_lifted(&self) -> bool {
         self.counters_lifted
@@ -1328,9 +1424,76 @@ impl CatalogDb {
     }
 }
 
+/// Seal every record of the store that an older build wrote as plain JSON ([`crate::sealed`]), in `txn`: done in the
+/// transaction that moves the store to format 28 or later. Records are rewritten as they are (an undecodable one too: it
+/// stays in the store, now with a checksum of what it holds). Returns how many were sealed.
+fn seal_unsealed(txn: &redb::WriteTransaction) -> Result<usize> {
+    let mut n = seal_table(txn, PHOTOS, T_PHOTOS)?;
+    n += seal_table(txn, SETTINGS, T_SETTINGS)?;
+    n += seal_table(txn, COLLECTIONS, T_COLLECTIONS)?;
+    n += seal_table(txn, STACKS, T_STACKS)?;
+    n += seal_table(txn, PREVIEWS, T_PREVIEWS)?;
+    n += seal_table(txn, VIGNETTING_CALIBRATION, T_VIGNETTING)?;
+    n += seal_table(txn, REMOTE, T_REMOTE)?;
+    let mut meta = txn.open_table(META).map_err(dberr)?;
+    let head = meta.get("head").map_err(dberr)?.map(|v| v.value().to_vec());
+    if let Some(head) = head.filter(|h| !sealed::is_sealed(h)) {
+        meta.insert("head", sealed::seal(T_META, b"head", &head).as_slice()).map_err(dberr)?;
+        n += 1;
+    }
+    log::info!("catalog: checksummed {n} records");
+    Ok(n)
+}
+
+/// [`seal_unsealed`] for one table, in passes of about 32 MiB (so a large store isn't held in memory twice).
+fn seal_table<K: redb::Key + 'static>(txn: &redb::WriteTransaction, def: TableDefinition<K, &'static [u8]>, name: &str) -> Result<usize> {
+    const PASS_BYTES: usize = 32 << 20;
+    let mut t = txn.open_table(def).map_err(dberr)?;
+    let report = crate::progress::active();
+    let total = if report { t.len().map_err(dberr)? } else { 0 };
+    let (mut sealed_n, mut seen) = (0usize, 0u64);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let mut pass: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut bytes, mut more) = (0usize, false);
+        {
+            let range = match &after {
+                None => t.range::<K::SelfType<'_>>(..),
+                Some(k) => t.range::<K::SelfType<'_>>((Bound::Excluded(K::from_bytes(k)), Bound::Unbounded)),
+            }
+            .map_err(dberr)?;
+            for e in range {
+                let (k, v) = e.map_err(dberr)?;
+                let key = K::as_bytes(&k.value()).as_ref().to_vec();
+                seen = seen.saturating_add(1);
+                if !sealed::is_sealed(v.value()) {
+                    bytes = bytes.saturating_add(v.value().len());
+                    pass.push((key.clone(), sealed::seal(name, &key, v.value())));
+                }
+                after = Some(key);
+                if bytes >= PASS_BYTES {
+                    more = true;
+                    break;
+                }
+            }
+        }
+        for (k, v) in &pass {
+            t.insert(K::from_bytes(k), v.as_slice()).map_err(dberr)?;
+        }
+        sealed_n += pass.len();
+        if report {
+            crate::progress::phase(crate::progress::MigrationPhase::Writing, seen, total);
+        }
+        if !more {
+            return Ok(sealed_n);
+        }
+    }
+}
+
 /// Bring a table keyed by id in line with `now` (only the entries that differ from `before`).
 fn sync_map<K: Ord + Copy, V: PartialEq + serde::Serialize>(
     t: &mut redb::Table<u64, &[u8]>,
+    table: &str,
     before: &BTreeMap<K, V>,
     now: &BTreeMap<K, V>,
     key: impl Fn(&K) -> u64,
@@ -1343,8 +1506,9 @@ fn sync_map<K: Ord + Copy, V: PartialEq + serde::Serialize>(
     }
     for (k, v) in now {
         if full || before.get(k) != Some(v) {
-            let j = serde_json::to_vec(v).map_err(|e| CatalogError::Io(e.to_string()))?;
-            t.insert(key(k), j.as_slice()).map_err(dberr)?;
+            let id = key(k);
+            let j = sealed::seal_json(table, &id.to_le_bytes(), v).map_err(|e| CatalogError::Io(e.to_string()))?;
+            t.insert(id, j.as_slice()).map_err(dberr)?;
         }
     }
     Ok(())

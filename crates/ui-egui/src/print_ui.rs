@@ -2,7 +2,6 @@ use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_engine::print::layout::Unit;
 use lcc_layout::tokens::{PhotoInfo, expand};
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
@@ -18,6 +17,56 @@ const MAX_JOB_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 const RULER: f32 = 18.0;
 
 const RESIZE_HANDLE: f32 = 10.0;
+
+/// The unit rulers, dimensions and typed lengths use (`printui.guides {units}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Unit {
+    #[default]
+    #[serde(rename = "in")]
+    Inches,
+    #[serde(rename = "cm")]
+    Centimeters,
+    #[serde(rename = "mm")]
+    Millimeters,
+    #[serde(rename = "pt")]
+    Points,
+}
+
+impl Unit {
+    /// How many of this unit make an inch.
+    pub fn per_inch(self) -> f64 {
+        match self {
+            Unit::Inches => 1.0,
+            Unit::Centimeters => 2.54,
+            Unit::Millimeters => 25.4,
+            Unit::Points => 72.0,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Unit::Inches => "in",
+            Unit::Centimeters => "cm",
+            Unit::Millimeters => "mm",
+            Unit::Points => "pt",
+        }
+    }
+}
+
+/// What a Custom Package cell snaps to while it is dragged or resized (`printui.guides {snap}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Snap {
+    Off,
+    /// Page edges, margins, centre lines, guides and the other cells.
+    #[default]
+    Cells,
+    /// The grid: every [`PrintUi::grid_size`] points from the margins' top-left corner.
+    Grid,
+}
+
+/// Grid snap spacing limits (points): 1/72 inch to 10 inches.
+const MIN_GRID_PT: f32 = 1.0;
+const MAX_GRID_PT: f32 = 720.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserTemplate {
@@ -87,6 +136,10 @@ pub struct PrintUi {
 
     pub units: Unit,
 
+    pub snap: Snap,
+    /// Grid snap spacing in points.
+    pub grid_size: f32,
+
     pub selected: Option<usize>,
 
     pub new_cell: (f32, f32),
@@ -127,6 +180,8 @@ impl Default for PrintUi {
             trust_on_first_use: false,
             save_failed: None,
             units: Unit::Inches,
+            snap: Snap::Cells,
+            grid_size: 18.0,
             selected: None,
             new_cell: (360.0, 504.0),
             open_paper: false,
@@ -263,6 +318,8 @@ fn stored_json(pu: &PrintUi) -> Value {
         "trustedCertificates": pu.trusted_certs.iter().map(|(h, f)| json!({"printer": h, "fingerprint": f})).collect::<Vec<_>>(),
         "trustOnFirstUse": pu.trust_on_first_use,
         "units": pu.units,
+        "snap": pu.snap,
+        "gridSize": pu.grid_size,
         "infoOverlay": pu.info_overlay,
     })
 }
@@ -313,6 +370,12 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) {
     }
     if let Some(u) = v.get("units").and_then(|u| serde_json::from_value::<Unit>(u.clone()).ok()) {
         pu.units = u;
+    }
+    if let Some(s) = v.get("snap").and_then(|s| serde_json::from_value::<Snap>(s.clone()).ok()) {
+        pu.snap = s;
+    }
+    if let Some(g) = v.get("gridSize").and_then(Value::as_f64).map(|g| g as f32).filter(|g| (MIN_GRID_PT..=MAX_GRID_PT).contains(g)) {
+        pu.grid_size = g;
     }
     if let Some(on) = v.get("infoOverlay").and_then(Value::as_bool) {
         pu.info_overlay = on;
@@ -394,7 +457,7 @@ fn state_json(app: &mut LccApp) -> Value {
         "photos": photos,
         "error": err,
         "infoOverlay": pu.info_overlay,
-        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units},
+        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units, "snap": pu.snap, "gridSize": pu.grid_size},
         "selectedCell": pu.selected,
         "printer": pu.printer_uri,
         "profileName": pu.profile_name,
@@ -684,6 +747,19 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             if let Some(u) = p.get("units") {
                 pu.units = serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?;
+            }
+            if let Some(s) = p.get("snap") {
+                pu.snap = serde_json::from_value(s.clone()).map_err(|_| format!("unknown snap {s}: off, cells or grid"))?;
+            }
+            if let Some(g) = p.get("gridSize") {
+                let unit = match p.get("unit") {
+                    Some(u) => serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?,
+                    None => pu.units,
+                };
+                let pt = g.as_f64().map(|v| v as f32 * pt_per(unit)).filter(|v| (MIN_GRID_PT..=MAX_GRID_PT).contains(v)).ok_or_else(|| {
+                    format!("gridSize must be a number from {} to {} {}", fmt_num(MIN_GRID_PT, unit), fmt_num(MAX_GRID_PT, unit), unit.label())
+                })?;
+                pu.grid_size = pt;
             }
         }
         "printui.toggleGuides" => app.print.show = !app.print.show,
@@ -1308,6 +1384,25 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                 }
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(crate::i18n::tr("Snap"));
+            for (s, label) in [(Snap::Off, "Off"), (Snap::Cells, "Cells"), (Snap::Grid, "Grid")] {
+                let r = ui.pick_label(g.snap == s, crate::i18n::tr(label));
+                register(&ctx, format!("print:snap:{label}"), r.rect);
+                if r.clicked() {
+                    g.snap = s;
+                }
+            }
+        });
+        if g.snap == Snap::Grid {
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tr("Grid Size"));
+                if let Some(v) = len_field(ui, "print:gridSize", g.grid_size, g.units) {
+                    g.grid_size = v.clamp(MIN_GRID_PT, MAX_GRID_PT);
+                }
+                ui.label(g.units.label());
+            });
+        }
     });
 }
 
@@ -1506,8 +1601,23 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
         let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
         register(&ctx, "print:pageNumbers", r.rect);
         ui.checkbox(&mut o.page_info, crate::i18n::tr("Page Info"));
-        let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
-        register(&ctx, "print:cropMarks", r.rect);
+        if matches!(s.layout, LayoutStyle::SingleImage { .. }) {
+            let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
+            register(&ctx, "print:cropMarks", r.rect);
+        } else {
+            // a package's photos are cut apart along its Cut Guides
+            ui.horizontal(|ui| {
+                use lcc_print::CutGuides;
+                ui.label(crate::i18n::tr("Cut Guides"));
+                for (v, label) in [(CutGuides::Off, "Off"), (CutGuides::Lines, "Lines"), (CutGuides::CropMarks, "Crop Marks")] {
+                    let r = ui.pick_label(o.cut_guides == v, crate::i18n::tr(label));
+                    register(&ctx, format!("print:cutGuides:{label}"), r.rect);
+                    if r.clicked() {
+                        o.cut_guides = v;
+                    }
+                }
+            });
+        }
         let mut info = o.photo_info.is_some();
         let r = ui.checkbox(&mut info, crate::i18n::tr("Photo Info"));
         register(&ctx, "print:photoInfo", r.rect);
@@ -1886,8 +1996,23 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Graphic(g) => {
+                // cut guides are hairlines: at least a pixel wide on screen
+                let r = if r.width() < 1.0 || r.height() < 1.0 {
+                    r.expand2(vec2((1.0 - r.width()).max(0.0) / 2.0, (1.0 - r.height()).max(0.0) / 2.0))
+                } else {
+                    r
+                };
                 if let Some(f) = g.fill {
                     p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(f[0], f[1], f[2], f[3]));
+                }
+                if let Some(s) = g.stroke.filter(|s| s.width.is_finite() && s.width > 0.0) {
+                    let c = s.color;
+                    p.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new((s.width * k).max(1.0), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])),
+                        StrokeKind::Inside,
+                    );
                 }
             }
             CellKind::Text(tc) => {
@@ -1922,6 +2047,21 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
             for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
                 p.line_segment([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)], Stroke::new(1.0, col.gamma_multiply(0.8)));
                 p.line_segment([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))], Stroke::new(1.0, col.gamma_multiply(0.8)));
+            }
+        }
+    }
+    // the snap grid, while cells can be dragged onto it
+    if app.print.show && app.print.snap == Snap::Grid && matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
+        let g = lcc_layout::snap::SnapTargets::grid(page, app.print.grid_size);
+        // no denser than one line every 4 pixels
+        if app.print.grid_size * k >= 4.0 {
+            let c = page.content();
+            let col = Stroke::new(1.0, guide.gamma_multiply(0.25));
+            for x in &g.xs {
+                p.line_segment([to(*x, c.y), to(*x, c.bottom())], col);
+            }
+            for y in &g.ys {
+                p.line_segment([to(c.x, *y), to(c.right(), *y)], col);
             }
         }
     }
@@ -2077,8 +2217,18 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
     }
 }
 
+/// What cell `moving` of `layout` snaps to under the Guides panel's snap mode.
+pub fn snap_targets(snap: Snap, grid: f32, page: &lcc_layout::Page, layout: &lcc_layout::PageLayout, moving: usize) -> lcc_layout::snap::SnapTargets {
+    match snap {
+        Snap::Off => lcc_layout::snap::SnapTargets::default(),
+        Snap::Cells => lcc_layout::snap::SnapTargets::for_page(page, layout, Some(moving)),
+        Snap::Grid => lcc_layout::snap::SnapTargets::grid(page, grid),
+    }
+}
+
 fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
     let page = app.print.settings.page.clone();
+    let (snap, grid) = (app.print.snap, app.print.grid_size);
     let mut selected = app.print.selected;
     let LayoutStyle::CustomPackage { pages } = &mut app.print.settings.layout else { return };
     let Some(pg) = pages.first_mut() else { return };
@@ -2106,7 +2256,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             raw[0] += d.x;
             raw[1] += d.y;
             ui.data_mut(|m| m.insert_temp(raw_id, raw));
-            let targets = lcc_layout::snap::SnapTargets::for_page(&page, pg, Some(i));
+            let targets = snap_targets(snap, grid, &page, pg, i);
             if let Some(c) = pg.cells.get_mut(i) {
                 let moved = lcc_layout::Rect::new(raw[0], raw[1], c.rect.w, c.rect.h);
                 c.rect = lcc_layout::snap::snap_move(moved, &targets, tol).0;
@@ -2137,7 +2287,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             raw[0] += d.x;
             raw[1] += d.y;
             ui.data_mut(|m| m.insert_temp(raw_id, raw));
-            let targets = lcc_layout::snap::SnapTargets::for_page(&page, pg, Some(i));
+            let targets = snap_targets(snap, grid, &page, pg, i);
             if let Some(c) = pg.cells.get_mut(i) {
                 let w = raw[0].clamp(MIN_CELL_PT, (page.size.w - c.rect.x).max(MIN_CELL_PT));
                 let h = raw[1].clamp(MIN_CELL_PT, (page.size.h - c.rect.y).max(MIN_CELL_PT));
@@ -2243,6 +2393,53 @@ mod tests {
         assert_eq!(pu.template_folders, ["Family"]);
         assert_eq!(pu.user_templates.iter().map(|t| t.folder.clone()).collect::<Vec<_>>(), [None, Some("Family".to_string())]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snap_mode_and_grid_size_are_set_checked_and_persist() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-snap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let mut s = lcc_engine::Session::with_demo();
+            s.remote.connections_path = Some(dir.join("connections.json"));
+            LccApp::new(s, crate::Services::default())
+        };
+        let mut app = open();
+        assert_eq!(app.run("printui.state", json!({})).unwrap()["guides"]["snap"], "cells");
+        let st = app.run("printui.guides", json!({"snap": "grid", "gridSize": 0.5, "unit": "in"})).unwrap();
+        assert_eq!((st["guides"]["snap"].as_str(), st["guides"]["gridSize"].as_f64()), (Some("grid"), Some(36.0)));
+        // the grid size follows the panel's units when the call names none
+        app.run("printui.guides", json!({"units": "cm", "gridSize": 1})).unwrap();
+        assert!((app.print.grid_size - 72.0 / 2.54).abs() < 1e-3);
+        for bad in [
+            json!({"snap": "magnet"}),
+            json!({"gridSize": 0}),
+            json!({"gridSize": -1}),
+            json!({"gridSize": 1e30}),
+            json!({"gridSize": "big"}),
+            json!({"gridSize": 1, "unit": "ft"}),
+        ] {
+            assert!(app.run("printui.guides", bad.clone()).is_err(), "{bad}");
+        }
+        assert!((app.print.grid_size - 72.0 / 2.54).abs() < 1e-3, "a refused call changes nothing");
+        // the snap targets follow the mode
+        let page = lcc_layout::Page::new(lcc_layout::Size::new(612.0, 792.0)).with_margins(lcc_layout::Insets::all(36.0));
+        let layout =
+            lcc_layout::PageLayout { cells: vec![lcc_layout::Cell::photo(lcc_layout::Rect::new(100.0, 100.0, 50.0, 50.0))], guides: Vec::new() };
+        assert_eq!(snap_targets(Snap::Off, 18.0, &page, &layout, 0), lcc_layout::snap::SnapTargets::default());
+        assert!(snap_targets(Snap::Grid, 18.0, &page, &layout, 0).xs.contains(&54.0));
+        assert!(snap_targets(Snap::Cells, 18.0, &page, &layout, 0).xs.contains(&36.0));
+
+        let mut again = open();
+        let st = again.run("printui.state", json!({})).unwrap();
+        assert_eq!(st["guides"]["snap"], "grid");
+        assert!((again.print.grid_size - 72.0 / 2.54).abs() < 1e-3);
+        // a damaged value in print.json is ignored
+        std::fs::write(dir.join("print.json"), r#"{"snap": "sideways", "gridSize": -4}"#).unwrap();
+        let mut damaged = open();
+        damaged.run("printui.state", json!({})).unwrap();
+        assert_eq!((damaged.print.snap, damaged.print.grid_size), (Snap::Cells, 18.0));
     }
 
     #[test]

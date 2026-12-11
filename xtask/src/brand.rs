@@ -46,8 +46,6 @@ pub const LEGACY_FILES: &[&str] = &[
     "crates/ui-egui/src/legacy.rs",
     // thumbnail-cache marker file written into existing preview folders
     "crates/preview/src/legacy.rs",
-    // built-in slideshow templates carry the slideshow-template format tag (`crates/engine/src/legacy.rs`)
-    "crates/engine/src/slideshow_templates/*.json",
     // the intake ledger quotes upstream PR titles verbatim, and upstream titles name upstream
     "docs/upstream-pr-reviews/ledger.md",
     // docs quoting the fixed web-storage and preset format tags they describe (same tags as the

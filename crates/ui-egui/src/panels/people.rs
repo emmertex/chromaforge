@@ -13,6 +13,7 @@
 //! every face is cut from the same kind of box (the detector's, once the scan has looked at it), so faces are shown
 //! equally close. Only the rows on screen ask for a face render (the engine caches them, memory and disk).
 
+use crate::popup_typeahead::PopupItems;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -400,7 +401,10 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
     // the search box, at the right of the header: the cards below keep only the names that hold what is typed
     // (case aside); emptied, every person is back
     let query = app.ui.people_search.trim().to_lowercase();
-    let listed: Vec<&Person> = people.iter().filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query)).collect();
+    let mut listed: Vec<&Person> = people.iter().filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query)).collect();
+    // in the order the bar's sort picker asks for (issue #1691)
+    let sort = app.ui.people_sort;
+    listed.sort_by(|a, b| sort.order(a, b));
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let search = Rect::from_min_size(pos2(head.right() - PAD - SEARCH_W, head.center().y - 13.0), vec2(SEARCH_W, 26.0));
     let title_x = head.left() + PAD;
@@ -608,6 +612,15 @@ fn confirmed_people_bar(app: &mut LccApp, ui: &mut egui::Ui, people: &[Person], 
     let total_confirmed_faces: usize = listed.iter().map(|p| p.count).sum();
     ui.horizontal_wrapped(|ui| {
         ui.add_space(PAD - 4.0);
+        // the cards' order (issue #1691): most photos first, by name, or the most recently photographed first
+        let combo =
+            crate::widgets::combo_box("people:sort").selected_text(crate::i18n::tr(app.ui.people_sort.title())).width(120.0).show_ui(ui, |ui| {
+                for s in crate::state::PeopleSort::ALL {
+                    let r = ui.pick_value(&mut app.ui.people_sort, s, crate::i18n::tr(s.title()));
+                    register(ui.ctx(), format!("people:sort:{}", s.id()), r.rect);
+                }
+            });
+        register(ui.ctx(), "combo:peopleSort", combo.response.rect);
         if selected_names.is_empty() {
             let text = crate::i18n::tr_format!("{count} confirmed faces ready for prototype training", count = total_confirmed_faces);
             ui.label(RichText::new(text).color(t.text_dim));
@@ -1112,6 +1125,38 @@ mod tests {
         }
     }
 
+    /// The Confirmed cards' sorts (issue #1691): most photos first, by name (case aside), or the most recently
+    /// photographed first with the undated last; ties always fall back to the name.
+    #[test]
+    fn people_sorts_order_the_cards() {
+        use crate::state::PeopleSort;
+        let make = |name: &str, count: usize, latest: Option<&str>| Person {
+            name: name.to_string(),
+            count,
+            photo: lcc_catalog::PhotoId(1),
+            face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+            latest: latest.map(str::to_string),
+        };
+        let people = [
+            make("carol", 5, None),
+            make("Bob", 140, Some("2020-01-01T00:00:00")),
+            make("Dave", 5, Some("2024-03-01T12:00:00")),
+            make("alice", 12, Some("2024-03-01T12:00:00")),
+        ];
+        let order = |sort: PeopleSort| {
+            let mut v: Vec<&Person> = people.iter().collect();
+            v.sort_by(|a, b| sort.order(a, b));
+            v.into_iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(PeopleSort::Count), vec!["Bob", "alice", "carol", "Dave"]);
+        assert_eq!(order(PeopleSort::Name), vec!["alice", "Bob", "carol", "Dave"]);
+        assert_eq!(order(PeopleSort::Recent), vec!["alice", "Dave", "Bob", "carol"], "same day: more photos first; undated last");
+        for s in PeopleSort::ALL {
+            assert_eq!(PeopleSort::parse(s.id()), Some(s));
+        }
+        assert_eq!(PeopleSort::parse("sharpness"), None);
+    }
+
     #[test]
     fn confirmed_people_multi_select_supports_range_top_n_and_face_count_summary() {
         let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
@@ -1120,6 +1165,7 @@ mod tests {
             count,
             photo: lcc_catalog::PhotoId(photo),
             face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+            latest: None,
         };
         let people = [make("Alice", 12, 1), make("Bob", 140, 2), make("Carol", 5, 3), make("Dave", 85, 4)];
         let listed: Vec<&Person> = people.iter().collect();

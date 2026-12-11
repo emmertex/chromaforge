@@ -1,4 +1,4 @@
-//! The shared AI backend (#491): `ml.status`, `ml.enable`, `ml.models.*`, `ml.pump`, `ml.index`, `ml.orientation.*` (#490), and
+//! The shared AI backend (#491): `ml.status`, `ml.enable`, `ml.models.*`, `ml.pump`, `ml.index`, `ml.orientation.*` (#490), `ml.aesthetic.*` (#488), and
 //! `search.semantic`.
 //! The queue, encoder and embedding store live in `crate::ml`.
 
@@ -194,6 +194,42 @@ pub fn specs() -> Vec<CommandSpec> {
             "{builtin?: bool, extra?: [word] | \"a, b\", banned?: [word] | \"a, b\", maxKeywords?: 1..50, minScore?: -1..1, minZ?: 0..10, parent?: keyword | null, reset?: false} → {builtin, builtinWords, extra, banned, maxKeywords, minScore, minZ, parent, words, running, last}: read or change what photo.aiKeywords uses, saved beside the AI models (`ai-keywords.json`): the built-in word list on or off, your own words, words never given, at most how many keywords a photo gets (default 8), the least CLIP similarity a word needs (default 0.20), how far above the photo's average similarity over all the words it must be in standard deviations (default 2.0), and a keyword to put the AI keywords inside (`AI` gives `AI|dog`; default none)",
             super::always,
             |s, p| s.ml_keywords_settings(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.status",
+            "AI Aesthetic Score Status",
+            [],
+            None,
+            "{} → {modelInstalled, head: {available, origin?: prompts | fitted, embedder?, source?, report?: {photos, holdoutPhotos, holdoutSpearman, priorSpearman, holdoutMae, l2}, path?, reason?}, scoredPhotos, ratedPhotos, minRatedPhotos, backlog, fitting, lastFit}: which head the AI aesthetic score (1..10, `Analysis.ai_aesthetic`) uses, how many library photos are scored, and how the last fit went",
+            super::always,
+            |s, p| s.ml_aesthetic_status(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.score",
+            "Score Photos (AI Aesthetic)",
+            [],
+            None,
+            "{ids?: [PhotoId], wait?: true, budgetMs?: 120000} → {done, photos, scored, changed, notIndexed, head, scores?: [{id, score}]} (or {done: false, queued, photos} when `wait: false`): score the library's photos (or `ids`) 1..10 from their CLIP embeddings now, indexing the ones that aren't within the budget. Scores are kept on the photos (sort by AI Aesthetic, smart-album field AI Aesthetic Score) and kept up by `ml.pump` as photos are indexed, without undo steps",
+            super::always,
+            |s, p| s.ml_aesthetic_score(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.fit",
+            "Fit AI Aesthetic Score to My Ratings",
+            [],
+            None,
+            "{wait?: true, budgetMs?: 120000} → {done, ok, path, embedder, photos, notIndexed, report: {photos, holdoutPhotos, holdoutSpearman, priorSpearman, holdoutMae, l2}} (or {done: false, photos, notIndexed} when `wait: false`): fit the AI aesthetic score to the library's star ratings (1–5 stars → 2–10) and rejects (→ 1) on indexed photos (at least 20), starting from the zero-shot prompts head, measured on one photo in five held out, and saved as `<models>/aesthetic-<model id>.json`; every photo is then rescored with it. With `wait: false` it runs in the background with a `mlAesthetic` activity row (its ✕ cancels it) and finishes via `ml.pump`. Only the fitted numbers are kept, never the photos",
+            super::always,
+            |s, p| s.ml_aesthetic_fit(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.clear",
+            "Reset AI Aesthetic Score",
+            [],
+            None,
+            "{} → {removed, path?}: delete the AI aesthetic head fitted to your ratings for the active CLIP model; photos are rescored with the zero-shot prompts head",
+            super::always,
+            |s, p| s.ml_aesthetic_clear(p)
         ),
         cmd!(
             query "search.semantic",

@@ -291,7 +291,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.histogram",
             "view.histogram.mode",
             "view.histogram.scale",
-            "view.histogram.second",
+            "view.histogram.float",
             "---",
         ],
     ),
@@ -405,6 +405,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.mirrorImage" => Some(u.settings.mirror_image),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(if crate::modern::on(app) { crate::modern::histogram_shown(app) } else { u.histogram }),
+        "view.histogram.float" => Some(u.histogram_floating),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.colorReadoutRgb" => Some(u.settings.color_readout == crate::color_readout::ColorReadout::Rgb),
@@ -754,6 +755,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
                 ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))

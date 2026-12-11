@@ -66,7 +66,6 @@ pub struct LoadedTrack {
 pub enum Job {
     Search(Receiver<Result<Vec<(String, LatLon)>, String>>),
     Geocode(Receiver<Result<Value, String>>),
-    Download(Receiver<Result<usize, String>>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

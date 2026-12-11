@@ -260,11 +260,18 @@ impl<'a> Request<'a> {
     /// Perform the request, following redirects. Any status is a successful `send`; see
     /// [`Response::error_for_status`].
     pub fn send(self) -> Result<Response, NetError> {
+        self.send_staged().map_err(|(e, _)| e)
+    }
+
+    /// [`Request::send`], saying how far a failure got: a caller decides from it (with
+    /// [`not_delivered`]) whether sending a request that must not run twice again is safe.
+    pub fn send_staged(self) -> Result<Response, (NetError, Stage)> {
+        let at = |stage: Stage| move |e: NetError| (e, stage);
         let Request { client, mut method, url, mut headers, secret_headers, mut body, cancel, mut progress, error, accept_gzip } = self;
         if let Some(e) = error {
-            return Err(e);
+            return Err((e, Stage::Connect));
         }
-        let mut url = url?;
+        let mut url = url.map_err(at(Stage::Connect))?;
         let origin = url.origin();
         let mut redirects = 0u8;
         loop {
@@ -277,7 +284,7 @@ impl<'a> Request<'a> {
                 proxy: client.proxy.as_ref(),
                 tls: Some(client.tls.clone()),
             };
-            let conn = conn::connect(&url, opts)?;
+            let conn = conn::connect(&url, opts).map_err(at(Stage::Connect))?;
             let mut w = BufWriter::with_capacity(64 * 1024, conn);
             let target = if client.proxy.is_some() && !url.tls { url.to_string() } else { url.path.clone() };
             let mut head = format!(
@@ -313,62 +320,72 @@ impl<'a> Request<'a> {
                 head.push_str(&format!("{k}: {v}\r\n"));
             }
             head.push_str("\r\n");
-            w.write_all(head.as_bytes())?;
-            let replay = match std::mem::replace(&mut body, Body::Empty) {
-                Body::Empty => Some(Body::Empty),
-                Body::Bytes { data, content_type } => {
-                    for chunk in data.chunks(64 * 1024) {
-                        w.write_all(chunk)?;
-                    }
-                    if let Some(p) = progress.as_mut() {
-                        p(data.len() as u64, total);
-                    }
-                    Some(Body::Bytes { data, content_type })
-                }
-                Body::Multipart(m) => {
-                    let mut report = |sent: u64| {
-                        if let Some(p) = progress.as_mut() {
-                            p(sent, total);
+            let mut sending = || -> Result<Option<Body>, NetError> {
+                w.write_all(head.as_bytes())?;
+                let replay = match std::mem::replace(&mut body, Body::Empty) {
+                    Body::Empty => Some(Body::Empty),
+                    Body::Bytes { data, content_type } => {
+                        for chunk in data.chunks(64 * 1024) {
+                            w.write_all(chunk)?;
                         }
-                    };
-                    m.write_to(&mut w, &mut report)?;
-                    None
-                }
-                Body::Reader { reader, len, .. } => {
-                    let mut report = |sent: u64| {
                         if let Some(p) = progress.as_mut() {
-                            p(sent, total);
+                            p(data.len() as u64, total);
                         }
-                    };
-                    let mut buf = vec![0u8; 64 * 1024];
-                    crate::multipart::copy_exact(reader, len, &mut w, &mut buf, 0, &mut report)?;
-                    None
-                }
+                        Some(Body::Bytes { data, content_type })
+                    }
+                    Body::Multipart(m) => {
+                        let mut report = |sent: u64| {
+                            if let Some(p) = progress.as_mut() {
+                                p(sent, total);
+                            }
+                        };
+                        m.write_to(&mut w, &mut report)?;
+                        None
+                    }
+                    Body::Reader { reader, len, .. } => {
+                        let mut report = |sent: u64| {
+                            if let Some(p) = progress.as_mut() {
+                                p(sent, total);
+                            }
+                        };
+                        let mut buf = vec![0u8; 64 * 1024];
+                        crate::multipart::copy_exact(reader, len, &mut w, &mut buf, 0, &mut report)?;
+                        None
+                    }
+                };
+                w.flush()?;
+                Ok(replay)
             };
-            w.flush()?;
-            let conn = w.into_inner().map_err(|e| NetError::Io(e.to_string()))?;
+            let replay = match sending() {
+                Ok(r) => r,
+                // a server whose TLS layer could not read what arrived says so with an alert before it closes
+                Err(e) if e == NetError::Cancelled => return Err((e, Stage::Send)),
+                Err(e) => return Err((w.get_mut().alert().unwrap_or(e), Stage::Send)),
+            };
+            let conn = w.into_inner().map_err(|e| (NetError::Io(e.to_string()), Stage::Send))?;
             let mut r = BufReader::with_capacity(64 * 1024, conn);
-            let head = http::read_head(&mut r)?;
+            let head = http::read_head(&mut r).map_err(at(Stage::Receive))?;
 
             let location = head.header("location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));
             if let Some(location) = location {
                 if redirects >= client.config.max_redirects {
                     if client.config.max_redirects == 0 {
-                        return Response::new(head, r, url, method, client.config.max_body);
+                        return Response::new(head, r, url, method, client.config.max_body).map_err(at(Stage::Receive));
                     }
-                    return Err(NetError::Redirect(format!("more than {} redirects", client.config.max_redirects)));
+                    return Err((NetError::Redirect(format!("more than {} redirects", client.config.max_redirects)), Stage::Receive));
                 }
                 redirects += 1;
-                let next = url.join(location)?;
+                let next = url.join(location).map_err(at(Stage::Receive))?;
                 if url.tls && !next.tls {
-                    return Err(NetError::Redirect("refusing to follow a redirect from https to http".into()));
+                    return Err((NetError::Redirect("refusing to follow a redirect from https to http".into()), Stage::Receive));
                 }
                 if head.status == 303 || ((head.status == 301 || head.status == 302) && method == Method::Post) {
                     method = if method == Method::Head { Method::Head } else { Method::Get };
                     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                     body = Body::Empty;
                 } else {
-                    body = replay.ok_or_else(|| NetError::Redirect("a streamed upload can't be resent to the redirect target".into()))?;
+                    body = replay
+                        .ok_or_else(|| (NetError::Redirect("a streamed upload can't be resent to the redirect target".into()), Stage::Receive))?;
                 }
                 if next.origin() != origin {
                     headers.retain(|(k, _)| {
@@ -379,9 +396,38 @@ impl<'a> Request<'a> {
                 url = next;
                 continue;
             }
-            return Response::new(head, r, url, method, client.config.max_body);
+            return Response::new(head, r, url, method, client.config.max_body).map_err(at(Stage::Receive));
         }
     }
+}
+
+/// How far a failed request got ([`Request::send_staged`]; after redirects, the last request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Before anything was sent (the URL, the name lookup, connecting, the TLS handshake).
+    Connect,
+    /// While the request was being sent.
+    Send,
+    /// After it was sent: the status line and headers, or a redirect that could not be followed.
+    Receive,
+}
+
+/// Whether a request that failed with `e` at `stage` certainly did not reach the server's
+/// application, so sending it again cannot do anything twice (a paid generation): it never left
+/// this machine, it broke off while being sent (a server acts on a whole request only), or the
+/// server's TLS layer refused it with an alert before any response.
+pub fn not_delivered(e: &NetError, stage: Stage) -> bool {
+    match e {
+        NetError::Cancelled | NetError::BadUrl(_) | NetError::BadHeader(_) => false,
+        NetError::TlsAlert(_) => true,
+        _ => matches!(stage, Stage::Connect | Stage::Send),
+    }
+}
+
+/// Whether `e` is a network failure worth one more try on a new connection (not a refusal, an
+/// untrusted certificate or a cancel).
+pub fn transient(e: &NetError) -> bool {
+    matches!(e, NetError::Connect(_) | NetError::Stalled | NetError::Tls(_) | NetError::TlsAlert(_) | NetError::Io(_) | NetError::Protocol(_))
 }
 
 /// A response: status and headers, and the body as a stream ([`Read`]).
@@ -415,6 +461,14 @@ impl Response {
     /// First value of a header (case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// The body's length when the server announced it (`Content-Length`, not chunked).
+    pub fn content_length(&self) -> Option<u64> {
+        if self.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+            return None;
+        }
+        http::decimal(self.header("content-length")?.trim())
     }
 
     pub fn is_success(&self) -> bool {

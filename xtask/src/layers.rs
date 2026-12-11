@@ -75,7 +75,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
     ("tflite", Class::Layer(1)),
-    ("geocode", Class::Layer(1)),
     ("scenes", Class::Layer(1)),
     ("text", Class::Layer(1)),
     ("inpaint", Class::Layer(1)),
@@ -87,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("immich", Class::Layer(3)),
     ("publish", Class::Layer(3)),
     ("tether", Class::Layer(3)),
+    ("watch", Class::Layer(0)),
     ("webgallery", Class::Layer(1)),
     ("preview", Class::Layer(3)),
     ("export", Class::Layer(3)),
@@ -100,9 +100,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ml", Class::Layer(3)),
     ("video", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // the Slideshow module's logic (the one slideshow since #2065)
     ("classic-slideshow", Class::Layer(4)),
-    // slide layout and the CPU slide composer (upstream's crate; the Classic module is `classic-slideshow`)
-    ("slideshow", Class::Layer(1)),
     ("ui-egui", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
     ("surface", Class::Layer(2)),
@@ -129,8 +128,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
-    &["brand", "fetch"],
-    &["brand", "net"],
+    // the model downloader is a layer over the one HTTP stack
+    &["brand", "net", "fetch"],
     &["brand", "onnxrt"],
     // the updater reads the release feed over the network crate, for the brand's repository
     &["brand", "net", "updater"],
