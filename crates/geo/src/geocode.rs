@@ -19,9 +19,21 @@ pub const NOMINATIM_ATTRIBUTION: &str = "Place names: © OpenStreetMap contribut
 /// Caps for a hostile or damaged dump: places kept, characters per name, bytes per file read,
 /// and the columns of a line looked at (a line of a million tabs splits into eleven fields).
 const MAX_PLACES: usize = 2_000_000;
+/// Entries kept from each of the admin1 and country lists (the real files hold ~4 000 and ~250).
+const MAX_LOOKUPS: usize = 100_000;
 const MAX_NAME_CHARS: usize = 200;
-const MAX_FILE_BYTES: u64 = 256 << 20;
+/// Bytes read from one dump file; the download unpacks to the same limit, so a caller that
+/// unpacks the cities list should use this constant rather than a copy of it.
+pub const MAX_FILE_BYTES: u64 = 256 << 20;
 const COLUMNS_USED: usize = 11;
+
+/// The entry-count caps [`GeoNames::parse`] applies (a parameter so tests can use tiny ones).
+#[derive(Clone, Copy)]
+struct Caps {
+    places: usize,
+    lookups: usize,
+}
+const CAPS: Caps = Caps { places: MAX_PLACES, lookups: MAX_LOOKUPS };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
@@ -38,7 +50,7 @@ pub struct Place {
     pub country: String,
     /// ISO 3166-1 alpha-2, upper case.
     pub iso: String,
-    /// Metres from the position asked about to the town found (offline); 0 from an online lookup.
+    /// Whole metres from the position asked about to the town found (offline); 0 from an online lookup.
     pub distance: f64,
 }
 
@@ -56,6 +68,10 @@ pub struct GeoNames {
     cells: HashMap<(i32, i32), Vec<u32>>,
     admin1: HashMap<String, String>,
     countries: HashMap<String, String>,
+    /// A list ran into its entry cap and the rest of it was ignored.
+    truncated: bool,
+    /// Non-blank lines (of all three lists) that could not be read and were left out.
+    skipped_lines: usize,
 }
 
 /// The 1° cell a position is indexed under, longitude wrapped into -180..=179.
@@ -72,67 +88,127 @@ fn field(s: &str) -> String {
     s.trim().chars().take(MAX_NAME_CHARS).collect()
 }
 
-/// A dump file as text: a regular file of at most [`MAX_FILE_BYTES`] (a device or a huge file is refused).
-fn read_capped(path: &Path) -> std::io::Result<String> {
+/// A dump file as text: a regular file of at most `max` bytes holding valid UTF-8 (a device, a
+/// huge file or a damaged one is refused rather than read lossily).
+fn read_capped(path: &Path, max: u64) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MB", MAX_FILE_BYTES >> 20)));
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("larger than {} MB", max >> 20)));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not valid UTF-8 text"))
+}
+
+/// One cities line as a [`City`]; `None` for too few columns, a bad position or an empty name.
+fn parse_city(line: &str) -> Option<City> {
+    let f: Vec<&str> = line.split('\t').take(COLUMNS_USED).collect();
+    // 1 name, 4 latitude, 5 longitude, 8 country code, 10 admin1 code
+    let (name, lat, lon, cc) = (f.get(1)?, f.get(4)?, f.get(5)?, f.get(8)?);
+    let at = LatLon::new(lat.trim().parse::<f64>().ok()?, lon.trim().parse::<f64>().ok()?);
+    let name = field(name);
+    if !at.is_valid() || name.is_empty() {
+        return None;
+    }
+    Some(City { name, at, country: field(cc).to_ascii_uppercase(), admin1: f.get(10).map(|a| field(a)).unwrap_or_default() })
+}
+
+/// Whether a town `d` metres away is near enough to report.
+fn in_range(d: f64) -> bool {
+    d <= OFFLINE_MAX_KM * 1000.0
 }
 
 impl GeoNames {
-    /// Index a GeoNames dump (tab-separated; malformed lines are skipped, never an error).
+    /// Index a GeoNames dump (tab-separated; malformed lines are skipped, never an error, and
+    /// counted in [`GeoNames::skipped_lines`]; a list past its cap sets [`GeoNames::truncated`]).
     pub fn parse(cities: &str, admin1: Option<&str>, countries: Option<&str>) -> GeoNames {
+        Self::parse_with(cities, admin1, countries, CAPS)
+    }
+
+    fn parse_with(cities: &str, admin1: Option<&str>, countries: Option<&str>, caps: Caps) -> GeoNames {
         let mut g = GeoNames::default();
-        for line in cities.lines() {
-            if g.cities.len() >= MAX_PLACES {
+        for line in cities.lines().filter(|l| !l.trim().is_empty()) {
+            if g.cities.len() >= caps.places {
+                g.truncated = true;
                 break;
             }
-            let f: Vec<&str> = line.split('\t').take(COLUMNS_USED).collect();
-            // 1 name, 4 latitude, 5 longitude, 8 country code, 10 admin1 code
-            let (Some(name), Some(lat), Some(lon), Some(cc)) = (f.get(1), f.get(4), f.get(5), f.get(8)) else { continue };
-            let (Ok(lat), Ok(lon)) = (lat.trim().parse::<f64>(), lon.trim().parse::<f64>()) else { continue };
-            let at = LatLon::new(lat, lon);
-            let name = field(name);
-            if !at.is_valid() || name.is_empty() {
+            let Some(city) = parse_city(line) else {
+                g.skipped_lines += 1;
                 continue;
-            }
-            let Ok(i) = u32::try_from(g.cities.len()) else { break };
-            g.cells.entry(cell(at)).or_default().push(i);
-            g.cities.push(City { name, at, country: field(cc).to_ascii_uppercase(), admin1: f.get(10).map(|a| field(a)).unwrap_or_default() });
+            };
+            let Ok(i) = u32::try_from(g.cities.len()) else {
+                g.truncated = true;
+                break;
+            };
+            g.cells.entry(cell(city.at)).or_default().push(i);
+            g.cities.push(city);
         }
-        for line in admin1.unwrap_or("").lines() {
+        for line in admin1.unwrap_or("").lines().filter(|l| !l.trim().is_empty()) {
+            if g.admin1.len() >= caps.lookups {
+                g.truncated = true;
+                break;
+            }
             let mut f = line.split('\t');
-            if let (Some(code), Some(name)) = (f.next(), f.next()) {
-                g.admin1.insert(field(code), field(name));
+            match (f.next(), f.next()) {
+                (Some(code), Some(name)) => {
+                    g.admin1.insert(field(code), field(name));
+                }
+                _ => g.skipped_lines += 1,
             }
         }
-        for line in countries.unwrap_or("").lines().filter(|l| !l.starts_with('#')) {
+        for line in countries.unwrap_or("").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            if g.countries.len() >= caps.lookups {
+                g.truncated = true;
+                break;
+            }
             let f: Vec<&str> = line.split('\t').take(5).collect();
-            if let (Some(iso), Some(name)) = (f.first(), f.get(4)) {
-                g.countries.insert(field(iso).to_ascii_uppercase(), field(name));
+            match (f.first(), f.get(4)) {
+                (Some(iso), Some(name)) => {
+                    g.countries.insert(field(iso).to_ascii_uppercase(), field(name));
+                }
+                _ => g.skipped_lines += 1,
             }
         }
         g
     }
 
-    /// Read [`GEONAMES_FILES`] from `dir` (the admin1 and country files are optional). A missing
-    /// or empty cities list is an error that says so.
+    /// Read [`GEONAMES_FILES`] from `dir` (the admin1 and country files are optional: absent is
+    /// fine, unreadable is an error). A missing or empty cities list is an error that says so.
     pub fn load(dir: &Path) -> Result<GeoNames, GeoError> {
-        let read = |n: &str| read_capped(&dir.join(n));
-        let cities = read(GEONAMES_FILES[0]).map_err(|e| GeoError::Io(format!("the place names aren't downloaded ({e})")))?;
-        let g = GeoNames::parse(&cities, read(GEONAMES_FILES[1]).ok().as_deref(), read(GEONAMES_FILES[2]).ok().as_deref());
+        Self::load_capped(dir, MAX_FILE_BYTES)
+    }
+
+    fn load_capped(dir: &Path, max: u64) -> Result<GeoNames, GeoError> {
+        let unreadable = |n: &str, e: &std::io::Error| GeoError::Io(format!("{n} can't be read ({e})"));
+        let optional = |n: &str| match read_capped(&dir.join(n), max) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(unreadable(n, &e)),
+        };
+        let cities = match read_capped(&dir.join(GEONAMES_FILES[0]), max) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GeoError::Io(format!("the place names aren't downloaded ({e})"))),
+            Err(e) => return Err(unreadable(GEONAMES_FILES[0], &e)),
+        };
+        let g = GeoNames::parse(&cities, optional(GEONAMES_FILES[1])?.as_deref(), optional(GEONAMES_FILES[2])?.as_deref());
         if g.is_empty() {
             return Err(GeoError::Invalid("the place names file holds no places".into()));
         }
         Ok(g)
+    }
+
+    /// A list hit its entry cap: the places (or names) past it are not in this index.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Lines that could not be read and were left out (blank lines and `#` comments are not counted).
+    pub fn skipped_lines(&self) -> usize {
+        self.skipped_lines
     }
 
     pub fn len(&self) -> usize {
@@ -173,13 +249,13 @@ impl GeoNames {
             }
         }
         let (d, c) = best?;
-        (d <= OFFLINE_MAX_KM * 1000.0).then(|| Place {
+        in_range(d).then(|| Place {
             sublocation: String::new(),
             city: c.name.clone(),
             state: self.admin1.get(&format!("{}.{}", c.country, c.admin1)).cloned().unwrap_or_default(),
             country: self.countries.get(&c.country).cloned().unwrap_or_else(|| c.country.clone()),
             iso: c.country.clone(),
-            distance: d,
+            distance: d.round(),
         })
     }
 }
@@ -187,7 +263,8 @@ impl GeoNames {
 /// Parse a Nominatim `/reverse?format=jsonv2` answer.
 pub fn parse_nominatim(v: &serde_json::Value) -> Option<Place> {
     let a = v.get("address")?;
-    let s = |keys: &[&str]| keys.iter().find_map(|k| a.get(*k).and_then(serde_json::Value::as_str)).unwrap_or("").to_string();
+    let s =
+        |keys: &[&str]| keys.iter().find_map(|k| a.get(*k).and_then(serde_json::Value::as_str).filter(|v| !v.is_empty())).unwrap_or("").to_string();
     let p = Place {
         sublocation: s(&["suburb", "neighbourhood", "quarter", "hamlet", "road"]),
         city: s(&["city", "town", "village", "municipality"]),
@@ -252,7 +329,7 @@ mod online {
     impl Nominatim {
         pub fn new(endpoint: &str) -> Result<Nominatim, GeoError> {
             if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                return Err(GeoError::Invalid("the geocoding endpoint starts with https://".into()));
+                return Err(GeoError::Invalid("the geocoding endpoint starts with https:// (or http://)".into()));
             }
             let client = Client::new(ClientConfig { max_body: 1024 * 1024, stall_timeout: Duration::from_secs(20), ..ClientConfig::default() })
                 .map_err(|e| GeoError::Net(e.to_string()))?;
@@ -294,22 +371,45 @@ mod online {
         }
     }
 
+    /// Longest search text sent, in bytes.
+    const MAX_QUERY_BYTES: usize = 300;
+
     impl Nominatim {
+        /// The `/search` URL for `query`: the endpoint's `/reverse` is swapped for `/search` (any
+        /// `?…` the endpoint carries is kept). An empty or over-long text, or an endpoint that is
+        /// not a `…/reverse` one, is an error rather than an empty answer.
+        fn search_url(&self, query: &str) -> Result<String, GeoError> {
+            let q = query.trim();
+            if q.is_empty() {
+                return Err(GeoError::Invalid("the search text is empty".into()));
+            }
+            if q.len() > MAX_QUERY_BYTES {
+                return Err(GeoError::Invalid(format!("the search text is longer than {MAX_QUERY_BYTES} bytes")));
+            }
+            let (path, extra) = match self.endpoint.split_once('?') {
+                Some((p, rest)) => (p, Some(rest)),
+                None => (self.endpoint.as_str(), None),
+            };
+            let Some(base) = path.strip_suffix("/reverse") else {
+                return Err(GeoError::Invalid("place search needs a geocoding endpoint that ends in /reverse".into()));
+            };
+            let mut url = format!("{base}/search?format=jsonv2&limit=5&q={}", encode_query(q));
+            if let Some(rest) = extra {
+                url.push('&');
+                url.push_str(rest);
+            }
+            Ok(url)
+        }
+
         /// Forward search (the map's search box): `query` → up to 5 `(display name, position)`.
         /// The endpoint's `/reverse` is swapped for `/search`. Consent and rate limit as
-        /// [`Nominatim::reverse`].
+        /// [`Nominatim::reverse`]; a bad query or endpoint is an error, no results is `Ok(vec![])`.
         pub fn search(&self, consent: Consent, query: &str) -> Result<Vec<(String, LatLon)>, GeoError> {
             if consent != Consent::Granted {
                 return Err(GeoError::NoConsent);
             }
-            let q = query.trim();
-            if q.is_empty() || q.len() > 300 {
-                return Ok(Vec::new());
-            }
+            let url = self.search_url(query)?;
             self.wait_turn();
-            let base = self.endpoint.strip_suffix("/reverse").map(|b| format!("{b}/search")).unwrap_or_else(|| self.endpoint.clone());
-            let sep = if base.contains('?') { '&' } else { '?' };
-            let url = format!("{base}{sep}format=jsonv2&limit=5&q={}", encode_query(q));
             let v: serde_json::Value = self
                 .client
                 .get(&url)
@@ -319,6 +419,59 @@ mod online {
                 .and_then(|r| r.json())
                 .map_err(|e| GeoError::Net(format!("place search: {e}")))?;
             Ok(parse_search(&v))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn at(endpoint: &str) -> Nominatim {
+            Nominatim::new(endpoint).unwrap()
+        }
+
+        #[test]
+        fn search_text_boundaries_are_errors_not_empty_answers() {
+            let n = at("https://example.test/reverse");
+            for q in ["", "   ", "\t\n"] {
+                assert!(matches!(n.search(Consent::Granted, q), Err(GeoError::Invalid(_))), "{q:?}");
+            }
+            // 300 bytes is the longest sent, 301 the first refused (trimmed first, counted in bytes)
+            assert!(n.search_url(&"a".repeat(MAX_QUERY_BYTES)).is_ok());
+            assert!(n.search_url(&format!("  {}  ", "a".repeat(MAX_QUERY_BYTES))).is_ok());
+            assert!(matches!(n.search(Consent::Granted, &"a".repeat(MAX_QUERY_BYTES + 1)), Err(GeoError::Invalid(_))));
+            // 150 two-byte characters is 300 bytes; 151 is over
+            assert!(n.search_url(&"é".repeat(150)).is_ok());
+            assert!(n.search_url(&"é".repeat(151)).is_err());
+            // consent is checked before the text
+            assert_eq!(n.search(Consent::Denied, ""), Err(GeoError::NoConsent));
+        }
+
+        #[test]
+        fn search_url_swaps_reverse_for_search() {
+            assert_eq!(
+                at("https://example.test/nominatim/reverse").search_url(" São Paulo ").unwrap(),
+                "https://example.test/nominatim/search?format=jsonv2&limit=5&q=S%C3%A3o+Paulo"
+            );
+            // a query string on the endpoint is kept, and does not hide the /reverse suffix
+            assert_eq!(
+                at("https://example.test/reverse?email=a%40b.c").search_url("x").unwrap(),
+                "https://example.test/search?format=jsonv2&limit=5&q=x&email=a%40b.c"
+            );
+            // an endpoint that is not a /reverse one is refused rather than sent a search
+            for e in ["https://example.test/geocode", "https://example.test/reverse/", "https://example.test/x?next=/reverse"] {
+                assert!(matches!(at(e).search_url("x"), Err(GeoError::Invalid(_))), "{e}");
+            }
+        }
+
+        #[test]
+        fn requests_wait_for_the_rate_limit() {
+            let mut n = at("https://example.test/reverse");
+            n.interval = Duration::from_millis(80);
+            let t0 = Instant::now();
+            n.wait_turn();
+            n.wait_turn();
+            assert!(t0.elapsed() >= Duration::from_millis(80), "{:?}", t0.elapsed());
         }
     }
 }
@@ -349,6 +502,7 @@ mod tests {
             }
         );
         assert!(p.distance > 0.0 && p.distance < 2_000.0, "{}", p.distance);
+        assert_eq!(p.distance, p.distance.round(), "whole metres");
         let l = g.reverse(LatLon::new(51.5, -0.1)).unwrap();
         assert_eq!((l.city.as_str(), l.state.as_str(), l.country.as_str()), ("London", "England", "GB"));
         assert!(g.reverse(LatLon::new(0.0, 0.0)).is_none());
@@ -370,6 +524,151 @@ mod tests {
         // at the pole every column is searched; nothing panics
         assert!(g.reverse(LatLon::new(90.0, 0.0)).is_none());
         assert!(g.reverse(LatLon::new(-90.0, 180.0)).is_none());
+    }
+
+    /// A town `km` kilometres due north of `from` (the same sphere `distance_m` measures on).
+    fn north(from: LatLon, km: f64) -> LatLon {
+        LatLon::new(from.lat + (km * 1000.0 / crate::mercator::EARTH_RADIUS_M).to_degrees(), from.lon)
+    }
+
+    fn one_town(at: LatLon) -> GeoNames {
+        GeoNames::parse(&format!("1\tTown\tx\t\t{}\t{}\tP\tP\tNO\t\t\n", at.lat, at.lon), None, None)
+    }
+
+    /// The 50 km cut-off at 49 / 51 km, with the town in the query's own cell row, the row above
+    /// and the row below (a `cy..=cy` search misses the last two).
+    #[test]
+    fn the_radius_is_fifty_kilometres_in_every_cell_row() {
+        assert_eq!(OFFLINE_MAX_KM, 50.0);
+        for (lat, label) in [(10.5, "same row"), (10.99, "town in the row above"), (10.01, "town in the row below")] {
+            let q = LatLon::new(lat, 10.5);
+            let sign = if lat < 10.5 { -1.0 } else { 1.0 };
+            for (km, found) in [(49.0, true), (51.0, false)] {
+                let town = north(q, sign * km);
+                let d = distance_m(q, town);
+                assert!((d / 1000.0 - km).abs() < 0.01, "{label}: fixture is {d} m");
+                let r = one_town(town).reverse(q);
+                assert_eq!(r.is_some(), found, "{label}: {km} km");
+                if let Some(p) = r {
+                    assert_eq!(p.distance, d.round());
+                }
+            }
+        }
+        // the comparison is `<=`: exactly the radius is in, a hair past it is out
+        assert!(in_range(50_000.0));
+        assert!(in_range(49_999.999));
+        assert!(!in_range(50_000.001));
+    }
+
+    /// A town in the next row north or south, a few km away, is found from either side.
+    #[test]
+    fn neighbouring_cell_rows_are_searched_both_ways() {
+        let t = LatLon::new(49.02, 5.5);
+        assert_eq!(one_town(t).reverse(LatLon::new(48.98, 5.5)).map(|p| p.city).as_deref(), Some("Town"));
+        let t = LatLon::new(48.98, 5.5);
+        assert_eq!(one_town(t).reverse(LatLon::new(49.02, 5.5)).map(|p| p.city).as_deref(), Some("Town"));
+        // negative latitudes floor the other way: -0.02 is row -1, +0.02 is row 0
+        assert!(one_town(LatLon::new(-0.02, 5.5)).reverse(LatLon::new(0.02, 5.5)).is_some());
+        assert!(one_town(LatLon::new(0.02, 5.5)).reverse(LatLon::new(-0.02, 5.5)).is_some());
+    }
+
+    /// Towns west and east of the query, several cells away at high latitude, near the antimeridian
+    /// both ways, and near the pole (where every column is searched).
+    #[test]
+    fn high_latitude_towns_are_found_from_both_sides_and_across_the_antimeridian() {
+        let city = |lat: f64, lon: f64| GeoNames::parse(&format!("1\tX\tX\t\t{lat}\t{lon}\tP\tP\tNO\t\t\n"), None, None);
+        // 70 N: a degree of longitude is ~38 km, so 1.2 degrees (45.6 km) is two cells either way
+        assert_eq!(city(70.0, 0.9).reverse(LatLon::new(70.0, 2.1)).unwrap().city, "X", "town west of the query");
+        assert_eq!(city(70.0, 2.1).reverse(LatLon::new(70.0, 0.9)).unwrap().city, "X", "town east of the query");
+        // 64 N: 1.02 degrees is ~49.7 km and two cells apart
+        assert_eq!(city(64.0, 0.99).reverse(LatLon::new(64.0, 2.01)).unwrap().city, "X");
+        assert_eq!(city(64.0, 2.01).reverse(LatLon::new(64.0, 0.99)).unwrap().city, "X");
+        // across the antimeridian, two cells apart, both ways
+        assert_eq!(city(70.0, 178.9).reverse(LatLon::new(70.0, -179.9)).unwrap().city, "X");
+        assert_eq!(city(70.0, -179.9).reverse(LatLon::new(70.0, 178.9)).unwrap().city, "X");
+        // ~80 km away is out
+        assert!(city(70.0, 0.0).reverse(LatLon::new(70.0, 2.1)).is_none());
+        assert!(city(70.0, 2.1).reverse(LatLon::new(70.0, 0.0)).is_none());
+        // very near the pole every longitude is close; a little further out they are not
+        assert_eq!(city(89.9, 0.5).reverse(LatLon::new(89.9, 100.0)).unwrap().city, "X");
+        assert!(city(89.4, 0.0).reverse(LatLon::new(89.4, 60.0)).is_none(), "~67 km apart on the 89.4 parallel");
+        assert_eq!(city(89.4, 0.0).reverse(LatLon::new(89.4, 40.0)).unwrap().city, "X", "~46 km apart");
+        // a town on the antimeridian from either side
+        let g = GeoNames::parse("1\tTaveuni\tx\t\t0.0\t180.0\tP\tP\tFJ\t\t\n", None, None);
+        for lon in [179.9, -179.9, 180.0, -180.0] {
+            assert_eq!(g.reverse(LatLon::new(0.0, lon)).map(|p| p.city).as_deref(), Some("Taveuni"), "from {lon}");
+        }
+    }
+
+    /// The entry caps: one below, at, and one above, for the places and for both lookup lists; a
+    /// list that ends exactly at its cap is not truncated, and skipped lines are counted.
+    #[test]
+    fn entry_caps_set_the_truncated_flag_only_when_something_was_left_out() {
+        let caps = Caps { places: 3, lookups: 2 };
+        let town = |i: usize| format!("{i}\tT{i}\tx\t\t10\t{i}\tP\tP\tFR\t\t1\n");
+        for (n, cut) in [(2, false), (3, false), (4, true)] {
+            let text: String = (0..n).map(town).collect::<String>() + "\n";
+            let g = GeoNames::parse_with(&text, None, None, caps);
+            assert_eq!((g.len(), g.truncated()), (n.min(3), cut), "{n} places");
+        }
+        for (n, cut) in [(1, false), (2, false), (3, true)] {
+            let list: String = (0..n).map(|i| format!("FR.{i}\tName {i}\n")).collect();
+            let g = GeoNames::parse_with(&town(0), Some(&list), None, caps);
+            assert_eq!((g.admin1.len(), g.truncated()), (n.min(2), cut), "{n} admin1 rows");
+            let list: String = (0..n).map(|i| format!("C{i}\tCCC\t1\tC{i}\tCountry {i}\n")).collect();
+            let g = GeoNames::parse_with(&town(0), None, Some(&format!("#header\n{list}")), caps);
+            assert_eq!((g.countries.len(), g.truncated()), (n.min(2), cut), "{n} country rows");
+        }
+        // the real size is the documented cap
+        assert!(!GeoNames::parse(&town(1), None, None).truncated());
+        // unreadable lines are counted; blank lines and # comments are not
+        let g = GeoNames::parse("bad\n\n1\tNowhere\tx\t\tNaN\t0\tP\tP\tXX\n   \n", Some("lonely\n\nFR.1\tName\n"), Some("#c\n\nFR\tFRA\n"));
+        assert_eq!((g.len(), g.skipped_lines()), (0, 4));
+    }
+
+    /// `read_capped` at, below and above its cap; a device, a folder, text that is not UTF-8.
+    #[test]
+    fn read_capped_refuses_what_is_over_the_cap_or_not_text() {
+        let dir = std::env::temp_dir().join(format!("lcc-geo-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("dump.txt");
+        std::fs::write(&f, "0123456789").unwrap();
+        assert_eq!(read_capped(&f, 10).unwrap(), "0123456789", "at the cap");
+        assert_eq!(read_capped(&f, 11).unwrap(), "0123456789", "below the cap");
+        let e = read_capped(&f, 9).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "one byte over: {e}");
+        assert!(e.to_string().contains("larger than"), "{e}");
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(read_capped(&f, 0).unwrap(), "", "an empty file under a zero cap");
+        std::fs::write(&f, b"Z\xFCrich\xFF\n").unwrap();
+        let e = read_capped(&f, 100).unwrap_err();
+        assert!(e.to_string().contains("UTF-8"), "{e}");
+        assert!(read_capped(&dir, 100).is_err(), "a folder");
+        assert_eq!(read_capped(&dir.join("missing"), 100).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        #[cfg(unix)]
+        assert!(read_capped(Path::new("/dev/zero"), 10).is_err(), "a device");
+        // the real cap is the one callers unpack to
+        assert_eq!(MAX_FILE_BYTES, 256 << 20);
+
+        // load: the cities file over the cap, and an optional file that is there but unreadable
+        let cities = "1\tParis\tx\t\t48.85\t2.35\tP\tP\tFR\t\t11\n";
+        std::fs::write(dir.join(GEONAMES_FILES[0]), cities).unwrap();
+        assert_eq!(GeoNames::load_capped(&dir, 1000).unwrap().len(), 1, "optional files may be absent");
+        let cap = u64::try_from(cities.len()).unwrap();
+        assert!(GeoNames::load_capped(&dir, cap).is_ok());
+        let e = GeoNames::load_capped(&dir, cap - 1).unwrap_err().to_string();
+        assert!(e.contains(GEONAMES_FILES[0]) && e.contains("larger than") && !e.contains("aren't downloaded"), "{e}");
+        std::fs::create_dir(dir.join(GEONAMES_FILES[1])).unwrap();
+        let e = GeoNames::load_capped(&dir, 1000).unwrap_err().to_string();
+        assert!(e.contains(GEONAMES_FILES[1]), "a folder in place of admin1 is reported: {e}");
+        std::fs::remove_dir(dir.join(GEONAMES_FILES[1])).unwrap();
+        std::fs::write(dir.join(GEONAMES_FILES[2]), "x".repeat(2000)).unwrap();
+        assert!(GeoNames::load_capped(&dir, 1000).unwrap_err().to_string().contains(GEONAMES_FILES[2]), "an oversize country list is reported");
+        // the missing cities file keeps its plain message
+        std::fs::remove_file(dir.join(GEONAMES_FILES[0])).unwrap();
+        assert!(GeoNames::load(&dir).unwrap_err().to_string().contains("aren't downloaded"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Hostile dumps: a line of tabs, endless names, huge or missing files, a folder in place of
@@ -406,6 +705,46 @@ mod tests {
         assert_eq!(encode_query("São Paulo & co"), "S%C3%A3o+Paulo+%26+co");
     }
 
+    /// Which address key wins, an empty one never hides a later one, and `{}` is no place at all.
+    #[test]
+    fn nominatim_key_precedence() {
+        let city = |a: serde_json::Value| parse_nominatim(&serde_json::json!({ "address": a })).map(|p| p.city);
+        assert_eq!(city(serde_json::json!({"city": "C", "town": "T", "village": "V", "municipality": "M"})).as_deref(), Some("C"));
+        assert_eq!(city(serde_json::json!({"town": "T", "village": "V"})).as_deref(), Some("T"));
+        assert_eq!(city(serde_json::json!({"village": "V", "municipality": "M"})).as_deref(), Some("V"));
+        assert_eq!(city(serde_json::json!({"municipality": "M"})).as_deref(), Some("M"));
+        assert_eq!(city(serde_json::json!({"city": "", "town": "T"})).as_deref(), Some("T"), "an empty city does not hide the town");
+        assert_eq!(city(serde_json::json!({"city": 7, "town": "T"})).as_deref(), Some("T"), "a non-string is skipped");
+        assert_eq!(city(serde_json::json!({"country": "France"})).as_deref(), Some(""));
+        assert!(city(serde_json::json!({})).is_none());
+        assert!(city(serde_json::json!({"city": ""})).is_none(), "all-empty is no place");
+        assert!(parse_nominatim(&serde_json::json!({"address": "x"})).is_none(), "an address that is not an object");
+    }
+
+    /// A search answer keeps its first five rows (4 and 5 kept, 6 and 7 not).
+    #[test]
+    fn search_answers_keep_five_rows() {
+        let rows = |n: usize| {
+            serde_json::Value::Array((0..n).map(|i| serde_json::json!({"lat": "1", "lon": "2", "display_name": format!("P{i}")})).collect())
+        };
+        assert_eq!(parse_search(&rows(4)).len(), 4);
+        assert_eq!(parse_search(&rows(5)).len(), 5);
+        let six = parse_search(&rows(6));
+        assert_eq!(six.len(), 5);
+        assert_eq!(six.last().map(|r| r.0.as_str()), Some("P4"));
+        assert!(parse_search(&serde_json::json!({"not": "an array"})).is_empty());
+    }
+
+    #[test]
+    fn query_encoding() {
+        assert_eq!(encode_query("a+b"), "a%2Bb");
+        assert_eq!(encode_query("a b"), "a+b");
+        assert_eq!(encode_query("~-_."), "~-_.");
+        assert_eq!(encode_query("é"), "%C3%A9");
+        assert_eq!(encode_query("日"), "%E6%97%A5");
+        assert_eq!(encode_query(""), "");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn online_needs_consent_and_works_against_a_fake_server() {
@@ -417,8 +756,10 @@ mod tests {
 
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
+        // serves a reverse, a second reverse and a search; returns the request lines it saw
         let h = std::thread::spawn(move || {
-            for _ in 0..2 {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
                 let (mut s, _) = l.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut line = String::new();
@@ -430,18 +771,27 @@ mod tests {
                         break;
                     }
                 }
-                assert!(line.contains("/reverse") && line.contains("lat=48.860000") && line.contains("format=jsonv2"), "{line}");
-                let body = br#"{"address":{"city":"Paris","country":"France","country_code":"fr"}}"#.to_vec();
+                let body = if line.contains("/search") {
+                    br#"[{"lat":"48.85","lon":"2.35","display_name":"Paris, France"}]"#.to_vec()
+                } else {
+                    br#"{"address":{"city":"Paris","country":"France","country_code":"fr"}}"#.to_vec()
+                };
+                seen.push(line);
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
                 let _ = s.write_all(&body);
             }
+            seen
         });
         let mut n = Nominatim::new(&format!("http://127.0.0.1:{port}/reverse")).unwrap();
         n.interval = std::time::Duration::from_millis(1);
         let p = n.reverse(Consent::Granted, LatLon::new(48.86, 2.34)).unwrap().unwrap();
         assert_eq!((p.city.as_str(), p.iso.as_str()), ("Paris", "FR"));
-        // one more connection for the thread to finish
-        let _ = n.reverse(Consent::Granted, LatLon::new(48.86, 2.34));
-        h.join().unwrap();
+        assert_eq!(n.reverse(Consent::Granted, LatLon::new(48.86, 2.34)).unwrap(), Some(p));
+        assert_eq!(n.search(Consent::Granted, "Paris & co").unwrap(), vec![("Paris, France".to_string(), LatLon::new(48.85, 2.35))]);
+        let seen = h.join().unwrap();
+        for l in &seen[..2] {
+            assert!(l.contains("/reverse?") && l.contains("lat=48.860000") && l.contains("format=jsonv2"), "{l}");
+        }
+        assert!(seen[2].starts_with("GET /search?format=jsonv2&limit=5&q=Paris+%26+co "), "{}", seen[2]);
     }
 }
