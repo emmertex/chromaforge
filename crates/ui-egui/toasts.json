@@ -1075,6 +1075,14 @@
    "class": "progress"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<crate::panels::faces::scan_summary(&r)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.",
+   "class": "progress"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
    "class": "failure"
   },
@@ -1272,6 +1280,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::<scan_summary(maintenance)>",
    "class": "result"
   },
   {
@@ -1971,20 +1983,20 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
-   "class": "progress"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing {n} cable{}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
-   "class": "refusal"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
+   "class": "refusal"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>#2",

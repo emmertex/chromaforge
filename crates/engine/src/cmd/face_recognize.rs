@@ -1121,6 +1121,7 @@ mod imp {
         replace_detections: bool,
         min_score: f32,
         named_only: bool,
+        quick: bool,
     ) -> Option<Prepared> {
         let tag = s.faces.index.tag.clone();
         let photo = s.catalog.photo(id)?.clone();
@@ -1159,6 +1160,7 @@ mod imp {
             redetect,
             replace_detections,
             min_score,
+            quick,
             detector,
         })
     }
@@ -1255,6 +1257,7 @@ mod imp {
             let id = d.id;
             let photo_failed = (d.detect_wanted && d.found.is_none()) || d.results.iter().any(|(_, e, _)| e.is_none());
             let follow_detection = d.detect_wanted && d.found.is_some();
+            let unlikely = d.unlikely && d.found.is_some();
             let current_job = d.epoch == s.faces.epoch && d.tag == s.faces.index.tag;
             let maintenance = s.faces.maintenance.as_mut().is_some_and(|run| run.in_flight.remove(&id));
             let (done_embeddings, failed_embeddings) = ingest(s, d);
@@ -1305,6 +1308,9 @@ mod imp {
                     continue;
                 }
                 run.done = run.done.saturating_add(1).min(run.total);
+                if unlikely && current_job {
+                    run.unlikely = run.unlikely.saturating_add(1);
+                }
                 if photo_failed || failed_embeddings > 0 || !current_job {
                     run.failed = run.failed.saturating_add(1);
                     run.task.item_failed(&format!("photo {}: face data could not be read", id.0));
@@ -1318,7 +1324,7 @@ mod imp {
 
     /// Embed every face region of `id` the index does not have yet, here and now. Returns (embedded, failed).
     fn embed_photo(s: &mut Session, id: PhotoId, e: &Embedder) -> Result<(usize, usize)> {
-        let Some(job) = prepare(s, id, false, false, false, crate::faces_worker::REGION_SCORE, false) else { return Ok((0, 0)) };
+        let Some(job) = prepare(s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false) else { return Ok((0, 0)) };
         Ok(ingest(s, process(job, e)))
     }
 
@@ -2101,6 +2107,9 @@ mod imp {
                 failed: 0,
                 cancelled: false,
                 task,
+                skipped: (scope_ids.len() as u64).saturating_sub(total),
+                skip_unlikely: false,
+                unlikely: 0,
             });
             finish_maintenance_if_done(s);
             return maintenance_status(s, p);
@@ -2158,6 +2167,15 @@ mod imp {
         };
         if mode != FaceScanMode::Rescan && (replace_detections || p.get("behavior").is_some()) {
             return Err(bad(C, "`behavior` and `replaceDetections` apply only to `mode: rescan`"));
+        }
+        // Issue #2030: a large pass may leave out the detailed search where a quick look finds no face. A rescan is
+        // the way to search everything in full, so it does not take the option.
+        let skip_unlikely = match p.get("skipUnlikely") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| bad(C, "`skipUnlikely` must be true or false"))?,
+        };
+        if skip_unlikely && !matches!(mode, FaceScanMode::Detect | FaceScanMode::New) {
+            return Err(bad(C, "`skipUnlikely` applies only to `mode: detect` and `mode: new`"));
         }
 
         // Re-judge only the requested faces, even when their embeddings already exist. Rebuild also
@@ -2224,6 +2242,9 @@ mod imp {
             failed: 0,
             cancelled: false,
             task,
+            skipped: (scope_ids.len() as u64).saturating_sub(total),
+            skip_unlikely,
+            unlikely: 0,
         });
         finish_maintenance_if_done(s);
         maintenance_status(s, p)
@@ -2259,7 +2280,7 @@ mod imp {
             return Ok(run.status(state).value());
         }
         Ok(s.faces.last_maintenance.as_ref().map(FaceScanStatus::value).unwrap_or_else(|| {
-            json!({"state": "idle", "mode": null, "scope": null, "done": 0, "total": 0, "pendingPhotos": 0, "failed": 0, "cancelled": false, "taskId": null})
+            json!({"state": "idle", "mode": null, "scope": null, "done": 0, "total": 0, "pendingPhotos": 0, "failed": 0, "cancelled": false, "taskId": null, "skipped": 0, "unlikely": 0, "scanned": 0})
         }))
     }
 
@@ -2342,10 +2363,13 @@ mod imp {
                     s.faces.index.forget_region(item.photo.0, &rect);
                 }
             }
-            let (min_score, named_only) =
-                s.faces.maintenance.as_ref().map_or((crate::faces_worker::REGION_SCORE, false), |run| (run.min_score, run.named_only));
+            let (min_score, named_only, quick) = s
+                .faces
+                .maintenance
+                .as_ref()
+                .map_or((crate::faces_worker::REGION_SCORE, false, false), |run| (run.min_score, run.named_only, run.skip_unlikely));
             let needs_work = scan_item_needs_work(s, item, named_only);
-            let Some(mut job) = prepare(s, item.photo, item.search, item.redetect, item.replace_detections, min_score, named_only) else {
+            let Some(mut job) = prepare(s, item.photo, item.search, item.redetect, item.replace_detections, min_score, named_only, quick) else {
                 if let Some(run) = s.faces.maintenance.as_mut() {
                     finish_scan_photo(run, item.photo, needs_work, "photo could not be prepared for scanning");
                 }
@@ -2848,7 +2872,7 @@ mod imp {
         lcc_gpu::faces::set_pace(runs, share, second_share);
         while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
             let Some(id) = s.faces.queue.pop() else { break };
-            let Some(job) = prepare(s, id, true, false, false, crate::faces_worker::REGION_SCORE, false) else { continue };
+            let Some(job) = prepare(s, id, true, false, false, crate::faces_worker::REGION_SCORE, false, false) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
                 s.faces.in_flight.insert(id);
             } else {
@@ -3395,6 +3419,7 @@ mod imp {
                 redetect: false,
                 replace_detections: false,
                 found,
+                unlikely: false,
             }
         }
 
@@ -3450,22 +3475,23 @@ mod imp {
                 assert_eq!(scan.first(), Some(&b), "named faces first");
                 assert!(scan.contains(&a) && scan.len() > 2, "the unsearched photos follow");
                 assert!(
-                    prepare(&mut s, a, false, false, false, crate::faces_worker::REGION_SCORE, false).is_none(),
+                    prepare(&mut s, a, false, false, false, crate::faces_worker::REGION_SCORE, false, false).is_none(),
                     "nothing to embed in a photo without boxes"
                 );
                 if detector {
                     assert!(
-                        prepare(&mut s, a, true, false, false, crate::faces_worker::REGION_SCORE, false)
+                        prepare(&mut s, a, true, false, false, crate::faces_worker::REGION_SCORE, false, false)
                             .is_some_and(|p| p.detect && p.todo.is_empty())
                     );
                 } else {
                     assert!(
-                        prepare(&mut s, a, true, false, false, crate::faces_worker::REGION_SCORE, false).is_none(),
+                        prepare(&mut s, a, true, false, false, crate::faces_worker::REGION_SCORE, false, false).is_none(),
                         "no detector: nothing to do, and not marked as searched"
                     );
                 }
                 assert!(
-                    prepare(&mut s, b, true, false, false, crate::faces_worker::REGION_SCORE, false).is_some_and(|p| !p.detect && p.todo.len() == 2),
+                    prepare(&mut s, b, true, false, false, crate::faces_worker::REGION_SCORE, false, false)
+                        .is_some_and(|p| !p.detect && p.todo.len() == 2),
                     "a photo with boxes is not searched"
                 );
                 // once searched, a photo is not searched again
@@ -3512,12 +3538,13 @@ mod imp {
             set_regions(&mut s, id, vec![Region { rect, ..region(0.0, None) }]);
             let embedder = current(&mut s, "faces.index").unwrap();
             // the background scan's job (it searches, so the detector was always attached): the face, aligned
-            let scan = prepare(&mut s, id, true, false, false, crate::faces_worker::REGION_SCORE, false).unwrap();
+            let scan = prepare(&mut s, id, true, false, false, crate::faces_worker::REGION_SCORE, false, false).unwrap();
             assert!(scan.detector.is_some() && !scan.detect && scan.todo == vec![rect]);
             let scan = process(scan, &embedder).results.remove(0);
             assert!(scan.2 != rect, "the detector found the face and lends its landmarks");
             // the job of a scan that only embeds
-            let job = prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false).expect("the face still needs embedding");
+            let job =
+                prepare(&mut s, id, false, false, false, crate::faces_worker::REGION_SCORE, false, false).expect("the face still needs embedding");
             assert!(job.detector.is_some(), "the detector is there to align the face");
             assert!(!job.detect && job.todo == vec![rect], "it is not asked to find faces");
             let done = process(job, &embedder);
@@ -3949,7 +3976,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Maintain Face Index",
             [],
             None,
-            "{mode?: detect | recognize | new | rebuild | rebuildNamed | trainPrototypes | rescan | clear, scope?: all | visible | selected | filter, faces?: [{photo, index, rect?}], people?: [name], maxPerPerson?: 1..10000, rebuildEmbeddings?: bool, replace?: bool, recognizeAfter?: bool, ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace} → {state, mode, scope, done, total, pendingPhotos, failed, taskId, trainedFaces?, peopleUpdated?}: start a cancellable background maintenance pass. `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` re-embeds named faces and rebuilds their prototypes; `trainPrototypes` trains identity prototypes from confirmed (named) faces (embedding any missing ones first, or re-embedding with `rebuildEmbeddings: true`); `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select faces (exclusive of photo/people selectors), people, folders/albums/ids, or the whole library by default. Recognition, rebuilding and prototype training are face-scoped; detection uses the containing photos. `clear` forgets the selected unnamed faces’ cached embeddings and suggestions; background indexing may recreate them. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
+            "{mode?: detect | recognize | new | rebuild | rebuildNamed | trainPrototypes | rescan | clear, scope?: all | visible | selected | filter, faces?: [{photo, index, rect?}], people?: [name], maxPerPerson?: 1..10000, rebuildEmbeddings?: bool, replace?: bool, recognizeAfter?: bool, ids?, folder?, folders?, album?, albums?, includeSubfolders?: bool (filesystem folders only; collection sets include nested collections), minScore?: 0..1, behavior?: merge | replace, skipUnlikely?: bool (detect/new only)} → {state, mode, scope, done, total, pendingPhotos, failed, taskId, skipped, scanned, unlikely, trainedFaces?, peopleUpdated?}: start a cancellable background maintenance pass. Photos in scope that need nothing (already searched, every face embedded) are never queued and are counted in `skipped`; `skipUnlikely: true` looks at each photo whole first and leaves out the detailed search for small faces where that finds none (counted in `unlikely`, remembered as searched; `rescan` searches them in full). `detect` finds and embeds missing faces; `recognize` embeds existing boxes only; `new` skips indexed/searched photos; `rebuild` re-embeds existing boxes; `rebuildNamed` re-embeds named faces and rebuilds their prototypes; `trainPrototypes` trains identity prototypes from confirmed (named) faces (embedding any missing ones first, or re-embedding with `rebuildEmbeddings: true`); `rescan` runs detection again and merges, or replaces earlier automatic detections with `behavior: replace`. Select faces (exclusive of photo/people selectors), people, folders/albums/ids, or the whole library by default. Recognition, rebuilding and prototype training are face-scoped; detection uses the containing photos. `clear` forgets the selected unnamed faces’ cached embeddings and suggestions; background indexing may recreate them. Pause with `faces.pause`, cancel its `taskId` with `activity.cancel`, and poll `faces.scanStatus`",
             super::always,
             imp::maintain
         ),

@@ -99,6 +99,8 @@
   "Exports, previews and thumbnails also use {card}.": "Eksporty, podglądy i miniatury używają też {card}.",
   "Eye focus: {}": "Ostrość na oczach: {}",
   "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Nie udało się ocenić otwartych oczu na niektórych zdjęciach ({photos}): model twarzy zawiódł.",
+  "Face scan finished: {scanned} photos scanned, {skipped} skipped as already scanned, {unlikely} with no likely faces.": "Skanowanie twarzy zakończone: przeskanowano {scanned} zdjęć, {skipped} pominięto, bo już przeskanowane, {unlikely} bez prawdopodobnych twarzy.",
+  "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.": "Skanowanie twarzy rozpoczęte: {photos} zdjęć do przeskanowania, {skipped} pominiętych, bo już przeskanowane.",
   "Faces {first}–{last} of {total}": "Twarze {first}–{last} z {total}",
   "Faces: {spec}": "Twarze: {spec}",
   "Fill Edges failed: {e}": "Wypełnianie krawędzi nie powiodło się: {e}",
