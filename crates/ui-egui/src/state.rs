@@ -2093,8 +2093,6 @@ pub struct UiState {
     /// What the secondary window shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's own filter bar (its grid and filmstrip).
-    pub second_filter: crate::panels::second::SecondFilter,
     /// The secondary window's filmstrip.
     pub second_filmstrip: bool,
     /// The grid cell under the pointer (the secondary window's Live loupe).
@@ -3299,7 +3297,6 @@ impl Default for UiState {
             book: Default::default(),
             second_mode: Default::default(),
             second_locked: None,
-            second_filter: Default::default(),
             second_filmstrip: true,
             hovered_photo: None,
             lib: Default::default(),
