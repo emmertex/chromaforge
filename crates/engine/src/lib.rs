@@ -1276,7 +1276,7 @@ impl Session {
             Some((n, k)) => (n, k, false),
             None if self.silent_changes != silent_before => {
                 // a drag or a turning dial: the active photo, and the ones moving along
-                let n = self.interaction.as_ref().map_or(1, |i| 1 + i.others.len());
+                let n = self.interaction.as_ref().map_or(1, |i| 1 + i.others.len() + i.along.len());
                 (n, change_report::ChangeKind::Develop, self.interaction.is_some())
             }
             None => return,
