@@ -779,8 +779,20 @@ impl ImportPlan {
                         let mut all = h.photos.clone();
                         all.extend(a.photos.iter().filter_map(|p| map.get(p).copied()).filter(|p| !have.contains(p)));
                         dropped.album_photos += a.photos.iter().filter(|p| !map.contains_key(p)).count();
+                        // its Custom Order comes along when this one has none of its own (issue #2106): the
+                        // other's order of the photos it now holds, the rest after them as they were added
+                        let order: Vec<PhotoId> = if h.photo_order.is_empty() {
+                            let members: HashSet<PhotoId> = all.iter().copied().collect();
+                            let mut seen = HashSet::with_capacity(a.photo_order.len());
+                            a.photo_order.iter().filter_map(|p| map.get(p).copied()).filter(|p| members.contains(p) && seen.insert(*p)).collect()
+                        } else {
+                            Vec::new()
+                        };
                         if all.len() != h.photos.len() {
                             ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
+                        }
+                        if !order.is_empty() {
+                            ops.push(Op::SetAlbumPhotoOrder { id: h.id, order });
                         }
                     } else if !a.is_smart() {
                         dropped.membership += a.photos.iter().filter(|p| map.contains_key(p)).count();

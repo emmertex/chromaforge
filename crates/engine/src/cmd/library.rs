@@ -283,10 +283,7 @@ fn saved_order(s: &Session, t: &CustomOrderSource) -> Vec<PhotoId> {
 
 /// Whether `t` has a Custom Order of its own yet: one set by hand.
 fn has_own_order(s: &Session, t: &CustomOrderSource) -> bool {
-    match t {
-        CustomOrderSource::Album(a) => s.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
-        CustomOrderSource::Folder(path) => s.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
-    }
+    s.has_own_custom_order(t)
 }
 
 /// The op that gives `t` the Custom Order `order`.
@@ -1002,6 +999,7 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad("library.source", format!("unknown source `{other}`"))),
     };
     s.switch_source_filter(left.0, left.1);
+    s.follow_custom_order();
     s.keep_active_in_view();
     Ok(json!({"count": s.visible().len()}))
 }
@@ -1471,6 +1469,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     seed = next_seed(seed, &(s.clock)());
                 }
                 s.sort = Sort { key, ascending, group, seed };
+                // a sort chosen here stays when the view moves on
+                s.sort_before_custom = None;
                 ok()
             }
         ),
@@ -1527,6 +1527,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     prev => next_seed(prev, &(s.clock)()),
                 };
                 s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.sort_before_custom = None;
                 ok()
             }
         ),

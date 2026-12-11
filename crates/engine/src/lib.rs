@@ -429,6 +429,10 @@ pub struct Session {
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
+    /// The sort the view had before it opened a collection or folder in its own Custom Order
+    /// ([`Session::follow_custom_order`]): put back when the view leaves for a source with none,
+    /// unless a sort was chosen meanwhile. Not saved.
+    pub(crate) sort_before_custom: Option<Sort>,
     pub selection: Selection,
     /// Whether a change of the view is a step of the history (off while the app moves the view by
     /// itself: an import showing its photos).
@@ -963,6 +967,7 @@ impl Session {
             filter: Filter::default(),
             shelved_filter: None,
             sort: Sort::default(),
+            sort_before_custom: None,
             selection: Selection::default(),
             visible: Vec::new().into(),
             visible_key: None,
@@ -2779,6 +2784,34 @@ impl Session {
                 .filter(|p| self.catalog.folder_view_has_custom_order(p, self.folder_subfolders))
                 .map(|p| CustomOrderSource::Folder(p.to_string())),
             _ => None,
+        }
+    }
+
+    /// Whether `t` has a Custom Order of its own: one set by hand (or brought in with it from
+    /// another catalog), not only the order its photos were added in.
+    pub fn has_own_custom_order(&self, t: &CustomOrderSource) -> bool {
+        match t {
+            CustomOrderSource::Album(a) => self.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
+            CustomOrderSource::Folder(path) => self.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
+        }
+    }
+
+    /// After the view moved to another source: a collection or folder put in order by hand opens in
+    /// that order, as it was left (issue #2106: the sort is the session's, so a hand-ordered
+    /// collection opened under another sort looked as if its order was lost). The sort it replaced
+    /// comes back when the view moves on to a source without an order of its own, unless the user
+    /// chose a sort in between.
+    pub(crate) fn follow_custom_order(&mut self) {
+        let own = self.custom_order_source().is_some_and(|t| self.has_own_custom_order(&t));
+        if own {
+            if self.sort.key != lcc_catalog::SortKey::Custom {
+                self.sort_before_custom = Some(self.sort);
+                self.sort = Sort { key: lcc_catalog::SortKey::Custom, ascending: true, ..self.sort };
+            }
+        } else if let Some(before) = self.sort_before_custom.take()
+            && self.sort.key == lcc_catalog::SortKey::Custom
+        {
+            self.sort = before;
         }
     }
 
