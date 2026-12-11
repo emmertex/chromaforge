@@ -978,6 +978,14 @@ impl Session {
 
     /// `ml.status {preference?, device?}`.
     pub(crate) fn ml_status(&mut self, p: &Value) -> crate::Result<Value> {
+        if let Some(value) = p.get("onnxBackend") {
+            let backend = value.as_str().ok_or_else(|| bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`"))?.trim();
+            match backend.to_ascii_lowercase().as_str() {
+                "auto" => lcc_onnxrt::set_tensorrt_preferred(false),
+                "tensorrt" => lcc_onnxrt::set_tensorrt_preferred(true),
+                _ => return Err(bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`")),
+            }
+        }
         // Adopt saved device preference from MlSettings once per models dir if unset in memory and not pinned by environment.
         if let Some(models_dir) = self.ml_models_dir.clone()
             && self.ml.device_adopted_dir.as_deref() != Some(models_dir.as_path())
@@ -1137,6 +1145,7 @@ impl Session {
                         "backend": a.backend,
                         "kind": "gpu",
                         "usable": a.usable,
+                        "nvidia": a.key.vendor == 0x10de,
                         "whyNot": a.why_not,
                     })
                 })
@@ -1169,11 +1178,45 @@ impl Session {
             obj.insert("indexedPhotos".into(), json!(indexed));
             obj.insert("unindexedPhotos".into(), json!(unindexed));
             obj.insert("deviceChoice".into(), json!(device_choice.as_deref().unwrap_or("auto")));
+            obj.insert("onnxBackendPreference".into(), json!(if lcc_onnxrt::tensorrt_preferred() { "tensorrt" } else { "auto" }));
             obj.insert("availableDevices".into(), Value::Array(available_devices));
             // ONNX Runtime (#491): where the AI models can run on the graphics card; never loaded by this query
             obj.insert("onnxRuntime".into(), json!(lcc_onnxrt::status()));
         }
         Ok(base)
+    }
+
+    /// Configure and optionally probe an externally installed ONNX Runtime library or its containing bundle folder.
+    pub(crate) fn ml_onnx_runtime_configure(&mut self, p: &Value) -> crate::Result<Value> {
+        let path = p
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("ml.onnxRuntime.configure", "`path` must be a library file, a folder, or an empty string for automatic discovery"))?;
+        let path = if path.trim().is_empty() { None } else { Some(std::path::PathBuf::from(path.trim())) };
+        lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
+        let probe = match p.get("probe") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(bad("ml.onnxRuntime.configure", "`probe` must be true or false")),
+        };
+        let load_error = probe.then(|| lcc_onnxrt::runtime().err()).flatten();
+        let status = lcc_onnxrt::status();
+        let runtime = lcc_onnxrt::peek().and_then(|runtime| runtime.ok());
+        #[cfg(not(target_arch = "wasm32"))]
+        let nvidia_gpu_detected = lcc_gpu::faces::available_devices().iter().any(|device| device.key.vendor == 0x10de);
+        #[cfg(target_arch = "wasm32")]
+        let nvidia_gpu_detected = false;
+        let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
+        let cuda_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::Cuda));
+        Ok(json!({
+            "libraryOrFolder": path.as_ref().map(|p| p.display().to_string()),
+            "runtime": status,
+            "probeError": load_error.map(|error| error.to_string()),
+            "nvidiaGpuDetected": nvidia_gpu_detected,
+            "tensorRtAvailable": tensor_rt_available,
+            "cudaAvailable": cuda_available,
+            "checked": probe,
+        }))
     }
 
     fn unindexed_photo_count(&self) -> usize {

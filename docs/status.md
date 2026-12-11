@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-12-04 · **Change:** `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
+> **Last updated:** 2026-12-11 · **Change:** optional TensorRT runtime: Settings ▸ Performance selects/probes an externally installed TensorRT-enabled ONNX Runtime without bundling it; face-recognition ONNX models can opt into cached TensorRT with a checked Rust/wgpu fallback, TFLite detection/FaceMesh unchanged (#2031); `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
 
 Detailed phased plan: gitignored `plan/completion-plan-2026-11-21.md`.
 
