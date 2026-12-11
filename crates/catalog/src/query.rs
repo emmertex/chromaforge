@@ -1842,11 +1842,18 @@ impl Catalog {
                 let key = name.to_lowercase();
                 // the face's size in pixels of the photo
                 let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
-                let (person, best) =
-                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
+                let (person, best) = m
+                    .entry(key.clone())
+                    .or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect, latest: None }, area));
                 if !seen.contains(&key) {
                     person.count += 1;
                     seen.push(key);
+                    // their newest photo's capture time (a partial one as the start of its period, as the grid sorts it)
+                    if let Some(c) = p.captured.as_deref().map(crate::dates::capture_start)
+                        && person.latest.as_deref().is_none_or(|l| *l < *c)
+                    {
+                        person.latest = Some(c.into_owned());
+                    }
                 }
                 if area > *best || (area == *best && p.id < person.photo) {
                     (person.photo, person.face, *best) = (p.id, r.rect, area);
@@ -1868,6 +1875,9 @@ pub struct Person {
     /// The photo with their largest face, and that face (normalized, in the photo's upright frame).
     pub photo: PhotoId,
     pub face: lcc_meta::Rect,
+    /// The capture time of the newest photo they are in (ISO 8601; a partial one as the start of its
+    /// period); `None` when none of their photos has one. The People view's "Most Recent" sort.
+    pub latest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

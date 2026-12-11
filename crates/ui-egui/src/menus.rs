@@ -115,6 +115,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.person", "Show Person", None, ""),
     ("people.category", "Face Category", None, ""),
     ("person.sort", "Person Sort", None, ""),
+    ("people.sort", "People Sort", None, ""),
     ("people.buildThumbnails", "Build Face Thumbnails", None, "Library>Faces"),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Info"),
     ("view.focusPoint", "Show Focus Point", Some("Alt+F"), "View>Loupe Info"),
@@ -1196,6 +1197,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.person_sort = sort;
             app.caches.person_page = None;
+            Ok(json!({"sort": sort.id()}))
+        }
+        "people.sort" => {
+            // {sort}: how the People view orders its person cards (issue #1691), for a control surface or a script
+            let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::state::PeopleSort::parse) else {
+                return Some(Err("people.sort: `sort` must be count, name or recent".into()));
+            };
+            app.ui.people_sort = sort;
             Ok(json!({"sort": sort.id()}))
         }
         "people.buildThumbnails" => {
