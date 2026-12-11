@@ -187,6 +187,17 @@ pub fn run_jobs_until(
     infos: HashMap<String, PhotoInfo>,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> std::result::Result<PreparedPhotos, String> {
+    run_jobs_counted(jobs, infos, &|_| !stopped())
+}
+
+/// [`run_jobs`] that calls `go(done)` with the photos rendered so far before each batch of
+/// renders and once at the end; a `false` stops it with [`RENDERS_STOPPED`].
+pub fn run_jobs_counted(
+    jobs: Vec<(String, RenderJob)>,
+    infos: HashMap<String, PhotoInfo>,
+    go: &(dyn Fn(usize) -> bool + Sync),
+) -> std::result::Result<PreparedPhotos, String> {
+    let stopped = |done: usize| !go(done);
     // a few renders at once (P6.1: a contact sheet's 20 photos one by one took 8 s)
     #[cfg(not(target_arch = "wasm32"))]
     let width = crate::cmd::publish::render_width();
@@ -198,7 +209,7 @@ pub fn run_jobs_until(
     type Done = std::result::Result<(Rgba8, Option<lcc_pipeline::DeepImage>), String>;
     let run = |j: RenderJob| -> Done { j.run().rendered.map(|r| (r.image, r.deep)) };
     while jobs.peek().is_some() {
-        if stopped() {
+        if stopped(images.len()) {
             return Err(RENDERS_STOPPED.into());
         }
         let batch: Vec<(String, RenderJob)> = jobs.by_ref().take(width).collect();
@@ -222,6 +233,9 @@ pub fn run_jobs_until(
             }
             images.insert(key, image);
         }
+    }
+    if stopped(images.len()) {
+        return Err(RENDERS_STOPPED.into());
     }
     Ok(PreparedPhotos { images, infos, deep })
 }
@@ -519,6 +533,177 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"creations": v}))
 }
 
+// ---- export.contactSheet ----------------------------------------------------------------------
+
+/// Most photos and pages in one `export.contactSheet`.
+pub const CONTACT_SHEET_MAX_PHOTOS: usize = 1_000;
+pub const CONTACT_SHEET_MAX_PAGES: usize = 100;
+/// Resolution the contact sheet's photos are placed at.
+const CONTACT_SHEET_DPI: f32 = 150.0;
+/// What `export.contactSheet` takes besides its settings.
+const CONTACT_SHEET_TARGETS: [&str; 3] = ["path", "ids", "id"];
+
+/// `export.contactSheet`'s settings. The sheet is the Print module's Single Image / Contact Sheet
+/// layout ([`lcc_print::PrintSettings`]) on the given paper: photos fitted in a grid of
+/// `columns` × `rows` cells with 9 pt gutters inside 0.5 in margins, file names under them,
+/// written as a vector PDF like `print.render` and the module's Print to File.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContactSheetOptions {
+    /// A Print module paper ([`lcc_print::job::PAPERS`] key or customary name).
+    pub paper: String,
+    pub landscape: bool,
+    /// 1 to 8.
+    pub columns: usize,
+    /// 1 to 10.
+    pub rows: usize,
+    /// The file name under each photo.
+    pub captions: bool,
+}
+
+impl Default for ContactSheetOptions {
+    fn default() -> Self {
+        Self { paper: "a4".into(), landscape: false, columns: 3, rows: 4, captions: true }
+    }
+}
+
+impl ContactSheetOptions {
+    /// The settings in `p` (an `export.contactSheet` call: its `path`, `ids` and `id` are skipped).
+    pub fn parse(p: &Value) -> std::result::Result<Self, String> {
+        let mut o = p.as_object().cloned().ok_or("params must be an object")?;
+        for k in CONTACT_SHEET_TARGETS {
+            o.remove(k);
+        }
+        let opt: Self = serde_json::from_value(Value::Object(o)).map_err(|e| {
+            format!("{e} (a contact sheet takes path, ids, paper, landscape, columns, rows and captions; for anything else lay the sheet out in the Print module)")
+        })?;
+        opt.settings()?;
+        Ok(opt)
+    }
+
+    /// The print these settings describe.
+    pub fn settings(&self) -> std::result::Result<lcc_print::PrintSettings, String> {
+        if !(1..=8).contains(&self.columns) || !(1..=10).contains(&self.rows) {
+            return Err("columns must be 1–8 and rows 1–10".into());
+        }
+        let paper = lcc_print::job::paper(&self.paper).ok_or_else(|| {
+            let known: Vec<&str> = lcc_print::job::PAPERS.iter().map(|p| p.key).collect();
+            format!("unknown paper {:?} (one of {})", self.paper, known.join(", "))
+        })?;
+        let mut s = lcc_print::PrintSettings::default();
+        s.set_paper(paper.size, self.landscape);
+        // grid sizes are bounded above, so these conversions can't fail
+        let (rows, cols) = (u32::try_from(self.rows).unwrap_or(1), u32::try_from(self.columns).unwrap_or(1));
+        s.layout = lcc_print::LayoutStyle::SingleImage { grid: lcc_layout::grid::Grid::new(rows, cols).with_gutter(9.0) };
+        s.image.rotate_to_fit = false;
+        s.options.photo_info = self.captions.then(|| "{Filename}".to_string());
+        s.job.dpi = CONTACT_SHEET_DPI;
+        s.validate().map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+}
+
+/// A contact sheet ready to render off the session (see [`prepare_contact_sheet`]).
+pub struct ContactSheetWork {
+    doc: Document,
+    settings: lcc_print::PrintSettings,
+    jobs: Vec<(String, RenderJob)>,
+    infos: HashMap<String, PhotoInfo>,
+    photos: usize,
+}
+
+/// A finished contact sheet PDF.
+pub struct ContactSheetPdf {
+    pub bytes: Vec<u8>,
+    pub pages: usize,
+    pub photos: usize,
+}
+
+/// The contact sheet an `export.contactSheet` call asks for: settings checked, photos (`ids`, else
+/// the selection) laid out and their renders prepared with the current edits.
+pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<ContactSheetWork, String> {
+    let options = ContactSheetOptions::parse(p)?;
+    if let Some(ids) = p.get("ids") {
+        let a = ids.as_array().ok_or("ids must be an array of photo ids")?;
+        if let Some(e) = crate::bad_ids_entry(a) {
+            return Err(e);
+        }
+    }
+    if p.get("id").is_some_and(|v| v.as_u64().is_none()) {
+        return Err("id must be a photo id".into());
+    }
+    let ids = s.targets(p).map_err(|e| e.to_string())?;
+    if ids.is_empty() || ids.len() > CONTACT_SHEET_MAX_PHOTOS {
+        return Err(format!("select between 1 and {CONTACT_SHEET_MAX_PHOTOS} photos"));
+    }
+    if ids.len().div_ceil(options.columns.saturating_mul(options.rows).max(1)) > CONTACT_SHEET_MAX_PAGES {
+        return Err(format!("contact sheets are limited to {CONTACT_SHEET_MAX_PAGES} pages; increase the grid size or select fewer photos"));
+    }
+    let settings = options.settings()?;
+    let keys: Vec<String> = ids.iter().map(|i| i.0.to_string()).collect();
+    let doc = settings.build(&keys).map_err(|e| e.to_string())?;
+    let (jobs, infos) = prepare_jobs(s, &doc, settings.job.dpi)?;
+    Ok(ContactSheetWork { doc, settings, jobs, infos, photos: ids.len() })
+}
+
+impl ContactSheetWork {
+    /// Distinct photos to render.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Renders the photos and writes the PDF. `go(done)` is asked before each batch of renders
+    /// (photos done so far) and before each page (`done` = [`Self::len`]); a `false` stops the run
+    /// with an error and no document.
+    pub fn run(self, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<ContactSheetPdf, String> {
+        let total = self.jobs.len();
+        let photos =
+            run_jobs_counted(self.jobs, self.infos, go).map_err(|e| if e == RENDERS_STOPPED { "Contact sheet cancelled".to_string() } else { e })?;
+        let text = lcc_print::text::ShapedText::new();
+        let mut opt = lcc_print::output::PdfOptions::default();
+        opt.metadata.title = Some("Contact Sheet".into());
+        opt.metadata.creator = Some(lcc_brand::DISPLAY_NAME.to_string());
+        let out = lcc_print::output::to_pdf(&self.doc, &self.settings, &photos, &text, &opt, &mut |_, _| go(total)).map_err(|e| match e {
+            lcc_print::PrintError::Cancelled => "Contact sheet cancelled".to_string(),
+            e => e.to_string(),
+        })?;
+        for w in &out.warnings {
+            log::warn!("contact sheet: {w}");
+        }
+        let bytes = out.files.into_iter().next().ok_or("the contact sheet PDF was not written")?;
+        Ok(ContactSheetPdf { bytes, pages: out.pages, photos: self.photos })
+    }
+
+    /// [`Self::run`] on the calling thread with one activity row (✕, `activity.cancel`) counting
+    /// the photos rendered; a cancelled sheet is an error and no document. The row ends with the run.
+    pub fn run_with_row(self, activity: &crate::activity::Activity) -> std::result::Result<ContactSheetPdf, String> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let row = activity.start("export", "Exporting contact sheet", crate::activity::Cancel::Flag(cancel.clone()));
+        let total = self.len() as u64;
+        row.progress(0, total);
+        self.run(&|done| {
+            row.progress(done as u64, total);
+            !cancel.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+}
+
+/// `export.contactSheet`: [`prepare_contact_sheet`], rendered here with a row, written to `path`.
+pub fn contact_sheet_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    const ID: &str = "export.contactSheet";
+    let path = p.get("path").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).ok_or_else(|| bad(ID, "missing path"))?;
+    s.check_write_target(path).map_err(|e| bad(ID, e))?;
+    crate::export::ensure_none_running(&s.activity).map_err(|e| bad(ID, e))?;
+    let doc = prepare_contact_sheet(s, p).and_then(|work| work.run_with_row(&s.activity)).map_err(|e| bad(ID, e))?;
+    s.check_write_target(path).map_err(|e| bad(ID, e))?;
+    crate::export::write_file(path, &doc.bytes).map_err(|e| bad(ID, e))?;
+    Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
@@ -666,5 +851,95 @@ mod tests {
         assert!(s.execute("creation.list", &json!({"kind": "poster"})).is_err());
         // a print creation still needs a layout
         assert!(s.execute("creation.update", &json!({"id": id})).is_err());
+    }
+
+    // ---- export.contactSheet ----
+
+    #[test]
+    fn contact_sheet_settings_and_selection_are_checked() {
+        let mut s = Session::with_demo();
+        let id = s.catalog.photos().next().unwrap().id.0;
+        for p in [
+            json!({"columns": 0}),
+            json!({"columns": 9}),
+            json!({"rows": 11}),
+            json!({"paper": "poster"}),
+            json!({"landscape": "yes"}),
+            json!({"typo": 2}),
+            json!({"zoomToFill": true}),
+            json!({"ids": ["bad"]}),
+            json!({"ids": []}),
+            json!({"ids": [id, u64::MAX]}),
+            json!({"ids": vec![id; 1001]}),
+            json!({"ids": vec![id; 101], "columns": 1, "rows": 1}),
+            json!({"id": "x"}),
+            json!("not an object"),
+        ] {
+            assert!(prepare_contact_sheet(&mut s, &p).is_err(), "{p}");
+        }
+        let e = ContactSheetOptions::parse(&json!({"cropMarks": true})).unwrap_err();
+        assert!(e.contains("Print module"), "{e}");
+        // the papers the Print module knows, turned for landscape
+        let a4 = ContactSheetOptions::default().settings().unwrap();
+        let wide = ContactSheetOptions { landscape: true, ..Default::default() }.settings().unwrap();
+        assert_eq!((a4.page.size.w, a4.page.size.h), (wide.page.size.h, wide.page.size.w));
+        assert!(ContactSheetOptions { paper: "L判".into(), ..Default::default() }.settings().is_ok());
+        let letter = ContactSheetOptions::parse(&json!({"paper": "letter", "path": "x.pdf", "ids": [1]})).unwrap().settings().unwrap();
+        assert_eq!(letter.page.size.w, 612.0);
+    }
+
+    #[test]
+    fn contact_sheets_paginate_through_the_print_layout_and_cancel() {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.catalog.photos().take(10).map(|p| p.id.0).collect();
+        assert_eq!(ids.len(), 10, "the demo library has ten photos");
+        let p = json!({"ids": ids, "columns": 3, "rows": 3, "captions": false});
+        let seen = std::sync::Mutex::new(Vec::new());
+        let doc = prepare_contact_sheet(&mut s, &p)
+            .unwrap()
+            .run(&|done| {
+                seen.lock().unwrap().push(done);
+                true
+            })
+            .unwrap();
+        assert_eq!((doc.pages, doc.photos), (2, 10));
+        assert!(doc.bytes.starts_with(b"%PDF"));
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.first(), Some(&0));
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]) && seen.last() == Some(&10), "{seen:?}");
+        // a stop before any render: an error, no document
+        let e = prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| false).err().unwrap();
+        assert!(e.contains("cancelled"), "{e}");
+        // a stop once the photos are rendered (at the pages): still no document
+        let e = prepare_contact_sheet(&mut s, &p).unwrap().run(&|done| done < 10).err().unwrap();
+        assert!(e.contains("cancelled"), "{e}");
+        // the command writes it with one row that ends with it, captions (file names) as text
+        let dir = lcc_testkit::TempDir::new("lcc-contact-sheet");
+        let path = dir.join("Sheet.pdf");
+        let out = s.execute("export.contactSheet", &json!({"path": path.to_string_lossy(), "ids": ids, "columns": 4, "rows": 5})).unwrap();
+        assert_eq!((out["pages"].as_u64(), out["photos"].as_u64()), (Some(1), Some(10)));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(out["bytes"].as_u64(), Some(bytes.len() as u64));
+        assert!(bytes.windows(9).any(|w| w == b"FontFile2" || w == b"FontFile3"), "captions are text");
+        assert!(s.activity.list().is_empty(), "the row ends with the run");
+        assert!(s.execute("export.contactSheet", &json!({"ids": ids})).is_err(), "missing path");
+    }
+
+    fn first_jpeg(bytes: &[u8]) -> Rgba8 {
+        let start = bytes.windows(2).position(|v| v == [0xff, 0xd8]).unwrap();
+        let end = bytes[start..].windows(2).position(|v| v == [0xff, 0xd9]).unwrap() + start + 2;
+        lcc_codecs::decode(&bytes[start..end], Default::default()).unwrap().to_srgb8()
+    }
+
+    #[test]
+    fn contact_sheets_use_the_current_edits() {
+        let mut s = Session::with_demo();
+        let p = json!({"columns": 3, "rows": 3, "captions": false});
+        let plain = first_jpeg(&prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| true).unwrap().bytes);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+        let bright = first_jpeg(&prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| true).unwrap().bytes);
+        let mean =
+            |img: &Rgba8| img.data.iter().map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() / img.data.len().max(1) as u64;
+        assert!(mean(&bright) > mean(&plain), "the sheet ignored the develop settings");
     }
 }

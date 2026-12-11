@@ -123,7 +123,6 @@ mod pointer_repair;
 pub mod popup_typeahead;
 pub mod preset_order;
 pub mod print_ui;
-pub mod print_view;
 pub mod progress;
 mod quality_scan;
 pub mod quick_bar;
@@ -782,10 +781,6 @@ pub struct Services {
     pub pick_slideshow_templates: Option<PickFiles>,
     /// Save dialog for an exported slideshow template (`.json`).
     pub save_slideshow_template: Option<SaveFile>,
-    /// Open dialog for print template files (`.lcprint`; File ▸ Print… ▸ Templates ▸ Import…).
-    pub pick_print_templates: Option<PickFiles>,
-    /// Save dialog for an exported print template (`.lcprint`).
-    pub save_print_template: Option<SaveFile>,
     pub write: Option<WriteFn>,
     /// Writes a file that must be new ([`lcc_engine::export::write_file_new`] on disk): exports
     /// under Unique and Skip use it so a file that appears while they run is never replaced.
@@ -3069,7 +3064,16 @@ impl LccApp {
             self.toast(ctx, crate::i18n::tr("Close the open dialog, then drop the files again"));
             return;
         }
-        let drop = drop_overlay::classify(dropped);
+        let mut drop = drop_overlay::classify(dropped);
+        // the old Print dialog's templates: not photos, and not read any more
+        let before = drop.photos.len();
+        drop.photos.retain(|p| !lcc_engine::cmd::print::is_lcprint(p));
+        if drop.photos.len() != before {
+            self.toast_error(
+                ctx,
+                crate::i18n::tr("Print templates from the old File ▸ Print dialog (.lcprint) are no longer supported: lay the print out in the Print module and save it with New Template"),
+            );
+        }
         if let Some(model) = drop.models.first()
             && let Err(e) = panels::faces::open_dialog(self, model)
         {

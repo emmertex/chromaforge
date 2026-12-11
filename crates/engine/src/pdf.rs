@@ -1,6 +1,6 @@
 //! A minimal PDF 1.4 writer for image pages: one JPEG XObject per page, explicit byte lengths and
-//! a classic cross-reference table. Used by the contact sheet ([`crate::contact_sheet`]) and the
-//! slideshow PDF export ([`crate::slideshow_export`]). It streams into any writer, so a long
+//! a classic cross-reference table. Used by the slideshow PDF export
+//! ([`crate::slideshow_export`]). It streams into any writer, so a long
 //! slideshow is never held in memory; the page tree and catalog are written last, once the
 //! number of pages is known.
 
@@ -27,11 +27,6 @@ impl<W: Write> Pdf<W> {
         let mut p = Pdf { w, pos: 0, offsets: vec![0; FIRST_PAGE], pages: Vec::new() };
         p.put(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")?;
         Ok(p)
-    }
-
-    /// Bytes written so far.
-    pub(crate) fn len(&self) -> usize {
-        self.pos
     }
 
     pub(crate) fn pages(&self) -> usize {
@@ -105,5 +100,34 @@ impl<W: Write> Pdf<W> {
         self.put(&xref)?;
         self.w.flush().map_err(io)?;
         Ok(self.w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every cross-reference entry points at its object, the page tree counts the pages, and a
+    /// document without pages is refused (this writer's only user since #2065 is the slideshow).
+    #[test]
+    fn cross_reference_entries_point_at_their_objects() {
+        let jpg = [0xff_u8, 0xd8, 1, 2, 3, 0xff, 0xd9];
+        let mut pdf = Pdf::new(Vec::new()).unwrap();
+        for _ in 0..3 {
+            pdf.image_page(&jpg, 2, 2, (612.0, 792.0), "").unwrap();
+        }
+        assert_eq!(pdf.pages(), 3);
+        let bytes = pdf.finish(" /PageMode /FullScreen").unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(bytes.starts_with(b"%PDF-1.4") && text.contains("/Count 3 ") && text.contains("/PageMode /FullScreen"));
+        let start: usize = text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+        let xref = std::str::from_utf8(&bytes[start..]).unwrap();
+        let objects: usize = xref.lines().nth(1).and_then(|l| l.strip_prefix("0 ")).unwrap().parse().unwrap();
+        assert!(xref.starts_with("xref\n") && objects == FIRST_PAGE + 3 * 3);
+        for (index, line) in xref.lines().skip(3).take(objects - 1).enumerate() {
+            let offset: usize = line.split_whitespace().next().unwrap().parse().unwrap();
+            assert!(bytes[offset..].starts_with(format!("{} 0 obj\n", index + 1).as_bytes()), "object {}", index + 1);
+        }
+        assert!(Pdf::new(Vec::new()).unwrap().finish("").is_err());
     }
 }

@@ -2249,22 +2249,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/print_view.rs::run::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Imported {name}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Exported to {path}",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/print_view.rs::settings::toast::Moved {name} to {folder}",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/quality_scan.rs::pump::Toast::new::<text>",
    "class": "result"
   },

@@ -2638,30 +2638,25 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "app.slideshowExport" => crate::slideshow_export::start(app, id, p),
         "dialog.contactSheet" => {
-            app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::contact_sheet::Options::default() });
+            app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions::default() });
             Ok(Value::Null)
         }
+        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button
+        // (to the printer or file its Print Job panel names)
         "dialog.print" => {
-            app.ui.print = Default::default();
-            app.ui.dialog = Some(Dialog::Print);
-            Ok(Value::Null)
+            if app.ui.module != crate::module::ModuleId::Print {
+                return Some(app.run("module.print", json!({})));
+            }
+            app.run("printui.print", p.clone())
         }
+        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
         "app.print" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
-            }
             let mut params = p.clone();
-            if p.get("path").is_none() {
-                let req = PickRequest::save("Print to PDF", "PDF", &["pdf"], "Print.pdf");
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("path") = json!(path);
+            if !params.is_object() {
+                params = json!({});
             }
-            crate::export_task::start_print(app, &params)
+            *params.field_mut("destination") = json!("pdf");
+            app.run("printui.print", params)
         }
         "app.contactSheet" => {
             if app.export.is_some() {
@@ -4006,9 +4001,10 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "view.loupeToggle" => app.session.active().is_some() || app.ui.view == ViewMode::Detail,
         "dialog.newDiskFolder" | "dialog.synchronizeFolder" => chosen_library_folder(app).is_ok(),
         "view.thumbSizeUp" | "view.thumbSizeDown" => thumb_size_view(app),
-        "dialog.contactSheet" | "app.contactSheet" | "dialog.print" | "app.print" => {
-            !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none()
-        }
+        "dialog.contactSheet" | "app.contactSheet" => !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none(),
+        // from another module it opens the Print module; in it (and Print to PDF) it prints
+        "dialog.print" if app.ui.module != crate::module::ModuleId::Print => true,
+        "dialog.print" | "app.print" => !cfg!(target_arch = "wasm32") && crate::print_ui::enabled(app, "printui.print").unwrap_or(false),
         "dialog.slideshowExport" | "app.slideshowExport" => {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
         }

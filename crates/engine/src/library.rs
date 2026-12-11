@@ -447,9 +447,6 @@ struct PrefsFile {
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     export_presets: Vec<crate::export::ExportPreset>,
-    print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// Print Template Browser folders, empty ones included.
-    print_template_folders: Vec<String>,
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
@@ -946,9 +943,6 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
-        self.print_templates = prefs.print_templates;
-        self.print_template_folders = prefs.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
@@ -1631,8 +1625,6 @@ impl Session {
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),

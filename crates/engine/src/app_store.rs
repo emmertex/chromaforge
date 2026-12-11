@@ -73,9 +73,6 @@ pub struct Habits {
     pub last_export: Option<Value>,
     /// Options of the last Photo Merge, per command.
     pub last_merge: BTreeMap<String, Value>,
-    pub print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// The Print Template Browser's folders (empty ones included).
-    pub print_template_folders: Vec<String>,
     pub metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     pub filter_presets: Vec<crate::cmd::filters::FilterPreset>,
     pub curve_presets: Vec<crate::cmd::curves::CurvePreset>,
@@ -186,7 +183,7 @@ impl DialogMemory {
 }
 
 /// The `prefs.json` keys the store holds while a library uses it (kept there as read).
-pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
+pub(crate) const SHARED_PREFS_KEYS: [&str; 20] = [
     "gridSort",
     "dialogs",
     "lutProfiles",
@@ -196,8 +193,6 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "exportPresets",
     "lastExport",
     "lastMerge",
-    "printTemplates",
-    "printTemplateFolders",
     "metadataPresets",
     "filterPresets",
     "curvePresets",
@@ -754,12 +749,6 @@ impl Habits {
     /// Add `other`'s named presets ([`merge_named`]) → how many were added.
     fn merge_named_presets(&mut self, other: Habits) -> usize {
         let mut n = merge_named(&mut self.export_presets, other.export_presets);
-        n += merge_named(&mut self.print_templates, other.print_templates);
-        // folders of the other store come along (a template of theirs may sit in one)
-        for f in other.print_template_folders {
-            let _ = crate::template_folders::create_folder(&mut self.print_template_folders, &f);
-        }
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         n += merge_named(&mut self.metadata_presets, other.metadata_presets);
         n += merge_named(&mut self.filter_presets, other.filter_presets);
         n += merge_named(&mut self.curve_presets, other.curve_presets);
@@ -1115,8 +1104,6 @@ impl Session {
             export_presets: self.export_presets.clone(),
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             filter_presets: self.filter_presets.clone(),
             curve_presets: self.curve_presets.clone(),
@@ -1139,9 +1126,6 @@ impl Session {
         self.export_presets = h.export_presets;
         self.last_export = h.last_export;
         self.last_merge = h.last_merge;
-        self.print_templates = h.print_templates;
-        self.print_template_folders = h.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = h.metadata_presets;
         self.filter_presets = h.filter_presets;
         // as the commands could have made them (same rules as a library's own prefs.json); what's left out is said
