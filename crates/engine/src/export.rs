@@ -6232,7 +6232,8 @@ mod tests {
         p.meta.keywords = vec!["Places|Lisbon".into(), "travel|Italy".into(), "draft".into()];
         let m = export_metadata(&p, &c, &ExportOptions::default()).unwrap();
         assert_eq!(m.keywords, ["Lisbon", "Italy", "travel"]);
-        assert_eq!(m.hierarchical_keywords, ["Places|Lisbon", "travel|Italy"]);
+        // `Places` is left out of export: it isn't a level of `Lisbon`'s path either (#1783)
+        assert_eq!(m.hierarchical_keywords, ["Lisbon", "travel|Italy"]);
         let jpg = encode_with_metadata(&test_image(), &ExportOptions::default(), Some(&m)).unwrap();
         let back = lcc_meta::extract(&jpg);
         assert_eq!((back.keywords, back.hierarchical_keywords), (m.keywords.clone(), m.hierarchical_keywords.clone()));
