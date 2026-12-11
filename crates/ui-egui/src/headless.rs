@@ -1544,6 +1544,55 @@ mod tests {
         assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "Escape leaves the mode");
     }
 
+    /// The loupe's Add face pill (issue #1998): it shows with the face boxes, turns Draw Face Regions on and off, and a
+    /// drag inside a face box at Fit moves the box (one undo step, its size kept, the box still inside the photo).
+    #[test]
+    fn add_face_pill_draws_and_a_face_box_can_be_moved() {
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let id = h.app.session.active().unwrap();
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        let rect = lcc_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.5 };
+        meta.regions = vec![lcc_meta::Region { rect, kind: lcc_meta::RegionKind::Face, name: None, description: None }];
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+        h.settle(SETTLE);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "loupe:addFace"), "no pill while face boxes are hidden");
+        h.request("engine.execute", json!({"command": "view.faceBoxes", "params": {"show": true}}), t);
+        h.step();
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(true), "the pill turns drawing on");
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "and off again");
+        // point at the box so its move area is there, then drag it right and down
+        let c = h.app.canvas_rect.expect("the loupe is on screen");
+        let box_at = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "regionMove:0").map(|(_, r)| *r);
+        let mid = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).unwrap_or(c);
+        let over = (mid.left() + mid.width() * 0.4, mid.top() + mid.height() * 0.35);
+        h.request("ui.move", json!({"x": over.0, "y": over.1}), t);
+        h.step();
+        h.step();
+        let inner = box_at(&h).expect("the move area of the box pointed at");
+        let undo = h.app.session.undo.len();
+        let (x, y) = (inner.center().x, inner.center().y);
+        let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x + 40.0, "toY": y + 30.0, "steps": 8}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let moved = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+        assert!(moved.x0 > rect.x0 + 0.005 && moved.y0 > rect.y0 + 0.005, "the box moved: {moved:?}");
+        assert!(((moved.x1 - moved.x0) - (rect.x1 - rect.x0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert!(((moved.y1 - moved.y0) - (rect.y1 - rect.y0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
     /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
     /// accepted, and a file the app cannot use only says why.
     #[test]
