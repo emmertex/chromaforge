@@ -29,6 +29,7 @@ import Shot from '../../../components/Shot.astro';
 - **Search and face models**: **Settings ▸ Performance** and **AI Models** choose the device for semantic search (Automatic, a named GPU or CPU); **Settings ▸ Faces** chooses **Face models device** (Automatic prefers dedicated NVIDIA GPUs) and **GPU precision** (Automatic uses FP16 when supported).
 - Budgets (measured on one desktop): slider update under 16 ms, loupe under 60 ms, a 24 MP JPEG export about half a second.
 - A GPU backend can be forced or turned off with an environment variable named in the developer docs, if a driver crashes.
+- **Graphics interface** (Windows, **Settings ▸ Performance**): Automatic, DirectX 12 or Vulkan, for both the photos and the window, from the next launch. Try the other one if the window looks washed out or the app is slow to start. After a graphics card reset the window falls back to another interface for a week, or until the next update.
 
 ## Diagnostics
 - **Diagnostics recorder**: off by default. Started with an environment variable named in the developer docs, it keeps a record of the steps of an import (reading files, committing, saving the library) in a `diag` folder in the settings folder; the log says where.
