@@ -1921,6 +1921,62 @@ mod tests {
         }
     }
 
+    /// The People view's sort picker orders the person cards, `people.sort` drives it, and a sort nobody knows is
+    /// refused (issue #1691).
+    #[test]
+    fn the_people_sort_picker_orders_the_cards() {
+        use crate::state::PeopleSort;
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+        let face = |x: f64, name: &str| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.2, x1: x + 0.2, y1: 0.6 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        };
+        // Zed is in two photos, Amy in one, newer than both of his
+        for (id, regions) in [(ids[0], vec![face(0.1, "Zed")]), (ids[1], vec![face(0.1, "Zed")]), (ids[2], vec![face(0.5, "Amy")])] {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions = regions;
+            h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[0], captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[1], captured: Some("2021-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[2], captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.settle(SETTLE);
+        h.step();
+        // which card comes first: the one further left on the same row
+        let first = |h: &mut Headless| {
+            let x = |name: &str| h.app.widgets.iter().find(|(w, _)| *w == format!("person:{name}")).map(|(_, r)| r.left());
+            let (zed, amy) = (x("Zed").expect("Zed's card"), x("Amy").expect("Amy's card"));
+            if zed < amy { "Zed" } else { "Amy" }
+        };
+        let widgets = h.request("ui.widgets", json!({}), t).to_string();
+        assert!(widgets.contains("\"combo:peopleSort\""), "the picker is there: {widgets}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count);
+        assert_eq!(first(&mut h), "Zed", "most photos first by default");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "recent"})).unwrap().unwrap();
+        assert_eq!(r["sort"], "recent");
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "the most recently photographed first");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "name"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "by name");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "count"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Zed");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "sharpness"})).unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count, "the choice stays");
+    }
+
     /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
     /// routes use one undo step and leave hidden, lower-score and already named faces alone.
     #[test]

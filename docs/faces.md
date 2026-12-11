@@ -182,7 +182,7 @@ Verify GPU models/operators: `LC_FACE_MODELS=<folder> cargo test --release -p lc
     - **✗ Reject all** (`faces.rejectSuggestions`): keeps faces in Unknown, stores rejection in `people.json` (`faces.suggestionDecisions`, `faces.undoSuggestionDecision`).
     - **− Ignore** (`faces.ignore`, 1 undo step): converts to `RegionKind::IgnoredFace` (catalog format 14); excluded from People/detection/matching; **Restore N ignored faces** / `faces.ignored`.
   - **Confirmed:** person cards with photo counts.
-- **Filtering & sorting:** `faces.unnamed {scope: "filter"}` and `faces.person {scope: "filter"}` follow sidebar filters (ignoring person filter). Person page sort (`person.sort`, `faces.person {sort}`): `photo` (import order, default), `oldest`, `newest`, `folder`, `faceSize`.
+- **Filtering & sorting:** `faces.unnamed {scope: "filter"}` and `faces.person {scope: "filter"}` follow sidebar filters (ignoring person filter). Person page sort (`person.sort`, `faces.person {sort}`): `photo` (import order, default), `oldest`, `newest`, `folder`, `faceSize`. Confirmed card sort (`people.sort`, UI only, persisted): `count` (most photos, default), `name`, `recent` (newest capture time first via `Person.latest`, undated last).
 - **Rename / Merge:** `faces.renamePerson {from, to, merge?}` matches trimmed case-insensitively, updates all library faces (incl. ignored) as 1 undo step; refuses existing target name unless `merge: true`.
 - **Person's page ("More"):**
   - Shows confirmed faces then unnamed candidates scoring `> 0.8 × model bar` and clearly ahead of other people by suggestion margin (checked best-first up to 4× page size).
