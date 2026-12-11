@@ -28,7 +28,7 @@ log = { workspace = true }
 lcc-fetch = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 lcc-onnxrt = { workspace = true, optional = true }
-regex = { version = "1", optional = true, default-features = false, features = ["std", "unicode-perl", "unicode-gencat"] }
+regex = { workspace = true, optional = true }
 unicode-normalization = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
