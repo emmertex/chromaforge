@@ -1,5 +1,5 @@
 //! OpenEXR export (scene-linear RGB(A), f16/f32, lossless ZIP, `chromaticities` header) via `exr`, with the photo's
-//! metadata as OpenEXR's standard header attributes ([`lcc_meta::exr_carries`], #1806).
+//! metadata as OpenEXR's standard header attributes ([`ExrMetadata`], #1806).
 
 use crate::{Error, Result, checked_samples};
 use exr::meta::attribute::Chromaticities;
@@ -33,28 +33,43 @@ pub fn encode_exr(width: u32, height: u32, channels: usize, data: &[f32], opts: 
     encode_exr_with_metadata(width, height, channels, data, opts, None)
 }
 
-/// Writes the part of `meta` that [`lcc_meta::exr_carries`] picks into OpenEXR's standard attributes: `owner`,
-/// `comments`, `capDate` (local `YYYY:MM:DD hh:mm:ss`) and `utcOffset` (seconds, UTC = local + offset),
-/// `latitude`/`longitude`/`altitude`, `expTime`, `aperture`, `isoSpeed`.
-fn header_metadata(attrs: &mut LayerAttributes, meta: &lcc_meta::Metadata) {
-    let m = lcc_meta::exr_carries(meta);
+/// A photo's metadata as OpenEXR's standard header attributes (#1806); what goes here is picked by the caller
+/// (`lcc_meta::exr_carries`), every field is written as given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExrMetadata {
+    /// `owner`.
+    pub owner: Option<String>,
+    /// `comments`.
+    pub comments: Option<String>,
+    /// `capDate`: local time, `YYYY:MM:DD hh:mm:ss`.
+    pub capture_date: Option<String>,
+    /// `utcOffset`: seconds, UTC = local time + offset.
+    pub utc_offset: Option<f32>,
+    pub latitude: Option<f32>,
+    pub longitude: Option<f32>,
+    pub altitude: Option<f32>,
+    /// `expTime`, seconds.
+    pub exposure: Option<f32>,
+    /// `aperture`, f-number.
+    pub aperture: Option<f32>,
+    /// `isoSpeed`.
+    pub iso_speed: Option<f32>,
+}
+
+fn header_metadata(attrs: &mut LayerAttributes, m: &ExrMetadata) {
     // OpenEXR string attributes are UTF-8 (the `exr` crate's own constructor takes Latin-1 only)
-    let text = |s: &str| Some(Text::from_slice_unchecked(s.as_bytes()));
-    attrs.owner = m.copyright.as_deref().or(m.artist.as_deref()).and_then(text);
-    attrs.comments = m.caption.as_deref().and_then(text);
-    if let Some(t) = m.capture_time {
-        let date = format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
-        attrs.capture_date = text(&date);
-        attrs.utc_offset = t.offset_minutes.map(|o| -(f32::from(o) * 60.0));
-    }
-    if let Some(g) = m.gps {
-        attrs.latitude = Some(g.latitude as f32);
-        attrs.longitude = Some(g.longitude as f32);
-        attrs.altitude = g.altitude.map(|a| a as f32);
-    }
-    attrs.exposure = m.exposure_time.map(|v| v as f32);
-    attrs.aperture = m.f_number.map(|v| v as f32);
-    attrs.iso_speed = m.iso.map(|v| v as f32);
+    let text = |s: &Option<String>| s.as_deref().map(|s| Text::from_slice_unchecked(s.as_bytes()));
+    let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
+    attrs.owner = text(&m.owner);
+    attrs.comments = text(&m.comments);
+    attrs.capture_date = text(&m.capture_date);
+    attrs.utc_offset = finite(m.utc_offset);
+    attrs.latitude = finite(m.latitude);
+    attrs.longitude = finite(m.longitude);
+    attrs.altitude = finite(m.altitude);
+    attrs.exposure = finite(m.exposure);
+    attrs.aperture = finite(m.aperture);
+    attrs.iso_speed = finite(m.iso_speed);
 }
 
 /// [`encode_exr`] with the photo's metadata in the header ([`header_metadata`]); `None` writes none.
@@ -64,7 +79,7 @@ pub fn encode_exr_with_metadata(
     channels: usize,
     data: &[f32],
     opts: &ExrOptions,
-    meta: Option<&lcc_meta::Metadata>,
+    meta: Option<&ExrMetadata>,
 ) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
@@ -187,16 +202,17 @@ mod tests {
     #[test]
     fn metadata_round_trips_as_standard_attributes() {
         use exr::prelude::*;
-        let meta = lcc_meta::Metadata {
-            copyright: Some("© 2026 Me — 写真".into()),
-            caption: Some("A caption".into()),
-            capture_time: lcc_meta::DateTime::parse_iso("2026-11-28T10:05:09+10:00"),
-            gps: Some(lcc_meta::Gps { latitude: -27.5, longitude: 153.0, altitude: Some(12.0) }),
-            exposure_time: Some(0.004),
-            f_number: Some(2.8),
-            iso: Some(200),
-            keywords: vec!["not in EXR".into()],
-            ..Default::default()
+        let meta = ExrMetadata {
+            owner: Some("© 2026 Me — 写真".into()),
+            comments: Some("A caption".into()),
+            capture_date: Some("2026:11:28 10:05:09".into()),
+            utc_offset: Some(-36000.0),
+            latitude: Some(-27.5),
+            longitude: Some(153.0),
+            altitude: Some(12.0),
+            exposure: Some(0.004),
+            aperture: Some(2.8),
+            iso_speed: Some(200.0),
         };
         let o = ExrOptions { half: true, primaries: ACESCG };
         let read_attrs = |bytes: &[u8]| {
