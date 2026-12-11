@@ -1976,14 +1976,6 @@ impl LccApp {
                         )),
                     }
                 }
-                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
-                "photo.rotateLeft" | "photo.rotateRight" => r
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("skippedClips"))
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n > 0)
-                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
