@@ -1608,6 +1608,28 @@ impl RenderJob {
         self
     }
 
+    /// [`Self::run`] on the processor, from a decode of this job's own: for a picture a model reads whose result
+    /// the photo's settings keep ([`Session::model_input_job`]). The graphics card's demosaic and render differ
+    /// from the processor's by a level here and there, and which of the two makes a picture depends on how busy
+    /// the card is, so each import of a photo found its faces slightly differently (issue #1938).
+    #[cfg(any(feature = "sam", test))]
+    pub(crate) fn run_for_edits(mut self) -> RenderResult {
+        lcc_gpu::on_cpu(|| {
+            // (not the shared decode: another job may be making that one on the graphics card)
+            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } = &self.source {
+                let own = crate::guard::catch("the decode", || {
+                    let fallback = fallback.as_deref().map(|proxy| (proxy, *fallback_fit));
+                    SourceRef::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref())
+                });
+                match own.and_then(|r| r) {
+                    Ok(decoded) => self.source = SourceRef::Loaded(Box::new(decoded)),
+                    Err(e) => return self.failed(e),
+                }
+            }
+            self.run()
+        })
+    }
+
     /// Render. A panic inside (a decoder or pipeline bug) is this job's failure: the view waiting
     /// for it is told, instead of waiting forever on a worker that died (the pool doesn't replace
     /// it, so a few such panics used to stop every render).
@@ -2834,6 +2856,16 @@ impl crate::Session {
         job.kept = None;
         job.placement = None;
         job.key = settings.hash64() ^ ((max_w as u64) << 40) ^ ((max_h as u64) << 20) ^ (apply_crop as u64) ^ (job.level as u64) << 60;
+        Some(job)
+    }
+
+    /// The picture a model reads whose result the photo's settings keep (Smooth Skin, Retouch): a
+    /// [`Self::preview_job`] from the file, never from a picture in memory. Run it with
+    /// [`RenderJob::run_for_edits`].
+    pub(crate) fn model_input_job(&mut self, id: PhotoId, edge: usize, settings: &DevelopSettings) -> Option<RenderJob> {
+        let photo = self.rendered_photo_of(id)?;
+        let mut job = self.preview_job(id, edge, edge, false, settings)?;
+        job.source = self.media.source_ref_uncached(&photo, job.level);
         Some(job)
     }
 
