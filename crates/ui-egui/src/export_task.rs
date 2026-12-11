@@ -195,6 +195,16 @@ fn start_now(
     Ok(json!({"background": true, "total": total}))
 }
 
+/// What a finished sheet reports to the finished-export notice: the command's own reply (one place
+/// names its keys, warnings included), marked so the notice knows it is a sheet.
+fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Value {
+    let mut reply = doc.reply(path);
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("contactSheet".into(), json!(true));
+    }
+    reply
+}
+
 pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
@@ -226,7 +236,7 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
                     Some(write) => write(&path, &doc.bytes)?,
                     None => lcc_engine::export::write_file(&path, &doc.bytes)?,
                 }
-                Ok(vec![json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "contactSheet": true})])
+                Ok(vec![sheet_reply(&doc, &path)])
             });
 
         let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
@@ -481,6 +491,111 @@ mod contact_sheet_tests {
         let media = text.split("/MediaBox [").nth(1).unwrap_or_default();
         assert!(media.starts_with("0 0 792 612"), "{}", media.get(..40).unwrap_or(media));
         assert_eq!(result["files"][0]["photos"], 1);
+        // the reply is the command's own (`ContactSheetPdf::reply`) with the sheet marker, and says there were no warnings
+        let sheet = &result["files"][0];
+        assert_eq!(sheet["warnings"], json!([]), "the sheet's warnings are reported: {result}");
+        let mut keys: Vec<&str> = sheet.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["bytes", "contactSheet", "pages", "path", "photos", "warnings"]);
+        assert_eq!((sheet["path"].as_str(), sheet["bytes"].as_u64()), (Some("Contact Sheet.pdf"), Some(b.len() as u64)));
+    }
+
+    /// A sheet that finished with warnings says so in the notice: how many, and the first.
+    #[test]
+    fn a_contact_sheet_with_warnings_says_so_when_it_finishes() {
+        let sheet = |warnings: &[&str]| {
+            let doc = lcc_engine::creations::ContactSheetPdf {
+                bytes: b"%PDF-".to_vec(),
+                pages: 1,
+                photos: 3,
+                warnings: warnings.iter().map(|w| w.to_string()).collect(),
+            };
+            let reply = sheet_reply(&doc, "Sheet.pdf");
+            assert_eq!(reply["warnings"], json!(warnings), "the reply carries the warnings");
+            let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+            let (tx, rx) = channel();
+            tx.send(Ok((vec![reply], None, false))).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let guard = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
+            app.export = Some(ExportTask::new(3, Arc::new(Mutex::new((0, String::new()))), cancel, rx, guard));
+            poll(&mut app, &egui::Context::default());
+            assert!(app.export.is_none());
+            app.ui.toast().map(|t| t.text.clone()).unwrap_or_default()
+        };
+        let none = sheet(&[]);
+        assert!(none.starts_with("Exported contact sheet: 3 photos, 1 pages") && !none.contains("warning"), "{none}");
+        let one = sheet(&["photo 7: not prepared"]);
+        assert!(one.ends_with(" · 1 warning: photo 7: not prepared"), "{one}");
+        let two = sheet(&["photo 7: not prepared", "photo 9: not prepared"]);
+        assert!(two.ends_with(" · 2 warnings: photo 7: not prepared"), "{two}");
+    }
+
+    /// `app.contactSheet` completes the name it is given to a `.pdf`, whichever way the name arrives:
+    /// the save dialog's answer (the real route: `pick::poll` runs the command again with the answer
+    /// in `path`) or a path in the call. The file written is the completed name. The headless
+    /// `export.contactSheet` still refuses a name that is not a `.pdf`.
+    #[test]
+    fn app_contact_sheet_completes_a_bare_name_by_either_route() {
+        let one_photo = |services: crate::Services| {
+            let demo = lcc_engine::Session::with_demo();
+            let id = demo.active().unwrap();
+            let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+            photo.width = 96;
+            photo.height = 64;
+            let mut session = lcc_engine::Session::new();
+            session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+            LccApp::new(session, services)
+        };
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let finish = |app: &mut LccApp| {
+            let ctx = egui::Context::default();
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while app.export.is_some() {
+                poll(app, &ctx);
+                assert!(Instant::now() < deadline, "export did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let log = written.clone();
+        let writer: Arc<dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync> = Arc::new(move |path, _| {
+            log.lock().unwrap().push(path.to_string());
+            Ok(())
+        });
+
+        // route 1: a save dialog that answers with a bare name (no .pdf), then pick::poll re-runs the command
+        let answers = ["Sheet", "Sheet.PDF", "v1.2"];
+        for answer in answers {
+            let picker: crate::pick::Picker = Box::new(move |_| {
+                let (tx, rx) = channel();
+                tx.send(Ok(vec![answer.to_string()])).unwrap();
+                Ok(rx)
+            });
+            let mut app = one_photo(crate::Services { picker: Some(picker), write_shared: Some(writer.clone()), ..Default::default() });
+            assert_eq!(app.run("app.contactSheet", json!({})).unwrap(), Value::Null, "the dialog is open");
+            assert!(app.export.is_none() && app.pending_picks.len() == 1);
+            crate::pick::poll(&mut app, &egui::Context::default());
+            assert!(app.export.is_some(), "the answer started the export: {:?}", app.ui.toasts);
+            finish(&mut app);
+        }
+        // route 2: no dialog (a script, or a build without one), the name in the call
+        for path in ["Script", "Script.pdf"] {
+            let mut app = one_photo(crate::Services { write_shared: Some(writer.clone()), ..Default::default() });
+            app.run("app.contactSheet", json!({"path": path})).unwrap();
+            finish(&mut app);
+        }
+        // a blank name is not completed to a hidden `.pdf`: it is refused as missing
+        let mut app = one_photo(crate::Services { write_shared: Some(writer.clone()), ..Default::default() });
+        for blank in ["", "  "] {
+            let e = app.run("app.contactSheet", json!({"path": blank})).unwrap_err();
+            assert!(e.contains("missing path"), "{blank:?}: {e}");
+        }
+        assert!(app.export.is_none());
+        assert_eq!(*written.lock().unwrap(), ["Sheet.pdf", "Sheet.PDF", "v1.2.pdf", "Script.pdf", "Script.pdf"]);
+
+        // the headless command keeps its rule
+        let e = app.session.execute("export.contactSheet", &json!({"path": "Sheet"})).unwrap_err().to_string();
+        assert!(e.contains("give a path ending in .pdf"), "{e}");
     }
 
     #[test]
