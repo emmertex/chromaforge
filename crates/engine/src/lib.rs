@@ -2223,9 +2223,8 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        // (a clip never takes an orientation, its frames are shown as they were shot: nothing of it turns with a paste or
-        // sync that carries one, as Rotate refuses it)
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation)).filter(|_| !self.is_clip(id));
+        // (a clip turns too: its frames are framed through the turn, `lcc_pipeline::grade::video_framing`)
+        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b).ok());
             let new_frame = self.attach_frame(id, &settings).ok();
@@ -2244,7 +2243,8 @@ impl Session {
         if let (Some(b), Some(t)) = (&before, turn) {
             lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
         }
-        // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
+        // a clip takes only the global grading controls and its framing (turns, crop, Optics, Transform): presets,
+        // paste and sync drop the rest
         let settings = Arc::new(if self.is_clip(id) { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
         // the later groups are kept and replayed on top (see `history_groups::rewrite`).
@@ -3311,6 +3311,8 @@ mod tests_import_local;
 mod tests_import_move;
 #[cfg(test)]
 mod tests_import_tab;
+#[cfg(test)]
+mod tests_import_trash_copy;
 #[cfg(test)]
 mod tests_keyword_export;
 #[cfg(test)]

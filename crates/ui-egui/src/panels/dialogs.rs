@@ -3867,9 +3867,15 @@ pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> R
             crate::pick::Picked::Unavailable => Err("no folder dialog here: pass `dir`".into()),
         };
     };
+    let module_column = app.ui.module == crate::module::ModuleId::Export && !crate::modern::on(app);
     match app.ui.dialog.as_mut() {
         Some(Dialog::Export { dir, .. }) => {
             *dir = d.to_string();
+            Ok(json!({"dir": d}))
+        }
+        // the Export module's settings column (no dialog: the module keeps its own form)
+        _ if module_column => {
+            app.ui.export_module_folder = Some(d.to_string());
             Ok(json!({"dir": d}))
         }
         // the dialog was closed while the chooser was up: nothing to fill

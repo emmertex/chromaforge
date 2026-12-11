@@ -254,20 +254,16 @@ fn develop_clip() -> (lcc_testkit::TempDir, crate::headless::Headless) {
 }
 
 #[test]
-fn rotating_a_clip_with_a_photo_says_the_clip_was_not_rotated() {
+fn rotating_a_clip_with_a_photo_turns_both() {
     let (_dir, mut h) = develop_clip();
     h.app.run("library.select", json!({"ids": [1, 2], "active": 2})).unwrap();
-    let r = h.app.run("photo.rotateRight", json!({})).expect("the photo turns");
-    assert_eq!((r["changed"].as_u64(), r["skippedClips"].as_u64()), (Some(1), Some(1)));
-    assert!(
-        h.app.ui.toasts.iter().any(|t| t.text.contains("Video clips were not rotated")),
-        "the toast names the clip left out: {:?}",
-        h.app.ui.toasts
-    );
-    h.app.ui.toasts.clear();
-    h.app.run("library.select", json!({"ids": [2], "active": 2})).unwrap();
-    h.app.run("photo.rotateRight", json!({})).unwrap();
+    let r = h.app.run("photo.rotateRight", json!({})).expect("both turn");
+    assert_eq!(r["changed"].as_u64(), Some(2));
     assert!(h.app.ui.toasts.is_empty(), "{:?}", h.app.ui.toasts);
+    h.app.run("library.select", json!({"ids": [1], "active": 1})).unwrap();
+    h.app.run("photo.rotateRight", json!({})).expect("a clip alone turns");
+    let d = h.app.session.develop_of(lcc_catalog::PhotoId(1)).unwrap();
+    assert_eq!(d.orientation, lcc_geom::Orientation::Rotate180);
 }
 
 #[test]
