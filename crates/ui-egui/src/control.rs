@@ -828,7 +828,7 @@ pub fn default_export_dir() -> String {
 /// [`lcc_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    use lcc_engine::export::{BatchStop, Destination, ExportOptions, export_batch_outcome};
+    use lcc_engine::export::{BatchStop, Destination, ExportOptions};
     let asked = p;
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
@@ -918,18 +918,31 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             None => app.session.after_export(&opts)?,
         };
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let outcome =
-            export_batch_outcome(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
-        // The batch stops at the first failed photo. Having written nothing, it is an error; otherwise the files
-        // written before it are still reported, marked and handed on, the result saying it stopped (FX-187).
-        if let Some(BatchStop::Failed(e)) = &outcome.stopped {
-            if !outcome.wrote_any() {
-                return Err(e.clone());
-            }
-            // (the menus show an export's error; a result that names one would show nothing)
-            if let Some(ctx) = app.tasks.repaint.clone() {
-                app.toast_error(&ctx, e.clone());
-            }
+        // A batch goes on past a photo that fails and lists it in `files` with its error, as the MCP export does
+        // (#1800); a single photo that fails is an error. The files written are reported, marked and handed on.
+        let items = lcc_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+        let stop_on_error = ids.len() == 1;
+        let outcome = lcc_engine::export::run_batch_outcome(
+            items,
+            &opts,
+            &to,
+            &mut |path, bytes| w(path, bytes),
+            &|path| std::path::Path::new(path).exists(),
+            stop_on_error,
+            &mut |_, _| true,
+        );
+        if let Some(BatchStop::Failed(e)) = &outcome.stopped
+            && !outcome.wrote_any()
+        {
+            return Err(e.clone());
+        }
+        // (the menus show an export's error; a result that names one would show nothing)
+        let failed: Vec<&str> = outcome.files.iter().filter_map(|f| f.get("error").and_then(Value::as_str)).collect();
+        if let Some(first) = failed.first()
+            && let Some(ctx) = app.tasks.repaint.clone()
+        {
+            let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
+            app.toast_error(&ctx, e);
         }
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);
         let files = outcome.files;
