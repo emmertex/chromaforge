@@ -4,7 +4,7 @@
 //! [`Rgb32f`], a non-raw [`SourceInfo`]): no raw stages, white balance as relative multipliers
 //! around the as-shot look. Only global controls apply to the grade ([`video_settings`]); masks,
 //! spots and noise reduction are dropped. Each frame is framed before the grade
-//! ([`video_framing`]): the crop and flips, the lens corrections (manual distortion, vignetting,
+//! ([`video_framing`]): the quarter turns (Rotate Left / Right), the crop and flips, the lens corrections (manual distortion, vignetting,
 //! chromatic aberration, a lens profile) and the perspective (Upright, the Transform sliders),
 //! all resolution-independent, so one setting fits every frame.
 //!
@@ -106,7 +106,7 @@ video_fields! {
     optics: Framing ["optics"],
     geometry: Framing ["geometry"],
     crop: Framing ["crop"],
-    orientation: Dropped [],
+    orientation: Framing [],
     masks: Dropped [],
     spots: Dropped [],
     red_eye: Dropped ["redEye"],
@@ -136,15 +136,15 @@ pub fn video_takes_panel(id: &str) -> bool {
 /// (relative), Light (exposure, contrast, highlights, shadows, whites, blacks), tone curve, colour
 /// (vibrance, saturation, HSL), colour mixer and B&W mix, colour grading, profile and treatment.
 /// Section on/off toggles are kept. Dropped: effects (texture, clarity, dehaze), vignette, grain,
-/// detail (sharpening, noise reduction), orientation, masks, spots, red eye, lens blur, enhance,
+/// detail (sharpening, noise reduction), masks, spots, red eye, lens blur, enhance,
 /// point colour, calibration, HDR, and the beyond-Lightroom sections (Tone Equalizer, Levels,
 /// Primaries, HSL curves, Glow, Smooth Skin, Retouch, film dust, plug-in filters, edge fill);
-/// the crop, optics and geometry are framing ([`video_framing`]), not grade.
+/// the orientation, crop, optics and geometry are framing ([`video_framing`]), not grade.
 pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
     video_subset(s, VideoUse::in_grade)
 }
 
-/// What a clip keeps of `s`: [`video_settings`] plus its framing ([`video_framing`]: crop, flips,
+/// What a clip keeps of `s`: [`video_settings`] plus its framing ([`video_framing`]: quarter turns, crop, flips,
 /// lens corrections, Upright and Transform).
 /// Posters, thumbnails and the stored settings use it; frames are graded by `video_settings`
 /// and framed by `video_framing` separately.
@@ -152,20 +152,24 @@ pub fn video_develop(s: &DevelopSettings) -> DevelopSettings {
     video_subset(s, |u| u.in_grade() || u.in_framing())
 }
 
-/// The part of `s` that frames a video clip: the crop (with its straighten angle and aspect), the
-/// flips, the lens corrections (Optics) and the perspective (Upright's stored transform, the
-/// Transform sliders), with the section switches. Orientation stays photo-only. Upright's
+/// The part of `s` that frames a video clip: the quarter turns (Rotate Left / Right), the crop (with
+/// its straighten angle and aspect), the flips, the lens corrections (Optics) and the perspective
+/// (Upright's stored transform, the Transform sliders), with the section switches. Upright's
 /// correction is analysed once (on the poster frame) and stored, so every frame takes the same one.
 pub fn video_framing(s: &DevelopSettings) -> DevelopSettings {
     video_subset(s, VideoUse::in_framing)
 }
 
-/// Whether [`video_framing`] changes the frame at all (a full-frame, unflipped crop with no lens
-/// correction and no perspective does not).
+/// Whether [`video_framing`] changes the frame at all (an unturned, full-frame, unflipped crop with
+/// no lens correction and no perspective does not).
 pub fn video_is_framed(s: &DevelopSettings) -> bool {
     let d = DevelopSettings::default();
     let f = video_framing(s);
-    f.crop.geometry != d.crop.geometry || f.crop.flip_h || f.crop.flip_v || crate::geometry::Frame::new(64, 64, &f, false).warp.is_some()
+    f.orientation != d.orientation
+        || f.crop.geometry != d.crop.geometry
+        || f.crop.flip_h
+        || f.crop.flip_v
+        || crate::geometry::Frame::new(64, 64, &f, false).warp.is_some()
 }
 
 /// Draw a decoded `frame` into a `w × h` output under the clip's [`video_framing`].
@@ -461,7 +465,7 @@ mod tests {
     fn every_field_goes_where_the_contract_says() {
         const GRADED: &[&str] =
             &["version", "process", "profile", "treatment", "wb", "light", "curve", "color", "mixer", "bw_mix", "grading", "disabled_sections"];
-        const FRAMING: &[&str] = &["crop", "optics", "geometry", "disabled_sections"];
+        const FRAMING: &[&str] = &["orientation", "crop", "optics", "geometry", "disabled_sections"];
         let none = DevelopSettings::default();
         for f in VIDEO_FIELDS {
             let s = with_field(f.field);
@@ -476,6 +480,27 @@ mod tests {
         let s = DevelopSettings { treatment: lcc_develop::Treatment::Bw, ..allowed() };
         let v = video_settings(&s);
         assert_eq!((v.treatment, v.wb, v.curve.clone(), v.color, v.grading), (s.treatment, s.wb, s.curve.clone(), s.color, s.grading));
+    }
+
+    /// Rotate Left / Right turns a clip's frames (issue #2107): a quarter turn frames the clip, swaps the
+    /// output's sides, and puts the source's top-left corner where the turn takes it.
+    #[test]
+    fn a_quarter_turn_turns_the_frame() {
+        use lcc_geom::Orientation;
+        // a 4 × 2 frame, dark everywhere but its top-left pixel
+        let mut img = Rgb32f::filled(4, 2, [0.0, 0.0, 0.0]);
+        img.data[0] = [1.0, 1.0, 1.0];
+        let s = DevelopSettings { orientation: Orientation::Rotate90, ..DevelopSettings::default() };
+        assert!(video_is_framed(&s), "a turn frames the clip");
+        assert!(!video_is_framed(&DevelopSettings::default()));
+        let (w, h) = crate::native_output_size(img.width, img.height, &video_framing(&s), None);
+        assert_eq!((w.round() as usize, h.round() as usize), (2, 4), "the sides swap");
+        let out = frame_video(&img, &video_framing(&s), 2, 4);
+        assert_eq!((out.width, out.height), (2, 4));
+        // a clockwise quarter turn takes the top-left corner to the top-right
+        let at = |x: usize, y: usize| out.data[y * out.width + x][0];
+        assert!(at(1, 0) > 0.5, "the bright corner is top-right: {:?}", out.data);
+        assert!(at(0, 0) < 0.5 && at(0, 3) < 0.5 && at(1, 3) < 0.5, "{:?}", out.data);
     }
 
     /// The Edit panel greys exactly what the grade drops: every develop control, set alone, reaches a

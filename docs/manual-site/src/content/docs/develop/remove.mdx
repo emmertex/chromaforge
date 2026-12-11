@@ -13,7 +13,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Open** the Remove tool (`H`) from the tool strip.
 - **Modes**: **Remove** (the app picks the source), **Heal**, **Clone**, **Content-Aware** (rebuilt by an AI model on your computer), and **Generative**. `⌥⇧Q` cycles the selected spot's mode.
-- **Content-Aware models**: **MI-GAN** (small and fast, about 29 MB) downloads by itself the first time you use Content-Aware; until it arrives the spot gets a smooth fill. **LaMa** (about 208 MB) does better on grass, soft backgrounds and large areas, and takes longer, mostly while it loads for your first fix: download it and pick it under **Settings ▸ AI Models**.
+- **Content-Aware models**: **MI-GAN** (small and fast, about 29 MB) downloads by itself the first time you use Content-Aware; until it arrives the spot gets a smooth fill. **LaMa** (about 208 MB) does better on grass, soft backgrounds and large areas, and takes longer, mostly while it loads for your first fix: download it and pick it under **Settings ▸ AI Models**. Either way the fill takes the fine texture of what surrounds it, such as the pores of skin, so a removed blemish does not show as a smooth patch; strong patterns around the spot, such as edges and stripes, are not copied in.
 - **Switching models**: with the Content-Aware tool or a Content-Aware spot selected, pick **MI-GAN** or **LaMa** under **Model** in the Remove panel. It is the same setting as in **Settings ▸ AI Models**.
 - **Click or paint** on the blemish. The target circle and its **source** circle appear; drag either to move it. **Refresh source** picks another.
 - **Size**, **Feather**, **Opacity** sliders; `[` and `]` change the size.
