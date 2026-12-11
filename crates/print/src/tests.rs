@@ -281,6 +281,49 @@ fn crop_marks_stay_on_the_page_with_large_bleed() {
     assert!(mw >= w + 2.0 * (40.0 + crate::output::MARK_LENGTH), "{mw} vs {w}");
 }
 
+/// The content stream of page 1 and how many lines it strokes (crop marks are stroked; the
+/// guides, photos and text are not).
+fn page_content(pdf: &lopdf::Document) -> (Vec<u8>, usize) {
+    let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+    let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+    let strokes = ops.iter().filter(|o| matches!(o.operator.as_str(), "S" | "s")).count();
+    (bytes, strokes)
+}
+
+/// A package has Cut Guides, not page crop marks: a `crop_marks` flag left on it (saved before
+/// Cut Guides, or set on a Single Image and kept when the layout changed) neither draws marks nor
+/// enlarges the PDF page.
+#[test]
+fn a_package_ignores_page_crop_marks() {
+    let media_width = |s: &PrintSettings| {
+        let (pdf, _, _) = pdf_of(s, &ids(1));
+        let first = pdf.get_object(*pdf.get_pages().get(&1).unwrap()).unwrap().as_dict().unwrap();
+        let media = first.get(b"MediaBox").unwrap().as_array().unwrap();
+        let mw = media[2].as_float().map(f64::from).unwrap_or_else(|_| media[2].as_i64().unwrap() as f64);
+        (mw, first.has(b"TrimBox"))
+    };
+    for name in ["(2) 5×7", "(1) 4×6, (6) 2×3", "Custom Centered"] {
+        let mut s = template(name);
+        s.options.crop_marks = false;
+        let (without, _, _) = pdf_of(&s, &ids(1));
+        let (plain, plain_strokes) = page_content(&without);
+        s.options.crop_marks = true;
+        assert_eq!(media_width(&s).0, 612.0, "{name}: no marks, no extra margin");
+        // and no mark strokes: the page's content is the same with the flag as without it
+        let (with, _, _) = pdf_of(&s, &ids(1));
+        let (marked, marked_strokes) = page_content(&with);
+        assert_eq!(marked_strokes, plain_strokes, "{name}: no mark strokes");
+        assert!(marked == plain, "{name}: the flag changed what the package page draws");
+    }
+    let mut single = template("2×2 Cells");
+    let (plain, plain_strokes) = page_content(&pdf_of(&single, &ids(1)).0);
+    single.options.crop_marks = true;
+    assert!(media_width(&single).0 > 612.0 + 40.0, "a Single Image still gets its marks");
+    let (marked, marked_strokes) = page_content(&pdf_of(&single, &ids(1)).0);
+    assert_eq!(marked_strokes, plain_strokes + 8, "two strokes at each of the four corners");
+    assert!(marked != plain);
+}
+
 #[test]
 fn rgb16_rotation_matches_rgba8() {
     let d = lcc_layout::render::Rgb16 { width: 3, height: 2, data: (0..18).collect() };

@@ -146,7 +146,9 @@ pub struct PageOptions {
     pub page_numbers: bool,
     /// The job's settings (paper, resolution, profile) at the bottom left.
     pub page_info: bool,
-    /// Crop (trim) marks around the page (PDF output).
+    /// Crop (trim) marks around the page (PDF output). Only Single Image / Contact Sheet pages
+    /// have them: a package's Cut Guides ([`CutGuides`]) take their place, so a package ignores
+    /// this flag (see [`PrintSettings::page_crop_marks`]).
     pub crop_marks: bool,
     /// Where to cut the photos of a Picture Package or Custom Package apart (ignored by Single
     /// Image / Contact Sheet, whose page has Crop Marks instead).
@@ -407,6 +409,14 @@ impl PrintSettings {
             return Err(PrintError::Invalid("identity plate size must be 2–400 pt".into()));
         }
         Ok(())
+    }
+
+    /// Whether the page gets crop (trim) marks: `options.crop_marks` on a Single Image / Contact
+    /// Sheet. A Picture Package or Custom Package has Cut Guides instead (the Page panel offers
+    /// no Crop Marks for it), so a `crop_marks` left over from another layout or saved before
+    /// Cut Guides is not drawn and does not enlarge the PDF page.
+    pub fn page_crop_marks(&self) -> bool {
+        self.options.crop_marks && matches!(self.layout, LayoutStyle::SingleImage { .. })
     }
 
     /// Page Setup: `paper` turned to `landscape` or portrait, margins kept.
@@ -757,6 +767,18 @@ mod tests {
         assert!(PrintSettings::default().build(&ids(MAX_PHOTOS + 1)).is_err());
     }
 
+    /// Page crop marks belong to Single Image / Contact Sheet; a package has Cut Guides instead.
+    #[test]
+    fn page_crop_marks_are_for_single_image_pages_only() {
+        let mut s = PrintSettings::default();
+        assert!(!s.page_crop_marks());
+        s.options.crop_marks = true;
+        assert!(s.page_crop_marks());
+        s.layout = LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(100.0, 100.0)], gap: 0.0 });
+        assert!(!s.page_crop_marks(), "a stale flag on a picture package");
+        s.layout = LayoutStyle::CustomPackage { pages: vec![PageLayout::default()] };
+        assert!(!s.page_crop_marks(), "a stale flag on a custom package");
+    }
     fn graphics(p: &PageLayout) -> Vec<Rect> {
         p.cells.iter().filter(|c| matches!(c.kind, CellKind::Graphic(_))).map(|c| c.rect).collect()
     }

@@ -1601,7 +1601,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
         let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
         register(&ctx, "print:pageNumbers", r.rect);
         ui.checkbox(&mut o.page_info, crate::i18n::tr("Page Info"));
-        if matches!(s.layout, LayoutStyle::SingleImage { .. }) {
+        if page_has_crop_marks(&s.layout) {
             let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
             register(&ctx, "print:cropMarks", r.rect);
         } else {
@@ -2040,15 +2040,8 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         }
         let _ = i;
     }
-    if app.print.settings.options.crop_marks {
-        let m = 12.0;
-        let col = Color32::from_gray(200);
-        for (x, dx) in [(sheet.left(), -1.0), (sheet.right(), 1.0)] {
-            for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
-                p.line_segment([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)], Stroke::new(1.0, col.gamma_multiply(0.8)));
-                p.line_segment([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))], Stroke::new(1.0, col.gamma_multiply(0.8)));
-            }
-        }
+    for seg in crop_mark_segments(&app.print.settings, sheet) {
+        p.line_segment(seg, Stroke::new(1.0, Color32::from_gray(200).gamma_multiply(0.8)));
     }
     // the snap grid, while cells can be dragged onto it
     if app.print.show && app.print.snap == Snap::Grid && matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
@@ -2169,6 +2162,29 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
         p.rect_stroke(vis, 0.0, Stroke::new(st.width.max(0.5), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])), StrokeKind::Inside);
     }
     let _ = Fit::Fit;
+}
+
+/// Whether the page has crop (trim) marks at all, so whether the Page panel offers the Crop Marks
+/// box: Single Image / Contact Sheet only; a package has Cut Guides. The same answer as
+/// [`PrintSettings::page_crop_marks`] (which also asks whether the box is ticked).
+fn page_has_crop_marks(layout: &LayoutStyle) -> bool {
+    matches!(layout, LayoutStyle::SingleImage { .. })
+}
+
+/// The preview's crop mark segments around `sheet`: the marks the PDF draws, none when it draws none.
+fn crop_mark_segments(settings: &PrintSettings, sheet: Rect) -> Vec<[Pos2; 2]> {
+    let mut out = Vec::new();
+    if !settings.page_crop_marks() {
+        return out;
+    }
+    let m = 12.0;
+    for (x, dx) in [(sheet.left(), -1.0), (sheet.right(), 1.0)] {
+        for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
+            out.push([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)]);
+            out.push([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))]);
+        }
+    }
+    out
 }
 
 fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_layout::Size, unit: Unit) {
@@ -2440,6 +2456,46 @@ mod tests {
         let mut damaged = open();
         damaged.run("printui.state", json!({})).unwrap();
         assert_eq!((damaged.print.snap, damaged.print.grid_size), (Snap::Cells, 18.0));
+    }
+
+    /// The preview draws the page's crop marks exactly when the PDF does: on Single Image /
+    /// Contact Sheet with Crop Marks on, never on a package (whatever `cropMarks` it was saved
+    /// with), and the Page panel offers the box on the same layouts.
+    #[test]
+    fn preview_crop_marks_follow_what_the_pdf_draws() {
+        let sheet = Rect::from_min_max(pos2(100.0, 50.0), pos2(400.0, 450.0));
+        let mut offered = Vec::new();
+        for (name, mut s) in builtin_templates() {
+            for crop in [false, true] {
+                s.options.crop_marks = crop;
+                let drawn = !crop_mark_segments(&s, sheet).is_empty();
+                assert_eq!(drawn, s.page_crop_marks(), "{name} with Crop Marks {crop}");
+                // the box is offered where the setting means something
+                assert_eq!(
+                    page_has_crop_marks(&s.layout),
+                    {
+                        let mut on = s.clone();
+                        on.options.crop_marks = true;
+                        on.page_crop_marks()
+                    },
+                    "{name}"
+                );
+            }
+            offered.push(page_has_crop_marks(&s.layout));
+        }
+        assert!(offered.contains(&true) && offered.contains(&false), "single and package layouts both covered");
+        let mut single = PrintSettings::default();
+        single.options.crop_marks = true;
+        let segs = crop_mark_segments(&single, sheet);
+        assert_eq!(segs.len(), 8, "two marks at each corner");
+        assert!(segs.iter().all(|[a, b]| !sheet.contains(*a) || !sheet.contains(*b)) && segs.iter().all(|[a, _]| a.x.is_finite()));
+        // a package saved with Crop Marks on draws none
+        let mut package = builtin_templates().into_iter().map(|(_, s)| s).find(|s| matches!(s.layout, LayoutStyle::PicturePackage(_))).unwrap();
+        package.options.crop_marks = true;
+        assert!(crop_mark_segments(&package, sheet).is_empty());
+        let mut custom = package.clone();
+        custom.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() }] };
+        assert!(crop_mark_segments(&custom, sheet).is_empty());
     }
 
     #[test]
