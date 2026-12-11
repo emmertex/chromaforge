@@ -356,9 +356,10 @@ fn hdr_merge_refuses_stale_result_before_writing() {
 
     std::fs::remove_file(&path).unwrap();
     let undo_before = s.undo.len();
-    let missing = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true}));
-    assert!(missing.as_ref().unwrap_err().to_string().contains("missing or changed"));
-    assert!(!std::path::Path::new(&path).exists());
+    // a result whose file was removed is written again where it was (issue #1712), for the same photo with its edits
+    let missing = s.execute("merge.hdr", &json!({"ids": ids, "autoSettings": true})).expect("a removed result is restored");
+    assert_eq!((missing["id"].as_u64(), missing["path"].as_str(), missing["reused"].as_bool()), (Some(id.0), Some(path.as_str()), Some(true)));
+    assert!(std::path::Path::new(&path).exists());
     assert!(!dir.join("IMG_0-HDR-2.dng").exists());
     assert_eq!(s.undo.len(), undo_before);
     assert_eq!(s.develop_of(id).unwrap().as_ref(), &edited, "repair changed edits");
@@ -675,6 +676,29 @@ fn hdr_merge_writes_aligned_layers() {
     assert!(!dir.join("IMG_0-HDR-Layers-2.psd").exists());
     assert!(s.execute("merge.panorama", &json!({"ids": ids, "layers": true})).is_err());
     assert!(s.execute("merge.hdr", &json!({"ids": ids, "layers": true, "layersFormat": "tiff"})).is_err());
+    // issue #1712: repeating the same merge reuses the DNG and the layered document (import would refuse a copy as a
+    // duplicate), writing no second file of either
+    let opts = json!({"ids": ids, "autoSettings": false, "stack": true, "layers": true, "includeMerged": true, "bitDepth": 8});
+    let dpath = r["path"].as_str().unwrap().to_string();
+    let again = s.execute("merge.hdr", &opts).expect("a repeated merge succeeds");
+    assert_eq!(again["reused"], json!(true));
+    assert_eq!((again["id"].as_u64(), again["layers"]["id"].as_u64()), (Some(dng.0), Some(lid.0)));
+    assert_eq!(again["layers"]["path"].as_str(), Some(lpath.as_str()));
+    assert!(!dir.join("IMG_0-HDR-Layers-2.psd").exists() && !dir.join("IMG_0-HDR-2.dng").exists());
+    // both result files removed outside the app: the merge writes them again where they were, for the same photos
+    std::fs::remove_file(&dpath).unwrap();
+    std::fs::remove_file(&lpath).unwrap();
+    let restored = s.execute("merge.hdr", &opts).expect("a merge whose results were removed restores them");
+    assert_eq!((restored["id"].as_u64(), restored["layers"]["id"].as_u64()), (Some(dng.0), Some(lid.0)));
+    assert_eq!((restored["path"].as_str(), restored["layers"]["path"].as_str()), (Some(dpath.as_str()), Some(lpath.as_str())));
+    assert!(std::path::Path::new(&dpath).exists() && std::path::Path::new(&lpath).exists());
+    let psd = std::fs::read(&lpath).unwrap();
+    assert!(lcc_psd::PsdFile::from_bytes(&psd).is_ok());
+    // a layered file that exists but changed is never replaced: the merge says to relink or remove it
+    std::fs::write(&lpath, b"not the layered document").unwrap();
+    let err = s.execute("merge.hdr", &opts).unwrap_err().to_string();
+    assert!(err.contains("layered result") && err.contains("relink or remove"), "{err}");
+    assert_eq!(std::fs::read(&lpath).unwrap(), b"not the layered document");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

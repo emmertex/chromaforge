@@ -185,7 +185,7 @@ fn window_sizes_and_the_tab_row_fit_the_screen_and_ignore_nonsense() {
         for id in shown_tabs() {
             assert_eq!(window_tab(id), id);
         }
-        for section in ["general", "library", "import", "editing", "ai", "display", "sync", "shortcuts", "controls", "slideshow"] {
+        for section in ["general", "library", "import", "editing", "ai", "display", "sync", "shortcuts", "controls"] {
             assert!(shown_tabs().contains(&window_tab(section)), "{section}");
         }
         assert_eq!(window_tab("nonsense"), "general");

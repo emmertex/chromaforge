@@ -447,9 +447,6 @@ struct PrefsFile {
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     export_presets: Vec<crate::export::ExportPreset>,
-    print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// Print Template Browser folders, empty ones included.
-    print_template_folders: Vec<String>,
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
@@ -497,12 +494,21 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    slideshow: crate::slideshow::PlaybackSettings,
-    slide_layout: crate::slide::SlideSettings,
-    /// Slideshow overlays.
-    slide_overlays: crate::slide_overlay::OverlaySettings,
-    /// Slideshow intro and ending screens.
-    slide_titles: crate::slide_title::TitleSettings,
+    /// The retired slideshow settings (playback, layout, overlays, titles), kept as read for the
+    /// Slideshow module to bring over once ([`crate::slideshow_legacy`]); never made anew.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slideshow: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_layout: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_overlays: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slide_titles: Option<serde_json::Value>,
+    /// The retired print dialog's templates and folders, kept as read (`Session::legacy_print`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    print_templates: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    print_template_folders: Option<serde_json::Value>,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
     /// Folder polling (issue #123).
@@ -946,9 +952,6 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
-        self.print_templates = prefs.print_templates;
-        self.print_template_folders = prefs.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
@@ -1027,10 +1030,16 @@ impl Session {
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        self.slideshow = prefs.slideshow.sanitized();
-        self.slide_layout = prefs.slide_layout.sanitized();
-        self.slide_overlays = prefs.slide_overlays.sanitized();
-        self.slide_titles = prefs.slide_titles.sanitized();
+        {
+            use crate::slideshow_legacy::section;
+            let l = &mut self.legacy_slideshow;
+            l.playback = section(prefs.slideshow.clone());
+            l.layout = section(prefs.slide_layout.clone());
+            l.overlays = section(prefs.slide_overlays.clone());
+            l.titles = section(prefs.slide_titles.clone());
+        }
+        self.legacy_print =
+            [crate::slideshow_legacy::list(prefs.print_templates.clone()), crate::slideshow_legacy::list(prefs.print_template_folders.clone())];
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -1631,8 +1640,6 @@ impl Session {
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),
@@ -1658,10 +1665,12 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow: self.slideshow.clone(),
-            slide_layout: self.slide_layout.clone(),
-            slide_overlays: self.slide_overlays.clone(),
-            slide_titles: self.slide_titles.clone(),
+            slideshow: self.legacy_slideshow.playback.clone(),
+            slide_layout: self.legacy_slideshow.layout.clone(),
+            slide_overlays: self.legacy_slideshow.overlays.clone(),
+            slide_titles: self.legacy_slideshow.titles.clone(),
+            print_templates: self.legacy_print[0].clone(),
+            print_template_folders: self.legacy_print[1].clone(),
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),

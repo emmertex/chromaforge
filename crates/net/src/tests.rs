@@ -695,3 +695,192 @@ fn a_full_disk_deletes_the_part_file() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A server that reads the upload slowly (a slow uplink: the client's sends wait longer than one
+/// cancel tick) still gets every byte intact. On Windows a socket send that times out may already
+/// have sent part of its data, so sending it again corrupted the TLS record stream (the server
+/// answered "received fatal alert: BadRecordMac"); moved here from `lcc-fetch`, which found it.
+#[test]
+fn a_slow_reading_server_gets_the_whole_upload_over_tls() {
+    let config = tls_server_config();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || -> Result<String, String> {
+        let (mut sock, _) = l.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        let mut plain = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut want: Option<usize> = None;
+        let mut reads = 0u32;
+        let end = |p: &[u8]| p.windows(4).position(|w| w == b"\r\n\r\n");
+        loop {
+            if conn.wants_write() {
+                conn.write_tls(&mut sock).map_err(|e| e.to_string())?;
+                continue;
+            }
+            let n = conn.read_tls(&mut sock).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("client closed".into());
+            }
+            // read in bites with pauses: the client's send buffer fills and its sends wait
+            reads += 1;
+            if reads.is_multiple_of(48) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            conn.process_new_packets().map_err(|e| format!("server: {e}"))?;
+            while let Ok(k) = conn.reader().read(&mut buf) {
+                if k == 0 {
+                    break;
+                }
+                plain.extend_from_slice(&buf[..k]);
+            }
+            if want.is_none()
+                && let Some(i) = end(&plain)
+            {
+                let head = String::from_utf8_lossy(&plain[..i]).to_string();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap().trim().parse().unwrap();
+                want = Some(i + 4 + len);
+            }
+            if want.is_some_and(|w| plain.len() >= w) {
+                break;
+            }
+        }
+        let body = &plain[end(&plain).unwrap() + 4..];
+        let sum: u64 = body.iter().enumerate().map(|(i, b)| (i as u64 % 251) * u64::from(*b)).sum();
+        let reply = format!("{{\"len\":{},\"sum\":{sum}}}", body.len());
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+        Ok(reply)
+    });
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    let client = Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(30), ..ClientConfig::default() }).unwrap();
+    let body: Vec<u8> = (0..12_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let sum: u64 = body.iter().enumerate().map(|(i, b)| (i as u64 % 251) * u64::from(*b)).sum();
+    let r = client.post(&format!("https://localhost:{port}/v1/erase")).body("application/json", body).send();
+    let served = server.join().unwrap();
+    assert_eq!(served, Ok(format!("{{\"len\":12000000,\"sum\":{sum}}}")));
+    let r = r.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text().unwrap(), served.unwrap());
+}
+
+/// A server whose TLS layer can't read what arrived answers with a fatal alert: that is reported
+/// as the server closing the secure connection (BadRecordMac), and as a request it never acted
+/// on, so sending it again is safe. A failure after the request went out is not.
+#[test]
+fn a_server_alert_means_the_request_was_not_delivered() {
+    let config = tls_server_config();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = l.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        let mut seen = 0usize;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            while conn.wants_write() {
+                conn.write_tls(&mut sock).unwrap();
+            }
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                return;
+            }
+            // a byte damaged on the way, well after the handshake
+            if !conn.is_handshaking() && seen + n > 40_000 && seen <= 40_000 {
+                let i = 40_000 - seen;
+                buf[i.min(n - 1)] ^= 0x5a;
+            }
+            seen += n;
+            conn.read_tls(&mut &buf[..n]).unwrap();
+            if conn.process_new_packets().is_err() {
+                // the alert goes out, then the server stops sending and drains what still arrives
+                let _ = conn.write_tls(&mut sock);
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                while sock.read(&mut buf).is_ok_and(|n| n > 0) {}
+                return;
+            }
+            let mut sink = [0u8; 16 * 1024];
+            while let Ok(k) = conn.reader().read(&mut sink) {
+                if k == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    let client = Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(10), ..ClientConfig::default() }).unwrap();
+    let r = client.post(&format!("https://localhost:{port}/v1/erase")).body("application/octet-stream", vec![b'x'; 400_000]).send_staged();
+    let Err((e, stage)) = r else { panic!("the server refused it") };
+    server.join().unwrap();
+    assert!(matches!(&e, NetError::TlsAlert(a) if a.contains("BadRecordMac")), "{e:?} at {stage:?}");
+    assert_eq!(e.to_string(), "the server closed the secure connection (BadRecordMac)");
+    assert!(not_delivered(&e, stage) && transient(&e));
+    // a connection that broke after the request was sent may have been acted on
+    assert!(!not_delivered(&NetError::Io("connection reset".into()), Stage::Receive));
+    assert!(not_delivered(&NetError::Io("connection reset".into()), Stage::Send));
+    assert!(not_delivered(&NetError::Connect("refused".into()), Stage::Connect));
+    assert!(!transient(&NetError::Cancelled) && !not_delivered(&NetError::Cancelled, Stage::Connect));
+}
+
+/// A failure before anything went out is at the connect stage; one after the request was sent, at
+/// the receive stage (where a POST may already have been acted on).
+#[test]
+fn send_staged_says_how_far_a_failure_got() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let c = client();
+    let (e, stage) = c.post(&format!("http://127.0.0.1:{port}/")).body("text/plain", b"x".to_vec()).send_staged().unwrap_err();
+    assert!(matches!(e, NetError::Connect(_)) && stage == Stage::Connect, "{e:?} {stage:?}");
+    let (_, stage) = c.get("ftp://x/").send_staged().unwrap_err();
+    assert_eq!(stage, Stage::Connect);
+    // the server reads the request and closes without answering
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let _ = read_req(&s);
+    });
+    let (e, stage) = c.post(&format!("http://127.0.0.1:{port}/")).body("text/plain", b"x".to_vec()).send_staged().unwrap_err();
+    h.join().unwrap();
+    assert_eq!(stage, Stage::Receive, "{e:?}");
+    assert!(!not_delivered(&e, stage));
+}
+
+/// A borrowed flag reaches a request in flight: a stalled server is left at once on Cancel, well
+/// before the stall timeout.
+#[test]
+fn with_cancel_follows_a_borrowed_flag() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let _h = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let _ = read_req(&s);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let c = Client::new(ClientConfig { stall_timeout: Duration::from_secs(20), ..ClientConfig::default() }).unwrap();
+    let flag = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let r = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        with_cancel(&flag, |c2| c.get(&format!("http://127.0.0.1:{port}/")).cancel(c2).send().map(|r| r.status))
+    });
+    assert_eq!(r, Err(NetError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    // a flag already up cancels before connecting; the helper ends with the call
+    let up = AtomicBool::new(true);
+    assert_eq!(with_cancel(&up, |c2| c.get("http://127.0.0.1:9/").cancel(c2).send().map(|r| r.status)), Err(NetError::Cancelled));
+    assert_eq!(with_cancel(&AtomicBool::new(false), |_| 7), 7);
+}
+
+#[test]
+fn display_leaves_out_the_query() {
+    let u = Url::parse("https://Models.Example:8443/a/b.onnx?token=secret").unwrap();
+    assert_eq!(u.display(), "https://models.example:8443/a/b.onnx");
+}

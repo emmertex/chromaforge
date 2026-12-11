@@ -76,7 +76,7 @@ else the interpreter; both give ORT's pixels on the test picture (`cargo test -p
 - **History & restore:** Up to 32 generations retained per spot (`spot.variation` `result`/`delta`). Completed generations always attach even if spot moved/deleted while running. Deleted/older generations remain restorable (`genfill.results`, `spot.restoreGenerated`).
 - **No double-charge retry:** BFL/fal polling URLs are retained for several minutes so **Retry** fetches the existing job instead of re-submitting.
 
-### Networking (`crates/fetch/src/http.rs`)
+### Networking (`crates/net`)
 - Fresh connection per request (no pooling). Retries up to 3× on read/fetch drops; auto-retries paid POST only if TLS/socket failed before reaching server.
 - Uses non-blocking sockets (fixes Windows `BadRecordMac` caused by 250 ms timeout re-sends repeating bytes inside TLS records); feeds large bodies in ≤64 KiB chunks for `rustls` (fixes 6 MB upload failure). Tested against slow-reading loopback TLS server.
 

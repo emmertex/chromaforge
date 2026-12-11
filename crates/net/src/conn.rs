@@ -116,9 +116,46 @@ impl Read for Conn {
                 // complete before any further read, so only a body that runs until the connection
                 // closes (and a response cut before its end) reaches this; `fetch` does the same.
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(NetError::Tls(TRUNCATED.into()).into()),
-                other => other,
+                Err(e) => Err(with_alert(e)),
+                ok => ok,
             },
         }
+    }
+}
+
+/// A fatal alert from the server (rustls wraps its own errors in `io::Error`) as
+/// [`NetError::TlsAlert`]; any other error as it is.
+fn with_alert(e: std::io::Error) -> std::io::Error {
+    match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
+        Some(t @ rustls::Error::AlertReceived(_)) => rustls_error(t).into(),
+        _ => e,
+    }
+}
+
+impl Conn {
+    /// After a failed send: the fatal alert the server sent before it closed, if one is already
+    /// waiting (it says why, and that the request was not acted on). Looks once, without waiting.
+    pub(crate) fn alert(&mut self) -> Option<NetError> {
+        let Conn::Tls(s) = self else { return None };
+        for _ in 0..8 {
+            match s.conn.read_tls(&mut s.sock.tcp) {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {
+                    if let Err(e) = s.conn.process_new_packets() {
+                        return Some(rustls_error(&e)).filter(|e| matches!(e, NetError::TlsAlert(_)));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A rustls error; a fatal alert from the server is [`NetError::TlsAlert`].
+fn rustls_error(e: &rustls::Error) -> NetError {
+    match e {
+        rustls::Error::AlertReceived(a) => NetError::TlsAlert(format!("{a:?}")),
+        e => NetError::Tls(e.to_string()),
     }
 }
 
@@ -126,7 +163,7 @@ impl Write for Conn {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Conn::Plain(s) => s.write(buf),
-            Conn::Tls(s) => s.write(buf),
+            Conn::Tls(s) => s.write(buf).map_err(with_alert),
         }
     }
 
@@ -257,6 +294,9 @@ fn tls_error(e: std::io::Error) -> NetError {
             && let Some(n) = o.0.downcast_ref::<NetError>()
         {
             return n.clone();
+        }
+        if let Some(t @ rustls::Error::AlertReceived(_)) = inner.downcast_ref::<rustls::Error>() {
+            return rustls_error(t);
         }
     }
     NetError::Tls(e.to_string())

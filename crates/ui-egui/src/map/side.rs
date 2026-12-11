@@ -146,20 +146,12 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// The place names download: the engine's one (background, in the activity stack, cancellable;
+/// how it ended is shown by the app's place-names toast).
 #[cfg(not(target_arch = "wasm32"))]
-fn start_download(app: &mut LccApp) {
-    let dir = lcc_engine::config::config_dir().map(|d| d.join("geonames"));
-    let Some(dir) = dir else { return };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ok = std::thread::Builder::new()
-        .name("geonames".into())
-        .spawn(move || {
-            let r = lcc_geo::geocode::download_geonames(lcc_geo::geocode::Consent::Granted, lcc_geo::geocode::GEONAMES_BASE, &dir);
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        })
-        .is_ok();
-    if ok {
-        app.map.jobs.push(Job::Download(rx));
+fn start_download(app: &mut LccApp, ctx: &egui::Context) {
+    if let Err(e) = app.run("map.geonamesDownload", json!({"consent": true})) {
+        app.toast_error(ctx, e);
     }
 }
 
@@ -193,12 +185,6 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
                 },
                 Ok(Err(e)) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Geocode(rx)),
-                Err(TryRecvError::Disconnected) => {}
-            },
-            Job::Download(rx) => match rx.try_recv() {
-                Ok(Ok(n)) => app.toast(ctx, crate::i18n::tr_format!("Downloaded {n} place names (GeoNames, CC-BY 4.0)", n = n)),
-                Ok(Err(e)) => app.toast_error(ctx, e),
-                Err(TryRecvError::Empty) => keep.push(Job::Download(rx)),
                 Err(TryRecvError::Disconnected) => {}
             },
         }
@@ -599,11 +585,11 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
                     let st = app.run("map.geocodeStatus", json!({})).unwrap_or_default();
                     let have = st.field("offline").field("downloaded").as_bool().unwrap_or(false);
                     ui.label(RichText::new(lcc_geo::geocode::GEONAMES_ATTRIBUTION).weak().size(11.0));
-                    let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Download(_)));
+                    let busy = app.session.place_names.downloading();
                     let label =
                         if have { tr("Update Place Names (from geonames.org)") } else { tr("Download Place Names (from geonames.org, ~3 MB)") };
                     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        start_download(app);
+                        start_download(app, ui.ctx());
                     }
                 }
             }

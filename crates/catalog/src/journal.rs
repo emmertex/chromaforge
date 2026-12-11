@@ -73,6 +73,7 @@
 //! | 24 | Raw + JPEG companions: a JPEG beside its raw imports as the raw's companion, not a photo of its own (issue #1692) | `Op::SetCompanion`, `Photo.companion_jpeg` |
 //! | 25 | Source colour: the file's bits per channel, colour model and ICC profile name, for the Bits Per Channel, Source Color Mode and Source Color Profile smart-album fields | `Meta.source_colour` |
 //! | 26 | Assisted Culling report: subject/eye focus, per-face eyes-open/uncertain state, misfire/exposure/document reject categories, cached burst signatures, and manual overrides (issue #1996) | `Op::SetCullReport`, `Photo.cull_report` |
+//! | 27 | AI aesthetic score (issue #488) | `Analysis.ai_aesthetic` |
 //! | 28 | checksummed records in the v4 store: every JSON value carries a CRC32 over table, key and value, so a bit flipped on disk is caught on open and on import (issue #1903); upgrading seals the older records in the same transaction | `crate::sealed` (store layout, no new field) |
 //!
 //! Rules:
