@@ -618,3 +618,81 @@ fn the_import_rows_are_grayed_out_while_a_scan_runs() {
     assert!(h.app.ui.dialog.is_none() && h.app.ui.toast().is_none(), "{:?} {}", h.app.ui.dialog, toast(&h));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Drags the Folders row of `from` onto the row of `onto` and lets go there.
+fn drop_folder(h: &mut Headless, from: &Path, onto: &Path) {
+    let (a, b) = (folder_row(h, from).expect("dragged row shown").center(), folder_row(h, onto).expect("target row shown").center());
+    press(h, a);
+    glide(h, a, b);
+    assert_eq!(h.app.ui.dragging_folder.as_deref(), Some(tree_path(from).as_str()));
+    release(h, b);
+}
+
+#[test]
+fn a_folder_dropped_on_another_moves_there_on_disk_once_asked() {
+    // issue #2000: dragging a folder onto another did nothing
+    let (root, trip, home) = folders("move-folder");
+    let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
+    let beach = id_of(&h, "beach.png");
+    click(&mut h, &format!("libraryFolderToggle:{}", tree_path(&root)));
+    let (a, b) = (folder_row(&h, &trip).expect("opened").center(), folder_row(&h, &home).unwrap().center());
+    press(&mut h, a);
+    glide(&mut h, a, b);
+    assert_eq!(hint(&h).as_deref(), Some("Move “trip” into “home”"));
+    release(&mut h, b);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MoveFolder { .. })), "{:?}", h.app.ui.dialog);
+    assert!(trip.join("beach.png").is_file(), "not before Move");
+    assert!(h.app.ui.dragging_folder.is_none(), "the drag ended");
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(home.join("trip/beach.png").is_file() && !trip.exists(), "moved on disk");
+    let photo = h.app.session.catalog.photo(lcc_catalog::PhotoId(beach)).unwrap();
+    assert!(matches!(&photo.source, lcc_catalog::Source::File { path } if Path::new(path) == home.join("trip/beach.png")));
+    assert_eq!(toast(&h), "");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(trip.join("beach.png").is_file() && !home.join("trip").exists(), "back where it was");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_folder_dropped_where_it_cant_go_stays_put_and_says_why() {
+    let (root, trip, home) = folders("move-folder-refused");
+    let day = trip.join("day1");
+    std::fs::create_dir_all(&day).unwrap();
+    write_png(&day.join("sunset.png"), [200, 120, 60]);
+    let mut h = app(&[(trip.join("beach.png"), false), (day.join("sunset.png"), false), (home.join("garden.png"), false)]);
+    h.app.ui.settings.ask_before_move = false;
+    click(&mut h, &format!("libraryFolderToggle:{}", tree_path(&root)));
+    click(&mut h, &format!("libraryFolderToggle:{}", tree_path(&trip)));
+    let steps = catalog_steps(&h);
+    // into a folder inside it
+    drop_folder(&mut h, &trip, &day);
+    assert!(toast(&h).contains("can't move into itself"), "{}", toast(&h));
+    // into the folder it is in already
+    h.app.ui.take_toast();
+    drop_folder(&mut h, &day, &trip);
+    assert!(toast(&h).contains("Already in"), "{}", toast(&h));
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(catalog_steps(&h), steps, "nothing moved");
+    assert!(day.join("sunset.png").is_file() && trip.join("beach.png").is_file());
+    // with the question off, a good drop moves at once
+    drop_folder(&mut h, &day, &home);
+    assert!(home.join("day1/sunset.png").is_file() && !day.exists(), "moved without asking");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_folder_made_from_its_menu_shows_in_folders_at_once() {
+    let (root, trip, home) = folders("create-shows");
+    let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
+    let r = h.app.run("folder.create", json!({"parent": tree_path(&trip), "name": "Selects"})).unwrap();
+    crate::panels::left::show_folder(&mut h.app, r["path"].as_str().unwrap());
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(folder_row(&h, &trip.join("Selects")).is_some(), "the new, empty folder has a row");
+    assert!(h.app.session.visible_cloned().is_empty(), "and is shown, empty");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!trip.join("Selects").exists(), "showing it was no step of Undo: the next one takes the folder away");
+    let _ = std::fs::remove_dir_all(&root);
+}

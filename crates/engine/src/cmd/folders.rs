@@ -70,7 +70,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     remove_empty(&path).map_err(|e| bad(c, e))?;
     let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let undo = crate::FolderMove { from: String::new(), to: path.clone() };
-    if let Err(e) = s.commit_with_folder(&format!("Delete Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
+    // a folder made in the app is no longer listed (issue #2000)
+    let ops = s.catalog.folder_unkeep_ops(&path);
+    if let Err(e) = s.commit_with_folder(&format!("Delete Folder “{name}”"), Op::Batch { ops }, undo) {
         let _ = std::fs::create_dir_all(&path);
         return Err(e);
     }

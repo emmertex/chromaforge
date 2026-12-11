@@ -155,6 +155,8 @@
   "Measured as part of a roll of {n}": "Виміряно як частину плівки (кадрів: {n})",
   "Module: {size} KB": "Модуль: {size} КБ",
   "Move saved location {name}": "Перемістити збережене місце {name}",
+  "Move the folder “{}” into “{}”?": "Перемістити папку «{}» до «{}»?",
+  "Move “{}” into “{}”": "Перемістити «{}» до «{}»",
   "Moved {name} to {folder}": "{name} переміщено до {folder}",
   "Name this face {who}": "Назвати це обличчя {who}",
   "Name {} faces": "Назвати обличчя: {}",

@@ -55,8 +55,19 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Add to Mask with" => mask_with(app, "add"),
         "Subtract from Mask with" => mask_with(app, "subtract"),
         "Intersect Mask with" => mask_with(app, "intersect"),
+        "Second Histogram" => second_histogram(app),
         _ => return None,
     })
+}
+
+/// Window ▸ Second Histogram (issue #2097): None, then every mode the second histogram can draw.
+fn second_histogram(app: &LccApp) -> Vec<MenuNode> {
+    use lcc_raster::HistogramMode;
+    let cur = HistogramMode::parse(&app.ui.histogram_second);
+    let mut v = choices("view.histogram.second", [Choice::new("None", json!({"mode": "off"}), cur.is_none())]);
+    v.push(MenuNode::Separator);
+    v.extend(choices("view.histogram.second", HistogramMode::ALL.iter().map(|m| Choice::new(m.label(), json!({"mode": m.name()}), cur == Some(*m)))));
+    v
 }
 
 fn filter_by_flag(app: &LccApp) -> Vec<MenuNode> {
