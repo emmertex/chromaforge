@@ -102,6 +102,55 @@ pub(crate) fn source_path(p: &Photo) -> Option<&str> {
     }
 }
 
+/// Tables that hold what a user made in Lightroom and that the import doesn't read, with what they hold: one that
+/// has rows is named in the import's warnings ([`Reader::report_unread_tables`]). The names are as other catalog
+/// readers describe them, not checked against every Lightroom version (issue #1591, entry 6).
+const UNREAD_TABLES: [(&str, &str); 5] = [
+    ("AgLibraryFace", "face regions and people"),
+    ("AgLibraryKeywordSynonym", "keyword synonyms"),
+    ("AgLibraryPublishedCollection", "publish services (Import Lightroom Publish Services brings in Immich ones)"),
+    ("AgPhotoProperty", "plug-in metadata"),
+    ("AgPhotoComment", "comments from publish services"),
+];
+
+/// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 14 define them: one
+/// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
+const READ_COLUMNS: [(&str, &[&str]); 10] = [
+    (
+        "Adobe_images",
+        &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
+    ),
+    ("AgLibraryFile", &["id_local", "folder", "idx_filename"]),
+    ("AgLibraryFolder", &["id_local", "rootFolder", "pathFromRoot"]),
+    ("AgLibraryRootFolder", &["id_local", "absolutePath"]),
+    ("Adobe_imageDevelopSettings", &["image", "text"]),
+    ("Adobe_AdditionalMetadata", &["image", "xmp"]),
+    ("AgLibraryIPTC", &["image", "caption"]),
+    ("AgLibraryKeyword", &["id_local", "name", "parent"]),
+    ("AgLibraryKeywordImage", &["image", "tag"]),
+    ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
+];
+
+/// The Lightroom versions whose catalogs the import has been checked against: Lightroom 3 to Lightroom Classic 14.
+/// A catalog's `Adobe_DBVersion` starts with its major version in two digits (`0600008` is Lightroom 6, `1300025`
+/// Lightroom Classic 13), as other catalog readers parse it.
+const CHECKED_MAJOR_VERSIONS: std::ops::RangeInclusive<u32> = 3..=14;
+
+/// The warning for a catalog whose `Adobe_DBVersion` is outside [`CHECKED_MAJOR_VERSIONS`] or can't be read; none
+/// for a checked one, or a catalog without the variable (a test's, or a tool's).
+fn version_note(version: Option<&str>) -> Option<String> {
+    let version = version?.trim();
+    let shown: String = version.chars().take(32).collect();
+    let major = version.get(..2).filter(|d| d.bytes().all(|b| b.is_ascii_digit())).and_then(|d| d.parse::<u32>().ok());
+    match major {
+        Some(n) if CHECKED_MAJOR_VERSIONS.contains(&n) => None,
+        Some(_) => Some(format!(
+            "this catalog's Lightroom version ({shown}) is one this import hasn't been checked against (Lightroom 3 to Lightroom Classic 14): check the imported photos"
+        )),
+        None => Some(format!("this catalog's Lightroom version ({shown}) can't be read: check the imported photos")),
+    }
+}
+
 pub(crate) struct Reader {
     db: Database,
     /// Bytes of history-step or snapshot settings one table may decode ([`settings_budget`]).
@@ -368,6 +417,11 @@ impl Reader {
         mut f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(t) = self.db.live_table(name, cancel)? else {
+            // a table the schema defines in a way this reader can't use is not an absent one: say so, rather than
+            // import every photo without what it holds (issue #1590)
+            if self.db.is_unreadable_table(name) {
+                return Err(format!("Lightroom table {name} is defined in a way this reader can't read (for example WITHOUT ROWID)"));
+            }
             return if required { Err(format!("unsupported Lightroom catalog: missing {name}")) } else { Ok(()) };
         };
         let columns = t.column_names.as_ref().ok_or_else(|| format!("cannot read {name} columns"))?;
@@ -430,6 +484,89 @@ impl Reader {
             return Err(error);
         }
         warnings.push(format!("skipping optional Lightroom table {name}: {error}"));
+        Ok(())
+    }
+
+    /// Each image's creator, from the IPTC values Lightroom harvests into `AgHarvestedIptcMetadata.creatorDataRef`,
+    /// which points into `AgInternedIptcCreator.value` (issue #1591, entry 6). These names are as other catalog
+    /// readers describe them, not checked against every Lightroom version: a catalog without both tables, or
+    /// without those columns, gives no creators (the cached packet's stays).
+    fn creators(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<Vec<(i64, String)>, String> {
+        let names: HashMap<i64, String> = self
+            .optional_table("AgInternedIptcCreator", warnings, cancel)?
+            .into_iter()
+            .filter(|r| !text(r, "value").trim().is_empty())
+            .map(|r| (number(&r, "id_local"), text(&r, "value").trim().to_string()))
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for r in self.optional_table("AgHarvestedIptcMetadata", warnings, cancel)? {
+            let (Some(image), Some(name)) = (image_of(&r), names.get(&number(&r, "creatorDataRef"))) else { continue };
+            out.try_reserve(1).map_err(|_| "AgHarvestedIptcMetadata: unable to reserve creators".to_string())?;
+            out.push((image, name.clone()));
+        }
+        Ok(out)
+    }
+
+    /// A warning for each table of [`UNREAD_TABLES`] that holds rows: what it keeps doesn't come across, and the
+    /// import report says so instead of leaving it out unseen (issue #1591, entry 6). Only the first row is read.
+    fn report_unread_tables(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<(), String> {
+        for (table, what) in UNREAD_TABLES {
+            ensure_read_active(cancel)?;
+            if self.db.live_table(table, cancel)?.is_none() {
+                continue;
+            }
+            // the walk stops at its first row; a table that can't be read is left unnamed, as it isn't imported anyway
+            let mut found = false;
+            let _stopped = self.each_row(table, false, false, cancel, |_, _| {
+                found = true;
+                Err("stop at the first row".to_string())
+            });
+            ensure_read_active(cancel)?;
+            if found {
+                warnings.push(format!("the catalog has {what} (Lightroom table {table}), which this import doesn't bring in"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A warning when the catalog's `Adobe_DBVersion` is outside the versions the import has been checked against,
+    /// or can't be read, and one per table the import reads that lacks a column it reads (issue #1590, entry 4): a
+    /// column renamed or dropped in another Lightroom version would otherwise read as blank or 0 unannounced.
+    fn report_schema(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<(), String> {
+        let mut version = None;
+        if self.db.live_table("Adobe_variablesTable", cancel)?.is_some() {
+            let read = self.each_row("Adobe_variablesTable", false, false, cancel, |r, _| {
+                if text(&r, "name") == "Adobe_DBVersion" {
+                    version = Some(r.get("value").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default());
+                }
+                Ok(())
+            });
+            if let Err(e) = read {
+                ensure_read_active(cancel)?;
+                warnings.push(format!("the catalog's Lightroom version could not be read: {e}"));
+            }
+        }
+        if let Some(note) = version_note(version.as_deref()) {
+            warnings.push(note);
+        }
+        // only a catalog Lightroom wrote (one that carries its version) is held to Lightroom's columns
+        if version.is_none() {
+            return Ok(());
+        }
+        for (table, columns) in READ_COLUMNS {
+            let Some(t) = self.db.live_table(table, cancel)? else { continue };
+            let Some(have) = t.column_names.as_ref() else { continue };
+            let missing: Vec<&str> = columns.iter().copied().filter(|c| !have.iter().any(|h| h.eq_ignore_ascii_case(c))).collect();
+            if !missing.is_empty() {
+                warnings.push(format!(
+                    "Lightroom table {table} has no {} column: what it holds imports as blank (perhaps a Lightroom release this import wasn't checked against)",
+                    missing.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -699,6 +836,15 @@ impl Reader {
     }
 }
 
+/// A catalog photo's copyright notice and creator ([`CatalogPhoto::rights`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogRights {
+    #[serde(default)]
+    pub copyright: String,
+    #[serde(default)]
+    pub creator: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CatalogPhoto {
     pub source_id: i64,
@@ -714,6 +860,10 @@ pub struct CatalogPhoto {
     /// lack it (upstream #4293, issue #4043). Empty when the table has none.
     #[serde(default)]
     pub caption: String,
+    /// The copyright notice and creator Lightroom shows, from its IPTC tables, which win over the cached packet's
+    /// as the caption does (issue #1591, entry 6). Empty where the catalog has none.
+    #[serde(default)]
+    pub rights: CatalogRights,
     /// Whether `path` may be looked at (derived when the catalog is read; not archived).
     #[serde(skip)]
     pub original: Original,
@@ -1367,6 +1517,7 @@ pub(crate) fn read_lightroom(
     done: &AtomicUsize,
 ) -> Result<CatalogImport, String> {
     let mut warnings = Vec::new();
+    reader.report_schema(&mut warnings, cancel)?;
     let table = |name: &str, required: bool| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;
         let rows = reader.table(name, required, cancel)?;
@@ -1402,17 +1553,31 @@ pub(crate) fn read_lightroom(
     done.fetch_add(1, Ordering::Relaxed);
     // the caption each image has in Lightroom's own IPTC table (the cached XMP may not restate it)
     // (a row whose image is not a photo id goes to no photo, as in the other side tables: issue #4090)
+    // and its copyright notice (issue #1591, entry 6)
     let mut unkeyed_captions = 0usize;
-    let mut captions: HashMap<i64, String> = optional_table("AgLibraryIPTC", &mut warnings)?
-        .into_iter()
-        .filter(|r| !text(r, "caption").trim().is_empty())
-        .filter_map(|r| {
-            let image = image_of(&r);
-            unkeyed_captions += usize::from(image.is_none());
-            Some((image?, text(&r, "caption").to_string()))
-        })
-        .collect();
+    let mut captions: HashMap<i64, String> = HashMap::new();
+    let mut rights: HashMap<i64, CatalogRights> = HashMap::new();
+    for r in optional_table("AgLibraryIPTC", &mut warnings)? {
+        let (caption, copyright) = (text(&r, "caption"), text(&r, "copyright"));
+        if caption.trim().is_empty() && copyright.trim().is_empty() {
+            continue;
+        }
+        let Some(image) = image_of(&r) else {
+            unkeyed_captions += 1;
+            continue;
+        };
+        if !caption.trim().is_empty() {
+            captions.insert(image, caption.to_string());
+        }
+        if !copyright.trim().is_empty() {
+            rights.entry(image).or_default().copyright = copyright.trim().to_string();
+        }
+    }
     warn_unkeyed("AgLibraryIPTC", unkeyed_captions, "skipped", &mut warnings);
+    for (image, creator) in reader.creators(&mut warnings, cancel)? {
+        rights.entry(image).or_default().creator = creator;
+    }
+    reader.report_unread_tables(&mut warnings, cancel)?;
     let keyword_rows: HashMap<_, _> = optional_table("AgLibraryKeyword", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
     // each keyword's path is resolved once, however many photos carry it
@@ -1577,6 +1742,7 @@ pub(crate) fn read_lightroom(
             history: history.remove(&id).unwrap_or_default(),
             snapshots: snapshots.remove(&id).unwrap_or_default(),
             caption: captions.remove(&id).unwrap_or_default(),
+            rights: rights.remove(&id).unwrap_or_default(),
             original,
             as_shot_white: as_shot_whites.get(&id).copied(),
             capture_one: None,
@@ -2365,6 +2531,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.caption.is_empty() {
             p.meta.caption = src.caption.clone();
         }
+        // and its copyright notice and creator (issue #1591, entry 6)
+        if !src.rights.copyright.is_empty() {
+            p.meta.copyright = src.rights.copyright.clone();
+        }
+        if !src.rights.creator.is_empty() {
+            p.meta.creator = src.rights.creator.clone();
+        }
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
         p.flag = match number(&src.image, "pick") {
             1 => Flag::Pick,
@@ -3141,6 +3314,7 @@ pub(crate) mod tests {
             history: vec![row(json!({"text":"s = { Exposure2012 = 0.5 }"}))],
             snapshots: Vec::new(),
             caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
@@ -5515,6 +5689,127 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Issue #1591, entry 6: Lightroom's IPTC copyright notice and creator come across, over the cached packet's;
+    /// a catalog without them, or with another image's, gives none.
+    #[test]
+    fn a_catalogs_copyright_and_creator_come_from_its_iptc_tables() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-iptc-rights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let import = |image: i64, creators: bool| {
+            let path = dir.join("rights.lrcat");
+            let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+                photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+            tables.push((
+                "AgLibraryIPTC",
+                "id_local INTEGER PRIMARY KEY, caption, copyright, image",
+                vec![vec![N, N, T(" © 2024 A. Person ".into()), I(image)]],
+            ));
+            if creators {
+                tables.push((
+                    "AgInternedIptcCreator",
+                    "id_local INTEGER PRIMARY KEY, searchIndex, value",
+                    vec![vec![I(7), N, T("A. Person".into())]],
+                ));
+                tables.push(("AgHarvestedIptcMetadata", "id_local INTEGER PRIMARY KEY, image, creatorDataRef", vec![vec![N, I(image), I(7)]]));
+            }
+            std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+            let mut s = crate::Session::new();
+            let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+            let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+            let meta = s.catalog.photo(id).unwrap().meta.clone();
+            (meta.copyright, meta.creator)
+        };
+        assert_eq!(import(1, true), ("© 2024 A. Person".to_string(), "A. Person".to_string()));
+        assert_eq!(import(1, false), ("© 2024 A. Person".to_string(), String::new()), "no harvested tables: no creator");
+        assert_eq!(import(2, true), (String::new(), String::new()), "another image's rows give this one none");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1591, entry 6: a table of what a user made in Lightroom that the import doesn't read is named in the
+    /// warnings when it holds rows, and not when it is empty.
+    #[test]
+    fn a_non_empty_table_the_import_leaves_out_is_reported() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unread.lrcat");
+        let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+            photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+        tables.push(("AgLibraryFace", "id_local INTEGER PRIMARY KEY, image", vec![vec![N, I(1)], vec![N, I(1)]]));
+        tables.push(("AgLibraryKeywordSynonym", "id_local INTEGER PRIMARY KEY, keyword, name", vec![]));
+        tables.push(("AgPhotoProperty", "id_local INTEGER PRIMARY KEY, photo, internalValue", vec![vec![N, I(1), T("x".into())]]));
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let warnings = read(&path).unwrap().warnings;
+        let named = |table: &str| warnings.iter().filter(|w| w.contains(&format!("Lightroom table {table})"))).count();
+        assert_eq!((named("AgLibraryFace"), named("AgPhotoProperty")), (1, 1), "{warnings:?}");
+        assert_eq!(named("AgLibraryKeywordSynonym"), 0, "an empty table isn't reported: {warnings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1590, entry 4: the catalog's version is read, and one outside the checked range, or unreadable, is
+    /// a warning; a Lightroom-written catalog missing a column the import reads names it.
+    #[test]
+    fn an_unchecked_catalog_version_and_a_missing_column_are_reported() {
+        assert_eq!(version_note(None), None, "no version variable: no warning");
+        assert_eq!(version_note(Some("0600008")), None);
+        assert_eq!(version_note(Some("1300025")), None);
+        assert!(version_note(Some("2000001")).is_some_and(|w| w.contains("hasn't been checked")));
+        assert!(version_note(Some("0200000")).is_some_and(|w| w.contains("hasn't been checked")));
+        for bad in ["", "x", "1", "é1300025"] {
+            assert!(version_note(Some(bad)).is_some_and(|w| w.contains("can't be read")), "{bad:?}");
+        }
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let warnings_for = |version: &str| {
+            let path = dir.join("version.lrcat");
+            let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+                photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+            tables.push((
+                "Adobe_variablesTable",
+                "id_local INTEGER PRIMARY KEY, id_global, name, value",
+                vec![vec![N, T("a".into()), T("Adobe_DBVersion".into()), T(version.into())], vec![N, T("b".into()), T("Other".into()), I(3)]],
+            ));
+            std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+            read(&path).unwrap().warnings
+        };
+        let checked = warnings_for("1300025");
+        assert!(!checked.iter().any(|w| w.contains("Lightroom version")), "{checked:?}");
+        // the fixture's Adobe_images has no masterImage, copyName, colorLabels, captureTime or orientation
+        let missing: Vec<_> = checked.iter().filter(|w| w.contains("Lightroom table Adobe_images has no")).collect();
+        assert_eq!(missing.len(), 1, "{checked:?}");
+        assert!(missing[0].contains("masterImage") && missing[0].contains("captureTime") && !missing[0].contains("rating"), "{missing:?}");
+        let newer = warnings_for("2100000");
+        assert!(newer.iter().any(|w| w.contains("(2100000) is one this import hasn't been checked against")), "{newer:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1590, entry 4: a develop table defined in a way the reader can't read fails the import with its name,
+    /// instead of every photo importing unedited with no warning; an optional table so defined is skipped with one.
+    #[test]
+    fn a_table_the_reader_cant_parse_is_named_not_absent() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-without-rowid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("without-rowid.lrcat");
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables.push((
+            "Adobe_imageDevelopSettings",
+            "id_local INTEGER PRIMARY KEY, image, text) WITHOUT ROWID; --",
+            vec![N, I(1), T("s = {}".into())],
+        ));
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let error = read(&path).unwrap_err();
+        assert!(error.contains("Adobe_imageDevelopSettings is defined in a way this reader can't read"), "{error}");
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image) WITHOUT ROWID; --", vec![N, T("c".into()), I(1)]));
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let warnings = read(&path).unwrap().warnings;
+        assert!(warnings.iter().any(|w| w.contains("AgLibraryIPTC") && w.contains("can't read")), "{warnings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A caption row in Lightroom's IPTC table whose image is not a whole photo id goes to no photo, as in the other
     /// side tables (#4090): image 1.5 is not image 1, and a missing one is not photo 0. Each such row is counted in one
     /// warning; a row naming photo 1 still gives it its caption.
@@ -6701,6 +6996,7 @@ pub(crate) mod tests {
             ],
             snapshots: Vec::new(),
             caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
@@ -6784,6 +7080,7 @@ pub(crate) mod tests {
                 history: Vec::new(),
                 snapshots: Vec::new(),
                 caption: String::new(),
+                rights: CatalogRights::default(),
                 original: Original::Local,
                 as_shot_white: None,
                 capture_one: None,
@@ -6845,6 +7142,7 @@ pub(crate) mod tests {
                 history: Vec::new(),
                 snapshots: Vec::new(),
                 caption: String::new(),
+                rights: CatalogRights::default(),
                 original: Original::Local,
                 as_shot_white: None,
                 capture_one: None,
@@ -6968,6 +7266,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             snapshots: Vec::new(),
             caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
