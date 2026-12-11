@@ -3620,6 +3620,7 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),
             aspect: 1.0,

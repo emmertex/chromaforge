@@ -840,6 +840,9 @@ pub(crate) struct WindowCtx {
     pub(crate) interacting: bool,
     /// Hash of the photo's develop settings.
     pub(crate) look: u64,
+    /// Hash of everything in the look but the spots: while it stands, a retouch keeps the sharp
+    /// pixels on screen until the new ones land (`sharp_hold`). `None`: a view with no spot tools.
+    pub(crate) spot_base: Option<u64>,
     /// A pinch or two-finger scroll is running: keep the tiles there are.
     pub(crate) holding: bool,
     /// What the whole-frame render shows over the photo (a mask, a range…): the tiles show it too.
@@ -1005,6 +1008,14 @@ pub(crate) fn request_window(
         wanted.push(Slot::Window(v.pane));
         return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
     }
+    // a spot added, moved or deleted: what is on screen stays until the new render of it lands
+    let retouched = match c.spot_base.filter(|_| v.pane == crate::render::PANE_AFTER) {
+        Some(base) => {
+            app.sharp_hold.note(c.id, full, base, crate::sharp_hold::Look { settings: c.look, tiles: look });
+            app.sharp_hold.earlier().next().is_some()
+        }
+        None => false,
+    };
     // the original is decoded once: until it is held, one tile at a time asks for it (each worker
     // would decode its own copy), the After side first
     let original_held = app.session.media.has_source(c.id, lcc_engine::SourceLevel::for_size(full.0.max(full.1)));
@@ -1029,23 +1040,24 @@ pub(crate) fn request_window(
     if !sdr {
         budget = 0;
     }
-    // After an edit here (a slider let go, a preset): the part on screen once more as one window
-    // at full quality, in the pane's own slot, whose stage cache the drag kept warm, in place of a
-    // render for each tile on screen, each from the original with no stage cache (a release took
-    // 0.2-4.9 s). A high quality drag's last update is that window already. The ring of tiles
+    // After an edit here (a slider let go, a preset, a spot): the part on screen once more as one
+    // window at full quality, in the pane's own slot, whose stage cache the drag kept warm, in place
+    // of a render for each tile on screen, each from the original with no stage cache (a release
+    // took 0.2-4.9 s). A high quality drag's last update is that window already. The ring of tiles
     // around it is still prepared for a pan, and a pan past the window tiles as before.
     let vis = visible_px(full, v.target, v.visible);
     let mut window_stands_in = false;
-    if sdr && let Some((_, g)) = app.renderer.window_texture(v.pane).filter(|(_, g)| g.photo == c.id && g.full == full) {
-        let covers = |w: lcc_engine::pipeline::PixelWindow| {
-            w.x as f32 <= vis.0.max(0.0)
-                && w.y as f32 <= vis.1.max(0.0)
-                && (w.x + w.w) as f32 >= vis.2.min(full.0 as f32)
-                && (w.y + w.h) as f32 >= vis.3.min(full.1 as f32)
-        };
-        if g.look == c.look && g.full_quality && covers(g.window) {
+    let held = app.renderer.window_texture(v.pane).map(|(_, g)| g).filter(|g| g.photo == c.id && g.full == full);
+    // (a retouch asks for the window with none on screen yet, unless its tiles are all there already)
+    let retouch_wants = retouched
+        && tiles
+            .iter()
+            .filter(|t| t.1)
+            .any(|t| !app.renderer.tiles.has_render(&crate::region::TileKey { photo: c.id, pane: v.pane, full, tile: t.0, look }));
+    if sdr && (held.is_some() || retouch_wants) {
+        if held.is_some_and(|g| g.look == c.look && g.full_quality && covers(full, vis, g.window)) {
             window_stands_in = true;
-        } else if (g.look != c.look || !g.full_quality)
+        } else if held.is_none_or(|g| g.look != c.look || !g.full_quality)
             && let Some(window) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
             && let Some(job) = job_for(app, window)
         {
@@ -1091,6 +1103,62 @@ pub(crate) fn request_window(
     Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side })
 }
 
+/// Whether `w` holds all of `vis` (frame pixels, from [`visible_px`]) that is inside the `full` frame.
+fn covers(full: (usize, usize), vis: (f32, f32, f32, f32), w: lcc_engine::pipeline::PixelWindow) -> bool {
+    w.x as f32 <= vis.0.max(0.0)
+        && w.y as f32 <= vis.1.max(0.0)
+        && (w.x + w.w) as f32 >= vis.2.min(full.0 as f32)
+        && (w.y + w.h) as f32 >= vis.3.min(full.1 as f32)
+}
+
+/// Where the frame's pixels `w` go when the `full` frame is drawn in `img`.
+fn place_in(img: Rect, full: (usize, usize), w: lcc_engine::pipeline::PixelWindow) -> Rect {
+    let (fw, fh) = (full.0 as f32, full.1 as f32);
+    let at = img.min + vec2(w.x as f32 / fw * img.width(), w.y as f32 / fh * img.height());
+    Rect::from_min_size(at, vec2(w.w as f32 / fw * img.width(), w.h as f32 / fh * img.height()))
+}
+
+/// After a retouch, under whatever of the new look has been rendered: the sharp pixels from before
+/// it, the newest on top. They differ from the new ones only where the spot is (`sharp_hold`).
+fn draw_held(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView, view: &crate::region::RegionView) {
+    let full = view.full;
+    let vis = visible_px(full, v.img, v.visible);
+    let shown = app.renderer.window_texture(v.pane).filter(|(_, g)| g.photo == c.id && g.full == full);
+    // the new window covers the view: nothing from before shows
+    if shown.is_some_and(|(_, g)| g.look == c.look && covers(full, vis, g.window)) {
+        return;
+    }
+    let old_window = shown.and_then(|(tex, g)| Some((app.sharp_hold.earlier_rank(g.look)?, tex.id(), g.window)));
+    let mut old_tiles = Vec::new();
+    for (tile, _) in crate::region::tiles_for(full, view.tile, vis, 0) {
+        let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look: view.settings };
+        if app.renderer.tiles.has_render(&key) {
+            continue;
+        }
+        let newest = app
+            .sharp_hold
+            .earlier()
+            .map(|(rank, l)| (rank, crate::region::TileKey { look: l.tiles, ..key }))
+            .find(|(_, k)| app.renderer.tiles.has_render(k));
+        old_tiles.extend(newest);
+    }
+    let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let window_rank = old_window.map(|w| w.0);
+    let (under, over): (Vec<_>, Vec<_>) = old_tiles.into_iter().partition(|(rank, _)| window_rank.is_some_and(|w| *rank <= w));
+    let mut draw_tiles = |list: &[(usize, crate::region::TileKey)]| {
+        for (_, key) in list {
+            let Some(rect) = crate::region::tile_rect(full, view.tile, key.tile) else { continue };
+            let Some(tex) = app.renderer.tiles.draw(key, false) else { continue };
+            p.image(tex.id(), place_in(v.img, full, rect), all, Color32::WHITE);
+        }
+    };
+    draw_tiles(&under);
+    if let Some((_, tex, window)) = old_window {
+        p.image(tex, place_in(v.img, full, window), all, Color32::WHITE);
+    }
+    draw_tiles(&over);
+}
+
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
 /// or (in a drag) the newest of its place, or its part of the 1:1 preview. The pane's drag window
 /// goes under them while it shows the current settings, and alone while a slider drags. An HDR
@@ -1098,11 +1166,7 @@ pub(crate) fn request_window(
 /// is on its way: the whole frame's HDR render under it shows, softer but just as bright.
 pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView, view: &crate::region::RegionView) {
     let full = view.full;
-    let (fw, fh) = (full.0 as f32, full.1 as f32);
-    let place = |w: lcc_engine::pipeline::PixelWindow| {
-        let at = v.img.min + vec2(w.x as f32 / fw * v.img.width(), w.y as f32 / fh * v.img.height());
-        Rect::from_min_size(at, vec2(w.w as f32 / fw * v.img.width(), w.h as f32 / fh * v.img.height()))
-    };
+    let place = |w| place_in(v.img, full, w);
     if view.photo == c.id {
         match hdr_window(app, c, v, full) {
             // (an older window, while the new one renders, where it belongs: after a pan only the
@@ -1113,6 +1177,9 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
             }
             HdrPane::Pending => return,
             HdrPane::Sdr => {}
+        }
+        if v.pane == crate::render::PANE_AFTER && !c.interacting && app.sharp_hold.is_for(c.id, full) {
+            draw_held(p, app, c, v, view);
         }
     }
     let mut drag_drawn = false;
@@ -1689,8 +1756,17 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         app.full_preview_loaded = Some((id, look));
         app.session.full_preview_in_memory(id, load)
     });
+    // (what makes the pictures differ besides the spots: the settings, and what is drawn over them)
+    let spot_base = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        app.sharp_hold.base_of(look, &d).hash(&mut h);
+        format!("{overlay:?}{:?}{:?}", app.ui.soft_proof.then_some(app.ui.proof), app.ui.grading_hidden_for(id)).hash(&mut h);
+        h.finish()
+    };
     let window_ctx = WindowCtx {
         id,
+        spot_base: Some(spot_base),
         frame_edge,
         aspect,
         texture_side,
@@ -6154,9 +6230,39 @@ fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Most points one stroke being painted keeps adding gap fill to.
+const MAX_STROKE_POINTS: usize = 4096;
+
 /// Extracts the 0.5 alpha isoline (unified outer perimeter) from an 8-bit alpha buffer
 /// generated by rasterizing a brush stroke with the given radius and feather.
 fn extract_stroke_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> {
+    outline(pts, r, feather, true)
+}
+
+/// The outline of separate dabs of radius `r`: the union of their discs. Each group of touching dabs is outlined on
+/// its own, so dots far apart keep their shape.
+fn extract_dab_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> {
+    let mut left: Vec<Pos2> = pts.to_vec();
+    let mut loops = Vec::new();
+    while let Some(seed) = left.pop() {
+        let mut group = vec![seed];
+        let mut next = 0;
+        while let Some(&at) = group.get(next) {
+            next += 1;
+            left.retain(|q| {
+                let touches = q.distance(at) < 2.0 * r;
+                if touches {
+                    group.push(*q);
+                }
+                !touches
+            });
+        }
+        loops.extend(outline(&group, r, feather, false));
+    }
+    loops
+}
+
+fn outline(pts: &[Pos2], r: f32, feather: f64, joined: bool) -> Vec<Vec<Pos2>> {
     if pts.is_empty() || r <= 0.5 || !r.is_finite() {
         return Vec::new();
     }
@@ -6214,9 +6320,10 @@ fn extract_stroke_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> 
     // Offscreen 8-bit alpha buffer
     let mut buf = vec![0u8; cols * rows];
 
-    // Rasterize each line segment into the buffer (boolean union / max blend)
-    for w in pts.windows(2) {
-        let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else { continue };
+    // Rasterize each line segment (or each dab on its own) into the buffer (boolean union / max blend)
+    let segments: Vec<(Pos2, Pos2)> =
+        if joined { pts.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?))).collect() } else { pts.iter().map(|p| (*p, *p)).collect() };
+    for (a, b) in segments {
         let seg_min_x = a.x.min(b.x) - r;
         let seg_max_x = a.x.max(b.x) + r;
         let seg_min_y = a.y.min(b.y) - r;
@@ -6501,7 +6608,12 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             {
                 return cached_loops;
             }
-            let fresh = extract_stroke_contour(&screen_pts, r, s.feather);
+            // a selection's dabs are an area, in no order: no line runs from one to the next
+            let fresh = if s.selection.is_some() {
+                extract_dab_contour(&screen_pts, r, s.feather)
+            } else {
+                extract_stroke_contour(&screen_pts, r, s.feather)
+            };
             d.insert_temp(cache_id, (key_hash, fresh.clone()));
             fresh
         });
@@ -6547,11 +6659,11 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         grips.push((i, false, tq, r));
         let pin_rect = Rect::from_center_size(tq, vec2(20.0, 20.0));
         let pin_resp = ui.interact(pin_rect, ui.id().with(("spotPinGrip", i)), egui::Sense::click());
-        if pin_resp.clicked() && Some(i) != active {
+        if pin_resp.clicked() && app.session.picked_spot() != Some(i) {
             let _ = app.run("spot.select", json!({"index": i}));
         }
         let menu = pin_resp.context_menu(|ui| {
-            if Some(i) != app.session.active_spot {
+            if app.session.picked_spot() != Some(i) {
                 let _ = app.run("spot.select", json!({"index": i}));
             }
             spot_context_menu(app, ui, i);
@@ -6571,7 +6683,7 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
     // a stroke that takes away starts inside the selection: only a pin grabs then
-    let carving = app.ui.remove_sel_subtract && selection_target(app, d).is_some();
+    let carving = app.ui.remove_sel_refine && app.ui.remove_sel_subtract && selection_target(app, d).is_some();
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
         let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
@@ -6644,14 +6756,14 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if resp.secondary_clicked()
         && let Some((spot, ..)) = press.and_then(hit)
-        && Some(spot) != active
+        && app.session.picked_spot() != Some(spot)
     {
         let _ = app.run("spot.select", json!({"index": spot}));
     }
     if resp.drag_started()
         && let Some((spot, source, ..)) = press.and_then(hit)
     {
-        if Some(spot) != active {
+        if app.session.picked_spot() != Some(spot) {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         // the drag is drawn as it goes and applied once on release: one undo step, the fill worked out once
@@ -6695,8 +6807,20 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         && (resp.drag_started() || resp.dragged() || resp.clicked())
     {
         let n = map.norm(q);
+        // only a drag already under way carries its stroke on: a click, or a new drag, starts one of its own
+        let carries_on = resp.dragged() && !resp.drag_started();
         match &mut app.gesture {
-            Some(Gesture::Spot { points }) => points.push(n),
+            Some(Gesture::Spot { points }) if carries_on => {
+                // a quick drag jumps far between frames and the render stamps a dab at each point: fill the gap
+                if let Some(&last) = points.last() {
+                    let from = map.screen(last);
+                    let steps = (from.distance(q) / (r * 0.5).max(1.0)).ceil() as usize;
+                    if points.len() < MAX_STROKE_POINTS {
+                        points.extend((1..steps.min(256)).map(|k| map.norm(from + (q - from) * (k as f32 / steps as f32))));
+                    }
+                }
+                points.push(n);
+            }
             _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
         }
     }
@@ -6706,7 +6830,10 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let loops = extract_stroke_contour(&screen_pts, r, app.ui.remove_feather as f64);
         draw_unified_outline(&p, &loops, egui::Vec2::ZERO, true);
     }
-    if (resp.drag_stopped() || resp.clicked())
+    // (a release on a frame the tool never saw, the view zooming, ends the stroke all the same: left open, the next
+    // click would be drawn into it)
+    let let_go = matches!(app.gesture, Some(Gesture::Spot { .. })) && !ui.input(|i| i.pointer.any_down());
+    if (resp.drag_stopped() || resp.clicked() || let_go)
         && let Some(Gesture::Spot { points }) = app.gesture.take()
     {
         let mode = match app.ui.tool.as_str() {
@@ -6724,13 +6851,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             }
             return;
         }
-        // The selection row's tool takes the stroke or click: Object and Colour key always select; the brush adds to
-        // (or subtracts from) the selected spot, and starts a new spot when none is selected (+ New). Heal and Clone
-        // make a spot of every stroke.
-        let target = selection_target(app, d);
-        let tool = app.ui.remove_sel_tool.clone().or_else(|| target.map(|_| "brush".to_string()));
-        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate") || target.is_some()) {
+        // With + New latched every click or stroke is a spot of its own; with Add or Subtract the brush works on the
+        // selected spot. Object and Colour key always select. Heal and Clone make a spot of every stroke.
+        let target = selection_target(app, d).filter(|_| app.ui.remove_sel_refine);
+        let picked = app.ui.remove_sel_tool.clone().filter(|t| t != "brush");
+        let tool = picked.or_else(|| target.map(|_| "brush".to_string()));
+        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate")) {
             let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
+            if target.is_none() && app.session.active_spot.is_some() {
+                let _ = app.run("spot.select", json!({"index": null}));
+            }
             let first = pts.first().copied().unwrap_or([0.5, 0.5]);
             let mut params = match tool.as_str() {
                 "brush" => json!({"kind": "brush", "op": op, "points": pts, "size": app.ui.remove_size}),
@@ -6771,7 +6901,7 @@ fn spot_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let size = d.spots.get(spot).map(|s| s.size).unwrap_or_default();
         let value = format!("{}, {} {:.0}%", crate::canvas_keys::position_text(at.x, at.y), crate::i18n::tr("size"), size * 100.0);
         let keys = crate::canvas_keys::handle(ui, &format!("spot:{spot}:{}", if source { "source" } else { "target" }), &name, value, q);
-        if (keys.activated || keys.delta.is_some()) && app.session.active_spot != Some(spot) {
+        if (keys.activated || keys.delta.is_some()) && app.session.picked_spot() != Some(spot) {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         if let Some((dx, dy)) = keys.delta {
@@ -7703,6 +7833,21 @@ mod tests {
         assert_eq!(prefetch_at_once(true, big, screen), 2);
         assert_eq!(prefetch_at_once(true, 0, screen), 1, "at least one: the swipe stays instant");
         assert_eq!(prefetch_at_once(true, u64::MAX, (usize::MAX, usize::MAX)), 1);
+    }
+
+    #[test]
+    fn separate_dabs_are_outlined_as_separate_circles() {
+        // two dots a long way apart: two rings of the brush's size, nothing between them
+        let loops = super::extract_dab_contour(&[Pos2::new(100.0, 100.0), Pos2::new(2600.0, 900.0)], 8.0, 20.0);
+        assert_eq!(loops.len(), 2, "{}", loops.len());
+        for ring in &loops {
+            let c = if ring.first().is_some_and(|p| p.x < 1000.0) { Pos2::new(100.0, 100.0) } else { Pos2::new(2600.0, 900.0) };
+            assert!(ring.iter().all(|p| p.distance(c) < 9.5), "no wider than the brush");
+        }
+        // as one painted stroke, the same two points are one shape
+        assert!(super::extract_stroke_contour(&[Pos2::new(100.0, 100.0), Pos2::new(300.0, 100.0)], 8.0, 20.0).len() == 1);
+        assert!(super::extract_dab_contour(&[], 8.0, 20.0).is_empty());
+        assert!(super::extract_dab_contour(&[Pos2::new(f32::NAN, 1.0)], 8.0, 20.0).is_empty());
     }
 
     #[test]
