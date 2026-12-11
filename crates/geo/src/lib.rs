@@ -16,7 +16,7 @@ pub mod places;
 mod robust_tests;
 pub mod tiles;
 pub mod tracks;
-mod unzip;
+pub mod unzip;
 
 pub use cluster::{Cluster, cluster};
 pub use mercator::{LatLon, TileKey, distance_m};

@@ -82,6 +82,35 @@ pub fn spawn_tracked<T: Send + 'static>(
     )
 }
 
+/// [`spawn_tracked`] that says which activity row it made (a command's reply names it).
+pub fn spawn_tracked_id<T: Send + 'static>(
+    app: &mut LccApp,
+    label: &str,
+    kind: &'static str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
+    done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
+) -> Result<u64, String> {
+    let guard = app.session.activity.start(kind, label, Cancel::Flag(cancel));
+    let (id, handle) = (guard.id(), guard.handle());
+    #[cfg(test)]
+    let delay = app.tasks.start_delay;
+    start(
+        app,
+        label,
+        Some(guard),
+        move || {
+            #[cfg(test)]
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            work(handle)
+        },
+        done,
+    )?;
+    Ok(id)
+}
+
 fn start<T: Send + 'static>(
     app: &mut LccApp,
     label: &str,

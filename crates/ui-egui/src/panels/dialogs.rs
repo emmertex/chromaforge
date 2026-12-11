@@ -194,7 +194,6 @@ pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md
 pub(crate) fn window_id(dialog: &Dialog) -> egui::Id {
     let own = match dialog {
         Dialog::Import { .. } => "app-import-dialog",
-        Dialog::Print => "app-print-dialog",
         Dialog::Export { .. } => "app-export-dialog",
         // (its own id: the size the user gives it doesn't carry over to the other dialogs)
         Dialog::PresetsManager { .. } => crate::panels::presets_manager::WINDOW,
@@ -313,8 +312,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
         Dialog::BookPrefs { .. } => "Book Preferences",
         Dialog::EmailPhoto { .. } => "Email Photo",
-        Dialog::SlideshowExport { .. } => "Export Slideshow",
-        Dialog::Print => "Print",
         Dialog::Merge { opts } => opts.title(),
         Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
         Dialog::ConfirmDeleteSources { .. } => "Delete Merge Sources",
@@ -325,6 +322,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::ConfirmPurge { .. } => "Delete Permanently",
         Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
         Dialog::MovePhotos { .. } => "Move Photos",
+        Dialog::MoveFolder { .. } => "Move Folder",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
             "Import Capture One Catalog"
@@ -370,8 +368,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // own so the size it is given doesn't carry over to the other dialogs. Its content scrolls
     // rather than growing the window when the options below the grid get taller (e.g. Copy).
     let import = matches!(dlg, Dialog::Import { .. });
-    // The Print dialog sizes itself to the window and scrolls its settings column on its own.
-    let print = matches!(dlg, Dialog::Print);
     // Export lays out its own columns (presets beside the settings, which scroll) and can be made
     // wider (a large UI font); its height follows its content, capped to the window.
     let export = matches!(dlg, Dialog::Export { .. });
@@ -448,7 +444,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::Update => 500.0,
             Dialog::About => 480.0,
             Dialog::WhatsNew => whats_new_width(screen.width()),
-            Dialog::Print => 1100.0,
             Dialog::FaceModel { .. } => 460.0,
             Dialog::LightroomCatalog { .. } => 440.0,
             Dialog::LightroomDestination { .. } => 480.0,
@@ -456,7 +451,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
             // (the preset column beside a form: its label column, then the controls)
             Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
-            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::SlideshowExport { .. } | Dialog::EmailPhoto { .. } => 480.0,
+            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::EmailPhoto { .. } => 480.0,
             Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
             // (a wider column than most: the weight sliders sit beside their labels)
             Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
@@ -493,7 +488,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     | Dialog::CaptureTime { .. }
                     | Dialog::LabelNames { .. }
                     | Dialog::Watermark { .. }
-                    | Dialog::SlideshowExport { .. }
             );
             let search_choices =
                 if matches!(dlg, Dialog::AdvancedSearch { .. }) { crate::advanced_search::choices(app) } else { Default::default() };
@@ -894,6 +888,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     max_per_person,
                     rebuild_embeddings,
                     recognize_after,
+                    skip_unlikely,
                 } => {
                     ui.label(egui::RichText::new(crate::i18n::tr("Named, ignored, and manually drawn face regions are preserved by scans.")).color(t.text_label));
                     ui.add_space(4.0);
@@ -1090,6 +1085,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     .fixed_decimals(2),
                             );
                             crate::widgets::register(ui.ctx(), "field:faceMaintenanceMinScore", r.rect);
+                        }
+                        if matches!(mode.as_str(), "detect" | "new") {
+                            ui.add_space(4.0);
+                            let r = crate::dialog_frame::checkbox(ui, skip_unlikely, crate::i18n::tr("Skip photos unlikely to have faces"));
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceSkipUnlikely", r.rect);
+                            if *skip_unlikely {
+                                crate::dialog_frame::note(
+                                    ui,
+                                    egui::RichText::new(crate::i18n::tr(
+                                        "Each photo is looked at whole first; where that finds no face, the slower search for small faces is left out. Rescan and Merge searches them in full.",
+                                    ))
+                                    .color(t.text_dim),
+                                );
+                            }
                         }
                         if mode == "rescan" {
                             ui.add_space(4.0);
@@ -1753,7 +1762,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // any setting of the copied photo, also one the copy left out (upstream #3148)
                     let _ = group_checklist(ui, "pasteGroup", groups, None);
                 }
-                Dialog::SlideshowExport { settings } => slideshow_export_body(app, ui, settings),
                 Dialog::CropOverlays { picked } => crop_overlays_body(ui, picked),
                 Dialog::BookPrefs { prefs } => book_prefs_body(ui, prefs),
                 Dialog::ContactSheet { options } => {
@@ -1999,7 +2007,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(what);
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
                 }
-                Dialog::ConfirmDelete { count, disk_files } => {
+                Dialog::ConfirmDelete { count, disk_files, .. } => {
                     let what = if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
                     if *disk_files > 0 && app.session.trash.is_some() {
                         ui.label(if *count == 1 {
@@ -2036,6 +2044,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let n = ids.len();
                     ui.label(crate::i18n::tr_format!("Move {n} photo{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
+                    ui.add_space(4.0);
+                    let c = crate::dialog_frame::checkbox(ui, dont_ask, crate::i18n::tr("Don't ask again"));
+                    crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
+                    c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
+                }
+                Dialog::MoveFolder { name, into_name, dont_ask, .. } => {
+                    ui.label(crate::i18n::tr_format!("Move the folder “{}” into “{}”?", name, into_name));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Everything in it moves on disk and its photos follow. Edit → Undo moves it back."))
+                            .color(t.text_dim),
+                    );
                     ui.add_space(4.0);
                     let c = crate::dialog_frame::checkbox(ui, dont_ask, crate::i18n::tr("Don't ask again"));
                     crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
@@ -2275,10 +2295,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     });
                 }
-                Dialog::Print => crate::print_view::body(app, ui, &t),
             };
-            // the import review and Print size and scroll themselves
-            if import || print || export || presets {
+            // the import review sizes and scrolls itself
+            if import || export || presets {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2318,13 +2337,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::LightroomResult { .. } => "Close",
                     _ => "Cancel",
                 };
-                if let Dialog::ConfirmDelete { disk_files, .. } = &dlg
+                if let Dialog::ConfirmDelete { disk_files, ids, .. } = &dlg
                     && *disk_files > 0
                     && app.session.trash.is_some()
                 {
                     // (on the left of the row: Cancel and the confirm sit on the right)
                     if crate::button::Button::new("Delete from Disk").widget("button:dialogDeleteFromDisk").show(ui).clicked() {
-                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true})) {
+                        // the photos the dialog asked about, not the selection now (issue #1588)
+                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
                             app.toast_error(ui.ctx(), e);
                         }
                         close = true;
@@ -2361,8 +2381,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::Timelapse { .. } => "Choose File…",
                     Dialog::RunPresets { .. } => "Export",
                     Dialog::EmailPhoto { .. } => "Export",
-                    Dialog::SlideshowExport { .. } => "Export…",
-                    Dialog::Print => "Print to PDF…",
                     Dialog::Merge { .. } => "Merge",
                     Dialog::PixelShiftOffer { .. } => "Pixel Shift",
                     Dialog::ConfirmDeleteSources { .. } => "Delete",
@@ -2377,7 +2395,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ConfirmPurge { .. } => "Delete Permanently",
                     Dialog::ConfirmRemoval { .. } => "Remove",
                     Dialog::SaveEffect { .. } => "Create",
-                    Dialog::MovePhotos { .. } => "Move",
+                    Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } => "Move",
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
                     Dialog::MoveKeyword { .. } => "Merge Keywords",
                     Dialog::KeywordSet { .. } => "Save",
@@ -2555,8 +2573,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::Timelapse { .. }
                         | Dialog::RunPresets { .. }
                         | Dialog::EmailPhoto { .. }
-                        | Dialog::SlideshowExport { .. }
-                        | Dialog::Print
                         | Dialog::NewAlbum { .. }
                         | Dialog::NewSmartAlbum { .. }
                         | Dialog::SmartRules { .. }
@@ -2601,6 +2617,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 {
                     let total = r.field("total").as_u64().unwrap_or(0);
                     app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+                } else if r.field("state").as_str() == Some("complete") {
+                    // nothing in scope needed work: say so now, the background pump has no run to report
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(ctx, crate::panels::faces::scan_summary(&r));
+                } else if r.field("state").as_str() == Some("scanning") {
+                    let (total, skipped) = (r.field("total").as_u64().unwrap_or(0), r.field("skipped").as_u64().unwrap_or(0));
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.",
+                            photos = total,
+                            skipped = skipped
+                        ),
+                    );
                 }
                 close = true;
             }
@@ -2616,8 +2646,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 close = true;
             }
+            // a folder made or renamed is shown in Folders, in its place (issue #2000)
+            Ok(r) if matches!(&dlg, Dialog::TextPrompt { command, .. } if command == "folder.create" || command == "folder.rename") => {
+                if let Some(path) = r.field("path").as_str() {
+                    crate::panels::left::show_folder(app, path);
+                }
+                close = true;
+            }
             // a prompt (Rename Folder, …) that is refused closes and says why
-            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::TextPrompt { .. }) => {
+            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } | Dialog::TextPrompt { .. }) => {
                 app.toast_error(ctx, e);
                 close = true;
             }
@@ -3487,6 +3524,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             max_per_person,
             rebuild_embeddings,
             recognize_after,
+            skip_unlikely,
         } => {
             if mode == "reset" {
                 let result = app.run("faces.reset", json!({"confirmed": confirm_reset}))?;
@@ -3548,6 +3586,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             if mode == "rescan" {
                 *params.field_mut("behavior") = json!(behavior);
+            }
+            if matches!(mode.as_str(), "detect" | "new") && *skip_unlikely {
+                *params.field_mut("skipUnlikely") = json!(true);
             }
             let result = app.run("faces.maintain", params)?;
             app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
@@ -3655,8 +3696,6 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::Timelapse { .. } => app.run("app.timelapse", crate::timelapse_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::RunPresets { .. } => app.run("app.runPresets", crate::run_presets_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::EmailPhoto { .. } => app.run("app.emailPhoto", crate::email_photo::dialog_params(dlg).unwrap_or_default()),
-        Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
-        Dialog::Print => app.run("app.print", json!({})),
         Dialog::CropOverlays { picked } => app.run("view.cropOverlays", json!({"overlays": picked})),
         Dialog::BookPrefs { prefs } => app.run("book.preferences", json!(prefs)),
         Dialog::CopySettings { groups, masks_off } => {
@@ -3685,6 +3724,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::ConfirmDeleteSources { id, .. } => crate::merge::delete_sources(app, *id),
         Dialog::Enhance { opts } => crate::enhance_ui::confirm(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        // the photos the dialog asked about, not the selection now (issue #1588); a dialog restored
+        // from an older state file has none and falls back to the selection
+        Dialog::ConfirmDelete { ids, .. } if !ids.is_empty() => app.run("photo.delete", json!({"ids": ids})),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::ConfirmPurge { all: true, .. } => app.run("library.emptyRecentlyDeleted", json!({})),
         Dialog::ConfirmPurge { .. } => app.run("photo.deletePermanently", json!({})),
@@ -3702,6 +3744,14 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 app.ui.settings.ask_before_move = false;
             }
             Ok(json!({"moved": moved}))
+        }
+        Dialog::MoveFolder { path, into, dont_ask, .. } => {
+            let r = crate::panels::left::move_folder(app, path, into)?;
+            // only a move that happened turns the question off
+            if *dont_ask {
+                app.ui.settings.ask_before_move = false;
+            }
+            Ok(r)
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom or Capture One Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {
@@ -3774,15 +3824,13 @@ fn prompt_verb(command: &str) -> &'static str {
         | "mask.renameEffect"
         | "printui.renameTemplateFolder"
         | "slideshow.renameTemplateFolder"
-        | "app.renameLibrary"
-        | "print.template.folder.rename" => "Rename",
+        | "app.renameLibrary" => "Rename",
         "folder.create"
         | "mask.setEffectGroup"
         | "app.newLibrary"
         | "preset.createGroup"
         | "printui.createTemplateFolder"
-        | "slideshow.createTemplateFolder"
-        | "print.template.folder.create" => "Create",
+        | "slideshow.createTemplateFolder" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet"
         | "printui.saveCreation"
@@ -5504,59 +5552,6 @@ fn book_prefs_body(ui: &mut egui::Ui, prefs: &mut crate::book::BookPrefs) {
         let r = crate::dialog_frame::checkbox(ui, value, crate::i18n::tr(label));
         crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
     }
-}
-
-fn slideshow_export_body(app: &mut LccApp, ui: &mut egui::Ui, settings: &mut lcc_engine::slideshow_export::ExportSettings) {
-    use lcc_engine::slideshow_export::{ExportSettings, Format};
-    let t = Tokens::get(ui.ctx());
-    let photos = app.session.visible_cloned().len();
-    let slide = app.session.slideshow.slide_duration;
-    let (intro, ending) = app.session.slide_titles.durations(slide);
-    let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());
-    let seconds = photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0);
-    let summary = crate::i18n::tr_format!(
-        "{n} photos in view · {slides} slides · {time}",
-        n = photos,
-        slides = photos + titles,
-        time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64)
-    );
-    crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
-    let before = settings.format;
-    choices(ui, "Format", "slideshowExportFormat", &[(Format::Pdf, "PDF"), (Format::Jpeg, "JPEG"), (Format::Video, "Video")], &mut settings.format);
-    if settings.format != before {
-        *settings = ExportSettings { full_screen: settings.full_screen, ..ExportSettings::for_format(settings.format) };
-    }
-    match settings.format {
-        Format::Video => {
-            choices(ui, "Size", "slideshowExportSize", &[(720, "720p"), (1080, "1080p")], &mut settings.size);
-            choices(ui, "Frame rate", "slideshowExportFps", &[(24, "24 fps"), (30, "30 fps")], &mut settings.fps);
-            let mut webm = settings.container == "webm";
-            choices(ui, "Container", "slideshowExportContainer", &[(false, "MP4"), (true, "WebM")], &mut webm);
-            settings.container = if webm { "webm".into() } else { "mp4".into() };
-        }
-        _ => {
-            choices(ui, "Size", "slideshowExportSize", &[(1024, "1024 px"), (1920, "1920 px"), (3840, "3840 px")], &mut settings.size);
-        }
-    }
-    field(ui, "Quality", |ui| {
-        let r = ui.add(egui::Slider::new(&mut settings.quality, 1..=100));
-        crate::widgets::register(ui.ctx(), "slider:slideshowExportQuality", r.rect);
-    });
-    let note = match settings.format {
-        Format::Pdf => {
-            let r = crate::dialog_frame::checkbox(ui, &mut settings.full_screen, crate::i18n::tr("Automatically show full screen"));
-            crate::widgets::register(ui.ctx(), "check:slideshowExportFullScreen", r.rect);
-            "One page per slide (the long side in pixels = points), with the slide duration and fade for the viewer's presentation mode."
-        }
-        Format::Jpeg => "Numbered JPEG files (name-001.jpg…) in a new folder named in the next step.",
-        Format::Video => "AV1 video, each slide held for its duration with its fades. No sound: music is not exported yet.",
-    };
-    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
-    crate::dialog_frame::note(
-        ui,
-        egui::RichText::new(crate::i18n::tr("Slides use the slideshow's layout, overlays and intro and ending screens, in view order."))
-            .color(t.text_dim),
-    );
 }
 
 fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {

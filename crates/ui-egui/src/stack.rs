@@ -113,7 +113,7 @@ pub fn layout(app: &LccApp, ctx: &egui::Context) -> Stack {
     let m = app.ui.settings.messages.clone();
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
     let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
-    let top = m.from_top(app.ui.slideshow.is_some());
+    let top = m.from_top(crate::slideshow_show::full_screen_playing(app));
     let gap = m.edge_gap();
 
     let mut entries: Vec<(Entry, Slot, f64)> = Vec::new();

@@ -11,6 +11,8 @@
 //! - [`encoder`], [`tokenizer`], [`weights`] and [`clip`]: clean-room MIT CLIP ViT + BPE text transformer encoder on
 //!   `candle-core`.
 //! - [`tags`]: AI keywords (#1945): zero-shot CLIP keywords over a vocabulary of words.
+//! - [`aesthetic`]: the AI aesthetic score (#488), a linear head on CLIP embeddings (zero-shot from captions, or fitted
+//!   to the user's ratings).
 //! - [`store`]: versioned binary embedding cache (`ml-embeddings-<id>.bin`) with atomic writes and torn-tail recovery.
 //!
 //! It is pure `std` (no `unsafe`, no C), and never panics: a job that panics ends as [`Outcome::Failed`], and the
@@ -22,6 +24,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod accel;
+pub mod aesthetic;
 pub mod bart;
 pub mod caption;
 #[cfg(not(target_arch = "wasm32"))]
