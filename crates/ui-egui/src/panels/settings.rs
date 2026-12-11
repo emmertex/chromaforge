@@ -1106,6 +1106,10 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if check(ui, "settings.autoReadXmp", &mut xmp.auto_read, "Automatically read XMP sidecars other apps changed (photos unchanged here)") {
         let _ = app.run("library.xmpPreferences", json!({"autoRead": xmp.auto_read}));
     }
+    // issue #1769: off by default, as a scan of a whole library would otherwise rewrite every sidecar
+    if check(ui, "settings.writeAnalysisXmp", &mut xmp.write_analysis, "Write quality and culling scores into XMP sidecars") {
+        let _ = app.run("library.xmpPreferences", json!({"writeAnalysis": xmp.write_analysis}));
+    }
     row(ui, t, crate::i18n::tr("Sidecar names"), |ui| {
         use lcc_engine::sidecar::SidecarNaming as N;
         let mut n = xmp.naming;

@@ -82,6 +82,13 @@ import { Aside } from '@astrojs/starlight/components';
 - The pixels are measured on the processor, several photos at once; a scan runs in the background, so you can keep working while it goes.
 - A scan reads each photo's largest preview rather than its full-size render, which is what makes a whole library quick to score.
 
+## Seeing and clearing the results
+
+- **Info panel**: a scanned photo shows an **Image Quality** card with its score out of 100, the verdict (Accepted, Pending or Rejected), and the four factors — **Sharpness**, **Noise**, **Exposure** and **Compression** (a dash on a raw, where compression isn't measured).
+- **Clear Analysis Results** (the Info panel button, or **Library ▸ Clear Analysis Results** for the selected photos) removes the stored scan and any Assisted Culling result in one undo step. The flags and ratings a scan wrote stay on the photos. From a script, `photo.clearAnalysis` takes `what: "quality"` or `"culling"` to clear only one, and `scope: "folder"` or `"collection"` for a whole folder or collection.
+
+- **Keeping the scores with the files**: turn on **Settings ▸ Write quality and culling scores into XMP sidecars** and the scores are written into each photo's sidecar (in the app's own namespace, never as keywords or into exports), and read back when the photos are imported into another catalog.
+
 ## Sorting and filtering
 
 - **Sort**: the bottom bar's and **View ▸ Sort**'s **Quality** orders the grid by score; photos no scan scored come first ascending (last descending).
