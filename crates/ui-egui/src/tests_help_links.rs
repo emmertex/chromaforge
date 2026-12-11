@@ -51,6 +51,8 @@ fn settings_help_links_name_known_topics_and_open_the_manual() {
         "smartPreviews",
         "sam3",
         "semanticSearch",
+        // shown once the AI model folder lists a model, like semanticSearch
+        "aiAesthetic",
         "autoOrient",
         "faceScan",
         "denoiseModels",
