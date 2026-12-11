@@ -316,13 +316,48 @@ pub type PreviewLoader = Arc<dyn Fn(&str, usize) -> Option<Rgba8> + Send + Sync>
 pub type MakeProduct = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
 /// A raw photo's cached AI-denoised picture (see [`crate::denoise`]): where the file is and the key it must have been
-/// made with. A file that is missing, damaged or made for something else is a cache miss, never an error.
-#[derive(Clone)]
+/// made with. A file that is missing, damaged or made for something else is a cache miss, never an error; a damaged
+/// one is also reported to `damage`, so the session can stop counting the photo as denoised (issue #1947).
+#[derive(Clone, Default)]
 pub struct DenoiseSpec {
     pub product: std::path::PathBuf,
     pub key: String,
     /// Run before the picture is read, by a job that must not render without it (an export).
     pub make: Option<MakeProduct>,
+    /// Where a read that finds the file damaged says so.
+    pub damage: DamageLog,
+}
+
+/// Cached denoised pictures that a read found damaged (a strip failing its checksum), with why, until the session
+/// takes them. Shared between the session's [`DenoiseIndex`] and the loads it starts; a poisoned lock is still used.
+#[derive(Clone, Default)]
+pub struct DamageLog(Arc<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>>);
+
+impl DamageLog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<std::path::PathBuf, String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The picture at `path` is damaged (`why`). At most one entry a file: a second report replaces the first.
+    pub fn report(&self, path: &std::path::Path, why: String) {
+        let mut m = self.lock();
+        // (bounded: a session reads one picture at a time per job, and takes them every frame)
+        if m.len() < 4096 || m.contains_key(path) {
+            m.insert(path.to_path_buf(), why);
+        }
+    }
+
+    /// Every report so far, emptied.
+    pub fn take(&self) -> Vec<(std::path::PathBuf, String)> {
+        let mut v: Vec<_> = self.lock().drain().collect();
+        v.sort();
+        v
+    }
+
+    /// The report for `path`, removed.
+    pub fn take_path(&self, path: &std::path::Path) -> Option<String> {
+        self.lock().remove(path)
+    }
 }
 
 /// Decodes a raw file once and develops it twice: as usual, and from the denoised picture in `spec` when that can be
@@ -617,9 +652,32 @@ impl SourceRef {
                     None => true,
                 };
                 if made {
-                    pair(path, max_edge, spec, options.clone()).and_then(|(image, twin, info)| {
+                    let mut got = pair(path, max_edge, spec, options.clone());
+                    // An export that finds the cached picture damaged (issue #1947) removes it and makes it again, once:
+                    // it would have made it had it been missing, and the damaged file is of no use to anything.
+                    if let (Some(make), Ok((_, None, _))) = (&spec.make, &got)
+                        && spec.damage.take_path(&spec.product).is_some()
+                    {
+                        match std::fs::remove_file(&spec.product) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "the saved AI Denoise picture of this photo is damaged and could not be removed ({e}); delete {} and export again",
+                                    spec.product.display()
+                                ));
+                            }
+                        }
+                        if make()? {
+                            got = pair(path, max_edge, spec, options.clone());
+                        }
+                    }
+                    got.and_then(|(image, twin, info)| {
                         if spec.make.is_some() && twin.is_none() {
-                            return Err("the cached AI Denoise picture could not be read; clear the denoise cache and retry".into());
+                            let why = spec.damage.take_path(&spec.product).map_or_else(String::new, |w| format!(" ({w})"));
+                            return Err(format!(
+                                "the saved AI Denoise picture of this photo could not be read{why}; set its Denoise to 0 to export it without"
+                            ));
                         }
                         Ok(DecodedSource {
                             image: Arc::new(image),
@@ -820,6 +878,8 @@ pub struct DenoiseIndex {
     ready: std::collections::HashMap<PhotoId, DenoiseSpec>,
     /// Reads the pictures (`None`: this build cannot, and nothing is ever ready).
     pub loader: Option<PairLoader>,
+    /// Pictures found damaged when read: every spec the session makes reports here.
+    pub damage: DamageLog,
 }
 
 impl DenoiseIndex {
@@ -4593,7 +4653,7 @@ mod tests {
         // the denoised picture became ready while the render ran
         let pair: PairLoader = Arc::new(|_, _, _, _| Err("not read in this test".into()));
         s.media.denoise.loader = Some(pair);
-        s.media.denoise.set(id, DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), make: None });
+        s.media.denoise.set(id, DenoiseSpec { product: "denoised.bin".into(), key: "k".into(), ..Default::default() });
         s.media.forget(id);
         s.accept_replaced(&r);
         assert!(!s.media.has_source(id, r.level), "the plain source is not kept");
@@ -4612,7 +4672,7 @@ mod tests {
         let id = s.active().unwrap();
         let pair: PairLoader = Arc::new(|_, _, _, _| Ok((Rgb32f::new(64, 64), Some(Rgb32f::new(64, 64)), SourceInfo::default())));
         s.media.denoise.loader = Some(pair.clone());
-        let spec = |key: &str| DenoiseSpec { product: format!("{key}.bin").into(), key: key.into(), make: None };
+        let spec = |key: &str| DenoiseSpec { product: format!("{key}.bin").into(), key: key.into(), ..Default::default() };
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic-twin.arw".into(),
