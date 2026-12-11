@@ -23,6 +23,7 @@ Namespace prefix `lc:` resolves to `xmp_namespace_uri` / `xmp_namespace_prefix` 
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
+| Quality and culling scores (only with `library.xmpPreferences {writeAnalysis: true}`, off by default; never in exports) | `lc:qualityScore`, `lc:qualityVerdict` (`accepted`/`pending`/`rejected`), `lc:qualitySharpness`/`Noise`/`Exposure`/`Compression` (0–100); `lc:sharpness` (0–100), `lc:clipped` (0–1), `lc:eyesOpen` (0–1), `lc:aesthetic` and `lc:aiAesthetic` (1–10), `lc:cullScore` (0–1), `lc:suggestedStars` (1–5). Read back on import and Read Metadata from File (clamped to range); the burst group and what a scan wrote onto the photo stay in the catalog. Turning the option off removes them at the next write (`lc:*` is owned) |
 | Develop settings | `lc:settings` (exact JSON `DevelopSettings`; absent `process` → V1, [process-versions.md](process-versions.md)) |
 
 Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`, `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:CaptionWriter`/`Category`/`SupplementalCategories`, `Iptc4xmpCore:SubjectCode`, `photoshop:City`/`State`/`Country`.

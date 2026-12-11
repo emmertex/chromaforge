@@ -4170,6 +4170,7 @@
   "Write XMP Sidecars": "XMP サイドカーを書き出す",
   "Write XMP for Immich": "Immich 用に XMP を書き込み",
   "Write photo metadata": "写真のメタデータの書き込み",
+  "Write quality and culling scores into XMP sidecars": "品質とカリングのスコアを XMP サイドカーに書き込む",
   "Write star ratings onto photos the scan can rate": "スキャンで評価できる写真に星評価を書き込む",
   "Write the flags onto photos you have not flagged": "自分で設定していない写真にフラグを書き込む",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "外部ライブラリの写真はサイドカー全体を書き出し、管理対象の写真は評価、説明、日付、場所、タグを Immich に送信します",

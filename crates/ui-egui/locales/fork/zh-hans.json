@@ -4105,6 +4105,7 @@
   "Write XMP Sidecars": "写入 XMP 附属文件",
   "Write XMP for Immich": "为 Immich 写入 XMP",
   "Write photo metadata": "写入照片元数据",
+  "Write quality and culling scores into XMP sidecars": "将质量和筛选评分写入 XMP 附属文件",
   "Write star ratings onto photos the scan can rate": "把星级评分写入扫描能评分的照片",
   "Write the flags onto photos you have not flagged": "把标记写入您尚未标记的照片",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "为外部图库照片写入完整附属文件，并把受管照片的评分、描述、日期、地点和标签发送到 Immich",
