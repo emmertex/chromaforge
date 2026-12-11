@@ -41,7 +41,14 @@ Shared queue/device/model backend (`crates/ml`, `lcc-ml`, L3) for semantic searc
 - **Engine (`crates/engine/src/ml_tags.rs`):** `photo.aiKeywords {ids?, skipTagged?: true, apply?: true, writeFiles?, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?}`: words job `aikw:words` (vectors cached per model tag + list), photos not yet in the search index queued at interactive priority, then one `"AI Keywords"` `SetMeta` batch. Skips photos that already have keywords. Sidecars written with `writeFiles` or XMP auto-write. Activity row `mlKeywords` (`"Finding keywords · n of m"`); background runs finish in `ml.pump` (`keywordsBusy`, `keywordsDone`).
 - **`ml.keywords.settings {builtin?, extra?, banned?, maxKeywords?, minScore?, minZ?, parent?, reset?}`** → saved as `<models>/ai-keywords.json` (read capped, out-of-range values reset).
 - **UI:** Metadata ▸ Find Keywords with AI; toast on finish; missing CLIP offers Settings ▸ AI Models.
-- **Next:** Florence-2-base captions via ONNX Runtime (desktop), written to `meta.caption`.
+
+## AI captions (#1945)
+
+- **Model:** `onnx-community/Florence-2-base-ft` (Microsoft, MIT) at a pinned revision, int8 `*_quantized.onnx` graphs `vision_encoder`, `embed_tokens`, `encoder_model`, `decoder_model` (no past; SHA-256 from the HF LFS listing) + `vocab.json`/`merges.txt` (non-LFS, pinned by size). Downloaded on request into `<models>/florence2-base-ft` (`ml.captions.download {acknowledged:true}`, `ml.captions.status`, `ml.captions.remove`).
+- **`lcc_onnxrt`:** sessions take int64 inputs too (`Value::I64`, `run_values`), type-checked against the graph.
+- **`lcc_ml::bart`:** BART/GPT-2 byte-level BPE tokenizer (encode with bos/eos, decode skipping specials). **`lcc_ml::caption::Florence2`:** 768×768 ImageNet-normalised pixels → image features, prepended to the task prompt's embeddings → encoder → greedy decoder from `[eos, bos]` with no repeated trigram, stop at eos, at most 256 tokens. `Detail` = short / detailed / paragraph prompts.
+- **Engine (`crates/engine/src/ml_captions.rs`):** `photo.aiCaption {ids?, detail?, overwrite?: false, apply?: true, writeFiles?, wait?, budgetMs?}`: one job `caption:<id>` per photo (768 px preview, model loaded lazily, GPU first then CPU), then one `"AI Captions"` step setting `meta.caption`. Sidecars as for keywords. Activity row `mlCaptions`; background runs finish in `ml.pump` (`captionsBusy`, `captionsDone`). Missing model → `ModelMissing(Captioner)`; the UI offers the download with its licence and size.
+- **Tests:** toy Florence-layout graphs run through the real ONNX Runtime (`a_toy_model_in_the_real_layout_writes_its_caption`); the real model is not run in CI.
 
 ## Next & tests
 

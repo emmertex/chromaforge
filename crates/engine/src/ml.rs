@@ -41,6 +41,10 @@ pub(crate) mod orient;
 #[path = "ml_tags.rs"]
 pub(crate) mod tags;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_captions.rs"]
+pub(crate) mod captions;
+
 /// What a job hands back; its owner (known by the job's key) downcasts it.
 pub(crate) type Output = Box<dyn Any + Send>;
 
@@ -401,6 +405,9 @@ pub(crate) struct State {
     /// AI keyword runs (`photo.aiKeywords`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tags: tags::State,
+    /// AI caption runs (`photo.aiCaption`) and the caption model.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) captions: captions::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -473,6 +480,8 @@ impl Default for State {
             orient: orient::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
             tags: tags::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            captions: captions::State::default(),
             query_queue: None,
             preference: None,
             device_choice: Arc::new(Mutex::new(None)),
@@ -1733,6 +1742,13 @@ impl Session {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rest) = f.key.strip_prefix(captions::KEY)
+                && let Ok(raw_id) = rest.parse::<u64>()
+            {
+                self.caption_finished(PhotoId(raw_id), f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if f.key == orient::FIT_TRAIN_KEY {
                 self.orient_fit_train_finished(f.outcome);
                 continue;
@@ -1791,6 +1807,8 @@ impl Session {
         self.orient_check_cancel();
         #[cfg(not(target_arch = "wasm32"))]
         self.tags_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.captions_check_cancel();
         if self.ml.fail_streak >= FAIL_STREAK_PAUSE && !self.ml.paused {
             log::warn!(
                 "ml: {} photos in a row could not be indexed; background indexing pauses until it is resumed (last: {})",
@@ -2018,11 +2036,15 @@ impl Session {
         let oriented = std::mem::take(&mut self.ml.orient.turned_unseen);
         let orient_busy = self.ml.orient.busy();
         let orient_fit_done = self.ml.orient.fit_done_unseen.take();
+        let captions_busy = self.ml.captions.busy();
+        let captions_done = self.ml.captions.done_unseen.take();
         let keywords_busy = self.ml.tags.busy();
         let keywords_done = self.ml.tags.done_unseen.take();
         Ok(json!({
             "keywordsBusy": keywords_busy,
             "keywordsDone": keywords_done,
+            "captionsBusy": captions_busy,
+            "captionsDone": captions_done,
             "oriented": oriented,
             "orientBusy": orient_busy,
             "orientFitDone": orient_fit_done,
@@ -2398,6 +2420,8 @@ impl Session {
         Ok(json!({
             "keywordsBusy": false,
             "keywordsDone": null,
+            "captionsBusy": false,
+            "captionsDone": null,
             "oriented": 0,
             "orientBusy": false,
             "orientFitDone": null,
@@ -2439,6 +2463,24 @@ impl Session {
 
     pub(crate) fn ml_keywords_settings(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("ml.keywords.settings", "AI keywords are not available in the web build"))
+    }
+
+    pub(crate) fn photo_ai_caption(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("photo.aiCaption", "AI captions are not available in the web build"))
+    }
+
+    pub(crate) fn ml_captions_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(
+            json!({"installed": false, "onnxRuntime": {"available": false, "reason": "AI captions are not available in the web build"}, "download": null, "running": null, "last": null}),
+        )
+    }
+
+    pub(crate) fn ml_captions_download(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.captions.download", "AI captions are not available in the web build"))
+    }
+
+    pub(crate) fn ml_captions_remove(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.captions.remove", "AI captions are not available in the web build"))
     }
 
     pub(crate) fn ml_orientation_fit(&mut self, _p: &Value) -> crate::Result<Value> {

@@ -8,7 +8,7 @@ use ort::ep::{self, ExecutionProvider};
 use ort::session::Session as OrtSession;
 use ort::value::{Tensor as OrtTensor, TensorElementType, ValueType};
 
-use crate::{Error, MAX_ELEMENTS, MAX_RANK, Provider, Runtime, Tensor, Want};
+use crate::{Elem, Error, MAX_ELEMENTS, MAX_RANK, Provider, Runtime, Tensor, Value, Want};
 
 struct Loaded {
     runtime: Runtime,
@@ -166,7 +166,7 @@ fn providers(env: &ort::environment::Environment) -> Vec<Provider> {
 
 pub(crate) struct Session(Mutex<OrtSession>);
 
-type LoadedSession = (Session, Provider, Vec<String>, Vec<String>);
+type LoadedSession = (Session, Provider, Vec<String>, Vec<Elem>, Vec<String>);
 
 pub(crate) fn load(rt: &Runtime, bytes: &[u8], want: Want, shape: &[usize]) -> Result<LoadedSession, Error> {
     let env = env()?;
@@ -270,28 +270,40 @@ fn session(
         Provider::Cpu => b,
     };
     let s = b.commit_from_memory(bytes).map_err(|e| Error::Load(e.to_string()))?;
-    let names = |outlets: &[ort::value::Outlet]| -> Result<Vec<String>, Error> {
-        outlets
-            .iter()
-            .map(|o| match o.dtype() {
-                ValueType::Tensor { ty: TensorElementType::Float32, .. } => Ok(o.name().to_string()),
-                other => Err(Error::Load(format!("`{}` is a {other}, only float32 tensors are supported", o.name()))),
-            })
-            .collect()
-    };
-    let inputs = names(s.inputs())?;
-    let outputs = names(s.outputs())?;
+    let mut inputs = Vec::new();
+    let mut input_types = Vec::new();
+    for o in s.inputs() {
+        let elem = match o.dtype() {
+            ValueType::Tensor { ty: TensorElementType::Float32, .. } => Elem::F32,
+            ValueType::Tensor { ty: TensorElementType::Int64, .. } => Elem::I64,
+            other => return Err(Error::Load(format!("`{}` is a {other}, only float32 and int64 inputs are supported", o.name()))),
+        };
+        inputs.push(o.name().to_string());
+        input_types.push(elem);
+    }
+    let outputs = s
+        .outputs()
+        .iter()
+        .map(|o| match o.dtype() {
+            ValueType::Tensor { ty: TensorElementType::Float32, .. } => Ok(o.name().to_string()),
+            other => Err(Error::Load(format!("`{}` is a {other}, only float32 outputs are supported", o.name()))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if inputs.is_empty() || outputs.is_empty() {
         return Err(Error::Load("the model has no inputs or no outputs".into()));
     }
-    Ok((Session(Mutex::new(s)), provider, inputs, outputs))
+    Ok((Session(Mutex::new(s)), provider, inputs, input_types, outputs))
 }
 
-pub(crate) fn run(s: &Session, names: &[String], inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+pub(crate) fn run(s: &Session, names: &[String], inputs: &[Value]) -> Result<Vec<Tensor>, Error> {
     guarded("running the model", || {
-        let mut values = Vec::with_capacity(inputs.len());
-        for (name, t) in names.iter().zip(inputs) {
-            let v = OrtTensor::from_array((t.shape.clone(), t.data.clone())).map_err(|e| Error::Input(e.to_string()))?;
+        let mut values: Vec<(&str, ort::value::DynValue)> = Vec::with_capacity(inputs.len());
+        for (name, v) in names.iter().zip(inputs) {
+            let v = match v {
+                Value::F32(t) => OrtTensor::from_array((t.shape.clone(), t.data.clone())).map(|t| t.into_dyn()),
+                Value::I64(t) => OrtTensor::from_array((t.shape.clone(), t.data.clone())).map(|t| t.into_dyn()),
+            }
+            .map_err(|e| Error::Input(e.to_string()))?;
             values.push((name.as_str(), v));
         }
         let mut session = s.0.lock().unwrap_or_else(PoisonError::into_inner);

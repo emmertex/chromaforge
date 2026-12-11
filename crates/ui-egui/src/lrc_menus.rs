@@ -246,6 +246,7 @@ const METADATA: &[&str] = &[
     "keyword.purgeUnused",
     "---",
     "photo.aiKeywords",
+    "photo.aiCaption",
 ];
 
 const VIEW: &[&str] = &[

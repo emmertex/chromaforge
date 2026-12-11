@@ -31,6 +31,8 @@ pub enum AiModel {
     Clip,
     /// The 4-way orientation classifier head fitted on top of CLIP (`ml.orientation.fit`, used by AI Auto Orient).
     OrientationClassifier,
+    /// Florence-2, which writes AI captions (`ml.captions.download`, used by `photo.aiCaption`).
+    Captioner,
 }
 
 /// The kind of an [`EngineError`] (or of an error a frontend raised itself: [`ErrorKind::Other`]).
