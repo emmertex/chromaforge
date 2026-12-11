@@ -17,6 +17,7 @@ pub const FILE: &str = "tether.json";
 pub const SESSION_TOKEN: &str = "{session}";
 pub const MAX_LISTING: usize = 100_000;
 const MAX_TAKEN: usize = 1_000_000;
+const MAX_VOUCHED: usize = 10_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -35,6 +36,9 @@ pub struct StudioSession {
     pub shots: usize,
     pub same_as_previous: bool,
     taken: BTreeSet<String>,
+    /// Shots the camera link wrote itself (complete the moment they appear: written under a
+    /// hidden name, then renamed): they don't wait for [`lcc_watch::QUIET`]. Dropped once taken.
+    vouched: BTreeSet<String>,
     /// Shots seen but not yet settled ([`lcc_watch`]); an older session file's `seen` is ignored.
     settle: lcc_watch::Settle<String>,
 }
@@ -60,18 +64,29 @@ pub fn safe_session_name(s: &str) -> String {
     if n.is_empty() { "Session".into() } else { n }
 }
 
-pub fn list_folder(folder: &Path) -> Result<Vec<(String, u64)>, String> {
+/// A folder's files: path, and the size and modification time the shared watched-folder rule
+/// ([`lcc_watch`]) settles them by.
+pub type Listing = Vec<(String, lcc_watch::Sig)>;
+
+/// The regular files of `folder` (links followed) whose names don't start with `.`, sorted.
+pub fn list_folder(folder: &Path) -> Result<Listing, String> {
+    list_folder_with(folder, |_| false)
+}
+
+/// [`list_folder`] that also leaves out the entries `hidden` says are (the engine passes the
+/// operating system's own notion, so a hidden file is left out here as in Auto Import).
+pub fn list_folder_with(folder: &Path, hidden: impl Fn(&std::fs::DirEntry) -> bool) -> Result<Listing, String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let mut out: Vec<(String, u64)> = rd
+    let mut out: Listing = rd
         .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && !hidden(e))
         .filter_map(|e| {
             let m = std::fs::metadata(e.path()).ok()?;
-            m.is_file().then(|| (e.path().to_string_lossy().to_string(), m.len()))
+            m.is_file().then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
         .take(MAX_LISTING)
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
@@ -95,19 +110,50 @@ impl StudioSession {
         write_atomic(&path, &body, &mut |f, b| std::io::Write::write_all(f, b))
     }
 
-    /// The shots of `listing` (paths and sizes) that settled since the last look and weren't taken yet
-    /// (the shared watched-folder rule, [`lcc_watch`]); they are taken now.
-    pub fn fresh(&mut self, listing: &[(String, u64)]) -> Vec<String> {
-        let candidates =
-            listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, n)| (p.clone(), lcc_watch::Sig::sized(*n)));
-        let out: Vec<String> = self.settle.look(candidates).into_iter().map(|(p, _)| p).collect();
+    /// The shots of `listing` that settled since the last look and weren't taken yet (the shared
+    /// watched-folder rule, [`lcc_watch`]: unchanged across two looks and left alone for
+    /// [`lcc_watch::QUIET`]); they are taken now.
+    pub fn fresh(&mut self, listing: &[(String, lcc_watch::Sig)]) -> Vec<String> {
+        self.fresh_at(listing, std::time::SystemTime::now())
+    }
+
+    /// [`StudioSession::fresh`] as of `now` (the clock the shots' modification times are held against).
+    pub fn fresh_at(&mut self, listing: &[(String, lcc_watch::Sig)], now: std::time::SystemTime) -> Vec<String> {
+        let candidates = listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, sig)| {
+            // a shot the link wrote is complete: its time is not waited for
+            let sig = if self.vouched.contains(p) { lcc_watch::Sig::sized(sig.size) } else { *sig };
+            (p.clone(), sig)
+        });
+        let out: Vec<String> = self.settle.look_at(candidates, now).into_iter().map(|(p, _)| p).collect();
+        for p in &out {
+            self.vouched.remove(p);
+        }
         if self.taken.len().saturating_add(out.len()) <= MAX_TAKEN {
             self.taken.extend(out.iter().cloned());
         }
         out
     }
 
-    pub fn skip_existing(&mut self, listing: &[(String, u64)]) {
+    /// Shots the camera link just wrote into the folder (complete: they need not be left alone
+    /// for [`lcc_watch::QUIET`] first; two scans that agree on their size take them).
+    pub fn vouch(&mut self, paths: &[String]) {
+        for p in paths {
+            if self.vouched.len() < MAX_VOUCHED {
+                self.vouched.insert(p.clone());
+            }
+        }
+    }
+
+    /// Shots [`StudioSession::fresh`] handed out whose import didn't run (it failed as a whole):
+    /// they are offered again once they settle again, instead of being lost to the session.
+    pub fn retry(&mut self, paths: &[String]) {
+        for p in paths {
+            self.taken.remove(p);
+            self.settle.forget(p);
+        }
+    }
+
+    pub fn skip_existing(&mut self, listing: &[(String, lcc_watch::Sig)]) {
         for (p, _) in listing.iter().take(MAX_LISTING) {
             if self.taken.len() < MAX_TAKEN {
                 self.taken.insert(p.clone());

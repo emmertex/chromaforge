@@ -135,7 +135,7 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
     configure(s, &mut ses, p, C)?;
     ses.active = true;
     if !resume && bool_or(p, "skipExisting", true) {
-        let listing = lcc_tether::list_folder(Path::new(&folder)).map_err(|e| bad(C, e))?;
+        let listing = list_session_folder(&folder).map_err(|e| bad(C, e))?;
         ses.skip_existing(&listing);
     }
     StudioSession::save(Some(&ses), &dir).map_err(|e| bad(C, e))?;
@@ -164,6 +164,12 @@ fn stop(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ses.to_json())
 }
 
+/// The session folder's shots, hidden as Auto Import hides them (a name starting with `.` or the
+/// operating system's hidden attribute).
+fn list_session_folder(folder: &str) -> std::result::Result<lcc_tether::Listing, String> {
+    lcc_tether::list_folder_with(Path::new(folder), crate::walk::is_hidden_entry)
+}
+
 fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "tether.scan";
     let (dir, ses) = load(s, C)?;
@@ -173,14 +179,27 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     if connection_tick() {
         camera_error = Some("camera: disconnected (cancelled)".to_string());
     }
-    if lcc_tether::link::connected()
-        && let Err(e) = lcc_tether::link::poll(Path::new(&ses.folder))
-    {
-        camera_error = Some(format!("camera: {e}"));
+    if lcc_tether::link::connected() {
+        match lcc_tether::link::poll(Path::new(&ses.folder)) {
+            Ok(downloaded) => ses.vouch(&downloaded),
+            Err(e) => camera_error = Some(format!("camera: {e}")),
+        }
+    }
+    // files a caller knows are complete (the camera link's own downloads of `tether.capture`)
+    if let Some(done) = p.get("complete").and_then(Value::as_array) {
+        let done: Vec<String> = done.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        ses.vouch(&done);
     }
     let listing = match p.get("listing").and_then(Value::as_array) {
-        Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))).collect(),
-        None => match lcc_tether::list_folder(Path::new(&ses.folder)) {
+        // [path, size] or [path, size, modification time in nanoseconds since 1970]
+        Some(l) => l
+            .iter()
+            .filter_map(|e| {
+                let modified = e.get(2).and_then(Value::as_u64);
+                Some((e.get(0)?.as_str()?.to_string(), lcc_watch::Sig { size: e.get(1)?.as_u64()?, modified }))
+            })
+            .collect(),
+        None => match list_session_folder(&ses.folder) {
             Ok(l) => l,
             // the card or share went away: say so, keep the session
             Err(e) => return Ok(json!({"active": true, "imported": [], "error": e})),
@@ -197,7 +216,11 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(r) => {
                 imported = ["imported", "restored"].iter().flat_map(|k| r[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
             }
-            Err(e) => error = Some(e.to_string()),
+            Err(e) => {
+                // an import that failed as a whole: its shots are offered again by the next scans
+                ses.retry(&fresh);
+                error = Some(e.to_string());
+            }
         }
         ses.imported(&imported);
         if ses.same_as_previous
@@ -298,7 +321,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     let files = lcc_tether::link::capture(&folder).map_err(|e| bad(C, e.to_string()))?;
     connection_tick();
     // downloaded files are complete: two scans import them now
-    s.execute("tether.scan", &json!({}))?;
+    s.execute("tether.scan", &json!({"complete": files}))?;
     let r = s.execute("tether.scan", &json!({}))?;
     Ok(json!({"files": files, "imported": r["imported"], "newest": r["newest"], "error": r["error"]}))
 }
@@ -425,7 +448,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import New Shots",
             [],
             None,
-            "{listing?: [[path, size]]}: imports the watched folder's new shots (a file whose size held still since the last scan); the newest becomes the selection → {active, imported: ids, newest, shots, error?}",
+            "{listing?: [[path, size, modified?: nanoseconds since 1970]], complete?: [path] (files the caller knows are finished)}: imports the watched folder's new shots (a file whose size and modification time held still since the last scan and that was left alone for 2 seconds; the camera link's own downloads need no wait); the newest becomes the selection → {active, imported: ids, newest, shots, error?}",
             always,
             scan
         ),

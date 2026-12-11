@@ -11,7 +11,8 @@
 //! (`lcc_tether::fresh`): change notifications ([`OsWatch`]) say when to look, polling covers
 //! folders the OS can't watch (and shares whose server sends nothing, every [`POLL_NOTIFIED`]), and
 //! a file is reported once it kept its size and modification time across two looks
-//! [`SETTLE_GAP`] apart (a file still being written waits). Files already there when a watch
+//! [`SETTLE_GAP`] apart and was left alone for [`lcc_watch::QUIET`] (a file still being written
+//! waits). Files already there when a watch
 //! starts (or resumes at start) are not reported; a file written again later is.
 //!
 //! What is due is handed to the plug-in's hook on a worker of its own
@@ -81,11 +82,25 @@ pub struct Due {
 /// What a look sees of a file (size and modification time): the shared watched-folder signature.
 type Sig = lcc_watch::Sig;
 
+/// Most unreadable places one look names ([`Listing::gaps`]); past it the whole folder is named.
+const MAX_GAPS: usize = 256;
+
 /// One look at a folder: its files with their [`Sig`], and whether the look stopped at
 /// [`MAX_SCAN_FILES`] or [`MAX_SCAN_ENTRIES`] (the listing is then not the whole folder).
 struct Listing {
     files: Vec<(PathBuf, Sig)>,
     truncated: bool,
+    /// Folders the look could not read all of (a subfolder that refused, an entry that couldn't be
+    /// read): what is below them is not in `files` though it may be there, so it is not forgotten.
+    gaps: Vec<PathBuf>,
+}
+
+/// Notes that `dir` could not be read all of (the whole of `root` once there are many such places).
+fn note_gap(gaps: &mut Vec<PathBuf>, root: &Path, dir: &Path) {
+    if gaps.last().is_some_and(|g| g == dir || g == root) {
+        return;
+    }
+    gaps.push(if gaps.len() < MAX_GAPS { dir.to_path_buf() } else { root.to_path_buf() });
 }
 
 /// The regular files below `root` (in its subfolders too when `recursive`, to [`MAX_DEPTH`])
@@ -93,7 +108,8 @@ struct Listing {
 /// write their partial files), names that aren't UTF-8 (a plug-in can't be told them) and links
 /// are left out. An error when `root` itself can't be read, or now leads elsewhere than it says
 /// (it was stored resolved: a folder swapped for a link is not looked in); past
-/// [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops.
+/// [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops. A subfolder or
+/// entry that can't be read is named in [`Listing::gaps`], not taken for empty.
 fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listing, String> {
     let real = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let said = root.to_str().map(lcc_plugins::background::plain);
@@ -101,6 +117,7 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listi
         return Err(format!("{} now leads to {}; it isn't looked in", root.display(), real.display()));
     }
     let mut out = Vec::new();
+    let mut gaps: Vec<PathBuf> = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut entries = 0usize;
     let mut first = true;
@@ -108,13 +125,20 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listi
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if first => return Err(format!("{}: {e}", dir.display())),
-            Err(_) => continue,
+            Err(_) => {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            }
         };
         first = false;
-        for e in rd.flatten() {
+        for e in rd {
+            let Ok(e) = e else {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            };
             entries += 1;
             if entries > MAX_SCAN_ENTRIES || out.len() >= MAX_SCAN_FILES {
-                return Ok(Listing { files: out, truncated: true });
+                return Ok(Listing { files: out, truncated: true, gaps });
             }
             let name = e.file_name();
             // a name a plug-in can't be told (it gets text) is left out
@@ -123,7 +147,10 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listi
                 continue;
             }
             // the entry itself, links not followed
-            let Ok(ft) = e.file_type() else { continue };
+            let Ok(ft) = e.file_type() else {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            };
             if ft.is_symlink() {
                 continue;
             }
@@ -136,11 +163,14 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listi
             if !ft.is_file() || !matches(patterns, name) {
                 continue;
             }
-            let Ok(m) = e.metadata() else { continue };
+            let Ok(m) = e.metadata() else {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            };
             out.push((e.path(), Sig::new(m.len(), m.modified().ok())));
         }
     }
-    Ok(Listing { files: out, truncated: false })
+    Ok(Listing { files: out, truncated: false, gaps })
 }
 
 /// One folder's files already reported (or there when the watch began), and the shared
@@ -170,13 +200,14 @@ impl Settle {
 
     /// The files of `listing` (a whole folder) that settled since the last look (not empty, size
     /// and time as the last look saw them): `(path, size)`. Files that went are forgotten, so one
-    /// written there again is news again.
-    fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>) -> Vec<(PathBuf, u64)> {
+    /// written there again is news again; but not those below a folder of `gaps` (a place the look
+    /// couldn't read, whose files only seem to have gone: they are not news when it can be read).
+    fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>, gaps: &[PathBuf]) -> Vec<(PathBuf, u64)> {
         let present: HashSet<PathBuf> = listing.iter().map(|(p, _)| p.clone()).collect();
         let changed: Vec<(PathBuf, Sig)> = listing.into_iter().filter(|(p, sig)| self.known.get(p) != Some(sig)).collect();
         let out = self.settle.look(changed);
         self.known.extend(out.iter().cloned());
-        self.known.retain(|p, _| present.contains(p));
+        self.known.retain(|p, _| present.contains(p) || gaps.iter().any(|g| p.starts_with(g)));
         out.into_iter().map(|(p, sig)| (p, sig.size)).collect()
     }
 
@@ -209,6 +240,8 @@ struct LiveWatch {
     failing: bool,
     /// The last look stopped short of the whole folder (said once in the plug-in's log).
     truncated: bool,
+    /// The last look couldn't read all of the folder (said once in the plug-in's log).
+    gapped: bool,
 }
 
 impl LiveWatch {
@@ -223,6 +256,7 @@ impl LiveWatch {
             held: Vec::new(),
             failing: false,
             truncated: false,
+            gapped: false,
             plugin_name: plugin_name.to_string(),
             spec,
         };
@@ -285,10 +319,12 @@ impl LiveWatch {
     }
 
     fn scanned(&mut self, plugin: &str, got: Result<Listing, String>, now: Instant) {
-        let first = !self.baselined;
-        self.baselined = true;
         match got {
             Ok(l) => {
+                // the first look that could read the folder is what is there when the watch begins
+                // (a folder not there yet at the start: its files are not news when it appears)
+                let first = !self.baselined;
+                self.baselined = true;
                 if self.failing {
                     self.failing = false;
                     background_log(plugin, &format!("watch {:?}: its folder can be read again", self.spec.id));
@@ -302,12 +338,17 @@ impl LiveWatch {
                     );
                 }
                 self.truncated = l.truncated;
+                if !l.gaps.is_empty() && !self.gapped {
+                    let id = &self.spec.id;
+                    background_log(plugin, &format!("watch {id:?}: part of its folder can't be read; files there are left alone until it can"));
+                }
+                self.gapped = !l.gaps.is_empty();
                 if first {
                     self.settle.baseline(l.files);
                 } else if l.truncated {
                     self.settle.absorb(l.files);
                 } else {
-                    let fresh = self.settle.fresh(l.files);
+                    let fresh = self.settle.fresh(l.files, &l.gaps);
                     let room = MAX_HELD.saturating_sub(self.held.len());
                     if fresh.len() > room {
                         background_log(plugin, &format!("watch {:?}: {} new files left out (too many waiting)", self.spec.id, fresh.len() - room));
@@ -510,6 +551,15 @@ mod tests {
         d.canonicalize().unwrap()
     }
 
+    /// Writes `bytes` to `path`, last modified `age` seconds ago (the watched-folder rule waits for
+    /// a file to be left alone for [`lcc_watch::QUIET`], measured against the real clock, while
+    /// the tests move the service's own clock by hand).
+    fn put(path: &Path, bytes: &[u8], age: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+    }
+
     fn planned(path: &Path, recursive: bool, patterns: &[&str], every: Option<u64>) -> Vec<Planned> {
         let watches = vec![WatchSpec {
             id: "in".into(),
@@ -539,18 +589,18 @@ mod tests {
     #[test]
     fn files_are_reported_once_they_settle() {
         let d = dir("settle");
-        std::fs::write(d.join("old.cr3"), b"old").unwrap();
+        put(&d.join("old.cr3"), b"old", 600);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&d, false, &["*.cr3", "*.NEF"], None), t0);
         assert_eq!(s.running(), vec![("test.bg".to_string(), "watch", "in".to_string())]);
-        std::fs::write(d.join("a.cr3"), b"raw").unwrap();
-        std::fs::write(d.join("b.nef"), b"raw").unwrap();
-        std::fs::write(d.join(".partial.cr3"), b"raw").unwrap();
-        std::fs::write(d.join("notes.txt"), b"txt").unwrap();
-        std::fs::write(d.join("empty.cr3"), b"").unwrap();
-        std::fs::write(d.join("sub").join("deep.cr3"), b"raw").unwrap();
+        put(&d.join("a.cr3"), b"raw", 60);
+        put(&d.join("b.nef"), b"raw", 60);
+        put(&d.join(".partial.cr3"), b"raw", 60);
+        put(&d.join("notes.txt"), b"txt", 60);
+        put(&d.join("empty.cr3"), b"", 60);
+        put(&d.join("sub").join("deep.cr3"), b"raw", 60);
         // the first look only sees them; the second (SETTLE_GAP later) reports them
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t1)).is_empty());
@@ -562,10 +612,10 @@ mod tests {
         due[0].busy.store(false, Ordering::Release);
         assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty());
         // a file still growing waits; one rewritten is news again
-        std::fs::write(d.join("c.cr3"), b"r").unwrap();
+        put(&d.join("c.cr3"), b"r", 60);
         let t2 = t1 + SETTLE_GAP * 2 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t2)).is_empty());
-        std::fs::write(d.join("c.cr3"), b"raw raw").unwrap();
+        put(&d.join("c.cr3"), b"raw raw", 50);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "it grew since the last look");
         assert_eq!(files(&s.due(t2 + SETTLE_GAP * 2)), ["c.cr3"]);
         let _ = std::fs::remove_dir_all(&d);
@@ -579,12 +629,12 @@ mod tests {
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&d, true, &[], None), t0);
-        std::fs::write(d.join("a").join("b").join("x.jpg"), b"jpeg").unwrap();
+        put(&d.join("a").join("b").join("x.jpg"), b"jpeg", 60);
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t1);
         let due = s.due(t1 + SETTLE_GAP);
         assert_eq!(files(&due), ["x.jpg"]);
-        std::fs::write(d.join("y.jpg"), b"jpeg").unwrap();
+        put(&d.join("y.jpg"), b"jpeg", 60);
         let t2 = t1 + SETTLE_GAP + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t2);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "the last hook still runs");
@@ -626,17 +676,21 @@ mod tests {
         let sig = |n: u64| Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH));
         let (a, b, c, new) = (d.join("a"), d.join("b"), d.join("c"), d.join("new"));
         // the first look: a, b and c are there (it saw only a and b)
-        w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true }), t0);
+        w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true, gaps: vec![] }), t0);
         for k in 1..4u32 {
             let files = vec![(b.clone(), sig(1)), (c.clone(), sig(1))];
-            w.scanned("test.bg", Ok(Listing { files, truncated: true }), t0 + SETTLE_GAP * k);
-            w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (c.clone(), sig(1))], truncated: true }), t0 + SETTLE_GAP * k);
+            w.scanned("test.bg", Ok(Listing { files, truncated: true, gaps: vec![] }), t0 + SETTLE_GAP * k);
+            w.scanned(
+                "test.bg",
+                Ok(Listing { files: vec![(a.clone(), sig(1)), (c.clone(), sig(1))], truncated: true, gaps: vec![] }),
+                t0 + SETTLE_GAP * k,
+            );
         }
         assert!(w.held.is_empty(), "{:?}", w.held);
         // whole again: only the new file is reported
         let whole = vec![(a, sig(1)), (b, sig(1)), (c, sig(1)), (new.clone(), sig(5))];
-        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false }), t0 + SETTLE_GAP * 10);
-        w.scanned("test.bg", Ok(Listing { files: whole, truncated: false }), t0 + SETTLE_GAP * 11);
+        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 10);
+        w.scanned("test.bg", Ok(Listing { files: whole, truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 11);
         assert_eq!(w.held, vec![(new, 5)]);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -649,7 +703,7 @@ mod tests {
         let inn = d.join("in");
         std::fs::create_dir_all(&inn).unwrap();
         let inn = inn.canonicalize().unwrap();
-        std::fs::write(inn.join("old.jpg"), b"old").unwrap();
+        put(&inn.join("old.jpg"), b"old", 600);
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&inn, false, &[], None), t0);
@@ -658,7 +712,7 @@ mod tests {
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t1)).is_empty());
         std::fs::rename(&away, &inn).unwrap();
-        std::fs::write(inn.join("shot.jpg"), b"new shot").unwrap();
+        put(&inn.join("shot.jpg"), b"new shot", 60);
         let t2 = t1 + POLL_UNWATCHED;
         assert!(files(&s.due(t2)).is_empty());
         assert_eq!(files(&s.due(t2 + SETTLE_GAP)), ["shot.jpg"]);
@@ -679,7 +733,7 @@ mod tests {
         s.plan(&planned(&inn, false, &[], None), t0);
         // (a file system that takes only UTF-8 names refuses it: nothing to leave out then)
         let _ = std::fs::write(inn.join(std::ffi::OsStr::from_bytes(b"bad\xff.jpg")), b"raw");
-        std::fs::write(inn.join("good.jpg"), b"raw").unwrap();
+        put(&inn.join("good.jpg"), b"raw", 60);
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t1);
         let due = s.due(t1 + SETTLE_GAP);
@@ -698,6 +752,133 @@ mod tests {
         let _ = s.due(t2);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two looks that agree are not enough for a file written just now (a copy that stalled for a
+    /// moment, or a look made right after the first): it is reported once it has been left alone
+    /// for the window, and a file rewritten at the same size is news again.
+    #[test]
+    fn a_file_written_just_now_waits_and_a_same_size_rewrite_is_news() {
+        let d = dir("quiet");
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&d, false, &[], None), t0);
+        std::fs::write(d.join("new.jpg"), b"just written").unwrap();
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t1)).is_empty());
+        assert!(files(&s.due(t1 + SETTLE_GAP)).is_empty(), "the same size and time on two looks, but written moments ago");
+        let f = std::fs::File::options().write(true).open(d.join("new.jpg")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - lcc_watch::QUIET - Duration::from_secs(1)).unwrap();
+        drop(f);
+        assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty(), "its time changed: seen afresh");
+        let due = s.due(t1 + SETTLE_GAP * 3);
+        assert_eq!(files(&due), ["new.jpg"]);
+        for x in due {
+            x.busy.store(false, Ordering::Release);
+        }
+        // rewritten at the same size, a later time: news again
+        put(&d.join("new.jpg"), b"JUST WRITTEN", 30);
+        let t4 = t1 + SETTLE_GAP * 3 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t4)).is_empty());
+        assert_eq!(files(&s.due(t4 + SETTLE_GAP)), ["new.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder that can't be read when the watch starts (a share not mounted yet) has no baseline
+    /// yet: the files it holds when it can be read are not news, a file written after is.
+    #[test]
+    fn a_folder_unreadable_at_the_start_is_baselined_when_it_first_reads() {
+        let d = dir("late");
+        let inn = d.join("later");
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&inn, false, &[], None), t0);
+        std::fs::create_dir_all(&inn).unwrap();
+        put(&inn.join("old.jpg"), b"already there", 600);
+        let t1 = t0 + POLL_UNWATCHED;
+        assert!(files(&s.due(t1)).is_empty());
+        assert!(files(&s.due(t1 + SETTLE_GAP)).is_empty(), "what was there is not news");
+        assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty());
+        put(&inn.join("shot.jpg"), b"new shot", 60);
+        let t2 = t1 + SETTLE_GAP * 2 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t2);
+        assert_eq!(files(&s.due(t2 + SETTLE_GAP)), ["shot.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A subfolder a look couldn't read is not taken for empty: its files are not forgotten, so
+    /// they are not news when it can be read again; the rest of the folder is looked at as ever.
+    #[test]
+    fn files_of_an_unreadable_subfolder_are_not_news_when_it_returns() {
+        let d = dir("gap");
+        let t0 = Instant::now();
+        let mut w = LiveWatch::start("test.bg", "Bg", planned(&d, true, &[], None)[0].watches[0].clone(), t0);
+        let sig = |n: u64| Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH));
+        let (a, b, new) = (d.join("sub").join("a.jpg"), d.join("b.jpg"), d.join("new.jpg"));
+        let whole = |extra: Option<&PathBuf>| {
+            let mut files = vec![(a.clone(), sig(1)), (b.clone(), sig(1))];
+            files.extend(extra.map(|p| (p.clone(), sig(5))));
+            Listing { files, truncated: false, gaps: vec![] }
+        };
+        // (the watch began on an empty folder: these are new, and reported once they settle)
+        w.scanned("test.bg", Ok(whole(None)), t0 + SETTLE_GAP);
+        w.scanned("test.bg", Ok(whole(None)), t0 + SETTLE_GAP * 2);
+        assert_eq!(w.held.len(), 2);
+        w.held.clear();
+        // the subfolder refuses: only b is listed (and a new file shows up in the rest)
+        let gapped = |extra: Option<&PathBuf>| {
+            let mut l = whole(extra);
+            l.files.retain(|(p, _)| *p != a);
+            l.gaps = vec![d.join("sub")];
+            l
+        };
+        for k in 3..6u32 {
+            w.scanned("test.bg", Ok(gapped(Some(&new))), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(new.clone(), 5)], "the readable part is looked at as ever");
+        w.held.clear();
+        // it can be read again: a.jpg is not news
+        for k in 6..10u32 {
+            w.scanned("test.bg", Ok(whole(Some(&new))), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A subfolder that can't be read is named in the listing, not taken for empty.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subfolder_is_a_gap_in_the_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("chmod");
+        std::fs::create_dir_all(d.join("locked")).unwrap();
+        std::fs::write(d.join("locked").join("x.jpg"), b"x").unwrap();
+        std::fs::write(d.join("ok.jpg"), b"x").unwrap();
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(d.join("locked")).is_ok();
+        let l = list_files(&d, true, &[]).unwrap();
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (a process that can read it anyway, as root, has no gap to see)
+        if !readable {
+            assert_eq!(l.gaps, vec![d.join("locked")]);
+            assert_eq!(l.files.len(), 1);
+        }
+        assert!(list_files(&d, true, &[]).unwrap().gaps.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Many unreadable places are named as the whole folder, so the list stays small.
+    #[test]
+    fn gaps_are_bounded() {
+        let root = PathBuf::from("/w");
+        let mut gaps = Vec::new();
+        for i in 0..MAX_GAPS * 3 {
+            note_gap(&mut gaps, &root, &root.join(format!("d{i}")));
+        }
+        assert_eq!(gaps.len(), MAX_GAPS + 1);
+        assert_eq!(gaps.last(), Some(&root));
+        note_gap(&mut gaps, &root, &root.join("same"));
+        assert_eq!(gaps.len(), MAX_GAPS + 1, "the whole folder is named already");
     }
 
     /// A watch on a folder that isn't there (or a file) starts, reports nothing and never panics.

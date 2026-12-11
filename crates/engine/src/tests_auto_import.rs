@@ -20,10 +20,20 @@ fn tmp(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-autoimport-{tag}"))
 }
 
+/// Sets a file's modification time to `secs` ago. The watched-folder rule waits for a file to be
+/// left alone for `lcc_watch::QUIET` (against the real clock), so the tests that scan twice in a
+/// row age the files they write.
+fn backdate(path: &Path, secs: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+}
+
+/// A small file, last modified an hour ago.
 fn put(dir: &Path, name: &str) {
     let p = dir.join(name);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, b"data").unwrap();
+    std::fs::write(&p, b"data").unwrap();
+    backdate(&p, 3600);
 }
 
 fn names(dir: &Path, listed: Vec<(String, u64)>) -> Vec<String> {
@@ -158,6 +168,7 @@ fn a_tried_file_is_tried_again_when_its_size_changes_or_it_is_released() {
     assert!(scan(&mut s).is_none(), "not again at the same size");
     assert!(scan(&mut s).is_none());
     std::fs::write(dir.join("w.jpg"), b"more data now").unwrap();
+    backdate(&dir.join("w.jpg"), 600);
     assert!(scan(&mut s).is_none(), "grew: waits for the size to hold");
     assert!(scan(&mut s).is_some(), "and is tried again");
     let path = dir.join("w.jpg").to_string_lossy().to_string();
@@ -196,4 +207,92 @@ fn a_tried_file_rewritten_at_the_same_size_is_tried_again() {
     drop(f);
     assert!(scan(&mut s).is_none(), "rewritten: seen, waiting for it to settle");
     assert!(scan(&mut s).is_some(), "same size, rewritten, settled: tried again");
+}
+
+/// A file written moments ago is not handed to an import by two scans made back to back (a copy that
+/// stalled for a moment, scans with no gap between them): it waits until it has been left alone.
+#[test]
+fn a_file_written_just_now_waits_until_it_has_been_left_alone() {
+    let dir = tmp("quiet");
+    std::fs::write(dir.join("w.jpg"), b"just written").unwrap();
+    let mut s = watching(&dir);
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({"start": false})).unwrap().get("import").cloned();
+    for _ in 0..4 {
+        assert!(scan(&mut s).is_none(), "written moments ago: not handed out");
+    }
+    // left alone for a while (the time moves): seen afresh, then handed out
+    backdate(&dir.join("w.jpg"), 30);
+    assert!(scan(&mut s).is_none());
+    assert!(scan(&mut s).is_some(), "quiet and unchanged across two scans");
+}
+
+/// A file that is filled in at its final size between two scans (a copier that preallocates) is
+/// still being written: its time changed, so the two scans don't agree and it waits for a third.
+#[test]
+fn a_file_filled_in_at_its_final_size_between_two_scans_waits() {
+    let dir = tmp("filling");
+    put(&dir, "w.jpg");
+    let mut s = watching(&dir);
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({"start": false})).unwrap().get("import").cloned();
+    assert!(scan(&mut s).is_none(), "first sight");
+    std::fs::write(dir.join("w.jpg"), b"DATA").unwrap();
+    backdate(&dir.join("w.jpg"), 600);
+    assert!(scan(&mut s).is_none(), "same size, but written since the last scan");
+    assert!(scan(&mut s).is_some(), "unchanged across two scans: handed out");
+}
+
+/// A file listed under a size and time that Auto Import handed out is still tried again when only
+/// its time changes (the size held): the stamp and the settle rule see the same signature.
+#[test]
+fn the_tried_stamp_follows_size_and_time() {
+    use lcc_watch::Sig;
+    let t = |n: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n));
+    let stamp = |size, m| crate::cmd::library::tried_stamp(&Sig::new(size, m));
+    assert_ne!(stamp(9, t(1)), stamp(9, t(2)), "same size, new time");
+    assert_ne!(stamp(9, t(1)), stamp(10, t(1)), "new size");
+    assert_eq!(stamp(9, t(1)), stamp(9, t(1)));
+    assert_eq!(stamp(9, None), 9, "an unknown time: the size alone");
+}
+
+/// The watched folder's own listing reads at most the given number of entries and says it stopped
+/// there (a folder of millions of files can't grow the listing without bound).
+#[test]
+fn the_top_level_listing_stops_at_its_entry_cap() {
+    let dir = tmp("cap");
+    for i in 0..10 {
+        put(&dir, &format!("f{i}.jpg"));
+    }
+    let list = |max| crate::cmd::library::list_top_level_capped(&dir.to_string_lossy(), max).unwrap();
+    let (files, truncated) = list(11);
+    assert!(!truncated && files.len() == 10);
+    assert!(!list(10).1, "exactly at the cap: nothing was left out");
+    let (files, truncated) = list(9);
+    assert!(truncated && files.len() == 9, "{}", files.len());
+    let (files, truncated) = list(0);
+    assert!(truncated && files.is_empty());
+    assert!(crate::cmd::library::list_top_level_capped(&dir.join("nope").to_string_lossy(), 5).is_err());
+}
+
+/// A scan that imports itself (control, MCP) reports the files that failed, not only those imported.
+#[cfg(unix)]
+#[test]
+fn a_scan_that_imports_reports_what_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("failed");
+    put(&dir, "locked.jpg");
+    let path = dir.join("locked.jpg");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // (a process that can read it anyway, as root, has nothing fail)
+    let readable = std::fs::read(&path).is_ok();
+    let lib = tmp("failed-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(lib.join("lib"), false).unwrap();
+    s.execute("library.autoImport", &json!({"folder": dir.to_string_lossy(), "copy": true})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let r = s.execute("library.autoImportScan", &json!({})).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if !readable {
+        assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "`failed` is passed on: {r}");
+    }
+    assert_eq!(r["imported"], json!([]), "{r}");
 }

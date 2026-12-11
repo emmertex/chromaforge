@@ -18,6 +18,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     d.canonicalize().unwrap()
 }
 
+/// A file written a minute ago: the watched-folder rule waits for a file to be left alone for
+/// `lcc_watch::QUIET` (against the real clock; these tests move the service's clock by hand).
+fn write_old(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+}
+
 /// A module that logs each request it gets, then sends `requests` to the host in turn and answers with the last reply.
 fn calls_module(manifest: &Value, requests: &[Value]) -> Vec<u8> {
     let manifest = manifest.to_string();
@@ -106,8 +114,8 @@ fn a_watched_folder_hands_its_new_files_to_the_plugin() {
     let t0 = Instant::now();
     let mut service = Service::default();
     service.plan(&plan_of("t.watch"), t0);
-    std::fs::write(dir.join("in").join("a.cr3"), b"raw bytes").unwrap();
-    std::fs::write(dir.join("in").join("a.xmp"), b"sidecar").unwrap();
+    write_old(&dir.join("in").join("a.cr3"), b"raw bytes");
+    write_old(&dir.join("in").join("a.xmp"), b"sidecar");
     let t1 = t0 + POLL_NOTIFIED;
     assert!(files(&service.due(t1)).is_empty(), "seen once");
     let due = service.due(t1 + SETTLE_GAP);

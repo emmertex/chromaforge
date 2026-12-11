@@ -69,9 +69,22 @@ impl AutoImportScope {
 }
 
 fn list_top_level(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
+    let (files, truncated) = list_top_level_capped(folder, crate::import::AUTO_IMPORT_ENTRIES)?;
+    if truncated {
+        log::warn!("auto import: stopped looking in {folder} after {} entries (the limit)", crate::import::AUTO_IMPORT_ENTRIES);
+    }
+    Ok(files)
+}
+
+/// The watched folder's own files, reading at most `max_entries` directory entries (as the walk does
+/// below the top: a folder of millions of entries can't grow the listing without bound); whether it
+/// stopped there. The entries past the limit are not looked at until earlier ones leave the folder.
+pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::result::Result<(Vec<(String, u64)>, bool), String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
-    Ok(rd
-        .flatten()
+    let mut entries = rd.flatten();
+    let files: Vec<(String, u64)> = entries
+        .by_ref()
+        .take(max_entries)
         .filter_map(|e| {
             let path = e.path();
             // through a link: its target's type and size
@@ -81,7 +94,8 @@ fn list_top_level(folder: &str) -> std::result::Result<Vec<(String, u64)>, Strin
                 if e.file_type().is_ok_and(|t| t.is_symlink()) { crate::walk::is_hidden_entry(&e) } else { crate::walk::is_hidden_with(&path, &m) };
             (m.is_file() && !hidden).then(|| (path.to_string_lossy().to_string(), m.len()))
         })
-        .collect())
+        .collect();
+    Ok((files, entries.next().is_some()))
 }
 
 pub struct ImportRequest {
@@ -2892,7 +2906,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait for the next scan) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait: a file is added once two scans find the same size and modification time and it has been left alone for 2 seconds) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], failed?, duplicates? (as library.import), import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_active_folder().cloned() else { return Ok(json!({"imported": [], "folder": null})) };
@@ -2917,18 +2931,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // each file is tried once at a size and modification time (a non-photo isn't
                 // retried every scan); one that changed since (a partial copy that went on, #1302,
-                // or one preallocated at its final size and filled in later) is tried again
+                // or one preallocated at its final size and filled in later) is tried again. The
+                // watched-folder rule settles by that same size and time, and waits until the file
+                // has been left alone for `lcc_watch::QUIET`.
                 let candidates: Vec<(String, lcc_watch::Sig)> = listing
                     .into_iter()
-                    .filter(|(ps, size)| !known.contains(ps) && s.auto_import_tried.get(ps) != Some(&tried_stamp(ps, *size)))
-                    .map(|(ps, size)| (ps, lcc_watch::Sig::sized(size)))
+                    .filter(|(ps, _)| !known.contains(ps))
+                    .filter_map(|(ps, size)| {
+                        let modified = std::fs::metadata(&ps).and_then(|m| m.modified()).ok();
+                        let sig = lcc_watch::Sig::new(size, modified);
+                        (s.auto_import_tried.get(&ps) != Some(&tried_stamp(&sig))).then_some((ps, sig))
+                    })
                     .collect();
-                let fresh: Vec<(String, u64)> = s.auto_import_settle.look(candidates).into_iter().map(|(ps, sig)| (ps, sig.size)).collect();
+                let fresh = s.auto_import_settle.look(candidates);
                 if fresh.is_empty() {
                     return Ok(json!({"imported": [], "folder": folder}));
                 }
-                for (f, size) in &fresh {
-                    s.auto_import_tried.insert(f.clone(), tried_stamp(f, *size));
+                for (f, sig) in &fresh {
+                    s.auto_import_tried.insert(f.clone(), tried_stamp(sig));
                 }
                 let fresh: Vec<String> = fresh.into_iter().map(|(f, _)| f).collect();
                 let mode = if s.import_defaults.auto_copy { "copy" } else { "add" };
@@ -2973,8 +2993,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 };
                 let mut result = json!({"imported": r["imported"], "folder": folder});
-                if let Some(warnings) = r.get("warnings") {
-                    result["warnings"] = warnings.clone();
+                // (the files that failed or were duplicates are not tried again until they change)
+                for key in ["warnings", "failed", "duplicates"] {
+                    if let Some(v) = r.get(key) {
+                        result[key] = v.clone();
+                    }
                 }
                 Ok(result)
             }
@@ -3707,17 +3730,12 @@ mod source_history_tests;
 mod advanced_search_tests;
 
 /// What Auto Import remembers of a file it tried: its size and modification time folded into one
-/// number (the size alone where the time can't be read), so a file rewritten at the same size
+/// number (the size alone where the time is unknown), so a file rewritten at the same size
 /// (a copier that preallocates the final size, then fills it in) is tried again.
-pub(crate) fn tried_stamp(path: &str, size: u64) -> u64 {
-    let mtime = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    match mtime {
-        Some(t) => size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        None => size,
+pub(crate) fn tried_stamp(sig: &lcc_watch::Sig) -> u64 {
+    match sig.modified {
+        Some(t) => sig.size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        None => sig.size,
     }
 }
 

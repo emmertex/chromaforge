@@ -1,0 +1,5 @@
+### Watched folders wait until a file has been left alone
+- Auto Import, tethered capture and plug-in watch folders now take a new file only once two looks in a row find it with the same size and the same modification time, and it hasn't been modified for the last 2 seconds. Before, Auto Import and tethered capture looked at the size alone, so a copy that paused for a moment, a file set to its final size before being filled in, or two scans made right after each other could take a half-written file (in Add mode it was then never offered again).
+- A normal copy is taken as soon as before: a file that finished copying a few seconds ago is imported by the second scan. A shot the camera link downloads itself needs no wait. A file whose modification time isn't known, or is far in the future (a share with a wrong clock), is taken after two matching looks as before.
+- Tethered capture leaves out the same hidden files as Auto Import, and a folder of more than 200,000 entries is listed up to that many (Auto Import with Include subfolders off, as with it on).
+- A scan that imports by itself (the command line, control and MCP) now also reports the files that failed.
