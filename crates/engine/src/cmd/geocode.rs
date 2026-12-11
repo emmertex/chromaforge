@@ -11,16 +11,17 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use lcc_catalog::{Op, PhotoId};
+use lcc_catalog::{Meta, Op, PhotoId};
 use lcc_geo::LatLon;
-use lcc_geo::geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames};
+use lcc_geo::geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames, Place};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_selection, str_param};
 use crate::activity::Cancel;
 use crate::{Result, Session};
 
-/// Where the place names live: `dataset` (a folder) or `<settings>/geonames`.
-fn dataset_dir(p: &Value) -> Option<PathBuf> {
+/// Where the place names live: `dataset` (a folder) or `<settings>/geonames`. The one rule for every
+/// command that reads them (`metadata.*` and `map.*`); a download never takes `dataset` (#2575).
+pub(crate) fn dataset_dir(p: &Value) -> Option<PathBuf> {
     str_param(p, "dataset").map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("geonames")))
 }
 
@@ -34,10 +35,34 @@ pub enum DownloadOutcome {
     Cancelled,
 }
 
+/// Something a finished download has to say beyond "done" (a closed list: the UI words each one itself).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DownloadNote {
+    /// An optional file (state names, country names) could not be fetched or was not text; the
+    /// download still finished, so states stay blank and countries show as ISO codes until it is repeated.
+    OptionalFileFailed { file: String, why: String },
+    /// A list ran into its entry cap: the places or names past it are not in the index.
+    Truncated,
+    /// This many lines of the files could not be read and were left out.
+    SkippedLines(usize),
+}
+
+impl DownloadNote {
+    fn json(&self) -> Value {
+        match self {
+            DownloadNote::OptionalFileFailed { file, why } => json!({"kind": "optionalFileFailed", "file": file, "why": why}),
+            DownloadNote::Truncated => json!({"kind": "truncated"}),
+            DownloadNote::SkippedLines(n) => json!({"kind": "skippedLines", "count": n}),
+        }
+    }
+}
+
 #[derive(Default)]
 struct DownloadShared {
     running: bool,
     last: Option<DownloadOutcome>,
+    /// What the last download that finished had to say ([`DownloadNote`]); empty after a failure.
+    notes: Vec<DownloadNote>,
     /// The last outcome, until the UI has shown it ([`PlaceNames::take_outcome`]).
     unreported: Option<DownloadOutcome>,
 }
@@ -51,7 +76,7 @@ pub struct PlaceNames {
     /// (folder, server) a download goes to instead of `<settings>/geonames` and GeoNames. Only
     /// tests set it: no command can, so a client never chooses where the files land (#2575).
     #[cfg(not(target_arch = "wasm32"))]
-    download_to: Option<(PathBuf, String)>,
+    pub(crate) download_to: Option<(PathBuf, String)>,
 }
 
 impl PlaceNames {
@@ -94,7 +119,8 @@ impl PlaceNames {
     }
 }
 
-fn status(s: &mut Session, p: &Value) -> Result<Value> {
+/// The place names' state: the one answer behind `metadata.placeNamesStatus` and `map.geocodeStatus`.
+pub(crate) fn status_json(s: &Session, p: &Value) -> Value {
     let dir = dataset_dir(p);
     let size = dir.as_ref().and_then(|d| std::fs::metadata(d.join(GEONAMES_FILES[0])).ok()).map(|m| m.len());
     let sh = s.place_names.lock();
@@ -104,14 +130,21 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
         Some(DownloadOutcome::Failed(e)) => (json!("failed"), json!(e)),
         Some(DownloadOutcome::Cancelled) => (json!("cancelled"), Value::Null),
     };
-    Ok(json!({
+    let notes: Vec<Value> = sh.notes.iter().map(DownloadNote::json).collect();
+    json!({
         "downloaded": size.is_some(), "bytes": size, "path": dir, "downloading": sh.running, "lastDownload": last, "lastError": error,
-        "attribution": GEONAMES_ATTRIBUTION, "source": lcc_geo::geocode::GEONAMES_BASE,
-    }))
+        "notes": notes, "attribution": GEONAMES_ATTRIBUTION, "source": lcc_geo::geocode::GEONAMES_BASE,
+    })
 }
 
-/// Which place fields to write: a field is filled when it is empty, or always with `overwrite`.
-fn fill(meta: &mut lcc_catalog::Meta, place: &lcc_geo::geocode::Place, overwrite: bool) {
+fn status(s: &mut Session, p: &Value) -> Result<Value> {
+    Ok(status_json(s, p))
+}
+
+/// Which place fields to write: a field is filled when it is empty, or always with `overwrite`; a
+/// value the place lacks never blanks a field. The one rule for every place lookup (offline, online,
+/// given), so `metadata.reverseGeocode` and `map.reverseGeocode` cannot disagree.
+fn fill(meta: &mut Meta, place: &Place, overwrite: bool) {
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
         (&mut meta.city, &place.city),
@@ -125,65 +158,153 @@ fn fill(meta: &mut lcc_catalog::Meta, place: &lcc_geo::geocode::Place, overwrite
     }
 }
 
-fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "metadata.reverseGeocode";
-    let overwrite = bool_or(p, "overwrite", false);
-    // the place list holds towns of 15 000 people or more: a photo in a smaller one finds the nearest
-    // larger town, which may be another municipality; past this many metres City is left empty (#2242)
-    let max_distance = match p.get("maxDistance") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_f64().filter(|m| m.is_finite() && *m > 0.0).ok_or_else(|| bad(C, "`maxDistance` must be a positive number of metres"))?),
-    };
-    let ids = s.targets(p)?;
-    let todo: Vec<(PhotoId, LatLon)> = ids
-        .iter()
+/// Whether a lookup could change this photo's place fields: any of them is empty, or `overwrite`.
+/// A network lookup skips the photos that fail it (nothing to fill, so no position is sent).
+pub fn wants_place(meta: &Meta, overwrite: bool) -> bool {
+    overwrite || [&meta.location, &meta.city, &meta.state, &meta.country, &meta.country_code].iter().any(|f| f.trim().is_empty())
+}
+
+/// `maxDistance` (metres, positive and finite) or `None` when absent.
+pub(crate) fn max_distance_param(p: &Value, c: &str) -> Result<Option<f64>> {
+    match p.get("maxDistance") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            Ok(Some(v.as_f64().filter(|m| m.is_finite() && *m > 0.0).ok_or_else(|| bad(c, "`maxDistance` must be a positive number of metres"))?))
+        }
+    }
+}
+
+/// The photos among `ids` that exist and have a usable GPS position.
+pub(crate) fn geotagged(s: &Session, ids: &[PhotoId]) -> Vec<(PhotoId, LatLon)> {
+    ids.iter()
         .filter_map(|id| {
             let (la, lo) = s.catalog.photo(*id)?.meta.gps?;
             let at = LatLon::new(la, lo);
             at.is_valid().then_some((*id, at))
         })
-        .collect();
-    if todo.is_empty() {
-        return Err(bad(C, "none of these photos has a GPS position"));
-    }
-    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-    let names = s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo ▸ Download Place Names)")))?;
-    // a large selection shows in the activity stack and can be stopped
+        .collect()
+}
+
+/// How a lookup's places are applied.
+pub(crate) struct Apply<'a> {
+    pub overwrite: bool,
+    /// Past this many metres from the town found City (and below) stays empty (#2242).
+    pub max_distance: Option<f64>,
+    /// Whether `Place::distance` means anything: an online or given place has none (it is 0), so
+    /// `max_distance` does not apply to it and the reply leaves `distance` out.
+    pub distance_known: bool,
+    pub dry_run: bool,
+    /// Where the places come from, as the reply credits it (empty: places from elsewhere, no credit).
+    pub attribution: &'a str,
+}
+
+/// Look every photo of `todo` up with `find`, then apply the places (see [`apply_places`]). A large
+/// list shows in the activity stack and can be stopped (nothing is applied then). A lookup that
+/// fails after others succeeded stops there: the places found so far are still applied and the
+/// reply says why it stopped (`stopped`), instead of discarding them.
+pub(crate) fn lookup_and_apply(
+    s: &mut Session,
+    c: &str,
+    o: &Apply,
+    todo: &[(PhotoId, LatLon)],
+    not_looked: usize,
+    find: &mut dyn FnMut(LatLon) -> Result<Option<Place>>,
+) -> Result<Value> {
     let task = (todo.len() > 1).then(|| s.activity.start("geocode", "Looking up places", Cancel::Yes));
-    let mut ops = Vec::new();
-    let mut found = Vec::new();
+    let mut places = Vec::new();
+    let mut tried = 0;
+    let mut stopped = None;
     for (n, (id, at)) in todo.iter().enumerate() {
         if let Some(t) = &task {
             if t.cancel_flag().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(bad(C, "cancelled"));
+                return Err(bad(c, "cancelled"));
             }
             t.progress(n as u64, todo.len() as u64);
         }
-        let Some(mut place) = names.reverse(*at) else { continue };
+        tried = n + 1;
+        match find(*at) {
+            Ok(Some(place)) => places.push((*id, place)),
+            Ok(None) => {}
+            Err(e) if places.is_empty() => return Err(e),
+            Err(e) => {
+                stopped = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    drop(task);
+    let mut r = apply_places(s, o, tried, not_looked.saturating_add(todo.len().saturating_sub(tried)), places)?;
+    if let (Some(why), Some(m)) = (stopped, r.as_object_mut()) {
+        m.insert("stopped".into(), json!(why));
+    }
+    Ok(r)
+}
+
+/// Apply looked-up places to their photos in one undo step: past `max_distance` State and Country
+/// still hold, City (and below) doesn't; fields are filled by [`fill`]. Returns `{looked, found,
+/// changed, skipped, photos: [{id, place, nearestCity?}], attribution}`; `skipped` counts the
+/// photos that were not looked up (`not_looked`, no position) or are gone from the catalog.
+pub(crate) fn apply_places(s: &mut Session, o: &Apply, looked: usize, not_looked: usize, places: Vec<(PhotoId, Place)>) -> Result<Value> {
+    let mut ops = Vec::new();
+    let mut found = Vec::new();
+    let mut skipped = not_looked;
+    for (id, mut place) in places {
         // too far from the town found: State and Country still hold, City (and below) doesn't
-        let too_far = max_distance.is_some_and(|m| place.distance > m);
+        let too_far = o.distance_known && o.max_distance.is_some_and(|m| place.distance > m);
         let nearest_city = too_far.then(|| std::mem::take(&mut place.city));
         if too_far {
             place.sublocation.clear();
         }
-        let Some(ph) = s.catalog.photo(*id) else { continue };
+        let Some(ph) = s.catalog.photo(id) else {
+            skipped += 1;
+            continue;
+        };
         let mut meta = ph.meta.clone();
-        fill(&mut meta, &place, overwrite);
+        fill(&mut meta, &place, o.overwrite);
         if meta != ph.meta {
-            ops.push(Op::SetMeta { id: *id, meta: Box::new(meta) });
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
-        let mut entry = json!({"id": id.0, "place": place});
+        let mut shown = json!(place);
+        if let (false, Some(m)) = (o.distance_known, shown.as_object_mut()) {
+            m.remove("distance");
+        }
+        let mut entry = json!({"id": id.0, "place": shown});
         if let Some(city) = nearest_city {
             entry["nearestCity"] = json!(city);
         }
         found.push(entry);
     }
-    drop(task);
     let changed = ops.len();
-    if !bool_or(p, "dryRun", false) && changed > 0 {
+    if !o.dry_run && changed > 0 {
         s.commit("Reverse Geocode", Op::Batch { ops })?;
     }
-    Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
+    let mut r = json!({"looked": looked, "found": found.len(), "changed": changed, "skipped": skipped, "photos": found});
+    if let (false, Some(m)) = (o.attribution.is_empty(), r.as_object_mut()) {
+        m.insert("attribution".into(), json!(o.attribution));
+    }
+    Ok(r)
+}
+
+/// The session's parsed place names for a lookup, or the error that says to download them first.
+pub(crate) fn offline_names(s: &mut Session, p: &Value, c: &str) -> Result<Arc<GeoNames>> {
+    let dir = dataset_dir(p).ok_or_else(|| bad(c, "no settings folder: give `dataset`"))?;
+    s.place_names.load(&dir).map_err(|e| bad(c, format!("{e}: download the place names first (Photo ▸ Download Place Names)")))
+}
+
+fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "metadata.reverseGeocode";
+    let overwrite = bool_or(p, "overwrite", false);
+    // the place list holds towns of 15 000 people or more: a photo in a smaller one finds the nearest
+    // larger town, which may be another municipality; past this many metres City is left empty (#2242)
+    let max_distance = max_distance_param(p, C)?;
+    let ids = s.targets(p)?;
+    let todo = geotagged(s, &ids);
+    if todo.is_empty() {
+        return Err(bad(C, "none of these photos has a GPS position"));
+    }
+    let names = offline_names(s, p, C)?;
+    let apply = Apply { overwrite, max_distance, distance_known: true, dry_run: bool_or(p, "dryRun", false), attribution: GEONAMES_ATTRIBUTION };
+    lookup_and_apply(s, C, &apply, &todo, ids.len().saturating_sub(todo.len()), &mut |at| Ok(names.reverse(at)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,7 +319,6 @@ mod download {
     use crate::activity::Unit;
 
     const MAX_ZIP: u64 = 64 * 1024 * 1024;
-    const MAX_TEXT: u64 = 256 * 1024 * 1024;
 
     fn get(name: &str, base: &str, dir: &Path, cancel: &AtomicBool, task: &crate::activity::TaskHandle) -> std::result::Result<(), String> {
         let _ = std::fs::remove_file(dir.join(name));
@@ -209,39 +329,89 @@ mod download {
         .map_err(|e| e.to_string())
     }
 
-    /// Fetch and unpack the place names into `dir`; the new files replace the old ones only when complete.
-    pub(super) fn run(base: &str, dir: &Path, cancel: &AtomicBool, task: &crate::activity::TaskHandle) -> std::result::Result<usize, String> {
+    /// A downloaded dump file as text (the loader refuses anything else, so a file that is not
+    /// valid UTF-8 is not saved).
+    fn text(bytes: Vec<u8>, name: &str) -> std::result::Result<String, String> {
+        String::from_utf8(bytes).map_err(|_| format!("{name} is not valid text"))
+    }
+
+    /// Fetch and unpack the place names into `dir`; the new files replace the old ones only when
+    /// everything needed is complete. What the finished download has to say comes back with the
+    /// place count ([`DownloadNote`]). A cancel at any point ends it with an error, nothing replaced.
+    pub(super) fn run(
+        base: &str,
+        dir: &Path,
+        cancel: &AtomicBool,
+        task: &crate::activity::TaskHandle,
+    ) -> std::result::Result<(usize, Vec<DownloadNote>), String> {
         let staging = dir.join(".download");
         std::fs::create_dir_all(&staging).map_err(|e| format!("could not create {}: {e}", staging.display()))?;
-        get(GEONAMES_ZIP, base, &staging, cancel, task)?;
+        // the staging folder goes however this ends (it held up to a 64 MB archive)
+        let r = fetch_and_install(base, dir, &staging, cancel, task);
+        let _ = std::fs::remove_dir_all(&staging);
+        r
+    }
+
+    fn fetch_and_install(
+        base: &str,
+        dir: &Path,
+        staging: &Path,
+        cancel: &AtomicBool,
+        task: &crate::activity::TaskHandle,
+    ) -> std::result::Result<(usize, Vec<DownloadNote>), String> {
+        get(GEONAMES_ZIP, base, staging, cancel, task)?;
         let zip = std::fs::read(staging.join(GEONAMES_ZIP)).map_err(|e| e.to_string())?;
-        let cities = lcc_geo::unzip::extract(&zip, GEONAMES_FILES[0], MAX_TEXT).map_err(|e| e.to_string())?;
-        let places = GeoNames::parse(&String::from_utf8_lossy(&cities), None, None).len();
+        let cities = lcc_geo::unzip::extract(&zip, GEONAMES_FILES[0], lcc_geo::geocode::MAX_FILE_BYTES).map_err(|e| e.to_string())?;
+        drop(zip);
+        let _ = std::fs::remove_file(staging.join(GEONAMES_ZIP));
+        let cities = text(cities, GEONAMES_FILES[0])?;
+        let mut notes = Vec::new();
+        // optional: without them states stay blank and countries are ISO codes. A failure is reported, a
+        // cancel is not a failure to shrug off
+        let mut optional: Vec<(&str, String)> = Vec::new();
+        for name in &GEONAMES_FILES[1..] {
+            let got = get(name, base, staging, cancel, task)
+                .and_then(|()| std::fs::read(staging.join(name)).map_err(|e| e.to_string()))
+                .and_then(|b| text(b, name));
+            let _ = std::fs::remove_file(staging.join(name));
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match got {
+                Ok(t) => optional.push((name, t)),
+                Err(why) => {
+                    log::warn!("place names: {name}: {why}");
+                    notes.push(DownloadNote::OptionalFileFailed { file: (*name).to_string(), why });
+                }
+            }
+        }
+        let of = |name: &str| optional.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str());
+        let names = GeoNames::parse(&cities, of(GEONAMES_FILES[1]), of(GEONAMES_FILES[2]));
+        let places = names.len();
         if places == 0 {
             return Err("the downloaded place list is empty".into());
         }
-        let _ = std::fs::remove_file(staging.join(GEONAMES_ZIP));
+        if names.truncated() {
+            notes.push(DownloadNote::Truncated);
+        }
+        if names.skipped_lines() > 0 {
+            notes.push(DownloadNote::SkippedLines(names.skipped_lines()));
+        }
         // a temp file renamed over the old one: never half-written, and a link in its place is
         // replaced, not written through (#2575); not synced, as a download can always be repeated
-        let write = |name: &str, data: &[u8]| {
+        let write = |name: &str, data: &str| {
             let path = dir.join(name);
             // the fork's atomic write goes through links on purpose; a link here is removed first
             if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                 std::fs::remove_file(&path).map_err(|e| format!("could not replace the link {name}: {e}"))?;
             }
-            lcc_catalog::safe_file::write_atomic_nosync(&path, data).map_err(|e| format!("could not save {name}: {e}"))
+            lcc_catalog::safe_file::write_atomic_nosync(&path, data.as_bytes()).map_err(|e| format!("could not save {name}: {e}"))
         };
-        for name in &GEONAMES_FILES[1..] {
-            // optional: without them states stay blank and countries are ISO codes
-            match get(name, base, &staging, cancel, task).and_then(|()| std::fs::read(staging.join(name)).map_err(|e| e.to_string())) {
-                Ok(b) => write(name, &b)?,
-                Err(e) => log::warn!("place names: {name}: {e}"),
-            }
-            let _ = std::fs::remove_file(staging.join(name));
+        for (name, t) in &optional {
+            write(name, t)?;
         }
         write(GEONAMES_FILES[0], &cities)?;
-        let _ = std::fs::remove_dir(&staging);
-        Ok(places)
+        Ok((places, notes))
     }
 
     /// A download base: https, or plain http to this machine's loopback address only (a test
@@ -292,8 +462,12 @@ mod download {
             // the activity row goes when the thread ends, however it ends
             let _task = task;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&base, &thread_dir, &cancel, &handle)));
+            let mut done_notes = Vec::new();
             let outcome = match outcome {
-                Ok(Ok(n)) => DownloadOutcome::Done(n),
+                Ok(Ok((n, notes))) => {
+                    done_notes = notes;
+                    DownloadOutcome::Done(n)
+                }
                 _ if cancel.load(std::sync::atomic::Ordering::Relaxed) => DownloadOutcome::Cancelled,
                 Ok(Err(e)) => DownloadOutcome::Failed(format!("Could not download the place names: {e}. Check the connection and try again.")),
                 Err(_) => DownloadOutcome::Failed("The place names download stopped unexpectedly. Try again.".into()),
@@ -303,6 +477,7 @@ mod download {
             }
             let mut sh = thread_shared.lock().unwrap_or_else(PoisonError::into_inner);
             sh.running = false;
+            sh.notes = done_notes;
             sh.last = Some(outcome.clone());
             sh.unreported = Some(outcome);
         });
@@ -322,11 +497,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Location from GPS",
             ["Metadata"],
             None,
-            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution}: fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
+            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, skipped (photos with no position, or gone), photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution}: fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
             has_selection,
             reverse
         ),
-        cmd!(query "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
+        cmd!(query "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, downloading, lastDownload, lastError, notes: [{kind: optionalFileFailed (file, why) | truncated | skippedLines (count)}], attribution, source}: `notes` is what the last finished download had to say", always, status),
     ];
     #[cfg(not(target_arch = "wasm32"))]
     v.push(cmd!(
@@ -465,10 +640,19 @@ mod tests {
     /// that isn't one), `short` (the body ends before its Content-Length), anything else 404.
     #[cfg(not(target_arch = "wasm32"))]
     fn serve() -> String {
+        serve_with(None)
+    }
+
+    /// [`serve`], where a request for the state names also raises `on_admin1` (a user cancelling during the optional files).
+    /// `junk` is the dump with a line that is not a place; `utf8` a dump that is not text.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serve_with(on_admin1: Option<Arc<std::sync::atomic::AtomicBool>>) -> String {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let zip = lcc_geo::unzip::make(GEONAMES_FILES[0], CITIES.as_bytes());
+        let junk = lcc_geo::unzip::make(GEONAMES_FILES[0], format!("{CITIES}this line is not a place\n").as_bytes());
+        let utf8 = lcc_geo::unzip::make(GEONAMES_FILES[0], b"\xff\xfe not text");
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let Ok(mut c) = conn else { continue };
@@ -482,9 +666,14 @@ mod tests {
                     }
                 }
                 let path = line.split(' ').nth(1).unwrap_or("").to_string();
+                if let (Some(flag), true) = (&on_admin1, path.contains("admin1")) {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let (status, body, len): (&str, Vec<u8>, Option<usize>) = match (path.split('/').nth(1).unwrap_or(""), path.ends_with(".zip")) {
                     ("good", true) => ("200 OK", zip.clone(), None),
-                    ("good", false) if path.contains("countryInfo") => ("200 OK", b"FR\tFRA\t250\tFR\tFrance\n".to_vec(), None),
+                    ("junk", true) => ("200 OK", junk.clone(), None),
+                    ("utf8", true) => ("200 OK", utf8.clone(), None),
+                    ("good" | "junk", false) if path.contains("countryInfo") => ("200 OK", b"FR\tFRA\t250\tFR\tFrance\n".to_vec(), None),
                     ("garbage", true) => ("200 OK", b"<html>not a zip</html>".to_vec(), None),
                     ("short", true) => ("200 OK", zip[..zip.len() / 2].to_vec(), Some(zip.len())),
                     _ => ("404 Not Found", b"nope".to_vec(), None),
@@ -499,8 +688,13 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn download(s: &mut Session, base: &str, dir: &Path) -> DownloadOutcome {
+        download_with(s, base, dir, "metadata.downloadPlaceNames", &json!({}))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn download_with(s: &mut Session, base: &str, dir: &Path, command: &str, params: &Value) -> DownloadOutcome {
         s.place_names.download_to = Some((dir.to_path_buf(), base.to_string()));
-        s.execute("metadata.downloadPlaceNames", &json!({})).unwrap();
+        s.execute(command, params).unwrap();
         assert!(s.place_names.downloading() || s.place_names.lock().unreported.is_some());
         let started = std::time::Instant::now();
         loop {
@@ -536,6 +730,8 @@ mod tests {
             assert_eq!((st["downloaded"].as_bool(), st["lastDownload"].as_str()), (Some(false), Some("failed")), "{bad}: {st}");
             assert_eq!(st["lastError"].as_str(), Some(e.as_str()));
             assert!(s.place_names.take_outcome().is_none(), "reported once");
+            // the staging folder (up to a 64 MB archive) doesn't outlive a failed download
+            assert!(!dir.join(".download").exists(), "{bad}: the staging folder is left behind");
         }
 
         assert_eq!(download(&mut s, &format!("{base}/good/"), &dir), DownloadOutcome::Done(2));
@@ -546,6 +742,77 @@ mod tests {
         let m = s.catalog.photo(ids[0]).unwrap().meta.clone();
         // admin1 was a 404 (optional): the state stays blank, the rest is filled
         assert_eq!((m.city.as_str(), m.state.as_str(), m.country.as_str()), ("Paris", "", "France"));
+        // ... and the status says so, instead of "done" and nothing else
+        assert_eq!(
+            st["notes"].as_array().map(|n| n.iter().map(|n| (n["kind"].as_str(), n["file"].as_str())).collect::<Vec<_>>()),
+            Some(vec![(Some("optionalFileFailed"), Some("admin1CodesASCII.txt"))]),
+            "{st}"
+        );
+        assert!(!dir.join(".download").exists(), "the staging folder is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel during the optional files is a cancel, not "done": nothing is replaced (the old cities file stays).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancel_during_the_optional_files_is_not_a_finished_download() {
+        use std::sync::atomic::AtomicBool;
+        let s = Session::with_demo();
+        let flag = Arc::new(AtomicBool::new(false));
+        let base = serve_with(Some(flag.clone()));
+        let dir = std::env::temp_dir().join(format!("app-geocode-dl-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(GEONAMES_FILES[0]), "old").unwrap();
+        let task = s.activity.start("download", "test", Cancel::Flag(flag.clone()));
+        let handle = task.handle();
+        let r = download::run(&format!("{base}/good/"), &dir, &flag, &handle);
+        assert!(r.is_err(), "cancelled, not Done: {r:?}");
+        assert_eq!(std::fs::read_to_string(dir.join(GEONAMES_FILES[0])).unwrap(), "old", "nothing was replaced");
+        assert!(!dir.join(".download").exists());
+        drop(task);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the files held that could not be used is reported (lines left out), and a dump that is not text is refused
+    /// instead of being saved for the loader to refuse later.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_download_reports_unreadable_lines_and_refuses_text_that_is_not_text() {
+        let mut s = Session::with_demo();
+        let base = serve();
+        let dir = std::env::temp_dir().join(format!("app-geocode-dl-junk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(download(&mut s, &format!("{base}/junk/"), &dir), DownloadOutcome::Done(2));
+        let st = s.execute("metadata.placeNamesStatus", &json!({"dataset": dir})).unwrap();
+        let notes: Vec<(Option<&str>, Option<u64>)> =
+            st["notes"].as_array().unwrap().iter().map(|n| (n["kind"].as_str(), n["count"].as_u64())).collect();
+        assert!(notes.contains(&(Some("skippedLines"), Some(1))), "{st}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let DownloadOutcome::Failed(e) = download(&mut s, &format!("{base}/utf8/"), &dir) else { panic!("a dump that isn't text was accepted") };
+        assert!(e.contains("not valid text"), "{e}");
+        assert!(!dir.join(GEONAMES_FILES[0]).exists(), "nothing saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `map.geonamesDownload` is the same download under the Map module's name: with the opt-in it starts it (into the
+    /// settings folder from GeoNames, here the test's server), without `dataset` and `base`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_map_modules_download_is_the_same_download() {
+        let mut s = Session::with_demo();
+        let base = serve();
+        let dir = std::env::temp_dir().join(format!("app-geocode-dl-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            download_with(&mut s, &format!("{base}/good/"), &dir, "map.geonamesDownload", &json!({"consent": true})),
+            DownloadOutcome::Done(2)
+        );
+        assert!(dir.join(GEONAMES_FILES[0]).exists());
+        // the Map module's status is the engine's status
+        let m = s.execute("map.geocodeStatus", &json!({"dataset": dir})).unwrap();
+        let e = s.execute("metadata.placeNamesStatus", &json!({"dataset": dir})).unwrap();
+        assert_eq!(m["offline"], e);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -594,6 +861,124 @@ mod tests {
         assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is now the downloaded file");
         assert!(std::fs::read_to_string(&link).unwrap().contains("France"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn photo_at(s: &mut Session, id: PhotoId, gps: (f64, f64), fields: [&str; 5]) {
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.gps = Some(gps);
+        [meta.location, meta.city, meta.state, meta.country, meta.country_code] = fields.map(String::from);
+        s.commit("test", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+
+    /// `map.reverseGeocode` (offline) and `metadata.reverseGeocode` are one lookup: the same answer and the same photo fields
+    /// for the same input, whatever the options (a typed Sublocation survives `overwrite`, `maxDistance` applies, a photo
+    /// with typed fields keeps them without `overwrite`).
+    #[test]
+    fn the_map_and_metadata_reverse_geocode_commands_agree() {
+        let dir = dataset("parity");
+        let cases = [
+            json!({}),
+            json!({"overwrite": true}),
+            json!({"maxDistance": 2000}),
+            json!({"overwrite": true, "maxDistance": 2000}),
+            json!({"overwrite": true, "dryRun": true}),
+        ];
+        for params in cases {
+            let mut metas = Vec::new();
+            let mut answers = Vec::new();
+            for command in ["metadata.reverseGeocode", "map.reverseGeocode"] {
+                let mut s = Session::with_demo();
+                let ids = s.visible_cloned();
+                // a village 5 km from Paris with a typed Sublocation and City, Paris itself with nothing, a typed State
+                photo_at(&mut s, ids[0], (48.90, 2.35), ["Louvre", "Typed", "", "", ""]);
+                photo_at(&mut s, ids[1], (48.855, 2.35), ["", "", "", "", ""]);
+                photo_at(&mut s, ids[2], (51.5, -0.1), ["", "", "Typed State", "", ""]);
+                let mut p = params.clone();
+                p["ids"] = json!([ids[0].0, ids[1].0, ids[2].0]);
+                p["dataset"] = json!(dir);
+                let mut r = s.execute(command, &p).unwrap();
+                r.as_object_mut().unwrap().remove("attribution");
+                answers.push(r);
+                metas.push(ids.iter().take(3).map(|id| s.catalog.photo(*id).unwrap().meta.clone()).collect::<Vec<_>>());
+            }
+            assert_eq!(answers[0], answers[1], "{params}: the answers differ");
+            assert_eq!(metas[0], metas[1], "{params}: the photos differ");
+            // the Sublocation typed by hand is not blanked by a place that has none (the offline names never do)
+            assert_eq!(metas[1][0].location, "Louvre", "{params}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_reverse_geocode_applies_max_distance_and_rounds_distance_like_the_metadata_command() {
+        let dir = dataset("mapmax");
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        photo_at(&mut s, ids[0], (48.90, 2.35), ["", "", "", "", ""]);
+        let r = s.execute("map.reverseGeocode", &json!({"ids": [ids[0].0], "dataset": dir, "maxDistance": 2000})).unwrap();
+        let m = s.catalog.photo(ids[0]).unwrap().meta.clone();
+        assert_eq!((m.city.as_str(), m.state.as_str()), ("", "Île-de-France"), "{r}");
+        assert_eq!(r["photos"][0]["nearestCity"], "Paris", "{r}");
+        let d = r["photos"][0]["place"]["distance"].as_f64().unwrap();
+        assert_eq!(d, d.round(), "whole metres");
+        // hostile values are refused, not taken as "no limit"
+        for bad in [json!(-1), json!(0), json!("far"), json!(true)] {
+            let e = s.execute("map.reverseGeocode", &json!({"ids": [ids[0].0], "dataset": dir, "maxDistance": bad})).unwrap_err();
+            assert!(e.to_string().contains("maxDistance"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Photos that were not looked up are counted, not just left out of `looked`.
+    #[test]
+    fn photos_without_a_position_are_counted_as_skipped() {
+        let dir = dataset("skipped");
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        photo_at(&mut s, ids[0], (48.86, 2.34), ["", "", "", "", ""]);
+        set_gps(&mut s, ids[1], None, "");
+        for command in ["metadata.reverseGeocode", "map.reverseGeocode"] {
+            let r = s.execute(command, &json!({"ids": [ids[0].0, ids[1].0, 999_999], "dataset": dir, "dryRun": true})).unwrap();
+            assert_eq!((r["looked"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(2)), "{command}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lookup that fails after others worked keeps what it found and says why it stopped (it used to drop them all).
+    #[test]
+    fn a_lookup_that_fails_midway_applies_the_places_it_found_and_says_why() {
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        for (i, id) in ids.iter().take(3).enumerate() {
+            photo_at(&mut s, *id, (10.0 + i as f64, 10.0), ["", "", "", "", ""]);
+        }
+        let todo: Vec<(PhotoId, LatLon)> = ids.iter().take(3).enumerate().map(|(i, id)| (*id, LatLon::new(10.0 + i as f64, 10.0))).collect();
+        let mut calls = 0;
+        let mut find = |_: LatLon| -> Result<Option<Place>> {
+            calls += 1;
+            if calls == 2 { Err(bad("test", "the server said no")) } else { Ok(Some(Place { city: "Town".into(), ..Place::default() })) }
+        };
+        let apply = Apply { overwrite: false, max_distance: None, distance_known: false, dry_run: false, attribution: "" };
+        let r = lookup_and_apply(&mut s, "test", &apply, &todo, 0, &mut find).unwrap();
+        assert_eq!((r["looked"].as_u64(), r["found"].as_u64(), r["changed"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+        assert!(r["stopped"].as_str().unwrap().contains("the server said no"), "{r}");
+        assert_eq!(r["skipped"], 1, "the photo never reached is counted");
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.city, "Town");
+        assert!(r["photos"][0]["place"].get("distance").is_none(), "no distance where there is none: {r}");
+        // the very first lookup failing is an error, as before
+        let mut find = |_: LatLon| -> Result<Option<Place>> { Err(bad("test", "down")) };
+        assert!(lookup_and_apply(&mut s, "test", &apply, &todo, 0, &mut find).is_err());
+    }
+
+    #[test]
+    fn wants_place_is_false_only_when_every_field_is_filled_and_nothing_overwrites() {
+        let mut m = Meta::default();
+        assert!(wants_place(&m, false), "all empty");
+        [m.location, m.city, m.state, m.country, m.country_code] = ["a", "b", "c", "d", "e"].map(String::from);
+        assert!(!wants_place(&m, false), "complete");
+        assert!(wants_place(&m, true), "overwrite wants every photo");
+        m.state = "  ".into();
+        assert!(wants_place(&m, false), "a blank field counts as empty, as fill() does");
     }
 
     #[test]

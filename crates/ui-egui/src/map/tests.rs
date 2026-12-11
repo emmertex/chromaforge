@@ -928,3 +928,100 @@ fn auto_hide_brings_the_maps_left_column_back_on_a_click_at_the_edge() {
     h.step();
     assert!(widget(&h, "map:left").is_none(), "leaving it hides the column again");
 }
+
+/// A Nominatim-like server on a local port: every request is counted and answered with one place. Returns the endpoint
+/// (`…/reverse`) and the request counter.
+fn fake_nominatim() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let count = hits.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"address": {"suburb": "Sub", "city": "Looked Up", "state": "S", "country": "C", "country_code": "fr"}}"#;
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            );
+        }
+    });
+    (format!("http://127.0.0.1:{port}/reverse"), hits)
+}
+
+/// Step the app until its background map jobs are done (and their results applied).
+fn finish_map_jobs(h: &mut Headless) {
+    let t0 = std::time::Instant::now();
+    while !h.app.map.jobs.is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "a map job never ended");
+        std::thread::sleep(Duration::from_millis(20));
+        h.step();
+    }
+    h.step();
+}
+
+/// Review of #2198: the Look Up button's online lookup asked the server about every selected photo with a position and
+/// applied the answers over what was typed. It asks only about photos that have a field to fill, and keeps typed text.
+#[test]
+fn the_online_look_up_keeps_typed_text_and_only_asks_about_photos_with_something_to_fill() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    let set = |h: &mut Headless, id: lcc_catalog::PhotoId, fields: [&str; 5]| {
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.gps = Some((46.0 + id.0 as f64, 7.0));
+        [meta.location, meta.city, meta.state, meta.country, meta.country_code] = fields.map(String::from);
+        h.app.session.commit("test", lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    };
+    set(&mut h, ids[0], ["a", "b", "c", "d", "e"]);
+    set(&mut h, ids[1], ["", "Typed City", "", "", ""]);
+    let (endpoint, hits) = fake_nominatim();
+    run(&mut h, "library.select", json!({"ids": [ids[0].0, ids[1].0]}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    assert_eq!(run(&mut h, "map.lookup", json!({}))["pending"], true);
+    finish_map_jobs(&mut h);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the complete photo's position was not sent");
+    let m = |h: &Headless, id: lcc_catalog::PhotoId| h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let (a, b) = (m(&h, ids[0]), m(&h, ids[1]));
+    assert_eq!((a.location.as_str(), a.city.as_str(), a.state.as_str(), a.country.as_str(), a.country_code.as_str()), ("a", "b", "c", "d", "e"));
+    assert_eq!(
+        (b.location.as_str(), b.city.as_str(), b.state.as_str(), b.country.as_str(), b.country_code.as_str()),
+        ("Sub", "Typed City", "S", "C", "FR"),
+        "typed text stays, the empty fields fill"
+    );
+    // with overwrite the looked-up place replaces the typed one: the choice goes through to the engine
+    run(&mut h, "map.lookup", json!({"overwrite": true}));
+    finish_map_jobs(&mut h);
+    assert_eq!(m(&h, ids[1]).city, "Looked Up");
+    assert_eq!(m(&h, ids[0]).city, "Looked Up");
+}
+
+/// A search the geocoding crate refuses before sending (here a server address that isn't a `…/reverse` one) is an error in
+/// the panel's own words, not "No place found".
+#[test]
+fn a_place_search_that_cannot_be_sent_says_so_in_the_panels_words() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": "http://127.0.0.1:9/not-the-reverse-endpoint"}));
+    h.app.ui.toasts.clear();
+    assert_eq!(run(&mut h, "map.search", json!({"query": "Paris", "online": true}))["pending"], true);
+    finish_map_jobs(&mut h);
+    let t = h.app.ui.toast().expect("the refusal is shown");
+    assert!(t.text.contains("can't be sent") && !t.text.contains("No place found"), "{:?}", t.text);
+    assert_eq!(
+        t.text,
+        crate::i18n::tr(
+            "The place search can't be sent: check the search text (not empty, not very long) and the geocoding server address (https://…/reverse)"
+        )
+    );
+    assert!(h.app.map.results.is_empty());
+}

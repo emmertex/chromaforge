@@ -63,8 +63,29 @@ pub struct LoadedTrack {
     pub shown: bool,
 }
 
+/// Why a place search gave no answer. The geocoding crate's messages are English, so a request it
+/// refuses before sending anything ([`lcc_geo::GeoError::Invalid`]: empty or over-long search text,
+/// a geocoding server address a search can't use) is told apart here and worded through `tr`.
+#[derive(Debug, PartialEq)]
+pub enum SearchFailure {
+    Refused,
+    Failed(String),
+}
+
+impl From<String> for SearchFailure {
+    fn from(e: String) -> Self {
+        SearchFailure::Failed(e)
+    }
+}
+
+impl From<&str> for SearchFailure {
+    fn from(e: &str) -> Self {
+        SearchFailure::Failed(e.to_string())
+    }
+}
+
 pub enum Job {
-    Search(Receiver<Result<Vec<(String, LatLon)>, String>>),
+    Search(Receiver<Result<Vec<(String, LatLon)>, SearchFailure>>),
     Geocode(Receiver<Result<Value, String>>),
 }
 

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use lcc_engine::cmd::map::LocationFilter;
 use lcc_geo::LatLon;
 
-use super::Job;
+use super::{Job, SearchFailure};
 use crate::LccApp;
 use crate::i18n::tr;
 use crate::theme::Tokens;
@@ -69,9 +69,11 @@ pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
         let query = q.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("map-search".into()).spawn(move || {
-            let r = lcc_geo::geocode::Nominatim::new(&endpoint)
-                .and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query))
-                .map_err(|e| e.to_string());
+            let r =
+                lcc_geo::geocode::Nominatim::new(&endpoint).and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query)).map_err(|e| match e {
+                    lcc_geo::GeoError::Invalid(_) => SearchFailure::Refused,
+                    other => SearchFailure::Failed(other.to_string()),
+                });
             let _ = tx.send(r);
         });
         spawned.map_err(|e| e.to_string())?;
@@ -91,7 +93,8 @@ pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
 }
 
 pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let mut params = json!({"provider": app.map.prefs.geocoder, "overwrite": p.get("overwrite").and_then(Value::as_bool).unwrap_or(false)});
+    let overwrite = p.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let mut params = json!({"provider": app.map.prefs.geocoder, "overwrite": overwrite});
     if let (Some(o), Some(ids)) = (params.as_object_mut(), p.get("ids")) {
         o.insert("ids".into(), ids.clone());
     }
@@ -104,10 +107,23 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let ids: Vec<lcc_catalog::PhotoId> = app.session.targets(&params).map_err(|e| e.to_string())?;
-                let todo: Vec<(u64, LatLon)> =
-                    ids.iter().filter_map(|id| app.session.catalog.photo(*id)?.meta.gps.map(|(a, b)| (id.0, LatLon::new(a, b)))).take(500).collect();
-                if todo.is_empty() {
+                // the engine's rule: a photo with nothing left to fill sends no position to the server
+                let mut tagged = false;
+                let todo: Vec<(u64, LatLon)> = ids
+                    .iter()
+                    .filter_map(|id| {
+                        let ph = app.session.catalog.photo(*id)?;
+                        let (a, b) = ph.meta.gps?;
+                        tagged = true;
+                        lcc_engine::cmd::geocode::wants_place(&ph.meta, overwrite).then(|| (id.0, LatLon::new(a, b)))
+                    })
+                    .take(500)
+                    .collect();
+                if !tagged {
                     return Err(tr("None of the selected photos has a location").to_string());
+                }
+                if todo.is_empty() {
+                    return Ok(json!({"found": 0, "changed": 0}));
                 }
                 let endpoint = app.map.prefs.endpoint.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -131,7 +147,7 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
                                 );
                             }
                         }
-                        Ok(json!({"provider": "given", "places": places}))
+                        Ok(json!({"provider": "given", "places": places, "overwrite": overwrite}))
                     })();
                     let _ = tx.send(r);
                 });
@@ -171,7 +187,11 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     app.map.results = found;
                 }
-                Ok(Err(e)) => app.toast_error(ctx, e),
+                Ok(Err(SearchFailure::Refused)) => app.toast_error(
+                    ctx,
+                    tr("The place search can't be sent: check the search text (not empty, not very long) and the geocoding server address (https://…/reverse)"),
+                ),
+                Ok(Err(SearchFailure::Failed(e))) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Search(rx)),
                 Err(TryRecvError::Disconnected) => {}
             },
@@ -591,6 +611,9 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
                     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                         start_download(app, ui.ctx());
                     }
+                    for note in place_notes(st.field("offline")) {
+                        ui.label(RichText::new(note).color(ui.visuals().warn_fg_color).size(11.0));
+                    }
                 }
             }
             "online" => {
@@ -629,6 +652,29 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
+/// What the last place-names download had to say (the status's `notes`), worded for the panel: files
+/// that could not be fetched, a list cut at its cap, lines that could not be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn place_notes(offline_status: &Value) -> Vec<String> {
+    offline_status
+        .field("notes")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| {
+            Some(match n.field("kind").as_str()? {
+                "optionalFileFailed" => tr(
+                    "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.",
+                ),
+                "truncated" => tr("The place name files were too long and were cut short."),
+                "skippedLines" => tr("Some lines of the place name files could not be read and were left out."),
+                _ => return None,
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +686,26 @@ mod tests {
         assert_eq!(parse_coords("Paris"), None);
         assert_eq!(parse_coords("91, 0"), None);
         assert_eq!(parse_coords("1, 2, 3"), None);
+    }
+
+    /// What a finished download says is worded for the panel from the status's typed notes; one the panel doesn't know is
+    /// left out, and a status without notes (or hostile ones) says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_notes_are_worded_for_the_panel() {
+        let st = json!({"notes": [
+            {"kind": "optionalFileFailed", "file": "admin1CodesASCII.txt", "why": "404"},
+            {"kind": "truncated"},
+            {"kind": "skippedLines", "count": 3},
+            {"kind": "somethingNew"},
+            {"no": "kind"},
+            7,
+        ]});
+        let got = place_notes(&st);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].contains("could not be downloaded") && got[1].contains("cut short") && got[2].contains("could not be read"), "{got:?}");
+        for hostile in [json!({}), json!({"notes": null}), json!({"notes": "x"}), Value::Null] {
+            assert!(place_notes(&hostile).is_empty(), "{hostile}");
+        }
     }
 }

@@ -1,0 +1,6 @@
+### Map place lookup keeps what you typed
+- Look Up Selected Photos in the Map module no longer replaces a Sublocation, City, State or Country you typed, and no longer blanks a field the server has no answer for. Only empty fields are filled, and a photo with every place field filled is not sent to the online server at all.
+- The offline Map lookup and Fill Location from GPS now work the same way: the same fields are filled, and a photo in a small town gets a nearest-town City only within the distance you set (`maxDistance` for agents).
+- Place names that could not be downloaded in full (state or country names, unreadable lines, a list cut short) are now reported under the download button, and cancelling during the small state and country files cancels the download instead of finishing it.
+- A place search that cannot be sent (empty or over-long text, or a geocoding server address that does not end in `/reverse`) now says so in your language instead of "No place found". An online lookup that fails part-way keeps the places it already found.
+- Agents: `map.reverseGeocode` and `metadata.reverseGeocode` share one apply path and return `changed` and `skipped`; online places carry no `distance`; `map.geocodeStatus` reports what `metadata.placeNamesStatus` reports, including `notes`.
