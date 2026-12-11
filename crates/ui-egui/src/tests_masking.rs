@@ -3807,3 +3807,164 @@ fn shift_wheel_changes_brush_and_radial_feather() {
     shift_wheel(&mut h, egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0));
     assert!(feather(&h) > r1, "Shift+wheel up softens it");
 }
+
+/// Painting and erasing each keep their own Auto Mask, as they do their size: every stroke takes its
+/// mode's, the checkbox shows and sets the one in use, and both are saved with the settings.
+#[test]
+fn painting_and_erasing_each_keep_their_own_auto_mask() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushAutoMask": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    // paints (or with ⌥ erases) at height `y`: the stroke's (erase, Auto Mask)
+    let stroke = |h: &mut Headless, y: f64, alt: bool| {
+        let events = json!([{"kind": "down", "x": 0.3, "y": y}, {"kind": "drag", "x": 0.4, "y": y}, {"kind": "up", "x": 0.4, "y": y}]);
+        let r = h.request("ui.pointer", json!({"events": events, "alt": alt}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let d = develop(h);
+        let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
+        let s = strokes.last().expect("a stroke");
+        (s.erase, s.auto_mask)
+    };
+    assert_eq!(stroke(&mut h, 0.2, false), (false, true), "painting with Auto Mask");
+    assert_eq!(stroke(&mut h, 0.4, true), (true, false), "⌥ erases with the eraser's own, still off");
+    // the checkbox sets the one in use: the eraser's while erasing, then the brush's
+    click(&mut h, "button:brushErase");
+    click(&mut h, "check:brushAutoMask");
+    click(&mut h, "button:brushAdd");
+    click(&mut h, "check:brushAutoMask");
+    assert_eq!(stroke(&mut h, 0.6, false), (false, false), "turned off for painting");
+    assert_eq!(stroke(&mut h, 0.8, true), (true, true), "and on for erasing");
+    let saved = serde_json::to_value(&h.app.ui).expect("settings");
+    assert_eq!((&saved["brushAutoMask"], &saved["eraseBrush"]["autoMask"]), (&json!(false), &json!(true)), "both are kept with the settings");
+    h.settle(SETTLE);
+}
+
+/// ⌥ / Alt held turns the brush into the eraser, and the wheel (or a two-finger scroll) resizes the
+/// eraser as it resizes the brush, without zooming.
+#[test]
+fn alt_wheel_resizes_the_eraser() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    pointer(&mut h, json!([{"kind": "move", "x": 0.5, "y": 0.5}]));
+    h.settle(SETTLE);
+    h.app.ui.settings.wheel_resizes_brush = true;
+    h.app.ui.brush_size = 20.0;
+    h.app.ui.erase_brush.size = 40.0;
+    let zoom = h.app.ui.zoom;
+    h.events.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.step();
+    let alt_wheel = |h: &mut Headless, unit: egui::MouseWheelUnit, y: f32| {
+        h.events.push(egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, y), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::ALT });
+        for _ in 0..10 {
+            h.step();
+        }
+    };
+    alt_wheel(&mut h, egui::MouseWheelUnit::Line, 1.0);
+    let bigger = h.app.ui.erase_brush.size;
+    assert!(bigger > 40.0, "Alt+wheel up grows the eraser: {bigger}");
+    alt_wheel(&mut h, egui::MouseWheelUnit::Line, -1.0);
+    let smaller = h.app.ui.erase_brush.size;
+    assert!(smaller < bigger, "Alt+wheel down shrinks it: {bigger} -> {smaller}");
+    // a trackpad: scrolling up is a negative delta
+    alt_wheel(&mut h, egui::MouseWheelUnit::Point, -40.0);
+    assert!(h.app.ui.erase_brush.size > smaller, "a two-finger scroll up grows it too");
+    let e = h.app.ui.erase_brush;
+    assert_eq!((e.feather, e.flow), (50.0, 100.0), "the wheel changes Size alone");
+    assert_eq!(h.app.ui.brush_size, 20.0, "the brush keeps its size");
+    assert_eq!(h.app.ui.zoom, zoom, "the view stays");
+}
+
+/// Painting and erasing each have their own Size, Feather and Flow: ⌥ held changes the eraser's,
+/// letting go goes back to the brush's, every stroke takes its mode's, and both are still there after
+/// a restart.
+#[test]
+fn alt_uses_the_erasers_size_feather_and_flow() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow) = (10.0, 30.0, 40.0);
+    (h.app.ui.erase_brush.size, h.app.ui.erase_brush.feather, h.app.ui.erase_brush.flow) = (30.0, 70.0, 80.0);
+    h.step();
+    let values = |h: &Headless, erase: bool| {
+        let s = h.app.ui.brush_set(erase);
+        (s.size, s.feather, s.flow)
+    };
+    // paints (or with ⌥ erases) at height `y`: the stroke's (size, feather, flow)
+    let stroke = |h: &mut Headless, y: f64, alt: bool| {
+        let events = json!([{"kind": "down", "x": 0.3, "y": y}, {"kind": "drag", "x": 0.4, "y": y}, {"kind": "up", "x": 0.4, "y": y}]);
+        let r = h.request("ui.pointer", json!({"events": events, "alt": alt}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let d = develop(h);
+        let MaskShape::Brush { strokes } = &d.masks[0].components[0].shape else { panic!("brush") };
+        let s = strokes.last().expect("a stroke");
+        (s.size, s.feather, s.flow)
+    };
+    let painted = stroke(&mut h, 0.2, false);
+    let erased = stroke(&mut h, 0.4, true);
+    assert_eq!((painted.1, painted.2), (30.0, 40.0), "painted with the brush's");
+    assert_eq!((erased.1, erased.2), (70.0, 80.0), "erased with the eraser's");
+    assert!(erased.0 > painted.0, "and its larger Size: {} vs {}", erased.0, painted.0);
+
+    let hold = |h: &mut Headless, m: egui::Modifiers| {
+        h.events.push(egui::Event::ModifiersChanged(m));
+        h.step();
+        h.step();
+    };
+    hold(&mut h, egui::Modifiers::ALT);
+    assert!(h.app.ui.brush_erasing(), "⌥ held picks the eraser");
+    // Size from the panel's slider, Feather from its key, Flow from the control surface: each lands on the eraser
+    let slider = h.app.widgets.iter().find(|(w, _)| w == "slider:ui.brushSize").map(|(_, r)| *r).expect("the Size slider");
+    let r = h.request("ui.dragWidget", json!({"id": "slider:ui.brushSize", "dx": 40.0, "dy": 0.0, "steps": 6}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    exec(&mut h, "brush.featherMore", json!({}));
+    crate::surface::set_ui_value(&mut h.app, "ui.brushFlow", 20.0);
+    h.step();
+    let (size, feather, flow) = values(&h, true);
+    assert!(size > 30.0 && feather > 70.0 && flow == 20.0, "all three change on the eraser: {size} {feather} {flow} (Size slider at {slider:?})");
+    assert_eq!(values(&h, false), (10.0, 30.0, 40.0), "the brush's stay");
+
+    hold(&mut h, egui::Modifiers::NONE);
+    assert!(!h.app.ui.brush_erasing(), "letting go goes back to the brush");
+    let eraser = values(&h, true);
+    exec(&mut h, "brush.larger", json!({}));
+    assert!(values(&h, false).0 > 10.0, "the keys are the brush's again");
+    assert_eq!(values(&h, true), eraser, "the eraser's stay");
+
+    // a restart reads both back
+    let saved = serde_json::to_value(&h.app.ui).expect("settings");
+    let back: crate::UiState = serde_json::from_value(saved).expect("read back");
+    let back = back.sanitized();
+    assert_eq!((back.brush_set(false), back.brush_set(true)), (h.app.ui.brush_set(false), h.app.ui.brush_set(true)));
+    h.settle(SETTLE);
+}
+
+/// With ⌥ held, Shift+wheel softens or hardens the eraser.
+#[test]
+fn alt_shift_wheel_changes_the_erasers_feather() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    pointer(&mut h, json!([{"kind": "move", "x": 0.5, "y": 0.5}]));
+    h.settle(SETTLE);
+    (h.app.ui.brush_feather, h.app.ui.erase_brush.feather, h.app.ui.erase_brush.size) = (30.0, 50.0, 40.0);
+    let held = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    h.events.push(egui::Event::ModifiersChanged(held));
+    h.step();
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: held,
+    });
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(h.app.ui.erase_brush.feather > 50.0, "the eraser softens: {}", h.app.ui.erase_brush.feather);
+    assert_eq!((h.app.ui.brush_feather, h.app.ui.erase_brush.size), (30.0, 40.0), "nothing else moves");
+}

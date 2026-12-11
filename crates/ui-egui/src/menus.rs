@@ -605,14 +605,16 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
 pub(crate) fn switch_brush_preset(app: &mut LccApp, slot: u8) -> Value {
     let u = &mut app.ui;
     let cur = usize::from(u.brush_slot.min(1));
+    let in_use = u.brush_set(false);
     if let Some(p) = u.brush_presets.get_mut(cur) {
-        *p = crate::state::BrushPreset { size: u.brush_size, feather: u.brush_feather, flow: u.brush_flow, density: u.brush_density };
+        *p = in_use;
     }
     u.brush_slot = slot.min(1);
     if let Some(p) = u.brush_presets.get(usize::from(u.brush_slot)).copied() {
         (u.brush_size, u.brush_feather, u.brush_flow, u.brush_density) = (p.size, p.feather, p.flow, p.density);
+        u.brush_auto_mask = p.auto_mask;
     }
-    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density})
+    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density, "autoMask": u.brush_auto_mask})
 }
 
 /// Whether Lens Blur's Focus or Blur brush is on the photo: an Edit panel brush that paints with the
