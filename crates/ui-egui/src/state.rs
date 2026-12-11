@@ -870,7 +870,7 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
-/// The graphics interface for GPU rendering (`AppSettings::gpu_backend`).
+/// The graphics interface for GPU rendering and the window (`AppSettings::gpu_backend`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuBackend {
