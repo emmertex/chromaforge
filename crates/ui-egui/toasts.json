@@ -410,6 +410,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/map/side.rs::start_download::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::No place found",
    "class": "refusal"
   },
@@ -427,10 +431,6 @@
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#4",
    "class": "failure"
   },
   {
