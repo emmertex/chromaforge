@@ -1,41 +1,30 @@
 //! Structure pass: straight edges and lines that cross the hole.
 //!
-//! Patch-based completion copies texture well but, left alone, often breaks a straight structure
-//! that runs through the hole (a horizon, a door frame, a power line): nothing in the patch distance
-//! says *where* inside the hole the structure has to continue. This module finds such structures
-//! and turns them into guide channels for the patch distance, in the spirit of guided synthesis
-//! (A. Hertzmann et al., *Image Analogies*, SIGGRAPH 2001) and of structure propagation along a
-//! curve (J. Sun, L. Yuan, J. Jia, H.-Y. Shum, *Image Completion with Structure Propagation*,
-//! SIGGRAPH 2005), with the line found automatically instead of drawn by the user:
+//! Patch-based fill breaks structures crossing the hole (a horizon, a door frame): nothing in the
+//! patch distance says where they must continue. Following guided synthesis (Hertzmann et al.,
+//! *Image Analogies*, SIGGRAPH 2001) and structure propagation (Sun et al., SIGGRAPH 2005), with
+//! the line found automatically instead of drawn:
 //!
-//! 1. **Detection.** On a ring of known pixels around the hole, Sobel gradients of a perceptual
-//!    luminance vote into a Hough accumulator (orientation × offset, each pixel voting only near
-//!    its own gradient orientation, weighted by magnitude: R. Duda, P. Hart, *Use of the Hough
-//!    Transformation to Detect Lines and Curves in Pictures*, CACM 1972; orientation-restricted
-//!    voting as in D. H. Ballard 1981). A peak is a candidate line.
-//! 2. **Pairing.** A candidate is kept only when it crosses the hole and is *supported on both
-//!    sides*: along the line, at least 60 % of the ring on the entry side and on the exit side holds
-//!    an edge pixel of matching orientation. That pairs an edge entering the hole with one leaving it,
-//!    and rejects texture. The line is then refit to its support pixels (weighted principal axis), so
-//!    its angle is precise over the whole span, then turned so that the averaged cross-sections
-//!    on the two sides line up (sub-pixel), and accepted only if those cross-sections stand out of
-//!    the texture and correlate.
-//! 3. **Guidance.** Each kept line contributes one channel: the signed distance to the line, ramped
-//!    to zero beyond two bands, within the line's supported span (each pixel only for its nearest
-//!    line). It is known everywhere, inside the hole too, so a target patch on the line's
-//!    continuation can only match source patches at the same offset from the line: the structure
-//!    is carried across. Away from lines the channel is zero and texture matching is unchanged.
-//!    PatchMatch also tries, for each target near a line, the source at the line's common shift in
-//!    both directions (the whole band copied as one block, as a structure-propagation step would),
-//!    else the nearest valid source along the line.
+//! 1. **Detect.** Sobel on perceptual luminance over a ring of known pixels votes orientation ×
+//!    offset, magnitude-weighted and orientation-restricted (Duda & Hart, CACM 1972; Ballard 1981),
+//!    into a Hough accumulator. Peaks are candidates.
+//! 2. **Pair.** Keep a candidate only when it crosses the hole with edge support on both sides
+//!    (≥60 % of each side's ring at matching orientation) — pairing entering with exiting edges,
+//!    rejecting texture. Refit to its support (weighted principal axis), then turn so the two
+//!    sides' averaged cross-sections coincide (sub-pixel); accept only if they stand out of the
+//!    texture and correlate.
+//! 3. **Guide.** Each line adds a channel: signed distance to it, zero beyond two bands, within
+//!    its span (each pixel for its nearest line only). Known inside the hole too, so a target on
+//!    the line's continuation can only match sources at the same offset: the structure carries
+//!    across. PatchMatch also tries each line target's common-shift sources in both directions
+//!    (the band copied as one block), else the nearest valid source along the line.
 //!
-//! Lines are found once (on the finest pyramid level where the hole spans at most 256 px) and
-//! their guide channels are evaluated in each pyramid level's coordinates.
+//! Lines are found once (finest pyramid level with hole ≤ 256 px); channels are evaluated in each
+//! level's coordinates.
 
 use crate::mask::distance_sq;
 
-/// A straight structure crossing the hole (full-resolution pixel coordinates, pixel centres at
-/// integers).
+/// A straight structure crossing the hole (full-resolution coordinates, pixel centres at integers).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     /// Unit normal; points `p` on the line satisfy `n · p = rho`.
@@ -395,11 +384,11 @@ fn shifted_corr(a: &[f64], b: &[f64], s: i32) -> f64 {
     if aa > 0.0 && bb > 0.0 { ab / (aa * bb).sqrt() } else { f64::NEG_INFINITY }
 }
 
-/// The cross-section of a real structure is the same on both sides of the hole and stands out of
-/// the texture: both side profiles ([`profiles`]) must have a range well above their noise and
-/// correlate with each other. Texture that happens to line up averages out to a flat profile and
-/// fails. Returns the profile shift (px, exit side relative to entry side) at the best correlation,
-/// which tells how far the fitted line is off on the exit side, or `None` when this is no structure.
+/// A real structure's cross-section is the same on both sides of the hole and stands out of the
+/// texture: both side profiles ([`profiles`]) must have a range well above their noise and
+/// correlate (texture that happens to line up averages flat and fails). Returns the profile shift
+/// (px, exit vs entry side) at best correlation — how far the line is off on the exit side — or
+/// `None` when this is no structure.
 fn profile_check(cx: &Ctx, n: (f32, f32), rho: f32) -> Option<(f32, [f32; 2])> {
     let [(pa, na, ta), (pb, nb, tb)] = profiles(cx, n, rho)?;
     for (p, noise) in [(&pa, na), (&pb, nb)] {
@@ -510,10 +499,9 @@ pub fn guide_channels(lines: &[Line], lw: usize, lh: usize, scale: f32, band: f3
     for y in 0..lh {
         for x in 0..lw {
             let (px, py) = (x as f32 * scale + off, y as f32 * scale + off);
-            // Each pixel belongs mostly to its nearest line: where two lines come close (one crossing
-            // the other), demanding the same offset from both would leave almost no source. The hand-over
-            // between lines is gradual (over a band): an abrupt switch from one line's channel to the
-            // other's made the matches jump too, and the fill showed straight, blocky seams there.
+            // Each pixel follows only its nearest line: two crossing lines demanding the same
+            // offset would leave almost no source. Hand-over is gradual (over a band): an abrupt
+            // switch made matches jump and showed straight blocky seams.
             let pick = nearest_line(lines, px, py, scale, band);
             let Some((d0, _)) = pick else { continue };
             for (k, l) in lines.iter().enumerate() {
@@ -574,13 +562,11 @@ fn smooth01(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Line-continuation candidates for each target pixel within two bands of a line (and in its span):
-/// in each direction along the line, the source centre at the line's *common* shift (the smallest
-/// shift that moves every core-band target of that line out of the hole, so the whole band is
-/// copied coherently, as one block, like a structure-propagation step), or when that one is not
-/// valid, the nearest valid centre along the line. `(-1, -1)` when there is none. Sparse: per pixel
-/// an index into the returned candidate list (`u32::MAX`: none); the index vector is empty when
-/// there are no lines.
+/// Line-continuation candidates per target pixel within two bands of a line (in its span): in each
+/// direction, the source at the line's *common* shift (smallest shift moving every core-band
+/// target of the line out of the hole — the band copied coherently as one block), else the nearest
+/// valid centre along the line, else `(-1, -1)`. Sparse: per pixel an index into the returned
+/// list (`u32::MAX`: none); the index vector is empty when there are no lines.
 pub(crate) fn line_candidates(
     lines: &[Line],
     lw: usize,
@@ -613,8 +599,8 @@ pub(crate) fn line_candidates(
         }
         None
     };
-    // Per target pixel near a line: that line. The common shift comes from marching on a sparse
-    // sample of the core band (every other row and column); pixels it does not fit march themselves.
+    // Per target pixel near a line: that line. Common shift from marching a sparse core-band
+    // sample (every other row/column); pixels it does not fit march themselves.
     let mut near_px: Vec<(usize, usize)> = Vec::new();
     let mut common = vec![[0i32; 2]; lines.len()];
     for y in 0..lh {
@@ -634,8 +620,8 @@ pub(crate) fn line_candidates(
                     }
                 }
             }
-            // the coherent band copy is for the core band only: copied as one block further out, it
-            // ended in straight, blocky seams where the next line's or the texture's matches took over
+            // core band only: a one-block copy further out ended in straight blocky seams where
+            // other matches took over
             if d <= band {
                 near_px.push((i, k));
             }

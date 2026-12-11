@@ -1,5 +1,4 @@
 //! Ported from OneSlips 0c58de7ad (the user's standard): while any slider or dial adjusts the photo, the overlays and
-//! tool graphics hide, even an overlay switched on with O; afterwards they are back as they were.
 
 use std::time::Duration;
 
@@ -39,19 +38,19 @@ fn overlays_hide_while_any_slider_adjusts_and_come_back_as_they_were() {
     exec(&mut h, "view.maskOverlay", json!({"show": true}));
     h.step();
     assert!(matches!(overlay(&h), Overlay::Mask { .. }), "{:?}", overlay(&h));
-    // a global slider held (it hid nothing before: only a mask slider did)
+
     h.app.ui.dragging_control = Some("light.exposure".into());
     assert!(adjusting(&h.app));
     assert_eq!(overlay(&h), Overlay::None, "the effect shows, not the overlay");
-    // a slider that shapes the mask keeps it
+
     h.app.ui.dragging_control = Some("feather".into());
     assert!(!adjusting(&h.app));
     assert!(matches!(overlay(&h), Overlay::Mask { .. }));
-    // released: the overlay switched on with O is back
+
     h.app.ui.dragging_control = None;
     assert!(h.app.ui.mask_overlay);
     assert!(matches!(overlay(&h), Overlay::Mask { .. }));
-    // Remove: Visualize Spots hides too
+
     exec(&mut h, "panel.remove", json!({}));
     h.app.ui.visualize_spots = true;
     assert!(matches!(overlay(&h), Overlay::Spots(_)));
@@ -62,7 +61,6 @@ fn overlays_hide_while_any_slider_adjusts_and_come_back_as_they_were() {
     h.app.ui.dragging_control = None;
 }
 
-/// The tool graphics (a radial's outline and handles) are not drawn while a slider adjusts.
 #[test]
 fn the_tool_graphics_hide_while_a_slider_adjusts() {
     let mut h = detail("panel.masking");

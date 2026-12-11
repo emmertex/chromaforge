@@ -1,13 +1,7 @@
-//! Monitor (display) ICC profiles: showing photos correctly on wide-gamut and calibrated displays.
-//!
-//! The loupe renders straight into the display's own primaries: the develop pipeline targets the
-//! display's linear RGB ([`DisplayProfile::to_rec2020`]) and encodes it with the sRGB curve, as it
-//! does for every 8-bit output. That "proxy" encoding then goes to the display's real device
-//! values with [`DisplayProfile::correct`]: its tone curves for a matrix/TRC profile (a per-channel
-//! table), or its LUTs for a LUT-based profile (a CMS transform). Images made for sRGB (thumbnails,
-//! cached previews, embedded camera JPEGs) go through [`DisplayProfile::from_srgb`] instead.
-//!
-//! All conversions are relative colorimetric: the display's white is the image's white.
+//! Monitor (display) ICC profiles (relative colorimetric: display white == image white).
+//! Loupe renders to display linear RGB ([`DisplayProfile::to_rec2020`]) + sRGB TRC proxy, then
+//! [`DisplayProfile::correct`] applies device curves (matrix/TRC) or CMS LUTs.
+//! sRGB-encoded sources (thumbnails/previews) use [`DisplayProfile::from_srgb`].
 
 use std::sync::Arc;
 
@@ -17,16 +11,12 @@ use lcc_color::{D50, D65, Mat3, REC2020, bradford};
 use lcc_raster::Rgba8;
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, Transform8BitExecutor, TransformOptions, Xyzd};
 
-/// Largest profile file accepted (monitor profiles are a few KB; LUT profiles up to a few MB).
 pub const MAX_PROFILE_BYTES: usize = 32 << 20;
 
-/// How a display profile describes the display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayKind {
-    /// Primaries + tone curves (exact).
     MatrixTrc,
-    /// LUT-based (A2B/B2A tables): applied through the CMS; the primaries the pipeline targets are
-    /// the profile's matrix tags when it has them, else measured through its tables.
+    /// A2B/B2A LUTs; primaries taken from matrix tags if present, else measured through tables.
     Lut,
 }
 
@@ -39,24 +29,20 @@ impl DisplayKind {
     }
 }
 
-/// The proxy → device step of a display.
+/// Proxy -> device step.
 enum Correction {
-    /// The proxy encoding is the display's (sRGB-curve matrix profile): nothing to do.
+    /// Proxy encoding already matches display (sRGB-curve matrix profile).
     None,
-    /// Per-channel tables (matrix/TRC profile: same primaries, other curves).
     Curves(Box<[[u8; 256]; 3]>),
-    /// A full CMS transform (LUT-based profile).
     Cms(Arc<Transform8BitExecutor>),
 }
 
-/// A parsed display profile with its transforms (built once, applied to every preview).
 pub struct DisplayProfile {
-    /// The profile's own description (or "Display profile").
     pub description: String,
-    /// Identifies the profile (hash of its bytes): part of render keys.
+    /// Hash of profile bytes (render key).
     pub id: u64,
     pub kind: DisplayKind,
-    /// Linear display RGB → linear Rec.2020 (D65; display white → (1, 1, 1)).
+    /// Linear display RGB -> linear Rec.2020 (D65; white -> (1, 1, 1)).
     pub to_rec2020: Mat3,
     correction: Correction,
     from_srgb: Arc<Transform8BitExecutor>,
@@ -82,12 +68,12 @@ fn xyzd(v: [f64; 3]) -> Xyzd {
     Xyzd { x: v[0], y: v[1], z: v[2] }
 }
 
-/// Linear Rec.2020 → XYZ relative to D50 (the ICC PCS), Bradford-adapted.
+/// Linear Rec.2020 -> D50 XYZ (ICC PCS), Bradford-adapted.
 fn rec2020_to_xyz_d50() -> Mat3 {
     bradford(D65, D50).mul(&REC2020.to_xyz())
 }
 
-/// Scale `m`'s columns so that (1, 1, 1) maps to (1, 1, 1): the display's white is the image's.
+/// Scale `m` columns so (1, 1, 1) -> (1, 1, 1).
 fn white_balanced(m: Mat3) -> Option<Mat3> {
     let s = m.inverse()?.apply([1.0; 3]);
     s.iter().all(|v| v.is_finite() && *v > 0.0).then(|| m.mul(&Mat3::diag(s[0], s[1], s[2])))
@@ -100,14 +86,12 @@ fn hash(bytes: &[u8]) -> u64 {
     h.finish() | 1
 }
 
-/// Runs a moxcms call that may panic on a hostile profile.
+/// Guard moxcms calls that may panic on hostile profiles.
 fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 impl DisplayProfile {
-    /// Parse a display profile (an RGB ICC profile, matrix/TRC or LUT-based) and build its
-    /// transforms. Errors say what is wrong with the file; nothing here panics.
     pub fn from_icc(bytes: &[u8]) -> Result<DisplayProfile, String> {
         if bytes.len() > MAX_PROFILE_BYTES {
             return Err(format!("the profile is too large ({} MB)", bytes.len() >> 20));

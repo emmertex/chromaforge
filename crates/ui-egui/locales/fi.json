@@ -1838,6 +1838,7 @@
   "Show in Finder": "Näytä Finderissa",
   "Show in Library": "Näytä Kirjastossa",
   "Show less": "Näytä vähemmän",
+  "Stop all": "Pysäytä kaikki",
   "Show mask": "Näytä maski",
   "Show on Map": "Näytä kartalla",
   "Show overlay (O)": "Näytä peittokuva (O)",
@@ -1984,6 +1985,7 @@
   "Th": "To",
   "That includes the photos in the folders inside it.": "Tämä sisältää myös sen sisällä olevien kansioiden kuvat.",
   "That key can't be used as a shortcut": "Tätä näppäintä ei voi käyttää pikanäppäimenä",
+  "The window started a fresh graphics device and carries on.": "Ikkuna käynnisti uuden grafiikkalaitteen ja jatkaa.",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "SAM 3 -malli on asennettu: Kohde- ja Kuvaile-maskit ovat valmiita.",
   "The denoise model is installed and in use: the AI Denoise Amount slider under Detail now works": "Kohinanpoistomalli on asennettu ja käytössä: Tekoälykohinanpoiston Määrä-liukusäädin Tarkastelun alla toimii nyt",
   "The download didn't work:": "Lataus ei onnistunut:",
@@ -2366,5 +2368,14 @@
   "Import to This Folder…": "Tuo tähän kansioon…",
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Kopioi valitsemasi kansion kuvat tähän kansioon; tarkistuksessa voit muuttaa tätä",
   "Add to My Photos…": "Lisää Omiin kuviin…",
-  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Näyttää tämän kansion kuvat tarkistettavaksi ja lisää ne sitten katalogiin paikoilleen; tiedostoihin ei kosketa"
+  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Näyttää tämän kansion kuvat tarkistettavaksi ja lisää ne sitten katalogiin paikoilleen; tiedostoihin ei kosketa",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Jätä tyhjäksi poistaaksesi maalatun alueen sisällön. Teksti kuvaa, mitä alueelle maalataan.",
+  "Add to the Remove Selection": "Lisää poistovalintaan",
+  "Clear the Remove Selection": "Tyhjennä poistovalinta",
+  "Undo Remove Selection Step": "Kumoa poistovalinnan vaihe",
+  "Describe what to paint, or use Remove to erase.": "Kuvaile, mitä maalataan, tai pyyhi Poista-toiminnolla.",
+  "Show Spot Pins": "Näytä kohtien merkit",
+  "Show Spot Pins (H)": "Näytä kohtien merkit (H)",
+  "+ New": "+ Uusi",
+  "Start another Remove": "Aloita uusi poisto"
 }

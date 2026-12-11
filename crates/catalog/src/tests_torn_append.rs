@@ -1,5 +1,4 @@
-//! Issue #101: an append that fails part-way (disk full, a dropped network share) and is then
-//! retried must not read back as log damage, and must lose nothing.
+//! #101: Partial journal appends + retries must not leave torn/damaged log state.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,13 +6,10 @@ use std::sync::{Arc, Mutex};
 use crate::journal::LOG;
 use crate::*;
 
-/// A store whose next append writes only a prefix of its data, then fails.
 #[derive(Clone, Default)]
 struct Torn {
     files: MemStore,
-    /// The next append writes this many bytes, then returns an error.
     torn_at: Arc<Mutex<Option<usize>>>,
-    /// `truncate` fails (the cut-back after a failed append can't be done right away).
     truncate_fails: Arc<AtomicBool>,
 }
 
@@ -53,7 +49,6 @@ fn add_photo(c: &mut Catalog) -> Op {
     Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "2026-01-01")) }
 }
 
-/// Apply `ops` to the live catalog (like a command) and return them for the journal.
 fn apply(c: &mut Catalog, ops: Vec<Op>) -> Vec<Op> {
     for op in &ops {
         c.apply(op.clone()).unwrap();
@@ -61,8 +56,6 @@ fn apply(c: &mut Catalog, ops: Vec<Op>) -> Vec<Op> {
     ops
 }
 
-/// Every tear position of a batch, then the retry (same ops, same seqs, like the engine's queue)
-/// and more appends: reloading replays everything, reports no damage and no torn bytes.
 #[test]
 fn partial_append_then_retry_loads_cleanly() {
     let probe = MemStore::new();
@@ -100,8 +93,6 @@ fn partial_append_then_retry_loads_cleanly() {
     }
 }
 
-/// When cutting back fails too (the share is gone), the next append cuts back first; until that
-/// works nothing more is appended after the fragment.
 #[test]
 fn failed_cut_back_is_done_before_the_next_append() {
     let t = Torn::default();
@@ -128,9 +119,7 @@ fn failed_cut_back_is_done_before_the_next_append() {
     assert_eq!(loaded.to_snapshot(), c.to_snapshot());
 }
 
-/// Logs written before the fix: the fragment of the failed append is glued to the first retried
-/// record on one line, followed by the rest of the retry. They load in full (the fragment is
-/// skipped), instead of stopping at the fragment and setting the later records aside as damage.
+/// Legacy logs with torn fragment glued to retried record on same line: skip fragment, replay rest.
 #[test]
 fn legacy_fragment_glued_to_the_retry_is_skipped() {
     let m = MemStore::new();
@@ -184,8 +173,6 @@ fn legacy_fragment_glued_to_the_retry_is_skipped() {
     assert!(r.damaged.is_some(), "{r:?}");
 }
 
-/// A snapshot can absorb ops whose append failed: it records them as saved (`seq` moves past
-/// them), and appending after it continues from there.
 #[test]
 fn snapshot_with_unlogged_ops_saves_them() {
     let t = Torn::default();
@@ -208,7 +195,6 @@ fn snapshot_with_unlogged_ops_saves_them() {
     assert_eq!(loaded.to_snapshot(), c.to_snapshot());
 }
 
-/// `FsStore::truncate` on a file that was never created (an append that failed first) is a no-op.
 #[test]
 fn fs_store_truncates_a_missing_file_quietly() {
     let dir = std::env::temp_dir().join(format!("lc-torn-{}", std::process::id()));
@@ -222,8 +208,7 @@ fn fs_store_truncates_a_missing_file_quietly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A damaged log line full of record starts (`{"seq":` over and over) loads in linear time: only the line's
-/// last JSON object can be the retried record, so only that one is decoded.
+/// Linear-time recovery on a line full of repeated `{"seq":` prefixes (only last JSON object is decoded).
 #[test]
 fn line_of_record_starts_loads_quickly() {
     let m = MemStore::new();

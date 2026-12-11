@@ -1,5 +1,5 @@
-//! Fujifilm's per-shot lens correction tables from the RAF raw IFD, expressed as DNG opcodes for the shared optics
-//! pipeline (the same path as Sony `arw_lens` and Panasonic `rw2`).
+//! Fujifilm's per-shot RAF lens-correction tables as DNG opcodes for the shared optics pipeline (same path as Sony
+//! `arw_lens`, Panasonic `rw2`).
 //!
 //! Tag identity: the ExifTool FujiFilm tag-name documentation names `0xf00b` GeometricDistortionParams and
 //! `0xf010` VignettingParams (signed rationals). Layout, units, radius normalisation and geometry were derived from
@@ -124,7 +124,7 @@ fn scale_matches(model: &str, scale_times_n: f64, half_diagonal: f64) -> bool {
         && (scale_times_n / XTRANS5_40MP_HALF_DIAGONAL - 1.0).abs() <= SCALE_TOLERANCE
 }
 
-/// Read and sanity-check a table. `half_diagonal` is the recorded image's half diagonal in pixels, which
+/// Read a table, sanity-checked; `half_diagonal` is the recorded image's half diagonal in pixels, which
 /// `scale × n` must reproduce.
 fn read(model: &str, ifd: &Ifd, tag: u16, half_diagonal: f64) -> Option<Table> {
     let v = ifd.f64s(tag)?;

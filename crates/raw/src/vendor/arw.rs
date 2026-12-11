@@ -322,7 +322,7 @@ pub(crate) fn code_curve(thresholds: &[u64]) -> Vec<u16> {
     (0..2048).map(|c| lut[(2 * c).min(4095)].min(16383) as u16).collect()
 }
 
-/// Decode one row of ARW2 data (`row.len() == width` bytes) into codes.
+/// ARW2 row -> 11-bit codes; `row.len() == out.len()` (one byte per pixel).
 pub(crate) fn decode_row(row: &[u8], out: &mut [u16]) {
     let w = out.len();
     let mut x0 = 0;

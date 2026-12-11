@@ -1,5 +1,5 @@
-//! Levels through copy, paste, presets, controls and JSON: neutral channels (not written) still reset, the
-//! signed midtone blends linearly, and no path stores black and white closer than the minimum distance.
+//! Levels through copy, paste, presets, controls and JSON: neutral channels (not written) still reset, the signed
+//! midtone blends linearly, and no path stores black/white closer than the minimum.
 
 use super::*;
 use crate::presets::{Preset, SettingsGroup, SettingsPick, apply_partial};
@@ -19,7 +19,7 @@ fn pick() -> SettingsPick {
 
 #[test]
 fn pasting_neutral_levels_resets_the_destination() {
-    // the source has no levels field at all (every channel neutral); the Levels group is ticked
+    // source has no levels field (all channels neutral), but Levels is ticked
     let src = DevelopSettings::default();
     assert!(src.to_json().get("levels").is_none());
     let mut dst = DevelopSettings { levels: edited().levels, ..Default::default() };
@@ -30,17 +30,15 @@ fn pasting_neutral_levels_resets_the_destination() {
     let out = apply_partial(&dst, &partial, 1.0);
     assert!(out.levels.is_default(), "{:?}", out.levels);
     assert_eq!(out.light.exposure, 0.3, "the rest stays");
-    // the result writes as a photo without Levels: same JSON, same hash
     assert!(out.to_json().get("levels").is_none());
     let mut plain = DevelopSettings::default();
     plain.light.exposure = 0.3;
     assert_eq!(out.hash64(), plain.hash64());
-    // a source with only some channels edited resets the destination's others, too
+    // a source with only some channels edited resets the destination's others too
     let mut some = DevelopSettings::default();
     some.levels.green.white = 200.0;
     let out = apply_partial(&dst, &pick().extract(&some), 1.0);
     assert_eq!(out.levels, some.levels);
-    // and a group that is not ticked leaves them alone
     let other = SettingsPick::of_groups(vec![SettingsGroup::ToneCurve]).extract(&src);
     assert_eq!(apply_partial(&dst, &other, 1.0).levels, dst.levels);
 }
@@ -52,10 +50,9 @@ fn a_preset_of_neutral_levels_resets_and_a_preset_of_levels_applies() {
     assert!(SettingsPick::of_partial(&neutral.settings).groups.contains(&SettingsGroup::Levels), "it shows as a Levels preset");
     let photo = DevelopSettings { levels: edited().levels, ..Default::default() };
     assert!(apply_partial(&photo, &neutral.settings, 1.0).levels.is_default());
-    // a preset of edited Levels applies on a photo without them
     let made = Preset::from_settings("q", "Strong", "g", &edited(), &[SettingsGroup::Levels]);
     assert_eq!(apply_partial(&DevelopSettings::default(), &made.settings, 1.0).levels, edited().levels);
-    // the neutral preset at half strength moves halfway back: black and midtone both linear
+    // neutral preset at half strength moves halfway back: black and midtone linear
     let half = apply_partial(&photo, &neutral.settings, 0.5);
     assert!((half.levels.master.black - 10.0).abs() < 1e-9, "{:?}", half.levels.master);
     assert!((half.levels.master.midtone - 0.2).abs() < 1e-9, "{:?}", half.levels.master);
@@ -72,17 +69,16 @@ fn preset_amounts_blend_the_signed_midtone_linearly_from_neutral() {
         assert!((m.midtone - midtone).abs() < 1e-9, "amount {amount}: midtone {} want {midtone}", m.midtone);
         assert!((m.black - black).abs() < 1e-9, "amount {amount}: black {}", m.black);
     }
-    // from the photo's own midtone, not from neutral
     let mut photo = DevelopSettings::default();
     photo.levels.master.midtone = -0.2;
     let out = apply_partial(&photo, &made.settings, 0.5);
     assert!((out.levels.master.midtone - 0.1).abs() < 1e-9, "{:?}", out.levels.master);
-    // and a blend that would pass the end of the range stops there
+    // a blend past the end of the range clamps
     let out = apply_partial(&DevelopSettings::default(), &made.settings, 2.0).levels.master;
     assert!((out.midtone - 0.8).abs() < 1e-9 && out.black == 80.0, "{out:?}");
 }
 
-/// Every way settings reach a photo keeps black and white apart by the minimum distance, in whichever direction (black above white inverts).
+/// Every path to a photo keeps black/white at least the minimum gap apart, either order (black above white inverts).
 #[test]
 fn no_public_path_stores_black_and_white_closer_than_the_minimum() {
     fn ok(s: &DevelopSettings, how: &str) {
@@ -93,7 +89,7 @@ fn no_public_path_stores_black_and_white_closer_than_the_minimum() {
         }
     }
     let values = [-5.0, 0.0, 1.0, 2.0, 100.0, 253.0, 254.0, 255.0, 300.0, f64::NAN];
-    // controls (the CLI's --set, MCP, the UI's sliders and boxes): any pair, either order
+    // controls (CLI --set, MCP, UI): any pair, either order
     for ch in Levels::CHANNELS {
         for &b in &values {
             for &w in &values {
@@ -112,7 +108,7 @@ fn no_public_path_stores_black_and_white_closer_than_the_minimum() {
             }
         }
     }
-    // JSON from anywhere: the trusted reader, the untrusted one, a merge, a paste and a preset
+    // JSON from anywhere: trusted, untrusted, merge, paste, preset
     for &b in &values[..9] {
         for &w in &values[..9] {
             let v = json!({"levels": {"master": {"black": b, "white": w}, "red": {"black": w, "white": b, "midtone": b}}});
@@ -123,7 +119,6 @@ fn no_public_path_stores_black_and_white_closer_than_the_minimum() {
             ok(&apply_partial(&edited(), &v, 0.5), "apply_partial half");
         }
     }
-    // the editing helpers
     for &b in &values[..9] {
         let mut c = ChannelLevels { white: 100.0, ..Default::default() };
         c.black = b;
@@ -136,7 +131,7 @@ fn no_public_path_stores_black_and_white_closer_than_the_minimum() {
     }
 }
 
-/// Settings that clamp to the same values are the same settings: one JSON and one `hash64`.
+/// Settings clamped to the same values are equal: one JSON, one `hash64`.
 #[test]
 fn equal_settings_have_equal_hashes() {
     let read = |v: serde_json::Value| DevelopSettings::from_json(&json!({"levels": {"master": v}})).unwrap();
@@ -144,11 +139,10 @@ fn equal_settings_have_equal_hashes() {
     let b = read(json!({"black": 255.0, "white": 253.0, "midtone": 1.0}));
     assert_eq!(a, b);
     assert_eq!(a.hash64(), b.hash64());
-    // a negative zero and a missing field are the default: nothing is written
+    // -0.0 and a missing field are the default: nothing written
     let z = read(json!({"black": -0.0, "out_black": -0.0}));
     assert!(z.levels.is_default() && z.to_json().get("levels").is_none());
     assert_eq!(z.hash64(), DevelopSettings::from_json(&json!({})).unwrap().hash64());
-    // set by id or through JSON: the same
     let mut s = DevelopSettings::default();
     controls::set(&mut s, "levels.master.black", 400.0);
     controls::set(&mut s, "levels.master.white", 0.0);
@@ -157,7 +151,6 @@ fn equal_settings_have_equal_hashes() {
     assert_eq!(s.hash64(), j.hash64());
 }
 
-/// An inverted range (black above white) is the same settings however it arrives: one JSON, one hash.
 #[test]
 fn an_inverted_range_round_trips_and_hashes_like_any_other() {
     let mut s = DevelopSettings::default();
@@ -173,7 +166,7 @@ fn an_inverted_range_round_trips_and_hashes_like_any_other() {
     controls::set(&mut by_id, "levels.master.midtone", 0.7);
     assert_eq!(by_id, s);
     assert_eq!(by_id.hash64(), s.hash64());
-    // a preset or paste carries it, and the inverse range differs from the plain one
+    // preset/paste carries it; the inverse range hashes unlike the plain one
     let made = Preset::from_settings("p", "Inverted", "g", &s, &[SettingsGroup::Levels]);
     assert_eq!(apply_partial(&DevelopSettings::default(), &made.settings, 1.0).levels, s.levels);
     let mut plain = DevelopSettings::default();

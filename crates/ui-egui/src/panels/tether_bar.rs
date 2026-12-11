@@ -1,13 +1,3 @@
-//! Studio capture in the app (File ▸ Tethered Capture): the settings window that starts a session
-//! (`tether.start` without a folder opens it), and while a session is active, the capture bar at
-//! the top of the photo area (session, shots, Stop) and the scan every two seconds
-//! (`tether.scan`). A new shot becomes the selection and the loupe shows it.
-//!
-//! With a camera connected natively (`tether.connect`): its name, the shutter, aperture, ISO,
-//! white balance and exposure compensation readouts (menus where the camera allows changes), the
-//! capture button, "same as previous" develop settings, and a live view window where the camera
-//! supports it.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
@@ -16,9 +6,7 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Seconds between scans of the watched folder.
 const SCAN_EVERY: f64 = 2.0;
-/// Seconds between live view frames.
 #[cfg(not(target_arch = "wasm32"))]
 const LIVE_EVERY: f64 = 0.15;
 
@@ -33,7 +21,6 @@ struct Form {
     keywords: String,
     preset: String,
     metadata_preset: String,
-    /// The camera to connect (a `tether.cameras` id; empty: studio capture only).
     device: String,
     delete_from_card: bool,
     same_as_previous: bool,
@@ -47,12 +34,9 @@ fn live_id() -> egui::Id {
 }
 
 thread_local! {
-    /// The settings window is open: its form lives in egui's data, which [`settings_open`] can't
-    /// read while egui holds its context.
     static SETTINGS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Tethered Capture Settings is open ([`crate::keyboard::modal_open`]).
 pub(crate) fn settings_open() -> bool {
     SETTINGS_OPEN.get()
 }
@@ -68,7 +52,6 @@ fn str_of(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().to_string()
 }
 
-/// UI side of the `tether.*` commands: `tether.start` without a folder opens the settings window.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id != "tether.start" || p.get("folder").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty()) {
         return None;
@@ -95,8 +78,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(Ok(json!({"dialog": "tether.start"})))
 }
 
-/// Every frame: the settings window when open, and the capture bar plus scans while a session is
-/// active.
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     settings_window(app, ctx);
     let now = ctx.input(|i| i.time);
@@ -125,12 +106,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     live_view(app, ctx, &cam);
 }
 
-/// Forget the cached status so the bar refreshes on the next frame.
 fn refresh(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<(f64, Value)>(status_id()));
 }
 
-/// The connected camera's part of the bar: name, readouts, capture, live view, disconnect.
 fn camera_controls(app: &mut LccApp, ui: &mut egui::Ui, cam: &Value, st: &Value) {
     let t = Tokens::get(ui.ctx());
     ui.separator();
@@ -200,7 +179,6 @@ fn camera_controls(app: &mut LccApp, ui: &mut egui::Ui, cam: &Value, st: &Value)
     }
 }
 
-/// The live view window: a frame every `LIVE_EVERY` seconds while it is on.
 #[cfg(not(target_arch = "wasm32"))]
 fn live_view(app: &mut LccApp, ctx: &egui::Context, cam: &Value) {
     let on = ctx.data(|d| d.get_temp::<bool>(live_id())).unwrap_or(false);
@@ -264,7 +242,6 @@ fn scan(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(e) = r.field("error").as_str() {
         app.toast_error(ctx, format!("{}: {e}", crate::i18n::tr("Studio capture")));
     } else if n > 0 {
-        // the newest shot is selected: show it in the loupe
         if app.ui.module == crate::module::ModuleId::Library {
             let _ = app.run("view.detail", json!({}));
         }
@@ -321,7 +298,6 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
         SETTINGS_OPEN.set(false);
         return;
     };
-    // (Esc is its ✕: no session starts)
     let mut open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
     let mut start = false;
     let window_id = egui::Id::new("tether-settings");
@@ -431,7 +407,6 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -445,7 +420,6 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
         let result = if form.device.is_empty() {
             app.run("tether.start", p)
         } else {
-            // a camera: the folder is optional (default <library>/Tethered/<session>)
             let started = if form.folder.trim().is_empty() { Ok(Value::Null) } else { app.run("tether.start", p.clone()) };
             started.and_then(|_| {
                 let mut c = p.clone();

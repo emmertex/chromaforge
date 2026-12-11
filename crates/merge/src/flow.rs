@@ -126,7 +126,6 @@ pub fn estimate(reference: &Plane, frame: &Plane, h: &Homography, radius: usize)
     Flow { step, dx: plane(0), dy: plane(1), measured }
 }
 
-/// The values `get` has among the 8 neighbours of tile `t`.
 fn neighbours(get: impl Fn(usize) -> Option<[f32; 2]>, gw: usize, gh: usize, t: usize) -> Vec<[f32; 2]> {
     let (i, j) = (t % gw, t / gw);
     let mut out = Vec::with_capacity(8);

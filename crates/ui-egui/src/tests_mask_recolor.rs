@@ -1,5 +1,3 @@
-//! Headless tests of a mask's Recolor rows (the flyout, its sliders, the swatch and the
-//! eyedroppers) in the Masking panel.
 #![allow(clippy::indexing_slicing, reason = "test code: clippy.toml allows indexing in tests, but its test check misses cfg(all(test, ...))")]
 #![allow(clippy::expect_used, reason = "test code: clippy.toml allows expect in tests, but its test check misses cfg(all(test, ...))")]
 #![allow(clippy::unwrap_used, reason = "test code: clippy.toml allows unwrap in tests, but its test check misses cfg(all(test, ...))")]
@@ -34,7 +32,6 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r
 }
 
-/// A control-channel UI action (`ui.*`), not an engine command.
 fn ui_req(h: &mut Headless, method: &str, params: serde_json::Value) {
     let r = h.request(method, params, T);
     assert_eq!(r["ok"], true, "{method}: {r}");
@@ -55,14 +52,14 @@ fn the_recolor_rows_show_the_swatch_and_set_the_colour() {
     let mut h = masking();
     assert!(has(&mut h, "flyout:maskRecolor"), "the Recolor row is there");
     assert!(has(&mut h, "maskRecolor:swatch"), "with its swatch");
-    // closed by default: the sliders come with the flyout
+
     assert!(!has(&mut h, "slider:recolor"), "closed: no Amount slider");
     ui_req(&mut h, "ui.clickWidget", json!({"id": "flyout:maskRecolor"}));
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:recolor") && has(&mut h, "slider:recolorRange"), "open: Amount and Range");
     assert!(has(&mut h, "icon:maskRecolorPicker") && has(&mut h, "icon:maskRecolorFromPicker"), "both eyedroppers");
     assert!(has(&mut h, "field:maskRecolorHex") || has(&mut h, "maskRecolorHex"), "the hex field");
-    // the commands the rows run
+
     exec(&mut h, "mask.recolor", json!({"color": "#7a3fb0", "amount": 100}));
     h.settle(SETTLE);
     let a = adjust(&mut h);
@@ -72,7 +69,7 @@ fn the_recolor_rows_show_the_swatch_and_set_the_colour() {
     h.settle(SETTLE);
     let a = adjust(&mut h);
     assert!(a.recolor_from_r > 0.0 || a.recolor_from_g > 0.0 || a.recolor_from_b > 0.0, "a pick stored: {a:?}");
-    // an amount back to 0 clears the swatch's fill but keeps the row
+
     exec(&mut h, "mask.recolor", json!({"amount": 0}));
     h.settle(SETTLE);
     assert!(has(&mut h, "flyout:maskRecolor"));

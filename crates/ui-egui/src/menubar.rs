@@ -1,11 +1,6 @@
-//! The menu bar model: File, Edit, View, Photo, Window, Help, generated from the command registry
-//! (engine commands with menu paths + [`crate::menus::ui_commands`]) with live labels, shortcuts,
-//! enabled and checked state.
-//!
-//! One model drives every menu surface: the native macOS menu bar (built by the desktop host), the
-//! in-window menu bar (web, Windows, Linux — [`show_in_window`]) and the control channel
-//! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
-//! behave exactly like their keyboard shortcuts.
+//! Menu bar model (File, Edit, View, Photo, Window, Help) from the command registry +
+//! [`crate::menus::ui_commands`]. Drives native macOS menu bar, in-window menu bar
+//! ([`show_in_window`]), and control channel (`ui.menu.tree`); items dispatch via [`run_item`].
 
 use crate::json_ext::JsonExt as _;
 use serde::Serialize;
@@ -186,18 +181,18 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
     ),
     (
         "File",
-        "Libraries",
+        "Catalog",
         &[
-            "app.newLibrary",
-            "app.openLibrary",
-            "---",
             "dialog.exportCatalog",
             "---",
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "---",
             "catalog.checkIntegrity",
             "library.compact",
+            "---",
+            "app.renameLibrary",
         ],
     ),
     (
@@ -255,6 +250,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.maskOverlayMode",
             "view.maskOverlayColor",
             "view.maskPins",
+            "view.spotPins",
             "view.maskUnselectedPins",
             "view.maskOverlayAuto",
             "---",
@@ -418,6 +414,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.maskOverlay" => Some(u.mask_overlay),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
+        "view.spotPins" => Some(u.spot_pins),
         "view.maskUnselectedPins" => Some(u.mask_unselected_pins),
         "view.maskOverlayAuto" => Some(u.mask_overlay_auto),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
@@ -793,7 +790,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         "Plug-ins" => crate::panels::plugins::menu_items(app).into_iter().map(|(id, p, label)| item(&id, p, label, None, true, None)).collect(),
-        "Libraries" => {
+        "Open Recent" => {
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let mut recent: Vec<String> = Vec::new();
@@ -2332,8 +2329,8 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
         let t = std::time::Duration::from_secs(30);
         h.settle(t);
-        // (Back Up Catalog… sits in File's catalog group)
-        for id in ["menu:File", "menuitem:file.backupLibrary"] {
+        // (Back Up Catalog… sits in File ▸ Catalog)
+        for id in ["menu:File", "menusub:Catalog", "menuitem:file.backupLibrary"] {
             let r = h.request("ui.clickWidget", json!({"id": id}), t);
             assert_eq!(r["ok"], true, "{id}: {r}");
             h.step();

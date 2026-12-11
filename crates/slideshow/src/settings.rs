@@ -1,25 +1,14 @@
-//! [`SlideSettings`]: Layout (margins, guides, aspect preview), Options (zoom to fill, stroke
-//! border, cast shadow) and Backdrop (colour, colour wash, background image).
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Largest margin (fraction of the slide's shorter side).
 pub const MARGIN_MAX: f64 = 0.45;
-/// Widest stroke border (fraction of the slide's shorter side).
 pub const STROKE_MAX: f64 = 0.05;
-/// Longest shadow offset (fraction of the slide's shorter side).
 pub const SHADOW_OFFSET_MAX: f64 = 0.1;
-/// Largest shadow radius (fraction of the slide's shorter side).
 pub const SHADOW_RADIUS_MAX: f64 = 0.1;
-/// Largest slide side [`crate::compose`] draws (bigger requests are scaled down to it).
 pub const MAX_SIDE: usize = 8192;
 
-/// The aspect the slide is previewed at (Lightroom Classic's Aspect Preview). Playback always
-/// fills the screen; the settings preview and `slideshow.preview` use this.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Aspect {
-    /// The screen's own aspect.
     #[default]
     #[serde(rename = "screen")]
     Screen,
@@ -44,7 +33,6 @@ impl Aspect {
         Aspect::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s.trim()))
     }
 
-    /// Width / height, given the screen's (used for [`Aspect::Screen`]; a bad one gives 16:10).
     pub fn ratio(self, screen: f64) -> f64 {
         match self {
             Aspect::Screen if screen.is_finite() && screen > 0.05 && screen < 20.0 => screen,
@@ -55,23 +43,16 @@ impl Aspect {
     }
 }
 
-/// How a slide looks (everything but the photo). Lengths are fractions of the slide's shorter
-/// side, angles degrees counter-clockwise from the right, opacities 0–1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SlideSettings {
-    // Layout
     pub margin_left: f64,
     pub margin_right: f64,
     pub margin_top: f64,
     pub margin_bottom: f64,
-    /// Changing one margin changes all four.
     pub link_margins: bool,
-    /// Show the margin guides in the slide editor (never in playback or export).
     pub show_guides: bool,
     pub aspect: Aspect,
-    // Options
-    /// Crop the photo to fill its cell (off: the whole photo fits inside it).
     pub zoom_to_fill: bool,
     pub stroke_border: bool,
     pub stroke_color: [u8; 3],
@@ -81,14 +62,11 @@ pub struct SlideSettings {
     pub shadow_offset: f64,
     pub shadow_radius: f64,
     pub shadow_angle: f64,
-    // Backdrop
     pub backdrop_color: [u8; 3],
-    /// A gradient from `wash_color` (full at the side `wash_angle` points to) to the backdrop.
     pub color_wash: bool,
     pub wash_color: [u8; 3],
     pub wash_opacity: f64,
     pub wash_angle: f64,
-    /// A library photo (its id) drawn over the backdrop colour, filling the slide.
     pub background_image: Option<u64>,
     pub background_opacity: f64,
 }
@@ -123,14 +101,12 @@ impl Default for SlideSettings {
     }
 }
 
-/// The keys [`SlideSettings::merged`] takes (for error messages and docs).
 const KEYS: &str = "margins, marginLeft, marginRight, marginTop, marginBottom, linkMargins, showGuides, aspect, zoomToFill, strokeBorder, strokeColor, strokeWidth, castShadow, shadowOpacity, shadowOffset, shadowRadius, shadowAngle, backdropColor, colorWash, washColor, washOpacity, washAngle, backgroundImage, backgroundOpacity";
 
 fn clamp_or(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     if v.is_finite() { v.clamp(lo, hi) } else { fallback }
 }
 
-/// An angle in degrees into (−180, 180]; non-finite → `fallback`.
 fn wrap_angle(a: f64, fallback: f64) -> f64 {
     if !a.is_finite() {
         return fallback;
@@ -140,8 +116,6 @@ fn wrap_angle(a: f64, fallback: f64) -> f64 {
 }
 
 impl SlideSettings {
-    /// The settings with every value in range: lengths and opacities clamped, angles wrapped,
-    /// non-finite numbers replaced by the defaults.
     pub fn sanitized(mut self) -> Self {
         let d = SlideSettings::default();
         for m in [&mut self.margin_left, &mut self.margin_right, &mut self.margin_top, &mut self.margin_bottom] {
@@ -158,9 +132,6 @@ impl SlideSettings {
         self
     }
 
-    /// Does a slide with these settings show nothing but the photo fitted on black (the plain
-    /// slideshow)? Settings that are switched on but draw nothing (a 0-wide stroke, a shadow at
-    /// 0 % opacity) count as plain.
     pub fn is_plain(&self) -> bool {
         let s = self.clone().sanitized();
         s.margin_left == 0.0
@@ -175,8 +146,6 @@ impl SlideSettings {
             && !(s.background_image.is_some() && s.background_opacity > 0.0)
     }
 
-    /// A hash of what changes the slide's pixels (guides and the aspect preview don't), for
-    /// render keys. Stable within a run.
     pub fn pixel_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut s = self.clone().sanitized();
@@ -216,10 +185,6 @@ impl SlideSettings {
         })
     }
 
-    /// These settings with the keys `p` names changed (the others kept), validated and clamped.
-    /// A wrong type, an unknown key or a non-finite number is an error, and nothing changes.
-    /// With `linkMargins` on (already, or set in `p`), a margin given sets all four (unless all
-    /// four are given); `margins` sets all four in any case.
     pub fn merged(&self, p: &Value) -> Result<Self, String> {
         let Some(obj) = p.as_object() else { return Err("parameters must be an object".into()) };
         let mut s = self.clone();
@@ -277,7 +242,6 @@ impl SlideSettings {
                 other => return Err(format!("unknown setting `{other}` ({KEYS})")),
             }
         }
-        // all four given: an explicit full state (e.g. `to_json`), kept as is
         if s.link_margins
             && margin_keys < 4
             && let Some(m) = margin
@@ -303,7 +267,6 @@ fn color(k: &str, v: &Value) -> Result<[u8; 3], String> {
     parse_color(v).ok_or_else(|| format!("`{k}` must be \"#rrggbb\" or [r, g, b] (0–255), not {v}"))
 }
 
-/// `"#rrggbb"` (the `#` optional) or `[r, g, b]` with 0–255 components.
 pub fn parse_color(v: &Value) -> Option<[u8; 3]> {
     match v {
         Value::String(s) => {
@@ -325,7 +288,6 @@ pub fn parse_color(v: &Value) -> Option<[u8; 3]> {
     }
 }
 
-/// `#rrggbb`.
 pub fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
@@ -336,15 +298,11 @@ mod tests {
 
     #[test]
     fn merge_links_margins_validates_and_round_trips() {
-        // merge restores unequal linked margins
-        // A linked-margins template with unequal margins survives a JSON round trip: all four
-        // margin keys are an explicit state, not one margin repeated (upstream #3443).
         {
             let d = SlideSettings::default();
             let st = SlideSettings { link_margins: true, margin_left: 0.1, margin_right: 0.0, margin_top: 0.3, margin_bottom: 0.0, ..d.clone() };
             assert_eq!(d.merged(&st.to_json()).unwrap(), st);
         }
-        // merge validates links margins and round trips
         {
             let d = SlideSettings::default();
             assert!(d.is_plain(), "the default slide is the plain slideshow");
@@ -362,9 +320,7 @@ mod tests {
             assert_eq!(s.aspect, Aspect::Wide);
             assert_eq!(s.background_image, Some(7));
             assert!(!s.is_plain());
-            // the JSON form reads back as the same settings
             assert_eq!(d.merged(&s.to_json()).unwrap(), s);
-            // serde (prefs.json) round trip, and missing keys take the defaults
             let back: SlideSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
             assert_eq!(back, s);
             let partial: SlideSettings = serde_json::from_str(r#"{"marginTop": 0.3}"#).unwrap();
@@ -402,7 +358,6 @@ mod tests {
         assert_eq!((s.margin_left, s.margin_top), (MARGIN_MAX, MARGIN_MAX));
         assert_eq!((s.stroke_width, s.shadow_opacity, s.shadow_offset, s.shadow_radius), (0.0, 1.0, SHADOW_OFFSET_MAX, 0.0));
         assert_eq!((s.shadow_angle, s.wash_angle, s.wash_opacity), (180.0, 170.0, 0.0));
-        // NaN / ±∞ (a hand-edited prefs file, an in-process caller) take the defaults
         let s = SlideSettings {
             margin_left: f64::NAN,
             stroke_width: f64::INFINITY,

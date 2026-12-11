@@ -1,12 +1,3 @@
-//! Mask thumbnails for the Masking panel (as Lightroom Classic and Capture One show them): each
-//! mask and each of its components drawn white on black over a small rendition of the photo.
-//!
-//! The photo is rendered once per look (without masks, ~96 px) on a background thread; each
-//! thumbnail is then evaluated on the UI thread — a few milliseconds at that size — a handful per
-//! frame at most, and cached as a texture by what it shows. Kept in egui's memory, so the panel
-//! needs no state of its own. The small rendition is taken before lens corrections, Upright and
-//! Transform, where a mask's coordinates live (`Mask::on_photo`).
-//!
 //! Ported from OneSlips' fork (own design there).
 
 use std::collections::HashMap;
@@ -19,11 +10,10 @@ use lcc_develop::{DevelopSettings, Mask};
 
 use crate::LccApp;
 
-/// Long edge of the photo the thumbnails are evaluated on.
 const EDGE: usize = 96;
-/// Thumbnails evaluated per frame (the rest follow on the next frames).
+
 const PER_FRAME: usize = 4;
-/// Textures kept.
+
 const KEEP: usize = 256;
 
 struct Base {
@@ -39,7 +29,7 @@ struct State {
     base: Option<Base>,
     pending: Option<(u64, mpsc::Receiver<Option<(usize, usize, Vec<u8>)>>)>,
     tex: HashMap<u64, TextureHandle>,
-    /// Evaluated this frame (`frame` number, count).
+
     budget: (u64, usize),
 }
 
@@ -58,7 +48,6 @@ fn hash_str(h: u64, s: &str) -> u64 {
     s.bytes().fold(h, |h, b| mix(h, u64::from(b)))
 }
 
-/// The key of photo `id`'s look without masks (the thumbnails' background).
 fn base_key(id: PhotoId, d: &DevelopSettings) -> u64 {
     let mut d = d.clone();
     d.masks.clear();
@@ -66,13 +55,11 @@ fn base_key(id: PhotoId, d: &DevelopSettings) -> u64 {
     mix(mix(0xcbf2_9ce4_8422_2325, id.0), d.hash64())
 }
 
-/// The thumbnail of `mask` (a whole mask, or one component made into a mask) on photo `id`, if
-/// it is ready; asks for what is missing (repaints follow).
 pub fn thumb(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &DevelopSettings, mask: &Mask) -> Option<TextureHandle> {
     let st = shared(ctx);
     let mut st = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let bk = base_key(id, d);
-    // the photo's small rendition
+
     if st.base.as_ref().is_none_or(|b| b.key != bk) {
         let got = match &st.pending {
             Some((k, rx)) if *k == bk => match rx.try_recv() {
@@ -83,7 +70,7 @@ pub fn thumb(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &DevelopSett
             _ => {
                 let mut nd = d.clone();
                 nd.masks.clear();
-                // on the photo before the warp, as masks are (and uncropped)
+
                 nd.geometry = Default::default();
                 nd.optics.lens_profile = false;
                 nd.optics.distortion = 0.0;
@@ -173,7 +160,6 @@ pub fn thumb(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &DevelopSett
     Some(tex)
 }
 
-/// Draw `tex` fitted into `r` (black where it doesn't reach), or an empty frame while it isn't ready.
 pub fn paint(p: &egui::Painter, r: egui::Rect, tex: Option<&TextureHandle>, border: Color32) {
     p.rect_filled(r, 2.0, Color32::BLACK);
     if let Some(t) = tex {

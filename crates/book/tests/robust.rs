@@ -1,6 +1,6 @@
-//! Never-crash (P6.2): saved books (creations in the catalog) and the `book.*` ops that agents
-//! and the UI send are untrusted; a damaged document or a hostile parameter is an error or a
-//! clamped render, never a panic or an unbounded allocation.
+//! Never-crash (P6.2): saved books and `book.*` op parameters (from agents and the UI) are
+//! untrusted; a damaged document or hostile parameter must be an error or clamped render, never a
+//! panic or unbounded allocation.
 
 use lcc_book::render::{Options, render_page};
 use lcc_book::{Book, ops};
@@ -69,7 +69,7 @@ fn damaged_book_documents_never_panic() {
     let mut e = TextEngine::new();
     lcc_fuzzkit::run_json("book.document", &[&seed], 400, |s| {
         let _ = Book::from_json(s);
-        // unvalidated too: a book edited in memory reaches the renderer without `from_json`
+        // unvalidated too: in-memory edits reach the renderer without `from_json`
         if let Ok(b) = serde_json::from_str::<Book>(s) {
             render_all(&b, &mut e);
         }

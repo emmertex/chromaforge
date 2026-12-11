@@ -22,7 +22,6 @@ pub const MAX_FOLDER_NAME: usize = 80;
 
 /// A template that lives in a folder.
 pub trait Foldered {
-    /// The template's name.
     fn name(&self) -> &str;
     /// The folder the template is listed in; `None` is [`DEFAULT_FOLDER`].
     fn folder(&self) -> Option<&str>;

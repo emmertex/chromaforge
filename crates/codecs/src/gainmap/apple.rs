@@ -1,28 +1,24 @@
-//! Reconstruction of Apple's legacy, single-channel gain maps.
-//!
-//! This is deliberately separate from ISO 21496-1 / Ultra HDR's log2 interpolation.
-//! Container readers must identify the Apple family before calling this module.
+//! Legacy single-channel Apple gain-map reconstruction (distinct from ISO 21496-1).
+//! Callers must identify the Apple family before invoking.
 
 use super::GainImage;
 use crate::{Error, Result};
 
-/// Already-parsed metadata for Apple's legacy gain-map family (not ISO Adaptive HDR).
-/// Container parsing and validation of the Apple gain-map version remain the caller's job.
+/// Parsed metadata for Apple's legacy gain-map family (not ISO Adaptive HDR).
+/// Container parsing and version validation remain the caller's job.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Metadata {
-    /// `HDRGainMapHeadroom`, a linear ratio, used only without maker-note tags.
-    /// This fallback has arithmetic coverage but no independent Core Image measurement.
+    /// `HDRGainMapHeadroom` (linear ratio), fallback when maker-note tags are absent (unverified against Core Image).
     pub headroom: Option<f64>,
-    /// Apple maker-note tag 33, paired with tag 48.
+    /// Apple maker-note tag 33 (paired with tag 48).
     pub maker33: Option<f64>,
-    /// Apple maker-note tag 48, paired with tag 33.
+    /// Apple maker-note tag 48 (paired with tag 33).
     pub maker48: Option<f64>,
 }
 
 impl Metadata {
-    /// Resolve linear headroom. A complete maker-note pair takes precedence over the tag.
-    /// An incomplete maker-note pair or any supplied non-finite value is refused.
-    /// No headroom is guessed for a file that states none.
+    /// Resolve linear headroom (maker-note pair > `headroom` tag). Refuses incomplete pairs,
+    /// non-finite values, or missing headroom.
     pub fn headroom(&self) -> Result<f32> {
         if [self.headroom, self.maker33, self.maker48].into_iter().flatten().any(|v| !v.is_finite()) {
             return Err(invalid("non-finite metadata"));
@@ -54,17 +50,14 @@ fn invalid(reason: &str) -> Error {
     Error::Encode(format!("Apple gain map: {reason}"))
 }
 
-/// Apply the full Apple HDR rendition to linear RGB in its source primaries.
+/// Apply Apple HDR rendition to linear RGB in source primaries.
 ///
-/// `gain` contains unlinearized, grayscale 8-bit codes. Base and map must cover the same
-/// image rectangle in the same orientation. Resampling uses aligned pixel centres, bilinear
-/// interpolation of codes, and edge clamping; gamma is applied *after* interpolation.
-/// Each channel is multiplied by `1 + (headroom - 1) * (code / 255)^2.2`, with no offsets.
-/// The 2.2 curve is an empirical Core Image compatibility choice; Apple's published description
-/// instead calls for inverse Rec.709. This API does not model display adaptation or tone mapping.
-///
-/// Invalid dimensions, metadata, or non-finite/overflowing base samples return an error before
-/// changing `base`. Finite negative RGB values are preserved (wide-gamut linear RGB can be negative).
+/// `gain` is unlinearized grayscale 8-bit codes, same orientation/rect as `base`. Bilinear
+/// interpolation at pixel centres with edge clamping; gamma 2.2 (empirical Core Image match;
+/// Apple docs specify inverse Rec.709) applied *after* interpolation:
+/// `channel *= 1 + (headroom - 1) * (code / 255)^2.2`.
+/// Rejects invalid dimensions/metadata or non-finite/overflowing samples before mutating `base`;
+/// preserves finite negative RGB values.
 pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImage, metadata: &Metadata) -> Result<()> {
     let count = width.checked_mul(height).ok_or_else(|| invalid("base dimensions overflow"))?;
     let map_count = gain.width.checked_mul(gain.height).ok_or_else(|| invalid("map dimensions overflow"))?;

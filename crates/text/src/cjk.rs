@@ -1,15 +1,3 @@
-//! CJK font fallback: which installed system fonts cover Japanese, Simplified Chinese,
-//! Traditional Chinese and Korean, and in which order to try them for the user's locale.
-//!
-//! Han characters are shared between the four, but their preferred glyph forms differ, so the
-//! font for the locale's script goes first: Japanese forms only for a Japanese locale, Chinese
-//! forms for zh-Hans / zh-Hant, Korean (Hanja-capable) fonts for ko. Kana always prefers a
-//! Japanese font, Hangul a Korean one and Bopomofo a Traditional Chinese one.
-//!
-//! Used by the egui shell (UI fallback fonts, loaded lazily) and by [`crate::fonts::FontDb`]
-//! (Type tool fallback families).
-
-/// A CJK writing system with its own preferred fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CjkScript {
     Japanese,
@@ -18,10 +6,8 @@ pub enum CjkScript {
     Korean,
 }
 
-/// The kind of CJK character that needs a fallback font.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CjkChar {
-    /// Ideographs, CJK punctuation and full-width forms: font choice follows the locale.
     Han,
     Kana,
     Hangul,
@@ -29,7 +15,6 @@ pub enum CjkChar {
 }
 
 impl CjkChar {
-    /// The script whose fonts should be tried first for this character.
     pub fn preferred(self, order: &[CjkScript; 4]) -> CjkScript {
         match self {
             CjkChar::Kana => CjkScript::Japanese,
@@ -40,7 +25,6 @@ impl CjkChar {
     }
 }
 
-/// Classifies a character that needs a CJK font, or `None` for everything else.
 pub fn classify(c: char) -> Option<CjkChar> {
     let u = c as u32;
     Some(match u {
@@ -53,9 +37,6 @@ pub fn classify(c: char) -> Option<CjkChar> {
     })
 }
 
-/// Script order for a locale tag such as `ja_JP.UTF-8`, `zh-Hant-TW`, `zh_CN` or `ko-KR`.
-/// Non-CJK (or unknown) locales get Simplified Chinese first, so Japanese forms only win
-/// for shared Han when the locale is Japanese.
 pub fn script_order(locale: Option<&str>) -> [CjkScript; 4] {
     use CjkScript::*;
     let tag = locale.unwrap_or("").split(['.', '@']).next().unwrap_or("").to_ascii_lowercase().replace('_', "-");
@@ -78,15 +59,11 @@ pub fn script_order(locale: Option<&str>) -> [CjkScript; 4] {
     }
 }
 
-/// The user's UI locale (cached). `LCC_TEXT_LOCALE` overrides; then macOS's preferred
-/// language list, the Windows user locale, and finally `LC_ALL` / `LC_MESSAGES` / `LANG` /
-/// `LANGUAGE`. `None` on the web or when nothing is set.
 pub fn ui_locale() -> Option<&'static str> {
     static LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     LOCALE.get_or_init(detect_locale).as_deref()
 }
 
-/// [`script_order`] for [`ui_locale`].
 pub fn ui_script_order() -> [CjkScript; 4] {
     script_order(ui_locale())
 }
@@ -125,7 +102,6 @@ fn os_locale() -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    // "    LocaleName    REG_SZ    ja-JP"
     text.lines().find(|l| l.contains("LocaleName")).and_then(|l| l.split_whitespace().last()).map(str::to_string)
 }
 
@@ -134,8 +110,6 @@ fn os_locale() -> Option<String> {
     None
 }
 
-/// First entry of `AppleLanguages` in a binary property list (macOS `.GlobalPreferences.plist`).
-/// A minimal, bounds-checked reader of the documented `bplist00` format; `None` on anything else.
 pub fn bplist_first_language(b: &[u8]) -> Option<String> {
     if b.len() < 40 || !b.starts_with(b"bplist00") {
         return None;
@@ -157,7 +131,6 @@ pub fn bplist_first_language(b: &[u8]) -> Option<String> {
         let at = table.checked_add(obj.checked_mul(offset_size)?)?;
         usize::try_from(be(b.get(at..at.checked_add(offset_size)?)?)).ok()
     };
-    // (marker high nibble, count, start of payload)
     let header = |obj: usize| -> Option<(u8, usize, usize)> {
         let at = offset(obj)?;
         let m = *b.get(at)?;
@@ -204,7 +177,6 @@ pub fn bplist_first_language(b: &[u8]) -> Option<String> {
     None
 }
 
-/// Family names (as the Type tool's font database knows them) per script, most preferred first.
 pub fn families(script: CjkScript) -> &'static [&'static str] {
     match script {
         CjkScript::Japanese => {
@@ -225,16 +197,12 @@ pub fn families(script: CjkScript) -> &'static [&'static str] {
     }
 }
 
-/// An installed font file to try: its path and the family of the wanted face in a collection
-/// (empty: face 0). Matching by family name keeps working when a `.ttc` reorders its faces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontFile {
     pub path: std::path::PathBuf,
     pub family: &'static str,
 }
 
-/// System font files for `script`, most preferred first. Paths that don't exist are included;
-/// callers skip them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn font_files(script: CjkScript) -> Vec<FontFile> {
     use CjkScript::*;
@@ -260,7 +228,6 @@ pub fn font_files(script: CjkScript) -> Vec<FontFile> {
             Korean => vec![w("malgun.ttf", ""), w("gulim.ttc", "")],
         }
     } else {
-        // One Noto Sans CJK collection covers all four scripts; the face picks the glyph forms.
         let noto = match script {
             Japanese => "Noto Sans CJK JP",
             SimplifiedChinese => "Noto Sans CJK SC",
@@ -269,7 +236,6 @@ pub fn font_files(script: CjkScript) -> Vec<FontFile> {
         };
         let mut v: Vec<FontFile> = [
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            // FreeBSD ports (x11-fonts/noto-sans-cjk and friends) install under /usr/local.
             "/usr/local/share/fonts/noto/NotoSansCJK-Regular.ttc",
             "/usr/local/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/local/share/fonts/noto/NotoSansCJK-VF.ttc",
@@ -306,8 +272,6 @@ pub fn font_files(script: CjkScript) -> Vec<FontFile> {
     }
 }
 
-/// Flatpak mounts the host system font directory outside the runtime's `/usr/share/fonts`.
-/// Preserve the collection face and font preference order when trying that mirror.
 #[cfg(not(target_arch = "wasm32"))]
 fn with_flatpak_host_fonts(files: Vec<FontFile>) -> Vec<FontFile> {
     let mut candidates = Vec::new();
@@ -326,8 +290,6 @@ fn with_flatpak_host_fonts(files: Vec<FontFile>) -> Vec<FontFile> {
     candidates
 }
 
-/// Broad-coverage fonts tried after every script's own fonts (they cover Han, kana and Hangul
-/// but look worse than the script fonts).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn last_resort_files() -> Vec<FontFile> {
     let f = |p: &str| FontFile { path: p.into(), family: "" };
@@ -344,9 +306,6 @@ pub fn last_resort_files() -> Vec<FontFile> {
     }
 }
 
-/// macOS ships PingFang as a pre-installed "mobile asset" outside `/System/Library/Fonts`
-/// (`/System/Library/AssetsV2/com_apple_MobileAsset_Font*/<hash>.asset/AssetData/PingFang.ttc`).
-/// Looks there (a few small directory listings) and in the pre-Catalina location.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn mac_pingfang() -> Option<std::path::PathBuf> {
     use std::path::{Path, PathBuf};
@@ -373,8 +332,6 @@ pub fn mac_pingfang() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Face index in a font file (or collection) whose family name is `family`; 0 when `family` is
-/// empty or no face matches. Never panics on malformed data.
 pub fn face_index_for_family(bytes: &[u8], family: &str) -> u32 {
     use skrifa::{MetadataProvider, raw::FileRef, string::StringId};
     if family.is_empty() {
@@ -409,13 +366,11 @@ mod tests {
         assert_eq!(script_order(Some("zh-HK"))[0], TraditionalChinese);
         assert_eq!(script_order(Some("zh-Hans-HK"))[0], SimplifiedChinese);
         assert_eq!(script_order(Some("ko-KR"))[0], Korean);
-        // Non-CJK and unknown: Japanese forms are never first.
         for l in [None, Some(""), Some("en_US.UTF-8"), Some("C"), Some("de"), Some("!!@@")] {
             let o = script_order(l);
             assert_eq!(o[0], SimplifiedChinese);
             assert_ne!(o[0], Japanese);
         }
-        // Every order is a permutation of all four scripts.
         for l in ["ja", "ko", "zh-TW", "zh", "en"] {
             let o = script_order(Some(l));
             for s in [Japanese, SimplifiedChinese, TraditionalChinese, Korean] {
@@ -438,7 +393,6 @@ mod tests {
         let ko = crate::fonts::fallback_candidates(&script_order(Some("ko")));
         assert!(pos(&ko, "Apple SD Gothic Neo") < pos(&ko, "PingFang SC"));
         assert!(pos(&ko, "Malgun Gothic") < pos(&ko, "Yu Gothic"));
-        // Arial Unicode covers Han too: it must not pre-empt the script fonts.
         for v in [&ja, &sc, &tc, &ko] {
             assert!(pos(v, "Arial Unicode MS") > pos(v, "Noto Sans CJK KR"));
             assert!(pos(v, "Noto Sans") < pos(v, "Hiragino Sans"));
@@ -462,8 +416,6 @@ mod tests {
         assert_eq!(CjkChar::Han.preferred(&script_order(Some("ja"))), Japanese);
     }
 
-    /// `plutil -convert binary1` of a dict with AKLastLocale, AppleLanguages
-    /// [zh-Hant-TW, en-US] and AppleLocale.
     const SAMPLE: &[u8] = &[
         0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x5b, 0x41, 0x70, 0x70, 0x6c, 0x65, 0x4c, 0x6f,
         0x63, 0x61, 0x6c, 0x65, 0x5c, 0x41, 0x4b, 0x4c, 0x61, 0x73, 0x74, 0x4c, 0x6f, 0x63, 0x61, 0x6c, 0x65, 0x5e, 0x41, 0x70, 0x70, 0x6c, 0x65,
@@ -480,7 +432,6 @@ mod tests {
         assert_eq!(bplist_first_language(b""), None);
         assert_eq!(bplist_first_language(b"bplist00"), None);
         assert_eq!(bplist_first_language(&[0xFF; 64]), None);
-        // Every truncation and every single-byte corruption must fail gracefully, never panic.
         for n in 0..SAMPLE.len() {
             let _ = bplist_first_language(&SAMPLE[..n]);
         }
@@ -502,7 +453,6 @@ mod tests {
         assert_eq!(face_index_for_family(inter, ""), 0);
     }
 
-    /// On a Mac with PingFang, the SC and TC faces are found by name (not a hard-coded index).
     #[cfg(target_os = "macos")]
     #[test]
     fn pingfang_faces_by_name() {

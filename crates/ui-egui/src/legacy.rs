@@ -1,17 +1,9 @@
-//! The names of this app's earlier identity in the UI (a `[legacy]` file of `xtask/src/brand.rs`): File ▸ More
-//! Imports ▸ Import LightCraft Library… (test notes 2026-11-05, 19:33). A LightCraft library is a library in the
-//! catalog format this app had under that name, which LightCraft itself still writes; `lcc_catalog::legacy` reads it,
-//! and it goes through the same preview and merge as Import from Another Catalog. The library is only read.
-
 use crate::menus::UiCommand;
 
-/// The command's id.
 pub const IMPORT_LIBRARY_ID: &str = "dialog.importLegacyLibrary";
-/// File ▸ More Imports ▸ Import LightCraft Library….
+
 pub const IMPORT_LIBRARY: UiCommand = (IMPORT_LIBRARY_ID, "Import {upstream} Library…", None, "File>More Imports");
 
-/// Import LightCraft Library…: `{path?}`; without a path, a folder picker first. A folder that holds no LightCraft
-/// library is refused (Import from Another Catalog takes this app's own).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn import_library(app: &mut crate::LccApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{Value, json};
@@ -51,9 +43,7 @@ mod tests {
         s.open_library(dir, true).unwrap();
         LccApp::new(s, Services::default())
     }
-    /// File ▸ More Imports ▸ Import LightCraft Library… (test notes 2026-11-05, 19:33): a LightCraft library opens the
-    /// Import from Catalog preview and merges its photos with their pick and edits; the library itself is left as it
-    /// was; a folder that holds no LightCraft library is refused.
+
     #[test]
     fn import_lightcraft_library_brings_its_photos_in_and_leaves_it_alone() {
         let root = temp("lightcraft");
@@ -67,7 +57,7 @@ mod tests {
             "meta": {"camera": "Canon EOS R5", "serial": "0123"}, "rating": 3, "flag": "pick", "label": null,
             "develop": {"light": {"exposure": 0.6}}, "versions": [], "history": [], "deleted": false
         });
-        // as LightCraft writes it: the format first
+
         let catalog = json!({"photos": {"1": photo}, "albums": {}, "next_photo": 2, "next_album": 1});
         let snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":10,\"seq\":0,\"catalog\":{catalog}}}\n");
         std::fs::write(lc.join("catalog.snap"), snap).unwrap();
@@ -87,7 +77,6 @@ mod tests {
         assert_eq!(std::fs::read(lc.join("catalog.snap")).unwrap(), before, "the LightCraft library is unchanged");
         assert_eq!(std::fs::read_dir(&lc).unwrap().count(), 1, "nothing added to it");
 
-        // this app's own catalog is not one
         app.catalog_ui.dialog = None;
         let e = app.run(super::IMPORT_LIBRARY_ID, json!({"path": root.join("Lib").to_string_lossy()})).unwrap_err();
         assert!(e.contains("LightCraft"), "{e}");
@@ -96,8 +85,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The menu label and the refusal name the earlier format by `{upstream}`, filled in English and in a translation
-    /// alike, so a catalog can translate them without naming it.
     #[test]
     fn the_upstream_name_is_filled_in_every_language() {
         if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
@@ -117,8 +104,6 @@ mod tests {
         set_language(Locale::En);
     }
 
-    /// An agent's command and menu listings (`engine.commands`, `ui.menu.list`, `ui.menu.tree`) show the label as the
-    /// menu does, the name filled in.
     #[test]
     fn agents_see_the_label_with_the_name_filled_in() {
         let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());

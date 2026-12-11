@@ -387,7 +387,6 @@ mod tests {
 
     #[test]
     fn the_image_is_the_primary_or_the_first_image_extension() {
-        // where the data starts: after the header's whole blocks
         let long = unit(&image(4, 2), &[0; 16]);
         let i = image_header(&long).unwrap();
         assert_eq!((i.axes.clone(), i.bitpix, i.data, i.compressed), (vec![4, 2], 16, BLOCK, false));

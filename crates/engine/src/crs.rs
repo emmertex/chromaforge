@@ -129,7 +129,6 @@ pub fn has_adjustments(props: &Props) -> bool {
 }
 
 thread_local! {
-    /// Keys read by [`to_partial`] while [`to_partial_report`] runs.
     static READ: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
     /// Adjustments [`to_partial`] read but deliberately left out, for the report.
     static SKIPPED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -238,7 +237,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
             put(o, path, json!(v));
         }
     };
-    // ---- Light (process version 2012+ names)
     n(o, "Exposure2012", "light.exposure");
     n(o, "Contrast2012", "light.contrast");
     n(o, "Highlights2012", "light.highlights");
@@ -296,7 +294,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     old(o, "FillLight", "light.shadows", &|v| v);
     old(o, "Shadows", "light.blacks", &|v| -(v - 5.0) * 4.0);
     old(o, "Brightness", "light.whites", &|v| (v - 50.0) * 0.6);
-    // ---- Presence
     n(o, "Texture", "effects.texture");
     n(o, "Clarity2012", "effects.clarity");
     old(o, "Clarity", "effects.clarity", &|v| v);
@@ -304,7 +301,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "Vibrance", "color.vibrance");
     n(o, "Saturation", "color.saturation");
 
-    // ---- White balance
     let mode = first(props, "crs:WhiteBalance").map(|m| match m.to_ascii_lowercase().replace(' ', "").as_str() {
         "asshot" => "asShot",
         "auto" => "auto",
@@ -364,7 +360,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         (None, None) => {}
     }
 
-    // ---- Treatment + B&W mix
     if let Some(bw) = boolean(props, "crs:ConvertToGrayscale") {
         put(o, "treatment", json!(if bw { "bw" } else { "color" }));
     }
@@ -375,7 +370,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         n(o, &format!("GrayMixer{crs}"), &format!("bw_mix.{band}"));
     }
 
-    // ---- Point Color (empty slots are all -1; variance is stored apart, one per sample)
     if let Some(lines) = props.get("crs:PointColors") {
         let var = crate::crs_point_color::variances(props.get("crs:ColorVariance").into_iter().flatten().map(String::as_str));
         let samples = crate::crs_point_color::read(lines.iter().map(String::as_str), &var);
@@ -390,7 +384,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Tone curve: parametric regions + point curves
     n(o, "ParametricShadows", "curve.shadows");
     n(o, "ParametricDarks", "curve.darks");
     n(o, "ParametricLights", "curve.lights");
@@ -427,7 +420,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Color grading (split toning fields are shared with the older split-toning panel)
     n(o, "SplitToningShadowHue", "grading.shadows.hue");
     n(o, "SplitToningShadowSaturation", "grading.shadows.sat");
     n(o, "ColorGradeShadowLum", "grading.shadows.lum");
@@ -443,7 +435,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ColorGradeBlending", "grading.blending");
     n(o, "SplitToningBalance", "grading.balance");
 
-    // ---- Detail
     // An older process version's raw sharpening default (25) is an untouched photo's, like its
     // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
     // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
@@ -461,7 +452,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ColorNoiseReductionDetail", "detail.nr_color_detail");
     n(o, "ColorNoiseReductionSmoothness", "detail.nr_color_smoothness");
 
-    // ---- Effects: post-crop vignette + grain
     n(o, "PostCropVignetteAmount", "vignette.amount");
     n(o, "PostCropVignetteMidpoint", "vignette.midpoint");
     n(o, "PostCropVignetteRoundness", "vignette.roundness");
@@ -482,7 +472,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "grain.seed", json!(seed as u32));
     }
 
-    // ---- Camera profile: Lightroom's profile name picks the camera's calibrated look of that name
     // (`cal:<slug>`); a camera without one falls back to its default (`lcc_raw::dcp::resolve`). Photos only: a
     // preset (`Target::Any`) leaves each photo's camera profile as it is, and reports the field
     // Lightroom keeps the camera profile and the creative profile apart: with "Adobe Color" chosen it writes
@@ -497,7 +486,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Optics (manual corrections; lens profiles are ours, only the switch carries over).
     // Our profile corrections are the file's own embedded ones. A photo's own edit (sidecar or
     // catalog) with "Enable Profile Corrections" off renders without them in Lightroom Classic:
     // measured on Canon R5 C CR3 exports (8 Nov 2026), whose corners stayed dark and whose framing
@@ -525,7 +513,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "DefringeGreenHueLo", "optics.defringe_green_hue_lo");
     n(o, "DefringeGreenHueHi", "optics.defringe_green_hue_hi");
 
-    // ---- Calibration
     n(o, "ShadowTint", "calibration.shadows_tint");
     n(o, "RedHue", "calibration.red_hue");
     n(o, "RedSaturation", "calibration.red_sat");
@@ -534,7 +521,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "BlueHue", "calibration.blue_hue");
     n(o, "BlueSaturation", "calibration.blue_sat");
 
-    // ---- Geometry
     n(o, "PerspectiveVertical", "geometry.vertical");
     n(o, "PerspectiveHorizontal", "geometry.horizontal");
     n(o, "PerspectiveRotate", "geometry.rotate");
@@ -566,7 +552,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Crop (normalized edges of the unrotated image + straighten angle)
     // Catalogs and some sidecars omit HasCrop: any crop edge or angle still supplies a crop. Presets
     // (`Target::Any`) keep requiring HasCrop, so a preset without it never sets or resets a photo's crop.
     // The full-frame rectangle with angle zero is already our identity (no crop).

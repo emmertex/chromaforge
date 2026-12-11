@@ -1,11 +1,3 @@
-//! Settings ▸ Folders: every folder the app reads or writes, top to bottom, each with its current
-//! path and a way to change it (and to go back to the default where there is one). The same
-//! settings are also on their own tabs; this one gathers them so they can be set in one place.
-//!
-//! `app.folders` lists them (id, path, whether it was chosen or is the default, what can be done)
-//! for agents and tests; `app.exportFolder {dir | reset}` sets the default export folder, the one
-//! File ▸ Export starts in.
-
 use crate::json_ext::JsonExt as _;
 use egui::RichText;
 use serde_json::{Value, json};
@@ -15,16 +7,12 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// How often the list is read again while the tab is open (listing folders can touch the disk).
 const REFRESH_SECS: f64 = 2.0;
 
-/// One folder: `id` (stable, for widget ids and agents), `label`, the effective `path` (None: not
-/// set / not available here), whether it was `custom`ised, and which of `change` / `reset` apply.
 fn entry(id: &str, label: &str, path: Option<String>, custom: bool, change: bool, reset: bool, note: &str) -> Value {
     json!({"id": id, "label": label, "path": path, "custom": custom, "change": change, "reset": reset, "note": note})
 }
 
-/// The folders, in the order the tab shows them (`app.folders`).
 pub fn folders(app: &mut LccApp) -> Value {
     let can_pick = app.services.pick_folder.is_some();
     let mut out = Vec::new();
@@ -117,14 +105,11 @@ pub fn folders(app: &mut LccApp) -> Value {
     Value::Array(out)
 }
 
-/// The folder the last export went to, if one is remembered.
 fn last_export_dir(app: &LccApp) -> Option<String> {
     let dir = app.session.last_export.as_ref()?.get("dir")?.as_str()?.trim();
     (!dir.is_empty()).then(|| dir.to_string())
 }
 
-/// `app.exportFolder`: set the default export folder to `{dir}` (else one chosen in a dialog), or
-/// back to `~/Pictures/<app> Exports` with `{reset: true}`. Saved with the library's settings.
 pub fn export_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let reset = p.get("reset").and_then(Value::as_bool).unwrap_or(false);
     let dir = if reset {
@@ -159,7 +144,6 @@ pub fn export_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"dir": effective}))
 }
 
-/// Change (`button:folderChange-{id}`) or reset (`button:folderReset-{id}`) one folder.
 fn act(app: &mut LccApp, id: &str, reset: bool) -> Result<Value, String> {
     let pick = |app: &mut LccApp| app.services.pick_folder.as_mut().and_then(|f| f());
     match (id, reset) {
@@ -183,7 +167,6 @@ fn act(app: &mut LccApp, id: &str, reset: bool) -> Result<Value, String> {
     }
 }
 
-/// The Settings ▸ Folders tab.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     use crate::i18n::tr;
     let cache = egui::Id::new("settings-folders");
@@ -212,7 +195,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 None if id == "library" => tr("In memory (nothing is saved)").to_string(),
                 None => tr("None").to_string(),
             };
-            // a long path is shortened (in full on hover), so it never widens the dialog
             let label = egui::Label::new(RichText::new(&text).color(if path.is_some() { t.text } else { t.text_dim })).truncate();
             let l = ui.allocate_ui(egui::vec2(380.0, 20.0), |ui| ui.add(label)).inner.on_hover_text(&text);
             register(ui.ctx(), format!("label:folder-{id}"), l.rect);
@@ -230,7 +212,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                     action = Some((id.to_string(), true));
                 }
             }
-            // the camera roll's watch (`watch` on its row; a boolean only where a roll exists)
             if let Some(mut on) = f["watch"].as_bool()
                 && check(ui, "folderWatchCameraRoll", &mut on, "Watch for new photos")
             {
@@ -280,7 +261,6 @@ mod tests {
         let list = app.run("app.folders", json!({})).unwrap();
         assert_eq!(find(&list, "export")["path"], json!(dir));
         assert_eq!(find(&list, "export")["custom"], json!(true));
-        // the export itself starts there
         assert_eq!(app.session.last_export.as_ref().unwrap()["dir"], json!(dir));
         app.run("app.exportFolder", json!({"reset": true})).unwrap();
         let list = app.run("app.folders", json!({})).unwrap();
@@ -291,12 +271,10 @@ mod tests {
     fn device_storage_access_is_shown_and_asked_for_where_the_host_has_it() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
-        // the desktop has no such question
         let mut app = app();
         let list = app.run("app.folders", json!({})).unwrap();
         assert!(!list.as_array().unwrap().iter().any(|f| f["id"] == "deviceStorage"));
         assert!(app.run("app.allFilesAccess", json!({})).is_err());
-        // a host that asks (Android): the system's answer arrives later
         let granted = Arc::new(AtomicBool::new(false));
         let (read, set) = (granted.clone(), granted.clone());
         let services = crate::Services {

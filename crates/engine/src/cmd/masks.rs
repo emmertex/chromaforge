@@ -11,19 +11,16 @@ use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_p
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
 
-/// A colour-range mask compares every pixel against every sample, so render and export cost is
-/// pixels x samples. The interactive sampler stops at 5; automation (`mask.add`/`mask.update`)
-/// passed its `samples` array straight through, so a few hundred samples on a large render hung.
+/// Cap color-range samples: render cost is pixels * samples (automation could pass hundreds).
 const MAX_COLOR_RANGE_SAMPLES: usize = 64;
 
-/// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
     if let MaskShape::ColorRange { samples, .. } = shape {
         samples.truncate(MAX_COLOR_RANGE_SAMPLES);
     }
 }
 
-fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
+pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
         "linear" => {
@@ -108,8 +105,7 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     })
 }
 
-/// The Landscape classes `mask.add {kind: "landscape"}` takes ("Select Landscape"): the first three the photo analysis
-/// finds, the rest need the EoMT scene model.
+/// First 3 use photo analysis; rest require EoMT scene model.
 pub const LANDSCAPE_CLASSES: &[&str] = &["sky", "water", "vegetation", "mountains", "architecture", "natural ground", "artificial ground"];
 
 /// The canonical Landscape class a name means (`Mountain`, `building`, `sand`, `road`…), `None` for anything else.
@@ -131,8 +127,7 @@ fn landscape_class(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// The whole-mask Feather a new mask starts with: a People mask of the eyebrows alone comes soft (#1458), since
-/// the brows' thin hard-edged shape reads as drawn-on once adjusted, as in Lightroom; everything else starts at 0.
+/// Eyebrows-only People mask starts soft (#1458) to avoid drawn-on look; others start at 0.
 fn default_feather(shape: &MaskShape) -> f64 {
     match shape {
         MaskShape::People { parts, .. } if !parts.is_empty() && parts.iter().all(|n| n.eq_ignore_ascii_case("Eyebrows")) => EYEBROW_FEATHER,
@@ -161,7 +156,7 @@ fn seg_param(p: &Value) -> Option<lcc_develop::SegMask> {
 }
 
 /// What a new AI shape still needs once it is added.
-enum Later {
+pub(crate) enum Later {
     Nothing,
     /// Background mode: these Object clicks are segmented on the worker.
     Clicks(Vec<Point>, Vec<Point>),
@@ -176,7 +171,7 @@ enum Later {
 /// mode, say what to queue. An Object without clicks stays empty until the photo is clicked
 /// (the photo is analyzed meanwhile); a Prompt that matches nothing is an error. Shapes given
 /// with their `seg` need no model.
-fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
+pub(crate) fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
     match shape {
@@ -219,7 +214,7 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         MaskShape::People { seg: None, .. } if background => return Ok(Later::Recompute),
         MaskShape::Concept { name, seg: None } if background => {
             s.segmenter.require_sam2()?;
-            if !s.concept_store().get(name).is_some_and(|c| !c.examples.is_empty()) {
+            if !s.concept_store_checked().map_err(ai_err)?.get(name).is_some_and(|c| !c.examples.is_empty()) {
                 return Err(ai_err(format!("no remembered object called “{name}” with examples")));
             }
             return Ok(Later::Recompute);
@@ -1135,6 +1130,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objectModelInUse": g.object_model_in_use(),
                     "sceneModel": g.scene_model().key(),
                     "sceneModelInUse": g.scene_model_in_use(),
+                    "fillModel": g.fill_model().key(),
+                    "fillModelInUse": g.fill_model_in_use(),
                     "models": g.model_status(),
                 }))
             }
@@ -1144,7 +1141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Model",
             [],
             None,
-            "{id: sam3|subject|sam2|scene|depth, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{id: sam3|subject|sam2|scene|depth|migan|lama, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "ai.models.download";
@@ -1210,6 +1207,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let activity = s.activity.clone();
                 s.segmenter.scene_sync(&activity);
                 Ok(json!({"sceneModel": m.key(), "sceneModelInUse": s.segmenter.scene_model_in_use()}))
+            }
+        ),
+        cmd!(
+            query "ai.models.setFillModel",
+            "Set Content-Aware Model",
+            [],
+            None,
+            "{model: migan|lama}: which network fills Remove's Content-Aware spots: MI-GAN (MIT; the default, fetched on first use, ai.models.download {\"id\": \"migan\"}) or LaMa (Apache-2.0, larger and slower; ai.models.download {\"id\": \"lama\"}). LaMa chosen but not installed: MI-GAN stands in. → {fillModel, fillModelInUse: migan|lama|smooth}",
+            super::always,
+            |s, p| {
+                let c = "ai.models.setFillModel";
+                let v = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(c, "missing `model` (migan or lama)"))?;
+                let m = crate::segment::models::FillModel::parse(v).ok_or_else(|| bad(c, format!("unknown model `{v}` (migan or lama)")))?;
+                s.segmenter.set_fill_model(m).map_err(ai_err)?;
+                Ok(json!({"fillModel": m.key(), "fillModelInUse": s.segmenter.fill_model_in_use()}))
             }
         ),
         cmd!(
@@ -1737,12 +1749,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                     generated: None,
                     auto: None,
+                    selection: None,
                 };
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 // a brushed Remove stroke is rebuilt from its surroundings (no single source fits it)
                 let synthesised = spot.mode == SpotMode::Remove && lcc_pipeline::spots::brushed(&spot);
-                if spot.source_offset.is_none() && !synthesised && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat) {
+                if spot.source_offset.is_none()
+                    && !synthesised
+                    && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat | SpotMode::Cable)
+                {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
@@ -1767,7 +1783,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), keepSource?: bool (with `move`: the source stays where it is on the photo), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1788,7 +1804,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 if let Some(d) = point(p, "move") {
                     sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                    // the source moves along (its offset is relative to the target)
+                    // the source moves along (its offset is relative to the target) unless it is to stay put
+                    if bool_or(p, "keepSource", false)
+                        && let Some(o) = sp.source_offset
+                    {
+                        sp.source_offset = Some(Point::new(o.x - d.x, o.y - d.y));
+                    }
                 }
                 if let Some(o) = point(p, "source") {
                     sp.source_offset = Some(o);

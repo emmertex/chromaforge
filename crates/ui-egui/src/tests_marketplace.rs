@@ -1,7 +1,7 @@
-//! The Plug-in Marketplace window: opening it fetches the list; community entries show only when
-//! asked for, with a warning; a page says which platforms an entry supports and offers nothing
-//! where it doesn't; Install, Update and Remove work from the page; the automatic pass updates an
-//! installed plug-in by itself only when it is turned on.
+//! Plug-in Manager Marketplace tab: showing it fetches the list; community entries show only when asked, with a
+//! warning; a page lists supported platforms and offers nothing where unsupported; Install/Update work from the page;
+//! an installed plug-in's page leads to Installed; the automatic pass updates an installed plug-in only when turned on.
+//! One window: opens on Installed, resizes both ways.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,6 @@ const TOOLS: &str = "test.uimarket.tools";
 const LOOK: &str = "test.uimarket.look";
 const ELSEWHERE: &str = "test.uimarket.elsewhere";
 
-/// A plug-in module `id` at `version` that answers every call with `{}`.
 fn plugin(id: &str, version: &str) -> Vec<u8> {
     let manifest =
         json!({"id": id, "name": "Market Tools", "version": version, "permissions": {"catalog": true, "network": ["api.example.org"]}}).to_string();
@@ -57,8 +56,6 @@ impl Market {
     }
 }
 
-/// Puts the manager's fetcher back on the network and removes what the test installed, however
-/// it ends.
 struct Restore;
 
 impl Drop for Restore {
@@ -67,6 +64,7 @@ impl Drop for Restore {
         if let Some(m) = lcc_engine::cmd::plugins::manager().as_mut() {
             m.set_fetcher(Arc::new(lcc_plugins::updates::Net));
             let _ = m.uninstall(TOOLS);
+            let _ = m.uninstall(LOOK);
         }
         lcc_engine::cmd::marketplace::reset_for_test();
     }
@@ -85,25 +83,26 @@ fn version() -> Option<String> {
     Some(m.as_ref()?.get(TOOLS)?.plugin.manifest().version.clone())
 }
 
-/// Runs frames until the marketplace's worker is done and its result is on screen.
 fn finish(h: &mut Headless) {
     assert!(h.step_until(T, |_| !window::running()), "the marketplace worker finished");
     h.settle(T);
 }
 
+/// Opens the Plug-in Manager on Marketplace (entry `id` selected), or closes it.
 fn open(h: &mut Headless, open: bool, id: Option<&str>) {
     let mut p = json!({"open": open});
     if let Some(id) = id {
         p["id"] = json!(id);
     }
-    let r = h.request("engine.execute", json!({"command": "plugins.marketplace", "params": p}), T);
+    let command = if open { "plugins.marketplace" } else { "plugins.manager" };
+    let r = h.request("engine.execute", json!({"command": command, "params": p}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);
     finish(h);
 }
 
 #[test]
-fn the_marketplace_lists_installs_updates_and_removes() {
+fn the_marketplace_lists_installs_and_updates() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::marketplace::reset_for_test();
@@ -125,7 +124,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
     h.settle(T);
 
-    // opening fetches the list; only the vetted entry shows, and the page says who reviewed it
     open(&mut h, true, None);
     assert!(has(&h, &format!("marketplaceEntry:{TOOLS}")) && !has(&h, &format!("marketplaceEntry:{LOOK}")), "{:?}", h.painted_text());
     assert!(shown(&h, "2 community plug-ins aren't shown."), "{:?}", h.painted_text());
@@ -135,7 +133,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
         assert!(has(&h, &format!("marketplacePlatform:{TOOLS}:{p}:yes")), "{p}");
     }
 
-    // community entries on request, with a warning; one for another platform can't be installed
     assert!(h.click_as_user("marketplaceCommunity"));
     assert!(has(&h, &format!("marketplaceEntry:{LOOK}")) && shown(&h, "Community plug-ins passed automatic checks only"), "{:?}", h.painted_text());
     assert!(h.click_as_user(&format!("marketplaceEntry:{ELSEWHERE}")));
@@ -146,7 +143,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     finish(&mut h);
     assert!(lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(ELSEWHERE).is_none(), "the button is off there");
 
-    // search narrows the list
     let r = h.request("engine.execute", json!({"command": "plugins.marketplace", "params": {"open": true, "query": "uimarket.tools"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);
@@ -154,16 +150,14 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     let _ = h.request("engine.execute", json!({"command": "plugins.marketplace", "params": {"open": true, "query": ""}}), T);
     h.settle(T);
 
-    // Install: downloaded on the worker, installed with nothing granted
     assert!(h.click_as_user(&format!("marketplaceEntry:{TOOLS}")));
     assert!(h.click_as_user(&format!("button:marketplaceInstall:{TOOLS}")));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
     let granted = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
     assert!(granted.is_empty(), "installing grants nothing: {granted:?}");
-    assert!(shown(&h, "Version 1.0.0 is installed") && has(&h, &format!("button:marketplaceRemove:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(has(&h, &format!("pluginEnabled:{TOOLS}")), "the new plug-in shows on the Installed tab");
 
-    // a new release is listed: the next opening offers it, and nothing installs by itself
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     open(&mut h, false, None);
     open(&mut h, true, Some(TOOLS));
@@ -174,7 +168,6 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     assert_eq!(version().as_deref(), Some("1.1.0"));
     assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")));
 
-    // automatic updates: off, a newer release waits; on, the pass installs it by itself
     market.list(TOOLS, "1.2.0", "vetted", &plugin(TOOLS, "1.2.0"), json!({}));
     open(&mut h, false, None);
     window::look_again();
@@ -189,37 +182,249 @@ fn the_marketplace_lists_installs_updates_and_removes() {
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
 
-    // Remove asks first
+    // Remove lives on the Installed tab
     open(&mut h, true, Some(TOOLS));
-    assert!(h.click_as_user(&format!("button:marketplaceRemove:{TOOLS}")));
-    assert!(shown(&h, "Remove Name of test.uimarket.tools?"), "{:?}", h.painted_text());
-    assert_eq!(version().as_deref(), Some("1.2.0"), "nothing removed before the answer");
-    assert!(h.click_as_user(&format!("button:marketplaceRemoveConfirm:{TOOLS}")));
-    h.settle(T);
-    assert_eq!(version(), None);
-    assert!(has(&h, &format!("button:marketplaceInstall:{TOOLS}")));
+    assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
+}
+// ---- One dialog: the Plug-in Manager's Installed and Marketplace tabs ----
+
+/// Counts fetches of the marketplace index, serving what `inner` serves.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<Served>,
+    index: std::sync::atomic::AtomicUsize,
 }
 
-/// The footer's Plug-in Manager… button opens the manager (a UI command, not the engine's) and
-/// leaves no "unknown command" behind.
-#[test]
-fn the_footer_button_opens_the_plug_in_manager() {
-    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+impl lcc_plugins::Fetch for Counting {
+    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>, String> {
+        if Some(url) == lcc_engine::cmd::marketplace::index_url().as_deref() {
+            self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.get(url, max)
+    }
+}
+
+impl Counting {
+    fn fetches(&self) -> usize {
+        self.index.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Demo app on a served marketplace listing [`TOOLS`] and [`LOOK`] (both vetted), counting fetches.
+fn served_app() -> (Headless, Market, Arc<Counting>) {
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::marketplace::reset_for_test();
     let mut market = Market { served: Arc::new(Served::default()), entries: Vec::new() };
     market.list(TOOLS, "1.0.0", "vetted", &plugin(TOOLS, "1.0.0"), json!({}));
-    let _restore = Restore;
-    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_fetcher(market.served.clone());
+    market.list(LOOK, "1.0.0", "vetted", &plugin(LOOK, "1.0.0"), json!({}));
+    let counting = Arc::new(Counting { inner: market.served.clone(), index: Default::default() });
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_fetcher(counting.clone());
     window::LIVE.set(true);
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let mut h = Headless::new(app, [1600.0, 1100.0], 1.0);
     h.settle(T);
-    open(&mut h, true, None);
-    assert!(!has(&h, "plugin-manager:close"), "the manager starts closed");
-    let r = h.request("ui.clickWidget", json!({"id": "button:marketplaceOpenManager"}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    (h, market, counting)
+}
+
+/// Which Plug-in Manager tab shows: `installed`, `marketplace`, or `none` when closed. One window: Marketplace has no
+/// close button of its own.
+fn tab(h: &Headless) -> &'static str {
+    assert!(!has(h, "plugin-marketplace:close"), "the Marketplace is no window of its own");
+    match (has(h, "plugin-manager:close"), has(h, "button:pluginInstallFile"), has(h, "marketplaceSearch")) {
+        (false, ..) => "none",
+        (true, true, false) => "installed",
+        (true, false, true) => "marketplace",
+        other => panic!("the manager shows both tabs or neither: {other:?}"),
+    }
+}
+
+fn exec(h: &mut Headless, command: &str, params: Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
     h.settle(T);
-    assert!(!shown(&h, "unknown command"), "{:?}", h.painted_text());
-    assert!(has(&h, "plugin-manager:close"), "the manager opened");
+}
+
+fn click(h: &mut Headless, id: &str) {
+    assert!(h.click_as_user(id), "{id} is on screen: {:?}", h.app.widgets.iter().map(|(w, _)| w).collect::<Vec<_>>());
+    h.settle(T);
+}
+
+#[test]
+fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_second_tab() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _) = served_app();
+
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    assert_eq!(tab(&h), "installed", "the manager opens on its first tab");
+    assert!(has(&h, "pluginsTab:installed") && has(&h, "pluginsTab:marketplace"), "the outer tab strip");
+
+    click(&mut h, "pluginsTab:marketplace");
+    finish(&mut h);
+    assert_eq!(tab(&h), "marketplace");
+    for w in ["button:marketplaceRefresh", "marketplaceCommunity", "marketplaceAutoUpdate", &format!("marketplaceEntry:{TOOLS}")] {
+        assert!(has(&h, w), "the Marketplace tab has {w}");
+    }
+    click(&mut h, "pluginsTab:installed");
+    assert_eq!(tab(&h), "installed");
+    // strip tabs are the command's
+    exec(&mut h, "plugins.manager", json!({"open": true, "tab": "marketplace"}));
+    assert_eq!(tab(&h), "marketplace");
+    let r = h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true, "tab": "elsewhere"}}), T);
+    assert_eq!(r["ok"], false, "an unknown tab is refused: {r}");
+
+    // closed on Marketplace, it reopens on Installed
+    click(&mut h, "pluginsTab:marketplace");
+    click(&mut h, "plugin-manager:close");
+    assert_eq!(tab(&h), "none");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    assert_eq!(tab(&h), "installed", "every opening starts on Installed");
+
+    // Marketplace's own command opens its tab of the same window
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "marketplace");
+    exec(&mut h, "plugins.marketplace", json!({"open": false}));
+    assert_eq!(tab(&h), "none", "plugins.marketplace {{open: false}} closes it");
+}
+
+#[test]
+fn the_marketplace_fetches_when_its_tab_is_first_shown_in_each_opening() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, counting) = served_app();
+
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(counting.fetches(), 0, "the Installed tab doesn't touch the network");
+    click(&mut h, "pluginsTab:marketplace");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "the first look at the Marketplace fetches its list");
+    click(&mut h, "pluginsTab:installed");
+    click(&mut h, "pluginsTab:marketplace");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "once per opening");
+
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "reopened on Installed: no fetch yet");
+    click(&mut h, "pluginsTab:marketplace");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 2, "the next opening fetches again on its first Marketplace view");
+}
+
+#[test]
+fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_update_stays() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, _) = served_app();
+    // another plug-in installed first; its page shows on Installed (first in list)
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": LOOK}));
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    assert!(has(&h, &format!("pluginEnabled:{LOOK}")), "{:?}", h.app.widgets.iter().map(|(w, _)| w).collect::<Vec<_>>());
+    let shows_tools = |h: &Headless| has(h, &format!("pluginEnabled:{TOOLS}")) && !has(h, &format!("pluginEnabled:{LOOK}"));
+
+    exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
+    finish(&mut h);
+    click(&mut h, &format!("button:marketplaceInstall:{TOOLS}"));
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.0.0"));
+    assert_eq!(tab(&h), "installed", "a new install switches to the Installed tab");
+    assert!(shows_tools(&h), "with the new plug-in's page showing");
+
+    // an installed plug-in's Marketplace page: one button to it, no own Remove
+    exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
+    assert_eq!(tab(&h), "marketplace");
+    assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && !has(&h, &format!("button:marketplaceManage:{TOOLS}")));
+    assert!(!shown(&h, "Version 1.0.0 is installed"), "{:?}", h.painted_text());
+    exec(&mut h, "plugins.page", json!({"id": LOOK}));
+    exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
+    click(&mut h, &format!("button:marketplaceOpenInstalled:{TOOLS}"));
+    assert_eq!(tab(&h), "installed");
+    assert!(shows_tools(&h), "on its page");
+
+    // plugins.page goes to Installed from Marketplace too
+    exec(&mut h, "plugins.marketplace", json!({"open": true}));
+    assert_eq!(tab(&h), "marketplace");
+    exec(&mut h, "plugins.page", json!({"id": LOOK, "tab": "about"}));
+    assert_eq!(tab(&h), "installed");
+    assert!(has(&h, &format!("pluginEnabled:{LOOK}")));
+
+    // an update stays on the Marketplace
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
+    finish(&mut h);
+    click(&mut h, &format!("button:marketplaceUpdate:{TOOLS}"));
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    assert_eq!(tab(&h), "marketplace", "an update leaves the tab where it is");
+}
+
+fn window_rect(h: &Headless) -> egui::Rect {
+    h.view.ctx.memory(|m| m.area_rect(egui::Id::new("plugin-manager"))).expect("the Plug-in Manager's window")
+}
+
+fn widget(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is on screen"))
+}
+
+/// Presses at `from`, moves by `by` over a few frames, releases.
+fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
+    use egui::{Event, Modifiers, PointerButton};
+    let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+    h.app.synthetic.push(Event::PointerMoved(from));
+    h.step();
+    h.app.synthetic.push(Event::PointerButton { pos: from, button, pressed: true, modifiers });
+    h.step();
+    for i in 1..=6 {
+        h.app.synthetic.push(Event::PointerMoved(from + by * (i as f32 / 6.0)));
+        h.step();
+    }
+    h.app.synthetic.push(Event::PointerButton { pos: from + by, button, pressed: false, modifiers });
+    h.settle(T);
+}
+
+/// Footer sits at the window's bottom edge and inside it on both tabs; window size is stable frame to frame.
+fn footers_fit(h: &mut Headless, when: &str) {
+    for t in ["installed", "marketplace"] {
+        click(h, &format!("pluginsTab:{t}"));
+        finish(h);
+        let before = window_rect(h);
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(window_rect(h), before, "{when}, {t}: the window doesn't grow by itself");
+        let (w, f) = (window_rect(h), widget(h, "pluginsFooter"));
+        assert!(w.contains_rect(f), "{when}, {t}: the footer {f:?} is inside the window {w:?}");
+        assert!(w.bottom() - f.bottom() < 40.0, "{when}, {t}: the body fills the window down to the footer ({f:?} in {w:?})");
+    }
+}
+
+#[test]
+fn the_plug_in_manager_opens_at_the_marketplace_width_and_resizes_both_ways() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _) = served_app();
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    let start = window_rect(&h);
+    assert!(start.width() >= 850.0, "it opens at the Marketplace's width or wider: {start:?}");
+    footers_fit(&mut h, "at first");
+
+    let start = window_rect(&h);
+    drag(&mut h, start.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(160.0, 140.0));
+    let grown = window_rect(&h);
+    assert!(grown.width() > start.width() + 100.0 && grown.height() > start.height() + 100.0, "{start:?} → {grown:?}");
+    footers_fit(&mut h, "made larger");
+
+    drag(&mut h, grown.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(-1500.0, -1500.0));
+    let small = window_rect(&h);
+    assert!(small.width() >= 650.0 && small.width() < start.width(), "it stops at its minimum width: {small:?}");
+    assert!(small.height() < start.height(), "and gets shorter: {small:?}");
+    footers_fit(&mut h, "at its smallest");
 }

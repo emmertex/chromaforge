@@ -1,6 +1,3 @@
-//! The Masks list as a tree: each mask's components hang under it as
-//! branches, with how each one combines (+ − ∩) in a column of its own.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -39,8 +36,6 @@ fn count(h: &Headless, id: &str) -> usize {
     h.app.widgets.iter().filter(|(w, _)| w == id).count()
 }
 
-/// No bundled font has ∩, so the sign was painted as an empty box (a "tofu" glyph). It is drawn as a
-/// vector now: lit over the top and down both legs, open at the bottom, where a box would be closed.
 #[test]
 fn the_intersect_sign_is_drawn_open_at_the_bottom_not_as_a_missing_glyph_box() {
     let mut h = masking();
@@ -76,10 +71,9 @@ fn component_rows_show_their_operation_invert_alone_and_the_mask_renames() {
     let thumb = at(&h, "componentIcon:1");
     assert!(row.contains_rect(op), "the sign is on its row");
     assert!(op.right() <= thumb.left(), "the sign before the thumbnail, in a column of its own");
-    // the sign and the thumbnail line up on every row
+
     assert!((at(&h, "componentIcon:0").left() - thumb.left()).abs() < 0.5);
 
-    // each component row inverts that component alone
     let before = masks(&h)[0].invert;
     let edited = h.app.ui.active_mask_component;
     let r = h.request("ui.clickWidget", json!({"id": "componentInvert:1"}), T);
@@ -94,13 +88,11 @@ fn component_rows_show_their_operation_invert_alone_and_the_mask_renames() {
     h.settle(SETTLE);
     assert!(!masks(&h)[0].components[1].invert, "a second click turns it back");
 
-    // clearing a mask's name gives it back its automatic name
     let automatic = masks(&h)[0].name.clone();
     exec(&mut h, "mask.rename", json!({"name": "Vignette"}));
     assert_eq!(masks(&h)[0].name, "Vignette");
     let mid = masks(&h)[0].id;
-    // the row's rect comes from the last frame: under load the panel can still be moving (a background job's
-    // row, a scroll), so a double-click can land beside the row; aim again at the fresh rect until it starts
+
     for _ in 0..5 {
         let r = h.request("ui.clickWidget", json!({"id": format!("mask:{mid}"), "count": 2}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -110,7 +102,7 @@ fn component_rows_show_their_operation_invert_alone_and_the_mask_renames() {
         h.settle(SETTLE);
     }
     assert_eq!(h.app.ui.renaming_mask.as_ref().map(|r| r.0), Some(mid), "double-click starts renaming");
-    // the field takes focus a frame after it appears: typing before that loses keys
+
     let focused = h.step_until(T, |h| h.view.ctx.memory(|m| m.focused().is_some()));
     assert!(focused, "the rename field takes the keyboard focus");
     for key in [json!({"key": "A", "cmd": true}), json!({"key": "Backspace"}), json!({"key": "Enter"})] {
@@ -135,7 +127,7 @@ fn component_rows_are_named_after_their_source() {
     assert_eq!(component_label(&comp(MaskShape::Concept { name: "Wedding dress".into(), seg: None })), "Wedding dress", "a taught object's name");
     assert_eq!(component_label(&comp(MaskShape::Landscape { class: "water".into() })), "Water", "a landscape part's class");
     assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
-    // a name the photographer gave wins; an empty one doesn't count
+
     let named = MaskComponent { name: Some("Veil".into()), ..comp(MaskShape::Sky) };
     assert_eq!(component_label(&named), "Veil");
     let blank = MaskComponent { name: Some("  ".into()), ..comp(MaskShape::Sky) };
@@ -153,7 +145,7 @@ fn only_the_selected_masks_branch_opens_by_itself() {
     let at = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {id}"));
     assert_eq!(count(&h, "component:0"), 1, "one branch open: the selected mask's");
     assert!(at(&h, "component:0").top() >= at(&h, &format!("mask:{second}")).bottom(), "under the selected mask");
-    // the chevron opens another mask's branch as well
+
     let r = h.request("ui.clickWidget", json!({"id": format!("button:maskCollapse:{first}")}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -162,7 +154,7 @@ fn only_the_selected_masks_branch_opens_by_itself() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(count(&h, "component:0"), 1, "and folds it again");
-    // selecting the other mask moves the open branch to it
+
     exec(&mut h, "mask.select", json!({"id": first}));
     h.step();
     assert_eq!(count(&h, "component:0"), 1);
@@ -175,7 +167,7 @@ fn the_eye_is_always_on_the_mask_row_and_switches_its_effect() {
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     let mid = masks(&h)[0].id;
-    // the pointer away from the list
+
     let r = h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -188,9 +180,6 @@ fn the_eye_is_always_on_the_mask_row_and_switches_its_effect() {
     assert_eq!(masks(&h)[0].adjust.exposure, 1.0, "and keeps its settings");
 }
 
-/// Two radial components each show a Feather slider under their row; each slider has an egui id of
-/// its own (they shared one, and a debug build painted "First use of widget ID" / "Second use of
-/// widget ID" over the component rows below them).
 #[test]
 fn two_radial_components_have_feather_sliders_of_their_own() {
     let mut h = masking();

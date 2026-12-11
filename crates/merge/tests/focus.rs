@@ -212,7 +212,6 @@ fn bad_inputs_are_errors_not_panics() {
         };
         assert!(stack_focus(2, &load, &FocusOptions { align: false }, &no_progress).is_err(), "{empty_at:?}");
     }
-    // sizes that differ
     let load = |i: usize, _: Load| -> Result<Frame, MergeError> { Ok(Frame::from_linear_rec2020(Rgb32f::new(32 + i, 24), None)) };
     assert!(matches!(stack_focus(2, &load, &FocusOptions { align: false }, &no_progress), Err(MergeError::Mismatch(_))));
 }

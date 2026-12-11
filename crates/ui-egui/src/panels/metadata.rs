@@ -1,8 +1,3 @@
-//! The Metadata panel (Window ▸ Info): field presets (Default, EXIF, IPTC, IPTC Extension,
-//! Location, Large Caption, Minimal), metadata presets (apply / save / delete), copy and paste,
-//! and editing many photos at once — a field whose value differs across the selection shows
-//! `<mixed>` and typing into it sets every selected photo.
-
 use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 
@@ -15,7 +10,6 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::widgets::{divider, register, text_button};
 
-/// The panel's field presets: (id, menu label).
 pub const PRESETS: [(&str, &str); 7] = [
     ("default", "Default"),
     ("exif", "EXIF"),
@@ -30,17 +24,12 @@ pub fn preset_ids() -> Vec<&'static str> {
     PRESETS.iter().map(|(k, _)| *k).collect()
 }
 
-/// What `<mixed>` reads as.
 pub const MIXED: &str = "< mixed >";
 
-/// One row of the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    /// An editable text field: photo.setMeta key, label, lines.
     Text(&'static str, &'static str, usize),
-    /// A read-only value: key of [`value`], label.
     Info(&'static str, &'static str),
-    /// A section title inside the panel.
     Section(&'static str),
     CopyrightStatus,
     FileName,
@@ -49,14 +38,10 @@ pub enum Row {
     Gps,
     Rating,
     Label,
-    /// Where the camera focused, and how (View ▸ Show Focus Point draws it): only shown when the
-    /// active photo's file records it.
     Focus,
-    /// Camera card details for one photo: virtual copy, focus analysis, offline state, All Metadata….
     Extras,
 }
 
-/// The rows of a field preset (unknown ids fall back to Default).
 pub fn rows(preset: &str) -> Vec<Row> {
     use Row::*;
     let place = [
@@ -171,7 +156,6 @@ pub fn rows(preset: &str) -> Vec<Row> {
     v
 }
 
-/// A field of a photo as text (editable keys are photo.setMeta's; the others read-only).
 pub fn value(p: &Photo, key: &str) -> String {
     let m = &p.meta;
     match key {
@@ -226,7 +210,6 @@ pub fn value(p: &Photo, key: &str) -> String {
     }
 }
 
-/// The rows of a clip's Video section (shown under any preset when the active photo is a video).
 pub const VIDEO_ROWS: [(&str, &str); 6] = [
     ("videoDuration", "Duration"),
     ("frameRate", "Frame Rate"),
@@ -236,8 +219,6 @@ pub const VIDEO_ROWS: [(&str, &str); 6] = [
     ("trim", "Trim"),
 ];
 
-/// A clip's video field; empty for a still, and for a clip not yet probed (no `VideoMeta`) beyond
-/// what the catalog row knows (duration, size).
 fn video_value(p: &Photo, key: &str) -> String {
     if !crate::video_ui::is_video(p) {
         return String::new();
@@ -262,7 +243,6 @@ fn video_value(p: &Photo, key: &str) -> String {
     }
 }
 
-/// The shared value of a field across photos; `None` = mixed.
 pub fn common(photos: &[Arc<Photo>], key: &str) -> Option<String> {
     let mut it = photos.iter().map(|p| value(p, key));
     let first = it.next().unwrap_or_default();
@@ -281,12 +261,10 @@ fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 6, bottom: 6 }).show(ui, add);
 }
 
-/// The photos the panel shows and edits: the selection, or (Show Metadata for Target Photo Only) the active photo `id` alone.
 fn shown_ids(selected: Vec<PhotoId>, id: PhotoId, target_only: bool) -> Vec<PhotoId> {
     if target_only { vec![id] } else { selected }
 }
 
-/// The panel. `id` is the active photo; the fields show (and edit) every selected photo.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let targets = shown_ids(app.session.selected(), id, app.ui.settings.metadata_target_only);
@@ -318,8 +296,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             );
         }
     });
-    // a raw shown from its embedded preview says so first, where it is seen without scrolling; its
-    // Reload button tries the full decode again (a newer build may read the file now)
     if let Some(why) = &active.preview_only {
         padded(ui, |ui| {
             if crate::widgets::preview_only_notice(ui, "info", why) {
@@ -358,13 +334,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 info_row(ui, label, common(&photos, key).as_deref());
             }
         }
-        // G19: custom fields of metadata-provider plug-ins, on every photo shown
         #[cfg(not(target_arch = "wasm32"))]
         super::plugins::metadata_section(app, ui, active.id.0, &photos, &ids);
     });
 }
 
-/// Panel preset · metadata preset · copy / paste.
 fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
@@ -422,8 +396,6 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
                 }
             }
             ui.separator();
-            // Lightroom Classic metadata presets, XMP metadata templates, .lcmeta (and anything else
-            // Import Profiles & Presets… takes)
             if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
                 let _ = app.run("file.importPresets", json!({}));
             }
@@ -471,18 +443,12 @@ fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
     ui.add_space(2.0);
 }
 
-/// A labelled text field: the typed text lives in egui memory while focused and is saved
-/// (photo.setMeta `key`, on every photo shown) when the field loses focus. A mixed field is empty
-/// with a `<mixed>` hint; leaving it empty changes nothing. Shared with the Map module's side
-/// panel (fork #784).
 pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], ids: &[u64], label: &str, key: &str, lines: usize) {
     small(ui, label);
     let shared = common(photos, key);
     let shown = shared.clone().unwrap_or_default();
     let id = egui::Id::new(("info-field", key));
     let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| shown.clone());
-    // the shared text field (upstream's Info panel): Return (one line) or leaving saves, Esc gives the
-    // edit up, right-click has the edit menu
     let widget = format!("field:{key}");
     let field = if lines > 1 {
         crate::text_field::TextField::multiline(&widget, &mut text).rows(lines)
@@ -492,8 +458,6 @@ pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Phot
     let field = if shared.is_none() { field.hint(MIXED) } else { field };
     let r = field.width(f32::INFINITY).show(ui);
     crate::access::label(&r.response, label);
-    // the photos an edit saves to are the ones shown when it began (issue #281): a selection that
-    // changes while the field is still being edited (Select All from the menu bar) gains nothing
     let targets_id = id.with("targets");
     let targets: Vec<u64> = ui.data(|d| d.get_temp(targets_id)).unwrap_or_else(|| ids.to_vec());
     if r.editing {
@@ -513,7 +477,6 @@ pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Phot
     ui.add_space(6.0);
 }
 
-/// Copyright Status: Unknown / Copyrighted / Public Domain (`xmpRights:Marked`).
 fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     small(ui, "Copyright Status");
     let current = photos.first().map(|p| p.meta.copyright_status).unwrap_or_default();
@@ -547,7 +510,6 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     {
         ui.label(egui::RichText::new(format!("{} {n}", crate::i18n::tr("Copy Name:"))).size(11.5).color(t.text_label));
     }
-    // the companion JPEG beside this raw (issue #1692): named, and shown where it lives
     if let [p] = photos
         && let Some(c) = &p.companion_jpeg
     {
@@ -609,8 +571,6 @@ fn captured(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     ui.add_space(6.0);
 }
 
-/// GPS: typed as "lat, lon" (or degrees / minutes / seconds); empty clears it. Shared with the Map
-/// module's side panel (fork #784).
 pub(crate) fn gps(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], ids: &[u64]) {
     let t = Tokens::get(ui.ctx());
     let shared = common(photos, "gps");
@@ -672,7 +632,6 @@ pub(crate) fn rating(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>])
     let current = shared.as_deref().and_then(|r| r.parse::<u8>().ok()).unwrap_or(0);
     ui.horizontal(|ui| {
         if let Some(r) = crate::rating::Rating::new("info", current).show(ui) {
-            // in Compare / Survey only the active photo, as the rating keys and the bottom pill do
             let mut params = json!({"rating": r});
             crate::panels::compare::target_active(app, &mut params);
             let _ = app.run("photo.rate", params);
@@ -684,7 +643,6 @@ pub(crate) fn rating(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>])
     ui.add_space(6.0);
 }
 
-/// Colour label: one swatch per label (hover shows its name); clicking the current one clears it.
 pub(crate) fn label(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     let t = Tokens::get(ui.ctx());
     small(ui, "Label");
@@ -722,12 +680,9 @@ pub(crate) fn label(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     ui.add_space(6.0);
 }
 
-/// The Focus row: the camera's focus mode, AF area and tracking of the active photo; nothing when
-/// its file records no focus point.
 fn focus(ui: &mut egui::Ui, p: &Photo) {
     let Some(text) = focus_text(p.meta.focus.as_ref()) else { return };
     let t = Tokens::get(ui.ctx());
-    // the panel's width, so "AF-C · Expanded Flexible Spot · Face tracking" wraps instead of being cut
     let r = ui.horizontal_wrapped(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::tr("Focus"), t.font(11.5), t.text_dim);
@@ -737,18 +692,13 @@ fn focus(ui: &mut egui::Ui, p: &Photo) {
     ui.add_space(2.0);
 }
 
-/// The camera's focus mode, AF area and tracking in the interface language ("AF-C · Wide · Animal Eye
-/// Tracking"), or `None` when the photo has no focus point.
 pub(crate) fn focus_text(f: Option<&lcc_meta::FocusPoint>) -> Option<String> {
     let f = f?;
-    // (the AF area `Tracking`, not the book's letter spacing: its own context)
     let words: Vec<&str> =
         f.words().into_iter().map(|w| if w == "Tracking" { crate::i18n::tr("focus|Tracking") } else { crate::i18n::tr(w) }).collect();
     Some(if words.is_empty() { crate::i18n::tr("Focus point").to_string() } else { words.join(" · ") })
 }
 
-/// The active photo's extras: virtual copy, analysis, offline original / smart preview, All Metadata…
-/// (the preview-only notice heads the panel, see [`show`]).
 fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     let t = Tokens::get(ui.ctx());
     recipe_card(app, ui, p.id);
@@ -779,8 +729,6 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(line).color(t.text_dim));
     }
-    // offline originals / smart previews (cached answers, checked off the UI thread: unknown
-    // counts as online / no smart preview)
     if let lcc_catalog::Source::File { path } = &p.source {
         let avail = &app.session.media.availability;
         let online = !avail.is_offline(path);
@@ -810,8 +758,6 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     }
 }
 
-/// In-camera Fujifilm film settings. Loaded once per photo from `photo.fujiRecipe`
-/// (a RAF reads its embedded JPEG, not the sensor data) and cached for this panel.
 #[derive(Clone)]
 struct RecipeCache {
     id: u64,
@@ -842,7 +788,6 @@ fn load_recipe(app: &mut LccApp, id: PhotoId) -> RecipeCache {
     RecipeCache { id: id.0, text, lines }
 }
 
-/// The Fujifilm film recipe card (only for photos whose MakerNote carries one).
 fn recipe_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let key = egui::Id::new("info-fuji-recipe");
     let cached: Option<RecipeCache> = ui.data(|d| d.get_temp(key));

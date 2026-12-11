@@ -318,7 +318,6 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
         keyword_names.entry(text(k, "ZNAME").trim().to_lowercase()).or_default().push(*pk);
     }
 
-    // ---- photos: one per variant; the first variant of an image is the photo, the others its virtual copies
     let mut by_image: BTreeMap<i64, Vec<&Row>> = BTreeMap::new();
     for v in &variants {
         by_image.entry(number(v, "ZIMAGE")).or_default().push(v);
@@ -490,7 +489,6 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
         ));
     }
 
-    // ---- albums, with the projects and groups that hold them
     let kinds: HashMap<i64, String> = collections
         .iter()
         .filter_map(|c| {

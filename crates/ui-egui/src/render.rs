@@ -2007,11 +2007,10 @@ impl Renderer {
         if self.fill_jobs.is_empty() {
             self.fill_row = None;
         } else if self.fill_row.is_none() {
-            self.fill_row = Some(session.activity.start(
-                "fill",
-                "Filling spots",
-                lcc_engine::activity::Cancel::Drop("a summary row over renders, which write nothing"),
-            ));
+            // the row's cancel stops the fill being solved and leaves that spot out until it is edited
+            let flag = lcc_pipeline::spots::fill_cancel();
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.fill_row = Some(session.activity.start("fill", "Filling spots", lcc_engine::activity::Cancel::Flag(flag)));
         }
     }
 

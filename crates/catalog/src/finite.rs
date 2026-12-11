@@ -1,19 +1,10 @@
-//! Does a value hold a number the catalog can't save? JSON has no NaN or infinity: `serde_json` writes them as
-//! `null`, which a field of a number type then fails to read back, so a photo record holding one is skipped at the
-//! next open (the photo and its edits are gone) and a JSON snapshot holding one doesn't open at all. One check, used
-//! where ops enter the catalog ([`crate::Catalog::apply`]) and by every writer of the whole catalog (the v4
-//! checkpoint, the JSON snapshot), so none of them can write what the next open drops.
-//!
-//! The check walks the value as `serde` serializes it, without building any output. A non-finite number directly
-//! inside `Some` is let through: it is written as `null`, which reads back as `None` (the value is lost, the record
-//! is not), as it always has been.
+//! Rejects non-finite floats (NaN/Inf) before catalog serialization (JSON writes them as `null`,
+//! which breaks deserialization on next open). Direct `Some(NaN)` is allowed (deserializes as `None`).
 
 use serde::Serialize;
 use serde::ser;
 
-/// The struct field holding the first non-finite number in `v` (`"?"` when it isn't in a named field), or `None`
-/// when every number in it is finite or directly inside `Some`. A value whose own `Serialize` fails counts as
-/// finite here: the writer that serializes it reports that error.
+/// First non-finite field name (`"?"` if unnamed), or `None` if valid.
 pub(crate) fn non_finite_field<T: Serialize + ?Sized>(v: &T) -> Option<&'static str> {
     let mut c = Check { field: None, in_some: false };
     match v.serialize(&mut c) {
@@ -25,7 +16,6 @@ pub(crate) fn non_finite_field<T: Serialize + ?Sized>(v: &T) -> Option<&'static 
 #[derive(Debug)]
 enum Found {
     NonFinite(&'static str),
-    /// The value's own `Serialize` failed.
     Other,
 }
 
@@ -47,9 +37,7 @@ impl ser::Error for Found {
 }
 
 struct Check {
-    /// The struct field being walked.
     field: Option<&'static str>,
-    /// The value being walked is directly inside `Some`.
     in_some: bool,
 }
 
@@ -58,7 +46,6 @@ impl Check {
         let in_some = std::mem::take(&mut self.in_some);
         if finite || in_some { Ok(()) } else { Err(Found::NonFinite(self.field.unwrap_or("?"))) }
     }
-    /// Anything other than a number: whatever it holds is no longer directly inside `Some`.
     fn other(&mut self) -> Result<(), Found> {
         self.in_some = false;
         Ok(())
@@ -147,7 +134,6 @@ impl<'a> ser::Serializer for &'a mut Check {
         self.other()
     }
     fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, v: &T) -> Result<(), Found> {
-        // (a newtype is written as what it holds: `Some(Meters(NaN))` reads back as `None` too)
         v.serialize(self)
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, v: &T) -> Result<(), Found> {

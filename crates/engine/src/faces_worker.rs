@@ -407,7 +407,6 @@ impl Worker {
         self.jobs.send((embedder, prepared)).is_ok()
     }
 
-    /// Everything finished since the last call.
     pub fn finished(&self) -> Vec<Done> {
         self.done.try_iter().collect()
     }

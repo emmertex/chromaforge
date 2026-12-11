@@ -1,12 +1,8 @@
-//! The Image Quality Scanner's catalog side (issue #1313): the `QualityScan` a photo carries, the
-//! verdict from the two cutoffs, the filter (`quality`, `qualityMin`, `qualityMax`), the sort key
-//! and the filter bar's tally. The scanner itself (measuring pixels) is the engine's. Format 21
-//! added the rating a scan wrote (`rating_written`, issue #1362).
+//! Image Quality Scanner catalog integration (issue #1313, #1362).
 
 use crate::rules;
 use crate::*;
 
-/// A photo with `quality` as its scan (or none).
 fn photo(i: u64, quality: Option<QualityScan>) -> Photo {
     let mut p =
         Photo::new(PhotoId(i), Source::File { path: format!("/pics/IMG_{i:04}.jpg") }, &format!("IMG_{i:04}.jpg"), "JPEG", 100, 100, "2026-01-01");
@@ -18,8 +14,6 @@ fn scanned(score: f32, accepted: f32, rejected: f32) -> QualityScan {
     QualityScan { score, verdict: QualityVerdict::of(score, accepted, rejected), ..Default::default() }
 }
 
-/// The cutoffs are inclusive, the rejected one winning where they touch, and a score that is not
-/// a number is Pending — never a flag on a photo nobody can compare.
 #[test]
 fn a_verdict_reads_the_two_cutoffs_inclusively() {
     assert_eq!(QualityVerdict::of(70.0, 70.0, 25.0), QualityVerdict::Accepted);
@@ -107,9 +101,6 @@ fn the_tally_counts_each_verdict_and_the_scanned_photos() {
     assert!(c.any_quality_scanned());
 }
 
-/// A scan nothing could be scored for (stored as score 0 with a Pending verdict, so it is never rejected for it) has no
-/// score: the filter's bounds, the `qualityScore` rule and the Quality sort read it as they read a photo never scanned, while
-/// a measured 0 (which is Rejected, never Pending) stays a score. Its factors and its Pending verdict are still its own.
 #[test]
 fn a_scan_nothing_was_scored_for_has_no_score_to_read() {
     let unscored = QualityScan { sharpness: 80.0, noise: 70.0, exposure: 60.0, score: 0.0, verdict: QualityVerdict::Pending, ..Default::default() };
@@ -144,7 +135,6 @@ fn a_scan_nothing_was_scored_for_has_no_score_to_read() {
     assert_eq!(asc.iter().map(|id| id.0).collect::<Vec<_>>(), [1, 4, 2, 3]);
 }
 
-/// The score survives the journal and the snapshot: it is the photo's own data (catalog format 20).
 #[test]
 fn a_scan_is_written_and_read_back_on_the_photo() {
     let mut c = Catalog::new();
@@ -185,8 +175,6 @@ fn a_scan_is_written_and_read_back_on_the_photo() {
     assert_eq!(old.sharpness, 81.5);
 }
 
-/// The rule fields read the same numbers the filter and the sort do, so a smart collection and the
-/// filter bar can never disagree about where a photo stands.
 #[test]
 fn the_rule_fields_read_the_stored_scan() {
     let mut c = Catalog::new();
@@ -210,9 +198,6 @@ fn the_rule_fields_read_the_stored_scan() {
     }
 }
 
-/// `Sort::order` (which places one new or edited photo among a listed order) and the sort a query runs put photos in
-/// the same order by Quality: unscanned first ascending; scores read to a thousandth, so two within it tie and go by
-/// file name; a score outside 0..100 is the nearest end (a score that is not a number is refused when stored).
 #[test]
 fn the_quality_order_of_one_photo_agrees_with_the_sort_of_a_query() {
     let mut c = Catalog::new();

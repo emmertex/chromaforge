@@ -19,7 +19,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Format version of the profile files.
 const VERSION: u32 = 1;
 /// Largest profile file read (a 5 × 72 × 5 table is ~60 KB of JSON).
 const MAX_FILE: u64 = 4 << 20;
@@ -242,8 +241,6 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
     h.finish().0 as u64
 }
 
-// --- External `.dcp` camera profiles -------------------------------------------
-//
 // Imported profiles are kept in `<profiles>/dcp/`; the active one for a camera model is a copy at
 // `<profiles>/<model>.dcp`. The active ones are read once per process ([`install_dcps`]), like the
 // JSON profiles, and are part of [`cache_key`], so a change takes effect on the next start.

@@ -1,22 +1,4 @@
-//! TIFF / IFD reading and writing.
-//!
-//! - [`Tiff::parse`] reads classic TIFF and BigTIFF in both byte orders, following the IFD chain,
-//!   `SubIFDs`, and the Exif / GPS / Interoperability IFD pointers. All field types of TIFF 6.0,
-//!   the TIFF 6.0 supplement (`IFD`) and BigTIFF (`LONG8`, `SLONG8`, `IFD8`) are decoded.
-//! - [`parse_ifd_at`] parses a single IFD with an arbitrary offset base — the building block for
-//!   maker-note IFDs ([`makernote`]).
-//! - [`image::ImageInfo`] describes the pixel layout of an IFD (strips or tiles, planar config,
-//!   compression, predictor) and enumerates its [`image::Chunk`]s.
-//! - [`writer::TiffWriter`] writes IFD trees (with strips/tiles, `SubIFDs` and pointer IFDs) in
-//!   either byte order, classic or BigTIFF.
-//!
-//! The reader never panics on malformed input: every offset is bounds-checked, IFD loops are
-//! detected, nesting depth / IFD count are limited, at most 65,536 directory entry slots are read
-//! across the main chain and child IFDs, and decoded value bytes are capped relative to the input
-//! size (so overlapping tables cannot multiply entry-vector allocations without bound).
-//!
 //! Sources: TIFF 6.0 specification (Adobe, 1992), TIFF Technical Note / supplements, the BigTIFF
-//! design notes (AWare Systems), Adobe DNG specification 1.7 (tag numbers), CIPA DC-008 (Exif 2.32).
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -35,7 +17,6 @@ pub use writer::{IfdBuilder, ImageData, TiffWriter};
 
 use serde::{Deserialize, Serialize};
 
-/// Errors from TIFF parsing / writing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TiffError {
     #[error("not a TIFF stream (bad header)")]
@@ -52,13 +33,10 @@ pub enum TiffError {
 
 pub type Result<T> = std::result::Result<T, TiffError>;
 
-/// Byte order of a TIFF stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ByteOrder {
-    /// `II` — Intel, little-endian.
     #[default]
     Little,
-    /// `MM` — Motorola, big-endian.
     Big,
 }
 
@@ -84,7 +62,6 @@ impl ByteOrder {
             ByteOrder::Big => u64::from_be_bytes(b),
         }
     }
-    /// Read a `u16` at `off`, or `None` if out of bounds.
     #[inline]
     pub fn read_u16(self, data: &[u8], off: usize) -> Option<u16> {
         Some(self.u16(*data.get(off..off.checked_add(2)?)?.as_array::<2>()?))
@@ -117,7 +94,6 @@ impl ByteOrder {
     }
 }
 
-/// TIFF field types (TIFF 6.0 §2 + supplements + BigTIFF).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u16)]
 pub enum FieldType {
@@ -162,7 +138,6 @@ impl FieldType {
             _ => return None,
         })
     }
-    /// Size in bytes of one value.
     pub fn size(self) -> usize {
         use FieldType::*;
         match self {
@@ -174,12 +149,9 @@ impl FieldType {
     }
 }
 
-/// A decoded field value. Arrays are stored in their native type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Byte(Vec<u8>),
-    /// ASCII text decoded lossily as UTF-8, without the terminating NULs. A field holding several strings keeps
-    /// them NUL-separated ([`Value::as_strings`]).
     Ascii(String),
     Short(Vec<u16>),
     Long(Vec<u32>),
@@ -219,7 +191,6 @@ impl Value {
         }
     }
 
-    /// Number of values (for ASCII: bytes including the terminating NUL).
     pub fn count(&self) -> usize {
         match self {
             Value::Byte(v) | Value::Undefined(v) => v.len(),
@@ -238,7 +209,6 @@ impl Value {
         }
     }
 
-    /// Value `i` as `f64` (rationals divided; zero denominators give `None`). ASCII has no numbers.
     pub fn get_f64(&self, i: usize) -> Option<f64> {
         Some(match self {
             Value::Byte(v) | Value::Undefined(v) => *v.get(i)? as f64,
@@ -269,7 +239,6 @@ impl Value {
         })
     }
 
-    /// Value `i` as an unsigned integer (integer types only; negative values give `None`).
     pub fn get_u64(&self, i: usize) -> Option<u64> {
         match self {
             Value::Byte(v) | Value::Undefined(v) => v.get(i).map(|&x| x as u64),
@@ -284,7 +253,6 @@ impl Value {
         }
     }
 
-    /// Value `i` as a signed integer (integer types only).
     pub fn get_i64(&self, i: usize) -> Option<i64> {
         match self {
             Value::SByte(v) => v.get(i).map(|&x| x as i64),
@@ -295,12 +263,10 @@ impl Value {
         }
     }
 
-    /// All values as `f64` (missing/invalid entries skipped for rationals with zero denominators → 0).
     pub fn to_f64_vec(&self) -> Vec<f64> {
         (0..self.len_values()).map(|i| self.get_f64(i).unwrap_or(0.0)).collect()
     }
 
-    /// All values as `u64` (integer types only; otherwise empty).
     pub fn to_u64_vec(&self) -> Vec<u64> {
         (0..self.len_values()).map_while(|i| self.get_u64(i)).collect()
     }
@@ -312,8 +278,6 @@ impl Value {
         }
     }
 
-    /// Text for ASCII values (the first string, trimmed of trailing spaces); `Byte`/`Undefined` are decoded as
-    /// UTF-8 (lossy) up to the first NUL, which covers XMP packets and UCS-less Exif strings.
     pub fn as_str(&self) -> Option<String> {
         match self {
             Value::Ascii(s) => Some(s.split('\0').next().unwrap_or_default().trim_end().to_string()),
@@ -325,8 +289,6 @@ impl Value {
         }
     }
 
-    /// Every NUL-separated string of an ASCII value, each trimmed of trailing spaces (empty ones dropped); other
-    /// types give what [`Self::as_str`] gives.
     pub fn as_strings(&self) -> Vec<String> {
         match self {
             Value::Ascii(s) => s.split('\0').map(|p| p.trim_end().to_string()).filter(|p| !p.is_empty()).collect(),
@@ -334,7 +296,6 @@ impl Value {
         }
     }
 
-    /// Raw bytes for `Byte` / `Undefined` / `SByte`; for `Ascii` the bytes of its first string (see [`Self::as_strings`]).
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Byte(b) | Value::Undefined(b) => Some(b),
@@ -344,12 +305,10 @@ impl Value {
     }
 }
 
-/// One IFD entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub tag: u16,
     pub value: Value,
-    /// Absolute position in the parsed buffer of the value bytes (inline or out-of-line).
     pub offset: u64,
 }
 
@@ -362,20 +321,13 @@ impl Entry {
     }
 }
 
-/// An Image File Directory with its child IFDs already resolved.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ifd {
-    /// Absolute offset of the IFD in the buffer.
     pub offset: u64,
-    /// Entries sorted by tag (duplicate tags: the first occurrence wins).
     pub entries: Vec<Entry>,
-    /// IFDs referenced by `SubIFDs` (330).
     pub sub_ifds: Vec<Ifd>,
-    /// Exif private IFD (34665).
     pub exif: Option<Box<Ifd>>,
-    /// GPS IFD (34853).
     pub gps: Option<Box<Ifd>>,
-    /// Interoperability IFD (40965).
     pub interop: Option<Box<Ifd>>,
 }
 
@@ -389,7 +341,6 @@ impl Ifd {
     pub fn value(&self, tag: u16) -> Option<&Value> {
         self.get(tag).map(|e| &e.value)
     }
-    /// First value as `u32` (integer types, saturating from wider types).
     pub fn u32(&self, tag: u16) -> Option<u32> {
         self.value(tag)?.get_u64(0).map(|v| v.min(u32::MAX as u64) as u32)
     }
@@ -411,7 +362,6 @@ impl Ifd {
     pub fn u64s(&self, tag: u16) -> Option<Vec<u64>> {
         self.value(tag).map(|v| v.to_u64_vec())
     }
-    /// Text value (ASCII, or UTF-8 bytes).
     pub fn string(&self, tag: u16) -> Option<String> {
         self.value(tag)?.as_str().filter(|s| !s.is_empty())
     }
@@ -419,7 +369,6 @@ impl Ifd {
         self.value(tag)?.as_bytes()
     }
 
-    /// This IFD and all descendants (sub-IFDs, Exif, GPS, Interop), depth-first, pre-order.
     pub fn walk(&self) -> Vec<&Ifd> {
         let mut out = vec![self];
         for s in &self.sub_ifds {
@@ -431,45 +380,37 @@ impl Ifd {
         out
     }
 
-    /// Image layout of this IFD, if it describes an image.
     pub fn image(&self) -> Result<image::ImageInfo> {
         image::ImageInfo::from_ifd(self)
     }
 }
 
-/// A parsed TIFF stream (IFD chain with resolved children).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tiff {
     pub order: ByteOrder,
     pub bigtiff: bool,
-    /// The main IFD chain (IFD0, IFD1, …).
     pub ifds: Vec<Ifd>,
 }
 
 impl Tiff {
-    /// Parse a TIFF stream (the header must be at offset 0 of `data`).
     pub fn parse(data: &[u8]) -> Result<Tiff> {
         reader::parse(data, &ParseOptions::default())
     }
     pub fn parse_with(data: &[u8], opts: &ParseOptions) -> Result<Tiff> {
         reader::parse(data, opts)
     }
-    /// Header check only: returns the byte order and BigTIFF flag.
     pub fn sniff(data: &[u8]) -> Option<(ByteOrder, bool)> {
         reader::header(data).ok().map(|(o, b, _)| (o, b))
     }
-    /// Every IFD (main chain and all children), depth-first.
     pub fn all_ifds(&self) -> Vec<&Ifd> {
         self.ifds.iter().flat_map(|i| i.walk()).collect()
     }
-    /// The Exif IFD attached to IFD0 (or any IFD).
     pub fn exif(&self) -> Option<&Ifd> {
         self.all_ifds().into_iter().find_map(|i| i.exif.as_deref())
     }
     pub fn gps(&self) -> Option<&Ifd> {
         self.all_ifds().into_iter().find_map(|i| i.gps.as_deref())
     }
-    /// First entry for `tag` in IFD0, then the Exif IFD, then any IFD.
     pub fn find(&self, tag: u16) -> Option<&Entry> {
         if let Some(e) = self.ifds.first().and_then(|i| i.get(tag)) {
             return Some(e);

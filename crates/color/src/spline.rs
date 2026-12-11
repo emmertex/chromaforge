@@ -1,11 +1,8 @@
-//! Curves for tone mapping: monotone cubic Hermite splines (Fritsch–Carlson) and lookup tables.
-//!
-//! Monotone interpolation never overshoots between control points, so a point curve can't invert
-//! tones by accident (a common complaint with natural cubic splines).
+//! Monotone cubic Hermite splines (Fritsch–Carlson) and 1-D LUTs.
 
 use serde::{Deserialize, Serialize};
 
-/// A curve through control points in `0..1 × 0..1` (x strictly increasing after normalization).
+/// Control points in `0..1 × 0..1`; `xs` strictly increasing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonotoneCurve {
     xs: Vec<f64>,
@@ -14,7 +11,7 @@ pub struct MonotoneCurve {
 }
 
 impl MonotoneCurve {
-    /// Build from points; sorts by x, merges duplicates. Fewer than two points → identity.
+    /// Sorts by x, dedups; < 2 finite points → identity.
     pub fn new(points: &[(f64, f64)]) -> MonotoneCurve {
         let mut p: Vec<(f64, f64)> = points.iter().copied().filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
         p.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -32,7 +29,7 @@ impl MonotoneCurve {
         for i in 1..n - 1 {
             ms[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 };
         }
-        // Fritsch–Carlson limiter where the data is monotone within a segment.
+        // Fritsch–Carlson limiter.
         for i in 0..n - 1 {
             if d[i] == 0.0 {
                 ms[i] = 0.0;
@@ -79,7 +76,7 @@ impl MonotoneCurve {
             + (t3 - t2) * h * self.ms[i + 1]
     }
 
-    /// Sample into a LUT of `n` entries over `0..1` (at least 2).
+    /// Sample over `0..1` into `n.max(2)` entries.
     pub fn to_lut(&self, n: usize) -> Lut1 {
         let n = n.max(2);
         Lut1 { v: (0..n).map(|i| self.eval(i as f64 / (n - 1) as f64) as f32).collect() }
@@ -90,7 +87,7 @@ impl MonotoneCurve {
     }
 }
 
-/// A 1-D lookup table over `0..1` with linear interpolation; inputs outside clamp.
+/// 1-D LUT over `0..1`, linear interp, clamped outside.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lut1 {
     pub v: Vec<f32>,
@@ -109,7 +106,6 @@ impl Lut1 {
     pub fn eval(&self, x: f32) -> f32 {
         let n = self.v.len();
         if n < 2 {
-            // Only reachable by building `v` by hand; a constant table.
             return self.v.first().copied().unwrap_or(x);
         }
         let f = x.clamp(0.0, 1.0) * (n - 1) as f32;
@@ -117,7 +113,7 @@ impl Lut1 {
         let t = f - i as f32;
         self.v[i] + (self.v[i + 1] - self.v[i]) * t
     }
-    /// `self ∘ inner` (apply `inner` first).
+    /// `self ∘ inner`.
     pub fn compose(&self, inner: &Lut1) -> Lut1 {
         Lut1 { v: inner.v.iter().map(|&x| self.eval(x)).collect() }
     }

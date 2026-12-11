@@ -118,7 +118,6 @@ pub(crate) struct FolderIndex {
     /// The folder could be listed; when it couldn't, every stem counts as shared, so no
     /// `<stem>.xmp` goes (the `<file>.xmp` form isn't found either).
     listed: bool,
-    /// The files, spelled as listed.
     files: Vec<String>,
     /// Every entry's spelling, files and folders alike.
     spellings: HashSet<String>,

@@ -1923,6 +1923,7 @@
   "Show in Finder": "Finder-ში ჩვენება",
   "Show in Folders": "საქაღალდეებში ჩვენება",
   "Show less": "ნაკლების ჩვენება",
+  "Stop all": "ყველას შეჩერება",
   "Show on Map": "რუკაზე ჩვენება",
   "Show overlay (O)": "ზედდების ჩვენება (O)",
   "Show ratings, flags and edit badges": "შეფასებების, დროშებისა და ცვლილების ნიშნების ჩვენება",
@@ -2080,6 +2081,7 @@
   "Th": "ხუთ",
   "That includes the photos in the folders inside it.": "მასში შემავალ საქაღალდეებში არსებული ფოტოების ჩათვლით.",
   "That key can't be used as a shortcut": "ეს კლავიში მალსახმობად ვერ გამოიყენება",
+  "The window started a fresh graphics device and carries on.": "ფანჯარამ ახალი გრაფიკული მოწყობილობა გაუშვა და მუშაობას აგრძელებს.",
   "The Export dialog has **Add to Apple Photos**, with an optional album. The files are exported to your folder as": "ექსპორტის დიალოგს აქვს **Apple Photos-ში დამატება**, არასავალდებულო ალბომით. ფაილები ჩვეულებრივად ექსპორტირდება თქვენს საქაღალდეში",
   "The Hasselblad Lunar's raws (a Sony NEX-7 inside) now develop from their sensor data with every editing tool,": "Hasselblad Lunar-ის (შიგნით Sony NEX-7) RAW ფაილები ახლა სენსორის მონაცემებიდან მუშავდება ყველა რედაქტირების ხელსაწყოთი,",
   "The Import Photos review opens bigger and can be resized; its photo grid fills it (issue #337). Shift-click checks": "ფოტოების იმპორტის მიმოხილვა უფრო დიდი იხსნება და მისი ზომის შეცვლა შეიძლება; ფოტოების ბადე მას ავსებს (ხარვეზი #337). Shift-დაწკაპუნება",
@@ -2814,5 +2816,14 @@
   "Import to This Folder…": "ამ საქაღალდეში იმპორტი…",
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "ირჩევ საქაღალდეს და მისი ფოტოები ამ საქაღალდეში კოპირდება; განხილვაში ამის შეცვლა შეგიძლია",
   "Add to My Photos…": "ჩემს ფოტოებში დამატება…",
-  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "ამ საქაღალდის ფოტოებს გადაამოწმებ და კატალოგში იქვე დაამატებ; არცერთ ფაილს არ ეხება"
+  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "ამ საქაღალდის ფოტოებს გადაამოწმებ და კატალოგში იქვე დაამატებ; არცერთ ფაილს არ ეხება",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "დატოვეთ ცარიელი, რომ მოიხსნას მონიშნული. ტექსტი აღწერს, რა უნდა დაიხატოს მის ადგილას.",
+  "Add to the Remove Selection": "წასაშლელ მონიშვნაში დამატება",
+  "Clear the Remove Selection": "წასაშლელი მონიშვნის გასუფთავება",
+  "Undo Remove Selection Step": "წასაშლელი მონიშვნის ნაბიჯის გაუქმება",
+  "Describe what to paint, or use Remove to erase.": "აღწერეთ, რა დაიხატოს, ან წასაშლელად გამოიყენეთ „წაშლა“.",
+  "Show Spot Pins": "ლაქების ნიშნულების ჩვენება",
+  "Show Spot Pins (H)": "ლაქების ნიშნულების ჩვენება (H)",
+  "+ New": "+ ახალი",
+  "Start another Remove": "კიდევ ერთი წაშლის დაწყება"
 }

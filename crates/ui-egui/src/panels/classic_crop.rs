@@ -1,10 +1,3 @@
-//! The crop tool laid out as Lightroom Classic's Crop & Straighten drawer (fork-owned): Aspect and
-//! its lock, Angle with the straighten tool and Auto, Constrain to Image, and Reset / Close. The
-//! rotate and flip buttons (also in the Photo menu, issue #705). The rest of what upstream's Crop
-//! panel holds lives where Lightroom Classic keeps it: the guide overlays in View ▸ Tool Overlay (cycled with ⇧O), and Upright with
-//! the transform sliders in the Edit panel's Transform section ([`transform_body`]). A child module
-//! of `right`, so it uses that file's helpers; upstream's `crop` stays as it is for merges.
-
 use lcc_catalog::PhotoId;
 use serde_json::json;
 
@@ -27,7 +20,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.label(crate::i18n::tr("Aspect"));
             let cur = aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom);
             let t = Tokens::get(ui.ctx());
-            // a saved ratio's name is the user's own words: not looked up for a translation
             let saved = app.session.crop_aspects.custom.iter().any(|a| a.name == cur);
             let text = if saved { cur.as_str() } else { crate::i18n::tr(&cur) };
             let r = crate::widgets::dropdown(ui, "cropAspect", text, t.font(12.5), t.text);
@@ -42,11 +34,8 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         ui.add_space(6.0);
-        // rotate and flip, here as well as in Photo ▸ Rotate & Flip (issue #705), centred under the tool row
-        // (issue #449)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            // five 28 pt buttons, 2 pt apart
             let row_w = 5.0 * 28.0 + 4.0 * 2.0;
             ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
             let row = [
@@ -63,7 +52,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
-    // Angle: the slider (its value can be typed), then the straighten tool and Auto under it
     if let Some(spec) = lcc_develop::controls::find("crop.angle").copied() {
         let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Angle"));
         super::super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
@@ -89,7 +77,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         extend_controls(app, ui, &d);
     });
     padded(ui, |ui| {
-        // one row at the right edge, as the drawer's buttons sit in Lightroom Classic
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if text_button(ui, "cropClose", crate::i18n::tr("Close"), false).clicked() {
                 app.ui.right = RightPanel::Edit;
@@ -102,8 +89,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// Extend Past the Edge and Fill Edges (issue #861): the crop may reach past the photo, and what it shows there is
-/// filled content-aware or with a generative fill service.
 fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
     let mut e = d.crop.extend;
     let r = ui.checkbox(&mut e, crate::i18n::tr("Extend Past the Edge"));
@@ -144,9 +129,6 @@ fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Develop
     });
 }
 
-/// The Edit panel's Transform section, as Lightroom Classic's Transform panel: Upright, Constrain
-/// Crop and the transform sliders. A clip takes them too (applied to every frame); only Guided
-/// Upright stays photo-only (`tool.guidedUpright`).
 pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     crate::video_ui::video_gate(ui, false, |ui| {
@@ -159,7 +141,6 @@ pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         for spec in lcc_develop::controls::in_section(lcc_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
-            // (in the Edit panel's Transform: the tool profile in use may hide it)
             if !super::super::edit::shown_here(app, ui, spec.id) {
                 continue;
             }
@@ -170,11 +151,6 @@ pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// Upright's controls of the Edit panel's Transform (#1274): a status row that names the mode in use (no
-/// separate "Upright" heading: the panel says what it is) with the Guided Upright tool's icon and Update at
-/// its right, then the six modes. The status row keeps one height whatever the mode, so switching modes never
-/// moves the buttons under it. The icon and the Guided mode arm the tool where they are: the guides draw
-/// over the Edit panel, without opening Crop & Straighten first (`detail::guided_tool`, issue #1684).
 pub(crate) fn upright_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
     use lcc_develop::Upright;
     let modes = [

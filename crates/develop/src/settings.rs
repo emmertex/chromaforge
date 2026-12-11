@@ -328,6 +328,12 @@ pub enum Process {
     /// instead of on the output's sRGB-encoded values; strong per-channel curves then act as in Lightroom
     /// and an edit no longer depends on the export colour space (fork issue #1142).
     V10,
+    /// Noise Reduction's Contrast works: luminance NR leaves alone changes larger than noise, so detail keeps contrast
+    /// as the slider rises (gap 44; idea from upstream #1259). V1–V10 store the slider but never read it.
+    V11,
+    /// Heal (and Remove with a source) takes its tone from the stroke's edge pixels, spread smoothly across the spot,
+    /// not a blur of everything around it (nearby things bled into the patch).
+    V12,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -337,15 +343,27 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V10];
-    pub const LATEST: Process = Process::V10;
+    pub const ALL: [Process; 12] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V9,
+        Process::V10,
+        Process::V11,
+        Process::V12,
+    ];
+    pub const LATEST: Process = Process::V12;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -359,6 +377,8 @@ impl Process {
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
             Process::V10 => ProcessVersion(10),
+            Process::V11 => ProcessVersion(11),
+            Process::V12 => ProcessVersion(12),
         }
     }
 }
@@ -969,6 +989,49 @@ impl ToneCurve {
         self.green = p.green;
         self.blue = p.blue;
     }
+
+    /// The points of one channel, to change.
+    pub fn point_channel_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+}
+
+/// One of a curve's four point channels (Tone Curve and mask local Curve). Accepted spellings live only in
+/// [`PointChannel::NAMES`]; all name readers use [`PointChannel::parse`] (`develop.curve`, `curve.reset`,
+/// [`PointCurves::channel`]) so they can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointChannel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl PointChannel {
+    /// Accepted spellings, in command-listing order (`rgb`, `luma` alias master).
+    pub const NAMES: [(&'static str, PointChannel); 6] = [
+        ("master", PointChannel::Master),
+        ("rgb", PointChannel::Master),
+        ("luma", PointChannel::Master),
+        ("red", PointChannel::Red),
+        ("green", PointChannel::Green),
+        ("blue", PointChannel::Blue),
+    ];
+
+    /// Channel for `name` (exact, lower case).
+    pub fn parse(name: &str) -> Option<PointChannel> {
+        Self::NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    }
+
+    /// Spellings, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::NAMES.iter().map(|(n, _)| *n)
+    }
 }
 
 /// Point curves without a parametric part: a mask's local Curve. Points in 0..1 (in, out); a
@@ -1002,26 +1065,34 @@ impl PointCurves {
         [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| ToneCurve::point_curve_is_identity(c))
     }
 
-    /// Channel `ch`: `master` (also `rgb`), `red`, `green` or `blue`.
-    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+    /// The points of one channel.
+    pub fn points_of(&self, ch: PointChannel) -> &Vec<Point> {
         match ch {
-            "master" | "rgb" => Some(&self.master),
-            "red" => Some(&self.red),
-            "green" => Some(&self.green),
-            "blue" => Some(&self.blue),
-            _ => None,
+            PointChannel::Master => &self.master,
+            PointChannel::Red => &self.red,
+            PointChannel::Green => &self.green,
+            PointChannel::Blue => &self.blue,
         }
+    }
+
+    /// The points of one channel, to change.
+    pub fn points_of_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+
+    /// Channel `ch`, by any spelling in [`PointChannel::NAMES`] (`master`, `rgb`, `luma`, `red`, `green`, `blue`).
+    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+        PointChannel::parse(ch).map(|c| self.points_of(c))
     }
 
     /// Channel `ch` to change (see [`PointCurves::channel`]).
     pub fn channel_mut(&mut self, ch: &str) -> Option<&mut Vec<Point>> {
-        match ch {
-            "master" | "rgb" => Some(&mut self.master),
-            "red" => Some(&mut self.red),
-            "green" => Some(&mut self.green),
-            "blue" => Some(&mut self.blue),
-            _ => None,
-        }
+        PointChannel::parse(ch).map(|c| self.points_of_mut(c))
     }
 }
 
@@ -2642,6 +2713,9 @@ pub enum SpotMode {
     /// stored as a patch of the photo's own pixels ([`GenFill`]). Until it is generated (or when
     /// it was moved since, or its patch file is missing) it changes nothing: it only marks the area.
     Generate,
+    /// Cable remover: a thin line (wire, cord) rebuilt from both sides with the photo's own grain (`lcc-cable`); the
+    /// spot's dabs follow the cable. No source.
+    Cable,
 }
 
 /// A generative fill: which patches a [`SpotMode::Generate`] spot shows. The pixels are never in the
@@ -2814,6 +2888,11 @@ pub struct Spot {
     /// Added by an automatic finder (Remove Dust), not drawn by hand; `None` once the user moves or resizes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoSpot>,
+    /// The area Remove works on, chosen with Remove's own selection tools (brush, Subject, Sky, …, colour key). It is
+    /// never a mask: it is not in the mask list and mask sync, copy and paste never see it. `points` hold its fill
+    /// strokes (compiled from it), so the pipeline reads one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::remove_selection::RemoveSelection>,
 }
 
 impl Default for Spot {
@@ -2827,6 +2906,7 @@ impl Default for Spot {
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         }
     }
 }

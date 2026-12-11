@@ -1,31 +1,14 @@
-//! The publish-service boundary.
+//! Plug-in publish-service boundary ([`PublishProvider`]).
 //!
-//! Built-in publish services (the `publish` crate) and plug-in services implement the same shape.
-//! [`PublishProvider`] is that shape as seen from here; the publish crate wires a
-//! [`PluginPublisher`] into its own service trait with a thin adapter, so this crate doesn't depend
-//! on it (and stays below it in the layer stack).
+//! Hook protocol:
+//! - `publish.upload`: `{service, item: {path, photo, title, caption, keywords, remoteId?}}` -> `{remoteId, url?}` (`item.path` lent for reading)
+//! - `publish.delete`: `{service, remoteId}` -> any
+//! - `publish.comments` (`comments: true`): `{service, remoteId}` -> `{comments: [{author, text, date?}]}`
+//! - `publish.begin` (`batch: true`): `{service, counts: {new, update, remove}}` -> `{context?}` (passed to subsequent `upload`/`delete`/`end`)
+//! - `publish.end` (`batch: true`): `{service, results: [{photo, remoteId?, removed?, error?}], cancelled, truncated?}` -> `{url?}`
 //!
-//! Requests the plug-in receives:
-//! - `{"hook": "publish.upload", "service", "item": {path, photo, title, caption, keywords, remoteId?}}`
-//!   → `{remoteId, url?}`; `item.path` (the rendered file) is lent to the call for reading.
-//! - `{"hook": "publish.delete", "service", "remoteId"}` → anything.
-//! - `{"hook": "publish.comments", "service", "remoteId"}` → `{comments: [{author, text, date?}]}`,
-//!   only for a service declared with `comments: true` (host feature `publishServices`).
-//! - With `batch: true` (host feature `publishBatch`), once per run:
-//!   `{"hook": "publish.begin", "service", "counts": {new, update, remove}}` → `{context?}` before
-//!   its first photo, and `{"hook": "publish.end", "service", "results": [{photo, remoteId?,
-//!   removed?, error?}], "cancelled", "truncated"?}` → `{url?}` at its end (after a cancel too).
-//!   A `context` the begin reply gave is sent back with every `publish.upload`, `publish.delete`
-//!   and `publish.end` of the run.
-//!
-//! With a [`PublishTarget`] set ([`PluginPublisher::with_target`]), every request also carries
-//! `account: {id, name, settings}` (the user's service: one plug-in service can be set up several
-//! times, for several accounts) and `collection: {album, name, folder}` (the published collection,
-//! so a service can keep one remote album per collection).
-//!
-//! Replies are untrusted: a remote id must be 1–1024 bytes without control characters, comments
-//! are capped ([`MAX_COMMENTS`], [`MAX_COMMENT_BYTES`]), a run's context too
-//! ([`MAX_CONTEXT_BYTES`]) and its URL ([`MAX_URL_BYTES`]).
+//! With [`PublishTarget`] set, requests also include `account: {id, name, settings}` and
+//! `collection: {album, name, folder}`. Untrusted replies are bounded by `MAX_*` constants.
 
 use std::path::PathBuf;
 
@@ -36,28 +19,20 @@ use crate::context::HostApi;
 use crate::manager::Manager;
 use crate::{Error, Result};
 
-/// The most comments kept from one `publish.comments` reply.
 pub const MAX_COMMENTS: usize = 1000;
-/// Longest comment text (and author) kept, in bytes; longer ones are cut at a character boundary.
+/// Max bytes per comment text/author (truncated at char boundary).
 pub const MAX_COMMENT_BYTES: usize = 8 * 1024;
-/// Longest remote id accepted from a plug-in.
 pub const MAX_REMOTE_ID_BYTES: usize = 1024;
-/// Largest `context` (as JSON) a `publish.begin` reply may give.
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
-/// Longest `url` a `publish.end` reply may give.
 pub const MAX_URL_BYTES: usize = 2048;
-/// The most photo results one `publish.end` request lists (`truncated: true` past it).
+/// Max photo results in `publish.end` (`truncated: true` past this).
 pub const MAX_RUN_RESULTS: usize = 10_000;
-/// Longest error text per result in a `publish.end` request.
 const MAX_RESULT_ERROR_BYTES: usize = 1024;
 
-/// One rendered photo to publish.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishItem {
-    /// The rendered file.
     pub path: String,
-    /// Catalog photo id.
     pub photo: String,
     #[serde(default)]
     pub title: String,
@@ -65,12 +40,10 @@ pub struct PublishItem {
     pub caption: String,
     #[serde(default)]
     pub keywords: Vec<String>,
-    /// Set when re-publishing a photo the service already has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_id: Option<String>,
 }
 
-/// Where the service put it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishedRef {
@@ -79,46 +52,33 @@ pub struct PublishedRef {
     pub url: Option<String>,
 }
 
-/// The user's publish service and the collection a call is about.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishTarget {
-    /// The user's service: `{id, name, settings}` (`svc-1`, "My Gallery", the service's settings).
     pub account: Value,
-    /// The published collection: `{album, name, folder}`.
     pub collection: Value,
 }
 
-/// What a publish run is about to do (`publish.begin`'s `counts`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunCounts {
-    /// Photos sent for the first time.
     pub new: usize,
-    /// Photos sent again (their `remoteId` is set).
     pub update: usize,
-    /// Photos to take off the service.
     pub remove: usize,
 }
 
-/// What happened to one photo of a run (`publish.end`'s `results`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunResult {
-    /// Catalog photo id.
     pub photo: String,
-    /// Where it was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_id: Option<String>,
-    /// It was taken off the service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
-    /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// A remote comment on a published photo, as a plug-in reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteComment {
@@ -126,26 +86,22 @@ pub struct RemoteComment {
     pub author: String,
     #[serde(default)]
     pub text: String,
-    /// ISO 8601, when known.
+    /// ISO 8601.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
 }
 
-/// A publish service.
 pub trait PublishProvider {
     fn service_id(&self) -> &str;
     fn label(&self) -> &str;
     fn upload(&mut self, host: &mut dyn HostApi, item: &PublishItem) -> Result<PublishedRef>;
     fn delete(&mut self, host: &mut dyn HostApi, remote_id: &str) -> Result<()>;
-    /// Whether the service has remote comments.
     fn has_comments(&self) -> bool {
         false
     }
-    /// Remote comments on a published photo (none for services without them).
     fn comments(&mut self, _host: &mut dyn HostApi, _remote_id: &str) -> Result<Vec<RemoteComment>> {
         Ok(Vec::new())
     }
-    /// Whether the service wants to hear when a run begins and ends.
     fn has_batch(&self) -> bool {
         false
     }

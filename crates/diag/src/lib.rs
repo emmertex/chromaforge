@@ -1,43 +1,34 @@
-//! What was this process doing when it hung, was killed or panicked?
+//! Diagnostics recorder (#1363): typed spans and events, a write-ahead in-flight file, a bounded ring and per-name
+//! leaf timings, plus a text report. Off by default; writes locally only. See `docs/diagnostics.md`.
 //!
-//! A small diagnostics recorder (issue #1363): typed spans and events, a write-ahead in-flight file, a bounded ring
-//! that evicts verbose records first, aggregate timings (count / failed / total / min / max per name) for high-volume
-//! leaf spans, and a text report. Off by default; nothing is sent anywhere. See `docs/diagnostics.md`.
-//!
-//! - **Top spans** are whole steps (the probe of a batch, a commit, a stage of it). Each is listed in the in-flight
-//!   file while it runs. A process that hangs, is killed or runs out of memory leaves the file behind: it says what was
-//!   running and how far it had got ([`Span::note`]). A completed top span goes into the ring.
-//! - **Leaf spans** are routine per-item work (one photo applied, one file probed). They are not listed and not put in
-//!   the ring: their duration is added to the stats file's per-name count / failed / total / min / max.
-//! - **Events** are things that happened (the start, a panic, a configuration that was not understood), with no
-//!   duration.
-//! - **The ring** keeps the newest [`RING_CAP`] entries. When it is full, a newcomer pushes out an entry at least as
-//!   verbose as itself: the most verbose level first, within it a routine success, else the oldest. When everything in
-//!   the ring is less verbose than the newcomer, the newcomer itself is dropped. Every drop is counted.
+//! - **Top spans**: whole steps (a batch's probe, a commit, a stage). Listed in the in-flight file while running, so a
+//!   hang, kill or OOM leaves what ran and how far ([`Span::note`]). Completed ones go to the ring.
+//! - **Leaf spans**: per-item work (one photo, one probe). Never listed or ringed; only count / failed / total / min /
+//!   max per name in the stats file.
+//! - **Events**: things that happened (start, panic, rejected config); no duration.
+//! - **Ring**: newest [`RING_CAP`] entries. At capacity a newcomer evicts an entry at least as verbose as itself —
+//!   most verbose level first, routine success within it, else oldest; if none qualifies the newcomer is dropped.
+//!   Every drop is counted.
 //!
 //! # Levels
 //!
-//! Every call has a [`Level`] (`critical` < `normal` < `detail` < `trace`) and every [`Subsystem`] has a threshold. A
-//! call is recorded when its level is at or below its subsystem's threshold; a threshold of `off` records nothing.
-//! A call that is not recorded costs one atomic load: no lock, no allocation, no clock read. A `critical` span or
-//! event is on disk before the call returns (the outermost steps and panics: what you need after a kill); everything
-//! else is written by a background thread at most every 250 ms, so the working thread never waits for the disk.
-//! Panics are recorded whenever the recorder is on, whatever the thresholds.
+//! `critical` < `normal` < `detail` < `trace`; each [`Subsystem`] has a threshold and records calls at or below it
+//! (`off` records nothing). An unrecorded call costs one atomic load: no lock, allocation or clock read. `critical`
+//! spans/events hit disk before returning; the rest flush from a background thread every ≥250 ms so workers never
+//! wait on disk. Panics always record while the recorder is on.
 //!
-//! `<PREFIX>_DIAG` takes a comma-separated list: a bare level sets every subsystem, `name=level` overrides one:
-//! `normal` (also `1`, `on`, `true`, `yes`), `critical,import=trace`, `detail,probe=off`. Words are not case-sensitive;
-//! `0`, `off`, `false` and `no` mean off, and a list that records nothing leaves the recorder off. An entry that is not
-//! understood is ignored and counted in a `config_rejected` event. What each call site uses: `critical` for a step
-//! that runs once per user action and matters after a kill, `normal` for stages and per-batch steps, `detail` for work
-//! that runs after every command, `trace` for per-item work.
+//! `<PREFIX>_DIAG`: comma list of a bare level (sets all) and/or `name=level` overrides — `normal`,
+//! `critical,import=trace`, `detail,probe=off`. Case-insensitive; `1/on/true/yes` = `normal`, `0/off/false/no` = off.
+//! A list recording nothing leaves the recorder off; unknown entries are ignored and counted in `config_rejected`.
+//! Call-site levels: `critical` = once per user action, matters after a kill; `normal` = stages, per-batch steps;
+//! `detail` = after every command; `trace` = per-item.
 //!
-//! Records are typed: [`Subsystem`], [`Outcome`], [`Level`] and [`Class`] are closed enums and field keys are
-//! `&'static str`. Nothing parses a message string. A field value is a number, a flag, a length or a short text of at
-//! most [`TEXT_MAX_CHARS`] characters: callers give ids, counts and format names, **never file names, paths or tag
-//! values**. A panic is recorded with its source file's name (not its path), line and column.
+//! Records are typed ([`Subsystem`], [`Outcome`], [`Level`], [`Class`]; field keys `&'static str`); no message string
+//! is parsed. Values are numbers, flags, lengths or text ≤[`TEXT_MAX_CHARS`] chars — ids, counts, format names,
+//! **never file names, paths or tag values**. Panics record file name (not path), line, column.
 //!
-//! Its own cost on the working threads is measured ([`Overhead`]); writing diagnostics never fails the work being
-//! diagnosed: a failed write is counted ([`Snapshot::write_failures`]) and nothing else.
+//! Recording never fails the diagnosed work: a failed write is counted ([`Snapshot::write_failures`]) and nothing
+//! else. Recorder cost is measured ([`Overhead`]).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![deny(clippy::indexing_slicing)]
@@ -51,46 +42,46 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Entries the ring keeps.
+/// Ring capacity.
 pub const RING_CAP: usize = 512;
 /// Longest [`Val::Text`], in characters.
 pub const TEXT_MAX_CHARS: usize = 64;
-/// Processes that ended cleanly whose files are kept when a new process starts.
+/// Cleanly-ended processes whose files are kept.
 const KEEP_CLEAN: usize = 12;
-/// Processes that did not end cleanly (still running, hung, killed, crashed) whose files are kept: the evidence the
-/// recorder exists for, so more of them, and a run of clean starts never pushes them out.
+/// Unclean processes (running, hung, killed, crashed) whose files are kept: the evidence this exists for, so more of
+/// them, and clean starts never push them out.
 const KEEP_UNCLEAN: usize = 24;
-/// The writer thread rewrites the files at most this often.
+/// Writer thread rewrite interval.
 const FLUSH_EVERY_MS: u64 = 250;
-/// A span handle passes a [`Span::note`] at most this often (the file is written every [`FLUSH_EVERY_MS`] anyway).
+/// Minimum interval between [`Span::note`] writes per handle (files flush every [`FLUSH_EVERY_MS`] anyway).
 const NOTE_MIN_NS: u64 = 50_000_000;
-/// The report reads no file larger than this.
+/// Report refuses files larger than this.
 const MAX_FILE_BYTES: u64 = 16 << 20;
-/// The format of the three files; the report says when a file has another.
+/// On-disk format version; the report flags mismatches.
 const SCHEMA: u32 = 1;
 
-/// Where a record comes from. A closed set: adding one is a code change.
+/// Record source. Closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Subsystem {
-    /// The recorder itself: start, panics, configuration it did not understand.
+    /// The recorder: start, panics, rejected config.
     App,
-    /// Adding files to the library: the import commit of each batch.
+    /// Adding files to the library; the import commit of each batch.
     Import,
-    /// Reading files before an import, a reload or a recheck (hash, format, metadata).
+    /// Reading files before import, reload or recheck (hash, format, metadata).
     Probe,
-    /// Committing a Lightroom catalog import and its stages.
+    /// A Lightroom catalog import commit and its stages.
     Commit,
-    /// Writing the library to disk after a command (persist, flush).
+    /// Persisting the library after a command (persist, flush).
     Catalog,
 }
 
 impl Subsystem {
-    /// Every subsystem, in [`Subsystem::index`] order.
+    /// All subsystems, in [`Subsystem::index`] order.
     pub const ALL: [Subsystem; 5] = [Subsystem::App, Subsystem::Import, Subsystem::Probe, Subsystem::Commit, Subsystem::Catalog];
     pub const COUNT: usize = Self::ALL.len();
 
-    /// Position in [`Subsystem::ALL`]; the match is exhaustive, so a new variant cannot be forgotten here.
+    /// Position in [`Subsystem::ALL`]. Exhaustive match: a new variant fails to compile here.
     pub const fn index(self) -> usize {
         match self {
             Subsystem::App => 0,
@@ -111,21 +102,21 @@ impl Subsystem {
         }
     }
 
-    /// The subsystem called `name` (the [`Subsystem::as_str`] spelling, any case).
+    /// Parse a [`Subsystem::as_str`] spelling, any case.
     pub fn parse(name: &str) -> Option<Subsystem> {
         Self::ALL.iter().copied().find(|s| s.as_str().eq_ignore_ascii_case(name))
     }
 }
 
-/// How much a record matters, and so how verbose a recorder must be set to keep it: `Critical` is the least verbose.
+/// Record significance; gates recording. `Critical` is the least verbose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
-    /// Steps that run once per user action and matter after a kill, and panics: written to disk at once.
+    /// Once per user action, matters after a kill; panics. Written to disk at once.
     Critical = 1,
-    /// Stages of a step, per-batch steps.
+    /// Stages of a step; per-batch steps.
     Normal = 2,
-    /// Work that runs after every command.
+    /// Work after every command.
     Detail = 3,
     /// Per-item work (one photo, one file).
     Trace = 4,
@@ -143,13 +134,13 @@ impl Level {
         }
     }
 
-    /// The level called `name`, any case.
+    /// Parse a [`Level::as_str`] spelling, any case.
     pub fn parse(name: &str) -> Option<Level> {
         Self::ALL.iter().copied().find(|l| l.as_str().eq_ignore_ascii_case(name))
     }
 }
 
-/// A subsystem's threshold as stored: `0` = off, else a [`Level`]'s number.
+/// Stored threshold: `0` = off, else a [`Level`] number.
 fn threshold_of(level: Option<Level>) -> u8 {
     level.map_or(0, |l| l as u8)
 }
@@ -158,8 +149,8 @@ fn level_of(threshold: u8) -> Option<Level> {
     Level::ALL.iter().copied().find(|l| *l as u8 == threshold)
 }
 
-/// A threshold word, any case: `off`/`0`/`false`/`no`, a level name, or `on`/`1`/`true`/`yes` (= `normal`). The one
-/// list of on and off words: [`start_from_env`] decides "off" through it too.
+/// Threshold word, any case: `off/0/false/no`, a level name, or `on/1/true/yes` (= `normal`). The single on/off word
+/// list; [`start_from_env`] decides "off" through it too.
 fn parse_threshold(word: &str) -> Option<u8> {
     match word.to_ascii_lowercase().as_str() {
         "off" | "0" | "false" | "no" => Some(0),
@@ -168,7 +159,7 @@ fn parse_threshold(word: &str) -> Option<u8> {
     }
 }
 
-/// What was wrong with one entry of a [`Config`] string.
+/// Problem with one [`Config`] entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProblem {
     UnknownLevel,
@@ -184,14 +175,14 @@ impl ConfigProblem {
     }
 }
 
-/// An entry that was ignored.
+/// An ignored config entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigIssue {
     pub entry: String,
     pub problem: ConfigProblem,
 }
 
-/// Which levels are recorded for which subsystems.
+/// Per-subsystem recording thresholds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     default: u8,
@@ -199,19 +190,19 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// Every subsystem at `normal`.
+    /// All at `normal`.
     fn default() -> Config {
         Config::all(Some(Level::Normal))
     }
 }
 
 impl Config {
-    /// Every subsystem at `level` (`None`: off).
+    /// All at `level` (`None`: off).
     pub fn all(level: Option<Level>) -> Config {
         Config { default: threshold_of(level), per: [None; Subsystem::COUNT] }
     }
 
-    /// `normal,import=trace,probe=off`: see the module docs. Returns what could be understood and what was ignored.
+    /// Parse `normal,import=trace,probe=off` (see module docs). Returns the config and ignored entries.
     pub fn parse(text: &str) -> (Config, Vec<ConfigIssue>) {
         let mut config = Config::default();
         let mut issues = Vec::new();
@@ -242,12 +233,12 @@ impl Config {
         (config, issues)
     }
 
-    /// The most verbose level recorded for `subsystem` (`None`: nothing).
+    /// Most verbose level recorded for `subsystem` (`None`: nothing).
     pub fn level_of(&self, subsystem: Subsystem) -> Option<Level> {
         level_of(self.threshold(subsystem))
     }
 
-    /// Whether any subsystem records anything: a configuration that records nothing leaves the recorder off.
+    /// Whether any subsystem records; otherwise the recorder stays off.
     pub fn records_anything(&self) -> bool {
         Subsystem::ALL.iter().any(|s| self.threshold(*s) > 0)
     }
@@ -257,9 +248,8 @@ impl Config {
     }
 }
 
-/// How a span ended. `Abandoned`: the guard was dropped without a result, i.e. its code left by an early return (an
-/// error passed up with `?`, usually); the enclosing step's outcome says what the error was. `Panicked`: dropped while
-/// unwinding.
+/// How a span ended. `Abandoned`: guard dropped without a result (early return, usually `?`); the enclosing step's
+/// outcome carries the error. `Panicked`: dropped while unwinding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -282,7 +272,7 @@ impl Outcome {
     }
 }
 
-/// `Top`: a step, listed while it runs and kept in the ring. `Leaf`: routine per-item work, only counted and timed.
+/// `Top`: a step, listed while running and ringed. `Leaf`: per-item work, counted and timed only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
@@ -291,7 +281,7 @@ pub enum Class {
 }
 
 impl Class {
-    /// The level [`span`] uses: a step is `normal`, per-item work is `trace`.
+    /// Level [`span`] uses: `normal` for a step, `trace` for per-item work.
     pub const fn default_level(self) -> Level {
         match self {
             Class::Top => Level::Normal,
@@ -311,11 +301,11 @@ pub enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ended {
-    /// [`finish`] ran: the process was ending on purpose.
+    /// [`finish`] ran: an orderly exit.
     Clean,
 }
 
-/// A field value. Nothing arbitrary: a number, a flag, a byte length or a short text.
+/// Field value: a number, flag, byte length or short text — nothing arbitrary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum Val {
@@ -326,7 +316,7 @@ pub enum Val {
 }
 
 impl Val {
-    /// A short identifier, cut at [`TEXT_MAX_CHARS`] characters (on a character boundary).
+    /// Short identifier, cut at [`TEXT_MAX_CHARS`] chars on a char boundary.
     pub fn text(s: &str) -> Val {
         Val::Text(s.chars().take(TEXT_MAX_CHARS).collect())
     }
@@ -369,30 +359,30 @@ pub struct OpenView {
     pub fields: Vec<(String, Val)>,
 }
 
-/// Aggregate timing of one leaf-span name.
+/// Aggregate timing for one leaf name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatRow {
     pub subsystem: Subsystem,
     pub op: String,
     pub count: u64,
-    /// Of `count`, the ones that ended other than `ok`.
+    /// Of `count`, those not ending `ok`.
     pub failed: u64,
     pub total_us: u64,
     pub min_us: u64,
     pub max_us: u64,
 }
 
-/// What the recorder itself cost.
+/// Recorder self-cost.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overhead {
-    /// Recorded top spans, events and notes. Leaf spans are counted in the stats, not here, and their cost is not
-    /// measured on each call (`examples/bench.rs` measures it).
+    /// Recorded top spans, events and notes. Leaf spans count in the stats, not here, and are not timed per call
+    /// (`examples/bench.rs` measures them).
     pub calls: u64,
-    /// Time spent inside those calls on the calling threads, lock waits included, in nanoseconds.
+    /// Time inside those calls on calling threads, lock waits included, ns.
     pub recorder_ns: u64,
-    /// Time spent serialising and writing the files, in nanoseconds.
+    /// Serialising and writing the files, ns.
     pub writer_ns: u64,
-    /// Time since the recorder started, in milliseconds.
+    /// Milliseconds since the recorder started.
     pub uptime_ms: u64,
 }
 
@@ -404,7 +394,7 @@ pub struct LevelRow {
     pub level: Option<Level>,
 }
 
-/// Everything in memory, for tests and the benchmark.
+/// Everything in memory; for tests and the benchmark.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub pid: u32,
@@ -450,7 +440,7 @@ struct StatsFile {
     stats: Vec<StatRow>,
 }
 
-/// The three files a process writes. The one place their names are made and recognised.
+/// The three files a process writes. Sole place their names are made and recognised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Inflight,
@@ -469,22 +459,21 @@ impl FileKind {
         }
     }
 
-    /// `<stem>-<pid>-<started ms>.json`: the start time keeps a later process that reuses the pid from overwriting an
-    /// earlier one's files.
+    /// `<stem>-<pid>-<started ms>.json`; the start time stops a pid-reusing process overwriting earlier files.
     fn name(self, run: RunId) -> String {
         format!("{}-{}-{}.json", self.stem(), run.pid, run.started_ms)
     }
 }
 
-/// One process run: its pid and when its recorder started.
+/// One process run: pid and recorder start time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RunId {
     pid: u32,
     started_ms: u64,
 }
 
-/// A file name this recorder writes, and nothing else: exactly `<stem>-<digits>-<digits>.json`, or the same with
-/// `.tmp` (a write that never finished). Anything else in the folder is not ours.
+/// Recognise exactly `<stem>-<digits>-<digits>.json` (optionally `.tmp`, an unfinished write); anything else is
+/// foreign.
 fn parse_name(name: &str) -> Option<(FileKind, RunId)> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     FileKind::ALL.iter().copied().find_map(|kind| {
@@ -512,18 +501,18 @@ struct State {
     open: Vec<Open>,
     /// Completed spans and events, in push order.
     ring: VecDeque<Entry>,
-    /// Entries pushed out of the ring, or not let in, because it was full.
+    /// Entries pushed out of, or kept out of, a full ring.
     evicted: u64,
-    /// How many ring entries each level has (index: level number - 1), so eviction scans only levels that are there.
+    /// Ring entry count per level (index: level - 1); eviction scans only non-empty levels.
     per_level: [usize; 4],
     ended: Option<Ended>,
-    /// Bumped by every render: the files on disk never go back to an older render ([`Diag::put`]).
+    /// Bumped per render: files on disk never regress to an older render ([`Diag::put`]).
     generation: u64,
     last_flush: Option<Instant>,
 }
 
-/// Stripes per leaf name: a thread writes the stripe its number picks, so threads rarely share a cache line, and the
-/// memory per name is fixed however many threads come and go.
+/// Stripes per leaf name: a thread writes its number's stripe, so threads rarely share a cache line and memory per
+/// name is fixed regardless of thread churn.
 const STRIPES: usize = 16;
 
 /// One stripe of a leaf name's totals, on its own cache line.
@@ -554,12 +543,12 @@ impl AtomicStat {
         if failed {
             self.failed.fetch_add(1, Ordering::Relaxed);
         }
-        // last, with Release: a reader that sees the count sees the rest
+        // Last, with Release: a reader that sees the count sees the rest.
         self.count.fetch_add(1, Ordering::Release);
     }
 }
 
-/// A leaf name's totals: [`STRIPES`] stripes, summed when read.
+/// A leaf name's totals: [`STRIPES`] stripes, summed on read.
 struct LeafStats {
     stripes: [AtomicStat; STRIPES],
 }
@@ -576,7 +565,7 @@ impl LeafStats {
         }
     }
 
-    /// (count, failed, total, min, max) over every stripe; min is `u64::MAX` when nothing was recorded.
+    /// (count, failed, total, min, max) over all stripes; min is `u64::MAX` when empty.
     fn totals(&self) -> (u64, u64, u64, u64, u64) {
         self.stripes.iter().fold((0, 0, 0, u64::MAX, 0), |(n, f, t, lo, hi), s| {
             let count = s.count.load(Ordering::Acquire);
@@ -597,8 +586,8 @@ impl LeafStats {
 type StatKey = (Subsystem, &'static str);
 
 thread_local! {
-    /// Per thread, the shared cell of each leaf name it has used (keyed by recorder id too: tests run several), so
-    /// after the first call of a name a leaf span takes no lock.
+    /// Per thread, the shared cell of each leaf name used (keyed by recorder id too: tests run several), so after a
+    /// name's first call a leaf span takes no lock.
     static LOCAL: RefCell<HashMap<(u64, Subsystem, &'static str), Arc<LeafStats>>> = RefCell::new(HashMap::new());
     static THREAD: u64 = NEXT_THREAD.fetch_add(1, Ordering::Relaxed);
 }
@@ -609,7 +598,7 @@ pub fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The recorder's number for the calling thread; `0` once its thread-local storage is gone (never a panic).
+/// The recorder's number for the calling thread; `0` once its TLS is gone (never panics).
 fn thread_num() -> u64 {
     THREAD.try_with(|id| *id).unwrap_or(0)
 }
@@ -625,7 +614,7 @@ fn set_field(fields: &mut Vec<(String, Val)>, key: &str, v: Val) {
     }
 }
 
-/// Bytes of the three files, made under the state lock, written outside it.
+/// Bytes of the three files: made under the state lock, written outside it.
 struct Rendered {
     generation: u64,
     files: Vec<(FileKind, Vec<u8>)>,
@@ -642,29 +631,28 @@ pub struct Diag {
     flush_every_ms: u64,
     thresholds: [AtomicU8; Subsystem::COUNT],
     stats: Mutex<HashMap<StatKey, Arc<LeafStats>>>,
-    /// Something changed since the files were last rendered.
+    /// Changed since the last render.
     dirty: AtomicBool,
-    /// A writer thread is running (see [`Diag::tick`]); without one, a change writes the files itself, rate-limited.
+    /// A writer thread runs ([`Diag::tick`]); without one, a change writes inline, rate-limited.
     writer: AtomicBool,
     write_failures: AtomicU64,
-    /// Panics the hook could not record because another thread held the state lock.
+    /// Panics the hook could not record: another thread held the state lock.
     panics_lost: AtomicU64,
     calls: AtomicU64,
     recorder_ns: AtomicU64,
     writer_ns: AtomicU64,
     state: Mutex<State>,
-    /// Serialises file writes; holds the generation of the files on disk.
+    /// Serialises writes; holds the generation currently on disk.
     io: Mutex<u64>,
 }
 
 impl Diag {
-    /// A recorder that keeps every level, writing into `dir` (`None` keeps everything in memory, for tests) and
-    /// keeping `cap` ring entries.
+    /// Recorder keeping every level, writing into `dir` (`None`: memory only, for tests), ring capacity `cap`.
     pub fn new(dir: Option<PathBuf>, cap: usize) -> Diag {
         Diag::with_config(dir, cap, &Config::all(Some(Level::Trace)))
     }
 
-    /// `dir` must exist (see [`start`]); old processes' files in it are pruned.
+    /// `dir` must exist (see [`start`]); older processes' files there are pruned.
     pub fn with_config(dir: Option<PathBuf>, cap: usize, config: &Config) -> Diag {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let run = RunId { pid: std::process::id(), started_ms: unix_ms() };
@@ -702,12 +690,12 @@ impl Diag {
         level as u8 <= self.threshold(subsystem)
     }
 
-    /// `subsystem`'s threshold now (`0`: off).
+    /// Current threshold for `subsystem` (`0`: off).
     fn threshold(&self, subsystem: Subsystem) -> u8 {
         self.thresholds.get(subsystem.index()).map_or(0, |t| t.load(Ordering::Relaxed))
     }
 
-    /// Change a threshold while running (`subsystem` `None`: all of them). `level` `None`: off.
+    /// Change thresholds while running (`subsystem` `None`: all; `level` `None`: off).
     pub fn set_level(&self, subsystem: Option<Subsystem>, level: Option<Level>) {
         let t = threshold_of(level);
         match subsystem {
@@ -724,7 +712,7 @@ impl Diag {
         Subsystem::ALL.iter().map(|s| LevelRow { subsystem: *s, level: level_of(self.threshold(*s)) }).collect()
     }
 
-    /// Count a recorded call and the time it took.
+    /// Count a recorded call and its time.
     fn charge(&self, since: Instant) {
         self.recorder_ns.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -736,9 +724,9 @@ impl Diag {
         }
     }
 
-    /// After a change under `st`: a `Critical` record is rendered now and written before returning (the state lock is
-    /// released first, so other threads never wait for this disk write); anything else is left to the writer thread,
-    /// or, without one, written here at most every [`FLUSH_EVERY_MS`].
+    /// After a change under `st`: render and write a `Critical` record before returning (state lock released first, so
+    /// others never wait on the disk); otherwise defer to the writer thread, or without one write here at most every
+    /// [`FLUSH_EVERY_MS`].
     fn after_change(&self, mut st: MutexGuard<'_, State>, level: Level) {
         if self.dir.is_none() {
             return;
@@ -754,21 +742,20 @@ impl Diag {
         self.put(rendered);
     }
 
-    /// Begin a span at the class's default level ([`Class::default_level`]). A [`Class::Leaf`] span only times itself (its
-    /// fields are ignored).
+    /// Begin a span at [`Class::default_level`]. A [`Class::Leaf`] span times only (fields ignored).
     pub fn span(&self, subsystem: Subsystem, op: &'static str, class: Class, fields: &[(&'static str, Val)]) -> Span<'_> {
         self.span_at(class.default_level(), subsystem, op, class, fields)
     }
 
-    /// Begin a span at `level`: nothing is recorded (and nothing costs more than one load) when `subsystem`'s threshold is
-    /// below it. A `Critical` top span is on disk before this returns.
+    /// Begin a span at `level`; below threshold it records nothing and costs one load. A `Critical` top span is on
+    /// disk before this returns.
     pub fn span_at(&self, level: Level, subsystem: Subsystem, op: &'static str, class: Class, fields: &[(&'static str, Val)]) -> Span<'_> {
         if !self.wants(subsystem, level) {
             return Span::none();
         }
         let t0 = Instant::now();
         if class == Class::Leaf {
-            // routine per-item work: no sequence number, no lock, one clock read
+            // Per-item work: no seq, no lock, one clock read.
             return Span::active(self, 0, subsystem, op, level, class, t0);
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -776,12 +763,11 @@ impl Diag {
         st.open.push(Open { seq, ts_ms: unix_ms(), subsystem, level, op, thread: thread_num(), started: t0, fields: own_fields(fields) });
         self.after_change(st, level);
         self.charge(t0);
-        // The span's own clock starts after the bookkeeping above, so its duration does not include the recorder's cost.
+        // Start the span clock after bookkeeping so duration excludes recorder cost.
         Span::active(self, seq, subsystem, op, level, class, Instant::now())
     }
 
-    /// Record something that happened, if `subsystem`'s threshold admits `level`. A `Critical` event is on disk before this
-    /// returns.
+    /// Record an event if `subsystem`'s threshold admits `level`. A `Critical` event is on disk before returning.
     pub fn event_at(&self, level: Level, subsystem: Subsystem, op: &'static str, fields: &[(&'static str, Val)]) {
         if !self.wants(subsystem, level) {
             return;
@@ -848,10 +834,10 @@ impl Diag {
         self.charge(t0);
     }
 
-    /// Add one leaf duration to the name's shared cell: no lock after this thread's first call of that name.
+    /// Add one leaf duration to the name's shared cell: lock-free after this thread's first call of that name.
     fn record_leaf(&self, subsystem: Subsystem, op: &'static str, dur_us: u64, failed: bool) {
         let key = (self.id, subsystem, op);
-        // recorded through a reference: cloning the `Arc` per call would make its count one line every thread writes
+        // Via reference: cloning the `Arc` per call would make its count one line every thread writes.
         let recorded = LOCAL
             .try_with(|local| {
                 let mut local = local.try_borrow_mut().ok()?;
@@ -863,7 +849,7 @@ impl Diag {
         if recorded.is_none() {
             self.cell(subsystem, op).record(dur_us, failed);
         }
-        // after the update: a tick that sees the flag sees the new totals
+        // After the update: a tick that sees the flag sees the new totals.
         self.mark_dirty();
     }
 
@@ -872,8 +858,8 @@ impl Diag {
         Arc::clone(map.entry((subsystem, op)).or_insert_with(|| Arc::new(LeafStats::new())))
     }
 
-    /// Make room for `e` (see the module docs): an entry at least as verbose as `e` goes, the most verbose level first,
-    /// within it a routine success, else the oldest; if every entry is less verbose than `e`, `e` itself is dropped.
+    /// Make room for `e` (see module docs): evict the most verbose level ≥ `e`, routine success first within it, else
+    /// oldest; if nothing is as verbose, drop `e`.
     fn push_ring(&self, st: &mut State, e: Entry) {
         if st.ring.len() >= self.cap {
             let routine = |x: &Entry| x.kind == Kind::Span && x.outcome == Some(Outcome::Ok);
@@ -907,7 +893,7 @@ impl Diag {
         }
     }
 
-    /// What is in memory now (`tail` newest ring entries).
+    /// Current memory state (`tail` newest ring entries).
     pub fn snapshot(&self, tail: usize) -> Snapshot {
         let st = self.lock();
         let skip = st.ring.len().saturating_sub(tail);
@@ -962,7 +948,7 @@ impl Diag {
         self.put(rendered);
     }
 
-    /// Mark the process as ending on purpose and write every file: the report then says "ended cleanly".
+    /// Mark an orderly end and write every file; the report then says "ended cleanly".
     pub fn finish(&self) {
         let mut st = self.lock();
         st.ended = Some(Ended::Clean);
@@ -971,8 +957,7 @@ impl Diag {
         self.put(rendered);
     }
 
-    /// What the writer thread does every [`FLUSH_EVERY_MS`]: if anything changed, render under the lock and write
-    /// outside it.
+    /// Writer-thread tick (every `FLUSH_EVERY_MS`): if dirty, render under the lock and write outside it.
     pub fn tick(&self) {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return;
@@ -983,8 +968,7 @@ impl Diag {
         self.put(rendered);
     }
 
-    /// The three files' bytes, with a new generation number. A file that can't be serialised is counted as a failed
-    /// write.
+    /// The three files' bytes under a new generation. A file that fails to serialise counts as a failed write.
     fn render(&self, st: &mut State) -> Rendered {
         let t0 = Instant::now();
         st.generation = st.generation.saturating_add(1);
@@ -1018,8 +1002,8 @@ impl Diag {
         Rendered { generation: st.generation, files }
     }
 
-    /// Write rendered files, one writer at a time, never older than what is on disk: a render that lost the race to a
-    /// newer one is dropped, so a critical write or the final [`Diag::finish`] is never overwritten by an older tick.
+    /// Write rendered files, one writer at a time, never older than disk: a render that lost the race is dropped, so a
+    /// critical write or final [`Diag::finish`] is never overwritten by an older tick.
     fn put(&self, rendered: Rendered) {
         let Some(dir) = &self.dir else { return };
         let t0 = Instant::now();
@@ -1037,8 +1021,8 @@ impl Diag {
         self.writer_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// For the panic hook: records the panic if the state lock is free (a poisoned lock is used as it is), and otherwise
-    /// counts it as lost instead of waiting (the panicking thread may hold the lock itself).
+    /// Panic hook: record if the state lock is free (poisoned is used as-is); otherwise count it lost rather than wait
+    /// (the panicking thread may hold the lock).
     fn panic_event(&self, location: &str) {
         let mut st = match self.state.try_lock() {
             Ok(st) => st,
@@ -1055,8 +1039,8 @@ impl Diag {
     }
 }
 
-/// `name` in `dir`, written through a temp file that is created fresh (never through a link or file someone left
-/// at that name) and renamed into place. On failure the temp file is removed.
+/// Write `name` in `dir` via a fresh temp file (never through a link or file left at that name) and rename into
+/// place; remove the temp on failure.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     match std::fs::remove_file(&tmp) {
@@ -1071,19 +1055,19 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         .and_then(|mut f| f.write_all(bytes))
         .and_then(|()| std::fs::rename(&tmp, dir.join(name)));
     if result.is_err() {
-        // best effort: the next write removes it, and prune removes it with its process
+        // Best effort: the next write or prune removes it.
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
-/// The panic's source file name (not its path), line and column: `lib.rs:12:5`.
+/// Panic source file name (not path), line, column: `lib.rs:12:5`.
 fn panic_location(file: &str, line: u32, column: u32) -> String {
     let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
     format!("{name}:{line}:{column}")
 }
 
-/// Read a file the recorder wrote, refusing one larger than [`MAX_FILE_BYTES`].
+/// Read a recorder file, refusing one over [`MAX_FILE_BYTES`].
 fn read_capped(path: &Path) -> Result<Vec<u8>, &'static str> {
     let len = std::fs::metadata(path).map_err(|_| "unreadable")?.len();
     if len > MAX_FILE_BYTES {
@@ -1092,9 +1076,8 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, &'static str> {
     std::fs::read(path).map_err(|_| "unreadable")
 }
 
-/// Keep the newest [`KEEP_CLEAN`] processes that ended cleanly and the newest [`KEEP_UNCLEAN`] that did not (a hung
-/// process never ended, so it stays however many clean runs follow), never `own`'s; only files [`parse_name`]
-/// recognises are ever removed.
+/// Keep the newest [`KEEP_CLEAN`] clean and [`KEEP_UNCLEAN`] unclean processes (a hung process never ended, so it
+/// stays however many clean runs follow); never `own`'s. Only files [`parse_name`] recognises are removed.
 fn prune(dir: &Path, own: RunId) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let mut runs: HashMap<RunId, Vec<PathBuf>> = HashMap::new();
@@ -1117,14 +1100,14 @@ fn prune(dir: &Path, own: RunId) {
         list.sort_by_key(|r| std::cmp::Reverse((r.started_ms, r.pid)));
         for run in list.iter().skip(keep) {
             for f in runs.get(run).into_iter().flatten() {
-                // best effort: a file that can't be removed now is tried again by the next process
+                // Best effort: the next process retries.
                 let _ = std::fs::remove_file(f);
             }
         }
     }
 }
 
-/// A span in progress. Finish it with [`Span::finish`] / [`Span::done`]; dropped without either it ends `Abandoned`
+/// A span in progress. Finish with [`Span::finish`] / [`Span::done`]; dropped otherwise it ends `Abandoned`
 /// (`Panicked` while unwinding).
 #[must_use = "a span records its outcome when finished or dropped; binding it to _ ends it at once"]
 pub struct Span<'a> {
@@ -1134,15 +1117,15 @@ pub struct Span<'a> {
     op: &'static str,
     level: Level,
     class: Class,
-    /// `None` for a span that records nothing (no clock read: `Instant::now` panics on the web build).
+    /// `None` for a span recording nothing (no clock read: `Instant::now` panics on web).
     started: Option<Instant>,
     extra: Vec<(&'static str, Val)>,
-    /// Earliest time (since the recorder started) a [`Span::note`] from this handle is passed on.
+    /// Earliest time (since recorder start) a [`Span::note`] from this handle passes on.
     note_next_ns: AtomicU64,
 }
 
 impl<'a> Span<'a> {
-    /// A span that records nothing: what the code gets when diagnostics are off or the level is below the threshold.
+    /// A span recording nothing: what code gets when diagnostics are off or below threshold.
     pub fn none() -> Span<'a> {
         Span {
             diag: None,
@@ -1161,15 +1144,15 @@ impl<'a> Span<'a> {
         Span { diag: Some(diag), seq, subsystem, op, level, class, started: Some(started), extra: Vec::new(), note_next_ns: AtomicU64::new(0) }
     }
 
-    /// Whether this span is being recorded.
+    /// Whether this span is recorded.
     pub fn recording(&self) -> bool {
         self.diag.is_some()
     }
 }
 
 impl Span<'_> {
-    /// Set a field of this span, kept in the ring entry when it ends (a final count, say: [`Span::note`] passes values
-    /// on at most every 50 ms, so the last one noted may not be the last one).
+    /// Set a field kept in the ring entry at end (e.g. a final count; [`Span::note`] rate-limits to 50 ms, so the last
+    /// noted value may not be the last).
     pub fn set(&mut self, key: &'static str, v: Val) {
         if self.diag.is_some() {
             match self.extra.iter_mut().find(|(k, _)| *k == key) {
@@ -1179,8 +1162,8 @@ impl Span<'_> {
         }
     }
 
-    /// Set a field of this open top span from any thread (how far it has got), shown in the in-flight file. Passed on
-    /// at most every 50 ms per span handle (the file is rewritten every 250 ms anyway), so calling it per item is cheap.
+    /// Set a field on this open top span from any thread (progress), shown in the in-flight file. Rate-limited to
+    /// 50 ms per handle (files flush every 250 ms anyway), so per-item calls are cheap.
     pub fn note(&self, key: &'static str, v: Val) {
         if let (Some(d), Class::Top) = (self.diag, self.class) {
             let now = d.started.elapsed().as_nanos() as u64;
@@ -1196,7 +1179,7 @@ impl Span<'_> {
         self.end(outcome);
     }
 
-    /// `Ok` or `Failed` from a `Result`, without touching it.
+    /// `Ok` or `Failed` from a `Result`, without consuming it.
     pub fn done<T, E>(self, result: &Result<T, E>) {
         self.finish(if result.is_ok() { Outcome::Ok } else { Outcome::Failed });
     }
@@ -1219,8 +1202,8 @@ impl Drop for Span<'_> {
     }
 }
 
-/// Times one item of routine work as a leaf span that ends `ok` when dropped (`panicked` while unwinding): for a loop
-/// body with `continue`s, where an item has no failure of its own to report.
+/// Times one routine item as a leaf span ending `ok` on drop (`panicked` while unwinding): for a loop body with
+/// `continue`s, where an item has no failure of its own.
 #[must_use = "the timer measures until it is dropped; binding it to _ ends it at once"]
 pub struct ItemTimer<'a>(Span<'a>);
 
@@ -1231,13 +1214,13 @@ impl Drop for ItemTimer<'_> {
     }
 }
 
-/// An [`ItemTimer`] at `trace` (nothing but one load when that level is not recorded).
+/// An [`ItemTimer`] at `trace` (one load when not recorded).
 pub fn item_timer(subsystem: Subsystem, op: &'static str) -> ItemTimer<'static> {
     ItemTimer(span(subsystem, op, Class::Leaf, &[]))
 }
 
-/// Run `f` inside a top span that ends with `f`'s outcome: `Ok`, or what `on_error` says an error is (`Failed`, or
-/// `Cancelled` for a cancel). Every return path of `f`, `?` included, ends the span with its real outcome.
+/// Run `f` in a top span ending with `f`'s outcome: `Ok`, or `on_error(e)` (`Failed`, `Cancelled`). Every return path,
+/// `?` included, ends the span with its real outcome.
 pub fn traced<T, E>(
     level: Level,
     subsystem: Subsystem,
@@ -1261,25 +1244,25 @@ fn end_traced<'a, T, E>(span: Span<'a>, on_error: impl FnOnce(&E) -> Outcome, f:
 
 static GLOBAL: OnceLock<Diag> = OnceLock::new();
 
-/// What [`start`] / [`start_from_env`] did, for the host to log.
+/// What [`start`] / [`start_from_env`] did; the host logs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartStatus {
-    /// `<PREFIX>_DIAG` unset, empty, or a configuration that records nothing.
+    /// `<PREFIX>_DIAG` unset, empty, or recording nothing.
     Off,
     /// Recording into this folder.
     Started(PathBuf),
-    /// Asked for, but there is no folder to write to (`<PREFIX>_DIAG_DIR` empty, or no settings folder in this run).
+    /// No folder to write to (`<PREFIX>_DIAG_DIR` empty, or this run keeps no settings).
     NoFolder,
-    /// Asked for, but the folder can't be created.
+    /// The folder can't be created.
     FolderUnavailable(PathBuf, std::io::ErrorKind),
-    /// A recorder is already running in this process.
+    /// A recorder already runs in this process.
     AlreadyRunning,
-    /// Not on this platform (the web build: no clock, threads or files).
+    /// Not on this platform (web: no clock, threads or files).
     Unsupported,
 }
 
-/// Start the process-wide recorder in `dir` (created if needed) with `config`: install the panic hook (after the
-/// existing one), start the writer thread and record a `start` event.
+/// Start the process-wide recorder in `dir` (created if needed) with `config`: install the panic hook after the
+/// existing one, start the writer thread, record a `start` event.
 pub fn start(dir: PathBuf, config: &Config) -> StartStatus {
     if cfg!(target_arch = "wasm32") {
         return StartStatus::Unsupported;
@@ -1311,9 +1294,9 @@ fn writer_loop() {
     }
 }
 
-/// What `<PREFIX>_DIAG` and `<PREFIX>_DIAG_DIR` ask for: the configuration, what it did not understand and the folder;
-/// or why nothing starts. `diag` is the `<PREFIX>_DIAG` value, `dir_override` the `<PREFIX>_DIAG_DIR` value (empty: no
-/// folder), `default_dir` the host's folder for this run (`None` when the run keeps no settings).
+/// Resolve `<PREFIX>_DIAG` and `<PREFIX>_DIAG_DIR`: config, ignored entries, folder; or why nothing starts. `diag` is
+/// the `<PREFIX>_DIAG` value, `dir_override` the `<PREFIX>_DIAG_DIR` value (empty: no folder), `default_dir` the
+/// host's folder for this run (`None` when the run keeps no settings).
 fn plan_start(
     diag: Option<&str>,
     dir_override: Option<&std::ffi::OsStr>,
@@ -1333,9 +1316,9 @@ fn plan_start(
     Ok((config, issues, dir))
 }
 
-/// [`start`] as `<PREFIX>_DIAG` asks (a [`Config`] string), in `<PREFIX>_DIAG_DIR` or else `default_dir`: the host's
-/// settings folder's `diag/`, or `None` for a run that keeps no settings (`--memory`, `<PREFIX>_NO_PREFS`). Entries
-/// that are not understood are counted in a `config_rejected` event. The host logs the returned status.
+/// [`start`] per `<PREFIX>_DIAG` (a [`Config`] string) into `<PREFIX>_DIAG_DIR` or else `default_dir` (the settings
+/// folder's `diag/`; `None` for a run keeping no settings: `--memory`, `<PREFIX>_NO_PREFS`). Ignored entries are
+/// counted in a `config_rejected` event. The host logs the returned status.
 pub fn start_from_env(default_dir: Option<PathBuf>) -> StartStatus {
     let diag = lcc_brand::env("DIAG");
     let dir_override = lcc_brand::env_os("DIAG_DIR");
@@ -1357,7 +1340,7 @@ pub fn start_from_env(default_dir: Option<PathBuf>) -> StartStatus {
     status
 }
 
-/// Whether a call at `level` in `subsystem` would be recorded now: false when diagnostics are off.
+/// Whether a call at `level` in `subsystem` would record now; false when off.
 pub fn wants(subsystem: Subsystem, level: Level) -> bool {
     GLOBAL.get().is_some_and(|d| d.wants(subsystem, level))
 }
@@ -1383,15 +1366,15 @@ pub fn snapshot(tail: usize) -> Option<Snapshot> {
     GLOBAL.get().map(|d| d.snapshot(tail))
 }
 
-/// Write every file now (no-op when diagnostics are off).
+/// Write every file now (no-op when off).
 pub fn flush() {
     if let Some(d) = GLOBAL.get() {
         d.flush();
     }
 }
 
-/// The process is ending on purpose: mark it and write every file (no-op when diagnostics are off). Call it on every
-/// orderly way out, including one that ends with `std::process::exit`.
+/// Orderly end: mark it and write every file (no-op when off). Call on every orderly exit, including
+/// `std::process::exit`.
 pub fn finish() {
     if let Some(d) = GLOBAL.get() {
         d.finish();
@@ -1403,7 +1386,7 @@ fn install_panic_hook() {
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            // the existing hooks first (stderr, panic log, log file), as they chain theirs
+            // Existing hooks first (stderr, panic log, log file).
             previous(info);
             if let Some(d) = GLOBAL.get() {
                 let at = info.location().map_or_else(|| "unknown".to_string(), |l| panic_location(l.file(), l.line(), l.column()));
@@ -1413,14 +1396,14 @@ fn install_panic_hook() {
     });
 }
 
-/// Whether process `pid` is running (`ps -p`; `None` where that can't be asked or `ps` fails).
+/// Whether process `pid` runs (`ps -p`; `None` if unaskable or `ps` fails).
 pub fn is_running(pid: u32) -> Option<bool> {
     if !cfg!(unix) {
         return None;
     }
     let out = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "pid="]).output().ok()?;
     let listed = String::from_utf8_lossy(&out.stdout).trim() == pid.to_string();
-    // `ps -p` exits 1 when the pid is not listed; anything else with nothing listed is `ps` failing
+    // `ps -p` exits 1 when the pid is absent; any other exit with nothing listed means `ps` failed.
     match (listed, out.status.code()) {
         (true, _) => Some(true),
         (false, Some(0 | 1)) => Some(false),
@@ -1428,8 +1411,7 @@ pub fn is_running(pid: u32) -> Option<bool> {
     }
 }
 
-/// `text` with control characters shown as `?`, so a damaged or foreign file can't split report lines or drive the
-/// terminal.
+/// `text` with control chars as `?`, so a damaged or foreign file can't break report lines or drive the terminal.
 fn printable(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
@@ -1448,7 +1430,7 @@ fn show_us(us: u64) -> String {
     }
 }
 
-/// `all others critical, import trace, probe off`: the thresholds in effect, with the commonest folded to "all others".
+/// `all others critical, import trace, probe off`: effective thresholds with the commonest folded to "all others".
 fn show_levels(levels: &[LevelRow]) -> String {
     let word = |l: Option<Level>| l.map_or("off", Level::as_str);
     let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -1464,7 +1446,7 @@ fn show_levels(levels: &[LevelRow]) -> String {
     parts.join(", ")
 }
 
-/// Parse one of the recorder's files, saying why not when it can't.
+/// Parse a recorder file, or say why not.
 fn read_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = read_capped(path)?;
     match serde_json::from_slice::<T>(&bytes) {
@@ -1479,13 +1461,12 @@ fn read_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     }
 }
 
-/// Ring entries the report prints per process, and stat rows.
+/// Ring and stat rows the report prints per process.
 const REPORT_ENTRIES: usize = 15;
 const REPORT_STATS: usize = 10;
 
-/// A text report of every process that left files in `dir`, newest first: running, ended cleanly or not, what was
-/// open, what ran last, where the time went, and what the recorder itself cost. Files it can't read are named, not
-/// skipped.
+/// Text report for every process with files in `dir`, newest first: running/ended state, what was open, what ran
+/// last, where time went, recorder cost. Unreadable files are named, not skipped.
 pub fn report(dir: &Path) -> String {
     let read = match std::fs::read_dir(dir) {
         Ok(r) => r,

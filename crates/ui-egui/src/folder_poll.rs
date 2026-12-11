@@ -1,10 +1,4 @@
-//! Folder polling in the app (issue #123; see `lcc_engine::folder_watch`): with polling on
-//! (Settings ▸ Library; off by default), the library's folders are listed on a worker thread when
-//! the library opens, when the app comes to the front and every few minutes. Only folders whose
-//! listing changed are scanned (Synchronize Folder's scan, also on a worker thread). Their new
 //! files are then counted for the folder's "N new" badge with a notice (new files: ask, the
-//! default) or added in the background (add) as Synchronize Folder adds them. The whole poll is
-//! one row in the activity stack; its ✕ stops it.
 
 use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
@@ -20,25 +14,22 @@ use web_time::{Duration, Instant};
 
 use crate::LccApp;
 
-/// What the worker hands back.
 enum Msg {
-    /// The folders' listings.
     Polled(Polled),
-    /// A changed folder's scan.
+
     Scanned(FolderChanges),
 }
 
-/// A poll at work.
 pub struct PollTask {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
-    /// The library it was started for.
+
     library: Arc<()>,
-    /// Folders still being scanned.
+
     scanning: usize,
     /// New files counted by this poll (for the notice).
     found: Vec<(String, usize)>,
-    /// The poll's changed folders and narrowed parents ([`folder_watch::keep_new_in_scope`]).
+
     scope: (Vec<String>, std::collections::BTreeMap<String, Vec<String>>),
     guard: TaskGuard,
 }
@@ -49,40 +40,34 @@ impl Drop for PollTask {
     }
 }
 
-/// The app's polling state.
 #[derive(Default)]
 pub struct FolderPoll {
     pub task: Option<PollTask>,
-    /// When the last poll started, and for which library.
+
     last: Option<(Instant, Arc<()>)>,
-    /// Scans whose new files wait to be added (new files: add) while another synchronize or
-    /// an import runs.
+
     to_add: Vec<FolderChanges>,
-    /// The folders the last poll listed (what the OS watch should cover).
+
     dirs: Vec<String>,
-    /// OS change notifications on those folders (gap 37), while polling is on.
+
     #[cfg(not(target_arch = "wasm32"))]
     pub os: Option<OsState>,
 }
 
-/// OS change notifications for one library's folders (`lcc_engine::folder_notify`): a change
-/// starts a poll a moment later; the interval poll stays as the fallback.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OsState {
     library: Arc<()>,
     dirs: Vec<String>,
-    /// Being set up on a worker (adding watches on a share can take a while).
+
     setup: Option<(Receiver<Result<folder_notify::OsWatch, String>>, TaskGuard)>,
     pub watch: Option<folder_notify::OsWatch>,
-    /// When the last notification arrived that no poll has followed yet.
+
     pending: Option<Instant>,
 }
 
-/// How long after a notification the poll starts (a copy usually brings many files at once).
 #[cfg(not(target_arch = "wasm32"))]
 const SETTLE_AFTER_CHANGE: Duration = Duration::from_secs(2);
 
-/// Start a poll now unless one is running (polling on or not: the person or an agent asked).
 pub fn start(app: &mut LccApp) {
     if app.folder_poll.task.is_some() {
         return;
@@ -107,8 +92,6 @@ pub fn start(app: &mut LccApp) {
     app.folder_poll.task = Some(PollTask { rx, cancel, library, scanning: 0, found: Vec::new(), scope: Default::default(), guard });
 }
 
-/// Called every frame: start a poll when it is due (`came_forward`: the app was just brought to
-/// the front), take in what a running one found, and add waiting new files.
 pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     collect(app, ctx);
     add_waiting(app, ctx);
@@ -122,7 +105,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     }
     let library = folder_watch::library_token(&app.session);
     let due = match &app.folder_poll.last {
-        // a library just opened
         None => true,
         Some((_, l)) if !Arc::ptr_eq(l, &library) => true,
         Some((at, _)) => changed || came_forward || at.elapsed() >= Duration::from_secs(u64::from(prefs.interval_minutes) * 60),
@@ -130,7 +112,6 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     if due {
         start(app);
     } else {
-        // (wake up for the next poll)
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 }
@@ -164,7 +145,6 @@ fn collect(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Keep the listings, then scan the folders that changed, one after the other on a worker.
 fn scan_changed(app: &mut LccApp, polled: Polled) {
     let changed = polled.changed.clone();
     let narrow = polled.narrow.clone();
@@ -194,7 +174,7 @@ fn scan_changed(app: &mut LccApp, polled: Polled) {
                 return;
             }
             let mut progress = SyncProgress::default();
-            // (✕ on the poll's row stops the scan midway)
+
             progress.files.cancel = cancel.clone();
             let changes = scan_with(input, &progress);
             if tx.send(Msg::Scanned(changes)).is_err() {
@@ -233,15 +213,13 @@ fn took_scan(app: &mut LccApp, mut changes: FolderChanges) {
     }
 }
 
-/// Add the waiting folders' new files, one folder at a time, when nothing else synchronizes or
-/// imports (and no Synchronize Folder dialog holds a scan).
 fn add_waiting(app: &mut LccApp, ctx: &egui::Context) {
     if app.folder_poll.to_add.is_empty() || app.sync_run.is_some() || app.import.is_some() || app.sync.is_some() || app.sync_owns_changes {
         return;
     }
     let changes = app.folder_poll.to_add.remove(0);
     let path = changes.path.clone();
-    // (only while the scan is current: the folder's photos unchanged since)
+
     app.session.folder_changes = Some(changes);
     let Some(changes) = app.session.take_folder_changes(&path) else {
         log::info!("folder poll: {path} changed since it was scanned; the next poll looks again");
@@ -253,10 +231,6 @@ fn add_waiting(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Follow one of the app's links (`lcc_engine::link`). `sync` opens Synchronize Folder for its
-/// folder, which scans in the background and shows what it would do: a link can come from
-/// anywhere, so nothing changes in the library without the person's say (the CLI's `open-url`
-/// runs `folder.synchronize` directly).
 pub fn follow_link(app: &mut LccApp, ctx: &egui::Context, url: &str) {
     let r = lcc_engine::link::parse(url).and_then(|l| match l.command {
         "folder.synchronize" => {
@@ -270,8 +244,6 @@ pub fn follow_link(app: &mut LccApp, ctx: &egui::Context, url: &str) {
     }
 }
 
-/// Keep the OS watch on the folders the last poll listed (set up on a worker, under a row in the
-/// activity stack); `true` when a notification asks for a poll now.
 #[cfg(not(target_arch = "wasm32"))]
 fn os_tick(app: &mut LccApp, ctx: &egui::Context, on: bool) -> bool {
     if !on {
@@ -319,7 +291,6 @@ fn os_tick(app: &mut LccApp, ctx: &egui::Context, on: bool) -> bool {
     match os.pending {
         Some(at) if at.elapsed() >= SETTLE_AFTER_CHANGE => {
             if app.folder_poll.task.is_some() {
-                // (the poll at work may have missed it: poll again after it)
                 return false;
             }
             os.pending = None;
@@ -330,28 +301,23 @@ fn os_tick(app: &mut LccApp, ctx: &egui::Context, on: bool) -> bool {
             false
         }
         None => {
-            // (wake up for notifications)
             ctx.request_repaint_after(Duration::from_secs(1));
             false
         }
     }
 }
 
-/// Follow what later launches handed this copy (`lcc_engine::instance`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn take_handoffs(app: &mut LccApp, ctx: &egui::Context) {
     let Some(server) = &app.handoff else { return };
     let got: Vec<Vec<String>> = server.rx.try_iter().take(16).collect();
-    // (the listener thread wakes nobody: look again soon)
+
     ctx.request_repaint_after(Duration::from_millis(500));
     for args in got {
         handoff(app, ctx, args);
     }
 }
 
-/// One later launch's arguments: the window comes to the front; links are followed as a launch
-/// link is, files and folders are imported as a launch's are. (Native only: the web app has no
-/// later launches, and its library UI keeps no pending imports.)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn handoff(app: &mut LccApp, ctx: &egui::Context, args: Vec<String>) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -365,7 +331,6 @@ pub fn handoff(app: &mut LccApp, ctx: &egui::Context, args: Vec<String>) {
     }
 }
 
-/// Say what a poll found (new files: ask).
 fn notice(app: &mut LccApp, ctx: &egui::Context, found: &[(String, usize)]) {
     if found.is_empty() || app.session.folder_watch.new_files != NewFilePolicy::Ask {
         return;

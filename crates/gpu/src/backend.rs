@@ -1,40 +1,7 @@
-//! Which wgpu backends the app lets wgpu use — for its compute device and for the desktop
-//! window (eframe) — and the crash sentinel around device creation (issue #136).
-//!
-//! wgpu loads the system driver of *every* backend in the instance's set while it enumerates
-//! adapters, even when it then picks another one: with Vulkan in the set, a broken Vulkan driver
-//! can crash the process (an access violation inside the driver DLL, which nothing can catch)
-//! although DX12 would have been used. So each backend is tried on its own, in order: on Windows
-//! Vulkan first and DX12 as the fallback (issue #934: DX12 compiles every kernel with FXC, which on
-//! a cold shader cache took 31 s on an RTX 2060; Vulkan builds them in a fraction of that). The
-//! window probes Vulkan under its crash marker (`window_renderer_order`): a start that dies in it
-//! tries Vulkan last next time, and the compute devices follow the window's backend. macOS uses
-//! Metal, Linux Vulkan (plus GL for the window when the build has it).
-//!
-//! Windows on ARM (issue #1029) prefers DX12 for both: the Qualcomm Adreno Vulkan driver loses
-//! its device under load (library scrolling on an Adreno X1-45) where DX12 holds. Those machines
-//! have no other GPU, so the platform key [`WINDOWS_ARM`] puts DX12 first and keeps Vulkan as the
-//! fallback.
-//!
-//! Overrides, read once per process:
-//! - `{ENV_PREFIX}_GPU_BACKEND` = `dx12` | `vulkan` | `metal` | `gl` (comma lists allowed), `auto`
-//!   (the platform default), or `off` (no GPU compute; the window still needs one backend and
-//!   keeps the platform default);
-//! - else `WGPU_BACKEND` (wgpu's own variable, same names) for both the window and compute;
-//! - `{ENV_PREFIX}_GPU_ADAPTER` = (part of) a graphics card's name, any case (`4070`): the card for
-//!   the compute devices — the render device, the denoise network's, the face detector's
-//!   ([`pick_adapter`]).
-//! - `{ENV_PREFIX}_GPU_SOFTWARE=1`: CI and tests only — render on the software adapter (lavapipe /
-//!   llvmpipe on Vulkan, WARP on DX12) instead of a hardware card, which the app otherwise never
-//!   does (the CPU pipeline is faster). The nightly software-adapter equivalence job uses it
-//!   (`docs/ci.md`); [`software_forced`].
-//! - else, for compute only, the saved preference ([`set_compute_preference`]: Settings ▸
-//!   Performance ▸ Graphics interface). On Windows, DX12 builds the compute shaders with FXC, which
-//!   can take many seconds at every start on some machines; Vulkan builds them much faster. The
-//!   window keeps the platform default, so a broken Vulkan driver can't stop it from opening.
-//!
-//! Backends this build doesn't contain (e.g. `gl`: the GL backend isn't compiled in) are ignored
-//! with a warning and the platform default is used.
+//! wgpu backend selection, probing order, and device-creation crash sentinel (#136).
+//! Backends are probed one at a time (broken Vulkan drivers can crash during enumeration).
+//! Windows: Vulkan first, DX12 fallback (#934: FXC cold-cache ~31s vs Vulkan); Windows ARM: DX12 first (#1029: Adreno Vulkan loss).
+//! Overrides: `{ENV_PREFIX}_GPU_BACKEND`, `WGPU_BACKEND`, `{ENV_PREFIX}_GPU_ADAPTER`, `{ENV_PREFIX}_GPU_SOFTWARE=1`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;

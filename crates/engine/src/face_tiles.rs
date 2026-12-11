@@ -48,7 +48,6 @@ pub struct PreviewCut {
     pub rect: Rect,
     /// The photo's width / height, upright.
     pub aspect: f64,
-    /// The tile's edge, pixels.
     pub edge: usize,
 }
 

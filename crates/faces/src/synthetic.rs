@@ -1,5 +1,4 @@
-//! A minimal, valid ONNX model made in memory: for tests, and later for the install self-check. It is not a
-//! working network (it has no layers), only a graph with the right inputs, outputs and a weight blob.
+//! Minimal in-memory ONNX protobuf builder for tests and install self-checks (no layers, just I/O + weight blob).
 
 pub(crate) fn varint(mut v: u64, out: &mut Vec<u8>) {
     loop {

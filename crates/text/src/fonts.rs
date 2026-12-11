@@ -1,8 +1,3 @@
-//! Font database: bundled fonts (always available, also on the web), the craft-fonts faces
-//! installed with [`crate::craft_fonts::install`], optional system fonts found by scanning the
-//! platform font directories (no fontconfig), user-registered font data, and PostScript-name
-//! lookup.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,37 +7,24 @@ use parley::fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, Fo
 use skrifa::raw::{FileRef, TableProvider, types::Tag};
 use skrifa::{MetadataProvider, string::StringId};
 
-/// Family used when a style names no family or an unknown one.
 pub const DEFAULT_FAMILY: &str = "Inter";
 
-// The app's bundled Inter (assets/fonts, OFL).
 pub static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 pub static INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
 pub static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
 
-/// Fonts shipped with the app (OFL; licences in `assets/fonts`).
 pub static BUNDLED: &[(&str, &[u8])] =
     &[("Inter-Regular.ttf", INTER_REGULAR), ("Inter-Medium.ttf", INTER_MEDIUM), ("Inter-SemiBold.ttf", INTER_SEMIBOLD)];
 
-/// Families tried (if installed) after the requested one, for missing glyphs. The Thai and CJK
-/// families ([`THAI_FAMILIES`], [`crate::cjk::families`]) go between these two lists, in the UI locale's script order.
 const FALLBACK_CANDIDATES: &[&str] = &["Noto Sans", "Segoe UI", "DejaVu Sans", "Geeza Pro", "Arial Hebrew", "Noto Sans Arabic", "Noto Sans Hebrew"];
-/// Thai-capable families: Windows (Leelawadee UI since Windows 8; Tahoma and Leelawadee on
-/// older systems), macOS (Thonburi, Sukhumvit Set) and Linux (Noto). Text in a font without Thai
-/// glyphs falls back to these, as with Photoshop's missing glyph protection (#1909).
 pub const THAI_FAMILIES: &[&str] =
     &["Leelawadee UI", "Leelawadee", "Tahoma", "Thonburi", "Sukhumvit Set", "Noto Sans Thai", "Noto Sans Thai Looped", "Noto Sans Thai UI"];
-/// Broad-coverage and emoji fonts, tried after the CJK script fonts so shared Han characters get
-/// the locale's forms instead of Arial Unicode's.
 const FALLBACK_LAST: &[&str] = &["Arial Unicode MS", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
 
-/// Every fallback family candidate, CJK ordered for `order` (see [`crate::cjk::script_order`]).
 pub fn fallback_candidates(order: &[crate::cjk::CjkScript; 4]) -> Vec<String> {
     let mut v: Vec<String> = FALLBACK_CANDIDATES.iter().map(|s| s.to_string()).collect();
     v.extend(THAI_FAMILIES.iter().map(|s| s.to_string()));
     for s in order {
-        // craft-fonts' CJK fonts (if installed) go ahead of the installed system fonts of their
-        // script, in that script's slot of the locale order, so shared Han keeps the locale's forms.
         match s {
             crate::cjk::CjkScript::Japanese => v.extend(crate::craft_fonts::japanese_families()),
             crate::cjk::CjkScript::SimplifiedChinese => v.extend(crate::craft_fonts::chinese_families()),
@@ -56,45 +38,33 @@ pub fn fallback_candidates(order: &[crate::cjk::CjkScript; 4]) -> Vec<String> {
     v
 }
 
-/// Bumped whenever font data is registered: fonts can arrive after start (the web build fetches
-/// served fonts on demand, [`crate::served`]), so lists derived from the database, such as font
-/// menus, compare it to know when to refresh.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Changes whenever font data is registered in any [`FontDb`].
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
-/// One face in the database (for font menus).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceInfo {
     pub family: String,
-    /// OpenType typographic subfamily (name 17), or legacy subfamily (name 2).
     pub style: String,
-    /// Stable face identity, including faces that share the same CSS attributes.
     pub postscript_name: Option<String>,
-    /// CSS weight (100–900); variable fonts report their default.
     pub weight: f32,
     pub italic: bool,
-    /// Variation axes: (tag, min, default, max).
     pub axes: Vec<(String, f32, f32, f32)>,
 }
 
-/// Result of a PostScript-name lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedFont {
     pub family: String,
     pub weight: u16,
     pub italic: bool,
-    /// True when the exact face was found; false for a heuristic family guess.
     pub exact: bool,
 }
 
 pub struct FontDb {
     pub(crate) fcx: FontContext,
     system_loaded: bool,
-    /// PostScript name → (family, weight, italic), filled lazily.
     ps_cache: HashMap<String, Option<ResolvedFont>>,
     fallbacks: Vec<String>,
     face_cache: HashMap<String, Vec<FaceInfo>>,
@@ -108,7 +78,6 @@ impl Default for FontDb {
 }
 
 impl FontDb {
-    /// Bundled fonts only (deterministic: used by tests and the web build).
     pub fn new() -> Self {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         let mut db = FontDb {
@@ -122,7 +91,6 @@ impl FontDb {
         for (_, bytes) in BUNDLED {
             db.register_font_data(bytes.to_vec());
         }
-        // The installed craft-fonts (empty unless the host installed them), before any system font.
         for f in crate::craft_fonts::installed() {
             db.register_blob(Blob::new(Arc::new(f.bytes)));
         }
@@ -130,15 +98,12 @@ impl FontDb {
         db
     }
 
-    /// Bundled fonts plus the fonts installed on this machine (no-op on the web).
     pub fn with_system_fonts() -> Self {
         let mut db = Self::new();
         db.load_system_fonts();
         db
     }
 
-    /// Scans the platform font directories (once). Font files are memory-mapped lazily by
-    /// fontique when a face is first used.
     pub fn load_system_fonts(&mut self) {
         if self.system_loaded {
             return;
@@ -146,12 +111,10 @@ impl FontDb {
         self.system_loaded = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // One call per file: fontique's directory scan is much slower on large folders.
             let mut files = Vec::new();
             for d in system_font_dirs() {
                 collect_font_files(&d, 0, &mut files);
             }
-            // PingFang (the macOS Chinese UI font) lives outside the font folders.
             if cfg!(target_os = "macos") {
                 files.extend(crate::cjk::mac_pingfang());
             }
@@ -164,12 +127,10 @@ impl FontDb {
         }
     }
 
-    /// Registers font data (TTF/OTF, or every face of a TTC/OTC). Returns the family names added.
     pub fn register_font_data(&mut self, bytes: Vec<u8>) -> Vec<String> {
         self.register_blob(Blob::new(Arc::new(bytes)))
     }
 
-    /// Registers embedded font data without copying it.
     pub fn register_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
         self.register_blob(Blob::new(Arc::new(bytes)))
     }
@@ -184,9 +145,6 @@ impl FontDb {
                 names.push(n.to_string());
             }
         }
-        // Deterministic order, user-facing families first: a collection's registration order isn't
-        // stable, and macOS ships private UI faces (".Hiragino Kaku Gothic Interface") whose
-        // metrics differ from the public family's.
         names.sort_by_key(|n| (is_hidden_family(n), n.to_lowercase()));
         self.ps_cache.clear();
         self.face_cache.clear();
@@ -208,14 +166,11 @@ impl FontDb {
         self.fallbacks = fallback_candidates(&order).into_iter().filter(|f| c.family_id(f).is_some()).collect();
     }
 
-    /// Families available after the requested one (bundled default + installed coverage fonts).
     pub(crate) fn fallback_stack(&self) -> impl Iterator<Item = &str> {
         std::iter::once(DEFAULT_FAMILY).chain(self.fallbacks.iter().map(String::as_str))
     }
 
-    /// All family names, sorted.
     pub fn families(&mut self) -> Vec<String> {
-        // Private system faces (a leading '.', e.g. macOS ".SF NS") are hidden, as in Photoshop.
         let mut v: Vec<String> = self.fcx.collection.family_names().filter(|n| !is_hidden_family(n)).map(str::to_string).collect();
         v.sort_by_key(|s| s.to_lowercase());
         v.dedup();
@@ -226,10 +181,6 @@ impl FontDb {
         self.fcx.collection.family_id(name).is_some()
     }
 
-    /// Whether the face selected for a character style exposes an OpenType GSUB feature.
-    ///
-    /// This deliberately checks the matched face, rather than every face in the family: a
-    /// regular face can lack a feature that its italic or bold sibling has (or vice versa).
     pub(crate) fn selected_face_has_feature(&mut self, family: &str, weight: u16, italic: bool, feature: Tag) -> bool {
         let family = if family.is_empty() || !self.has_family(family) { DEFAULT_FAMILY } else { family };
         let Some(info) = self.fcx.collection.family_by_name(family) else {
@@ -251,7 +202,6 @@ impl FontDb {
             .is_some_and(|features| features.feature_records().iter().any(|record| record.feature_tag() == feature))
     }
 
-    /// Faces of a family, preserving names even when multiple faces share CSS attributes.
     pub fn faces(&mut self, family: &str) -> Vec<FaceInfo> {
         if let Some(faces) = self.face_cache.get(family) {
             return faces.clone();
@@ -284,14 +234,10 @@ impl FontDb {
         faces
     }
 
-    /// Resolve a menu style to its actual metadata instead of guessing from its spelling.
     pub fn named_face(&mut self, family: &str, style: &str) -> Option<FaceInfo> {
         self.faces(family).into_iter().find(|f| f.style.eq_ignore_ascii_case(style))
     }
 
-    /// Select an exact face for shaping. Private aliases are runtime-only: the document keeps
-    /// its public family and PostScript name. CSS matching alone cannot distinguish e.g. the
-    /// numeric subfamilies of Yoon fonts, all of which declare weight 400 / normal.
     pub(crate) fn select_named_face(&mut self, style: &mut crate::style::CharStyle) {
         let family = style.font_family.clone();
         let faces = self.faces(&family);
@@ -323,8 +269,6 @@ impl FontDb {
         style.italic = face.italic;
     }
 
-    /// Finds a face by PostScript name (as stored in PSD files): exact match by reading the
-    /// `name` table of candidate faces, else a heuristic split (`Arial-BoldMT` → Arial, 700).
     pub fn resolve_postscript(&mut self, ps: &str) -> ResolvedFont {
         if let Some(Some(r)) = self.ps_cache.get(ps) {
             return r.clone();
@@ -332,7 +276,6 @@ impl FontDb {
         let guess = guess_from_postscript(ps);
         let exact = self.find_exact(ps, &guess.family);
         let r = exact.unwrap_or_else(|| {
-            // Keep the guessed family only if we have it; otherwise let fallback pick.
             let mut g = guess.clone();
             if !self.has_family(&g.family)
                 && let Some(f) = self.families().into_iter().find(|f| f.replace(' ', "").eq_ignore_ascii_case(&g.family.replace(' ', "")))
@@ -363,14 +306,11 @@ impl FontDb {
     }
 }
 
-/// Make a collection expose only the requested face without rewriting any font tables.
-/// TTC table offsets are absolute; changing its face directory preserves them verbatim.
 fn isolated_face(blob: Blob<u8>, index: u32) -> Option<Blob<u8>> {
     match FileRef::new(blob.as_ref()).ok()? {
         FileRef::Font(_) => (index == 0).then_some(blob),
         FileRef::Collection(collection) => {
             collection.get(index).ok()?;
-            // Bound a copy of untrusted font data. Ordinary single-face fonts need no copy.
             if blob.as_ref().len() > 256 * 1024 * 1024 {
                 return None;
             }
@@ -403,7 +343,6 @@ fn fallback_style(weight: f32, italic: bool) -> String {
     }
 }
 
-/// Number of faces in a font file (1 for TTF/OTF, n for TTC/OTC, 0 if unreadable).
 pub fn face_count(bytes: &[u8]) -> usize {
     match FileRef::new(bytes) {
         Ok(FileRef::Font(_)) => 1,
@@ -412,7 +351,6 @@ pub fn face_count(bytes: &[u8]) -> usize {
     }
 }
 
-/// Heuristic PostScript-name split: `MyriadPro-BoldIt` → ("Myriad Pro", 700, italic).
 pub fn guess_from_postscript(ps: &str) -> ResolvedFont {
     let (fam, style) = ps.split_once('-').unwrap_or((ps, ""));
     let fam = fam.trim_end_matches("MT").trim_end_matches("PS").trim_end_matches("Std").trim_end_matches("Pro");
@@ -424,7 +362,6 @@ pub fn guess_from_postscript(ps: &str) -> ResolvedFont {
     } else {
         ""
     };
-    // Split camel case: "TimesNewRoman" → "Times New Roman".
     let mut family = String::new();
     let chars: Vec<char> = fam.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -498,8 +435,6 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
     } else {
         v.push(PathBuf::from("/usr/share/fonts"));
         v.push(PathBuf::from("/usr/local/share/fonts"));
-        // Inside a Flatpak sandbox the host's system and per-user fonts are mounted here
-        // (`/usr/share/fonts` is the runtime's own small set). Missing dirs are skipped.
         v.push(PathBuf::from("/run/host/fonts"));
         v.push(PathBuf::from("/run/host/user-fonts"));
         if let Some(d) = std::env::var_os("XDG_DATA_HOME") {
@@ -513,16 +448,12 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
     v
 }
 
-/// A platform-private family (macOS names its UI faces with a leading '.'): never listed or
-/// picked by default.
 pub fn is_hidden_family(name: &str) -> bool {
     name.starts_with('.')
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    /// The bundled UI fonts cover Czech (the `cs` UI language) on their own: every letter with a
-    /// diacritic and the Czech quotation marks, so no system fallback font is needed.
     #[test]
     fn bundled_fonts_cover_czech() {
         use skrifa::MetadataProvider;
@@ -536,8 +467,6 @@ mod tests {
         }
     }
 
-    /// The bundled UI fonts cover French (the `fr` UI language) on their own: every accented
-    /// letter, the ligatures, the guillemets and the no-break space used before `: ; ? !`.
     #[test]
     fn bundled_fonts_cover_french() {
         use skrifa::MetadataProvider;

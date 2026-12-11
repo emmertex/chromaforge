@@ -1,11 +1,3 @@
-//! Settings ▸ Slideshow ▸ Overlays (Lightroom Classic's Slideshow Overlays panel): the identity
-//! plate (text or an image file), rating stars, text overlays with tokens and the watermark.
-//!
-//! Every control goes through `slideshow.overlays` (validated there, saved with the library), like
-//! the Layout sections beside it ([`super::slide_layout`]); the live preview next to them shows the
-//! overlays on the active photo's slide. Sliders change the settings in memory while dragged and
-//! save them when let go; text fields save when the edit ends (Return or leaving the field).
-
 use egui::RichText;
 use lcc_engine::export::Anchor;
 use lcc_engine::slide_overlay::{
@@ -21,7 +13,6 @@ use crate::widgets::register;
 
 #[derive(Clone, Copy)]
 enum Unit {
-    /// A fraction shown as a percentage (of the slide's shorter side, or an opacity).
     Percent,
     Degrees,
 }
@@ -30,7 +21,6 @@ fn set(app: &mut LccApp, p: Value) {
     let _ = app.run("slideshow.overlays", p);
 }
 
-/// A slider (`slider:{id}`) over `lo..=hi`; `wrap(value)` makes the `slideshow.overlays` request.
 fn slider(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: f64, lo: f64, hi: f64, unit: Unit, wrap: &dyn Fn(f64) -> Value) {
     let (k, suffix) = match unit {
         Unit::Percent => (100.0, " %"),
@@ -50,7 +40,6 @@ fn slider(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: f64, lo: f64, hi
     }
 }
 
-/// A colour button (`button:{id}`).
 fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: [u8; 3], wrap: &dyn Fn([u8; 3]) -> Value) {
     let mut c = value;
     let r = egui::color_picker::color_edit_button_srgb(ui, &mut c);
@@ -60,7 +49,6 @@ fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: [u8; 3], wrap: &
     }
 }
 
-/// A checkbox (`check:settings.{id}`); true when it is on.
 fn toggle(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: bool, label: &str, wrap: &dyn Fn(bool) -> Value) -> bool {
     let mut v = value;
     if check(ui, &format!("settings.{id}"), &mut v, label) {
@@ -69,7 +57,6 @@ fn toggle(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: bool, label: &st
     v
 }
 
-/// A one-line text field (`field:{id}`), saved when the edit ends.
 fn text(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: &str, hint: &str, wrap: &dyn Fn(&str) -> Value) {
     let mem = egui::Id::new(("slideshow-overlay-field", id));
     let mut s: String = ui.data(|d| d.get_temp(mem)).unwrap_or_else(|| value.to_string());
@@ -85,7 +72,6 @@ fn text(app: &mut LccApp, ui: &mut egui::Ui, id: &str, value: &str, hint: &str, 
     }
 }
 
-/// The nine anchors as a 3 × 3 grid of buttons (`button:{id}-{0..8}`); true when one is picked.
 fn anchor_grid(ui: &mut egui::Ui, id: &str, value: &mut Anchor) -> bool {
     const GLYPHS: [&str; 9] = ["↖", "↑", "↗", "←", "•", "→", "↙", "↓", "↘"];
     let mut changed = false;
@@ -107,7 +93,6 @@ fn anchor_grid(ui: &mut egui::Ui, id: &str, value: &mut Anchor) -> bool {
     changed
 }
 
-/// Anchor, offsets and what the overlay is anchored to; `wrap` turns placement keys into the request.
 fn placement(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, p: &Placement, photo_too: bool, wrap: &dyn Fn(Value) -> Value) {
     row(ui, t, "Position", |ui| {
         let mut a = p.anchor;
@@ -132,18 +117,15 @@ fn placement(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, p: &Plac
     });
 }
 
-/// The request changing text overlay `i` of `n` by `change` (the others kept).
 fn text_change(i: usize, n: usize, change: Value) -> Value {
     let list: Vec<Value> = (0..n).map(|k| if k == i { change.clone() } else { json!({}) }).collect();
     json!({ "texts": list })
 }
 
-/// The Overlays sections.
 pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let s: OverlaySettings = app.session.slide_overlays.clone();
     heading(ui, t, "Overlays");
 
-    // identity plate
     let p = s.identity_plate.clone();
     let plate = |v: Value| json!({ "identityPlate": v });
     if toggle(app, ui, "slideshowPlate", p.enabled, "Identity plate", &|v| plate(json!({"enabled": v}))) {
@@ -177,7 +159,6 @@ pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         toggle(app, ui, "slideshowPlateBehind", p.behind, "Render behind image", &|v| plate(json!({"behind": v})));
     }
 
-    // rating stars
     ui.add_space(4.0);
     let r = s.rating_stars.clone();
     let stars = |v: Value| json!({ "ratingStars": v });
@@ -187,7 +168,6 @@ pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         placement(app, ui, t, "slideshowStars", &r.place, true, &stars);
     }
 
-    // text overlays
     ui.add_space(6.0);
     ui.label(RichText::new(crate::i18n::tr("Text overlays")).font(t.semibold(11.5)).color(t.text));
     let n = s.texts.len();
@@ -202,7 +182,7 @@ pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         if app.session.slide_overlays.texts.len() != n {
-            return; // removed: the indices moved; drawn again next frame
+            return;
         }
         row(ui, t, "Size", |ui| {
             slider(app, ui, &format!("{id}Size"), o.size, 0.01, TEXT_SIZE_MAX / 2.0, Unit::Percent, &|v| wrap(json!({"size": v})))
@@ -235,7 +215,6 @@ pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         "Tokens: {file}, {name}, {title}, {caption}, {date}, {exposure}, {iso}, {focal}, {camera}, {lens}, {rating}, {creator}, {copyright}. Other text shows as typed.",
     );
 
-    // watermark
     ui.add_space(4.0);
     let w = s.watermark.clone();
     let wm = |v: Value| json!({ "watermark": v });

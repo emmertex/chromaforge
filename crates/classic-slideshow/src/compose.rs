@@ -1,9 +1,6 @@
-//! Draw a slide: backdrop (colour, wash, image), the photo in its cell (fit or fill, pan and zoom),
-//! its drop shadow and stroke, the overlays (identity plate, rating stars, watermark, token text),
-//! and the intro / ending screens; plus the cross-fade and colour-fade between two frames.
-//!
-//! Sources: own design (straight alpha blending of 8-bit sRGB values, bilinear sampling, a soft
-//! shadow from the distance to a rectangle).
+//! Draw a slide: backdrop (colour, wash, image), photo cell (fit/fill, pan/zoom), shadow/stroke,
+//! overlays (plate, stars, watermark, text), title screens; plus cross-fade and colour-fade.
+//! Sources: own design.
 
 use lcc_engine::export::{Anchor, Watermark, draw_watermark};
 use lcc_raster::Rgba8;
@@ -11,10 +8,9 @@ use lcc_raster::Rgba8;
 use crate::settings::{Settings, TitleScreen};
 use crate::tokens::{SlideInfo, expand};
 
-/// Largest frame edge the compositor draws (an export or a 8K screen).
+/// Max frame edge.
 pub const MAX_EDGE: usize = 8192;
 
-/// A rectangle in pixels (floating point).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x0: f32,
@@ -35,14 +31,14 @@ impl Rect {
     }
 }
 
-/// The geometry of a slide in a `w × h` frame.
+/// Slide geometry in a `w × h` frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
-    /// The slide (the frame, or the aspect rectangle inside it).
+    /// Frame, or the aspect rect inside it.
     pub slide: Rect,
-    /// The photo cell (slide minus margins).
+    /// Slide minus margins.
     pub cell: Rect,
-    /// Where the photo is drawn (inside the cell when fitted; may exceed it when filling, clipped).
+    /// Drawn photo rect; exceeds the cell when filling (clipped).
     pub photo: Rect,
 }
 
@@ -85,7 +81,7 @@ fn blend_px(p: &mut [u8; 4], c: [u8; 3], k: f32) {
     }
 }
 
-/// Bilinear sample of `img` at pixel coordinates (centres at +0.5).
+/// Bilinear sample; pixel centres at +0.5.
 fn sample(img: &Rgba8, x: f32, y: f32) -> [f32; 4] {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
@@ -124,7 +120,6 @@ fn backdrop(img: &mut Rgba8, s: &Settings, slide: Rect, background: Option<&Rgba
         }
     }
     if let Some(bg) = background.filter(|_| b.image_opacity > 0.0) {
-        // cover the slide with the image
         let k = (slide.w() / bg.width.max(1) as f32).max(slide.h() / bg.height.max(1) as f32).max(1e-6);
         let (ox, oy) = ((slide.w() - bg.width as f32 * k) / 2.0, (slide.h() - bg.height as f32 * k) / 2.0);
         for y in y0..y1 {
@@ -145,7 +140,7 @@ fn backdrop(img: &mut Rgba8, s: &Settings, slide: Rect, background: Option<&Rgba
         let half = ((slide.w() * dx).abs() + (slide.h() * dy).abs()).max(1.0) / 2.0;
         for y in y0..y1 {
             for x in x0..x1 {
-                // 1 at the wash's side, 0 at the opposite one
+                // wash gradient: 1 at the angle's side, 0 opposite
                 let t = ((x as f32 + 0.5 - cx) * dx + (y as f32 + 0.5 - cy) * dy) / half;
                 let k = ((t + 1.0) / 2.0).clamp(0.0, 1.0) * b.wash_opacity;
                 if let Some(p) = img.data.get_mut(y * w + x) {
@@ -191,7 +186,7 @@ fn fill_rect(img: &mut Rgba8, r: Rect, c: [u8; 3], k: f32) {
     }
 }
 
-/// Draw the photo into `dest` clipped to `clip`, showing the window `(zoom, cx, cy)` of it.
+/// Draw the photo into `dest`∩`clip`, showing the window `(zoom, cx, cy)`.
 fn draw_photo(img: &mut Rgba8, photo: &Rgba8, dest: Rect, clip: Rect, view: (f32, f32, f32)) {
     let (zoom, cx, cy) = view;
     let zoom = if zoom.is_finite() { zoom.max(1.0) } else { 1.0 };
@@ -214,7 +209,7 @@ fn draw_photo(img: &mut Rgba8, photo: &Rgba8, dest: Rect, clip: Rect, view: (f32
     }
 }
 
-/// Draw `text` inside `area` of `img` at `anchor`; `size` is a fraction of `short`.
+/// Draw `text` in `area` at `anchor`; `size` = fraction of `short`.
 pub fn text_in(img: &mut Rgba8, area: Rect, text: &str, anchor: Anchor, size: f32, short: f32, color: [u8; 3], opacity: f32, shadow: bool) {
     if text.trim().is_empty() || opacity <= 0.0 {
         return;
@@ -248,7 +243,7 @@ pub fn text_in(img: &mut Rgba8, area: Rect, text: &str, anchor: Anchor, size: f3
     }
 }
 
-/// A five-pointed star polygon centred at (cx, cy) with outer radius r.
+/// Five-point star polygon, centre (cx, cy), outer radius r.
 fn star(cx: f32, cy: f32, r: f32) -> [(f32, f32); 10] {
     let mut pts = [(0.0, 0.0); 10];
     for (i, p) in pts.iter_mut().enumerate() {
@@ -272,7 +267,7 @@ fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
     c
 }
 
-/// Rating stars at the photo's bottom-right corner, inside it.
+/// Rating stars at the photo's bottom-right corner.
 fn stars(img: &mut Rgba8, photo: Rect, rating: u8, s: &Settings, short: f32) {
     let n = rating.min(5);
     if n == 0 {
@@ -290,7 +285,7 @@ fn stars(img: &mut Rgba8, photo: Rect, rating: u8, s: &Settings, short: f32) {
         let (x0, y0, x1, y1) = bounds(img, Rect { x0: cx - r, y0: cy - r, x1: cx + r, y1: cy + r });
         for y in y0..y1 {
             for x in x0..x1 {
-                // 2×2 supersampling for smooth edges
+                // 2×2 SSAA
                 let mut cov = 0.0;
                 for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                     if inside(&poly, x as f32 + dx, y as f32 + dy) {
@@ -307,9 +302,8 @@ fn stars(img: &mut Rgba8, photo: Rect, rating: u8, s: &Settings, short: f32) {
     }
 }
 
-/// Compose one slide at `w × h`. `photo`: the rendered photo (`None` draws the empty cell, as a
-/// layout preview); `view`: pan and zoom (`(1, 0.5, 0.5)` = still); `background`: the decoded
-/// backdrop image, if any; `plate`: the identity plate text when the settings leave theirs empty.
+/// Compose one slide. `photo` `None` = empty cell (layout preview); `view` = (zoom, cx, cy);
+/// `background` = backdrop image; `plate` = fallback plate text.
 pub fn compose_slide(
     w: usize,
     h: usize,
@@ -371,7 +365,7 @@ pub fn compose_title(w: usize, h: usize, t: &TitleScreen, plate: &str) -> Result
     Ok(img)
 }
 
-/// `a` → `b` by `k` (0..1); frames of different sizes give `a`.
+/// `a` → `b` by `k` (0..1); mismatched sizes give `a`.
 pub fn crossfade(a: &Rgba8, b: &Rgba8, k: f32) -> Rgba8 {
     let mut out = a.clone();
     if a.width != b.width || a.height != b.height {
@@ -383,7 +377,7 @@ pub fn crossfade(a: &Rgba8, b: &Rgba8, k: f32) -> Rgba8 {
     out
 }
 
-/// Fade `a` towards `color` by `k` (0..1).
+/// Fade `a` towards `color` by `k`.
 pub fn fade_to(a: &Rgba8, color: [u8; 3], k: f32) -> Rgba8 {
     let mut out = a.clone();
     for p in &mut out.data {
@@ -392,8 +386,7 @@ pub fn fade_to(a: &Rgba8, color: [u8; 3], k: f32) -> Rgba8 {
     out
 }
 
-/// The transition between `a` and `b` at `k`: a cross-fade, or through `color` (first half out,
-/// second half in) when the playback fades through a colour.
+/// `a` → `b` at `k`: cross-fade, or through `color` (out then in) when `color_fade`.
 pub fn transition(a: &Rgba8, b: &Rgba8, k: f32, s: &Settings) -> Rgba8 {
     if s.playback.color_fade {
         if k < 0.5 { fade_to(a, s.playback.fade_color, k * 2.0) } else { fade_to(b, s.playback.fade_color, (1.0 - k) * 2.0) }
@@ -412,7 +405,6 @@ mod tests {
 
     #[test]
     fn geometry_fits_the_photo_and_letterboxes_the_slide() {
-        // fit keeps the photo inside the cell
         {
             let s = Settings::default();
             let g = geometry(1000, 500, 300, 200, &s);
@@ -423,7 +415,6 @@ mod tests {
             let g = geometry(1000, 500, 300, 200, &f);
             assert!((g.photo.w() - g.cell.w()).abs() < 0.01 && g.photo.h() > g.cell.h());
         }
-        // aspect letterboxes the slide
         {
             let mut s = Settings::default();
             s.layout.aspect = crate::settings::Aspect::Classic4x3;

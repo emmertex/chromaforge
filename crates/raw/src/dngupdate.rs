@@ -1,31 +1,19 @@
-//! Updating the preview and the XMP of an existing DNG without touching its raw data
-//! (Metadata ▸ Update DNG Preview & Metadata).
+//! Updates the preview and XMP of an existing DNG in place (Metadata ▸ Update DNG Preview &
+//! Metadata) without moving any byte the file still needs (raw strips/tiles, tables, other IFDs,
+//! maker note). New data (preview JPEG, preview IFD, XMP packet, `SubIFDs` list, IFD0) is written
+//! **in place** into the space of what it replaces (old IFD0, old XMP, old `SubIFDs` list, a
+//! preview a previous update of this app made) when that space is big enough; otherwise it is
+//! **appended** and the header or naming entry points at the new copy. Superseded space is zeroed
+//! so no copy of what was replaced (e.g. a cleared location) remains in the bytes. A second update
+//! no bigger than the first keeps the file the same length. In-place writes never touch a range
+//! anything else references (every directory, strip, tile and out-of-line value is enumerated and
+//! checked before and after); if the result does not read back as built, the update is redone
+//! append-only.
 //!
-//! Every byte the file still needs stays where it is (the raw image's strips or tiles, its tables,
-//! the other IFDs, the maker note). What is new (a baseline JPEG preview, a preview IFD that points at
-//! it, the new XMP packet, the `SubIFDs` list and IFD0 that names them) is written **in place** where
-//! the space of what it replaces is big enough: the old IFD0, the old XMP packet and `SubIFDs` list,
-//! and a preview a previous update of this app made. What does not fit there is **appended** after the
-//! end of the file, and the header (for IFD0) or the entry that names it then points at the new copy;
-//! the space it leaves is unreferenced and zeroed, so no copy of what was replaced (a location the
-//! user cleared) stays in the file's bytes. So a second update with a preview and packet no bigger than
-//! the first leaves the file the same length, and a first update grows it by what it adds. A write
-//! in place never touches a range anything else in the file references (every directory, strip,
-//! tile and out-of-line value is listed and checked before and after); should the result not read
-//! back as built, the whole update is redone append-only.
+//! IFD0 entries are copied byte for byte (out-of-line values keep their unmoved offsets); only
+//! `XMP` (700) and `SubIFDs` (330) differ. Directories are written tag-ascending as TIFF requires
+//! (an out-of-order IFD0 comes out sorted). Classic TIFF and BigTIFF, either byte order.
 //!
-//! The entries of IFD0 are copied as the bytes they are, so every value in them keeps its meaning,
-//! including the ones stored out of line (their offsets still point at the unmoved original). Only
-//! `XMP` (700) and `SubIFDs` (330) differ. Directories are written with their tags in ascending order
-//! as TIFF requires, so a file whose IFD0 is out of order comes out sorted. Classic TIFF and BigTIFF
-//! (8-byte offsets, 20-byte entries) are both handled, in either byte order.
-//!
-//! A file this is not sure about is **refused**, never patched on a guess: a DNG written by Adobe
-//! software (Lightroom and the DNG Converter keep their own preview and fast-load data consistent
-//! with their own metadata), a file without a `DNGVersion`, directories that cannot be read or that
-//! store a tag twice, a directory with more entries than the reader reads (8192; the first one 1024), and a classic TIFF
-//! that would outgrow 32-bit offsets.
-//! The caller writes the result atomically (temp file, sync, rename); nothing here touches the disk.
 //!
 //! Sources: Adobe DNG Specification 1.7 (preview IFDs, `PreviewApplicationName`,
 //! `PreviewColorSpace`, XMP in IFD0), TIFF 6.0 (IFD layout, `SubIFDs`, JPEG in strips),
@@ -40,7 +28,6 @@ use crate::{RawError, Result};
 /// `PreviewApplicationName` (DNG 1.2): which program made a preview IFD. A preview carrying this app's
 /// name is one a previous update made, and the next update drops it.
 pub const PREVIEW_APPLICATION_NAME: u16 = 50966;
-/// `PreviewApplicationVersion`.
 pub const PREVIEW_APPLICATION_VERSION: u16 = 50967;
 
 /// Largest first directory this rewrites (real DNGs have well under 200 entries in IFD0): IFD0's entries are copied and
@@ -56,16 +43,13 @@ const MAX_XMP: usize = 16 << 20;
 /// Most the JPEG header is scanned for its frame.
 const MAX_JPEG_SEGMENTS: usize = 256;
 
-/// What an update made.
 #[derive(Clone, Debug)]
 pub struct Updated {
-    /// The whole new file.
     pub bytes: Vec<u8>,
-    /// Previews this app made earlier that the new one replaces.
+    /// Previews of ours the new one replaces.
     pub replaced_previews: usize,
-    /// Width and height of the new preview.
     pub preview_size: (u32, u32),
-    /// How much longer the file got: 0 when everything new fit where what it replaces was.
+    /// File growth; 0 when everything fit in replaced space.
     pub appended_bytes: usize,
 }
 
@@ -77,7 +61,7 @@ fn unsupported(why: impl Into<String>) -> RawError {
 struct JpegFrame {
     width: u32,
     height: u32,
-    /// Horizontal and vertical sampling of the first component (the `YCbCrSubSampling`).
+    /// First-component sampling (the `YCbCrSubSampling`).
     subsampling: (u16, u16),
 }
 
@@ -89,7 +73,6 @@ fn jpeg_frame(jpeg: &[u8]) -> Result<JpegFrame> {
     }
     let mut pos = 2usize;
     for _ in 0..MAX_JPEG_SEGMENTS {
-        // skip fill bytes up to the next marker
         while jpeg.get(pos) == Some(&0xFF) && jpeg.get(pos + 1) == Some(&0xFF) {
             pos += 1;
         }
@@ -99,9 +82,9 @@ fn jpeg_frame(jpeg: &[u8]) -> Result<JpegFrame> {
         let marker = *jpeg.get(pos + 1).ok_or_else(|| bad("it ends inside a marker"))?;
         pos += 2;
         match marker {
-            // standalone markers
+            // standalone
             0x01 | 0xD0..=0xD7 => continue,
-            // image data begins before any frame was seen
+            // image data before any frame: none
             0xD9 | 0xDA => return Err(bad("it has no frame header")),
             _ => {}
         }
@@ -134,7 +117,7 @@ fn jpeg_frame(jpeg: &[u8]) -> Result<JpegFrame> {
                 }
                 return Ok(JpegFrame { width, height, subsampling: (h, v) });
             }
-            // progressive, lossless, arithmetic-coded frames: not what a DNG preview may be
+            // progressive/lossless/arithmetic frames: not a legal DNG preview
             0xC2..=0xC3 | 0xC5..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => {
                 return Err(unsupported("a DNG preview must be a baseline JPEG"));
             }
@@ -153,27 +136,21 @@ struct Layout {
 }
 
 impl Layout {
-    /// Bytes per directory entry.
     fn entry_len(self) -> usize {
         if self.big { 20 } else { 12 }
     }
-    /// Bytes a value fits in inside its entry.
     fn inline(self) -> usize {
         if self.big { 8 } else { 4 }
     }
-    /// Bytes of a directory's entry count.
     fn count_len(self) -> usize {
         if self.big { 8 } else { 2 }
     }
-    /// Bytes of an offset (the header's, a next-IFD pointer, an out-of-line value's).
     fn offset_len(self) -> usize {
         if self.big { 8 } else { 4 }
     }
-    /// Where the header keeps the offset of IFD0.
     fn header_offset_at(self) -> usize {
         if self.big { 8 } else { 4 }
     }
-    /// Where an entry's value field starts.
     fn value_at(self) -> usize {
         if self.big { 12 } else { 8 }
     }
@@ -188,16 +165,10 @@ impl Layout {
         }
         Ok(())
     }
-    /// The entry count the directory at `at` declares, when the reader reads it (it is in the file, not empty, with room for
-    /// an entry): the whole declared table is the directory's slot, so a directory that declares more than it holds, or than
-    /// the reader reads, is guarded to its declared end (a table running past the file's end is refused by [`inspect`], and
-    /// a count over [`lcc_tiff::DEFAULT_MAX_ENTRIES`] is refused by [`check_directory_sizes`]). IFD0 is held to the smaller
-    /// [`MAX_ENTRIES`] by [`read_head`].
     fn directory_count(self, file: &[u8], at: usize) -> Option<usize> {
         let dir = lcc_tiff::directory_entries(file, at as u64, self.order, self.big, lcc_tiff::DEFAULT_MAX_ENTRIES).ok()?;
         usize::try_from(dir.declared()).ok()
     }
-    /// Bytes of a directory of `n` entries: count, entries, next-IFD offset.
     fn directory_len(self, n: usize) -> usize {
         self.count_len() + n.saturating_mul(self.entry_len()) + self.offset_len()
     }
@@ -207,7 +178,7 @@ fn too_large() -> RawError {
     unsupported("the file would be too large for 32-bit offsets")
 }
 
-/// One directory entry as the 12 (or, in a BigTIFF, 20) bytes it is.
+/// One directory entry as its 12 (BigTIFF: 20) bytes.
 #[derive(Clone, Copy)]
 struct RawEntry {
     tag: u16,
@@ -225,13 +196,12 @@ impl RawEntry {
     fn count(&self, l: Layout) -> u64 {
         if l.big { l.order.read_u64(&self.bytes, 4) } else { l.order.read_u32(&self.bytes, 4).map(u64::from) }.unwrap_or(0)
     }
-    /// The value field: the value itself when it fits, else its offset.
+    /// The value field: the value when it fits inline, else its offset.
     fn value(&self, l: Layout) -> &[u8] {
         self.bytes.get(l.value_at()..self.len).unwrap_or(&[])
     }
 }
 
-/// One directory entry: tag, field type, count and the value field (`value`, padded; at most the inline size).
 fn entry(l: Layout, tag: u16, field_type: u16, count: u64, value: &[u8]) -> Result<RawEntry> {
     if value.len() > l.inline() {
         return Err(unsupported("a value does not fit its directory entry"));
@@ -278,7 +248,7 @@ struct Head {
     ifd0: usize,
     /// In the order the file has them (written back sorted).
     entries: Vec<RawEntry>,
-    /// The offset after the entries: the next IFD of the chain, copied as it is.
+    /// Next IFD of the chain, copied as it is.
     next: u64,
 }
 
@@ -322,7 +292,7 @@ fn read_head(file: &[u8]) -> Result<Head> {
         let tag = order.read_u16(&bytes, 0).ok_or_else(|| cut("first directory"))?;
         entries.push(RawEntry { tag, bytes, len: l.entry_len() });
     }
-    // out-of-order tags are put in order when the directory is written; a tag stored twice is ambiguous
+    // out-of-order tags are sorted on write; a tag stored twice is ambiguous
     let mut tags: Vec<u16> = entries.iter().map(|e| e.tag).collect();
     tags.sort_unstable();
     if tags.windows(2).any(|w| w.first() == w.get(1)) {
@@ -331,7 +301,7 @@ fn read_head(file: &[u8]) -> Result<Head> {
     Ok(Head { layout: l, ifd0, entries, next })
 }
 
-/// The structure checks shared by [`check`] and [`update`]: the file as parsed, its head.
+/// The checks shared by [`check`] and [`update`].
 fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
     let head = read_head(file)?;
     let tiff = Tiff::parse(file)?;
@@ -343,15 +313,13 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
     if version.first() != Some(&1) {
         return Err(unsupported("its DNG version is not 1.x"));
     }
-    // every directory, not only the first: a converter may name itself in a sub-directory or the Exif one
+    // every directory: a converter may name itself in a sub-directory or the Exif one
     for ifd in tiff.all_ifds() {
         if ifd.string(t::SOFTWARE).is_some_and(|s| crate::software::adobe_word(&s).is_some()) {
             return Err(unsupported("it was written by Adobe software, which keeps its own preview and metadata consistent: update it there"));
         }
     }
     check_directory_sizes(file, &tiff, head.layout)?;
-    // Everything the update appends goes after the end of the file: a strip, tile or value the file says runs past
-    // its end (a copy cut short, a wrong byte count) would then hold the new bytes, read as its own
     if let Some(&(s, e)) = protected(file, &tiff, head.layout).iter().find(|&&(s, e)| e > file.len() || s > e) {
         return Err(unsupported(format!(
             "it says it holds data from byte {s} to {e}, past the end of the file ({} bytes): it may have been cut short",
@@ -361,9 +329,6 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
     Ok((tiff, head))
 }
 
-/// Refuse a file with a directory that declares more entries than the reader reads ([`lcc_tiff::DEFAULT_MAX_ENTRIES`]): the
-/// reader takes the first of them and its entries beyond are never listed, so the out-of-line values they point at could not
-/// be guarded. (Only IFD0's entries are copied and rewritten; every other directory is guarded where it is.)
 fn check_directory_sizes(file: &[u8], tiff: &Tiff, l: Layout) -> Result<()> {
     for ifd in tiff.all_ifds() {
         let declared = lcc_tiff::directory_entries(file, ifd.offset, l.order, l.big, lcc_tiff::DEFAULT_MAX_ENTRIES).map(|d| d.declared());
@@ -375,20 +340,17 @@ fn check_directory_sizes(file: &[u8], tiff: &Tiff, l: Layout) -> Result<()> {
     }
     Ok(())
 }
-
-/// `Ok` when [`update`] would take the file; otherwise why it is refused. Cheap: reads the
-/// directories only.
 pub fn check(file: &[u8]) -> Result<()> {
     inspect(file).map(|_| ())
 }
 
-/// The XMP packet embedded in IFD0, if any (the file is checked as [`check`] does).
+/// The XMP packet embedded in IFD0, if any (checked as [`check`] does).
 pub fn embedded_xmp(file: &[u8]) -> Result<Option<Vec<u8>>> {
     let (tiff, _) = inspect(file)?;
     Ok(tiff.ifds.first().and_then(|i| i.bytes(t::XMP)).map(<[u8]>::to_vec))
 }
 
-/// Whether `ifd` is a preview a previous update of this app made (the preview reader takes it first).
+/// Whether `ifd` is a preview of ours (the preview reader takes it first).
 pub(crate) fn is_ours(ifd: &Ifd) -> bool {
     ifd.u32(t::NEW_SUBFILE_TYPE) == Some(1)
         && ifd.string(PREVIEW_APPLICATION_NAME).is_some_and(|s| s.trim_end_matches('\0').trim() == lcc_brand::DISPLAY_NAME)
@@ -401,10 +363,9 @@ fn overlaps(a: Span, b: Span) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// The out-of-line values of the directory at `offset`, as stored: `(tag, span)` for every entry whose value is
-/// not inside the entry, read with the reader's own [`lcc_tiff::entry_span`] (its stored count, so an ASCII value
-/// padded with NULs or holding invalid UTF-8 spans what the file holds, not what it decodes to), and including
-/// entries the reader dropped.
+/// Out-of-line values of the directory at `offset`, as stored: `(tag, span)` per entry whose value
+/// is not inline, via [`lcc_tiff::entry_span`] (stored count, so NUL-padded or invalid-UTF-8 ASCII
+/// spans the stored bytes, not the decode); entries the reader dropped included.
 fn stored_values(file: &[u8], l: Layout, offset: u64) -> Vec<(u16, Span)> {
     let Ok(dir) = lcc_tiff::directory_entries(file, offset, l.order, l.big, lcc_tiff::DEFAULT_MAX_ENTRIES) else { return Vec::new() };
     dir.positions()
@@ -419,14 +380,14 @@ fn stored_values(file: &[u8], l: Layout, offset: u64) -> Vec<(u16, Span)> {
         .collect()
 }
 
-/// Where an out-of-line value of `ifd` lives (`None` for a value inside its entry), as stored ([`stored_values`]).
+/// Where `ifd`'s out-of-line value for `tag` lives as stored; `None` when inline or absent.
 fn value_slot(file: &[u8], ifd: &Ifd, tag: u16, l: Layout) -> Option<Span> {
     stored_values(file, l, ifd.offset).into_iter().find(|(t, _)| *t == tag).map(|(_, s)| s)
 }
 
-/// The data an image directory points at: each strip, tile or JPEG thumbnail, by the offsets and byte counts as
-/// stored and, for strips and tiles, as the decoders read them (`ImageInfo::chunks`, which infers a missing or zero
-/// byte count up to the next chunk or the end of the file). The union of both: a span either rule reads is kept.
+/// Each strip, tile or JPEG thumbnail an image directory points at: spans as stored plus, for
+/// strips/tiles, as the decoders read them (`ImageInfo::chunks` infers a missing or zero byte
+/// count up to the next chunk or EOF). Union of both.
 fn image_spans(file: &[u8], ifd: &Ifd) -> Vec<Span> {
     let mut out = Vec::new();
     for (offsets, counts) in [
@@ -452,14 +413,12 @@ fn image_spans(file: &[u8], ifd: &Ifd) -> Vec<Span> {
     out
 }
 
-/// The bytes of the directory at `offset`.
 fn directory_slot(file: &[u8], l: Layout, offset: u64) -> Option<Span> {
     let start = usize::try_from(offset).ok()?;
     let n = l.directory_count(file, start)?;
     Some((start, start.checked_add(l.directory_len(n))?))
 }
 
-/// The bytes of a preview of ours: its directory, its strips and its out-of-line values.
 fn own_spans(file: &[u8], ifd: &Ifd, l: Layout) -> Vec<Span> {
     let mut out: Vec<Span> = directory_slot(file, l, ifd.offset).into_iter().collect();
     out.extend(stored_values(file, l, ifd.offset).into_iter().map(|(_, s)| s));
@@ -473,10 +432,10 @@ fn own_spans(file: &[u8], ifd: &Ifd, l: Layout) -> Vec<Span> {
     out
 }
 
-/// Every byte range the update must leave alone: the header, every directory but IFD0, every out-of-line
-/// value but IFD0's `XMP` and `SubIFDs`, every strip, tile and JPEG thumbnail. A preview of ours that
-/// is being replaced is not in it. The in-place writes never touch these; the result is checked against
-/// them.
+/// Every byte range the update must leave alone: the header, every directory but IFD0, every
+/// out-of-line value but IFD0's `XMP`/`SubIFDs`, every strip, tile and JPEG thumbnail; a preview
+/// of ours being replaced excluded. In-place writes never touch these; the result is checked
+/// against them.
 fn protected(file: &[u8], tiff: &Tiff, l: Layout) -> Vec<Span> {
     fn walk(file: &[u8], ifd: &Ifd, l: Layout, first: bool, depth: usize, out: &mut Vec<Span>) {
         if depth > 16 {
@@ -509,34 +468,32 @@ fn protected(file: &[u8], tiff: &Tiff, l: Layout) -> Vec<Span> {
     out
 }
 
-/// Whether every span of `guarded` holds in `out` what it holds in `file`. A span `file` doesn't hold whole is
-/// never unchanged ([`inspect`] refuses such a file; clipping it to the file's length would excuse exactly the
-/// bytes an update appends there).
+/// Whether every span of `guarded` holds in `out` what it holds in `file`. A span `file` doesn't
+/// hold whole is never unchanged (clipping to the file's length would excuse exactly the bytes an
+/// update appends there).
 fn untouched(guarded: &[Span], file: &[u8], out: &[u8]) -> bool {
     guarded.iter().all(|&(s, e)| file.get(s..e).is_some_and(|f| out.get(s..e) == Some(f)))
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only: in the rewrite that reuses freed space, [`Out::place`] and [`Out::clear`] see no protected spans,
-    /// so only the read-back check after it stands between a write and the data the file still references.
+    /// Test-only: with it set, [`Out::place`]/[`Out::clear`] see no protected spans, so only the
+    /// read-back check stands between a write and referenced data.
     static PLACE_UNGUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The builder: the original file, rewritten in place where a freed slot is big enough, appended to
-/// (word-aligned) where it is not.
+/// The builder: the original, rewritten in place where a freed slot fits, appended (word-aligned) elsewhere.
 struct Out {
     bytes: Vec<u8>,
     layout: Layout,
-    /// Length of the original file: slots lie within it.
+    /// Length of the original: slots lie within it.
     original: usize,
     /// Ranges that must not be written: what the file still references, and what this update already wrote.
     protected: Vec<Span>,
 }
 
 impl Out {
-    /// Zero each of `spans` that lies within the original and overlaps nothing in `protected` (what the file still
-    /// references, and what this update wrote in place).
+    /// Zero each of `spans` within the original that overlaps nothing `protected`.
     fn clear(&mut self, spans: &[Span]) {
         for &(s, e) in spans {
             let keep = self.protected.iter().any(|p| overlaps(*p, (s, e)));
@@ -554,7 +511,7 @@ impl Out {
             self.bytes.push(0);
         }
     }
-    /// Append `data` (word-aligned); its offset.
+    /// Append `data` (word-aligned); returns its offset.
     fn block(&mut self, data: &[u8]) -> Result<u64> {
         self.align();
         let at = self.bytes.len();
@@ -565,8 +522,8 @@ impl Out {
         self.bytes.extend_from_slice(data);
         Ok(at as u64)
     }
-    /// Write `data` into `slot` when it fits there and nothing else the file references is in it (the
-    /// rest of the slot is zeroed); otherwise append it. Its offset.
+    /// Write `data` into `slot` when it fits and overlaps nothing referenced (rest of the slot
+    /// zeroed); otherwise append. Returns its offset.
     fn place(&mut self, data: &[u8], slot: Option<Span>) -> Result<u64> {
         if let Some((start, end)) = slot {
             let fits = end >= start
@@ -584,7 +541,7 @@ impl Out {
         }
         self.block(data)
     }
-    /// An entry for `data`: inside the entry when it fits, else placed (see [`Out::place`]).
+    /// An entry for `data`: inline when it fits, else placed (see [`Out::place`]).
     fn value(&mut self, tag: u16, field_type: u16, count: u64, data: &[u8], slot: Option<Span>) -> Result<RawEntry> {
         let l = self.layout;
         if data.len() <= l.inline() {
@@ -595,13 +552,12 @@ impl Out {
         l.put_offset(&mut offset, at)?;
         entry(l, tag, field_type, count, &offset)
     }
-    /// An ASCII (NUL-terminated) value.
     fn ascii(&mut self, tag: u16, text: &str, slot: Option<Span>) -> Result<RawEntry> {
         let mut data: Vec<u8> = text.bytes().filter(|b| *b != 0).collect();
         data.push(0);
         self.value(tag, ASCII, data.len() as u64, &data, slot)
     }
-    /// An offset-valued entry: LONG in a classic TIFF, LONG8 in a BigTIFF.
+    /// Offset-valued entry: LONG in a classic TIFF, LONG8 in a BigTIFF.
     fn offset_entry(&self, tag: u16, v: u64) -> Result<RawEntry> {
         let l = self.layout;
         if l.big {
@@ -612,7 +568,7 @@ impl Out {
             entry(l, tag, LONG, 1, &long(l.order, u32::try_from(v).map_err(|_| too_large())?))
         }
     }
-    /// A directory of `entries`, written sorted by tag as TIFF requires, followed by `next`; its offset.
+    /// A directory of `entries` (tag-sorted as TIFF requires) followed by `next`; its offset.
     fn directory(&mut self, mut entries: Vec<RawEntry>, next: u64, slot: Option<Span>) -> Result<u64> {
         entries.sort_by_key(|e| e.tag);
         let l = self.layout;
@@ -630,12 +586,10 @@ impl Out {
     }
 }
 
-/// Add (or replace) a baseline-JPEG preview IFD and the XMP packet of the DNG `file`, leaving the raw
-/// data and everything else byte for byte as it was (see the module docs). `jpeg` is the preview
-/// image (baseline, 8-bit, sRGB), `xmp` the XMP packet to embed.
-///
-/// A preview an earlier update of this app made is left out of the new `SubIFDs` list (its space is
-/// reused when the new one fits); other previews, made by the camera or another program, are kept.
+/// Add (or replace) a baseline-JPEG preview IFD and the XMP packet of the DNG `file`, leaving
+/// everything else byte for byte as it was (see the module docs). `jpeg` is the preview image
+/// (baseline, 8-bit, sRGB). A preview of ours is dropped from the new `SubIFDs` list (its space
+/// reused when the new one fits); camera/other previews are kept.
 pub fn update(file: &[u8], jpeg: &[u8], xmp: &[u8]) -> Result<Updated> {
     if jpeg.is_empty() || jpeg.len() > MAX_PREVIEW {
         return Err(RawError::Corrupt("the preview image is empty or too large".into()));
@@ -645,7 +599,7 @@ pub fn update(file: &[u8], jpeg: &[u8], xmp: &[u8]) -> Result<Updated> {
     }
     let frame = jpeg_frame(jpeg)?;
     let (tiff, head) = inspect(file)?;
-    // in place where the freed space allows; should that not read back as intended, append everything
+    // in place where freed space allows; if it doesn't read back as intended, append everything
     match build(file, jpeg, &frame, xmp, &tiff, &head, true) {
         Ok(done) => Ok(done),
         Err(_) => build(file, jpeg, &frame, xmp, &tiff, &head, false),
@@ -658,7 +612,6 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     let order = l.order;
     let first = tiff.ifds.first().ok_or_else(|| unsupported("it has no image directory"))?;
 
-    // the SubIFDs already there: which stay, which are ours from before
     let mut kept: Vec<u64> = Vec::new();
     let mut ours: Vec<&Ifd> = Vec::new();
     let mut list_slot: Option<Span> = None;
@@ -700,7 +653,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     }
     let replaced = ours.len();
 
-    // the space this update frees: IFD0, its XMP packet and SubIFDs list, and a single preview of ours
+    // slots this update frees: IFD0, its XMP packet and SubIFDs list, one preview of ours
     let none = (None, None, None, None, None, None);
     let (ifd0_slot, xmp_slot, old_dir, old_strip, old_bps, old_names) = if reuse {
         let old = if ours.len() == 1 { ours.first().copied() } else { None };
@@ -733,7 +686,6 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
         out.protected.clear();
     }
 
-    // the preview: its pixels, then the directory that describes them
     let jpeg_at = out.place(jpeg, old_strip)?;
     let mut bps = Vec::new();
     for _ in 0..3 {
@@ -767,7 +719,6 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     ];
     let preview_at = out.directory(preview, 0, old_dir)?;
 
-    // the SubIFDs list: what stays, then the new preview
     kept.push(preview_at);
     let (list_type, mut list) = if l.big { (IFD8, Vec::with_capacity(kept.len() * 8)) } else { (LONG, Vec::with_capacity(kept.len() * 4)) };
     for o in &kept {
@@ -775,10 +726,9 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     }
     let sub_entry = out.value(t::SUB_IFDS, list_type, kept.len() as u64, &list, list_slot)?;
 
-    // the XMP packet
     let xmp_entry = out.value(t::XMP, BYTE, xmp.len() as u64, xmp, xmp_slot)?;
 
-    // IFD0 again, naming both; every other entry as the bytes it was
+    // IFD0 again, naming both; other entries copied byte for byte
     let mut entries: Vec<RawEntry> = head.entries.iter().copied().filter(|e| e.tag != t::SUB_IFDS && e.tag != t::XMP).collect();
     entries.push(sub_entry);
     entries.push(xmp_entry);
@@ -788,9 +738,8 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     let at = l.header_offset_at();
     out.bytes.get_mut(at..at + l.offset_len()).ok_or_else(|| RawError::Corrupt("the header is cut short".into()))?.copy_from_slice(&header_offset);
 
-    // What this update replaced and didn't write over is cleared, so the file keeps no copy of it: a location or
-    // a keyword the user removed must not stay in its bytes, unreferenced (the old IFD0, its XMP packet and SubIFDs
-    // list, every preview of ours). Never a byte the file still references, nor one this update wrote.
+    // cleared, never left unreferenced in the bytes (a removed location/keyword must not survive);
+    // never a byte still referenced or written this update
     let mut superseded: Vec<Span> = Vec::new();
     superseded.extend(directory_slot(file, l, head.ifd0 as u64));
     superseded.extend(value_slot(file, first, t::XMP, l));
@@ -800,7 +749,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     }
     out.clear(&superseded);
 
-    // the result must read back the way it was built, and nothing the file still references moved
+    // the result must read back as built; nothing referenced may move
     let untouched = untouched(&guarded, file, &out.bytes);
     let check = Tiff::parse(&out.bytes)?;
     let new_first = check.ifds.first().ok_or_else(|| RawError::Corrupt("the rewritten file has no image directory".into()))?;

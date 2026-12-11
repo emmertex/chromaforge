@@ -1,9 +1,5 @@
-//! Where a filter comes from (an ABI v1.1 proposal): the manifest's `homepage`, `repository`,
-//! `changelog` and `license`, named as in `Cargo.toml`. The same checks as a plug-in's: this crate
-//! doesn't depend on the plug-in host, so `lcc-plugins` has a copy of this file, and `lcc-engine`
-//! tests that both agree. All optional and read leniently: a value the host can't use is dropped
-//! with a reason, never an install error. Nothing here touches the network; the links open only
-//! when the user (or an agent) asks.
+//! Filter `About` metadata (ABI v1.1): `homepage`, `repository`, `changelog`, `license`.
+//! Kept in sync with `lcc-plugins` (verified by `lcc-engine`). Lenient: invalid values are dropped with reasons.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -13,11 +9,10 @@ pub const MAX_LINK_BYTES: usize = 2048;
 /// Longest `license` the host keeps (an SPDX expression: `MIT OR Apache-2.0`).
 pub const MAX_LICENSE_BYTES: usize = 256;
 
-/// A plug-in's About fields, as [`About::parse`] kept them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct About {
-    /// The plug-in's web page (`https://`).
+    /// Its web page (`https://`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
     /// Its source code (`https://`).
@@ -26,17 +21,16 @@ pub struct About {
     /// What changed in each version (`https://`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
-    /// Its licence, as text (an SPDX expression, never a link).
+    /// Its licence as text (an SPDX expression, never a link).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
 }
 
-/// The manifest fields [`About`] reads.
 pub const ABOUT_FIELDS: &[&str] = &["homepage", "repository", "changelog", "license"];
 
 impl About {
-    /// The About fields of manifest JSON `raw`, and a line per value dropped (`"homepage: not an
-    /// https:// link"`). A field left out, `null` or an empty string is simply absent.
+    /// The About fields of manifest JSON `raw`, plus one line per dropped value (`"homepage: not an
+    /// https:// link"`). Missing, `null` or empty fields are absent.
     pub fn parse(raw: &Value) -> (About, Vec<String>) {
         let mut dropped = Vec::new();
         let mut text = |key: &str, max: usize| -> Option<String> {
@@ -82,14 +76,13 @@ impl About {
         (about, dropped)
     }
 
-    /// The repository's issues page, for a repository on `https://github.com/<owner>/<repo>` (or a
-    /// page inside one); `None` for any other host.
+    /// The issues page for a `https://github.com/<owner>/<repo>` link (or a page inside one); `None`
+    /// for any other host.
     pub fn issues(&self) -> Option<String> {
         github_issues(self.repository.as_deref()?)
     }
 
-    /// The fields as `plugin.list` shows them: each one present, plus `issues` when
-    /// [`About::issues`] has one.
+    /// The fields as `plugin.list` shows them, plus `issues` when known.
     pub fn info(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Default::default()));
         if let (Some(issues), Some(o)) = (self.issues(), v.as_object_mut()) {
@@ -99,17 +92,16 @@ impl About {
     }
 }
 
-/// A control character, or an invisible one that changes how the text around it reads: direction
-/// overrides and isolates (`U+202E` shows `txt.exe` as `exe.txt`), zero-width spaces and joiners,
-/// the byte-order mark, a soft hyphen.
+/// A control character, or an invisible one that changes how the text reads: bidi overrides and
+/// isolates (`U+202E` shows `txt.exe` as `exe.txt`), zero-width spaces and joiners, the BOM, a soft
+/// hyphen.
 fn hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
-/// The host of `https://` link `url`, lower-cased (`github.com`), or `None` when `url` isn't one
-/// the host shows: another scheme, no host, user info (`https://a.com@b.com/` hides its real
-/// host), a host that isn't ASCII letters, digits, dots and dashes (no look-alike letters), or
-/// whitespace anywhere.
+/// The lower-cased host of `https://` link `url` (`github.com`), or `None` when the host must not
+/// show it: another scheme, no host, user info (`https://a.com@b.com/` hides the real host),
+/// non-ASCII host bytes (no look-alikes), or whitespace.
 pub fn link_host(url: &str) -> Option<String> {
     if url.len() > MAX_LINK_BYTES || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
@@ -131,7 +123,6 @@ pub fn link_host(url: &str) -> Option<String> {
     ok.then(|| host.to_ascii_lowercase())
 }
 
-/// `https://github.com/<owner>/<repo>/issues` for a link to that repository or a page inside it.
 fn github_issues(url: &str) -> Option<String> {
     if !matches!(link_host(url)?.as_str(), "github.com" | "www.github.com") {
         return None;
@@ -145,7 +136,6 @@ fn github_issues(url: &str) -> Option<String> {
     valid_name(repo).then(|| format!("https://github.com/{owner}/{repo}/issues"))
 }
 
-/// A GitHub owner or repository name: 1-100 ASCII letters, digits, `.`, `_`, `-`, and not `.` or `..`.
 fn valid_name(s: &str) -> bool {
     (1..=100).contains(&s.len()) && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
@@ -155,7 +145,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The four fields are kept as given; a field left out has no value.
     #[test]
     fn keeps_the_fields_given() {
         let (a, dropped) = About::parse(&json!({
@@ -170,7 +159,7 @@ mod tests {
         assert_eq!(About::parse(&json!({"homepage": null, "license": ""})), (About::default(), vec![]), "null and empty are absent");
     }
 
-    /// Every hostile value is dropped with a reason that names its field; none panics.
+    /// Every hostile value is dropped with a reason naming its field; none panics.
     #[test]
     fn drops_what_it_cannot_use_and_says_why() {
         let huge = format!("https://example.com/{}", "a".repeat(MAX_LINK_BYTES));
@@ -203,7 +192,6 @@ mod tests {
             let key = raw.as_object().and_then(|o| o.keys().next()).cloned().unwrap_or_default();
             assert!(dropped.len() == 1 && dropped[0].starts_with(&format!("{key}: ")), "{raw}: {dropped:?}");
         }
-        // one bad field leaves the others
         let (a, dropped) = About::parse(&json!({"homepage": "http://x.com", "license": "MIT"}));
         assert_eq!((a.homepage, a.license.as_deref(), dropped.len()), (None, Some("MIT"), 1));
     }
@@ -215,7 +203,6 @@ mod tests {
         assert_eq!(link_host("https://xn--bcher-kva.example/").as_deref(), Some("xn--bcher-kva.example"));
     }
 
-    /// Report a Problem comes only from a GitHub repository, with or without a path after it.
     #[test]
     fn issues_only_for_a_github_repository() {
         let issues = |r: &str| About { repository: Some(r.into()), ..About::default() }.issues();

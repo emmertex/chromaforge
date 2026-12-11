@@ -1,11 +1,11 @@
-//! CIEDE2000 (Sharma, Wu, Dalal 2005) and Lab helpers.
+//! CIEDE2000 (Sharma, Wu, Dalal 2005).
 
-/// CIELAB of linear XYZ relative to D50 (Y = 1 white).
+/// Linear XYZ (D50, Y = 1 white) -> CIELAB.
 pub fn lab(xyz: [f64; 3]) -> [f64; 3] {
     lcc_color::lab::xyz_d50_to_lab(xyz)
 }
 
-/// CIEDE2000 colour difference between two Lab colours (kL = kC = kH = 1).
+/// CIEDE2000 (kL = kC = kH = 1).
 pub fn de2000(a: [f64; 3], b: [f64; 3]) -> f64 {
     let [l1, a1, b1] = a;
     let [l2, a2, b2] = b;
@@ -62,7 +62,7 @@ pub fn de2000(a: [f64; 3], b: [f64; 3]) -> f64 {
     d2.max(0.0).sqrt()
 }
 
-/// The `q` quantile (0..=1, nearest rank on the sorted values) of the finite values; 0 when there are none.
+/// `q` quantile (0..=1, nearest rank) of finite values; 0 if empty.
 pub fn quantile(values: &[f64], q: f64) -> f64 {
     let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
@@ -81,7 +81,7 @@ pub fn p95(values: &[f64]) -> f64 {
     quantile(values, 0.95)
 }
 
-/// Median and 95th percentile of a set of ΔE00 values (capped at 200, the calibration format's bound).
+/// Median and p95 ΔE00, capped at 200 (calibration format bound).
 pub fn summary(values: &[f64]) -> lcc_camdb::calibration::DeltaE {
     lcc_camdb::calibration::DeltaE { median: median(values).min(200.0) as f32, p95: p95(values).min(200.0) as f32 }
 }

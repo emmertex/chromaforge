@@ -1,11 +1,5 @@
-//! The built-in denoiser: what AI Denoise runs when no model has been installed, so it works out of the box.
-//!
-//! It is a [`TileRunner`] with the same contract as a model (four Bayer planes in, camera RGB at twice the plane
-//! size out), written from scratch and needing no file: the noise level of the photo is measured from the photo itself
-//! (Poisson-Gaussian: variance = a · signal + b; [`estimate_noise`], with a tile's own measure as the fallback), the
-//! four planes are cleaned together by block-matching collaborative filtering on variance-stabilised data
-//! ([`crate::bm3d`]; the non-local-means filter of [`crate::nlm`] is the fallback), which cleans harder as the noise
-//! grows, and the cleaned mosaic is demosaiced with edge-directed green and colour-difference red and blue.
+//! Built-in fallback [`TileRunner`] (4 Bayer planes -> 2x camera RGB): Poisson-Gaussian noise estimation,
+//! Anscombe + Hadamard + CBM3D ([`crate::bm3d`], NLM fallback [`crate::nlm`]), edge-directed demosaic.
 
 use crate::bayer::reflect;
 use crate::licence::{Commercial, Licence};

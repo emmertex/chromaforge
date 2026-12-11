@@ -1687,6 +1687,7 @@
   "Show in File Manager": "Hiện trong trình quản lý tệp",
   "Show in Finder": "Hiện trong trình quản lý tệp",
   "Show less": "Hiện ít hơn",
+  "Stop all": "Dừng tất cả",
   "Show on Map": "Hiện trên bản đồ",
   "Show overlay (O)": "Hiện lớp phủ (O)",
   "Show ratings, flags and edit badges": "Hiện xếp hạng, cờ và huy hiệu chỉnh sửa",
@@ -1822,6 +1823,7 @@
   "Th": "T5",
   "That includes the photos in the folders inside it.": "Bao gồm cả ảnh trong các thư mục bên trong.",
   "That key can't be used as a shortcut": "Phím đó không thể dùng làm phím tắt",
+  "The window started a fresh graphics device and carries on.": "Cửa sổ đã khởi động thiết bị đồ họa mới và tiếp tục hoạt động.",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "Đã cài mô hình SAM 3: Mặt nạ đối tượng và Mô tả đã sẵn sàng.",
   "The catalog has a format version (issue #102). Opening a library from an older {app} upgrades it; a library": "Catalog có phiên bản định dạng (issue #102). Mở thư viện từ {app} cũ hơn sẽ nâng cấp; thư viện",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "Cổng điều khiển (`--control`) đóng kết nối ngay khi nhận bất kỳ thứ gì không phải yêu cầu JSON",
@@ -2272,5 +2274,14 @@
   "Import to This Folder…": "Nhập vào thư mục này…",
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Sao chép ảnh từ một thư mục bạn chọn vào thư mục này; bạn có thể đổi điều đó ở bước xem lại",
   "Add to My Photos…": "Thêm vào Ảnh của tôi…",
-  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Cho xem lại ảnh trong thư mục này, rồi thêm vào catalog tại chỗ; không tệp nào bị đụng đến"
+  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Cho xem lại ảnh trong thư mục này, rồi thêm vào catalog tại chỗ; không tệp nào bị đụng đến",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Để trống để xóa phần đã tô. Văn bản mô tả nội dung cần vẽ vào đó.",
+  "Add to the Remove Selection": "Thêm vào vùng chọn cần xóa",
+  "Clear the Remove Selection": "Bỏ vùng chọn cần xóa",
+  "Undo Remove Selection Step": "Hoàn tác bước chọn vùng cần xóa",
+  "Describe what to paint, or use Remove to erase.": "Mô tả nội dung cần vẽ, hoặc dùng Xóa để tẩy bỏ.",
+  "Show Spot Pins": "Hiện ghim điểm",
+  "Show Spot Pins (H)": "Hiện ghim điểm (H)",
+  "+ New": "+ Mới",
+  "Start another Remove": "Bắt đầu một lần xóa khác"
 }

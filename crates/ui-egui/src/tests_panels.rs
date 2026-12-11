@@ -2807,12 +2807,14 @@ fn right_click_add_to_album_offers_a_new_album_when_there_is_none() {
     assert!(h.app.session.catalog.albums().all(|a| a.folder || a.is_smart()), "no plain album is left");
     let photo = lcc_catalog::PhotoId(h.app.session.visible_cloned()[1].0);
     h.step();
+    let before = h.app.session.selection.clone();
     let thumb = widget(&h, &format!("thumb:{}", photo.0));
     let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(h.app.session.selection.contains(photo), "right-click selects the photo");
+    // the right-click leaves the selection; New Collection… selects the photo before its dialog opens
+    assert_eq!(h.app.session.selection, before, "a right-click leaves the selection");
     let r = h.request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

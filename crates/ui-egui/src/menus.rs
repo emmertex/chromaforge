@@ -174,6 +174,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.maskOverlayMode", "Cycle Mask Overlay Mode", None, "View>Tool Overlay"),
     ("view.maskOverlayColor", "Cycle Mask Overlay Color", None, "View>Tool Overlay"),
     ("view.maskPins", "Show Mask Pins", None, "View>Tool Overlay"),
+    // {show?}: the Remove tool's pins and outlines (H in the Remove panel)
+    ("view.spotPins", "Show Spot Pins", None, "View>Tool Overlay"),
     ("view.maskOverlayAuto", "Automatically Toggle Mask Overlay", None, "View>Tool Overlay"),
     ("view.maskUnselectedPins", "Show Unselected Mask Pins", Some("Alt+V"), "View>Tool Overlay"),
     // {mode?: auto | always | selected | never}: when spot and mask pins show (steps to the next
@@ -426,8 +428,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.addCameraRoll", "Import Camera Roll…", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "Library"),
     ("library.validateDng", "Validate DNG Files", None, ""),
-    ("file.backupLibrary", "Back Up Catalog…", None, "File>Libraries"),
-    ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Libraries"),
+    ("file.backupLibrary", "Back Up Catalog…", None, "File>Catalog"),
+    ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Catalog"),
     ("photo.locate", "Locate Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
@@ -453,9 +455,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.watermark", "Edit Watermarks…", None, "Edit"),
     ("app.settings", "Settings…", Some("Cmd+,"), "Edit"),
     ("app.autoImportToggle", "Enable Auto Import", None, "File>Auto Import"),
-    ("app.newLibrary", "New Catalog…", None, "File>Libraries"),
-    ("app.openLibrary", "Open Catalog…", Some("Cmd+O"), "File>Libraries"),
-    ("app.renameLibrary", "Rename Catalog…", None, "File>Libraries"),
+    ("app.newLibrary", "New Catalog…", None, "File"),
+    ("app.openLibrary", "Open Catalog…", Some("Cmd+O"), "File"),
+    ("app.renameLibrary", "Rename Catalog…", None, "File>Catalog"),
     // libraries (crate::catalog_ui; the ids keep their older catalog name)
     ("catalog.new", "New Catalog…", None, ""),
     ("catalog.open", "Open Catalog…", None, ""),
@@ -464,7 +466,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
     ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
-    ("dialog.exportCatalog", "Export as Catalog…", None, "File>Libraries"),
+    ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     ("dialog.importCatalog", "Import from Another Catalog…", None, "File>More Imports"),
     crate::legacy::IMPORT_LIBRARY,
     ("app.recentLibraries", "Recent Catalogs", None, ""),
@@ -1963,6 +1965,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(json!({"maskPins": app.ui.mask_pins, "unselected": app.ui.mask_unselected_pins}))
         }
+        "view.spotPins" => {
+            app.ui.spot_pins = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.spot_pins);
+            Ok(json!({"spotPins": app.ui.spot_pins}))
+        }
         "view.maskOverlayAuto" => {
             app.ui.mask_overlay_auto = p.get("auto").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay_auto);
             app.ui.mask_overlay_hidden = false;
@@ -2217,22 +2223,18 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
-            let no_dialog = app.ui.dialog.is_none();
-            if no_dialog && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            if tool_done_acts(app) {
                 app.end_midi_interaction();
                 let _ = app.session.end_interaction();
                 app.ui.tool.clear();
-                if app.ui.right == RightPanel::Masking {
+                if app.ui.right == Masking {
                     crate::panels::masking::disarm(app);
                 }
-                // back to the panel shown before the tool (hidden if it was)
-                app.ui.right = app.ui.leave_tool();
-            } else if no_dialog && app.ui.right == Edit && app.ui.tool == "guidedUpright" {
-                // armed from the Edit panel's Transform section (issue #1684): Done only puts the tool
-                // down, the section stays where it is
-                app.end_midi_interaction();
-                let _ = app.session.end_interaction();
-                app.ui.tool.clear();
+                // back to the panel shown before the tool (hidden if it was); Guided Upright, armed from the Edit
+                // panel's Transform section (issue #1684), only puts the tool down
+                if matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+                    app.ui.right = app.ui.leave_tool();
+                }
             }
             Ok(Value::Null)
         }
@@ -3881,6 +3883,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if failed > 0 {
                     msg += &crate::i18n::tr_format!(", {failed} file{} not readable", if failed == 1 { "" } else { "s" }, failed = failed);
                 }
+                msg += &curve_import_note(v);
                 app.toast(&ctx, msg);
             }
             return Some(r);
@@ -3957,6 +3960,34 @@ fn thumb_size_view(app: &LccApp) -> bool {
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
+/// `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye, Masking) or Guided
+/// Upright (Transform section) is armed, no dialog. Otherwise Return is free (a loupe clip takes it:
+/// `video_ui::handle_keys`).
+pub(crate) fn tool_done_acts(app: &LccApp) -> bool {
+    use RightPanel::*;
+    app.ui.dialog.is_none() && (matches!(app.ui.right, Crop | Remove | RedEye | Masking) || (app.ui.right == Edit && app.ui.tool == "guidedUpright"))
+}
+
+/// Photo Merge ▸ Delete Sources has sources to delete for photo `id` (active when `None`).
+pub fn merge_sources_present(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    id.or(app.session.active()).and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
+}
+
+/// Open Original in Other Editor can hand over photo `id` (active when `None`): only app-readable file types
+/// (#2135); decided by extension alone, so no disk/share access while a menu is drawn.
+pub fn opens_original(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    app.services.open_with.is_some()
+        && id.or(app.session.active()).and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
+            lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
+            _ => false,
+        })
+}
+
+/// Show in Finder can show any of `ids`' files.
+pub fn can_reveal(app: &LccApp, ids: &[lcc_catalog::PhotoId]) -> bool {
+    (app.services.reveal.is_some() || app.services.reveal_many.is_some())
+        && ids.iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
+}
 
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
     if crate::video_ui::blocked(app, id) {
@@ -3970,9 +4001,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         return language.in_build();
     }
     match id {
-        "merge.deleteSourcesNow" => {
-            app.session.active().and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
-        }
+        "merge.deleteSourcesNow" => merge_sources_present(app, None),
         "library.selectOnlyActive" => app.session.active().is_some(),
         "view.loupeToggle" => app.session.active().is_some() || app.ui.view == ViewMode::Detail,
         "dialog.newDiskFolder" | "dialog.synchronizeFolder" => chosen_library_folder(app).is_ok(),
@@ -4008,23 +4037,8 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             master.is_some_and(|m| app.session.catalog.photos().any(|p| !p.deleted && p.id != id && (p.id == m || p.copy_of == Some(m))))
         }),
         "dialog.syncSnapshots" => app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| !p.versions.is_empty()),
-        "photo.openOriginalInExternal" => {
-            // only a file type the app reads can be handed over (#2135); the extension alone
-            // decides, so no disk or share is touched while a menu is drawn
-            app.services.open_with.is_some()
-                && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
-                    lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
-                    _ => false,
-                })
-        }
-        "app.showInFinder" => {
-            (app.services.reveal.is_some() || app.services.reveal_many.is_some())
-                && app
-                    .session
-                    .selected()
-                    .iter()
-                    .any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
-        }
+        "photo.openOriginalInExternal" => opens_original(app, None),
+        "app.showInFinder" => can_reveal(app, &app.session.selected()),
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
         "dialog.aiModels" => lcc_engine::segment::Segmenter::AVAILABLE,
@@ -4447,6 +4461,39 @@ pub(crate) fn unplaceable_note(skipped: &Value) -> String {
         return String::new();
     }
     crate::i18n::tr_format!("; {unplaceable} with a time the zone can't place", unplaceable = unplaceable)
+}
+
+/// Toast suffix for what `curve.importPresets` left out: first dropped preset and why (the reply lists all, reasons
+/// as untranslated engine text), then `…` if more. Empty when nothing was dropped, so a toast's count never hides a
+/// bad preset.
+fn curve_import_note(reply: &Value) -> String {
+    let dropped = reply["dropped"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some(first) = dropped.first() else { return String::new() };
+    let (name, reason) = (first["name"].as_str().unwrap_or_default(), first["reason"].as_str().unwrap_or_default());
+    let more = if dropped.len() > 1 { " …" } else { "" };
+    if name.is_empty() { format!(". {reason}{more}") } else { format!(". {name}: {reason}{more}") }
+}
+
+#[cfg(test)]
+mod curve_import_note_tests {
+    use super::*;
+
+    /// One unusable preset is named with its reason; a clean import adds nothing; several are marked; a reply
+    /// without the key (older engine) adds nothing.
+    #[test]
+    fn the_curve_import_toast_says_what_was_left_out() {
+        assert_eq!(curve_import_note(&json!({"dropped": []})), "");
+        assert_eq!(curve_import_note(&json!({})), "");
+        let one = json!({"dropped": [{"file": "a", "index": 1, "name": "Bad", "kind": "linear", "reason": "every channel is linear"}]});
+        let note = curve_import_note(&one);
+        assert!(note.contains("Bad") && note.contains("every channel is linear") && !note.contains('…'), "{note}");
+        let two = json!({"dropped": [
+            {"name": "", "reason": "5 more presets than the limit of 500"},
+            {"name": "Bad", "reason": "no name"},
+        ]});
+        let note = curve_import_note(&two);
+        assert!(note.contains("5 more presets") && note.contains('…') && !note.contains("no name"), "{note}");
+    }
 }
 
 #[cfg(test)]

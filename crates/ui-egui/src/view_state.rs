@@ -1,16 +1,3 @@
-//! Library ▸ View's three view-only switches: Lock Zoom Position (`view.lockZoomPosition`), Scroll By
-//! Row (`view.scrollByRow`) and Enable Mirror Image Mode (`view.mirrorImage`). None of them touches a
-//! photo, its edit or an export.
-//!
-//! - **Lock Zoom Position** (on, as the loupe always behaved): one zoom and pan for every photo.
-//!   Off: each photo keeps its own, remembered for the last [`MEMORY_LIMIT`] photos looked at and
-//!   restored when it is active again; a photo not seen yet opens at Fit.
-//! - **Scroll By Row**: a wheel notch moves the grid by whole rows ([`row_scroll`]).
-//! - **Mirror Image Mode**: the centre view (grid, loupe, compare, survey) and the filmstrip are
-//!   painted flipped left to right. [`around`] mirrors the shapes a pane painted about its centre;
-//!   [`mirror_input`] mirrors the pointer the same way, so what is under the cursor on screen is what
-//!   the pane (and its tools) act on, and a drag moves the way the hand moves.
-
 use std::collections::VecDeque;
 
 use egui::{Event, Pos2, Rect, Shape};
@@ -19,25 +6,21 @@ use lcc_catalog::PhotoId;
 use crate::LccApp;
 use crate::state::Zoom;
 
-/// Photos whose zoom and pan are remembered while Lock Zoom Position is off.
 pub const MEMORY_LIMIT: usize = 64;
 
-/// Per-photo zoom and pan memory, and the photo it was last tracking.
 #[derive(Debug, Default)]
 pub struct ViewState {
     last: Option<PhotoId>,
     /// Whether the viewer (the loupe) was showing last frame: a phone opens each photo at Fit ([`track_with`]).
     in_viewer: bool,
     memory: VecDeque<(PhotoId, Zoom, (f32, f32))>,
-    /// The rects painted mirrored since the last input, those the pointer is mirrored by, and
-    /// whether a press that began in one of them is still held.
+
     painted: Vec<Rect>,
     active: Vec<Rect>,
     grabbed: bool,
 }
 
 impl ViewState {
-    /// Remember `photo`'s view, newest last, dropping the oldest past [`MEMORY_LIMIT`].
     fn remember(&mut self, photo: PhotoId, zoom: Zoom, pan: (f32, f32)) {
         self.memory.retain(|(p, ..)| *p != photo);
         self.memory.push_back((photo, zoom, pan));
@@ -50,14 +33,11 @@ impl ViewState {
         self.memory.iter().find(|(p, ..)| *p == photo).map(|(_, z, pan)| (*z, *pan))
     }
 
-    /// Number of photos remembered.
     pub fn remembered(&self) -> usize {
         self.memory.len()
     }
 }
 
-/// Once per frame: when the active photo changed and zoom positions are unlocked, store the one
-/// left and restore the one arrived at.
 pub fn track(app: &mut LccApp) {
     track_with(app, crate::modern::phone(app));
 }
@@ -98,15 +78,11 @@ fn track_photo(app: &mut LccApp) {
     }
 }
 
-/// The scroll offset a wheel of `notches` (positive = down) from `top` lands on when the grid scrolls
-/// by whole rows: the top of the row `notches` rows below (above) the row `top` is in. A `top` in
-/// the middle of a row first snaps to that row's top when scrolling up. None for no rows or a
-/// non-finite input.
 pub fn row_scroll(rows: &[crate::panels::grid::GridRow], top: f32, notches: f32) -> Option<f32> {
     if rows.is_empty() || !top.is_finite() || !notches.is_finite() || notches == 0.0 {
         return None;
     }
-    // the row `top` is inside: the last one starting at or above it (within half a point)
+
     let at = rows.partition_point(|r| r.top <= top + 0.5).saturating_sub(1);
     let at_top = rows.get(at).is_some_and(|r| (r.top - top).abs() <= 0.5);
     let n = notches.abs().ceil().min(1000.0) as usize;
@@ -120,8 +96,6 @@ pub fn row_scroll(rows: &[crate::panels::grid::GridRow], top: f32, notches: f32)
     rows.get(target.min(rows.len() - 1)).map(|r| r.top)
 }
 
-/// Run `body` (a pane painting into `ui` inside `rect`); with Mirror Image Mode on, flip what it
-/// painted left to right about the centre of `rect` and remember the rect for [`mirror_input`].
 pub fn around<R>(app: &mut LccApp, ui: &mut egui::Ui, rect: Rect, body: impl FnOnce(&mut LccApp, &mut egui::Ui) -> R) -> R {
     if !app.ui.settings.mirror_image || !rect.is_finite() {
         return body(app, ui);
@@ -143,8 +117,6 @@ pub fn around<R>(app: &mut LccApp, ui: &mut egui::Ui, rect: Rect, body: impl FnO
     out
 }
 
-/// Start of a frame: forget the rects mirrored two frames ago, mirror this frame's pointer events
-/// by the ones the last frame painted.
 pub fn mirror_input(app: &mut LccApp, raw: &mut egui::RawInput) {
     if !app.ui.settings.mirror_image {
         app.view_state.grabbed = false;
@@ -152,7 +124,7 @@ pub fn mirror_input(app: &mut LccApp, raw: &mut egui::RawInput) {
         app.view_state.active.clear();
         return;
     }
-    // (the panes painted since the last input: a pane that stops being mirrored stops flipping)
+
     app.view_state.active = std::mem::take(&mut app.view_state.painted);
     let rects = app.view_state.active.clone();
     let mut grabbed = app.view_state.grabbed;
@@ -171,8 +143,6 @@ pub fn mirror_input(app: &mut LccApp, raw: &mut egui::RawInput) {
     app.view_state.grabbed = grabbed;
 }
 
-/// Where the pointer is for a pane mirrored in `rects`: mirrored about the centre of the rect it is
-/// in (or of the nearest one while a press that began inside is held).
 fn flip_pos(rects: &[Rect], pos: Pos2, grabbed: bool) -> Pos2 {
     let hit = rects
         .iter()
@@ -196,8 +166,6 @@ fn flip_rect(r: &mut Rect, mid: f32) {
     *r = Rect::from_min_max(Pos2::new(flip_x(r.max.x, mid), r.min.y), Pos2::new(flip_x(r.min.x, mid), r.max.y));
 }
 
-/// Mirror `shape` about the vertical line at `mid`. Text keeps its letters facing the right way and
-/// only moves; pictures (meshes) flip.
 fn flip(shape: &mut Shape, mid: f32) {
     match shape {
         Shape::Vec(v) => v.iter_mut().for_each(|s| flip(s, mid)),
@@ -213,7 +181,6 @@ fn flip(shape: &mut Shape, mid: f32) {
         Shape::Mesh(m) => {
             let m = std::sync::Arc::make_mut(m);
             m.vertices.iter_mut().for_each(|v| flip_pt(&mut v.pos, mid));
-            // (mirrored triangles wind the other way; egui does not cull)
         }
         Shape::QuadraticBezier(b) => b.points.iter_mut().for_each(|p| flip_pt(p, mid)),
         Shape::CubicBezier(b) => b.points.iter_mut().for_each(|p| flip_pt(p, mid)),

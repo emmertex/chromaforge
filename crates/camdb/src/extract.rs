@@ -1,16 +1,8 @@
-//! A database entry from a camera-native DNG: a DNG the camera wrote itself (Leica, Pentax, Ricoh, Hasselblad,
-//! phones…), whose `ColorMatrix1/2` and `ForwardMatrix1/2` are the maker's own calibration.
-//!
-//! DNGs written by a converter are refused: Adobe's (DNG Converter, Lightroom, Camera Raw, Photoshop), whose matrices
-//! are Adobe's profiles; darktable, RawTherapee, dnglab, LibRaw, dcraw, DxO and Capture One, whose matrices come
-//! from their own or third-party (often GPL) tables; and this app's own DNG export, whose matrices came from this database or a per-photo fit.
-//! The decision rests on the `Software` tag; a DNG without one is refused too, as its origin can't be told. Per-unit
-//! `CameraCalibration1/2` and the as-shot white are not copied: they describe one camera body and one photo.
+//! Extracts a `camdb` entry from a camera-native DNG (`ColorMatrix1/2`, `ForwardMatrix1/2`).
+//! Rejects DNGs without `Software` or written by converters (Adobe, darktable, RawTherapee, dnglab, LibRaw, dcraw, DxO, Capture One, self); omits per-unit `CameraCalibration1/2` and as-shot WB.
 use crate::{Entry, Error, Provenance, Source};
 
-/// Other raw converters that write DNGs, as (word in the `Software` tag, name to report), compared without case
-/// and ignoring spaces, hyphens and underscores. Their matrices come from their own or third-party (often GPL)
-/// tables, not from the camera maker, so they must never enter the database as camera-native.
+/// `(squashed_software_substring, display_name)` for third-party DNG converters.
 const THIRD_PARTY: &[(&str, &str)] = &[
     ("darktable", "darktable"),
     ("rawtherapee", "RawTherapee"),
@@ -24,10 +16,9 @@ const THIRD_PARTY: &[(&str, &str)] = &[
     ("phaseone", "Capture One"),
 ];
 
-/// Why `software` marks a DNG written by a converter, if it does.
+/// Returns rejection reason if `software` identifies a DNG converter.
 pub fn converter(software: &str) -> Option<String> {
     let lower = software.to_lowercase();
-    // (Adobe's words are `lcc_raw`'s list, which Update DNG refuses by too)
     if let Some(word) = lcc_raw::software::adobe_word(software) {
         return Some(format!("written by Adobe software (\"{software}\" contains \"{word}\"); Adobe-converted DNGs are never a source"));
     }
@@ -45,7 +36,6 @@ pub fn converter(software: &str) -> Option<String> {
     None
 }
 
-/// The entry a camera-native DNG supports, from its decoded header.
 pub fn from_info(info: &lcc_raw::RawInfo) -> Result<Entry, Error> {
     if info.format != lcc_raw::RawFormat::Dng {
         return Err(Error(format!("not a DNG ({:?})", info.format)));
@@ -76,7 +66,6 @@ pub fn from_info(info: &lcc_raw::RawInfo) -> Result<Entry, Error> {
     Ok(entry)
 }
 
-/// The entry a camera-native DNG file supports.
 pub fn from_dng(bytes: &[u8]) -> Result<Entry, Error> {
     let info = lcc_raw::probe_info(bytes).map_err(|e| Error(format!("can't read the DNG: {e}")))?;
     from_info(&info)
@@ -93,7 +82,6 @@ mod tests {
         info
     }
 
-    /// A small DNG with dual-illuminant matrices, written by our own DNG writer.
     fn dng() -> Vec<u8> {
         let (w, h) = (8usize, 8usize);
         let raw = lcc_raw::RawImage {
@@ -135,7 +123,6 @@ mod tests {
         assert!(e.color_matrix.iter().all(Option::is_some));
         assert_eq!(e.provenance.source, Source::NativeDng);
         assert_eq!(e.provenance.detail, "Software: Example X1 Ver.1.02");
-        // and it survives the maker-file format
         let text = crate::to_toml(std::slice::from_ref(&e)).unwrap();
         assert_eq!(crate::parse_toml(&text).unwrap(), vec![e]);
     }
@@ -148,7 +135,6 @@ mod tests {
         }
         assert!(from_info(&info(None)).is_err());
         assert!(from_info(&info(Some("  "))).is_err());
-        // our own DNG export writes the app's name: refused on the bytes path
         assert!(from_dng(&dng()).unwrap_err().0.contains("this app"));
     }
 
@@ -173,7 +159,6 @@ mod tests {
             let err = from_info(&info(Some(sw))).unwrap_err();
             assert!(err.0.contains(name), "{sw}: {err}");
         }
-        // a camera's own firmware string is not mistaken for a converter
         assert!(converter("Ver.1.02").is_none());
         assert!(converter("LEICA Q3 1.2.0").is_none());
     }

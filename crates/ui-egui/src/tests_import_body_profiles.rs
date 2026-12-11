@@ -1,5 +1,4 @@
 //! The Import dialog's camera profile rows (ported from OneSlips, LR-PROF-IMPORT-APPLY): one row
-//! per camera body on the card, each choosing its profile for this import.
 
 use std::time::Duration;
 

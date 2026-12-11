@@ -1,4 +1,4 @@
-//! Forgetting untouched Local browse records (see [`crate::local`]).
+//! Evicting untouched Local browse records (`crate::local`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -10,12 +10,11 @@ use crate::*;
 const OLD: &str = "2026-08-01T10:00:00";
 const NOW: &str = "2026-10-05T10:00:00";
 
-/// A Local record of `/pics/<folder>/IMG_<i>.JPG` as a browse catalogues it (with its baseline).
 fn local(c: &mut Catalog, folder: &str, i: u32) -> PhotoId {
     let id = c.alloc_photo_id();
     let mut p = Photo::new(id, Source::File { path: format!("/pics/{folder}/IMG_{i}.JPG") }, &format!("IMG_{i}.JPG"), "JPEG", 60, 40, OLD);
     p.meta.camera = "Cam".into();
-    p.meta.creator = "From EXIF".into(); // file metadata is part of the baseline, not a user change
+    p.meta.creator = "From EXIF".into(); // EXIF metadata is baseline, not a user edit
     p.focal_and_wb_for_test();
     p.local = true;
     p.set_local_baseline();

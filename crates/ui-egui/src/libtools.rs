@@ -1,12 +1,3 @@
-//! Library tools that live outside a single panel: the Painter (spray keywords, labels, flags,
-//! ratings, a metadata preset, develop settings, a rotation or the target collection onto photos
-//! in the grid), the grid cell style (compact / expanded, index numbers, extra badges) and the
-//! Metadata panel's field preset.
-//!
-//! Everything here is reached through UI commands (`tool.painter`, `view.gridCellStyle`,
-//! `metadata.panelPreset`); painting itself dispatches the engine's ordinary commands
-//! (`photo.setMeta`, `photo.label`, …), one undo step per photo.
-
 use crate::popup_typeahead::PopupItems;
 use std::collections::HashSet;
 
@@ -16,25 +7,23 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// What the painter sprays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PaintKind {
-    /// `value`: comma-separated keywords (`a|b` for hierarchy).
     Keywords,
-    /// `value`: red | yellow | green | blue | purple | none.
+
     Label,
-    /// `value`: pick | reject | none.
+
     Flag,
-    /// `value`: 0..5.
+
     Rating,
-    /// `value`: a metadata preset's name.
+
     MetadataPreset,
-    /// `value`: a develop preset's id.
+
     Settings,
-    /// `value`: left | right | flipHorizontal | flipVertical.
+
     Rotation,
-    /// Adds to (or erases from) the target collection; `value` unused.
+
     TargetCollection,
 }
 
@@ -71,7 +60,6 @@ impl PaintKind {
         }
     }
 
-    /// The value a freshly chosen kind starts with.
     pub fn default_value(self) -> &'static str {
         match self {
             PaintKind::Label => "red",
@@ -83,7 +71,6 @@ impl PaintKind {
     }
 }
 
-/// The painter: what it sprays and with which value.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Painter {
     pub kind: PaintKind,
@@ -91,7 +78,6 @@ pub struct Painter {
 }
 
 impl Painter {
-    /// Checks the value for its kind (`None` = nothing to paint, with why).
     pub fn new(kind: PaintKind, value: &str) -> Result<Painter, String> {
         let value = value.trim();
         let ok = match kind {
@@ -109,7 +95,6 @@ impl Painter {
         Ok(Painter { kind, value: value.to_string() })
     }
 
-    /// Does the photo already carry what this painter sprays? (Then a stroke started on it erases.)
     pub fn has(&self, p: &Photo, in_target: bool) -> bool {
         match self.kind {
             PaintKind::Keywords => keywords(&self.value).iter().all(|k| p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(k))),
@@ -117,13 +102,11 @@ impl Painter {
             PaintKind::Flag => Flag::parse(&self.value) == Some(p.flag),
             PaintKind::Rating => self.value.parse::<u8>().ok() == Some(p.rating),
             PaintKind::TargetCollection => in_target,
-            // applying again is harmless (presets) or meant (rotation): never erase
+
             PaintKind::MetadataPreset | PaintKind::Settings | PaintKind::Rotation => false,
         }
     }
 
-    /// The command that paints (or with `erase`, takes away) this painter's value on one photo;
-    /// `None` when there is nothing to do.
     pub fn command(&self, p: &Photo, erase: bool, in_target: bool) -> Option<(&'static str, Value)> {
         let ids = json!([p.id.0]);
         let has = self.has(p, in_target);
@@ -161,7 +144,7 @@ impl Painter {
                 },
                 json!({"ids": ids}),
             ),
-            // toggles: adds when out, removes when in (checked above)
+
             PaintKind::TargetCollection => ("album.toggleTarget", json!({"ids": ids})),
         })
     }
@@ -171,44 +154,40 @@ fn keywords(value: &str) -> Vec<String> {
     value.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect()
 }
 
-/// Grid cell style (the Square Grid's cells; the Photo Grid always shows photos edge to edge).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CellStyle {
-    /// One caption line.
     #[default]
     Compact,
-    /// Two header lines (index · name · size, then the exposure) and a footer with rating, flag and label.
+
     Expanded,
 }
 
-/// Library tool state kept in [`crate::state::UiState`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LibTools {
-    /// The Metadata panel's field preset ([`crate::panels::metadata::PRESETS`]).
     pub metadata_preset: String,
     pub cell_style: CellStyle,
-    /// Index numbers (the photo's position in the view) in the cells.
+
     pub cell_index: bool,
-    /// Thumbnail badges: keywords, collections, metadata conflict, remote (Immich) link.
+
     pub cell_badges: bool,
-    /// The running painter.
+
     #[serde(skip)]
     pub painter: Option<Painter>,
-    /// The kind and value the painter bar shows (kept while the painter is off).
+
     #[serde(skip)]
     pub last_painter: Option<Painter>,
-    /// The stroke in progress: erasing?, photos already painted.
+
     #[serde(skip)]
     pub stroke: Option<(bool, HashSet<PhotoId>)>,
-    /// Sidecar stats for the metadata-conflict badge: (egui time read, stat).
+
     #[serde(skip)]
     pub sidecar_stats: std::collections::HashMap<PhotoId, (f64, Option<lcc_catalog::SidecarStat>)>,
-    /// Photos whose sidecar another app changed (unchanged here), to read this frame.
+
     #[serde(skip)]
     pub auto_read: Vec<PhotoId>,
-    /// The sidecar version each auto-read was tried with (a broken file isn't retried every look).
+
     #[serde(skip)]
     pub auto_read_tried: std::collections::HashMap<PhotoId, Option<lcc_catalog::SidecarStat>>,
 }
@@ -230,12 +209,10 @@ impl Default for LibTools {
     }
 }
 
-/// UI commands of this module; `None`: not one of them.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
         "tool.painter" => painter_command(app, p),
         "tool.keywordPainter" => {
-            // the older single-keyword painter: `{keyword?}`
             let k = p.get("keyword").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
             painter_command(app, &json!({"kind": "keywords", "value": k, "stop": k.is_none()}))
         }
@@ -272,8 +249,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     })
 }
 
-/// `tool.painter {kind?, value?, stop?}`: start (or retarget) the painter; `{}` toggles it with the
-/// last kind and value; `stop: true` stops.
 fn painter_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let stop = p.get("stop").and_then(Value::as_bool).unwrap_or(false);
     let kind = p.get("kind").and_then(Value::as_str);
@@ -310,24 +285,18 @@ fn painter_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"painter": painter, "keyword": (painter.kind == PaintKind::Keywords).then_some(&painter.value)}))
 }
 
-/// Is the photo in the target collection (the Quick Collection unless one is set)?
 pub fn in_target(app: &LccApp, id: PhotoId) -> bool {
     let cat = &app.session.catalog;
     let target = app.session.target_album.filter(|a| cat.album(*a).is_some_and(|al| !al.is_smart() && !al.folder)).or_else(|| cat.quick_collection());
     target.and_then(|a| cat.album(a)).is_some_and(|al| al.photos.contains(&id))
 }
 
-/// Once per grid frame: a finished stroke ends (kept on the release frame so the click that ends
-/// it doesn't paint twice).
 pub fn end_stroke(app: &mut LccApp, ui: &egui::Ui) {
     if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
         app.ui.lib.stroke = None;
     }
 }
 
-/// While the painter runs, a grid cell paints instead of selecting: pressing on a photo starts a
-/// stroke (erasing when the photo already has the value, or with Alt), dragging over more photos
-/// sprays them. Returns `true` when the painter handled the cell.
 pub fn paint_cell(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, id: PhotoId) -> bool {
     let Some(painter) = app.ui.lib.painter.clone() else { return false };
     if resp.contains_pointer() {
@@ -358,7 +327,6 @@ pub fn paint_cell(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, id: Ph
     true
 }
 
-/// The painter bar over the grid while painting: what to spray, its value, Done.
 pub fn painter_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let Some(painter) = app.ui.lib.painter.clone() else { return };
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -405,7 +373,6 @@ pub fn painter_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::widgets::register(ui.ctx(), "painter:bar", r.response.rect);
 }
 
-/// The value control for the painter's kind; a change goes to `next`.
 fn value_editor(app: &mut LccApp, ui: &mut egui::Ui, painter: &Painter, next: &mut Option<(PaintKind, String)>) {
     let kind = painter.kind;
     let mut choose = |ui: &mut egui::Ui, items: Vec<(String, String)>| {
@@ -462,7 +429,6 @@ fn value_editor(app: &mut LccApp, ui: &mut egui::Ui, painter: &Painter, next: &m
             }
         }
         PaintKind::Settings => {
-            // only the rows in view are built (thousands of presets made every frame slow)
             let presets = &app.session.presets;
             let current = presets.iter().find(|m| m.id == painter.value).map(|m| m.name.clone()).unwrap_or_else(|| painter.value.clone());
             let r = egui::ComboBox::from_id_salt("painter-value")

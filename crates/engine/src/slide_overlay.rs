@@ -312,7 +312,6 @@ fn wrap_angle(a: f64, fallback: f64) -> f64 {
     if w <= -180.0 { 180.0 } else { w }
 }
 
-/// `s` cut at [`TEXT_MAX_CHARS`] characters.
 fn cut(s: &mut String) {
     if let Some((i, _)) = s.char_indices().nth(TEXT_MAX_CHARS) {
         s.truncate(i);
@@ -485,7 +484,6 @@ impl TextOverlay {
     }
 }
 
-/// The keys [`OverlaySettings::merged`] takes.
 const KEYS: &str = "identityPlate, ratingStars, texts, addText, addTextString, removeText, showWatermark, watermark";
 
 impl OverlaySettings {
@@ -511,7 +509,6 @@ impl OverlaySettings {
         self
     }
 
-    /// Does any overlay draw (on some photo)?
     pub fn any(&self) -> bool {
         let p = &self.identity_plate;
         (p.enabled && p.opacity > 0.0 && (!p.text.trim().is_empty() || !p.image.trim().is_empty()))

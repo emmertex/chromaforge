@@ -125,7 +125,6 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
     }
     // flat indices of the pixels `d` or more from the buffer's edge, row by row
     let inner = |d: usize| (d..bh - d).flat_map(move |y| y * bw + d..y * bw + bw - d);
-    // 1. directional greens
     let mut gh = vec![0f32; n];
     let mut gv = vec![0f32; n];
     for i in inner(MARGIN - 3) {
@@ -140,7 +139,6 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
         let (u, d) = (mos[i - bw], mos[i + bw]);
         gv[i] = super::clamp_between(super::hamilton_adams(u, d, c, mos[i - 2 * bw], mos[i + 2 * bw]), u, d);
     }
-    // 2. full candidates, and 3. their Lab
     // (`p` with channel `c` set to `v`, in registers: writing channels through an index and reading the pixel
     // back for its Lab stalled on store forwarding)
     let set = |p: [f32; 3], c: u8, v: f32| [if c == 0 { v } else { p[0] }, if c == 1 { v } else { p[1] }, if c >= 2 { v } else { p[2] }];
@@ -165,13 +163,11 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
     };
     let (rh, lh) = complete(&gh);
     let (rv, lv) = complete(&gv);
-    // homogeneity
     let dl = |a: &[f32; 3], b: &[f32; 3]| (a[0] - b[0]).abs();
     let dc = |a: &[f32; 3], b: &[f32; 3]| (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
     let mut hh = vec![0u8; n];
     let mut hv = vec![0u8; n];
     for i in inner(MARGIN - 1) {
-        // left, right, up, down
         let (l, r, u, d) = (i - 1, i + 1, i - bw, i + bw);
         let (a, b) = (lh[i], lv[i]);
         let dlh = [dl(&a, &lh[l]), dl(&a, &lh[r]), dl(&a, &lh[u]), dl(&a, &lh[d])];
@@ -183,7 +179,6 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
         hh[i] = (0..4).map(|k| u8::from(dlh[k] <= eps_l && dch[k] <= eps_c)).sum();
         hv[i] = (0..4).map(|k| u8::from(dlv[k] <= eps_l && dcv[k] <= eps_c)).sum();
     }
-    // 4. choose
     let mut out = Vec::with_capacity(tw * th);
     for i in inner(MARGIN) {
         let (mut sh, mut sv) = (0u32, 0u32);

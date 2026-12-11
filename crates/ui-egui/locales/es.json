@@ -1440,6 +1440,7 @@
   "Texture": "Textura",
   "That includes the photos in the folders inside it.": "Esto incluye las fotos de las carpetas que contiene.",
   "That key can't be used as a shortcut": "Esa tecla no se puede usar como método abreviado",
+  "The window started a fresh graphics device and carries on.": "La ventana ha iniciado un nuevo dispositivo gráfico y continúa.",
   "The SAM 3 model is installed: Object and Describe masks are ready.": "El modelo SAM 3 está instalado: las máscaras Objeto y Describir están listas.",
   "The download didn't work:": "La descarga no funcionó:",
   "The number at the end of the original name (IMG_0042 → 0042)": "El número al final del nombre original (IMG_0042 → 0042)",
@@ -1880,6 +1881,7 @@
   "A folder is being synchronized": "Se está sincronizando una carpeta",
   "Wait for the import to finish": "Esperar a que termine la importación",
   "Show less": "Mostrar menos",
+  "Stop all": "Detener todo",
   "Quit while tasks are running?": "¿Salir con tareas en curso?",
   "Exporting contact sheet": "Exportando hoja de contactos",
   "Reading folder": "Leyendo carpeta",
@@ -2877,5 +2879,14 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Copia las fotos de una carpeta que elijas a esta carpeta; en la revisión puedes cambiarlo",
   "Add to My Photos…": "Añadir a Mis fotos…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Revisa las fotos de esta carpeta y luego las añade al catálogo donde están; no se toca ningún archivo",
-  "Base curve": "Curva base"
+  "Base curve": "Curva base",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Déjalo vacío para quitar lo pintado. El texto describe qué pintar en su lugar.",
+  "Add to the Remove Selection": "Añadir a la selección para quitar",
+  "Clear the Remove Selection": "Borrar la selección para quitar",
+  "Undo Remove Selection Step": "Deshacer paso de la selección para quitar",
+  "Describe what to paint, or use Remove to erase.": "Describe qué pintar o usa Quitar para borrar.",
+  "Show Spot Pins": "Mostrar marcadores de puntos",
+  "Show Spot Pins (H)": "Mostrar marcadores de puntos (H)",
+  "+ New": "+ Nuevo",
+  "Start another Remove": "Empezar otra eliminación"
 }

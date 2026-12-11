@@ -4691,6 +4691,14 @@ name = "lcc-brand"
 version = "26.50.1"
 
 [[package]]
+name = "lcc-cable"
+version = "26.50.1"
+dependencies = [
+ "lcc-inpaint",
+ "rayon",
+]
+
+[[package]]
 name = "lcc-camdb"
 version = "26.50.1"
 dependencies = [
@@ -4981,6 +4989,7 @@ dependencies = [
  "lcc-actions",
  "lcc-audio-out",
  "lcc-brand",
+ "lcc-cable",
  "lcc-camdb",
  "lcc-camprof",
  "lcc-catalog",
@@ -5189,6 +5198,7 @@ dependencies = [
  "lcc-testkit",
  "lcc-tflite",
  "log",
+ "naga",
  "pollster 1.0.1",
  "wgpu",
 ]
@@ -5256,6 +5266,10 @@ dependencies = [
 name = "lcc-inpaint"
 version = "26.50.1"
 dependencies = [
+ "candle-core",
+ "lcc-onnxrt",
+ "lcc-testkit",
+ "log",
  "png 0.18.1",
  "rayon",
 ]
@@ -5442,6 +5456,7 @@ dependencies = [
  "dhat",
  "image",
  "lcc-brand",
+ "lcc-cable",
  "lcc-color",
  "lcc-develop",
  "lcc-fidelity",

@@ -1,17 +1,3 @@
-//! Help ▸ Check for Updates…: the auto updater's face ([`lcc_engine::update`]).
-//!
-//! The dialog is the whole flow in one window: what this build is, whether a newer release exists,
-//! what it says, and what the user can do about it — download it, install it and restart, or skip
-//! this version. The updater's state lives in the session (a check runs on a worker thread), so the
-//! window only reads `update.status` and dispatches `update.*`: nothing here has to survive a frame.
-//!
-//! When the user turns it on (the checkbox in this dialog, in Settings ▸ General or in the welcome
-//! dialog, saved in the app's own settings folder through `update.prefs`), one check runs shortly
-//! after the app starts. Only a host that sets [`LccApp::startup_update_check`] (the desktop app
-//! with a settings folder of its own) runs it: headless sessions, `--memory` and
-//! `<PREFIX>_NO_PREFS` runs never check at start. It never opens the dialog by itself: a found
-//! release is announced with a toast, so a start does not interrupt whatever the user is doing.
-
 use crate::json_ext::JsonExt as _;
 use serde_json::{Value, json};
 
@@ -22,20 +8,14 @@ use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// How long after start-up the automatic check runs (the app is busy opening the library).
 const STARTUP_DELAY_S: f64 = 4.0;
 
-/// How often a running check or download asks to be redrawn.
 const TICK_MS: u64 = 200;
 
-/// Pump the updater once a frame: the start-up check, the worker's result, and a repaint while
-/// something is in flight.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     if app.session.updater.poll() {
-        // what the dialog shows just changed (a check's answer, a download's outcome)
         ctx.request_repaint();
     }
-    // the install button asks for the keyboard once per time the dialog is up with a download ready
     if !matches!(app.ui.dialog, Some(Dialog::Update)) {
         ctx.data_mut(|d| d.remove::<bool>(egui::Id::new("update-install-focus")));
     }
@@ -67,7 +47,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             app.ui.update_pending = Some(available.version.clone());
         }
     }
-    // a start-up check that found something says so once, without opening a window
     if let Some(version) = app.ui.update_pending.clone()
         && let Some(available) = app.session.updater.available()
         && available.version == version
@@ -77,7 +56,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             app.toast(ctx, tr_format!("{app} {version} is available (Help ▸ Check for Updates…)", version = version));
         }
     }
-    // a staged file whose release is no longer on offer (a newer check replaced it) leaves nothing behind
     if app.session.updater.available().is_none()
         && let Some(staged) = app.session.updater.staged().cloned()
         && !matches!(app.ui.dialog, Some(Dialog::Update))
@@ -87,7 +65,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The dialog's body (the window frame is [`crate::panels::dialogs`]'s).
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let status = app.session.updater.status();
@@ -138,7 +115,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new(line).font(t.font(11.5)).color(t.text_dim));
             let self_update = a["selfUpdate"].as_bool().unwrap_or(true);
             if !self_update {
-                // installed by a package manager or by hand: this copy can't replace itself
                 let how = if a["packageManaged"].as_bool().unwrap_or(false) {
                     tr("{app} was installed by your package manager: install the update through it, or get it from the release page.")
                 } else {
@@ -148,7 +124,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 };
                 ui.label(egui::RichText::new(how).color(t.text_label));
             } else if a["verified"].as_bool().unwrap_or(false) {
-                // what the Download button does, in one sentence for every platform
                 let words = if a["offersInstall"].as_bool().unwrap_or(true) {
                     tr(
                         "Download will download the new version, verify that it was signed by the {app} authors, and offer to install it over this version.",
@@ -160,7 +135,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 };
                 ui.label(egui::RichText::new(words).color(t.text_label));
             } else {
-                // a build without an update key downloads nothing: say so, and offer the page instead
                 ui.label(
                     egui::RichText::new(tr(
                         "This build of {app} can't verify updates, so it doesn't download or install them: get the new version from its release page.",
@@ -171,7 +145,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             let notes = a["notes"].as_str().unwrap_or("").trim().to_string();
             if !notes.is_empty() {
                 ui.add_space(4.0);
-                // the release notes: the app's Markdown subset, like What's New
                 let clicked = egui::ScrollArea::vertical()
                     .id_salt("update-notes")
                     .max_height(crate::panels::dialogs::list_height(ui, 220.0))
@@ -190,7 +163,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         _ => last_checked(ui, &t, &status),
     }
 
-    // the download and the install
     ui.add_space(8.0);
     match download {
         "running" => {
@@ -235,7 +207,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         _ => {}
     }
 
-    // a failed check explains itself
     if check == "never"
         && let Some(why) = status.field("error").as_str()
     {
@@ -250,7 +221,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
 
-    // the buttons
     ui.add_space(10.0);
     let checking = check == "running";
     let downloading = download == "running";
@@ -259,7 +229,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         if button(ui, "button:updateCheck", tr("Check Again")) && !checking {
             let _ = app.session.execute("update.check", &json!({}));
         }
-        // a copy that can't replace itself is sent to the release page, never offered a download
         let can_verify = status.field("available").field("verified").as_bool().unwrap_or(false)
             && status.field("available").field("selfUpdate").as_bool().unwrap_or(true);
         if check == "found"
@@ -273,14 +242,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             let _ = app.session.execute("update.download", &json!({}));
         }
         if ready {
-            // the one thing left to do: highlighted, focused when it appears, and what Enter does
             let r = Button::new("Install and Relaunch").primary().widget("button:updateInstall").show(ui);
             let asked = egui::Id::new("update-install-focus");
             if !ui.data(|d| d.get_temp::<bool>(asked).unwrap_or(false)) {
                 ui.data_mut(|d| d.insert_temp(asked, true));
                 r.request_focus();
             }
-            // (nothing else has the keyboard: a focused button takes Enter itself)
             let enter = ui.ctx().memory(|m| m.focused().is_none()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if r.clicked() || enter {
                 install(app, ui.ctx());
@@ -292,7 +259,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             && let Some(version) = status.field("available").field("version").as_str()
             && button(ui, "button:updateSkip", tr("Skip This Version"))
         {
-            // the dialog stays open (its own Close or Esc ends it); this only stops the asking
             let _ = app.session.execute("update.dismiss", &json!({"version": version, "skipped": true}));
         }
     });
@@ -300,8 +266,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     settings(app, ui, &t);
 }
 
-/// How long ago the last check finished, in words: "just now" under 10 seconds, then seconds, minutes
-/// and hours (never days). A time in the future (a clock that moved back) reads as just now.
 fn ago_text(seconds: i64) -> String {
     match seconds {
         ..10 => tr("Last checked just now").to_string(),
@@ -313,8 +277,6 @@ fn ago_text(seconds: i64) -> String {
     }
 }
 
-/// Seconds until [`ago_text`] reads differently: the next second while it counts seconds, else the next
-/// minute (or hour) boundary.
 pub(crate) fn next_change(seconds: i64) -> u64 {
     let seconds = seconds.max(0);
     let unit = match seconds {
@@ -325,21 +287,17 @@ pub(crate) fn next_change(seconds: i64) -> u64 {
     (unit - seconds % unit) as u64
 }
 
-/// The "Last checked … ago" line (nothing before the first check). The window repaints when the words
-/// would change, so the line stays true without any input.
 fn last_checked(ui: &mut egui::Ui, t: &Tokens, status: &Value) {
     if let Some(seconds) = status.field("lastCheckedAgo").as_i64() {
         last_checked_line(ui, t, seconds);
     }
 }
 
-/// The "Last checked … ago" line for a check that finished `seconds` ago, repainting when its words change.
 pub(crate) fn last_checked_line(ui: &mut egui::Ui, t: &Tokens, seconds: i64) {
     ui.label(egui::RichText::new(ago_text(seconds)).font(t.font(11.5)).color(t.text_dim));
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(next_change(seconds)));
 }
 
-/// Install the downloaded file and relaunch, as the button and Enter both do.
 fn install(app: &mut LccApp, ctx: &egui::Context) {
     match app.session.execute("update.install", &json!({"confirm": true})) {
         Ok(v) => {
@@ -347,7 +305,6 @@ fn install(app: &mut LccApp, ctx: &egui::Context) {
                 app.toast(ctx, message);
             }
             if v.field("exit").as_bool().unwrap_or(false) {
-                // the installer or the replacement script needs this process gone
                 app.app_closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -356,7 +313,6 @@ fn install(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The two settings, and where the download lands.
 fn settings(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(8.0);
     ui.separator();
@@ -366,7 +322,6 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     register(ui.ctx(), "check:updateAtStartup", r.rect);
     let r = ui.checkbox(&mut prerelease, tr("Include prereleases (release candidates)"));
     register(ui.ctx(), "check:updatePrerelease", r.rect);
-    // not saved: the boxes show the stored values again next frame
     if check_at_startup != app.session.updater.prefs().check_at_startup || prerelease != app.session.updater.prefs().prerelease {
         let prerelease_changed = prerelease != app.session.updater.prefs().prerelease;
         if let Err(e) = app.session.execute("update.prefs", &json!({"checkAtStartup": check_at_startup, "prerelease": prerelease})) {
@@ -380,7 +335,6 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// `12.3 MB`.
 fn megabytes(bytes: u64) -> String {
     let mb = bytes as f64 / 1_048_576.0;
     if mb < 10.0 { format!("{mb:.1} MB") } else { format!("{:.0} MB", mb.floor()) }
@@ -398,7 +352,6 @@ fn link(ui: &mut egui::Ui, id: &str, label: &str) -> bool {
     r.clicked()
 }
 
-/// What `update.status` says, for the control channel and tests.
 pub fn status(app: &LccApp) -> Value {
     app.session.updater.status()
 }

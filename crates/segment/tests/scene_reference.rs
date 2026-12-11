@@ -1,12 +1,3 @@
-//! The scene model (EoMT-S COCO panoptic, `tue-mps/coco_panoptic_eomt_small_640_2x`) with its
-//! real weights.
-//!
-//! `{ENV_PREFIX}_SCENE_DIR=<model dir> cargo test -p lcc-segment --release --test scene_reference -- --nocapture`
-//! runs the model on a drawn landscape and on damaged copies of its checkpoint. With
-//! `{ENV_PREFIX}_SCENE_REF=<ref.safetensors>` (a reference file made with Hugging Face
-//! `transformers`, fp32 on the CPU, by a scratch script outside the repository) it is also
-//! compared with the reference stage by stage. Each test is skipped (passes) without its inputs.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -28,7 +19,6 @@ fn vec(t: &Tensor) -> Vec<f32> {
     t.to_device(&Device::Cpu).unwrap().to_dtype(candle_core::DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
 }
 
-/// Max |a − b| relative to the reference's max |b|.
 fn rel_err(name: &str, a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "{name}: length");
     let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
@@ -41,7 +31,6 @@ fn stage<'a>(stages: &'a [(&str, Tensor)], name: &str) -> &'a Tensor {
     &stages.iter().find(|(n, _)| *n == name).unwrap().1
 }
 
-/// A drawn landscape, 480 × 320: a blue sky with soft clouds over a green meadow.
 fn landscape() -> (Vec<u8>, usize, usize) {
     let (w, h) = (480usize, 320usize);
     let mut rgb = Vec::with_capacity(w * h * 3);
@@ -61,7 +50,6 @@ fn landscape() -> (Vec<u8>, usize, usize) {
     (rgb, w, h)
 }
 
-/// Mean of `plane` (a `w × h` grid) over the rows `y0..y1` (fractions of the height).
 fn band(plane: &[f32], w: usize, h: usize, y0: f32, y1: f32) -> f32 {
     let (a, b) = ((y0 * h as f32) as usize, (y1 * h as f32) as usize);
     let cells: Vec<f32> = (a..b).flat_map(|y| plane[y * w..(y + 1) * w].iter().copied()).collect();
@@ -94,7 +82,6 @@ fn the_real_model_finds_sky_above_a_meadow() {
     eprintln!("instances: {found:?}");
 }
 
-/// Copy `dir`'s checkpoint into a scratch folder, with `damage` applied to the weights' bytes.
 fn damaged_copy(dir: &Path, name: &str, damage: impl FnOnce(&mut Vec<u8>)) -> PathBuf {
     let out = std::env::temp_dir().join(format!("lcc-scene-damaged-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
@@ -113,7 +100,7 @@ fn a_damaged_real_checkpoint_is_an_error_not_a_panic() {
         return;
     };
     let (rgb, w, h) = landscape();
-    // cut short, a broken header, a header that claims more than there is, no weights at all
+
     let cases: Vec<(&str, Box<dyn FnOnce(&mut Vec<u8>)>)> = vec![
         ("truncated", Box::new(|b: &mut Vec<u8>| b.truncate(b.len() / 3))),
         ("header", Box::new(|b: &mut Vec<u8>| b.iter_mut().skip(8).take(64).for_each(|v| *v = b'#'))),
@@ -128,7 +115,7 @@ fn a_damaged_real_checkpoint_is_an_error_not_a_panic() {
         assert!(r.is_err(), "{name}: a damaged checkpoint loads");
         eprintln!("{name}: {}", r.err().map(|e| e.to_string()).unwrap_or_default());
     }
-    // weights scrambled (the header intact): it loads; whatever comes out, no panic and no NaN
+
     let d = damaged_copy(&dir, "scrambled", |b| {
         let header = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize + 8;
         for (i, v) in b.iter_mut().enumerate().skip(header) {
@@ -156,11 +143,9 @@ fn matches_reference() {
     let (h, w, _) = t.dims3().unwrap();
     let img: Vec<u8> = t.flatten_all().unwrap().to_vec1::<u8>().unwrap();
 
-    // preprocessing: Pillow bilinear, exact up to Pillow's own rounding
     let (pixels, iw, ih) = SceneModel::preprocess(&img, w, h).unwrap();
     assert!(rel_err("pixels", &pixels, &vec(&r["eomt_pixels"])) < 1e-3);
 
-    // the network on the reference input, stage by stage
     let raw = model.raw(&r["eomt_pixels"]).unwrap();
     for (ours, theirs) in [("emb", "eomt_emb"), ("layer8", "eomt_layer8"), ("final", "eomt_final"), ("upscaled", "eomt_upscaled")] {
         assert!(rel_err(ours, &vec(stage(&raw.stages, ours)), &vec(&r[theirs])) < 1e-3, "{ours}");

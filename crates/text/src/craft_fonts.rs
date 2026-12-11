@@ -1,26 +1,15 @@
-//! Fonts from craft-fonts (https://github.com/storytold/craft-fonts): the Japanese and Chinese
-//! (and Arabic) faces the app ships when built with `CRAFT_FONTS_DIR`.
-//!
-//! This crate does not embed them itself: the app already embeds them once (the engine's build
-//! script), and a second `include_bytes!` would put a second copy into the binary. Instead the
-//! fonts are handed to this crate at runtime with [`install`] (the host passes its embedded
-//! list), or read from a craft-fonts checkout with [`load_dir`] / [`install_from_env`] (tests,
-//! tools). Every [`crate::FontDb`] created afterwards registers them as fallbacks. Every user of
 //! the list must work when it is empty. Ported from PhotoCraft's `text::craft_fonts` (MIT).
 
 use std::sync::{Arc, PoisonError, RwLock};
 
-/// A craft-fonts face.
 #[derive(Clone)]
 pub struct CraftFont {
     pub family: String,
     pub style: String,
-    /// ISO 15924 scripts the font is for, e.g. `"Jpan"`.
     pub scripts: Vec<String>,
     pub bytes: FontBytes,
 }
 
-/// Font file bytes: embedded in the binary, or loaded at runtime.
 #[derive(Clone)]
 pub enum FontBytes {
     Static(&'static [u8]),
@@ -42,26 +31,21 @@ impl std::fmt::Debug for CraftFont {
     }
 }
 
-/// The preferred UI family for Japanese.
 pub const UI_JAPANESE_FAMILY: &str = "BIZ UDPGothic";
 
 impl CraftFont {
-    /// True for a font meant for Japanese text.
     pub fn is_japanese(&self) -> bool {
         self.covers("Jpan")
     }
 
-    /// Whether the font is meant for `script` (ISO 15924).
     pub fn covers(&self, script: &str) -> bool {
         self.scripts.iter().any(|s| s == script)
     }
 
-    /// True for a Mincho (serif) face.
     pub fn is_mincho(&self) -> bool {
         self.family.contains("Mincho")
     }
 
-    /// True for a font meant for any CJK script.
     pub fn is_cjk(&self) -> bool {
         self.scripts.iter().any(|s| matches!(s.as_str(), "Hans" | "Hant" | "Jpan" | "Kore" | "Hang" | "Hani"))
     }
@@ -69,21 +53,16 @@ impl CraftFont {
 
 static INSTALLED: RwLock<Vec<CraftFont>> = RwLock::new(Vec::new());
 
-/// Makes `fonts` available to every [`crate::FontDb`] created afterwards (replaces earlier ones).
 pub fn install(fonts: Vec<CraftFont>) {
     *INSTALLED.write().unwrap_or_else(PoisonError::into_inner) = fonts;
 }
 
-/// The installed craft fonts (empty unless [`install`] was called).
 pub fn installed() -> Vec<CraftFont> {
     INSTALLED.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Largest font file [`load_dir`] reads (the biggest craft-fonts face is ~16 MB).
 const MAX_FONT_FILE: u64 = 64 * 1024 * 1024;
 
-/// Reads every font in a craft-fonts checkout's `fonts/manifest.txt`
-/// (`family | style | file | scripts | ...` per line).
 pub fn load_dir(dir: &std::path::Path) -> Result<Vec<CraftFont>, String> {
     let manifest = dir.join("fonts/manifest.txt");
     let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
@@ -109,11 +88,6 @@ pub fn load_dir(dir: &std::path::Path) -> Result<Vec<CraftFont>, String> {
     Ok(out)
 }
 
-/// Loads and installs the checkout named by `CRAFT_FONTS_DIR` (a relative path resolves against
-/// the current directory, then its ancestors). Returns how many fonts were installed; 0 when
-/// the variable is unset or the checkout is unreadable. The checkout is read once per process:
-/// later calls install the same font data again, so a face a [`crate::FontDb`] already holds
-/// stays identical to the installed one (callers compare them by address).
 pub fn install_from_env() -> usize {
     static LOADED: std::sync::Mutex<Option<(std::ffi::OsString, Vec<CraftFont>)>> = std::sync::Mutex::new(None);
     let key = std::env::var_os("CRAFT_FONTS_DIR").unwrap_or_default();
@@ -151,16 +125,12 @@ fn load_from_env() -> Vec<CraftFont> {
     Vec::new()
 }
 
-/// The Japanese craft fonts in UI preference order: BIZ UDPGothic Regular first, then its other
-/// styles, then the rest in manifest order.
 pub fn japanese_for_ui() -> Vec<CraftFont> {
     let mut v: Vec<CraftFont> = installed().into_iter().filter(|f| f.is_japanese()).collect();
     v.sort_by_key(|f| (f.family != UI_JAPANESE_FAMILY, f.style != "Regular"));
     v
 }
 
-/// Japanese craft font families (each once) for document fallback: sans (Gothic) first, then
-/// Mincho. Serif runs reorder them with [`mincho_first`].
 pub fn japanese_families() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for f in japanese_for_ui() {
@@ -172,7 +142,6 @@ pub fn japanese_families() -> Vec<String> {
     v
 }
 
-/// Chinese (Simplified or Traditional) craft font families.
 pub fn chinese_families() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for f in installed().into_iter().filter(|f| f.covers("Hans") || f.covers("Hant")) {
@@ -183,8 +152,6 @@ pub fn chinese_families() -> Vec<String> {
     v
 }
 
-/// `fallback` with the Japanese craft Mincho families moved ahead of the craft Gothic one, in
-/// place (the CJK script order around them is unchanged). For serif runs.
 pub fn mincho_first(fallback: &[String]) -> Vec<String> {
     let craft = japanese_families();
     let slots: Vec<usize> = fallback.iter().enumerate().filter(|(_, f)| craft.contains(f)).map(|(i, _)| i).collect();
@@ -199,8 +166,6 @@ pub fn mincho_first(fallback: &[String]) -> Vec<String> {
     out
 }
 
-/// A family name that reads as serif (Mincho, Song/Ming, Myeongjo, Times …): its Japanese
-/// fallback should be a Mincho face rather than a Gothic one.
 pub fn is_serif_family(name: &str) -> bool {
     let tokens = family_tokens(name);
     let has = |w: &str| tokens.iter().any(|t| t == w);
@@ -232,9 +197,6 @@ pub fn is_serif_family(name: &str) -> bool {
     SERIF.iter().any(|s| has(s)) || tokens.windows(2).any(|w| matches!(w, [a, b] if a == "book" && b == "antiqua"))
 }
 
-/// The words of a family name, lower-cased: split at anything that is not a letter or digit and
-/// at lower-to-upper case changes, so "Noto Serif JP", "Noto-Serif" and "NotoSerifJP" all hold
-/// "serif" while "Sometimes" or "Flaming" hold no serif word.
 fn family_tokens(name: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -327,7 +289,6 @@ mod tests {
 
     #[test]
     fn installing_from_env_again_keeps_the_same_font_data() {
-        // a parallel test re-installing must not swap the data under a FontDb built earlier
         if install_from_env() == 0 {
             lcc_testkit::skip!(Fonts, "CRAFT_FONTS_DIR not set");
             return;

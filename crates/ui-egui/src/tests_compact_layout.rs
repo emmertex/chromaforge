@@ -1,6 +1,4 @@
-//! The Compact layout (Settings ▸ General ▸ Layout, `view.compactLayout`): Classic's panels drawn
-//! denser. Switching between Classic, Compact and Modern keeps the photo's edit and the open
-//! panel; Classic draws exactly as without Compact.
+//! Compact layout (`view.compactLayout`) tests.
 
 use serde_json::json;
 
@@ -28,11 +26,9 @@ fn exposure(h: &Headless) -> f64 {
     h.app.session.develop_of(id).expect("its edit").light.exposure
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn compact_is_denser_and_switching_keeps_the_edit_the_panel_and_a_dragged_width() {
     let mut h = develop();
-    // compact is denser and switching keeps the edit and the panel
     {
         run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.7}));
         let panel = h.app.ui.right;
@@ -47,13 +43,11 @@ fn compact_is_denser_and_switching_keeps_the_edit_the_panel_and_a_dragged_width(
         assert_eq!(exposure(&h), 0.7, "the edit stays");
         assert_eq!(h.app.ui.right, panel, "the panel stays");
 
-        // Modern overrides Compact; Compact again turns Modern off
         run(&mut h, "view.modernLayout", json!({"on": true}));
         assert!(!h.app.compact() && !crate::theme::compact(&h.view.ctx));
         run(&mut h, "view.compactLayout", json!({"on": true}));
         assert!(!h.app.ui.modern.enabled && h.app.compact());
 
-        // back to Classic: the very same style and header as before
         run(&mut h, "view.compactLayout", json!({"on": false}));
         h.step();
         assert_eq!(*h.view.ctx.global_style(), *classic_style, "Classic's style is untouched");
@@ -63,7 +57,6 @@ fn compact_is_denser_and_switching_keeps_the_edit_the_panel_and_a_dragged_width(
     }
 }
 
-/// Draws a few passes so every name column has seen all of its rows.
 fn redraw(h: &mut Headless) {
     for _ in 0..3 {
         h.step();
@@ -79,7 +72,6 @@ fn compact_name_columns_fit_each_section_and_a_flyout_never_moves_the_tracks_aro
     run(&mut h, "view.compactLayout", json!({"on": true}));
     redraw(&mut h);
     let compact = rect(&h, "slider:light.exposure").expect("Exposure, compact");
-    // Basic's column fits its own names, shorter than the widest name of every control
     assert!(compact.width() >= classic.width(), "compact track {compact:?} vs classic {classic:?}");
     let before = rect(&h, "slider:optics.distortion").expect("Distortion");
     h.app.ui.toggle_flyout("defringe");
@@ -104,8 +96,6 @@ fn shaded_tracks_run_dark_to_light_and_survive_hostile_positions() {
     assert_eq!(lcc_develop::controls::find("light.exposure").map(|c| c.shade), Some(Shade::Ramp));
 }
 
-/// Settings ▸ Generative Fill (where the Remove panel's Generative tool sends you for an API key) opens the section
-/// that holds it, with the services' key fields in view, in Classic and in Compact alike.
 #[test]
 fn settings_open_on_generative_fill_in_classic_and_compact() {
     for compact in [false, true] {
@@ -125,8 +115,6 @@ fn settings_open_on_generative_fill_in_classic_and_compact() {
     }
 }
 
-/// Develop at the Compact layout (or Classic), Basic and Lens Corrections open, Defringe open, every
-/// name column settled.
 fn develop_at(compact: bool) -> Headless {
     let mut h = develop();
     run(&mut h, "view.compactLayout", json!({"on": compact}));
@@ -136,19 +124,13 @@ fn develop_at(compact: bool) -> Headless {
     h
 }
 
-/// A widget's rect, by its id or an icon button's (`icon:` / `button:` prefixes).
 fn button(h: &Headless, id: &str) -> Option<egui::Rect> {
     rect(h, &format!("icon:{id}")).or_else(|| rect(h, &format!("button:{id}")))
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn compact_edit_panel_rows_columns_and_tools_line_up() {
     let mut h = develop_at(true);
-    // compact starts with basic and its treatment row
-    // LAYOUT-DENSE (OneSlips' 23e2bec5c, 703ccb4f9): Compact has no "Edit" header above the sections:
-    // Basic's banded header comes first (under the tool profile's row), and Auto · B&W | HDR and white balance
-    // are its first rows; Browse Profiles is in the tool row above the panels, as in Classic.
     {
         let basic = rect(&h, "section:light").expect("Basic");
         let auto = button(&h, "auto").expect("Auto");
@@ -158,8 +140,6 @@ fn compact_edit_panel_rows_columns_and_tools_line_up() {
         let wb = button(&h, "wbPicker").expect("the white balance selector");
         assert!(wb.top() >= auto.bottom() - 0.5, "white balance {wb:?} under Auto {auto:?}");
     }
-    // compact treatment buttons share one right aligned row
-    // Auto, B&W and HDR stand on one row, right-aligned on the rows' right margin.
     {
         let ids = ["auto", "treatment-bw", "hdr"];
         let rects: Vec<egui::Rect> = ids.iter().map(|id| button(&h, id).unwrap_or_else(|| panic!("{id}"))).collect();
@@ -171,21 +151,14 @@ fn compact_edit_panel_rows_columns_and_tools_line_up() {
         let right = basic.right() - crate::widgets::PAD_R;
         assert!((rects[2].right() - right).abs() <= 1.5, "HDR {:?} ends at the right margin {right}", rects[2]);
     }
-    // compact section headers outrank sub tool rows
-    // Compact section headers are the loud rows (a band, taller than a sub-tool row) and sub-tool rows
-    // the quiet ones; in Classic the boxed sub-tool row is as tall as a section header.
     {
         let (sec, fly) = (rect(&h, "section:optics").expect("Lens Corrections"), rect(&h, "flyout:defringe").expect("Defringe"));
         assert!(sec.height() > fly.height(), "the section header {sec:?} is taller than the sub-tool row {fly:?}");
-        // the band stands off the chrome in every theme, so the header reads louder than the rows
         for kind in crate::theme::ThemeKind::ALL {
             let t = crate::theme::Tokens::for_kind(kind);
             assert_ne!(t.section_band, t.chrome, "{kind:?}");
         }
     }
-    // compact slider names and tracks share one column
-    // A Compact section's slider names end on one column and its tracks start on one, from Basic's
-    // first slider to its last; Lens Corrections' rows start on the same left margin.
     {
         let ids = ["light.exposure", "light.contrast", "light.blacks", "color.vibrance"];
         let labels: Vec<egui::Rect> = ids.iter().map(|c| rect(&h, &format!("sliderLabel:{c}")).unwrap_or_else(|| panic!("{c}"))).collect();
@@ -201,9 +174,6 @@ fn compact_edit_panel_rows_columns_and_tools_line_up() {
         let distortion = rect(&h, "sliderLabel:optics.distortion").expect("Distortion");
         assert!((distortion.left() - left).abs() < 0.5, "{distortion:?}");
     }
-    // compact original photo box toggles the unedited view
-    // The Compact histogram's Original Photo box shows the unedited photo while ticked
-    // (`view.showOriginal`); Classic has no such box.
     {
         use crate::state::BeforeAfter;
         assert!(rect(&h, "check:originalPhoto").is_some(), "the box is under the histogram");
@@ -219,9 +189,6 @@ fn compact_edit_panel_rows_columns_and_tools_line_up() {
         redraw(&mut h);
         assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "unticked: the edit again");
     }
-    // compact tool row spaces the tools evenly and ends with reset
-    // The tool row (OneSlips' fe1eb033d): in Compact every tool and Reset share one evenly spaced row
-    // under the histogram, and Reset resets the photo; Classic's row has no Reset of its own.
     {
         let ids = ["toolsEdit", "crop", "remove", "redeye", "masking", "profileBrowser", "toolsReset"];
         let rects: Vec<egui::Rect> = ids.iter().map(|id| button(&h, id).unwrap_or_else(|| panic!("{id}"))).collect();
@@ -239,8 +206,6 @@ fn compact_edit_panel_rows_columns_and_tools_line_up() {
     }
 }
 
-/// Classic's Edit panel is as it was without Compact (Auto · B&W | HDR at the top of Basic, as there), the boxed sub-tool row as tall
-/// as a section header, no Original Photo box under the histogram and no Reset in the tool row.
 #[test]
 fn classic_keeps_its_edit_panel_layout() {
     let classic = develop_at(false);
@@ -253,8 +218,6 @@ fn classic_keeps_its_edit_panel_layout() {
     assert!(button(&classic, "toolsReset").is_none(), "Classic's tool row has no Reset");
 }
 
-/// The Compact histogram draws RGB Overlap as three filled areas that add up toward grey where
-/// they overlap, not as lines.
 #[test]
 fn compact_histogram_draws_filled_areas() {
     use lcc_raster::{Histogram, HistogramScale};
@@ -272,16 +235,13 @@ fn compact_histogram_draws_filled_areas() {
         assert!(m.indices.len() >= 6, "the area has triangles");
         assert!(m.vertices.iter().all(|v| v.color == fill && v.color.a() == 0), "the fills add up (premultiplied, no alpha)");
         assert!(m.vertices.iter().all(|v| plot.expand(0.5).contains(v.pos)), "inside the plot");
-        // a filled area: points on the plot's floor as well as above it
         assert!(m.vertices.iter().any(|v| (v.pos.y - plot.bottom()).abs() < 0.01) && m.vertices.iter().any(|v| v.pos.y < plot.bottom() - 1.0));
     }
-    // where all three overlap they add up toward a light grey, as Lightroom Classic's histogram
     let sum = |k: fn(egui::Color32) -> u8| crate::panels::histogram::SOFT_FILLS.iter().map(|c| u32::from(k(*c))).sum::<u32>();
     let (r, g, b) = (sum(|c| c.r()), sum(|c| c.g()), sum(|c| c.b()));
     assert!(r > 160 && g > 160 && b > 160 && r.abs_diff(g) < 30 && g.abs_diff(b) < 30, "{r} {g} {b}");
 }
 
-/// Develop at the Compact layout with `sections` open, every name column settled.
 fn compact_with(sections: &[&str]) -> Headless {
     let mut h = develop();
     run(&mut h, "view.compactLayout", json!({"on": true}));
@@ -290,18 +250,13 @@ fn compact_with(sections: &[&str]) -> Headless {
     h
 }
 
-/// The right edge of the panel's value column: where the slider values of the open sections end.
 fn value_column(h: &Headless) -> f32 {
     h.app.widgets.iter().filter(|(w, _)| w.starts_with("sliderValue:")).map(|(_, r)| r.right()).fold(f32::NEG_INFINITY, f32::max)
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn compact_rows_stay_in_the_value_column_whatever_is_open() {
     let mut h = compact_with(&["mixer"]);
-    // compact mixer adjust row stays in the column
-    // The Color Mixer's Adjust row: its caption and HSL | Color fit the panel's column, the track ending on the value
-    // column like the sliders under it (the caption pushed it past the column's right edge).
     {
         let hsl = button(&h, "mixerAdjust-hsl").expect("HSL");
         let color = button(&h, "mixerAdjust-color").expect("Color");
@@ -310,9 +265,6 @@ fn compact_rows_stay_in_the_value_column_whatever_is_open() {
         assert!(color.right() <= right + 0.5, "Color {color:?} ends on the value column {right}");
         assert!(hsl.left() < color.left() && hsl.width() > 20.0, "HSL {hsl:?} then Color {color:?}");
     }
-    // compact treatment row ends on the value column with a scroll bar
-    // With every section open (the panel scrolls, so it has a scroll bar) Auto · B&W | HDR still end on the value
-    // column, not past it.
     {
         h.app.ui.open_sections =
             ["light", "curve", "mixer", "grading", "detail", "optics", "geometry", "effects", "calibration"].map(str::to_string).to_vec();
@@ -321,8 +273,6 @@ fn compact_rows_stay_in_the_value_column_whatever_is_open() {
         let exposure = rect(&h, "sliderValue:light.exposure").expect("Exposure's value");
         assert!(hdr.right() <= exposure.right() + 0.5, "HDR {hdr:?} ends on the value column {exposure:?}");
     }
-    // compact upright mode name is no larger than a slider name row
-    // The Transform section names its Upright mode on a row no taller than the sliders, in Compact.
     {
         h.app.ui.open_sections = vec!["geometry".to_string()];
         redraw(&mut h);

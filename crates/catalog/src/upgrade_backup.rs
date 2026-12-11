@@ -1,15 +1,4 @@
-//! Copy first, then upgrade: before a library's catalog is rewritten in a newer format (the v3 →
-//! v4 migration, or a v4 store marked with this build's format version), the files an older
-//! build reads are copied to `backups/before-v<N> <time>/` and checked byte for byte. Only then
-//! is the library itself upgraded, so the version that made it can still open the copy, and the
-//! user can go back by opening that folder with it (or copying its files back).
-//!
-//! The copy is made in a hidden `.before-v<N> <time>.partial` folder that is renamed into place
-//! only once every file is copied, synced and verified. A failure on the way (a full disk, an
-//! unwritable folder, a source that changed while it was read) removes the partial folder and
-//! returns an error that says the library was left unchanged and what to do; a crash leaves only
-//! the partial folder, which the next upgrade removes. Nothing in the library is written before
-//! the copy is complete.
+//! Pre-upgrade byte-verified backup to `backups/before-v<N> <time>/` via `.partial` staging dir.
 //!
 //! Sources: own design (after OneSlips' "upgraded copy" of an older library).
 
@@ -20,23 +9,15 @@ use std::path::{Path, PathBuf};
 use crate::library::{BACKUPS_DIR, SETTINGS_FILE, find_entry, now_secs};
 use crate::{CatalogError, Result};
 
-/// The file a kept copy carries to say what it is and how to go back.
 pub const README: &str = "README.txt";
-/// Copy buffer and compare chunk.
 const CHUNK: usize = 1 << 20;
-/// Leftover partial folders removed per upgrade (bounded: a hostile backups folder stays cheap).
 const MAX_SCAN: usize = 10_000;
 
-/// Test-only fault injection: what the next copy runs into.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Fault {
-    /// The disk fills up once this many bytes of the copy are written.
     DiskFull { after: u64 },
-    /// The process dies after the first file is copied: the partial folder stays behind.
     Crash,
-    /// The volume can't flush the copy to disk (an unplugged drive, a share that stopped
-    /// answering).
     FlushFails,
 }
 
@@ -50,9 +31,6 @@ fn fault() -> Option<Fault> {
     FAULT.with(std::cell::Cell::get)
 }
 
-/// Copy `files` of the library in `dir` (names relative to it; the ones that don't exist are
-/// skipped), plus its entry point and catalog settings, to a new verified backup folder before the
-/// catalog is upgraded from format `from` to `to`. Returns the folder.
 pub(crate) fn keep_copy(dir: &Path, from: u32, to: u32, files: &[&str]) -> Result<PathBuf> {
     keep_copy_inner(dir, from, to, files).map_err(|e| {
         let full = e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28);
@@ -81,7 +59,7 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
     std::fs::create_dir(&partial)?;
     match fill(dir, &partial, from, to, files) {
         Ok(()) => {}
-        // a crash: nothing runs after it, the partial folder stays
+        // Simulated crash leaves `.partial` behind.
         Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&partial);
@@ -97,8 +75,6 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
     Ok(done)
 }
 
-/// Copy and verify every file into `to_dir`, then write the README. Byte progress goes to
-/// [`crate::progress`] while a catalog operation that shows it is running.
 fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result<()> {
     let mut names: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
     if let Some(entry) = find_entry(dir).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
@@ -132,8 +108,6 @@ fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Re
     Ok(())
 }
 
-/// Copy each of `names` that exists in `dir` to `to_dir` (a new, empty folder), each synced and
-/// read back, then sync `to_dir`: what a scheduled backup is made with ([`crate::Journal::backup`]).
 pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
     let sources: Vec<(&String, PathBuf)> = names.iter().map(|n| (n, dir.join(n))).filter(|(_, p)| p.is_file()).collect();
     let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
@@ -146,9 +120,6 @@ pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Re
     Ok(())
 }
 
-/// Copy `src` to `dst`, sync it, then read both back and compare. `written`/`total` say how many
-/// of the copy's bytes are done (reported to [`crate::progress`] while something is running, so
-/// the interface can show a moving bar over a store of gigabytes).
 fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u64) -> io::Result<()> {
     let report = crate::progress::active();
     let mut input = File::open(src)?;
@@ -217,7 +188,6 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-/// Remove the partial copies an earlier upgrade left when it was cut short.
 fn remove_partials(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     for e in rd.take(MAX_SCAN).flatten() {

@@ -268,7 +268,6 @@ impl RawFormat {
     }
 }
 
-/// Recognise a raw file from its first bytes / TIFF structure.
 pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
     if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
         return Some(RawFormat::Cr3);
@@ -481,7 +480,6 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
     }
 }
 
-/// Decode a raw file.
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
@@ -1808,8 +1806,6 @@ mod tests {
         }
     }
 
-    // --- TIFF shells around a private raw block (thumbnail-only IFD0) ---
-
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
 
     /// An uncompressed 8-bit RGB image IFD.
@@ -1940,8 +1936,6 @@ mod tests {
         assert_eq!(sony("DSLR-A100", 16, 8, Some(rgb_ifd(64, 48))), None, "a 16-bit A100 TIFF with a SubIFDs thumbnail");
         assert_eq!(sony("ILCE-7M4", 8, 6, raw_block()), None, "the A100's layout under another model");
     }
-
-    // --- containers that are recognised but not decoded, with a preview ---
 
     #[test]
     fn private_containers_are_recognised_by_their_magic() {
@@ -2184,8 +2178,6 @@ mod tests {
         assert_ne!(probe(&file("HASSELBLAD", 1, false)), Some(RawFormat::Arw));
         assert_ne!(probe(&file("HASSELBLAD", 7, false)), Some(RawFormat::Arw));
     }
-
-    // --- TIFF raws that describe their raw IFD the way DNG does but carry no DNG version tag ---
 
     /// 8 x 6 samples, 16 bits, value `1000 + 100 y + x`.
     fn cfa_samples() -> Vec<u16> {

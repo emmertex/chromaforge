@@ -1,14 +1,4 @@
 //! People masks from Google's MediaPipe models (Apache-2.0), run by the pure-Rust TFLite
-//! interpreter ([`crate::tflite`]) on the files Google publishes, unchanged:
-//!
-//! - [`PeopleModel`]: Selfie Multiclass — every pixel's probability of background, hair, body skin,
-//!   face skin, clothes and other (accessories);
-//! - [`FaceModel`]: Face Landmarker — BlazeFace finds the faces (on overlapping windows, as photos
-//!   hold smaller faces than the selfies it was made for), FaceMesh-V2 places 478 landmarks on each,
-//!   and [`crate::mediapipe`] turns them into eyes, irises, brows, lips and teeth.
-//!
-//! [`people_mask`] combines them into one mask for a People selection ("Hair" + "Lips" of the
-//! second person from the left, …). Own design (OneSlips).
 
 use std::path::Path;
 
@@ -17,12 +7,10 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
-/// The Selfie Multiclass file in its model folder.
 pub const PEOPLE_FILE: &str = "selfie_multiclass_256x256.tflite";
-/// The Face Landmarker bundle in its model folder.
+
 pub const FACE_FILE: &str = "face_landmarker.task";
-/// Faces scoring below this are ignored (BlazeFace's false positives on hands, tattoos and foliage
-/// score 0.5–0.6 on wedding photos; real faces, even in profile, above 0.65).
+
 pub const FACE_THRESHOLD: f32 = 0.65;
 
 fn read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
@@ -34,20 +22,16 @@ fn read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
     std::fs::read(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))
 }
 
-/// Selfie Multiclass.
 pub struct PeopleModel {
     net: tflite::Model,
 }
 
-/// Per-pixel class probabilities over the image stretched to `side × side` (softmax over
-/// [`mediapipe::SELFIE_CLASSES`], interleaved: `[y][x][class]`).
 pub struct PeopleMap {
     pub side: usize,
     pub probs: Vec<f32>,
 }
 
 impl PeopleMap {
-    /// The summed probability of `classes` at normalized point `(u, v)` (bilinear).
     pub fn at(&self, classes: &[usize], u: f32, v: f32) -> f32 {
         let n = mediapipe::SELFIE_CLASSES.len();
         let s = self.side;
@@ -67,7 +51,6 @@ impl PeopleMap {
         (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.0)
     }
 
-    /// The share of the image that is a person (any class but background), 0..1.
     pub fn person_share(&self) -> f32 {
         let n = mediapipe::SELFIE_CLASSES.len();
         let cells = self.probs.len() / n.max(1);
@@ -91,7 +74,6 @@ impl PeopleModel {
         Ok(Self { net })
     }
 
-    /// Class probabilities for an 8-bit RGB image (`w × h`), stretched to the model's input.
     pub fn segment(&self, rgb: &[u8], w: usize, h: usize) -> Result<PeopleMap> {
         let side = mediapipe::SELFIE_INPUT;
         let (sx, sy) = (side as f32 / w.max(1) as f32, side as f32 / h.max(1) as f32);
@@ -104,9 +86,6 @@ impl PeopleModel {
         Ok(PeopleMap { side, probs: mediapipe::selfie_softmax(&logits) })
     }
 
-    /// Class probabilities for the part `bx` (photo pixels `[x0, y0, x1, y1]`) of `rgb` (`w × h`),
-    /// that part stretched to the model's input (supersampled, so a crop larger than the input is
-    /// averaged rather than aliased).
     pub fn segment_crop(&self, rgb: &[u8], w: usize, h: usize, bx: [f32; 4]) -> Result<PeopleMap> {
         let side = mediapipe::SELFIE_INPUT;
         let input = crop_input(rgb, w, h, bx, side);
@@ -118,21 +97,11 @@ impl PeopleModel {
         Ok(PeopleMap { side, probs: mediapipe::selfie_softmax(&logits) })
     }
 
-    /// The class map of the whole image (`whole`, from [`PeopleModel::segment`]) with the people
-    /// in `boxes` (normalized `[x0, y0, x1, y1]`, from [`person_boxes`]) segmented again on their
-    /// own crops of `rgb` (`w × h`: the sharpest render at hand, any size) and pasted back, as a
-    /// `side × side` map. A group's people are a few cells tall in the whole image's 256-cell map,
-    /// so its clothes, skin and hair blur into each other and onto the grass; on a crop each person
-    /// fills the model's input. Where crops overlap they blend, fading out towards their inner
-    /// edges; outside every crop the whole map stays. The crops run in parallel.
     pub fn segment_people(&self, rgb: &[u8], w: usize, h: usize, whole: &PeopleMap, boxes: &[[f32; 4]], side: usize) -> Result<PeopleMap> {
         let (boxes, crops) = self.segment_crops(rgb, w, h, boxes)?;
         Ok(paste_crops(whole, &boxes, &crops, side))
     }
 
-    /// The class maps of `boxes` (normalized, at most [`MAX_CROPS`], malformed ones dropped) of
-    /// `rgb` (`w × h`), each on its own crop, in parallel: `(the boxes kept, their maps)`, for
-    /// [`paste_crops`] (kept apart so a photo's crops can be cached and pasted again later).
     pub fn segment_crops(&self, rgb: &[u8], w: usize, h: usize, boxes: &[[f32; 4]]) -> Result<(Vec<[f32; 4]>, Vec<PeopleMap>)> {
         use rayon::prelude::*;
         let boxes: Vec<[f32; 4]> =
@@ -144,10 +113,6 @@ impl PeopleModel {
     }
 }
 
-/// The class map `whole` with `crops` (each the class map of its box of `boxes`, normalized
-/// `[x0, y0, x1, y1]`) pasted back, as a `side × side` map: where crops overlap they blend, each
-/// fading out over its inner tenth on the sides the photo goes on past; outside every crop the
-/// whole map stays.
 pub fn paste_crops(whole: &PeopleMap, boxes: &[[f32; 4]], crops: &[PeopleMap], side: usize) -> PeopleMap {
     let n = mediapipe::SELFIE_CLASSES.len();
     let side = side.clamp(16, 2048);
@@ -156,7 +121,7 @@ pub fn paste_crops(whole: &PeopleMap, boxes: &[[f32; 4]], crops: &[PeopleMap], s
     for (b, map) in boxes.iter().zip(crops) {
         let (i0, i1) = (((b[0] * side as f32).floor().max(0.0) as usize).min(side), ((b[2] * side as f32).ceil().max(0.0) as usize).min(side));
         let (j0, j1) = (((b[1] * side as f32).floor().max(0.0) as usize).min(side), ((b[3] * side as f32).ceil().max(0.0) as usize).min(side));
-        // fade over the inner tenth of the crop on each side the photo goes on past
+
         let fade = |t: f32, lo_open: bool, hi_open: bool| -> f32 {
             let lo = if lo_open { (t / 0.1).clamp(0.0, 1.0) } else { 1.0 };
             let hi = if hi_open { ((1.0 - t) / 0.1).clamp(0.0, 1.0) } else { 1.0 };
@@ -195,7 +160,7 @@ pub fn paste_crops(whole: &PeopleMap, boxes: &[[f32; 4]], crops: &[PeopleMap], s
     for c in 0..side * side {
         let (u, v) = (((c % side) as f32 + 0.5) / side as f32, ((c / side) as f32 + 0.5) / side as f32);
         let wc = weight.get(c).copied().unwrap_or(0.0);
-        // (a trace of the whole map, so a crop's fading edge blends into it)
+
         let w0 = if wc > 0.0 { (1.0 - wc).max(1e-3) } else { 1.0 };
         for k in 0..n {
             let a = acc.get(c * n + k).copied().unwrap_or(0.0);
@@ -207,20 +172,10 @@ pub fn paste_crops(whole: &PeopleMap, boxes: &[[f32; 4]], crops: &[PeopleMap], s
     PeopleMap { side, probs }
 }
 
-/// Most people [`PeopleModel::segment_people`] crops (the rest keep the whole image's map).
 pub const MAX_CROPS: usize = 160;
 
-/// A person is cropped for the class map when they are shorter than this share of the photo's
-/// height (about 9.5 face heights): in the whole image's 256-cell map they'd be under ~150 cells.
-/// A bridesmaid seen whole in a ceremony frame (her face a twentieth of the photo's height) is
-/// still too small there: her long gown blurs into the floor and reads as background, and her
-/// bouquet as clothes; on her own crop the gown is clothes and the flowers aren't.
 pub const CROP_BELOW: f32 = 0.6;
 
-/// The bodies of the small people among `faces` (in a `w × h` photo) as normalized boxes for
-/// [`PeopleModel::segment_people`]: from a little above the head to the feet (or the photo's
-/// edge), wide enough for a gown. Empty when everyone is large enough for the whole-image map
-/// (close-ups, couples): no crops, no extra time.
 pub fn person_boxes(faces: &[Face], w: usize, h: usize) -> Vec<[f32; 4]> {
     if w == 0 || h == 0 {
         return Vec::new();
@@ -247,9 +202,6 @@ pub fn person_boxes(faces: &[Face], w: usize, h: usize) -> Vec<[f32; 4]> {
         .collect()
 }
 
-/// The model input for the part `bx` (photo pixels) of `rgb` (`w × h`): `side²` RGB in −1..1,
-/// each output pixel the mean of up to 4 × 4 bilinear samples over its footprint; black outside
-/// the photo.
 fn crop_input(rgb: &[u8], w: usize, h: usize, bx: [f32; 4], side: usize) -> Vec<f32> {
     let mut out = vec![-1f32; side * side * 3];
     if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) || !bx.iter().all(|v| v.is_finite()) {
@@ -296,32 +248,27 @@ fn crop_input(rgb: &[u8], w: usize, h: usize, bx: [f32; 4], side: usize) -> Vec<
     out
 }
 
-/// Face Landmarker: BlazeFace + FaceMesh-V2.
-/// How far a GPU's outputs may be from the CPU's (relative to each output's range) for the face models to use it.
 const GPU_TOLERANCE: f32 = 2e-3;
 
 pub struct FaceModel {
     detector: tflite::Model,
     mesh: tflite::Model,
-    /// BlazeFace full range ([`FAR_FILE`]), for the small faces of group photos; optional.
+
     far: Option<tflite::Model>,
 }
 
-/// BlazeFace full range, beside the Face Landmarker bundle in its folder (optional: without it,
-/// small faces are looked for with the short-range model on finer windows).
 pub const FAR_FILE: &str = "face_detection_full_range.tflite";
-/// Full-range detections below this are ignored.
+
 pub const FAR_THRESHOLD: f32 = 0.5;
-/// A face FaceMesh doesn't take counts only when the detector is at least this sure of it.
+
 pub const FACE_THRESHOLD_NO_MESH: f32 = 0.75;
-/// Long edge of the copy the full-range detector looks at in [`FaceModel::detect_all`].
+
 pub const FAR_EDGE: usize = 1600;
 
-/// A face with its landmarks (photo pixels).
 #[derive(Clone, Debug)]
 pub struct Face {
     pub detection: Detection,
-    /// FaceMesh's 478 landmarks, when it accepted the face (it doesn't handle strong profiles).
+
     pub landmarks: Option<Vec<[f32; 2]>>,
 }
 
@@ -337,7 +284,7 @@ impl FaceModel {
         if detector.input_shapes() != vec![vec![1, b, b, 3]] || mesh.input_shapes() != vec![vec![1, m, m, 3]] {
             return Err(Error::Model(format!("{}: not the Face Landmarker bundle", dir.join(FACE_FILE).display())));
         }
-        // the full-range detector is optional: a broken or foreign file is left unused
+
         let far = read(dir, FAR_FILE, 8 << 20)
             .ok()
             .and_then(|b| tflite::Model::from_bytes(&b).ok())
@@ -345,9 +292,6 @@ impl FaceModel {
         Ok(Self { detector, mesh, far })
     }
 
-    /// Run BlazeFace and FaceMesh on `accelerator` (the GPU) from now on, each only once it gave the CPU's outputs
-    /// on a test picture and (with `require_faster`) was faster than the CPU; a model it was not for stays on the
-    /// CPU. `Ok` with what runs there when the detector does, else why nothing does.
     pub fn accelerate(
         &self,
         accelerator: std::sync::Arc<dyn tflite::device::Accelerator>,
@@ -370,7 +314,6 @@ impl FaceModel {
         })
     }
 
-    /// Stop using the GPU: everything runs on the CPU again.
     pub fn detach(&self) {
         self.detector.detach();
         self.mesh.detach();
@@ -379,20 +322,14 @@ impl FaceModel {
         }
     }
 
-    /// Whether the detector runs on an accelerator.
     pub fn accelerated(&self) -> bool {
         self.detector.accelerator().is_some()
     }
 
-    /// Whether the full-range detector is there.
     pub fn has_far(&self) -> bool {
         self.far.is_some()
     }
 
-    /// Small faces: BlazeFace full range on 192-pixel windows of `rgb` (`w × h`) at its own
-    /// scale, overlapping by a quarter (it finds faces from about 8 to 100 pixels there: scale the
-    /// photo so the faces wanted fall in that range). Pixels of `rgb`; empty without the
-    /// full-range model.
     pub fn detect_far(&self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<Detection>> {
         let Some(far) = &self.far else { return Ok(Vec::new()) };
         let n = mediapipe::FAR_INPUT;
@@ -421,7 +358,7 @@ impl FaceModel {
             }
             return Ok(mediapipe::merge_windows(all, 0.3));
         }
-        // the windows are small: one each per thread does better than one at a time on all of them
+
         let found = windows
             .par_iter()
             .map(|&(x, y)| -> Result<Vec<Detection>> {
@@ -434,14 +371,13 @@ impl FaceModel {
         Ok(mediapipe::merge_windows(found.into_iter().flatten().collect(), 0.3))
     }
 
-    /// The faces in an 8-bit RGB image (`w × h`), left to right, scoring at least [`FACE_THRESHOLD`].
     pub fn detect(&self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<Detection>> {
         let b = mediapipe::BLAZEFACE_INPUT;
         let mut all = Vec::new();
         let windows = mediapipe::face_windows(w, h);
         let inputs: Vec<Vec<f32>> = windows.iter().map(|win| mediapipe::window(rgb, w, h, *win, b)).collect();
         let refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
-        // all the windows in one go: one submission on the GPU, one after another on the CPU
+
         let outs = self.detector.run_batch(&refs)?;
         for (win, out) in windows.iter().zip(&outs) {
             let (Some(reg), Some(cls)) = (out.first(), out.get(1)) else { return Err(Error::Model("BlazeFace gave no output".into())) };
@@ -454,10 +390,9 @@ impl FaceModel {
         Ok(faces)
     }
 
-    /// FaceMesh's landmarks for `det` (photo pixels); `None` when it doesn't see a face there.
     pub fn landmarks(&self, rgb: &[u8], w: usize, h: usize, det: &Detection) -> Result<Option<Vec<[f32; 2]>>> {
         let mut first = self.landmarks_in(rgb, w, h, &mediapipe::mesh_crop(det))?;
-        // a face turned away: other framings before giving up
+
         for m in mediapipe::mesh_crop_retries(det) {
             if first.is_some() {
                 break;
@@ -465,14 +400,13 @@ impl FaceModel {
             first = self.landmarks_in(rgb, w, h, &m)?;
         }
         let Some(first) = first else { return Ok(None) };
-        // a second pass on the crop the face itself frames (the detector's box can be loose)
+
         match mediapipe::mesh_crop_from_landmarks(&first) {
             Some(m) => Ok(Some(self.landmarks_in(rgb, w, h, &m)?.unwrap_or(first))),
             None => Ok(Some(first)),
         }
     }
 
-    /// FaceMesh on the crop `m` (photo → input) maps out.
     pub fn landmarks_in(&self, rgb: &[u8], w: usize, h: usize, m: &mediapipe::Affine) -> Result<Option<Vec<[f32; 2]>>> {
         let m = *m;
         let input = mediapipe::warp(rgb, w, h, &m, mediapipe::MESH_INPUT, 0.0, 1.0);
@@ -487,10 +421,6 @@ impl FaceModel {
         Ok(mediapipe::landmarks_to_photo(raw, &m))
     }
 
-    /// Every face in an 8-bit RGB image (`w × h`), left to right: [`FaceModel::detect`] for the
-    /// people near the camera and, with the full-range detector, [`FaceModel::detect_far`] for
-    /// the small faces of a group or a couple seen whole (on a copy at most [`FAR_EDGE`] pixels
-    /// long). The same face found by both keeps its more confident detection.
     pub fn detect_all(&self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<Detection>> {
         let mut all = self.detect(rgb, w, h)?;
         if self.far.is_some() && w > 0 && h > 0 {
@@ -520,14 +450,10 @@ impl FaceModel {
         Ok(faces)
     }
 
-    /// Faces with landmarks, left to right. A face only the full-range detector found, and only
-    /// half sure of, that FaceMesh doesn't take either is left out (a pattern, not a face).
     pub fn faces(&self, rgb: &[u8], w: usize, h: usize) -> Result<Vec<Face>> {
         self.faces_confirmed(rgb, w, h, None)
     }
 
-    /// [`FaceModel::faces`], also keeping a face FaceMesh doesn't take (a 3/4 view, a small face)
-    /// when the class map `seen` (of the same image) has face skin or hair at its centre.
     pub fn faces_confirmed(&self, rgb: &[u8], w: usize, h: usize, seen: Option<&PeopleMap>) -> Result<Vec<Face>> {
         let faces: Vec<Face> = self
             .detect_all(rgb, w, h)?
@@ -543,20 +469,15 @@ impl FaceModel {
     }
 }
 
-/// What a People selection asks for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeopleRequest {
-    /// 0: everyone; n: the n-th person from the left (by their face).
     pub person: u32,
-    /// Selfie Multiclass classes (indices into [`mediapipe::SELFIE_CLASSES`]).
+
     pub classes: Vec<usize>,
     pub face_parts: Vec<FacePart>,
 }
 
 impl PeopleRequest {
-    /// From Lightroom's part names (`"Entire Person"`, `"Face Skin"`, `"Body Skin"`, `"Hair"`,
-    /// `"Clothes"`, `"Eyebrows"`, `"Eye Sclera"`, `"Iris and Pupil"`, `"Lips"`, `"Teeth"`); none,
-    /// or "Entire Person", is the whole person. `None` for a name it doesn't know.
     pub fn parse(person: u32, parts: &[String]) -> Option<PeopleRequest> {
         let mut r = PeopleRequest { person, ..Default::default() };
         let whole = [1, 2, 3, 4, 5];
@@ -591,7 +512,6 @@ impl PeopleRequest {
         Some(r)
     }
 
-    /// The entire person (every class, or the request with no parts), face parts aside.
     pub fn is_whole_person(&self) -> bool {
         self.classes == [1, 2, 3, 4, 5]
     }
@@ -600,30 +520,22 @@ impl PeopleRequest {
         !self.classes.is_empty()
     }
 
-    /// Face parts, or one person among several (told apart by their faces).
     pub fn needs_faces(&self) -> bool {
         !self.face_parts.is_empty() || self.person > 0
     }
 }
 
-/// A computed mask: `side²` logits over `rect` of the image (normalized; `None` = all of it).
 pub struct MaskGrid {
     pub side: usize,
     pub logits: Vec<f32>,
     pub rect: Option<[f64; 4]>,
-    /// Faces whose features couldn't be located (no landmarks: profiles), so face skin there
-    /// still includes eyes and mouth (only hair is left out).
+
     pub faces_without_features: usize,
 }
 
-/// A class matte made from the 256-pixel class map, refined on the photo: specks the coarse map
-/// leaves inside a person (lace, sequins: `fill`, for clothes and the entire person) filled, then
-/// a guided filter on the photo's luminance at the grid's resolution, so the edge follows the
-/// garment's or the body's own edge instead of the class map's blur.
 fn refine(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], fill: bool) {
     let side = grid.side;
     if fill {
-        // at most 1/2000 of the grid: a 23-cell square at 1024
         matte::fill_small_holes(cov, side, (side * side / 2000).max(4));
     }
     if rgb.len() < grid.w.saturating_mul(grid.h).saturating_mul(3) || grid.w == 0 || grid.h == 0 {
@@ -637,25 +549,21 @@ fn refine(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], fill: bool) {
             (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0
         })
         .collect();
-    // a radius of about 1/170 of the grid (6 cells at 1024): wide enough to pull a 256-map's
-    // blur onto the edge, narrow enough not to cross to the next person
+
     let r = (side / 170).max(2);
     *cov = matte::guided_filter(cov, &guide, side, side, r, 2e-3);
 }
 
-/// Selfie Multiclass's skin classes (body skin, face skin).
 const SKIN: [usize; 2] = [2, 3];
-/// What a garment never includes: hair, body skin, face skin.
+
 const NOT_GARMENT: [usize; 3] = [1, 2, 3];
-/// The classes that make a head: hair and face skin.
+
 const HEAD: [usize; 2] = [1, 3];
-/// A figure shows a head when at least this many of its cells are hair or face skin…
+
 const HEAD_CELLS: usize = 4;
-/// …and at least one in this many of them.
+
 const HEAD_SHARE: usize = 40;
 
-/// The photo's colours at the grid's cell centres (0..1, interleaved RGB), the guide of
-/// [`matte::guided_filter_rgb`]; `None` when `rgb` isn't the grid's photo.
 fn colour_guide(grid: &Grid, rgb: &[u8]) -> Option<Vec<f32>> {
     if grid.w == 0 || grid.h == 0 || rgb.len() < grid.w.saturating_mul(grid.h).saturating_mul(3) {
         return None;
@@ -673,16 +581,10 @@ fn colour_guide(grid: &Grid, rgb: &[u8]) -> Option<Vec<f32>> {
     )
 }
 
-/// A garment's coverage (`cov`, the grid's cells) cleaned up on the photo: the skin and hair of
-/// the person wearing it taken out (the class map's, its edges pulled onto the photo's by a
-/// colour guided filter — a neckline, bare arms and hands holding a bouquet aren't the dress),
-/// then the garment's own edge pulled onto the photo's and steepened, so the outline is crisp
-/// instead of a halo from a coarse model output stretched over the photo. `on_person`: the
-/// garment is worn (skin and hair are cut only then).
 fn clean_garment(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], map: Option<&PeopleMap>, on_person: bool, surfaces: Option<&Surfaces>) {
     let side = grid.side;
     let Some(guide) = colour_guide(grid, rgb) else { return };
-    // radius about 1/170 of the grid (6 cells at 1024), as for the class mattes
+
     let r = (side / 170).max(2);
     let rect = grid.rect;
     let uv = |c: usize| -> (f32, f32) {
@@ -691,8 +593,7 @@ fn clean_garment(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], map: Option<&Peopl
             (rect[1] + ((c / side) as f64 + 0.5) / side as f64 * (rect[3] - rect[1])) as f32,
         )
     };
-    // what the garment keeps of each cell: 1 − its wearer's skin and hair, 1 − the floor, wall or
-    // table around them
+
     let mut keep = vec![1f32; side * side];
     if let Some(map) = map.filter(|_| on_person) {
         let mut excl = Vec::with_capacity(side * side);
@@ -703,7 +604,7 @@ fn clean_garment(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], map: Option<&Peopl
             skin.push(map.at(&SKIN, u, v));
             cloth.push(map.at(&[4], u, v));
         }
-        // and the skin the class map takes for clothes (a bare arm below a tulle sleeve)
+
         let grown = skin_in_garment(side, cov, &guide, &skin, &cloth);
         for (e, g) in excl.iter_mut().zip(&grown) {
             *e = e.max(*g);
@@ -715,7 +616,7 @@ fn clean_garment(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], map: Option<&Peopl
     }
     if let Some(s) = surfaces {
         let ground: Vec<f32> = (0..side * side).map(uv).map(|(u, v)| s.at(u, v)).collect();
-        // (the scene model's grid is coarser still: onto the photo's edges first)
+
         let ground = matte::guided_filter_rgb(&ground, &guide, side, side, r, 1e-3);
         for (k, g) in keep.iter_mut().zip(&ground) {
             *k *= 1.0 - matte::smoothstep(SURFACE_CUT.0, SURFACE_CUT.1, *g);
@@ -724,38 +625,22 @@ fn clean_garment(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], map: Option<&Peopl
     for (c, k) in cov.iter_mut().zip(&keep) {
         *c *= k;
     }
-    // (a wider window for the garment's own edge, a 64th of the grid — 16 cells, four of SAM's
-    // 256 — so it reaches past a halo of that width to the photo's edge)
+
     let refined = matte::guided_filter_rgb(cov, &guide, side, side, (side / 64).max(r), 1e-3);
-    // steeper: the refined edge's soft tail (the halo) goes, the inside stays whole; and the wide
-    // window doesn't carry the garment back onto the skin or the floor next to it (pale skin, a
-    // pale floor and a white dress look alike to it)
+
     *cov = refined.into_iter().zip(&keep).map(|(v, k)| matte::smoothstep(0.25, 0.75, v) * k).collect();
 }
 
-/// Where a garment gives way to a surface the scene model is sure of (floor, ground, wall, table:
-/// [`Surfaces`]): fully kept below the first value, gone above the second.
 const SURFACE_CUT: (f32, f32) = (0.45, 0.75);
 
-/// How far the strongest surface class must lead the strongest other class (a person, a boat, a
-/// tent…) for the cell to count as a surface: not at all below the first margin, fully above the
-/// second.
 const SURFACE_WINS: (f32, f32) = (-0.05, 0.10);
 
-/// Floors, grounds, walls, tables… (EoMT's COCO-panoptic "stuff" a garment is never part of), where
-/// no person is: the probability, on the scene model's grid over the photo. A dress's hem and a
-/// train touch the floor, and the people model's coarse map spills its "clothes" onto a pale floor
-/// or a table in front of the bride; the scene model tells floor from tulle (it leaves a train on
-/// the grass out of the grass).
 pub struct Surfaces {
     width: usize,
     height: usize,
     probs: Vec<f32>,
 }
 
-/// The scene model's classes that are surfaces around people, never what they wear: floors,
-/// grounds, walls, tables, and what people sit on (a dark chair back above a seated bride is not
-/// her clothes: test notes 2026-10-25, note 12).
 pub fn is_surface(label: &str) -> bool {
     const PREFIXES: [&str; 12] = ["floor", "pavement", "grass", "dirt", "road", "wall", "table", "counter", "ceiling", "building", "rug", "window"];
     const NAMES: [&str; 18] = [
@@ -782,18 +667,13 @@ pub fn is_surface(label: &str) -> bool {
 }
 
 impl Surfaces {
-    /// From a scene segmentation: the surfaces' summed probability where the scene isn't a person
-    /// and a surface is what the scene model sees there most. A large white gown that EoMT
-    /// doesn't take for a person spreads its probability over boat, tent, water, wall… (a
-    /// sum of surfaces can then pass the cut while no single one is more than a guess); a floor,
-    /// a wall or a table is the clear winner where it is one.
     pub fn from_scene(scene: &crate::scene::Scene) -> Surfaces {
         let surface_ids = crate::scene::class_ids(is_surface);
         let surf = scene.class_probability(&surface_ids);
         let person = scene.class_probability(&crate::scene::class_ids(|l| l == "person"));
         let n = scene.width.saturating_mul(scene.height);
         let classes = scene.probs.len().checked_div(n).unwrap_or(0);
-        // per cell: the strongest surface class and the strongest other class
+
         let mut best_surface = vec![0f32; n];
         let mut best_other = vec![0f32; n];
         for k in 0..classes {
@@ -817,17 +697,14 @@ impl Surfaces {
         Surfaces { width: scene.width, height: scene.height, probs }
     }
 
-    /// From a `width × height` probability grid over the photo (tests, and a cached analysis).
     pub fn from_grid(width: usize, height: usize, probs: Vec<f32>) -> Surfaces {
         Surfaces { width, height, probs }
     }
 
-    /// The probability grid: `(width, height, probabilities)` (for keeping it).
     pub fn grid(&self) -> (usize, usize, &[f32]) {
         (self.width, self.height, &self.probs)
     }
 
-    /// The probability at normalized point `(u, v)` (bilinear; 0 for an empty or malformed grid).
     pub fn at(&self, u: f32, v: f32) -> f32 {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 || self.probs.len() < w.saturating_mul(h) || !(u.is_finite() && v.is_finite()) {
@@ -843,9 +720,6 @@ impl Surfaces {
     }
 }
 
-/// A cell's colour as a feature for telling skin from cloth: its chromaticity (red and green
-/// shares) and a little of its log luminance (shading along an arm changes the brightness, not
-/// the material).
 fn colour_feature(p: &[f32; 3]) -> [f32; 3] {
     let [r, g, b] = *p;
     let s = (r + g + b).max(1e-3);
@@ -856,7 +730,6 @@ fn feature_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-/// Each channel's median (`None` for no samples).
 fn median_feature(samples: &mut [[f32; 3]]) -> Option<[f32; 3]> {
     if samples.is_empty() {
         return None;
@@ -870,22 +743,12 @@ fn median_feature(samples: &mut [[f32; 3]]) -> Option<[f32; 3]> {
     Some(out)
 }
 
-/// Blocks per side of the grid [`skin_in_garment`] learns the local colours on.
 const SKIN_BLOCKS: usize = 32;
-/// Skin and the garment around it must differ at least this much (feature distance) for colour to
-/// tell them apart (a cream waistcoat next to a hand, an ivory bodice in tungsten light: no).
+
 const SKIN_MIN_SEPARATION: f32 = 0.03;
-/// A cell is skin-coloured when its distance to the skin is at most this share of the two
-/// distances (to the skin, to the garment).
+
 const SKIN_SHARE: f32 = 0.3;
 
-/// The skin the class map calls clothes, on a `side²` grid (1 there, 0 elsewhere): a bare arm
-/// below an off-shoulder tulle sleeve, a shoulder in low light. The skin and the garment's colours
-/// are learnt around each part of the photo from the cells the class map is sure of (`skin`,
-/// `cloth`: its probabilities; medians, so the misread arm itself doesn't count as the garment's
-/// colour), and the class map's skin grows into the garment (`cov`) through the cells much nearer
-/// the skin's colour than the garment's. `guide`: the cells' colours (interleaved RGB). Where skin
-/// and garment look alike, nothing grows.
 fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth: &[f32]) -> Vec<f32> {
     let n = side.saturating_mul(side);
     let mut grown = vec![0f32; n];
@@ -894,7 +757,7 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
     }
     let feats: Vec<[f32; 3]> = guide.as_chunks::<3>().0.iter().map(colour_feature).collect();
     let bs = side.div_ceil(SKIN_BLOCKS);
-    // samples of each block: every other cell the class map is sure of
+
     let mut skin_s: Vec<Vec<[f32; 3]>> = vec![Vec::new(); SKIN_BLOCKS * SKIN_BLOCKS];
     let mut cloth_s: Vec<Vec<[f32; 3]>> = vec![Vec::new(); SKIN_BLOCKS * SKIN_BLOCKS];
     for y in (0..side).step_by(2) {
@@ -914,9 +777,7 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
             }
         }
     }
-    // each block's skin and garment colour: the medians over the 5 × 5 blocks around it (wider
-    // where that holds too few of either: the middle of a long arm, far from the hand; at the
-    // widest, the whole photo)
+
     use rayon::prelude::*;
     let models: Vec<Option<([f32; 3], [f32; 3])>> = (0..SKIN_BLOCKS * SKIN_BLOCKS)
         .into_par_iter()
@@ -933,14 +794,12 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
                 (s, g)
             };
             let model = |(mut s, mut g): (Vec<[f32; 3]>, Vec<[f32; 3]>)| -> Option<([f32; 3], [f32; 3])> {
-                // a handful of each at least
                 if s.len() < 12 || g.len() < 12 {
                     return None;
                 }
                 let ms = median_feature(&mut s)?;
                 let mut mg = median_feature(&mut g)?;
-                // the garment's colour without the skin the class map mistook for it (an arm can
-                // be a good part of the "clothes" around it): its samples nearer the garment
+
                 for _ in 0..2 {
                     let mut kept: Vec<[f32; 3]> = g.iter().copied().filter(|f| feature_distance(*f, mg) <= feature_distance(*f, ms)).collect();
                     if kept.len() < 12 {
@@ -951,8 +810,7 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
                 }
                 (feature_distance(ms, mg) >= SKIN_MIN_SEPARATION).then_some((ms, mg))
             };
-            // wider while the skin and the garment can't be told apart there (an arm that is most
-            // of the "clothes" near it, the garment itself a little further)
+
             [2, 4, 8, SKIN_BLOCKS].into_iter().find_map(|r| model(gather(r)))
         })
         .collect();
@@ -963,7 +821,7 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
         let (ds, dg) = (feature_distance(*f, *ms), feature_distance(*f, *mg));
         ds <= SKIN_SHARE * (ds + dg)
     };
-    // grow from the class map's skin through skin-coloured garment cells
+
     let mut seen = vec![false; n];
     let mut q = std::collections::VecDeque::new();
     for c in 0..n {
@@ -987,13 +845,11 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
     grown
 }
 
-/// Whether a selection (`cov` over `grid`) is mostly on a person: at least half of what it selects
-/// is a person in the class map (a garment worn, a bouquet held), not a dress on a hanger.
 fn worn(grid: &Grid, cov: &[f32], map: &PeopleMap) -> bool {
     let side = grid.side;
     let rect = grid.rect;
     let (mut on, mut all) = (0usize, 0usize);
-    // every 4th cell is plenty
+
     for c in (0..side * side).step_by(4) {
         if cov.get(c).is_some_and(|v| *v > 0.5) {
             let u = (rect[0] + ((c % side) as f64 + 0.5) / side as f64 * (rect[2] - rect[0])) as f32;
@@ -1007,14 +863,8 @@ fn worn(grid: &Grid, cov: &[f32], map: &PeopleMap) -> bool {
     all > 0 && on * 2 >= all
 }
 
-/// Side of the grid a garment found by a coarse model (SAM 2.1's 256-cell masks) is refined at.
 pub const GARMENT_SIDE: usize = 1024;
 
-/// A remembered garment (or any remembered object) found by SAM 2.1 — `logits`, `lside²` over the
-/// stretched photo — refined on the photo (`rgb`, `w × h`, the image SAM saw) at
-/// [`GARMENT_SIDE`] cells: specks in lace filled, the wearer's skin and hair cut out when it is
-/// worn (`map`: the photo's class map, when the people model is installed), and the edge pulled
-/// onto the photo's and made crisp. `None` for inputs of the wrong size or when nothing is left.
 pub fn garment_mask(logits: &[f32], lside: usize, rgb: &[u8], w: usize, h: usize, map: Option<&PeopleMap>) -> Option<MaskGrid> {
     if lside == 0 || logits.len() != lside * lside || w == 0 || h == 0 {
         return None;
@@ -1041,21 +891,14 @@ pub fn garment_mask(logits: &[f32], lside: usize, rgb: &[u8], w: usize, h: usize
     Some(MaskGrid { side, logits: mediapipe::coverage_to_logits(&cov), rect: None, faces_without_features: 0 })
 }
 
-/// Everyone's silhouettes (one per face, in the faces' order): `side²` logits each over the image
-/// stretched to a square (SAM's output), and who owns each cell once cleaned up.
 pub struct Instances {
     pub side: usize,
     pub people: Vec<Vec<f32>>,
-    /// Each cell's owner ([`matte::NOBODY`] for no one), islands removed ([`matte::clean_owners`]).
+
     owners: Vec<u16>,
 }
 
 impl Instances {
-    /// The silhouettes of the faces whose centres are `seeds` (normalized; same order as
-    /// `people`). Whose a cell is goes to the strongest claim (logit above −1: a little generous,
-    /// so a sleeve's fringe stays its owner's); a claim cut off from its face (a silhouette leaking
-    /// onto a neighbour's lace, in square specks of SAM's grid) is dropped and the cell goes to
-    /// whoever surrounds it.
     pub fn new(side: usize, people: Vec<Vec<f32>>, seeds: &[[f32; 2]]) -> Instances {
         let s = side.max(1);
         let mut owners: Vec<u16> = (0..side * side)
@@ -1083,13 +926,6 @@ impl Instances {
         Instances { side, people, owners }
     }
 
-    /// Everyone's claims from two sources, either of which may be missing: `silhouettes` (SAM 2.1,
-    /// one per face, `side²` logits each) and `figures` (EoMT's people, `side²` logits each, found
-    /// whether or not their face was). A figure that holds exactly one of `faces` (in a `w × h`
-    /// photo) bounds that face's silhouette (or is their claim without one); a figure holding no
-    /// face is a person of its own who claims what is theirs (a groom kissing in profile, a
-    /// bystander cut by the frame), so it never goes to the others; a figure holding several faces
-    /// (a couple EoMT sees as one) decides nothing. `None` when nothing claims anything.
     pub fn combine(side: usize, silhouettes: Option<Vec<Vec<f32>>>, figures: &[Vec<f32>], faces: &[Face], w: usize, h: usize) -> Option<Instances> {
         let n = side.saturating_mul(side);
         if n == 0 || w == 0 || h == 0 {
@@ -1105,7 +941,7 @@ impl Instances {
             Some(y * side + x)
         };
         let figures: Vec<&Vec<f32>> = figures.iter().filter(|f| f.len() == n).collect();
-        // the faces on each figure (by the face's centre, or just below it: the chin)
+
         let on: Vec<Vec<usize>> = figures
             .iter()
             .map(|f| {
@@ -1134,8 +970,6 @@ impl Instances {
                     if p.iter().all(|l| *l <= floor) {
                         p.clone_from(f);
                     } else {
-                        // the silhouette, but not where the figure clearly isn't (a little margin:
-                        // the figure's outline is coarser than SAM's)
                         for (a, b) in p.iter_mut().zip(f.iter()) {
                             *a = a.min(*b + 4.0);
                         }
@@ -1152,7 +986,6 @@ impl Instances {
         any.then(|| Instances::new(side, people, &seeds))
     }
 
-    /// Whose cell normalized point (u, v) is; `None` where no one's.
     pub fn owner(&self, u: f32, v: f32) -> Option<usize> {
         let s = self.side.max(1);
         let x = ((u.clamp(0.0, 1.0) * s as f32) as usize).min(s - 1);
@@ -1160,7 +993,6 @@ impl Instances {
         self.owners.get(y * s + x).filter(|o| **o != matte::NOBODY).map(|o| usize::from(*o))
     }
 
-    /// How sure person `i`'s silhouette is of the point `(u, v)` (normalized), 0..1.
     pub fn claim(&self, i: usize, u: f32, v: f32) -> f32 {
         let s = self.side.max(1);
         let x = ((u.clamp(0.0, 1.0) * s as f32) as usize).min(s - 1);
@@ -1170,17 +1002,15 @@ impl Instances {
     }
 }
 
-/// The people of a class map as connected figures on a grid (cells where the map sees a person,
-/// widened by a few cells for the soft fringe), and the faces standing on each.
 struct Figures {
     label: Vec<u32>,
-    /// The faces on each figure.
+
     faces_on: Vec<Vec<usize>>,
-    /// The figure each face stands on.
+
     figure_of: Vec<Option<u32>>,
-    /// Each figure shows a head (hair or face skin): a person even when their face wasn't found.
+
     head: Vec<bool>,
-    /// Face centres (normalized) and the photo's aspect, for "nearest face" within a figure.
+
     centres: Vec<[f32; 2]>,
     aspect: f32,
 }
@@ -1202,7 +1032,7 @@ impl Figures {
             })
             .collect();
         let (mut label, count) = matte::regions(&person, side, 0.3);
-        // the fringe: unlabelled cells take a neighbour's figure, a few cells deep
+
         for _ in 0..(side / 256).max(2) {
             let snap = label.clone();
             for c in 0..side * side {
@@ -1232,7 +1062,7 @@ impl Figures {
             let d = &f.detection;
             let [cx, cy] = d.center();
             let s = d.height().max(d.width());
-            // the face, the chin, the neck: whichever the map sees as the person first
+
             let fig = [0.0, 0.5, 1.2].iter().filter_map(|t| cell_of(cx, cy + t * s)).map(|c| label[c]).find(|l| *l != u32::MAX);
             if let Some(l) = fig
                 && let Some(on) = faces_on.get_mut(l as usize)
@@ -1241,8 +1071,7 @@ impl Figures {
             }
             figure_of.push(fig);
         }
-        // a head on each figure: hair or face skin over a share of it (a person turned away, or whose
-        // face the detector missed, still has one; a clothes-coloured patch of grass or brick hasn't)
+
         let (mut cells, mut heads) = (vec![0usize; count], vec![0usize; count]);
         for (c, l) in label.iter().enumerate() {
             let Some(n) = cells.get_mut(*l as usize) else { continue };
@@ -1259,8 +1088,6 @@ impl Figures {
         Some(Figures { label, faces_on, figure_of, head, centres, aspect: fw / fh })
     }
 
-    /// Whether every face of `chosen` stands on a figure (else the figures can't be trusted for
-    /// them: a face the class map doesn't see as a person).
     fn placed(&self, chosen: &[usize]) -> bool {
         !chosen.is_empty() && chosen.iter().all(|k| self.figure_of.get(*k).is_some_and(Option::is_some))
     }
@@ -1272,26 +1099,18 @@ impl Figures {
         }
     }
 
-    /// Whether `cell` is on a figure that no face stands on (a clothes-coloured patch of grass,
-    /// someone whose face wasn't found): nobody's. Off every figure is not (the class map fades
-    /// before a forehead's hairline; the face's own rules decide there).
     fn faceless(&self, cell: usize) -> bool {
         self.label.get(cell).is_some_and(|l| *l != u32::MAX) && self.faces_at(cell).is_empty()
     }
 
-    /// Whether `cell` is on a figure that is nobody at all: no face stands on it and it shows no
-    /// head ([`Figures::faceless`] less the people whose face wasn't found).
     fn nobody(&self, cell: usize) -> bool {
         self.faceless(cell) && self.label.get(cell).is_some_and(|l| !self.head.get(*l as usize).copied().unwrap_or(false))
     }
 
-    /// Whether `cell` is on any figure.
     fn on_figure(&self, cell: usize) -> bool {
         self.label.get(cell).is_some_and(|l| *l != u32::MAX)
     }
 
-    /// Whose `cell` (at normalized `(u, v)`) is: the nearest face on its figure; `None` off every
-    /// figure or on one without a face.
     fn owner(&self, cell: usize, u: f32, v: f32) -> Option<usize> {
         self.faces_at(cell)
             .iter()
@@ -1305,9 +1124,6 @@ impl Figures {
     }
 }
 
-/// Take every face out of a garment's coverage (`cov` over `grid`): an ellipse over each face's
-/// box (its landmarks' outline when FaceMesh placed them), from the hairline to the chin, with a
-/// soft rim. Clothing is never a face.
 fn cut_faces(grid: &Grid, cov: &mut [f32], faces: &[Face]) {
     let side = grid.side;
     if side == 0 || grid.w == 0 || grid.h == 0 || cov.len() < side * side {
@@ -1317,7 +1133,7 @@ fn cut_faces(grid: &Grid, cov: &mut [f32], faces: &[Face]) {
     let (fw, fh) = (grid.w as f64, grid.h as f64);
     for f in faces {
         let d = &f.detection;
-        // the face's own outline when there is one, else the detector's box
+
         let (x0, y0, x1, y1) = match &f.landmarks {
             Some(lm) => {
                 let oval = mediapipe::FACE_OVAL.iter().filter_map(|i| lm.get(*i)).filter(|p| p.iter().all(|v| v.is_finite()));
@@ -1330,7 +1146,7 @@ fn cut_faces(grid: &Grid, cov: &mut [f32], faces: &[Face]) {
         }
         let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
         let (rx, ry) = (f64::from(x1 - x0) * 0.55, f64::from(y1 - y0) * 0.55);
-        // the cells the ellipse (and its rim) can touch
+
         let to_i = |x: f64| ((x / fw - r[0]) / (r[2] - r[0]) * side as f64).floor();
         let to_j = |y: f64| ((y / fh - r[1]) / (r[3] - r[1]) * side as f64).floor();
         let (i0, i1) = (to_i(cx - rx * 1.3).max(0.0) as usize, (to_i(cx + rx * 1.3) + 1.0).clamp(0.0, side as f64) as usize);
@@ -1349,17 +1165,10 @@ fn cut_faces(grid: &Grid, cov: &mut [f32], faces: &[Face]) {
     }
 }
 
-/// The People selection `req` on an 8-bit RGB image (`w × h`), from the Selfie Multiclass map and
-/// the faces (left to right) its parts need. `None`: nothing of it is there (no such person, no
-/// face for face parts).
 pub fn people_mask(req: &PeopleRequest, rgb: &[u8], w: usize, h: usize, map: Option<&PeopleMap>, faces: &[Face]) -> Option<MaskGrid> {
     people_mask_with(req, rgb, w, h, map, faces, None, None)
 }
 
-/// [`people_mask`] with each person's silhouette (`instances`) deciding whose a pixel is, before
-/// "nearest face" (which gives an arm around someone, or a hand on them, to them); and, for
-/// Clothes, the floors, walls and tables around them (`surfaces`, from the scene model) never
-/// part of the garment.
 #[allow(clippy::too_many_arguments)]
 pub fn people_mask_with(
     req: &PeopleRequest,
@@ -1374,13 +1183,13 @@ pub fn people_mask_with(
     if w == 0 || h == 0 {
         return None;
     }
-    // the faces it is about: everyone's, or the n-th from the left
+
     let chosen: Vec<usize> = match req.person {
         0 => (0..faces.len()).collect(),
         n => vec![(n as usize).checked_sub(1).filter(|i| *i < faces.len())?],
     };
     let aspect = w as f32 / h as f32;
-    // a pixel belongs to the person whose face is nearest (distances in photo proportions)
+
     let owner = |u: f32, v: f32| -> Option<usize> {
         faces
             .iter()
@@ -1395,15 +1204,12 @@ pub fn people_mask_with(
     };
     let mut rect = None;
     let side;
-    // the entire person: everything that isn't background (eyes, mouth, hair, clothes, what they
-    // hold), with nothing cut out of the face
+
     let whole = req.is_whole_person();
     let skin = !whole && req.classes.iter().any(|c| SKIN.contains(c));
     if req.needs_people() {
-        // the whole image: classes cover bodies; finer when face features are drawn or cut out
         side = 1024;
     } else {
-        // only face parts: a grid over the chosen faces
         let boxes: Vec<&Detection> = chosen.iter().filter_map(|i| faces.get(*i)).map(|f| &f.detection).collect();
         if boxes.is_empty() {
             return None;
@@ -1427,8 +1233,7 @@ pub fn people_mask_with(
     }
     let grid = Grid { side, rect: rect.unwrap_or([0.0, 0.0, 1.0, 1.0]), w, h };
     let mut cov = vec![0f32; side * side];
-    // skin never includes the face's features: eyes, brows, mouth, facial hair (of every face,
-    // whoever the mask is for)
+
     let mut holes = vec![0f32; if skin { side * side } else { 0 }];
     let mut faces_without_features = 0;
     if skin {
@@ -1441,19 +1246,14 @@ pub fn people_mask_with(
         holes = mediapipe::soften(&holes, side);
     }
     let (skin_classes, other_classes): (Vec<usize>, Vec<usize>) = req.classes.iter().partition(|c| SKIN.contains(c));
-    // skin and the other classes apart: the skin is refined on its own, then the features are cut
-    // out of it (refining after the cut filled the eye and brow holes back in)
+
     let mut skin_cov = vec![0f32; if skin { side * side } else { 0 }];
     let mut mine = vec![true; if skin { side * side } else { 0 }];
-    // the people as the class map's connected figures, each holding the faces on it: whose a pixel
-    // is never crosses to a figure the person isn't part of (a bystander at the frame's edge),
-    // and a figure with no face on it (a clothes-coloured patch of grass or brick) is nobody's
+
     let figures = map.filter(|_| req.needs_people() && !faces.is_empty()).and_then(|m| Figures::new(&grid, m, faces));
     if let Some(map) = map.filter(|_| req.needs_people()) {
         let r = grid.rect;
-        // a garment of one person of several: where their silhouette says the pixel is theirs,
-        // what the class map splits between clothes and background (tulle, a sheer train showing
-        // the grass) counts as clothes
+
         let sheer = req.person > 0 && other_classes.contains(&4) && instances.is_some();
         for j in 0..side {
             for i in 0..side {
@@ -1470,9 +1270,6 @@ pub fn people_mask_with(
                         _ => theirs(owner(u, v)),
                     }
                 } else {
-                    // everyone: the whole person keeps every figure (a back turned to the camera); the
-                    // parts keep every figure with a face or a head on it (someone standing whose face
-                    // wasn't found is still someone: test notes 2026-10-25, note 12)
                     whole || figures.as_ref().is_none_or(|f| !f.nobody(cell))
                 };
                 if !allowed {
@@ -1483,8 +1280,7 @@ pub fn people_mask_with(
                 }
                 let value = if whole {
                     let person = 1.0 - map.at(&[0], u, v);
-                    // one person of several: their own silhouette where the class map, seeing the
-                    // whole photo at once, is too coarse for a small figure (a group of 29)
+
                     match silhouette.filter(|o| req.person > 0 && chosen.contains(o)) {
                         Some(o) => person.max(instances.map_or(0.0, |s| s.claim(o, u, v))),
                         None => person,
@@ -1512,13 +1308,11 @@ pub fn people_mask_with(
             refine(&grid, &mut cov, rgb, whole || req.classes.contains(&4));
         }
         if !whole && req.classes == [4] {
-            // Clothes alone: the class map's blur leaks onto a neckline, arms and hands
             clean_garment(&grid, &mut cov, rgb, map, true, surfaces);
-            // and never on a face, whoever's (strong Texture or Clarity there ages a face)
+
             cut_faces(&grid, &mut cov, faces);
         }
         if skin {
-            // the face skin up to the hairline (the class map fades out on the upper forehead)
             for (k, f) in faces.iter().enumerate() {
                 if req.person > 0 && !chosen.contains(&k) {
                     continue;
@@ -1559,7 +1353,6 @@ impl From<lcc_tflite::Error> for Error {
 mod tests {
     use super::*;
 
-    /// The Clothes mask at photo pixel `(x, y)` of a 200 × 200 photo.
     fn clothes_at(m: &MaskGrid, x: usize, y: usize) -> f32 {
         let c = (y * m.side / 200) * m.side + x * m.side / 200;
         1.0 / (1.0 + (-m.logits[c]).exp())
@@ -1567,8 +1360,6 @@ mod tests {
 
     #[test]
     fn overlapping_people_go_to_the_strongest_silhouette() {
-        // two people on a 4² grid: the left one's silhouette covers the left half and reaches into
-        // the right one's, who claims that overlap more strongly
         let side = 4;
         let left: Vec<f32> = (0..16).map(|i| if i % 4 < 3 { 2.0 } else { -5.0 }).collect();
         let right: Vec<f32> = (0..16).map(|i| if i % 4 >= 2 { 6.0 } else { -5.0 }).collect();
@@ -1576,7 +1367,7 @@ mod tests {
         assert_eq!(s.owner(0.1, 0.5), Some(0));
         assert_eq!(s.owner(0.6, 0.5), Some(1), "the overlap is the stronger claim's");
         assert_eq!(s.owner(0.9, 0.5), Some(1));
-        // nobody's: nearest face decides (None here); out-of-range and empty are safe
+
         let none = Instances::new(side, vec![vec![-5.0; 16]], &[]);
         assert_eq!(none.owner(0.5, 0.5), None);
         assert_eq!(Instances::new(0, vec![Vec::new()], &[]).owner(2.0, f32::NAN), None);
@@ -1614,7 +1405,7 @@ mod tests {
         let m = people_mask(&req, &[], 100, 100, Some(&map), &[]).unwrap();
         assert_eq!(m.side, 1024);
         assert!(m.logits[512 * 1024 + 100] > 4.0 && m.logits[512 * 1024 + 900] < -4.0);
-        // two faces: person 2 (the right one) owns the right half, where there is no hair
+
         let face = |x: f32| Face {
             detection: Detection { x0: x - 5.0, y0: 10.0, x1: x + 5.0, y1: 20.0, score: 1.0, keypoints: [[0.0; 2]; 6] },
             landmarks: None,
@@ -1623,13 +1414,12 @@ mod tests {
         assert!(people_mask(&PeopleRequest::parse(2, &["Hair".into()]).unwrap(), &[], 100, 100, Some(&map), &faces).is_none());
         let m = people_mask(&PeopleRequest::parse(1, &["Hair".into()]).unwrap(), &[], 100, 100, Some(&map), &faces).unwrap();
         assert!(m.logits[512 * 1024 + 100] > 4.0);
-        // no such person, or face parts without landmarks: nothing
+
         assert!(people_mask(&PeopleRequest::parse(3, &["Hair".into()]).unwrap(), &[], 100, 100, Some(&map), &faces).is_none());
         assert!(people_mask(&PeopleRequest::parse(0, &["Lips".into()]).unwrap(), &[], 100, 100, None, &faces).is_none());
         assert!(people_mask(&req, &[], 0, 0, Some(&map), &[]).is_none());
     }
 
-    /// A synthetic face filling a 1000 × 1000 photo: oval, eyes, brows and lips as rings of landmarks.
     fn synthetic_face() -> Vec<[f32; 2]> {
         let mut lm = vec![[500.0f32, 500.0]; mediapipe::MESH_POINTS];
         let ring = |idx: &[usize], cx: f32, cy: f32, rx: f32, ry: f32, lm: &mut Vec<[f32; 2]>| {
@@ -1671,16 +1461,13 @@ mod tests {
         PeopleMap { side, probs }
     }
 
-    /// Regression (the user's bug): "Entire person" took face skin's cut-outs and lost the eyes,
-    /// brows and mouth; and the 256-cell class map's specks of background in a lace dress showed
-    /// as square holes. The entire person includes every feature of the face and has no specks.
     #[test]
     fn entire_person_keeps_the_eyes_and_mouth_and_has_no_square_holes() {
         let lm = synthetic_face();
         let rgb = vec![150u8; 1000 * 1000 * 3];
         let det = Detection { x0: 200.0, y0: 100.0, x1: 800.0, y1: 900.0, score: 1.0, keypoints: [[0.0; 2]; 6] };
         let faces = [Face { detection: det, landmarks: Some(lm) }];
-        // face skin above, clothes below with a few one-cell specks of background (lace)
+
         let side = 64;
         let mut probs = vec![0f32; side * side * 6];
         for y in 0..side {
@@ -1706,19 +1493,17 @@ mod tests {
             {
                 assert!(at(x, y) > 2.0, "{what} is part of the entire person: {}", at(x, y));
             }
-            // the specks (cells of 1000/64 pixels) are filled
+
             for (x, y) in [(20, 50), (40, 55), (33, 60)] {
                 let (px, py) = ((x * 1000 + 500) / side, (y * 1000 + 500) / side);
                 assert!(at(px, py) > 0.0, "no hole at {px},{py}: {}", at(px, py));
             }
         }
-        // face skin still leaves the eyes out
+
         let m = people_mask(&PeopleRequest::parse(1, &["Face Skin".into()]).unwrap(), &rgb, 1000, 1000, Some(&map), &faces).unwrap();
         assert!(m.logits[(400 * m.side / 1000) * m.side + 380 * m.side / 1000] < -2.0);
     }
 
-    /// Face skin has holes where the eyes, brows and mouth are, and keeps the cheeks and forehead;
-    /// hair inside the face (the model's hair class) is not skin; body skin loses the features too.
     #[test]
     fn face_skin_leaves_the_features_out() {
         let lm = synthetic_face();
@@ -1738,15 +1523,15 @@ mod tests {
         for (what, x, y) in [("cheek", 300, 560), ("forehead", 500, 220), ("chin", 500, 800)] {
             assert!(at(x, y) > 2.0, "{what} is skin: {}", at(x, y));
         }
-        // soft edges: something between in and out next to the eye
+
         let edge = (300..400).map(|y| at(380, y)).any(|l| l.abs() < 2.0);
         assert!(edge, "feathered edge");
-        // the same holes in body skin
+
         let body = PeopleMap { side: 64, probs: map.probs.iter().enumerate().map(|(i, _)| if i % 6 == 2 { 1.0 } else { 0.0 }).collect() };
         let req = PeopleRequest::parse(0, &["Body Skin".into()]).unwrap();
         let m2 = people_mask(&req, &rgb, 1000, 1000, Some(&body), &faces).unwrap();
         assert!(m2.logits[(400 * 1024 / 1000) * 1024 + 380 * 1024 / 1000] < -2.0);
-        // hair over the face (here its left half) is not face skin
+
         let mut probs = map.probs.clone();
         for y in 0..64 {
             for x in 0..32 {
@@ -1758,37 +1543,31 @@ mod tests {
         let hair = PeopleMap { side: 64, probs };
         let m3 = people_mask(&PeopleRequest::parse(0, &["Face Skin".into()]).unwrap(), &rgb, 1000, 1000, Some(&hair), &faces).unwrap();
         assert!(m3.logits[(560 * 1024 / 1000) * 1024 + 300 * 1024 / 1000] < -2.0, "hair over the cheek is not skin");
-        // a face without landmarks (profile): nothing cut, and the result says so
+
         let profile = [Face { detection: faces[0].detection.clone(), landmarks: None }];
         let m4 = people_mask(&PeopleRequest::parse(0, &["Face Skin".into()]).unwrap(), &rgb, 1000, 1000, Some(&map), &profile).unwrap();
         assert_eq!(m4.faces_without_features, 1);
-        // asking for skin and lips: lips come back on top of the skin's hole
+
         let m5 = people_mask(&PeopleRequest::parse(0, &["Face Skin".into(), "Lips".into()]).unwrap(), &rgb, 1000, 1000, Some(&map), &faces).unwrap();
         assert!(m5.logits[(650 * 1024 / 1000) * 1024 + 500 * 1024 / 1000] > 2.0);
     }
 
-    /// Regression (the user's bug, a man and a woman at a dinner table): on real faces the eyes,
-    /// brows and lips were tinted — the edge refinement ran after the features were cut and
-    /// filled the small holes back in, and a smiling eye's opening is too thin a sliver to cut
-    /// anyway — and the man's upper forehead was left out where the class map fades before the
-    /// hairline. A small face (eyes 20 pixels wide, squinting): the eyes, brows and lips are 0,
-    /// the forehead up to the hair is skin, the hair isn't.
     #[test]
     fn small_smiling_faces_lose_eyes_and_lips_and_keep_the_forehead() {
         let mut lm = synthetic_face();
-        // the oval starting at the top (landmark 10), the chin (152) at the bottom
+
         for (k, i) in mediapipe::FACE_OVAL.iter().enumerate() {
             let a = k as f32 / mediapipe::FACE_OVAL.len() as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
             lm[*i] = [500.0 + 300.0 * a.cos(), 500.0 + 400.0 * a.sin()];
         }
-        // squinting: the lids nearly meet
+
         for (e, cx) in [(0, 380.0f32), (1, 620.0)] {
             for (k, i) in mediapipe::EYES[e].iter().enumerate() {
                 let a = k as f32 / 16.0 * std::f32::consts::TAU;
                 lm[*i] = [cx + 50.0 * a.cos(), 400.0 + 4.0 * a.sin()];
             }
         }
-        // the face 0.2× in a 400-pixel photo, centred at (200, 200): 120 wide, the oval's top at 120
+
         let lm: Vec<[f32; 2]> = lm.iter().map(|p| [200.0 + (p[0] - 500.0) * 0.2, 200.0 + (p[1] - 500.0) * 0.2]).collect();
         let (w, h) = (400usize, 400usize);
         let in_head = |x: f32, y: f32| ((x - 200.0) / 66.0).powi(2) + ((y - 205.0) / 92.0).powi(2) <= 1.0;
@@ -1796,9 +1575,8 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let c = if y < 118 && in_head(x as f32, y as f32) {
-                    [45, 32, 25] // hair
+                    [45, 32, 25]
                 } else if in_head(x as f32, y as f32) {
-                    // skin, with a little texture so the refinement has something to follow
                     let n = ((x * 7 + y * 13) % 5) as u8;
                     [205 - n, 150, 125]
                 } else {
@@ -1807,7 +1585,7 @@ mod tests {
                 rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
             }
         }
-        // the class map: hair on top, face skin only from the brows down (it fades on the forehead)
+
         let side = 64;
         let mut probs = vec![0f32; side * side * 6];
         for j in 0..side {
@@ -1842,14 +1620,10 @@ mod tests {
         assert!(at(30.0, 30.0) < -1.0, "the background is not skin");
     }
 
-    /// Regression (the user's dress mask): a remembered dress came back as SAM 2.1's 256-cell mask
-    /// stretched over the photo — a soft halo around the dress — with the plunging neckline's skin
-    /// and the hands in it. Refined: the skin is out, the edge sits on the dress's own edge, and
-    /// nothing a few pixels outside it is selected; a dress on its own (not worn) keeps its insides.
     #[test]
     fn a_found_dress_loses_the_wearers_skin_and_its_halo() {
         let (w, h) = (1024usize, 1024usize);
-        // the dress: a white trapezoid from y 200 down; inside it, a skin-coloured neckline wedge
+
         let dress = |x: f32, y: f32| y >= 200.0 && (x - 256.0).abs() <= 80.0 + (y - 200.0) * 0.3;
         let neckline = |x: f32, y: f32| (200.0..280.0).contains(&y) && (x - 256.0).abs() <= (280.0 - y) * 0.4;
         let mut rgb = vec![0u8; w * h * 3];
@@ -1866,11 +1640,9 @@ mod tests {
                 rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
             }
         }
-        // SAM's coarse logits (256 cells, 4 pixels each): the dress and the neckline, with a soft
-        // edge 8 pixels wide around it (the halo: still half selected 4 pixels out)
+
         let ls = 256;
         let edge = |x: f32, y: f32| -> f32 {
-            // the distance outside the dress, along x (its sides are near vertical)
             if y < 200.0 {
                 return 200.0 - y;
             }
@@ -1882,7 +1654,7 @@ mod tests {
                 if dress(x, y) { 6.0 } else { 6.0 - 1.5 * edge(x, y) }
             })
             .collect();
-        // the class map: the neckline is body skin, the dress clothes, the rest background
+
         let side = 64;
         let mut probs = vec![0f32; side * side * 6];
         for j in 0..side {
@@ -1903,21 +1675,18 @@ mod tests {
         let at = |x: f32, y: f32| m.logits[((y / h as f32 * m.side as f32) as usize) * m.side + (x / w as f32 * m.side as f32) as usize];
         assert!(at(256.0, 225.0) < -1.0, "the neckline's skin is out: {}", at(256.0, 225.0));
         assert!(at(256.0, 400.0) > 1.0 && at(200.0, 300.0) > 1.0, "the dress is in");
-        // its edge at y = 350 is x = 256 − 125 = 131: 3 pixels outside, nothing (the coarse mask
-        // had a logit of 1.5 there, a visible tint), 3 inside, all
+
         assert!(at(128.0, 350.0) < -2.0, "no halo: {}", at(128.0, 350.0));
         assert!(at(134.0, 350.0) > 2.0, "the edge itself stays: {}", at(134.0, 350.0));
-        // not worn (no person in the class map): nothing taken out of it
+
         let empty = PeopleMap { side, probs: (0..side * side * 6).map(|i| if i % 6 == 0 { 1.0 } else { 0.0 }).collect() };
         let m2 = garment_mask(&logits, ls, &rgb, w, h, Some(&empty)).unwrap();
         assert!(m2.logits[((225 * m2.side) / h) * m2.side + 256 * m2.side / w] > 0.0, "a dress on a hanger keeps what SAM drew");
-        // hostile sizes
+
         assert!(garment_mask(&logits[..10], ls, &rgb, w, h, None).is_none());
         assert!(garment_mask(&logits, ls, &rgb, 0, 0, None).is_none());
     }
 
-    /// Facial hair: dark, textured pixels in the lower face are cut out of skin; dark but smooth
-    /// skin (a shadow) and the cheeks stay.
     #[test]
     fn beards_are_not_skin_but_shadows_are() {
         let lm = synthetic_face();
@@ -1926,10 +1695,8 @@ mod tests {
             for x in 0..1000 {
                 let i = (y * 1000 + x) * 3;
                 let v = if (700..880).contains(&y) && (380..620).contains(&x) {
-                    // stubble: dark and noisy
                     if (x * 7 + y * 13) % 3 == 0 { 20 } else { 75 }
                 } else if (600..700).contains(&y) && (250..330).contains(&x) {
-                    // a smooth shadow on the lower cheek
                     70
                 } else {
                     150
@@ -1960,10 +1727,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A 200 × 200 scene for the garment tests: each of `people` (face centre x) a face (face skin)
-    /// at y 30..50 with a neck, white clothes x ± 20 from y 55 to 190, on grass; plus `patch` (x
-    /// range) of clothes-coloured stuff from y 150 to 190 nobody wears. The class map and the photo
-    /// agree; `train` (alpha) adds a sheer train beside the first person, part clothes part grass.
     fn garment_scene(people: &[f32], patch: Option<(f32, f32)>, train: Option<f32>) -> (Vec<u8>, PeopleMap, Vec<Face>) {
         let (w, h, side) = (200usize, 200usize, 100usize);
         let class_at = |x: f32, y: f32| -> (usize, f32) {
@@ -2030,10 +1793,6 @@ mod tests {
         m.logits[j.min(m.side - 1) * m.side + i.min(m.side - 1)]
     }
 
-    /// Regression (client note 16): Person 1's Clothes took a clothes-coloured patch nobody wears
-    /// (the nearest-face rule hands every pixel to someone). Now one person's clothes stay on the
-    /// figure their face stands on, and a figure without a face is in no one's mask, Everyone's
-    /// included.
     #[test]
     fn one_persons_clothes_stay_inside_their_figure() {
         let (rgb, map, faces) = garment_scene(&[50.0, 150.0], Some((85.0, 115.0)), None);
@@ -2047,8 +1806,6 @@ mod tests {
         assert!(logit_at(&all, 100.0, 170.0) < -2.0, "nobody wears the patch: {}", logit_at(&all, 100.0, 170.0));
     }
 
-    /// Clothes are never on a face (client note 22), even where the class map calls the face
-    /// clothes (a veil, or a group's blur).
     #[test]
     fn clothes_are_never_on_a_face() {
         let (rgb, mut map, faces) = garment_scene(&[100.0], None, None);
@@ -2063,9 +1820,6 @@ mod tests {
         assert!(logit_at(&m, 100.0, 120.0) > 2.0, "the body's clothes are");
     }
 
-    /// Regression (client note 16): a tulle train, which the class map splits between clothes and
-    /// the grass seen through it, was dropped from its wearer's Clothes. Inside her silhouette it
-    /// counts as clothes.
     #[test]
     fn a_sheer_train_inside_her_silhouette_is_clothes() {
         let (rgb, map, faces) = garment_scene(&[60.0, 160.0], None, Some(0.4));
@@ -2091,12 +1845,12 @@ mod tests {
             landmarks: None,
         };
         let faces = [face(20.0), face(40.0)];
-        // a figure over the left columns (face 1's), one over the right ones (nobody's face)
+
         let fig = |c0: usize, c1: usize| -> Vec<f32> { (0..side * side).map(|c| if (c0..c1).contains(&(c % side)) { 6.0 } else { -6.0 }).collect() };
         let inst = Instances::combine(side, None, &[fig(0, 3), fig(6, 8)], &faces, 80, 80).unwrap();
         assert_eq!(inst.owner(0.1, 0.5), Some(0));
         assert_eq!(inst.owner(0.9, 0.5), Some(2), "the faceless figure is someone else");
-        // a silhouette reaching past its figure is cut back to it
+
         let wide: Vec<f32> = (0..side * side).map(|c| if c % side < 6 { 6.0 } else { -6.0 }).collect();
         let none = vec![-6.0; side * side];
         let inst = Instances::combine(side, Some(vec![wide, none]), &[fig(0, 3)], &faces, 80, 80).unwrap();
@@ -2112,19 +1866,18 @@ mod tests {
             detection: Detection { x0: x, y0: 100.0, x1: x + s, y1: 100.0 + s, score: 1.0, keypoints: [[0.0; 2]; 6] },
             landmarks: None,
         };
-        // a close-up: no crops; a group: one box each, from above the head down the body
+
         assert!(person_boxes(&[face(100.0, 200.0)], 1000, 1000).is_empty());
         let b = person_boxes(&[face(100.0, 20.0), face(500.0, 20.0)], 1000, 1000);
         assert_eq!(b.len(), 2);
         assert!(b[0][0] < 0.1 && b[0][2] > 0.12 && b[0][1] < 0.1 && b[0][3] > 0.25, "{:?}", b[0]);
-        // a bridesmaid seen whole at a ceremony (OneSlips' test notes 2026-10-24, note 17): cropped, down to
-        // where her gown reaches
+
         let b = person_boxes(&[face(100.0, 50.0)], 1000, 1000);
         assert_eq!(b.len(), 1, "a face a twentieth of the photo's height is cropped");
         assert!(b[0][3] >= 0.55, "the crop reaches the hem: {:?}", b[0]);
         assert!(person_boxes(&[face(f32::NAN, 20.0)], 1000, 1000).iter().all(|b| b.iter().all(|v| v.is_finite())));
         assert!(person_boxes(&[face(1.0, 1.0)], 0, 0).is_empty());
-        // the whole map says background; a crop says clothes: inside it clothes, outside background
+
         let n = mediapipe::SELFIE_CLASSES.len();
         let whole = PeopleMap { side: 16, probs: (0..16 * 16 * n).map(|i| if i % n == 0 { 1.0 } else { 0.0 }).collect() };
         let crop = PeopleMap { side: 16, probs: (0..16 * 16 * n).map(|i| if i % n == 4 { 1.0 } else { 0.0 }).collect() };
@@ -2133,16 +1886,11 @@ mod tests {
         assert!(out.at(&[4], 0.5, 0.5) > 0.95, "the crop's class inside");
         assert!(out.at(&[0], 0.1, 0.1) > 0.99, "the whole map outside");
         assert!(out.at(&[4], 0.26, 0.5) < out.at(&[4], 0.5, 0.5), "its edge fades into the whole map");
-        // nothing to paste: the whole map
+
         let same = paste_crops(&whole, &[], &[], 64);
         assert!(same.at(&[0], 0.5, 0.5) > 0.99);
     }
 
-    /// A bride on a floor (`w = h = 200`): a white dress (x 60..140, y 60..170) with a bare arm
-    /// beside it (x 40..60, y 60..170, skin-coloured; `arm_rgb`), a pale floor below (y ≥ 170) and
-    /// a grey wall above. The class map (64 cells) makes the people model's mistakes: the upper
-    /// arm (y < 140) and a band of the floor under the hem (y 170..190) are "clothes"; only the
-    /// forearm (y ≥ 140) is skin.
     fn bride_on_a_floor(arm_rgb: [u8; 3]) -> (Vec<u8>, PeopleMap) {
         let (w, h) = (200usize, 200usize);
         let mut rgb = vec![0u8; w * h * 3];
@@ -2178,13 +1926,9 @@ mod tests {
         (rgb, PeopleMap { side, probs })
     }
 
-    /// Two women standing apart on a grey wall (200 × 200): each with hair, a face and blue
-    /// pyjamas down to y 190, the left one at x 20..70, the right one at x 130..180; and between
-    /// them a blue patch (x 88..112, y 150..190) the class map calls clothes, with no head. Only
-    /// the right one's face is found (the left one's is turned away). → (rgb, map, faces).
     fn two_standing_one_face_found() -> (Vec<u8>, PeopleMap, Vec<Face>) {
         let (w, h) = (200usize, 200usize);
-        // what is at photo pixel (x, y): 0 wall, 1 hair, 3 face skin, 4 clothes
+
         let at = |x: usize, y: usize| -> usize {
             let person = (20..70).contains(&x) || (130..180).contains(&x);
             let inner = (32..58).contains(&x) || (142..168).contains(&x);
@@ -2222,9 +1966,6 @@ mod tests {
         (rgb, PeopleMap { side, probs }, vec![face])
     }
 
-    /// Regression (OneSlips' test notes 2026-10-25, note 12): Everyone ▸ Clothes left out a whole standing
-    /// woman whose face wasn't found (her figure counted as nobody's, like a patch of grass). A
-    /// figure with a head is someone: her pyjamas are in; the headless blue patch stays out.
     #[test]
     fn everyones_clothes_keep_a_person_whose_face_wasnt_found() {
         let (rgb, map, faces) = two_standing_one_face_found();
@@ -2236,14 +1977,11 @@ mod tests {
         for (x, y) in [(100, 170), (100, 160), (100, 100)] {
             assert!(clothes_at(&m, x, y) < 0.5, "the headless patch / wall at {x},{y} is not: {}", clothes_at(&m, x, y));
         }
-        // one person of the two (the found face) still never takes the other's clothes
+
         let one = people_mask_with(&PeopleRequest::parse(1, &["Clothes".into()]).unwrap(), &rgb, 200, 200, Some(&map), &faces, None, None).unwrap();
         assert!(clothes_at(&one, 155, 100) > 0.5 && clothes_at(&one, 45, 100) < 0.5);
     }
 
-    /// Regression (OneSlips' test notes 2026-10-22, note 6): the people model calls a bare arm below an
-    /// off-shoulder tulle sleeve "clothes"; skin is never in Clothes, so the arm, grown from the
-    /// skin the model does see (the forearm) through the cells coloured like it, is cut out.
     #[test]
     fn skin_the_class_map_calls_clothes_is_not_clothes() {
         let (rgb, map) = bride_on_a_floor([224, 168, 140]);
@@ -2257,8 +1995,6 @@ mod tests {
         }
     }
 
-    /// Where skin and the garment look alike (a cream waistcoat, an ivory bodice in tungsten
-    /// light), colour can't tell them apart: nothing of the garment is cut for it.
     #[test]
     fn a_garment_coloured_like_skin_is_kept() {
         let (rgb, map) = bride_on_a_floor([236, 234, 232]);
@@ -2269,12 +2005,10 @@ mod tests {
         }
     }
 
-    /// Regression (note 6): the people model spills "clothes" onto a pale floor under the hem; the
-    /// floor the scene model sees there is never clothes, while the dress down to its hem stays.
     #[test]
     fn the_floor_below_the_hem_is_not_clothes() {
         let (rgb, map) = bride_on_a_floor([224, 168, 140]);
-        // the scene model: floor from y 172 (a little below the hem, as its coarse grid puts it)
+
         let (sw, sh) = (40, 40);
         let floor: Vec<f32> = (0..sw * sh).map(|c| if (c / sw) * 200 / sh >= 172 { 0.95 } else { 0.0 }).collect();
         let surfaces = Surfaces::from_grid(sw, sh, floor);
@@ -2293,22 +2027,18 @@ mod tests {
                 assert!(clothes_at(&m, x, y) > 0.5, "the dress at {x},{y} is clothes (person {person}): {}", clothes_at(&m, x, y));
             }
         }
-        // malformed or empty grids are no surface
+
         assert_eq!(Surfaces::from_grid(0, 0, Vec::new()).at(0.5, 0.5), 0.0);
         assert_eq!(Surfaces::from_grid(4, 4, vec![1.0; 3]).at(0.5, 0.5), 0.0);
         assert_eq!(Surfaces::from_grid(2, 2, vec![1.0; 4]).at(f32::NAN, 0.5), 0.0);
         assert!(is_surface("floor-wood") && is_surface("wall-brick") && is_surface("grass-merged") && !is_surface("person"));
     }
 
-    /// Regression (test notes 2026-10-25, note 12): the bride seated in an armchair, its dark back
-    /// rising above her shoulders; the people model's blurred "clothes" spills onto the chair back
-    /// and Clothes tinted it. The scene model sees a chair there: never clothes; her dress stays.
     #[test]
     fn the_chair_back_behind_a_seated_bride_is_not_clothes() {
         use crate::scene::{CLASSES, Scene, class_ids};
         let (w, h) = (200usize, 200usize);
-        // 0 the wall, 3 her face (x 88..112, y 44..66), 4 her dress (x 70..130, y 66..190), 5 the
-        // chair back (x 50..150, y 30..66, and its sides down to y 150)
+
         let at = |x: usize, y: usize| -> u8 {
             if (88..112).contains(&x) && (44..66).contains(&y) {
                 3
@@ -2333,7 +2063,7 @@ mod tests {
                 rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&p);
             }
         }
-        // the people model: the dress is clothes, and so (its blur) is the chair back
+
         let side = 64;
         let mut probs = vec![0f32; side * side * 6];
         for j in 0..side {
@@ -2348,7 +2078,7 @@ mod tests {
             }
         }
         let map = PeopleMap { side, probs };
-        // the scene model: the chair where it shows, the person over the dress and face
+
         let (sw, sh) = (40usize, 40usize);
         let n = sw * sh;
         let id = |name: &str| class_ids(|l| l == name)[0];
@@ -2372,10 +2102,6 @@ mod tests {
         }
     }
 
-    /// Regression (test notes 2026-10-24, note 17): the scene model doesn't see a big white gown as
-    /// a person and spreads it over guesses (boat, water, building, tent); their surfaces summed
-    /// passed the cut and the whole gown, train and veil left Clothes. A surface counts only where
-    /// one is the scene model's clear winner: the gown stays to the hem, the floor below goes.
     #[test]
     fn a_gown_the_scene_model_only_guesses_at_stays_clothes() {
         use crate::scene::{CLASSES, Scene, class_ids};
@@ -2388,11 +2114,9 @@ mod tests {
         for c in 0..n {
             let (x, y) = ((c % sw) * 200 / sw, (c / sw) * 200 / sh);
             if y >= 172 {
-                // the deck: floor, sure of it
                 set(id("floor-wood"), c, 1.0);
                 set(id("boat"), c, 0.35);
             } else if y >= 60 && (40..160).contains(&x) {
-                // the gown: guesses, the strongest a thing
                 set(id("boat"), c, 0.47);
                 set(id("water-other"), c, 0.37);
                 set(id("building-other-merged"), c, 0.14);
@@ -2412,8 +2136,7 @@ mod tests {
         for (x, y) in [(70, 185), (100, 190)] {
             assert!(clothes_at(&m, x, y) < 0.5, "the floor at {x},{y} is not clothes: {}", clothes_at(&m, x, y));
         }
-        // a dining table in front of the couple is a surface too, and the chair or sofa they sit
-        // on; a malformed scene is none
+
         assert!(is_surface("chair") && is_surface("couch") && is_surface("bench"));
         assert!(is_surface("dining table") && !is_surface("boat"));
         let empty = Surfaces::from_scene(&Scene { width: 3, height: 3, probs: vec![f32::NAN; 5], instances: Vec::new() });

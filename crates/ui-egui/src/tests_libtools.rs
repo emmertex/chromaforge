@@ -1,6 +1,3 @@
-//! Headless tests of the Library tools: the Painter, the Metadata panel (presets, editing many),
-//! grid cell styles and badges.
-
 use std::time::Duration;
 
 use lcc_catalog::PhotoId;
@@ -46,8 +43,6 @@ fn rating(h: &Headless, id: PhotoId) -> u8 {
     h.app.session.catalog.photo(id).unwrap().rating
 }
 
-/// Feature: the Painter sprays a rating over every photo a drag passes, in one stroke; a stroke
-/// that starts on a photo that already has it erases; painting never selects.
 #[test]
 fn painter_sprays_and_erases_ratings_by_dragging() {
     let mut h = app("photoGrid");
@@ -64,7 +59,7 @@ fn painter_sprays_and_erases_ratings_by_dragging() {
     assert_eq!(h.app.session.selection, sel, "painting doesn't select");
     drag(&mut h, pa, pb);
     assert_eq!((rating(&h, a), rating(&h, b)), (0, 0), "a stroke from a painted photo erases");
-    // bad values are refused, Esc stops
+
     let r = h.request("engine.execute", json!({"command": "tool.painter", "params": {"kind": "rating", "value": 9}}), T);
     assert_eq!(r["ok"], false, "{r}");
     let r = h.request("engine.execute", json!({"command": "tool.painter", "params": {"kind": "settings", "value": "no-such-preset"}}), T);
@@ -73,7 +68,6 @@ fn painter_sprays_and_erases_ratings_by_dragging() {
     assert!(h.app.ui.lib.painter.is_none());
 }
 
-/// Feature: the Painter adds photos to the target collection (the Quick Collection by default).
 #[test]
 fn painter_fills_the_target_collection() {
     let mut h = app("photoGrid");
@@ -87,8 +81,6 @@ fn painter_fills_the_target_collection() {
     assert!(!crate::libtools::in_target(&h.app, a), "erased");
 }
 
-/// Feature: the Metadata panel edits every selected photo; a field that differs shows `<mixed>`
-/// and stays untouched unless typed into.
 #[test]
 fn metadata_panel_edits_many_with_mixed_values() {
     let mut h = app("detail");
@@ -100,27 +92,25 @@ fn metadata_panel_edits_many_with_mixed_values() {
     exec(&mut h, "metadata.panelPreset", json!({"preset": "location"}));
     h.settle(SETTLE);
     let city = |h: &Headless, i: u64| h.app.session.catalog.photo(PhotoId(i)).unwrap().meta.city.clone();
-    // the mixed City field: focus and leave without typing → nothing changes
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": "field:city"}), T)["ok"], true);
     h.request("ui.key", json!({"key": "enter"}), T);
     assert_eq!((city(&h, ids[0]), city(&h, ids[2])), ("Lyon".into(), "Nice".into()));
-    // typing sets all three
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": "field:city"}), T)["ok"], true);
     h.request("ui.text", json!({"text": "Arles"}), T);
     h.request("ui.key", json!({"key": "enter"}), T);
     assert!(ids.iter().all(|i| city(&h, *i) == "Arles"), "{:?}", ids.iter().map(|i| city(&h, *i)).collect::<Vec<_>>());
-    // unknown panel presets are refused
+
     let r = h.request("engine.execute", json!({"command": "metadata.panelPreset", "params": {"preset": "nope"}}), T);
     assert_eq!(r["ok"], false, "{r}");
-    // every preset draws
+
     for (k, _) in crate::panels::metadata::PRESETS {
         exec(&mut h, "metadata.panelPreset", json!({"preset": k}));
         h.step();
     }
 }
 
-/// Issue #281: Cmd/Ctrl+A in a Metadata field selects the field's text, not every photo, and the
-/// edit is saved to the photo it started on — even when the selection changes before it ends.
 #[test]
 fn select_all_in_a_metadata_field_selects_the_text_not_the_photos() {
     let mut h = app("photoGrid");
@@ -134,19 +124,18 @@ fn select_all_in_a_metadata_field_selects_the_text_not_the_photos() {
     h.settle(SETTLE);
     let title = |h: &Headless, i: u64| h.app.session.catalog.photo(PhotoId(i)).unwrap().meta.title.clone();
     assert_eq!(h.request("ui.clickWidget", json!({"id": "field:title"}), T)["ok"], true);
-    // the shortcut (egui's Cmd modifier: ⌘ on macOS, Ctrl elsewhere)
+
     assert_eq!(h.request("ui.key", json!({"key": "a", "cmd": true}), T)["ok"], true);
     assert_eq!(h.app.session.selected(), vec![PhotoId(ids[0])], "the photo selection stays");
-    // the macOS menu bar's Select All item reached by ⌘A goes to the field, not the command
+
     let ctx = h.view.ctx.clone();
     assert!(crate::menubar::forward_to_text_field(&mut h.app, &ctx, Some("Cmd+A")));
     assert!(!crate::menubar::forward_to_text_field(&mut h.app, &ctx, Some("Cmd+Shift+E")), "other shortcuts run their command");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selected(), vec![PhotoId(ids[0])], "the photo selection stays");
-    // the whole text is selected: typing replaces it
+
     h.request("ui.text", json!({"text": "Edited"}), T);
-    // the selection changes while the field is still being edited (e.g. the native menu's Select
-    // All): the edit still saves to the photo it began on only
+
     exec(&mut h, "library.selectAll", json!({}));
     h.request("ui.key", json!({"key": "enter"}), T);
     h.settle(SETTLE);
@@ -154,8 +143,6 @@ fn select_all_in_a_metadata_field_selects_the_text_not_the_photos() {
     assert_eq!((title(&h, ids[1]), title(&h, ids[2])), ("Two".into(), "Three".into()), "other photos keep their titles");
 }
 
-/// Issue #266: with filters on, the loupe's filter pill and the info overlay share the top-left
-/// corner without overlapping.
 #[test]
 fn the_filter_pill_and_the_info_overlay_do_not_overlap() {
     let mut h = app("detail");
@@ -172,8 +159,6 @@ fn the_filter_pill_and_the_info_overlay_do_not_overlap() {
     }
 }
 
-/// Feature: grid cell styles and index numbers are commands; the expanded square cell shows the
-/// index; unknown styles are refused.
 fn grid_cell_style_and_index_numbers(h: &mut Headless) {
     h.app.ui.dialog = None;
     h.step();
@@ -189,7 +174,6 @@ fn grid_cell_style_and_index_numbers(h: &mut Headless) {
     assert_eq!(r["ok"], false, "{r}");
 }
 
-/// Feature: thumbnail badges for keywords and collections; the badges setting hides them.
 fn grid_badges_for_keywords_and_collections(h: &mut Headless) {
     let first = h.app.session.visible_cloned()[0];
     exec(h, "photo.setMeta", json!({"ids": [first.0], "keywords": ["sea"]}));
@@ -212,8 +196,6 @@ fn grid_cells_show_badges_styles_and_index_numbers() {
     grid_badges_for_keywords_and_collections(&mut h);
 }
 
-/// Feature: cropped and rotated badges, placed on the photo (inside a portrait photo's width,
-/// not the square around it); the View Options dialog and the View ▸ Grid View Style commands.
 fn grid_badges_for_crop_and_rotation_sit_on_the_photo(h: &mut Headless) {
     let first = h.app.session.visible_cloned()[0];
     exec(h, "library.select", json!({"ids": [first.0]}));
@@ -222,7 +204,7 @@ fn grid_badges_for_crop_and_rotation_sit_on_the_photo(h: &mut Headless) {
     h.settle(SETTLE);
     center(h, &format!("badge:rotated:{}", first.0));
     center(h, &format!("badge:cropped:{}", first.0));
-    // View menu entries and the dialog
+
     exec(h, "view.cellExpanded", json!({}));
     assert_eq!(h.app.ui.lib.cell_style, crate::libtools::CellStyle::Expanded);
     exec(h, "view.cellIndex", json!({}));
@@ -253,12 +235,8 @@ fn cropped_ignores_an_uncropped_edit() {
     assert!(crate::panels::cells::cropped(&d));
 }
 
-/// G19: a plug-in's custom metadata field edits every selected photo too: differing values read
-/// `< mixed >` and stay as they are unless typed into; typing sets them all (and the catalog's copy
-/// the Library filter searches).
 #[test]
 fn plugin_fields_edit_every_selected_photo() {
-    // install into memory, never into the real user's settings folder
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let manifest = r#"{"id":"test.uifields","name":"Jobs","version":"1.0.0","metadataFields":[{"key":"job","label":"Job","type":"text"}]}"#;
     let reply = r#"{"ok":{}}"#;
@@ -291,11 +269,11 @@ fn plugin_fields_edit_every_selected_photo() {
     let job = |h: &Headless, i: u64| h.app.session.catalog.photo(PhotoId(i)).unwrap().plugin_fields.get("test.uifields/job").cloned();
     let widget = "pluginField:test.uifields:job";
     assert!(h.painted_text().iter().any(|t| t.contains(crate::panels::metadata::MIXED)), "the field reads mixed");
-    // focus and leave the mixed field without typing: nothing changes
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": widget}), T)["ok"], true);
     h.request("ui.key", json!({"key": "enter"}), T);
     assert_eq!((job(&h, ids[0]), job(&h, ids[1])), (Some(json!("A")), Some(json!("B"))));
-    // typing sets both
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": widget}), T)["ok"], true);
     h.request("ui.text", json!({"text": "C"}), T);
     h.request("ui.key", json!({"key": "enter"}), T);

@@ -1,5 +1,3 @@
-//! Holding Space never repeats: its auto-repeat presses are dropped, typed text stays.
-
 use egui::{Event, Key, Modifiers, RawInput};
 
 fn key(key: Key, pressed: bool, repeat: bool) -> Event {

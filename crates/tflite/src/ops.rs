@@ -1,13 +1,4 @@
-//! The operator kernels of the TFLite interpreter, on NHWC `f32` buffers.
-//!
-//! Semantics follow the TensorFlow Lite builtin operators as documented in TensorFlow
-//! (`tensorflow/lite/schema/schema.fbs` option fields; `tf.nn` / `tf.image` behaviour for padding,
 //! resizing and activations), Apache-2.0, Copyright The TensorFlow Authors; written from that
-//! behaviour by the contributors of OneSlips' fork in 2026, no code copied.
-//!
-//! Every kernel checks the lengths of its inputs and output against the shapes validated at load
-//! before it touches them; inside the loops, offsets come from those shapes. Kernels write every
-//! element of their output buffer (which comes from a [`Pool`] and holds stale values).
 
 use std::sync::{Mutex, PoisonError};
 
@@ -16,7 +7,6 @@ use rayon::prelude::*;
 use super::bad;
 use crate::Result;
 
-/// A fused activation (`ActivationFunctionType`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Act {
     #[default]
@@ -48,8 +38,6 @@ impl Act {
     }
 }
 
-/// What an operator applies to its result: its fused activation, then (when a following PRELU
-/// was folded into it) a per-channel PRELU.
 #[derive(Clone, Debug, Default)]
 pub struct Post {
     pub act: Act,
@@ -65,7 +53,6 @@ impl Post {
         self.act == Act::None && self.alpha.is_none()
     }
 
-    /// Apply to one pixel's channels, starting at channel `c0`.
     #[inline]
     fn row(&self, v: &mut [f32], c0: usize) {
         if self.act != Act::None {
@@ -80,7 +67,6 @@ impl Post {
         }
     }
 
-    /// Apply to whole pixels of `channels` values.
     fn pixels(&self, v: &mut [f32], channels: usize) {
         if self.is_identity() || channels == 0 {
             return;
@@ -89,7 +75,6 @@ impl Post {
     }
 }
 
-/// Elements per parallel task in element-wise kernels.
 const CHUNK: usize = 1 << 14;
 
 fn check(what: &str, v: &[f32], n: usize) -> Result<()> {
@@ -99,15 +84,12 @@ fn check(what: &str, v: &[f32], n: usize) -> Result<()> {
     Ok(())
 }
 
-/// Reusable `f32` buffers, so a run doesn't fault in fresh pages for every tensor.
 #[derive(Default)]
 pub struct Pool(Mutex<Vec<Vec<f32>>>);
 
-/// Buffers a pool keeps.
 const POOL: usize = 48;
 
 impl Pool {
-    /// A buffer of `n` values (contents unspecified).
     pub fn take(&self, n: usize) -> Vec<f32> {
         let mut p = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let best = p.iter().enumerate().filter(|(_, v)| v.capacity() >= n).min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
@@ -121,7 +103,6 @@ impl Pool {
         v
     }
 
-    /// Return a buffer for reuse.
     pub fn give(&self, v: Vec<f32>) {
         let mut p = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if p.len() < POOL {
@@ -132,8 +113,6 @@ impl Pool {
     }
 }
 
-/// Padding before the data for SAME/VALID on one axis, and the output size (TFLite's rule: half
-/// of the total padding before, the odd pixel after).
 pub fn pad_before(same: bool, input: usize, kernel: usize, stride: usize, dilation: usize) -> (usize, usize) {
     let eff = kernel.saturating_sub(1).saturating_mul(dilation).saturating_add(1);
     let stride = stride.max(1);
@@ -142,12 +121,9 @@ pub fn pad_before(same: bool, input: usize, kernel: usize, stride: usize, dilati
     (out, total / 2)
 }
 
-/// Micro-tile of the matrix product: `MR` rows × `NR` columns.
 const MR: usize = 4;
 const NR: usize = 8;
 
-/// A `k × n` weight matrix in `NR`-column panels (`[panel][k][NR]`, zero-padded), the layout the
-/// micro-kernel streams.
 pub struct Packed {
     pub k: usize,
     pub n: usize,
@@ -155,7 +131,6 @@ pub struct Packed {
 }
 
 impl Packed {
-    /// Pack the matrix whose element `(row, col)` is `w(row, col)`.
     pub fn new(k: usize, n: usize, w: impl Fn(usize, usize) -> f32) -> Self {
         let np = n.div_ceil(NR);
         let mut panels = vec![0f32; np * k * NR];
@@ -172,7 +147,6 @@ impl Packed {
         Self { k, n, panels }
     }
 
-    /// Element `(row, col)` back out of the panels (0 outside the matrix).
     pub fn at(&self, row: usize, col: usize) -> f32 {
         if row >= self.k || col >= self.n {
             return 0.0;
@@ -181,7 +155,6 @@ impl Packed {
     }
 }
 
-/// The `MR × NR` micro-kernel: `Σ_k a[k][i] · b[k][j]` for `a` `[k][MR]` and `b` `[k][NR]`.
 #[inline(always)]
 fn micro(b: &[f32], a: &[f32]) -> [[f32; NR]; MR] {
     let mut acc = [[0f32; NR]; MR];
@@ -195,10 +168,8 @@ fn micro(b: &[f32], a: &[f32]) -> [[f32; NR]; MR] {
     acc
 }
 
-/// Values of `a` a parallel task packs at most (its block stays in the L2 cache).
 const BLOCK: usize = 1 << 15;
 
-/// `out (m × n) = post(a (m × k) · w + bias)`, parallel over blocks of rows.
 pub fn gemm(a: &[f32], m: usize, w: &Packed, bias: Option<&[f32]>, post: &Post, out: &mut [f32]) -> Result<()> {
     let (k, n) = (w.k, w.n);
     check("matrix product input", a, m * k)?;
@@ -260,7 +231,6 @@ pub fn gemm(a: &[f32], m: usize, w: &Packed, bias: Option<&[f32]>, post: &Post, 
     Ok(())
 }
 
-/// The geometry of a 2-D window operation (convolution, pooling) on NHWC data.
 #[derive(Clone, Debug)]
 pub struct Window {
     pub n: usize,
@@ -286,7 +256,6 @@ impl Window {
         Self { n, h, w, c, oh, ow, kh, kw, sh, sw, dh, dw, pt, pl }
     }
 
-    /// Input row/column of kernel tap `k` for output `o` on an axis, if inside the image.
     #[inline]
     fn tap(o: usize, k: usize, stride: usize, dil: usize, pad: usize, size: usize) -> Option<usize> {
         (o * stride + k * dil).checked_sub(pad).filter(|&i| i < size)
@@ -300,7 +269,6 @@ impl Window {
         self.n * self.oh * self.ow * channels
     }
 
-    /// Calls `f(tap index, input offset)` for the taps of output `(b, oy, ox)` inside the image.
     #[inline]
     fn taps(&self, b: usize, oy: usize, ox: usize, mut f: impl FnMut(usize, Option<usize>)) {
         for ky in 0..self.kh {
@@ -313,7 +281,6 @@ impl Window {
     }
 }
 
-/// CONV_2D: im2col + matrix product. `w` packs the `(kh·kw·c) × o` weight matrix.
 pub struct Conv {
     pub g: Window,
     pub w: Packed,
@@ -366,7 +333,6 @@ fn im2col(g: &Window, x: &[f32], col: &mut [f32]) {
     });
 }
 
-/// DEPTHWISE_CONV_2D: direct loops. `w` is `kh × kw × (c·mult)`, as stored.
 pub struct Depthwise {
     pub g: Window,
     pub mult: usize,
@@ -375,7 +341,6 @@ pub struct Depthwise {
     pub post: Post,
 }
 
-/// Channels a depthwise accumulator holds in registers.
 const LANES: usize = 16;
 
 impl Depthwise {
@@ -404,7 +369,6 @@ impl Depthwise {
                     }
                 });
                 if self.mult == 1 {
-                    // channel blocks held in registers across the taps
                     let mut c0 = 0;
                     while c0 + LANES <= oc {
                         let mut a = [0f32; LANES];
@@ -448,8 +412,6 @@ impl Depthwise {
     }
 }
 
-/// TRANSPOSE_CONV: `input · w` gives every input pixel's `kh × kw × o` contribution, gathered into
-/// the output. `w` packs the `c × (kh·kw·o)` matrix.
 pub struct TransposeConv {
     pub n: usize,
     pub h: usize,
@@ -484,7 +446,6 @@ impl TransposeConv {
         let mut cols = pool.take(m * kko);
         gemm(x, m, &self.weights, None, &Post::default(), &mut cols)?;
         if self.o > 0 && self.ow > 0 && self.oh > 0 {
-            // output pixel (oy, ox) receives input (y, x) through tap (ky, kx) when y·s + k − pad = o
             let src = |o: usize, k: usize, s: usize, pad: usize, size: usize| -> Option<usize> {
                 let t = (o + pad).checked_sub(k)?;
                 (t % s == 0 && t / s < size).then_some(t / s)
@@ -513,7 +474,6 @@ impl TransposeConv {
     }
 }
 
-/// MAX_POOL_2D (padding cells excluded).
 pub struct MaxPool {
     pub g: Window,
     pub post: Post,
@@ -548,12 +508,10 @@ impl MaxPool {
     }
 }
 
-/// Element-wise binary operations with NumPy broadcasting (over 4-D shapes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BinOp {
     Add,
     Mul,
-    /// `x ≥ 0 ? x : x · alpha` (PRELU; the second operand is alpha).
     Prelu,
 }
 
@@ -565,7 +523,6 @@ pub struct Binary {
     pub post: Post,
 }
 
-/// The broadcast shape of two 4-D shapes.
 pub fn broadcast(a: [usize; 4], b: [usize; 4]) -> Result<[usize; 4]> {
     let mut o = [0; 4];
     for i in 0..4 {
@@ -583,13 +540,11 @@ fn strides(d: [usize; 4]) -> [usize; 4] {
     [d[1] * d[2] * d[3], d[2] * d[3], d[3], 1]
 }
 
-/// Strides that repeat broadcast (size-1) axes.
 fn bstrides(d: [usize; 4]) -> [usize; 4] {
     let s = strides(d);
     std::array::from_fn(|i| if d[i] == 1 { 0 } else { s[i] })
 }
 
-/// Whether `small` broadcast to `out` just repeats it whole (ones, then `out`'s trailing axes).
 fn repeats(small: [usize; 4], out: [usize; 4]) -> bool {
     let first = small.iter().position(|&d| d != 1).unwrap_or(4);
     small.get(first..) == out.get(first..)
@@ -620,12 +575,10 @@ impl Binary {
         if c == 0 || out.is_empty() {
             return Ok(());
         }
-        // rows of whole pixels per task, so the channel index of the post-op is known
         let rows = c * (CHUNK / c).max(1);
         if self.a == self.out && (self.b == self.out || repeats(self.b, self.out)) {
             let nb = b.len().max(1);
             let same = b.len() == out.len();
-            // a task's elements must start at a multiple of b's period
             let rows = if same || nb == 1 {
                 rows
             } else if nb <= rows {
@@ -666,7 +619,6 @@ impl Binary {
     }
 }
 
-/// Element-wise unary operations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unary {
     Act(Act),
@@ -688,7 +640,6 @@ impl Unary {
     }
 }
 
-/// PAD with zeros (4-D, non-negative paddings).
 pub struct Pad {
     pub d: [usize; 4],
     pub before: [usize; 4],
@@ -716,7 +667,6 @@ impl Pad {
     }
 }
 
-/// TRANSPOSE (4-D): output axis `j` is input axis `perm[j]`.
 pub struct Transpose {
     pub d: [usize; 4],
     pub perm: [usize; 4],
@@ -747,7 +697,6 @@ impl Transpose {
     }
 }
 
-/// SOFTMAX over the last axis.
 pub fn softmax(x: &[f32], inner: usize, beta: f32, out: &mut [f32]) -> Result<()> {
     check("SOFTMAX output", out, x.len())?;
     out.copy_from_slice(x);
@@ -767,7 +716,6 @@ pub fn softmax(x: &[f32], inner: usize, beta: f32, out: &mut [f32]) -> Result<()
     Ok(())
 }
 
-/// SUM over the axes flagged in `reduce` (4-D); the output keeps size-1 axes in their place.
 pub struct Sum {
     pub d: [usize; 4],
     pub reduce: [bool; 4],
@@ -799,7 +747,6 @@ impl Sum {
     }
 }
 
-/// RESIZE_BILINEAR / RESIZE_NEAREST_NEIGHBOR on NHWC.
 pub struct Resize {
     pub n: usize,
     pub h: usize,
@@ -812,7 +759,6 @@ pub struct Resize {
     pub half_pixel: bool,
 }
 
-/// Sample positions on one axis: (lower, upper, weight of upper).
 fn axis(bilinear: bool, align: bool, half: bool, input: usize, output: usize) -> Vec<(usize, usize, f32)> {
     let scale = if align && output > 1 { input.saturating_sub(1) as f32 / (output - 1) as f32 } else { input as f32 / output.max(1) as f32 };
     let last = input.saturating_sub(1);
@@ -874,7 +820,6 @@ impl Resize {
     }
 }
 
-/// CONCATENATION along one axis: `outer` blocks, each the inputs' `inner` runs in order.
 pub fn concat(xs: &[&[f32]], outer: usize, inners: &[usize], post: &Post, out: &mut [f32]) -> Result<()> {
     for (x, inner) in xs.iter().zip(inners) {
         check("CONCATENATION input", x, outer * inner)?;
@@ -897,7 +842,6 @@ pub fn concat(xs: &[&[f32]], outer: usize, inners: &[usize], post: &Post, out: &
 mod tests {
     use super::*;
 
-    /// Plain reference convolution (NHWC, OHWI weights, explicit padding).
     fn conv_ref(x: &[f32], g: &Window, o: usize, w: &[f32], bias: &[f32]) -> Vec<f32> {
         let mut out = vec![0f32; g.n * g.oh * g.ow * o];
         for b in 0..g.n {
@@ -929,12 +873,10 @@ mod tests {
         (0..n).map(|i| ((i as f32 * k).sin() * 3.0).round() / 2.0).collect()
     }
 
-    /// Pack OHWI weights (`o` rows of `k`) as a `k × o` matrix.
     fn packed(w: &[f32], o: usize, k: usize) -> Packed {
         Packed::new(k, o, |kk, oc| w[oc * k + kk])
     }
 
-    /// A stale output buffer: kernels must overwrite every value.
     fn stale(n: usize) -> Vec<f32> {
         vec![f32::NAN; n]
     }
@@ -947,27 +889,21 @@ mod tests {
 
     #[test]
     fn same_padding_stride_2() {
-        // TFLite: 5 → 3 with k = 3, s = 2: total padding 2, 1 before; 4 → 2: total 1, 0 before
         assert_eq!(pad_before(true, 5, 3, 2, 1), (3, 1));
         assert_eq!(pad_before(true, 4, 3, 2, 1), (2, 0));
         assert_eq!(pad_before(false, 5, 3, 2, 1), (2, 0));
-        // dilation 2: effective kernel 5
         assert_eq!(pad_before(true, 6, 3, 1, 2), (6, 2));
         assert_eq!(pad_before(false, 6, 3, 1, 2), (2, 0));
     }
 
     #[test]
     fn conv_matches_reference() {
-        // a 1-channel 4 × 4 image, 3 × 3 kernel of ones, SAME, stride 2: hand-computed window sums
         let x: Vec<f32> = (1..=16).map(|v| v as f32).collect();
         let g = Window::new(true, [1, 4, 4, 1], (3, 3), (2, 2), (1, 1));
         assert_eq!((g.oh, g.ow, g.pt, g.pl), (2, 2, 0, 0));
         let c = Conv { g: g.clone(), w: packed(&[1.0; 9], 1, 9), bias: vec![0.5], post: Post::default() };
-        // windows: rows 0-2 × cols 0-2, rows 0-2 × cols 2-3, rows 2-3 × cols 0-2, rows 2-3 × cols 2-3
         assert_eq!(conv(&c, &x), vec![54.5, 45.5, 72.5, 54.5]);
 
-        // against the plain loops, with dilation, several channels and odd sizes (row and column
-        // remainders of the micro-kernel)
         for (same, hw, k, s, d, ci, o) in
             [(true, 7, 3, 2, 1, 3, 4), (false, 9, 3, 1, 2, 3, 9), (true, 8, 2, 2, 1, 5, 17), (true, 6, 1, 1, 1, 16, 8), (true, 5, 5, 2, 1, 3, 3)]
         {
@@ -987,28 +923,22 @@ mod tests {
     #[test]
     fn fused_prelu_and_activation() {
         let g = Window::new(true, [1, 1, 2, 2], (1, 1), (1, 1), (1, 1));
-        let w = [1.0, 0.0, 0.0, 1.0]; // identity
+        let w = [1.0, 0.0, 0.0, 1.0];
         let post = Post { act: Act::ReluN1To1, alpha: Some(vec![0.5, 0.25]) };
         let c = Conv { g, w: packed(&w, 2, 2), bias: vec![0.0, 0.0], post };
-        // clamp to [-1, 1] first, then PRELU per channel
         assert_eq!(conv(&c, &[-4.0, -4.0, 0.5, 3.0]), vec![-0.5, -0.25, 0.5, 1.0]);
     }
 
     #[test]
     fn depthwise_with_multiplier() {
-        // 2 channels, multiplier 2: output channel ic·2 + m
         let g = Window::new(false, [1, 3, 3, 2], (2, 2), (1, 1), (1, 1));
         let x: Vec<f32> = (0..18).map(|v| v as f32).collect();
-        // weights 2 × 2 × 4: tap (ky, kx) weight for oc = 1 + oc (same per tap)
         let w: Vec<f32> = (0..4).flat_map(|_| [1.0, 2.0, 3.0, 4.0]).collect();
         let dw = Depthwise { g, mult: 2, w, bias: vec![0.0, 0.0, 0.0, 1.0], post: Post::default() };
         let mut out = stale(16);
         dw.run(&x, &mut out).unwrap();
         assert_eq!(dw.out_shape(), [1, 2, 2, 4]);
-        // pixel (0, 0): channel 0 window sum = 0 + 2 + 6 + 8 = 16, channel 1 = 1 + 3 + 7 + 9 = 20
         assert_eq!(&out[..4], &[16.0, 32.0, 60.0, 81.0]);
-        // dilation 2, SAME, 1 and 37 channels (register blocks and the remainder): against the
-        // general convolution of each channel
         for c in [1, 37] {
             let g = Window::new(true, [1, 6, 6, c], (3, 3), (1, 1), (2, 2));
             let x = ramp(36 * c, 0.5);
@@ -1037,8 +967,7 @@ mod tests {
 
     #[test]
     fn transpose_conv_scatters() {
-        // 1 × 2 × 2 × 1 input, 2 × 2 kernel, stride 2, no padding: each input pixel paints a block
-        let w = [1.0f32, 2.0, 3.0, 4.0]; // o = 1, kh = kw = 2, c = 1
+        let w = [1.0f32, 2.0, 3.0, 4.0];
         let tc = TransposeConv {
             n: 1,
             h: 2,
@@ -1064,7 +993,6 @@ mod tests {
             301.0, 401.0, 3001.0, 4001.0,
         ];
         assert_eq!(tconv(&tc, &[1.0, 10.0, 100.0, 1000.0]), want);
-        // overlapping taps (k = 3, stride 2, padding 1 before): output 1 sums two input pixels
         let w = [1.0f32, 2.0, 3.0];
         let tc = TransposeConv {
             n: 1,
@@ -1083,27 +1011,22 @@ mod tests {
             bias: vec![0.0],
             post: Post::default(),
         };
-        // out[ox] = Σ x[i]·w[k] with ox = 2i + k − 1
         assert_eq!(tconv(&tc, &[1.0, 10.0]), vec![2.0, 3.0 + 10.0, 20.0, 30.0]);
     }
 
     #[test]
     fn resize_modes() {
-        // 1 × 2 → 1 × 4 bilinear, half-pixel centers: 0.25 / 0.75 positions, clamped at the ends
         let r = |bilinear, align, half| {
             let mut out = stale(4);
             Resize { n: 1, h: 1, w: 2, c: 1, oh: 1, ow: 4, bilinear, align_corners: align, half_pixel: half }.run(&[0.0, 4.0], &mut out).unwrap();
             out
         };
         assert_eq!(r(true, false, true), vec![0.0, 1.0, 3.0, 4.0]);
-        // legacy (no half-pixel): positions 0, 0.5, 1, 1.5
         assert_eq!(r(true, false, false), vec![0.0, 2.0, 4.0, 4.0]);
-        // align corners: positions 0, 1/3, 2/3, 1
         let a = r(true, true, false);
         assert!((a[1] - 4.0 / 3.0).abs() < 1e-6 && a[3] == 4.0);
         assert_eq!(r(false, false, true), vec![0.0, 0.0, 4.0, 4.0]);
         assert_eq!(r(false, false, false), vec![0.0, 0.0, 4.0, 4.0]);
-        // 3 → 2 nearest with half-pixel: (0.5·1.5) = 0.75 → 0, (1.5·1.5) = 2.25 → 2
         let n = Resize { n: 1, h: 1, w: 3, c: 1, oh: 1, ow: 2, bilinear: false, align_corners: false, half_pixel: true };
         let mut out = stale(2);
         n.run(&[1.0, 2.0, 3.0], &mut out).unwrap();
@@ -1124,7 +1047,6 @@ mod tests {
         assert_eq!(bin(&b, &[1.0, -20.0], &[0.0, 1.0, -2.0]), vec![1.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
         let p = Binary { op: BinOp::Prelu, a: [1, 1, 2, 2], b: [1, 1, 1, 2], out: [1, 1, 2, 2], post: Post::default() };
         assert_eq!(bin(&p, &[-1.0, -1.0, 2.0, -4.0], &[0.5, 0.25]), vec![-0.5, -0.25, 2.0, -1.0]);
-        // a repeated operand over many parallel tasks
         let (h, c) = (300, 24);
         let x = ramp(h * h * c, 0.01);
         let y = ramp(h * c, 0.2);

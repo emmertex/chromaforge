@@ -1,10 +1,4 @@
-//! Photo ▸ Enhance… (`dialog.enhance`): the Enhance Preview dialog. Raw Details or Super Resolution (and, when an
 //! upscaler is installed, AI Super Resolution and AI Sharpen, adapted from upstream #3493), a preview of
-//! the middle of the first selected photo before and after (click to zoom in, drag to pan), the estimated time and
-//! Create Stack; Enhance runs `enhance.rawDetails` / `enhance.superResolution` on the selection.
-//!
-//! The preview is made on a worker thread ([`lcc_engine::enhance::EnhanceWork::preview`]); changing the method
-//! starts a new one.
 
 use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
@@ -18,17 +12,15 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// The dialog's options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EnhanceDialog {
-    /// Super Resolution (else Raw Details).
     pub super_resolution: bool,
-    /// AI Super Resolution with the installed upscaler (2×; overrides the two above).
+
     pub ai_super_resolution: bool,
-    /// AI Sharpen with the installed upscaler (overrides the others).
+
     pub ai_sharpen: bool,
-    /// The colour space of an AI result (`space` of the commands: srgb, displayP3, adobeRgb).
+
     pub space: String,
     pub stack: bool,
 }
@@ -58,7 +50,7 @@ impl EnhanceDialog {
             EnhanceKind::RawDetails => "enhance.rawDetails",
         }
     }
-    /// Pick one method (the radio buttons).
+
     fn pick(&mut self, kind: EnhanceKind) {
         self.super_resolution = kind == EnhanceKind::SuperResolution;
         self.ai_super_resolution = matches!(kind, EnhanceKind::AiSuperResolution(_));
@@ -72,7 +64,6 @@ struct PreviewTask {
     rx: Receiver<Result<EnhancePreview, String>>,
 }
 
-/// A finished preview: textures and what the dialog says about it.
 pub struct Shown {
     pub kind: EnhanceKind,
     before: egui::TextureHandle,
@@ -82,18 +73,16 @@ pub struct Shown {
     pub estimate_secs: f64,
 }
 
-/// The dialog's state in the app.
 #[derive(Default)]
 pub struct EnhanceUi {
-    /// Photos Enhance runs on (the selection when the dialog opened).
     pub ids: Vec<PhotoId>,
     task: Option<PreviewTask>,
     pub preview: Option<Shown>,
-    /// (method, error) of the last preview that failed (not retried until the method changes).
+
     pub error: Option<(EnhanceKind, String)>,
-    /// Zoomed in by a click: the point at the middle of the box (0..1). `None` fits the preview.
+
     pub zoom: Option<(f32, f32)>,
-    /// Showing the crop before enhancing.
+
     pub before: bool,
 }
 
@@ -108,7 +97,6 @@ impl EnhanceUi {
     }
 }
 
-/// `dialog.enhance`: open the dialog for the selection (or the active photo).
 pub fn open(app: &mut LccApp) -> Result<Value, String> {
     let mut ids = app.session.selected();
     if ids.is_empty() {
@@ -123,7 +111,6 @@ pub fn open(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"photos": app.enhance.ids.len()}))
 }
 
-/// The dialog's Enhance button: run the command on the photos.
 pub fn confirm(app: &mut LccApp, opts: &EnhanceDialog) -> Result<Value, String> {
     app.enhance.stop();
     let ids: Vec<u64> = app.enhance.ids.iter().map(|i| i.0).collect();
@@ -160,7 +147,6 @@ fn spawn(app: &mut LccApp, kind: EnhanceKind) -> Result<PreviewTask, String> {
 }
 
 fn texture(app: &LccApp, ctx: &egui::Context, name: &str, mut img: lcc_raster::Rgba8) -> egui::TextureHandle {
-    // shown through the monitor profile like every other preview
     if let Some(d) = app.renderer.display()
         && let Err(e) = d.profile.from_srgb(&mut img)
     {
@@ -170,7 +156,6 @@ fn texture(app: &LccApp, ctx: &egui::Context, name: &str, mut img: lcc_raster::R
     ctx.load_texture(name, color, egui::TextureOptions::NEAREST)
 }
 
-/// Per frame: keep the preview in step with the dialog's method.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let kind = match &app.ui.dialog {
         Some(crate::state::Dialog::Enhance { opts }) => opts.kind(),
@@ -212,7 +197,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// "about 2 minutes" and the like.
 fn duration_text(secs: f64) -> String {
     let s = secs.max(1.0).round();
     if s < 60.0 {
@@ -224,7 +208,6 @@ fn duration_text(secs: f64) -> String {
     }
 }
 
-/// Click on the preview: zoom in on the point clicked, or back out; drag pans while zoomed in.
 fn preview_input(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, img: egui::Rect) {
     let zoomed = app.enhance.zoom.is_some();
     if resp.hovered() {
@@ -251,7 +234,6 @@ fn preview_input(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, img: eg
     }
 }
 
-/// The dialog body: the preview on the left, the method and options on the right.
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
@@ -302,7 +284,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog) {
                 ui,
                 egui::RichText::new(crate::i18n::tr("Raw Details, then twice the width and height (four times the pixels).")).color(t.text_dim),
             );
-            // the installed upscaler (Settings ▸ AI Models): offered only when there is one
+
             if app.session.enhance_upscaler_ready() || kind.ai_factor().is_some() {
                 if ui.radio(matches!(kind, EnhanceKind::AiSuperResolution(_)), crate::i18n::tr("AI Super Resolution")).clicked() {
                     opts.pick(EnhanceKind::AiSuperResolution(2));
@@ -336,7 +318,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut EnhanceDialog) {
                     );
                 }
             } else if app.session.keeps_ai_models() {
-                // where the AI methods come from, in this app's own settings
                 crate::dialog_frame::note(
                     ui,
                     egui::RichText::new(crate::i18n::tr("AI Super Resolution and AI Sharpen need an AI upscaler, under Settings ▸ AI Models."))

@@ -1,5 +1,4 @@
-//! Installed recognition models on the app's own checked, single-thread float32 CPU engine.
-//! The detector and recognisers share graph validation and convolution kernels.
+//! Face recognition runtime on the checked single-thread float32 CPU engine (`crate::net`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;

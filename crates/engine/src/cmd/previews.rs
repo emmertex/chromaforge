@@ -1,7 +1,5 @@
-//! Build previews ahead of time: each photo's grid thumbnail and its loupe view (standard size,
-//! or 1:1), rendered into the memory + disk preview cache so browsing and the loupe are instant.
-//! Runs on a background thread (the app keeps working; progress / cancel by command, and a row in
-//! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
+//! Pre-build grid thumbnails and loupe previews (standard or 1:1) into memory + disk cache.
+//! Runs on a background thread (with activity stack progress/cancel, #345) or inline with `wait`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,11 +11,9 @@ use crate::activity::{Cancel, TaskGuard};
 use crate::media::{RenderJob, THUMB_SIZES};
 use crate::{Result, Session};
 
-/// The long edge of a standard-sized preview.
 pub const STANDARD_EDGE: usize = 2048;
 
-/// When 1:1 previews are discarded on their own (the catalog setting "Automatically discard 1:1
-/// previews"): this long after they were built or last shown.
+/// Auto-discard age for 1:1 previews after build or last view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiscardAfter {
@@ -48,7 +44,7 @@ impl DiscardAfter {
         }
     }
 
-    /// The age past which a 1:1 preview goes (`None`: never).
+    /// `None` = never.
     pub fn max_age(self) -> Option<std::time::Duration> {
         let day = 24 * 3600;
         match self {
@@ -60,11 +56,9 @@ impl DiscardAfter {
     }
 }
 
-/// Which previews an import builds once its photos are in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImportPreviews {
-    /// Thumbnails only, as the grid asks for them.
     #[default]
     Minimal,
     Standard,
@@ -90,8 +84,8 @@ impl ImportPreviews {
     }
 }
 
-/// The preview store's settings, per library (saved in its `prefs.json`).
-// TODO(P1.5): move into the catalog's own settings once its storage rework lands.
+/// Per-library preview settings (`prefs.json`).
+// TODO(P1.5): move into catalog settings after storage rework.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PreviewPrefs {
@@ -115,38 +109,31 @@ impl PreviewPrefs {
     }
 }
 
-/// A preview build in progress.
 #[derive(Debug, Default)]
 pub struct PreviewBuild {
     pub total: usize,
     pub done: AtomicUsize,
     pub failed: AtomicUsize,
-    /// Shared with the build's row in the activity stack (its ✕ sets it).
+    /// Shared with activity stack row.
     pub cancel: Arc<AtomicBool>,
     pub finished: AtomicBool,
     /// Damaged smart previews rebuilt (Build Smart Previews only).
     pub repaired: AtomicUsize,
-    /// What is built ("" = previews; "smart previews" — Build Smart Previews runs the same way).
+    /// `""` = previews; `"smart previews"` = Build Smart Previews.
     pub what: &'static str,
-    /// Why the whole build failed (e.g. the smart previews folder isn't there).
     pub error: std::sync::Mutex<Option<String>>,
-    /// Photos whose previews were there already (from an earlier build, the loupe or the photos
-    /// prepared ahead): counted as done, not rendered again.
+    /// Already cached; counted as done without re-rendering.
     pub skipped: AtomicUsize,
-    /// Photos left alone because another build was rendering them at that moment.
+    /// Skipped because another build is rendering them.
     pub shared: AtomicUsize,
-    /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen
-    /// and to the user's own work, and a build the user (or an import) asks for replaces it.
+    /// Background prep (`crate::prep`): yields to active/user work; replaced by explicit/import builds.
     pub background: bool,
-    /// The photos in build order (ids), and where the user is among them: the next photo built
-    /// is the nearest one not built yet from there, in the direction of travel
-    /// ([`PreviewBuild::focus_on`]).
+    /// Build order (photo ids); next photo is nearest unbuilt from `focus` in `backward` direction.
     pub order: Vec<u64>,
     pub focus: AtomicUsize,
     pub backward: AtomicBool,
-    /// Each photo of `order`'s render jobs, made as the build needs them ([`feed`]).
     pub(crate) queue: Queue,
-    /// The view edge the jobs are made for (`None` = 1:1).
+    /// Target edge (`None` = 1:1).
     pub(crate) edge: Option<usize>,
 }
 
