@@ -50,7 +50,9 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 
 ## Shared stems
 
-Under stem naming, `Session::sidecar_naming` assigns `<stem>.xmp` to one owner per stem (raw first, then lexicographical filename); other sharing files write/read `<file>.xmp` (falling back to `<stem>.xmp` on read only if absent). `library.import` ranks incoming files identically before cataloguing (#1905).
+Under stem naming, `Session::sidecar_naming` assigns `<stem>.xmp` to one owner per stem (raw first, then lexicographical filename); other sharing files write/read `<file>.xmp`; under either naming a read falls back to `<stem>.xmp` only for the file that owns it among the files beside it (raw first, then name; `sidecar_owner`), so a JPEG never reads its raw's packet. `library.import` ranks incoming files identically before cataloguing (#1905).
+
+One rule (`crates/engine/src/sidecar_owner.rs`, #1588) decides whose sidecar is whose for Import → Move and Delete from Disk: names match ignoring letter case unless the spelling is exactly another listed file's; `<file>.xmp` is that file's; `<stem>.xmp` travels only with its owner (a `{seq}` rename gives no copy to the others) and leaves its folder only once no file sharing the stem is left there; a folder that can't be listed never loses a sidecar. On a case-sensitive volume, reads and saves also find a sidecar spelled in another case (`img_1.xmp` beside `IMG_1.PNG`) instead of writing a second one.
 
 ## Face regions (`mwg-rs:Regions`)
 
