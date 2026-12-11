@@ -354,8 +354,9 @@ pub(crate) fn base_hash(h: &str) -> &str {
 impl FolderChanges {
     /// Of the files the scan found whose content a photo already has, the ones "Don't import files
     /// already in the library" unticked brings in: all but copies of a photo in Recently Deleted (an
-    /// import would restore that photo, wherever its folder is, instead of bringing the copy in
-    /// here; restoring it is for Recently Deleted to do). Asked by each file's own content, so a
+    /// import would restore that photo instead of bringing the copy in here; restoring it is for
+    /// Recently Deleted to do). A copy of a trashed photo whose own file is still there is not
+    /// among these: the scan finds it new, a file of its own (issue #2016). Asked by each file's own content, so a
     /// trashed photo that shares its key with a live one is found too. One pass over the library.
     pub fn importable_duplicates(&self, library: &Catalog) -> Vec<&ImportCandidate> {
         let hash_of = |c: &ImportCandidate| self.probes.get(&c.path).and_then(|p| p.content_hash.as_deref());
