@@ -241,13 +241,15 @@ fn copies_of_photos_the_library_has_come_in_only_when_the_person_says_so() {
     files.sort();
     files.dedup();
     assert_eq!(files.len(), 5, "five photos, five files: {files:?}");
-    // a copy of a photo in Recently Deleted stays out, and that photo stays where it is
+    // a copy of a photo in Recently Deleted whose own file is still there is a file of its own
+    // (issue #2016): it comes in as a new photo, and that photo stays in Recently Deleted, where it is
     let b = s.catalog.photos().find(|p| p.file_name == "b.png").map(|p| p.id).unwrap();
     s.execute("photo.delete", &json!({"ids": [b.0]})).unwrap();
     std::fs::copy(dir.path("trip/day1/b.png"), dir.path("trip/topic/b copy.png")).unwrap();
     let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip/topic")})).unwrap();
-    assert_eq!(r["imported"], 0, "{r}");
+    assert_eq!(r["imported"], 1, "{r}");
     assert!(s.catalog.photo(b).is_some_and(|p| p.deleted), "still in Recently Deleted");
+    assert!(matches!(&s.catalog.photo(b).unwrap().source, lcc_catalog::Source::File { path } if path.ends_with("b.png") && path.contains("day1")));
     // turned back on: a further copy is left out again
     s.execute("library.preferences", &json!({"import": {"importDuplicates": false}})).unwrap();
     std::fs::copy(dir.path("trip/first.png"), dir.path("trip/topic/third.png")).unwrap();
