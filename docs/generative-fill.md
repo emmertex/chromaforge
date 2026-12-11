@@ -6,7 +6,7 @@
 |---|---|---|
 | **Remove** | Click = content-matched Heal (re-picks on move); painted stroke = Content-Aware Fill | Auto |
 | **Content-Aware** | Local AI network (MI-GAN default, LaMa optional), `crates/inpaint` | None |
-| **Generative** | Cloud image model (BYO API key), off until configured, sends only on **Generate** | None |
+| **Generative** | FLUX.2 klein on this computer, or a cloud image model (BYO API key); off until set up; sends only on **Generate** | None |
 | **Heal** | Gradient-domain (Poisson) blend: source texture + destination boundary tone/colour | Pin (auto-initialized) |
 | **Clone** | Direct source copy with soft edge | Pin |
 
@@ -53,7 +53,31 @@ else the interpreter; both give ORT's pixels on the test picture (`cargo test -p
 
 ## Generative fill
 
-### Providers
+### This computer: FLUX.2 [klein] 4B (`crates/genfill/src/local`, issue #1865)
+
+Provider `local` ("This computer (FLUX.2 klein)", listed first): no key, consent, cost or upload. Configured once model
+`flux2-klein` is installed (Settings ▸ AI Models, `ai.models.download {id: "flux2-klein"}`; ~6.7 GB, files pinned by
+size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime` build feature and the library.
+
+- **Model:** ONNX export `cgb/flux2-klein-4b-onnx-webgpu` (Apache-2.0, like BFL's weights): Qwen3-4B text encoder
+  (int4), transformer (int8, f16 in/out), VAE encoder/decoder (f32). The 9B sibling is non-commercial: never offered.
+- **Runtime:** `lcc_onnxrt::Session::load_file` (ONNX Runtime opens the `.onnx` itself, so the `.data` weight files
+  beside it load), GPU first (WebGPU etc.), else CPU (minutes). Sessions kept loaded between fills
+  (`lcc_genfill::local::unload` frees them).
+- **Pipeline** (written from Diffusers' `Flux2KleinPipeline`): prompt in the Qwen3 chat template (thinking off), padded
+  to 512 tokens; crop at ≤ 1024 px a side in whole 16 px tokens; the crop is VAE-encoded as is (`x₀`) and with the
+  selection painted green (the reference image, time position 10, beside the generated tokens); 4 flow-matching Euler
+  steps with the exponential dynamic shift; after each step tokens away from the selection go back to
+  `(1 − σ)·x₀ + σ·ε`, so only the selection (plus one token of margin) is invented. Prompts per button as with
+  FLUX.2 [pro] (green-marked). The engine then keeps only the hole's pixels, colour-matched, with grain.
+- **Safety net:** the encoder's answer is read in any of the layouts an export may use (128-channel tokens, or the
+  32/64-channel VAE latent, patched here); the first fill decodes `x₀` once and refuses the model in plain words if it
+  doesn't come back as the crop (mean error > 8 %).
+- **Tests:** tokenizer vs Hugging Face `tokenizers` on 169 texts (`bpe-check.json.z`), schedule vs Diffusers' numbers,
+  and a whole fill on a stand-in model built in the test (runs where an ONNX Runtime library is found).
+- **Not yet measured:** real-model quality and speed (needs the 6.7 GB download and a graphics card).
+
+### Online providers
 
 | Provider | Model (Generate / Remove with text / Remove empty) | Mask | Native crop | About | Uploads used for training |
 |---|---|---|---|---|---|

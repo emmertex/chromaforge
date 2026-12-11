@@ -29,6 +29,7 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 | CLIP ViT-B/32 | AI search, Auto orient | see dialog | MIT | Settings ▸ AI Models |
 | Face recognition (AuraFace, SFace) | name suggestions | 39 to 261 MB | see dialog | Settings ▸ Faces |
 | Real-ESRGAN General v3 | AI Super Resolution, AI Sharpen | about 5 MB | BSD-3-Clause | see [Super resolution](../super-resolution/) |
+| FLUX.2 klein 4B | Generative Fill on this computer ([Generative remove](../generative-remove/)) | about 6.7 GB | Apache-2.0 | Settings ▸ AI Models |
 
 <Aside type="caution" title="SAM 3 has no default download address yet">
 Meta's model is gated, so Chromaforge cannot host it by default. Put `model.safetensors`, `vocab.json` and `merges.txt` from Meta's `facebook/sam3` in the model folder, or set a download mirror. Object masks work without it through SAM 2.1; Describe needs SAM 3. Follow the steps below to request access and install it.

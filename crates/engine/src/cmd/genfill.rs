@@ -53,7 +53,10 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "id": i.id,
         "name": i.name,
         "default": pr == lcc_genfill::cloud::DEFAULT,
-        "configured": s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None,
+        // this computer: ready once its model is installed (Settings ▸ AI Models); needs no key or consent
+        "local": pr.is_local(),
+        "model": if pr.is_local() { json!("flux2-klein") } else { Value::Null },
+        "configured": s.genfill.configured(pr),
         "keySource": s.genfill.keys.status(pr).id(),
         "keyHint": s.genfill.keys.hint(pr),
         "keyEnv": lcc_genfill::cloud::keys::env_var(pr),
@@ -121,7 +124,7 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key, consent or cost; configured once model flux2-klein is installed), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();
@@ -139,6 +142,9 @@ pub fn specs() -> Vec<CommandSpec> {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let pr = provider(p, c)?;
+                if pr.is_local() {
+                    return Err(bad(c, "generating on this computer needs no key: download FLUX.2 klein in Settings ▸ AI Models (ai.models.download {\"id\": \"flux2-klein\"})"));
+                }
                 let key = match p.get("key") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(k)) if k.trim().is_empty() => None,
@@ -179,7 +185,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let remove = lcc_genfill::cloud::Intent::of(fill_param(p, c)?, str_param(p, "prompt").unwrap_or_default()) == lcc_genfill::cloud::Intent::Erase;
                 let (mut v, _) = plan_json(s, id, i, pr, f64_or(p, "variations", 1.0) as u32, remove).map_err(|e| bad(c, e))?;
                 v["consented"] = json!(s.genfill.consented(pr.info().id));
-                v["configured"] = json!(s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None);
+                v["configured"] = json!(s.genfill.configured(pr));
                 if let Some(path) = str_param(p, "previewPath") {
                     let (w, h, rgb, mask) = s.genfill_preview(id, i, pr).map_err(|e| bad(c, e))?;
                     let png = lcc_genfill::cloud::util::png_encode(w, h, 3, &rgb).map_err(|e| bad(c, e))?;
@@ -211,7 +217,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 // more than one paid request is confirmed first (the panel shows the estimate and sends `confirm`)
                 // Generate on every area of the photo still without a fill, not only the selected one
                 let waiting = if bool_or(p, "all", false) { s.genfill_waiting(id, i) } else { Vec::new() };
-                let ready = s.genfill.consented(pr.info().id) && s.genfill.keys.status(pr) != lcc_genfill::cloud::keys::KeySource::None;
+                // nothing is paid for on this computer: no confirmation
+                let ready = !pr.is_local() && s.genfill.consented(pr.info().id) && s.genfill.configured(pr);
                 if ready && !bool_or(p, "confirm", false) {
                     let (v, _) = plan_json(s, id, i, pr, n, lcc_genfill::cloud::Intent::of(fill, &prompt) == lcc_genfill::cloud::Intent::Erase).map_err(|e| bad(c, e))?;
                     let requests = v["requests"].as_u64().unwrap_or(1) * (1 + waiting.len() as u64);

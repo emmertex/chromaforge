@@ -27,6 +27,11 @@ mod proto {
 
     /// A float32 value-info for `name`, every dimension dynamic.
     fn value_info(name: &str, rank: usize) -> Vec<u8> {
+        typed_info(name, rank, 1)
+    }
+
+    /// A value-info for `name` of ONNX element type `elem` (1 float, 7 int64, 10 float16), every dimension dynamic.
+    fn typed_info(name: &str, rank: usize, elem: u64) -> Vec<u8> {
         let mut shape = Vec::new();
         for i in 0..rank {
             let mut dim = Vec::new();
@@ -34,7 +39,7 @@ mod proto {
             bytes(&mut shape, 1, &dim);
         }
         let mut tensor = Vec::new();
-        int(&mut tensor, 1, 1); // FLOAT
+        int(&mut tensor, 1, elem);
         bytes(&mut tensor, 2, &shape);
         let mut ty = Vec::new();
         bytes(&mut ty, 1, &tensor);
@@ -52,6 +57,43 @@ mod proto {
         bytes(&mut n, 2, output.as_bytes());
         bytes(&mut n, 4, op.as_bytes());
         n
+    }
+
+    /// `y = h · f16(n) · w` for a half-precision vector `h` and an int64 vector `n`; `w` (3.0) is kept in the file
+    /// `w.data` beside the model (external data), so only a session that opens the model file finds it.
+    pub fn mixed_external() -> Vec<u8> {
+        let mut w = Vec::new();
+        int(&mut w, 2, 10); // FLOAT16, a scalar
+        bytes(&mut w, 8, b"w");
+        for (k, v) in [("location", "w.data"), ("offset", "0"), ("length", "2")] {
+            let mut e = Vec::new();
+            bytes(&mut e, 1, k.as_bytes());
+            bytes(&mut e, 2, v.as_bytes());
+            bytes(&mut w, 13, &e);
+        }
+        int(&mut w, 14, 1); // EXTERNAL
+        let mut to = Vec::new();
+        bytes(&mut to, 1, b"to");
+        int(&mut to, 3, 10);
+        int(&mut to, 20, 2); // INT
+        let mut cast = node(&["n"], "c", "Cast");
+        bytes(&mut cast, 5, &to);
+        let mut graph = Vec::new();
+        bytes(&mut graph, 1, &cast);
+        bytes(&mut graph, 1, &node(&["h", "c"], "m", "Mul"));
+        bytes(&mut graph, 1, &node(&["m", "w"], "y", "Mul"));
+        bytes(&mut graph, 2, b"mixed");
+        bytes(&mut graph, 5, &w);
+        bytes(&mut graph, 11, &typed_info("h", 1, 10));
+        bytes(&mut graph, 11, &typed_info("n", 1, 7));
+        bytes(&mut graph, 12, &typed_info("y", 1, 10));
+        let mut opset = Vec::new();
+        int(&mut opset, 2, 17);
+        let mut model = Vec::new();
+        int(&mut model, 1, 8);
+        bytes(&mut model, 7, &graph);
+        bytes(&mut model, 8, &opset);
+        model
     }
 
     /// `y = Relu(x · 2)` for a rank-`rank` float tensor `x`.
@@ -180,6 +222,38 @@ fn a_model_runs_on_the_cpu() {
     if let Some(v) = &rt.version {
         assert!(s.describe().contains(v.as_str()));
     }
+}
+
+#[test]
+fn half_and_integer_inputs_and_weights_beside_the_model_work() {
+    let Some(_) = library() else { return };
+    let dir = std::env::temp_dir().join(format!("lcc-onnxrt-external-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = proto::mixed_external();
+    std::fs::write(dir.join("mixed.onnx"), &model).unwrap();
+    std::fs::write(dir.join("w.data"), half::f16::from_f32(3.0).to_le_bytes()).unwrap();
+    // read into memory, the weight file can't be found
+    assert!(Session::from_bytes(&model, Want::Cpu { threads: 1 }).is_err());
+    let s = Session::load_file(&dir.join("mixed.onnx"), Want::Cpu { threads: 1 }).unwrap();
+    assert_eq!(s.input_types(), [Elem::F16, Elem::I64]);
+    assert_eq!(s.input_dims("h"), Some(&[-1i64][..]));
+    assert_eq!(s.input_dims("nothing"), None);
+    let y = s.run_inputs(&[Input::F32(Tensor::new(vec![3], vec![1.0, -0.5, 2.0]).unwrap()), Input::i64(vec![3], vec![1, 2, -1]).unwrap()]).unwrap();
+    assert_eq!(y.len(), 1);
+    assert_eq!(y[0].shape, vec![3]);
+    assert_eq!(y[0].data, vec![3.0, -3.0, -6.0]);
+    // the wrong type for an input is refused before the runtime sees it
+    let e = s.run_inputs(&[Input::i64(vec![1], vec![1]).unwrap(), Input::i64(vec![1], vec![1]).unwrap()]).unwrap_err();
+    assert!(e.to_string().contains("`h`"), "{e}");
+    let e = s.run(&[Tensor::new(vec![1], vec![1.0]).unwrap(), Tensor::new(vec![1], vec![1.0]).unwrap()]).unwrap_err();
+    assert!(e.to_string().contains("`n`"), "{e}");
+    // no file, a folder, an empty file
+    assert!(Session::load_file(&dir.join("missing.onnx"), Want::Cpu { threads: 1 }).is_err());
+    assert!(Session::load_file(&dir, Want::Cpu { threads: 1 }).is_err());
+    std::fs::write(dir.join("empty.onnx"), b"").unwrap();
+    assert!(Session::load_file(&dir.join("empty.onnx"), Want::Cpu { threads: 1 }).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

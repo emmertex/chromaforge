@@ -278,7 +278,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - **Fit from Open Library** / **Re-fit from Open Library** fits the classifier in the background on the open library's upright photos (with a progress row in the activity stack and a **Cancel** button); **Clear…** removes the saved classifier file after confirming. See [AI auto orientation](../../ai/orientation/).
 
 ## Generative Fill
-- One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
+- **This computer (FLUX.2 klein)** first: whether its model is installed, and **Open AI Models** to download it (about
+  6.7 GB). It needs no key or consent.
+- One card per online image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See
   [Generative Remove](../../ai/generative-remove/).
 

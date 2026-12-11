@@ -25,5 +25,8 @@ pub mod patch;
 #[cfg(all(feature = "cloud", not(target_arch = "wasm32")))]
 pub mod cloud;
 
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+pub mod local;
+
 pub use encode::Neutral;
 pub use patch::{PatchError, PatchInfo, PatchLayer};
