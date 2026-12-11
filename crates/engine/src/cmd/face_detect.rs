@@ -31,6 +31,10 @@ const LOOK_EDGE: usize = 1280;
 const EXISTING_IOU: f64 = 0.3;
 /// The default score a face must reach (BlazeFace's own floor is 0.65).
 const DEFAULT_SCORE: f32 = 0.65;
+/// The score a face found only in the tiles of `fine` must reach (issue #1794). Over a hundred enlarged views of
+/// one picture make textures (foliage, windows, clothes) look like faces: on a 450-photo sample of a real library,
+/// 70 of 82 false faces were found only in the tiles, against 12 of 180 named faces.
+const TILE_ONLY_SCORE: f32 = 0.95;
 /// Most faces one photo gives.
 const DEFAULT_MAX_FACES: usize = 200;
 
@@ -66,7 +70,7 @@ impl Finder {
     /// The faces in an 8-bit RGB picture (`w × h`), left to right: boxes and five landmarks as fractions of the
     /// picture (the eyes, the nose tip and the mouth corners, from FaceMesh where it placed its landmarks). `fine`
     /// also looks in overlapping tiles of half the picture, which finds smaller faces (group photos) at about four
-    /// times the cost.
+    /// times the cost; a face found only there needs [`TILE_ONLY_SCORE`] and FaceMesh's confirmation.
     pub(crate) fn detect(&self, rgb: &[u8], w: usize, h: usize, fine: bool) -> std::result::Result<Vec<Face>, String> {
         #[cfg(feature = "sam")]
         {
@@ -75,6 +79,7 @@ impl Finder {
                 return Ok(Vec::new());
             }
             let mut dets = self.model.detect(rgb, w, h).map_err(|e| e.to_string())?;
+            let whole = if fine { dets.clone() } else { Vec::new() };
             if fine && w.min(h) >= 512 {
                 // half-size tiles, overlapping by half: each is searched like a whole photo
                 let (tw, th) = (w / 2, h / 2);
@@ -96,14 +101,13 @@ impl Finder {
             }
             let mut out = Vec::new();
             for d in dets {
+                let tile_only = fine && !whole.iter().any(|o| o.overlap(&d) > 0.3);
                 // Reject tiny/weak candidates before running the expensive landmark model.
-                if d.score < self.score || d.width().min(d.height()) < 24.0 {
+                if !passes_score(d.score, self.score, tile_only) || d.width().min(d.height()) < 24.0 {
                     continue;
                 }
                 let landmarks = self.model.landmarks(rgb, w, h, &d).map_err(|e| e.to_string())?;
-                // FaceMesh not seeing a face there, and the detector only fairly sure: a pattern, a paw, a circuit
-                // board (the detector alone takes those for faces, mostly in the tiles of `fine`)
-                if landmarks.is_none() && d.score < 0.9 {
+                if !confirmed(d.score, tile_only, landmarks.is_some()) {
                     continue;
                 }
                 // A retry crop can lock onto a neighbouring face. Never attach that person's
@@ -123,6 +127,64 @@ impl Finder {
             Err(NOT_AVAILABLE.into())
         }
     }
+
+    /// The five landmarks a recogniser aligns by (fractions of the picture, as [`Finder::detect`] gives them) for the
+    /// face inside a region box `[x0, y0, x1, y1]` (fractions of the picture) that no detection matched: a loose
+    /// sidecar box or a hand-drawn one. FaceMesh is run on the box as if the detector had found an upright face there;
+    /// `None` when it sees no face there, or one that is not the box's (a neighbour, a much smaller or larger face).
+    pub(crate) fn landmarks_in_box(&self, rgb: &[u8], w: usize, h: usize, rect: [f32; 4]) -> Option<[(f32, f32); 5]> {
+        #[cfg(feature = "sam")]
+        {
+            if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) || !rect.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let (wf, hf) = (w as f32, h as f32);
+            let [x0, y0, x1, y1] =
+                [rect[0].clamp(0.0, 1.0) * wf, rect[1].clamp(0.0, 1.0) * hf, rect[2].clamp(0.0, 1.0) * wf, rect[3].clamp(0.0, 1.0) * hf];
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            if bw.min(bh) < 24.0 {
+                return None;
+            }
+            // where BlazeFace puts an upright face's eyes, nose, mouth and ears in its box: only the eyes' slope (level)
+            // and the box itself steer where FaceMesh looks
+            let at = |u: f32, v: f32| [x0 + u * bw, y0 + v * bh];
+            let d = lcc_tflite::mediapipe::Detection {
+                x0,
+                y0,
+                x1,
+                y1,
+                score: 1.0,
+                keypoints: [at(0.3, 0.4), at(0.7, 0.4), at(0.5, 0.58), at(0.5, 0.76), at(0.05, 0.45), at(0.95, 0.45)],
+            };
+            let lm = self.model.landmarks(rgb, w, h, &d).ok()??;
+            if !lcc_tflite::mediapipe::landmarks_match_detection(&d, &lm) {
+                return None;
+            }
+            let found = crate::segment::FoundFace::from_pixels(&lcc_segment::people::Face { detection: d, landmarks: Some(lm) }, wf, hf);
+            let five = found.five();
+            five.iter().all(|(x, y)| x.is_finite() && y.is_finite()).then_some(five)
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = (rgb, w, h, rect);
+            None
+        }
+    }
+}
+
+/// Whether a detection scoring `score` is strong enough, the user's `floor` holding for every face and
+/// [`TILE_ONLY_SCORE`] for one found only in the tiles of `fine`.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn passes_score(score: f32, floor: f32, tile_only: bool) -> bool {
+    score >= floor && (!tile_only || score >= TILE_ONLY_SCORE.max(floor))
+}
+
+/// Whether FaceMesh's verdict (`meshed`: it placed landmarks) confirms a detection. A detector at least 0.9 sure
+/// stands without it, except for a face found only in the tiles: FaceMesh not seeing a face there means a pattern, a
+/// paw, a circuit board (the detector alone takes those for faces, mostly in the tiles of `fine`).
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn confirmed(score: f32, tile_only: bool, meshed: bool) -> bool {
+    meshed || (!tile_only && score >= 0.9)
 }
 
 #[cfg(not(feature = "sam"))]
@@ -843,6 +905,23 @@ mod tests {
     }
     fn region(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
         Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+    }
+
+    #[test]
+    fn a_face_found_only_in_the_tiles_needs_a_higher_score_and_facemesh() {
+        // whole-picture faces keep the user's floor
+        assert!(passes_score(0.76, 0.75, false));
+        assert!(!passes_score(0.74, 0.75, false));
+        // tile-only faces need 0.95, or the floor when it is higher
+        assert!(!passes_score(0.94, 0.75, true));
+        assert!(passes_score(0.95, 0.75, true));
+        assert!(!passes_score(0.97, 0.98, true));
+        assert!(!passes_score(f32::NAN, 0.75, true));
+        // FaceMesh: a sure whole-picture face stands without it, a tile-only one never does
+        assert!(confirmed(0.92, false, false));
+        assert!(!confirmed(0.85, false, false));
+        assert!(!confirmed(0.99, true, false));
+        assert!(confirmed(0.96, true, true));
     }
 
     #[test]

@@ -218,7 +218,9 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
                 match release(dx, vx, s.width, s.has_previous, s.has_next) {
                     Release::Go(step) => {
                         let command = if step == Step::Next { "library.next" } else { "library.previous" };
-                        let _ = app.run(command, serde_json::json!({}));
+                        if let Err(e) = app.run(command, serde_json::json!({})) {
+                            log::warn!("swipe: {command}: {e}");
+                        }
                         // the new photo is where its neighbour was drawn beside the old one, and
                         // slides in from there (the old one is drawn beside it, going out)
                         s.shift = dx + if step == Step::Next { 1.0 } else { -1.0 } * (s.width + GAP);

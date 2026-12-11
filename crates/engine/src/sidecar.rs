@@ -1543,15 +1543,167 @@ pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Op
         let mut soi = [0; 2];
         file.read_exact(&mut soi).ok()?;
         file.seek(SeekFrom::Start(0)).ok()?;
-        // A JPEG is read only up to its first XMP segment; other images (TIFF, PNG, ...) whole.
+        // A JPEG is read only up to its first XMP segment, a TIFF only its first IFD and XMP, a PNG
+        // only its XMP chunk (issue #1589, entry 12: a multi-GB scan was read whole to find its XMP);
+        // other images (PSD, WebP, HEIF, ...) whole, up to a cap.
         let x = if soi == [0xff, 0xd8] {
             read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS)?
         } else {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).ok()?;
-            lcc_meta::embedded(&bytes).xmp?
+            match image_xmp_streamed(&mut file) {
+                Streamed::Found(x) => x,
+                Streamed::Absent => return None,
+                Streamed::NotStreamable => {
+                    drop(file);
+                    let bytes = match read_capped(original.as_ref(), IMAGE_XMP_WHOLE_READ_MAX) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            log::warn!("read metadata: {original}: {e}; its embedded XMP was not read");
+                            return None;
+                        }
+                    };
+                    lcc_meta::embedded(&bytes).xmp?
+                }
+            }
         };
         return Some((x, PathBuf::from(original)));
+    }
+    None
+}
+
+/// The largest image read whole to find its embedded XMP (formats [`image_xmp_streamed`] can't
+/// walk: PSD/PSB, WebP, HEIF, ...).
+const IMAGE_XMP_WHOLE_READ_MAX: u64 = 1 << 30;
+/// The largest embedded XMP packet read from a TIFF or PNG.
+const EMBEDDED_XMP_MAX: u64 = 64 << 20;
+/// The most PNG chunks walked looking for the XMP chunk.
+const PNG_CHUNK_STEPS: usize = 100_000;
+/// The most IFD0 entries read from a TIFF.
+const TIFF_IFD_ENTRIES_MAX: u64 = 4096;
+
+/// What [`image_xmp_streamed`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Streamed {
+    Found(String),
+    /// A TIFF or PNG with no (readable) XMP.
+    Absent,
+    /// Not a TIFF or PNG: read the file whole.
+    NotStreamable,
+}
+
+/// The XMP packet of a TIFF (IFD0's tag 700, classic or BigTIFF) or a PNG (its uncompressed
+/// `iTXt` `XML:com.adobe.xmp` chunk), read from `r` without reading the image data.
+fn image_xmp_streamed(r: &mut (impl Read + Seek)) -> Streamed {
+    let mut head = [0u8; 8];
+    if r.seek(SeekFrom::Start(0)).is_err() || r.read_exact(&mut head).is_err() {
+        return Streamed::NotStreamable;
+    }
+    let found = |x: Option<String>| x.map_or(Streamed::Absent, Streamed::Found);
+    if head == *b"\x89PNG\r\n\x1a\n" {
+        return found(png_xmp(r));
+    }
+    let le = match head.get(..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return Streamed::NotStreamable,
+    };
+    let u16_at = |b: &[u8], i: usize| -> Option<u16> {
+        let a: [u8; 2] = b.get(i..i.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) })
+    };
+    match u16_at(&head, 2) {
+        Some(42) => found(tiff_xmp(r, &head, le, false)),
+        Some(43) => found(tiff_xmp(r, &head, le, true)),
+        _ => Streamed::NotStreamable,
+    }
+}
+
+fn tiff_xmp(r: &mut (impl Read + Seek), head: &[u8; 8], le: bool, big: bool) -> Option<String> {
+    let num = |b: &[u8]| -> Option<u64> {
+        Some(match b.len() {
+            2 => {
+                let a: [u8; 2] = b.try_into().ok()?;
+                u64::from(if le { u16::from_le_bytes(a) } else { u16::from_be_bytes(a) })
+            }
+            4 => {
+                let a: [u8; 4] = b.try_into().ok()?;
+                u64::from(if le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+            }
+            8 => {
+                let a: [u8; 8] = b.try_into().ok()?;
+                if le { u64::from_le_bytes(a) } else { u64::from_be_bytes(a) }
+            }
+            _ => return None,
+        })
+    };
+    let ifd0 = if big {
+        // BigTIFF: bytesize 8, reserved 0, then an 8-byte offset
+        let mut rest = [0u8; 8];
+        r.read_exact(&mut rest).ok()?;
+        num(&rest)?
+    } else {
+        num(head.get(4..8)?)?
+    };
+    r.seek(SeekFrom::Start(ifd0)).ok()?;
+    let (count_len, entry_len, value_len) = if big { (8usize, 20usize, 8usize) } else { (2, 12, 4) };
+    let mut count = vec![0u8; count_len];
+    r.read_exact(&mut count).ok()?;
+    let count = num(&count)?.min(TIFF_IFD_ENTRIES_MAX);
+    let mut entries = vec![0u8; usize::try_from(count).ok()?.checked_mul(entry_len)?];
+    r.read_exact(&mut entries).ok()?;
+    for e in entries.chunks_exact(entry_len) {
+        if num(e.get(..2)?)? != 700 {
+            continue;
+        }
+        let typ = num(e.get(2..4)?)?;
+        // BYTE or UNDEFINED, one byte per value
+        if typ != 1 && typ != 7 {
+            return None;
+        }
+        let n = num(e.get(4..4 + value_len)?)?;
+        if n > EMBEDDED_XMP_MAX {
+            log::warn!("read metadata: an embedded XMP packet of {n} bytes is over the limit; not read");
+            return None;
+        }
+        let value = e.get(4 + value_len..entry_len)?;
+        let bytes = if n <= value_len as u64 {
+            value.get(..usize::try_from(n).ok()?)?.to_vec()
+        } else {
+            r.seek(SeekFrom::Start(num(value)?)).ok()?;
+            let mut b = vec![0u8; usize::try_from(n).ok()?];
+            r.read_exact(&mut b).ok()?;
+            b
+        };
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    None
+}
+
+fn png_xmp(r: &mut (impl Read + Seek)) -> Option<String> {
+    let mut at = 8u64;
+    for _ in 0..PNG_CHUNK_STEPS {
+        r.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0u8; 8];
+        r.read_exact(&mut header).ok()?;
+        let len = u64::from(u32::from_be_bytes(header.get(..4)?.try_into().ok()?));
+        let typ = header.get(4..8)?;
+        if typ == b"IEND" {
+            return None;
+        }
+        if typ == b"iTXt" && len <= EMBEDDED_XMP_MAX {
+            let mut data = vec![0u8; usize::try_from(len).ok()?];
+            r.read_exact(&mut data).ok()?;
+            if data.starts_with(b"XML:com.adobe.xmp\0") {
+                // the chunk alone in a PNG of its own: the shared reader parses it
+                let mut png = Vec::with_capacity(data.len().saturating_add(32));
+                png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                png.extend_from_slice(header.get(..)?);
+                png.extend_from_slice(&data);
+                png.extend_from_slice(&[0; 4]);
+                return lcc_meta::png_chunks(&png).xmp;
+            }
+        }
+        // length, type, data, CRC
+        at = at.checked_add(12)?.checked_add(len)?;
     }
     None
 }
@@ -3493,5 +3645,141 @@ mod jpeg_header_tests {
         let props = lcc_meta::parse_xmp(&merged).unwrap().properties;
         assert_eq!(props.get("exif:DateTimeOriginal"), Some(&vec!["1983-04-12T10:00:00".to_string()]), "{merged}");
         assert!(lcc_meta::parse_xmp(&merged).unwrap().metadata.gps.is_some(), "{merged}");
+    }
+}
+
+/// Issue #1589 (entry 12): the XMP of a TIFF or PNG is found without reading the image data.
+#[cfg(test)]
+mod tests_streamed_image_xmp {
+    use super::{Streamed, image_xmp_streamed};
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    const XMP: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">rated</x:xmpmeta>";
+
+    /// A reader that counts the bytes read from it.
+    struct Counted {
+        inner: Cursor<Vec<u8>>,
+        read: u64,
+    }
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    fn counted(b: Vec<u8>) -> Counted {
+        Counted { inner: Cursor::new(b), read: 0 }
+    }
+
+    /// A TIFF whose IFD0 holds one other tag and the XMP (tag 700) stored after `pad` bytes of
+    /// "image data".
+    fn tiff(le: bool, big: bool, pad: usize, xmp: &[u8], typ: u16) -> Vec<u8> {
+        let w16 = |v: u16| if le { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let w32 = |v: u32| if le { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let w64 = |v: u64| if le { v.to_le_bytes().to_vec() } else { v.to_be_bytes().to_vec() };
+        let mut b = if le { b"II".to_vec() } else { b"MM".to_vec() };
+        let (header, count, entry) = if big { (16usize, 8usize, 20usize) } else { (8, 2, 12) };
+        let ifd_len = count + 2 * entry + if big { 8 } else { 4 };
+        let xmp_at = (header + ifd_len + pad) as u64;
+        if big {
+            b.extend(w16(43));
+            b.extend(w16(8));
+            b.extend(w16(0));
+            b.extend(w64(16));
+            b.extend(w64(2));
+            for (tag, t, n, v) in [(256u16, 3u16, 1u64, 64u64), (700, typ, xmp.len() as u64, xmp_at)] {
+                b.extend(w16(tag));
+                b.extend(w16(t));
+                b.extend(w64(n));
+                b.extend(w64(v));
+            }
+            b.extend(w64(0));
+        } else {
+            b.extend(w16(42));
+            b.extend(w32(8));
+            b.extend(w16(2));
+            for (tag, t, n, v) in [(256u16, 3u16, 1u32, 64u32), (700, typ, xmp.len() as u32, xmp_at as u32)] {
+                b.extend(w16(tag));
+                b.extend(w16(t));
+                b.extend(w32(n));
+                b.extend(w32(v));
+            }
+            b.extend(w32(0));
+        }
+        b.resize(b.len() + pad, 0x55);
+        b.extend_from_slice(xmp);
+        b
+    }
+
+    fn png(xmp_after_pad: usize) -> Vec<u8> {
+        let chunk = |b: &mut Vec<u8>, t: &[u8], d: &[u8]| {
+            b.extend((d.len() as u32).to_be_bytes());
+            b.extend_from_slice(t);
+            b.extend_from_slice(d);
+            b.extend([0u8; 4]);
+        };
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut b, b"IHDR", &[0; 13]);
+        chunk(&mut b, b"IDAT", &vec![0x55; xmp_after_pad]);
+        let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+        itxt.extend_from_slice(XMP.as_bytes());
+        chunk(&mut b, b"iTXt", &itxt);
+        chunk(&mut b, b"IEND", &[]);
+        b
+    }
+
+    #[test]
+    fn a_tiffs_xmp_is_read_without_its_image_data() {
+        const PAD: usize = 32 << 20;
+        for (le, big) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut r = counted(tiff(le, big, PAD, XMP.as_bytes(), 7));
+            assert_eq!(image_xmp_streamed(&mut r), Streamed::Found(XMP.into()), "le {le} big {big}");
+            assert!(r.read < 64 << 10, "read {} bytes (le {le} big {big})", r.read);
+            // BYTE as well as UNDEFINED
+            let mut r = counted(tiff(le, big, 16, XMP.as_bytes(), 1));
+            assert_eq!(image_xmp_streamed(&mut r), Streamed::Found(XMP.into()));
+        }
+        // a short packet stored in the entry itself
+        let mut r = counted(tiff(true, false, 0, b"abc", 7));
+        assert!(matches!(image_xmp_streamed(&mut r), Streamed::Found(_)));
+    }
+
+    #[test]
+    fn a_pngs_xmp_after_its_image_data_is_read_without_it() {
+        let mut r = counted(png(32 << 20));
+        assert_eq!(image_xmp_streamed(&mut r), Streamed::Found(XMP.into()));
+        assert!(r.read < 64 << 10, "read {} bytes", r.read);
+    }
+
+    #[test]
+    fn other_formats_are_read_whole_and_damaged_files_have_no_xmp() {
+        for other in [b"8BPS\0\0\0\0".to_vec(), b"RIFF\0\0\0\0WEBP".to_vec(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]] {
+            assert_eq!(image_xmp_streamed(&mut counted(other)), Streamed::NotStreamable);
+        }
+        assert_eq!(image_xmp_streamed(&mut counted(vec![1, 2])), Streamed::NotStreamable);
+        // hostile numbers: an IFD past the end, a packet longer than the file, a huge one, a cut PNG
+        let mut past = tiff(true, false, 0, XMP.as_bytes(), 7);
+        past[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut long = tiff(true, false, 0, XMP.as_bytes(), 7);
+        long.truncate(long.len() - 10);
+        let mut huge = tiff(true, false, 0, XMP.as_bytes(), 7);
+        // tag 700's count: second entry, after the count (2), the first entry (12), tag and type (4)
+        huge[8 + 2 + 12 + 4..8 + 2 + 12 + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut cut = png(10);
+        cut.truncate(cut.len() - 30);
+        let wrong_type = tiff(true, false, 0, XMP.as_bytes(), 4);
+        for bad in [past, long, huge, cut, wrong_type] {
+            assert_eq!(image_xmp_streamed(&mut counted(bad)), Streamed::Absent);
+        }
+        // an IFD that claims 65535 entries reads at most the cap
+        let mut many = tiff(true, false, 0, XMP.as_bytes(), 7);
+        many[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        let _ = image_xmp_streamed(&mut counted(many));
     }
 }

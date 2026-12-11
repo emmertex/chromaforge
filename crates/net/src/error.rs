@@ -15,6 +15,9 @@ pub enum NetError {
     Cancelled,
     /// TLS failed (handshake, protocol).
     Tls(String),
+    /// The server's TLS layer refused what arrived with a fatal alert (it says why) before any
+    /// response: the request was not acted on.
+    TlsAlert(String),
     /// The server's certificate is not trusted and nobody accepted it (no trust-on-first-use hook,
     /// or the hook declined). Carries the SHA-256 fingerprint so the UI can show it.
     UntrustedCertificate { host: String, fingerprint: String },
@@ -43,6 +46,7 @@ impl std::fmt::Display for NetError {
             NetError::Stalled => write!(f, "the server stopped responding"),
             NetError::Cancelled => write!(f, "cancelled"),
             NetError::Tls(e) => write!(f, "secure connection failed: {e}"),
+            NetError::TlsAlert(a) => write!(f, "the server closed the secure connection ({a})"),
             NetError::UntrustedCertificate { host, fingerprint } => {
                 write!(f, "the certificate of {host} is not trusted (SHA-256 fingerprint {fingerprint})")
             }

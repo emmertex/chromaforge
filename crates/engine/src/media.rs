@@ -4335,6 +4335,31 @@ mod thumbnail_hash_tests {
 mod tests {
     use super::*;
 
+    /// A file-exists probe that does not answer until dropped (or 30 s, as a backstop): the original's availability
+    /// is not known yet, and the check's worker ends with the test instead of sleeping on.
+    struct SlowProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl SlowProbe {
+        fn install(s: &mut crate::Session) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = stop.clone();
+            s.media.availability.set_probe(Arc::new(move |_| {
+                let start = std::time::Instant::now();
+                while !seen.load(std::sync::atomic::Ordering::Acquire) && start.elapsed() < std::time::Duration::from_secs(30) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                false
+            }));
+            Self(stop)
+        }
+    }
+
+    impl Drop for SlowProbe {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// A session with one camera-sized photo (larger than the preview level) whose original is
     /// already decoded: a textured picture, made in milliseconds (a full-size demo scene takes
     /// ten seconds to generate).
@@ -4388,10 +4413,7 @@ mod tests {
             assert_eq!(r.rendered.unwrap().image.width, bucket);
             // not known yet: the worker's fallback for the original finds the preview, at the same size
             let mut s = session();
-            s.media.availability.set_probe(Arc::new(|_| {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                false
-            }));
+            let _release = SlowProbe::install(&mut s);
             s.media.availability.run_in_background(Arc::new(|| {}));
             let job = s.thumb_job(p.id, bucket).unwrap();
             assert!(matches!(job.source, SourceRef::File { .. }), "the original is tried first");
@@ -4458,10 +4480,7 @@ mod tests {
         let r = job.run();
         assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "decoded whole");
         let mut s = session();
-        s.media.availability.set_probe(Arc::new(|_| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            false
-        }));
+        let _release = SlowProbe::install(&mut s);
         s.media.availability.run_in_background(Arc::new(|| {}));
         let job = s.thumb_job(p.id, 256).unwrap();
         assert!(matches!(job.source, SourceRef::File { fallback_fit: false, .. }), "the original is tried first");

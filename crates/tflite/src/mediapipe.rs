@@ -62,7 +62,8 @@ impl Detection {
         if a > 0.0 { inter / a } else { 0.0 }
     }
 
-    fn overlap(&self, o: &Detection) -> f32 {
+    /// How much two boxes overlap, as a fraction of the smaller one (what [`merge_windows`] compares).
+    pub fn overlap(&self, o: &Detection) -> f32 {
         let iw = (self.x1.min(o.x1) - self.x0.max(o.x0)).max(0.0);
         let ih = (self.y1.min(o.y1) - self.y0.max(o.y0)).max(0.0);
         let small = (self.width() * self.height()).min(o.width() * o.height());
