@@ -72,11 +72,15 @@ pub struct XmpPrefs {
     /// default: culling and edits made while browsing stay in the library and nothing is written
     /// into the folder (a client's card or archive) until the photos are added.
     pub write_browsed: bool,
+    /// Write the Image Quality Scanner's and Assisted Culling's scores into sidecars (`lc:quality*`, `lc:cull*`, issue
+    /// #1769), so they go with the files to another catalog. Off by default: a scan of a whole library would otherwise
+    /// rewrite every sidecar. Exports never carry them.
+    pub write_analysis: bool,
 }
 
 impl Default for XmpPrefs {
     fn default() -> Self {
-        XmpPrefs { auto_write: false, naming: SidecarNaming::default(), auto_read: true, write_browsed: false }
+        XmpPrefs { auto_write: false, naming: SidecarNaming::default(), auto_read: true, write_browsed: false, write_analysis: false }
     }
 }
 
@@ -247,6 +251,9 @@ pub struct SidecarData {
     /// Plug-in custom metadata fields (`lcpf:fields`): `(plug-in id, key, value as text)`. They go back
     /// to the plug-ins' own data ([`crate::cmd::plugins::restore_fields`]), not into the photo record.
     pub plugin_fields: Vec<(String, String, String)>,
+    /// Quality and culling scores the sidecar carries (`lc:quality*`, `lc:cull*`; [`analysis_from_lc`]), `None` when it
+    /// has none.
+    pub analysis: Option<lcc_catalog::Analysis>,
     /// The pixel-filter plug-in stack (`lcpx:filters`), checked, uids reassigned; `None` when the sidecar has none
     /// (then `lc:settings`, if any, decides).
     pub plugin_filters: Option<Vec<lcc_develop::PluginFilter>>,
@@ -352,6 +359,7 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
     if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
         out.flag = Some(f);
     }
+    out.analysis = analysis_from_lc(&lc);
     if let Some(l) = &m.label {
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
@@ -517,6 +525,16 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     if let Some(f) = sc.flag {
         p.flag = f;
     }
+    if let Some(a) = sc.analysis {
+        // the scores travel; what a scan wrote here (its own flag and rating) is this catalog's record, kept
+        let here = p.analysis.and_then(|h| h.quality);
+        let quality = a.quality.map(|q| lcc_catalog::QualityScan {
+            flag_written: here.and_then(|h| h.flag_written),
+            rating_written: here.and_then(|h| h.rating_written),
+            ..q
+        });
+        p.analysis = Some(lcc_catalog::Analysis { group: p.analysis.and_then(|h| h.group), best: p.analysis.is_some_and(|h| h.best), quality, ..a });
+    }
     if let Some(l) = sc.label {
         p.label = l;
     }
@@ -626,6 +644,85 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     p.develop = Arc::new(develop);
     p.edited = Some(now.to_string());
     true
+}
+
+/// The photos whose stored quality or culling scores `op` changes (what [`XmpPrefs::write_analysis`] puts in sidecars).
+fn analysis_photos(op: &Op, out: &mut Vec<PhotoId>) {
+    match op {
+        Op::SetAnalysis { id, .. } if !out.contains(id) => out.push(*id),
+        Op::Batch { ops } => ops.iter().for_each(|o| analysis_photos(o, out)),
+        _ => {}
+    }
+}
+
+/// A score as a sidecar writes it: one decimal is all the Info panel and the rules read.
+fn score_text(v: f32) -> Option<String> {
+    v.is_finite().then(|| format!("{}", (v * 10.0).round() / 10.0))
+}
+
+/// A photo's quality and culling scores as `lc:` properties (issue #1769). Catalog-only facts stay out: the burst group
+/// (a number of this catalog's run) and what a scan wrote onto the photo (its record of its own flag and rating).
+fn analysis_to_lc(a: &lcc_catalog::Analysis) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, Option<String>)> = vec![
+        ("sharpness", score_text(a.sharpness)),
+        ("clipped", a.clipped.is_finite().then(|| format!("{}", (a.clipped * 1000.0).round() / 1000.0))),
+        ("eyesOpen", a.eyes_open.filter(|v| v.is_finite()).map(|v| format!("{}", (v * 1000.0).round() / 1000.0))),
+        ("aesthetic", a.aesthetic.and_then(score_text)),
+        ("cullScore", a.cull_score.filter(|v| v.is_finite()).map(|v| format!("{}", (v * 1000.0).round() / 1000.0))),
+        ("suggestedStars", a.suggested.map(|v| v.min(5).to_string())),
+        ("aiAesthetic", a.ai_aesthetic.and_then(score_text)),
+    ];
+    if let Some(q) = a.quality {
+        out.extend([
+            ("qualityScore", score_text(q.score)),
+            ("qualityVerdict", Some(q.verdict.as_str().to_string())),
+            ("qualitySharpness", score_text(q.sharpness)),
+            ("qualityNoise", score_text(q.noise)),
+            ("qualityExposure", score_text(q.exposure)),
+            ("qualityCompression", q.compression.and_then(score_text)),
+        ]);
+    }
+    out.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+}
+
+/// The scores [`analysis_to_lc`] wrote, read back from a sidecar's `lc:` properties (`lc` looks one up). Hostile values
+/// are clamped to their ranges or dropped; `None` when the sidecar carries no score at all (`lc:sharpness` alone, or
+/// `lc:qualityScore`, is enough).
+fn analysis_from_lc(lc: &dyn Fn(&str) -> Option<String>) -> Option<lcc_catalog::Analysis> {
+    let num = |k: &str, max: f32| lc(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, max));
+    let quality = num("qualityScore", 100.0).map(|score| {
+        let verdict = match lc("qualityVerdict").as_deref().map(str::trim) {
+            Some("accepted") => lcc_catalog::QualityVerdict::Accepted,
+            Some("rejected") => lcc_catalog::QualityVerdict::Rejected,
+            _ => lcc_catalog::QualityVerdict::Pending,
+        };
+        lcc_catalog::QualityScan {
+            sharpness: num("qualitySharpness", 100.0).unwrap_or(0.0),
+            noise: num("qualityNoise", 100.0).unwrap_or(0.0),
+            exposure: num("qualityExposure", 100.0).unwrap_or(0.0),
+            compression: num("qualityCompression", 100.0),
+            score,
+            verdict,
+            flag_written: None,
+            rating_written: None,
+        }
+    });
+    let sharpness = num("sharpness", 100.0);
+    if sharpness.is_none() && quality.is_none() && lc("aiAesthetic").is_none() {
+        return None;
+    }
+    Some(lcc_catalog::Analysis {
+        sharpness: sharpness.or(quality.map(|q| q.sharpness)).unwrap_or(0.0),
+        clipped: num("clipped", 1.0).unwrap_or(0.0),
+        group: None,
+        best: false,
+        eyes_open: num("eyesOpen", 1.0),
+        aesthetic: lc("aesthetic").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(1.0, 10.0)),
+        cull_score: num("cullScore", 1.0),
+        ai_aesthetic: lc("aiAesthetic").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(1.0, 10.0)),
+        suggested: lc("suggestedStars").and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.clamp(1, 5)),
+        quality,
+    })
 }
 
 /// Whether two states of a photo carry the same values to XMP (what [`Photo::xmp_fingerprint`] covers), with keywords
@@ -933,7 +1030,7 @@ pub fn sidecar_packet(p: &Photo, cat: &lcc_catalog::Catalog) -> String {
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info").
 pub fn sidecar_packet_with(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool) -> String {
-    packet(p, cat, remove_location, true, None)
+    packet(p, cat, remove_location, true, None, false)
 }
 
 /// The packet an export writes beside an Original (its `.xmp`) or into a raw DNG: the photo's
@@ -943,12 +1040,19 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lcc_catalog::Catalog, remove_locatio
 /// Location. Under All the rest of a sidecar goes too (rating, label, flag, plug-in fields);
 /// under the copyright choices only those fields; under None none.
 pub fn export_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::ExportOptions) -> String {
-    packet(p, cat, crate::export::removes_location(p, cat, o), true, Some(o))
+    packet(p, cat, crate::export::removes_location(p, cat, o), true, Some(o), false)
 }
 
 /// [`sidecar_packet_with`]; the GPS position is left out unless `gps` is set. With `export`, the
 /// metadata follows that export's choices ([`export_packet`]).
-fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: bool, export: Option<&crate::export::ExportOptions>) -> String {
+fn packet(
+    p: &Photo,
+    cat: &lcc_catalog::Catalog,
+    remove_location: bool,
+    gps: bool,
+    export: Option<&crate::export::ExportOptions>,
+    analysis: bool,
+) -> String {
     use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`); an export
@@ -1048,6 +1152,12 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
     if all && !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
     }
+    // quality and culling scores, when the library asks for them (sidecars only: an export never carries them)
+    let scores = match (analysis, export, p.analysis) {
+        (true, None, Some(a)) => analysis_to_lc(&a),
+        _ => Vec::new(),
+    };
+    lc.extend(scores.iter().map(|(k, v)| (*k, v.as_str())));
     // plug-in custom metadata fields, under their own namespace (metadata: under All only)
     let fields: Vec<(String, String, String)> = p
         .plugin_fields
@@ -1330,8 +1440,14 @@ pub(crate) fn sidecar_only_keywords(p: &Photo, xmp: &str) -> Vec<String> {
 
 /// The new contents for photo `p`'s sidecar at `path`: its packet merged into the existing file,
 /// if any. Returns (contents, merged, backup).
-fn sidecar_contents(path: &Path, p: &Photo, cat: &lcc_catalog::Catalog, stamp: &str) -> std::io::Result<(String, bool, Option<PathBuf>)> {
-    merged_contents(path, p, &Packets::of(p, cat), stamp)
+fn sidecar_contents(
+    path: &Path,
+    p: &Photo,
+    cat: &lcc_catalog::Catalog,
+    stamp: &str,
+    analysis: bool,
+) -> std::io::Result<(String, bool, Option<PathBuf>)> {
+    merged_contents(path, p, &Packets::with_analysis(p, cat, analysis), stamp)
 }
 
 /// A photo's fresh packets: the whole one, and the one without its GPS position (merged into a sidecar that already
@@ -1344,7 +1460,12 @@ pub(crate) struct Packets {
 
 impl Packets {
     pub(crate) fn of(p: &Photo, cat: &lcc_catalog::Catalog) -> Packets {
-        Packets { with_gps: packet(p, cat, false, true, None), without_gps: packet(p, cat, false, false, None) }
+        Packets::with_analysis(p, cat, false)
+    }
+
+    /// [`Packets::of`], with the photo's quality and culling scores when `analysis` ([`XmpPrefs::write_analysis`]).
+    pub(crate) fn with_analysis(p: &Photo, cat: &lcc_catalog::Catalog, analysis: bool) -> Packets {
+        Packets { with_gps: packet(p, cat, false, true, None, analysis), without_gps: packet(p, cat, false, false, None, analysis) }
     }
 }
 
@@ -2036,7 +2157,7 @@ impl Session {
         self.adopt_sidecar_keywords(id, &path);
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
-        let (data, merged, backup) = sidecar_contents(&path, p, &self.catalog, &(self.clock)()).map_err(err)?;
+        let (data, merged, backup) = sidecar_contents(&path, p, &self.catalog, &(self.clock)(), self.xmp.write_analysis).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         Ok(SidecarSaved { path, merged, backup })
@@ -2136,6 +2257,9 @@ impl Session {
         ]);
         if q.captured != p.captured {
             ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
+        }
+        if q.analysis != p.analysis {
+            ops.push(Op::SetAnalysis { id, analysis: q.analysis });
         }
         if develop_changed {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
@@ -2252,6 +2376,10 @@ impl Session {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
             ops.iter().for_each(|o| op_photos(o, &mut ids));
+            // the scores are in the sidecar only when the library writes them there
+            if self.xmp.write_analysis {
+                ops.iter().for_each(|o| analysis_photos(o, &mut ids));
+            }
         }
         self.auto_write_sidecars_of(ids);
     }
@@ -2281,7 +2409,7 @@ impl Session {
                 }
                 let Some(p) = self.catalog.photo(id) else { continue };
                 let original = PathBuf::from(file_path(p).unwrap_or_default());
-                let packets = Packets::of(p, &self.catalog);
+                let packets = Packets::with_analysis(p, &self.catalog, self.xmp.write_analysis);
                 let photo = Box::new((**p).clone());
                 match self.sidecar_paths(id, &owners) {
                     Ok((preferred, candidates)) => {
@@ -2702,6 +2830,7 @@ mod tests {
             video_poster: _,
             warnings: _,
             plugin_fields: _,
+            analysis: _,
             plugin_filters: _,
             // the diagnostics
             settings_error: _,
@@ -3024,6 +3153,77 @@ mod tests {
         d.masks.push(lcc_develop::Mask { id: 1, ..Default::default() });
         p.develop = Arc::new(d);
         p
+    }
+
+    /// Issue #1769: with `writeAnalysis` a sidecar carries the photo's quality and culling scores in `lc:` and a read
+    /// brings them back (keeping this catalog's own record of what a scan wrote); without it, and in exports, they are
+    /// left out; hostile values are clamped or dropped.
+    #[test]
+    fn analysis_scores_travel_in_sidecars_only_when_asked() {
+        use lcc_catalog::{Analysis, QualityScan, QualityVerdict};
+        let cat = lcc_catalog::Catalog::new();
+        let scan = QualityScan {
+            sharpness: 28.4,
+            noise: 84.2,
+            exposure: 96.9,
+            compression: Some(100.0),
+            score: 71.9,
+            verdict: QualityVerdict::Accepted,
+            flag_written: Some(Flag::Pick),
+            rating_written: None,
+        };
+        let a = Analysis {
+            sharpness: 40.0,
+            clipped: 0.012,
+            cull_score: Some(0.734),
+            suggested: Some(4),
+            aesthetic: Some(6.5),
+            ai_aesthetic: Some(7.2),
+            group: Some(3),
+            quality: Some(scan),
+            ..Default::default()
+        };
+        let mut p = photo();
+        p.analysis = Some(a);
+
+        let off = super::Packets::of(&p, &cat).with_gps;
+        assert!(!off.contains("qualityScore") && !off.contains("cullScore"), "off by default");
+        assert!(!super::export_packet(&p, &cat, &crate::export::ExportOptions::default()).contains("qualityScore"), "never in an export");
+
+        let on = super::Packets::with_analysis(&p, &cat, true).with_gps;
+        let sc = parse_sidecar(&on, crate::crs::Target::Rendered).unwrap();
+        let read = sc.analysis.expect("the scores are read back");
+        let q = read.quality.unwrap();
+        assert_eq!((q.score, q.verdict, q.noise, q.compression, q.flag_written), (71.9, QualityVerdict::Accepted, 84.2, Some(100.0), None));
+        assert_eq!(
+            (read.cull_score, read.suggested, read.aesthetic, read.ai_aesthetic, read.group),
+            (Some(0.734), Some(4), Some(6.5), Some(7.2), None)
+        );
+
+        // read into a photo that a scan flagged here: the scores come in, this catalog's record of its flag stays
+        let mut q2 = photo();
+        q2.analysis =
+            Some(Analysis { group: Some(9), quality: Some(QualityScan { flag_written: Some(Flag::Reject), ..scan }), ..Default::default() });
+        merge_into(&mut q2, &sc, "now");
+        let got = q2.analysis.unwrap();
+        assert_eq!((got.group, got.quality.unwrap().flag_written, got.suggested), (Some(9), Some(Flag::Reject), Some(4)));
+
+        // a sidecar with none of them changes nothing; hostile ones are clamped or dropped
+        assert!(parse_sidecar(&off, crate::crs::Target::Rendered).unwrap().analysis.is_none());
+        let lc = |k: &str| match k {
+            "qualityScore" => Some("1e9".to_string()),
+            "qualityNoise" => Some("NaN".to_string()),
+            "suggestedStars" => Some("200".to_string()),
+            "aesthetic" => Some("-4".to_string()),
+            "cullScore" => Some("x".to_string()),
+            _ => None,
+        };
+        let h = super::analysis_from_lc(&lc).unwrap();
+        let hq = h.quality.unwrap();
+        assert_eq!(
+            (hq.score, hq.noise, hq.verdict, h.suggested, h.aesthetic, h.cull_score),
+            (100.0, 0.0, QualityVerdict::Pending, Some(5), Some(1.0), None)
+        );
     }
 
     /// A clip's trim and poster go out under the fork's video namespace and come back; values that don't

@@ -4162,6 +4162,7 @@
   "Write XMP Sidecars": "Escribir archivos XMP adjuntos",
   "Write XMP for Immich": "Escribir XMP para Immich",
   "Write photo metadata": "Escribir metadatos de fotos",
+  "Write quality and culling scores into XMP sidecars": "Escribir las puntuaciones de calidad y selección en los archivos XMP",
   "Write star ratings onto photos the scan can rate": "Escribir la valoración en estrellas en las fotos que el análisis pueda valorar",
   "Write the flags onto photos you have not flagged": "Escribir las marcas en las fotos que no haya marcado usted",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Escribir el archivo auxiliar completo de las fotos de bibliotecas externas y enviar a Immich la valoración, la descripción, la fecha, el lugar y las etiquetas de las fotos gestionadas",

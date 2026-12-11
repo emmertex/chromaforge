@@ -4031,6 +4031,7 @@
   "Write XMP Sidecars": "Zapsat přidružené soubory XMP",
   "Write XMP for Immich": "Zapsat XMP pro Immich",
   "Write photo metadata": "Zapisovat metadata fotografií",
+  "Write quality and culling scores into XMP sidecars": "Zapisovat skóre kvality a výběru do souborů XMP",
   "Write star ratings onto photos the scan can rate": "Zapsat hodnocení hvězdičkami na fotografie, které sken může ohodnotit",
   "Write the flags onto photos you have not flagged": "Zapsat příznaky na fotografie, které jste neoznačili",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Zapsat celý přidružený soubor u fotografií z externích knihoven a odeslat hodnocení, popis, datum, místo a značky spravovaných fotografií do Immich",

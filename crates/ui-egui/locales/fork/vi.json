@@ -4501,6 +4501,7 @@
   "Write XMP Sidecars": "Ghi sidecar XMP",
   "Write XMP for Immich": "Ghi XMP cho Immich",
   "Write photo metadata": "Ghi siêu dữ liệu ảnh",
+  "Write quality and culling scores into XMP sidecars": "Ghi điểm chất lượng và lọc ảnh vào tệp XMP đi kèm",
   "Write star ratings onto photos the scan can rate": "Ghi xếp hạng sao lên những ảnh mà lần quét có thể đánh giá",
   "Write the flags onto photos you have not flagged": "Ghi dấu lên ảnh bạn chưa đánh dấu",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Ghi toàn bộ sidecar cho ảnh thuộc thư viện ngoài và gửi xếp hạng, mô tả, ngày, địa điểm và thẻ của ảnh được quản lý lên Immich",

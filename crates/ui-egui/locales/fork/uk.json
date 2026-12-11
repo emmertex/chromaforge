@@ -4009,6 +4009,7 @@
   "Write XMP Sidecars": "Записати супровідні файли XMP",
   "Write XMP for Immich": "Записати XMP для Immich",
   "Write photo metadata": "Запис метаданих фото",
+  "Write quality and culling scores into XMP sidecars": "Записувати оцінки якості та відбору у файли XMP",
   "Write star ratings onto photos the scan can rate": "Записувати зоряний рейтинг на фотографії, які сканування може оцінити",
   "Write the flags onto photos you have not flagged": "Записувати прапорці на фотографії, які ви не позначили",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Записувати повний XMP-файл для фотографій зовнішніх бібліотек і надсилати до Immich рейтинг, опис, дату, місце та теги керованих фотографій",

@@ -4318,6 +4318,7 @@
   "Write XMP Sidecars": "Skriv XMP-sidofiler",
   "Write XMP for Immich": "Skriv XMP för Immich",
   "Write photo metadata": "Skriv fotometadata",
+  "Write quality and culling scores into XMP sidecars": "Skriv kvalitets- och gallringspoäng till XMP-filer",
   "Write star ratings onto photos the scan can rate": "Skriv stjärnbetyg på bilder som skanningen kan betygsätta",
   "Write the flags onto photos you have not flagged": "Skriv flaggorna på bilder du inte har flaggat",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Skriv hela sidofilen för foton i externa bibliotek och skicka betyg, beskrivning, datum, plats och taggar för hanterade foton till Immich",

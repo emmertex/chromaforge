@@ -4252,6 +4252,7 @@
   "Write XMP Sidecars": "Tulis sidecar XMP",
   "Write XMP for Immich": "Tulis XMP untuk Immich",
   "Write photo metadata": "Tulis metadata foto",
+  "Write quality and culling scores into XMP sidecars": "Tulis skor kualitas dan pemilahan ke file sidecar XMP",
   "Write star ratings onto photos the scan can rate": "Tulis rating bintang pada foto yang dapat dinilai pemindaian",
   "Write the flags onto photos you have not flagged": "Tulis tanda pada foto yang belum Anda tandai",
   "Write the whole sidecar for external-library photos and send the rating, description, date, place and tags of managed photos to Immich": "Tulis sidecar lengkap untuk foto pustaka eksternal dan kirim rating, deskripsi, tanggal, tempat, dan tag foto terkelola ke Immich",
