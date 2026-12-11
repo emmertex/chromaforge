@@ -389,16 +389,19 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     set_regions(&mut s, b, vec![region(0.3, None)]);
     let photos = s.catalog.photos().count();
     let searched_photos = if searching { photos - 2 } else { 0 };
+    // the demo photos have no faces where these boxes are: with the face model they are left out of matching
+    // (issue #1616), without it they are cut by their boxes and embedded
+    let faces = if searching { 0 } else { 3 };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut last = json!(null);
     while std::time::Instant::now() < deadline {
         last = s.execute("faces.pump", &json!({})).unwrap();
-        if last["pendingPhotos"] == 0 && s.faces.index.len() == 3 && s.faces.scanned.len() == searched_photos {
+        if last["pendingPhotos"] == 0 && s.faces.index.len() == faces && s.faces.scanned.len() == searched_photos {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (3, searched_photos), "{last}");
+    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (faces, searched_photos), "{last}");
     let (tag, path) = (s.faces.index.tag.clone(), s.faces.index.path.clone().unwrap());
     assert!(path.file_name().unwrap().to_string_lossy().starts_with("face-embeddings-custom-"), "one cache file per model: {}", path.display());
     // the first batch is written at once; whatever is left is written when the session ends, so a launch never redoes
@@ -407,7 +410,7 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     drop(s);
     let mut again = crate::faces_index::Index::default();
     again.reset(&tag, 64, Some(path));
-    assert_eq!(again.len(), 3);
+    assert_eq!(again.len(), faces);
     let mut searched = crate::faces_index::Scanned::default();
     searched.reset(Some(lib.join("face-scanned.bin")));
     assert_eq!(searched.len(), searched_photos, "every photo without faces is remembered as searched");

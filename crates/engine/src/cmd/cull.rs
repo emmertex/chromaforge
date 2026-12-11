@@ -1337,8 +1337,9 @@ impl Session {
                 aesthetic: Some(aesthetic),
                 cull_score: score,
                 suggested: stars,
-                // preserve any Image Quality Scanner verdict/score on the photo
+                // preserve any Image Quality Scanner verdict/score and AI aesthetic score on the photo
                 quality: photo.and_then(|ph| ph.analysis).and_then(|a| a.quality),
+                ai_aesthetic: photo.and_then(|ph| ph.analysis).and_then(|a| a.ai_aesthetic),
             };
             if photo.and_then(|ph| ph.analysis) != Some(next_analysis) {
                 ops.push(Op::SetAnalysis { id: row.id, analysis: Some(next_analysis) });

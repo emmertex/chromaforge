@@ -5,6 +5,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -90,11 +91,73 @@ pub(crate) static FAIL_WRITES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn write_fails(path: &Path) -> bool {
-    FAIL_WRITES.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path)
+    FAIL_WRITES.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path) || failing_under(path)
 }
 #[cfg(not(test))]
-fn write_fails(_: &Path) -> bool {
-    false
+fn write_fails(path: &Path) -> bool {
+    failing_under(path)
+}
+
+/// Folders under which log writes fail ([`fail_log_writes_under`]); the count spares the lock when there are none.
+static FAIL_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FAIL_UNDER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn failing_under(path: &Path) -> bool {
+    FAIL_UNDER_COUNT.load(Ordering::Relaxed) > 0 && FAIL_UNDER.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|d| path.starts_with(d))
+}
+
+/// Test fault injection (any crate): while the guard lives, the catalog log writer's appends to a log under `dir`
+/// fail (half the bytes reach the file, as when a disk fills up mid-write), on whatever thread writes them.
+#[doc(hidden)]
+pub fn fail_log_writes_under(dir: &Path) -> LogWriteFault {
+    FAIL_UNDER.lock().unwrap_or_else(PoisonError::into_inner).push(dir.to_path_buf());
+    FAIL_UNDER_COUNT.fetch_add(1, Ordering::Relaxed);
+    LogWriteFault(dir.to_path_buf())
+}
+
+/// Folders under which log writes wait ([`hold_log_writes_under`]).
+static HOLD_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static HOLD_UNDER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn held(path: &Path) -> bool {
+    HOLD_UNDER_COUNT.load(Ordering::Relaxed) > 0 && HOLD_UNDER.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|d| path.starts_with(d))
+}
+
+/// Test fault injection (any crate): while the guard lives, the catalog log writer's appends to a log under `dir`
+/// wait (as on a slow or stalled share), on whatever thread writes them; they go on once it is dropped.
+#[doc(hidden)]
+pub fn hold_log_writes_under(dir: &Path) -> LogWriteHold {
+    HOLD_UNDER.lock().unwrap_or_else(PoisonError::into_inner).push(dir.to_path_buf());
+    HOLD_UNDER_COUNT.fetch_add(1, Ordering::Relaxed);
+    LogWriteHold(dir.to_path_buf())
+}
+
+/// Ends a [`hold_log_writes_under`] when dropped.
+#[doc(hidden)]
+pub struct LogWriteHold(PathBuf);
+
+impl Drop for LogWriteHold {
+    fn drop(&mut self) {
+        let mut v = HOLD_UNDER.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = v.iter().position(|d| *d == self.0) {
+            v.remove(i);
+            HOLD_UNDER_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Ends a [`fail_log_writes_under`] when dropped.
+#[doc(hidden)]
+pub struct LogWriteFault(PathBuf);
+
+impl Drop for LogWriteFault {
+    fn drop(&mut self) {
+        let mut v = FAIL_UNDER.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = v.iter().position(|d| *d == self.0) {
+            v.remove(i);
+            FAIL_UNDER_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +208,9 @@ impl Log {
             }
         }
         let Some(f) = self.file.as_mut() else { return };
+        while held(&p.path) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if write_fails(&p.path) {
             // (tests) half of it reaches the file, like a disk that filled up mid-write
             let _ = f.write_all(data.get(..data.len() / 2).unwrap_or_default());

@@ -885,6 +885,41 @@ pub fn trim_now() {
     release();
 }
 
+static TRIMMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`trim_now`] on a thread of its own, for callers that must not wait (Android's `onTrimMemory` arrives on the
+/// activity's UI thread, and the allocator's purge can take a while). A trim already running covers this one: it is
+/// skipped. Returns whether a trim was started.
+pub fn trim_in_background() -> bool {
+    run_exclusive_in_background(&TRIMMING, "memory-trim", trim_now)
+}
+
+/// Run `job` on a new thread unless `busy` says one is running already (then `false`); `busy` clears when it ends,
+/// panic or not, and when the thread could not be started.
+fn run_exclusive_in_background(busy: &'static std::sync::atomic::AtomicBool, name: &str, job: impl FnOnce() + Send + 'static) -> bool {
+    if busy.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    struct Clear(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let guard = Clear(busy);
+    match std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _guard = guard;
+        job();
+    }) {
+        Ok(_) => true,
+        Err(e) => {
+            // (the closure, and the guard in it, is dropped: `busy` is clear again)
+            log::warn!("could not start the memory trim: {e}");
+            false
+        }
+    }
+}
+
 thread_local! {
     /// This thread keeps freed memory for its next photo ([`holding_freed_memory`]).
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -958,6 +993,27 @@ impl crate::Session {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// A second job is skipped while the first runs, and runs once the first has ended.
+    #[test]
+    fn a_background_job_is_skipped_while_one_is_running() {
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        assert!(run_exclusive_in_background(&BUSY, "test-job", move || {
+            let _ = started_tx.send(());
+            let _ = held.recv();
+        }));
+        started.recv_timeout(std::time::Duration::from_secs(10)).expect("the job started");
+        assert!(!run_exclusive_in_background(&BUSY, "test-job", || {}), "skipped while the first runs");
+        drop(release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while BUSY.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "the job ended");
+            std::thread::yield_now();
+        }
+        assert!(run_exclusive_in_background(&BUSY, "test-job", || {}), "runs again once the first ended");
+    }
 
     /// A phone's limits scale with its RAM (3 to 16 GB), and what they add up to stays near a fifth of it; a
     /// computer's are the old caps. Prints the table (`cargo test -p lcc-engine the_limits_follow -- --nocapture`).

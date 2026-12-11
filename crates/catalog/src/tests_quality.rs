@@ -81,6 +81,25 @@ fn sorting_by_quality_puts_unscanned_photos_first_ascending() {
     assert_eq!(desc, [1, 3, 4, 2]);
 }
 
+/// The AI aesthetic score (issue #488) sorts like the quality score: unscored first ascending, last descending.
+#[test]
+fn sorting_by_ai_aesthetic_puts_unscored_photos_first_ascending() {
+    let mut c = Catalog::new();
+    for (i, score) in [Some(7.5), None, Some(2.0), Some(9.25), Some(f32::NAN)].into_iter().enumerate() {
+        let mut p = photo(i as u64 + 1, None);
+        p.analysis = score.map(|v| Analysis { ai_aesthetic: Some(v), ..Default::default() });
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let ids = |ascending| -> Vec<u64> {
+        c.query(&Filter::default(), &Sort { key: SortKey::AiAesthetic, ascending, ..Default::default() }).iter().map(|id| id.0).collect()
+    };
+    // (a score that isn't a number counts as none, ties by name)
+    assert_eq!(ids(true), [2, 5, 3, 1, 4]);
+    assert_eq!(ids(false), [4, 1, 3, 5, 2]);
+    let key: SortKey = serde_json::from_str("\"aiAesthetic\"").unwrap();
+    assert_eq!(key, SortKey::AiAesthetic);
+}
+
 #[test]
 fn the_tally_counts_each_verdict_and_the_scanned_photos() {
     let mut c = Catalog::new();
