@@ -95,8 +95,153 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// An existing sidecar for `original`: the preferred naming first, then the other one (also
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
+///
+/// Under Full naming (a photo whose stem sidecar another catalogued file owns, or the library's
+/// choice) the stem one, `IMG_1.xmp`, is read only by the file that owns it among those beside it
+/// sharing its stem, a raw first ([`crate::sidecar_owner`]): reading the JPEG of a raw + JPEG pair
+/// never takes the raw's packet (issue #1588, entry 1). That folder is listed only when such a
+/// stem sidecar is there and the photo's own one isn't.
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecar_candidates(original, naming).find(|p| p.is_file())
+    let stem_names = (naming == SidecarNaming::Full).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
+    let mut stem_ok: Option<bool> = None;
+    let mut ours = |p: &PathBuf| {
+        if !stem_names.as_ref().is_some_and(|s| s.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(p.as_os_str()))) {
+            return true;
+        }
+        *stem_ok.get_or_insert_with(|| owns_stem_beside(Path::new(original)))
+    };
+    let found = sidecar_candidates(original, naming).find(|p| p.is_file() && ours(p));
+    found.or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false).filter(|p| ours(p)))
+}
+
+/// Whether the file at `original` owns its stem's sidecar among the files beside it (a folder that can't be listed:
+/// it does, as before).
+fn owns_stem_beside(original: &Path) -> bool {
+    let (Some(dir), Some(name)) = (original.parent(), original.file_name()) else { return true };
+    crate::sidecar_owner::list(dir).is_none_or(|names| crate::sidecar_owner::owns_stem(&name.to_string_lossy(), &names))
+}
+
+/// Most entries of a folder listed to find a sidecar spelled in another letter case.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CASE_LISTING: usize = 100_000;
+
+/// How long a folder's listing answers [`find_in_another_case`] before it is read again (the grid asks for
+/// every visible cell).
+#[cfg(not(target_arch = "wasm32"))]
+const CASE_LISTING_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Folders asked about: whether each is case-sensitive, and its listing (names, when read) while fresh.
+#[cfg(not(target_arch = "wasm32"))]
+type CaseCache = HashMap<PathBuf, (bool, Option<(std::time::Instant, std::sync::Arc<Vec<String>>)>)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static CASE_FOLDERS: std::sync::Mutex<Option<CaseCache>> = std::sync::Mutex::new(None);
+
+/// On a case-sensitive volume only: `original`'s sidecar spelled in another letter case than any
+/// of its `candidates` ([`sidecar_candidates`]: `img_1.xmp` beside `IMG_1.PNG`, as some apps write it), found in the
+/// folder's listing, so a read finds it and a save merges into it rather than writing a second
+/// one beside it (issue #1588, entry 1). A spelling that is exactly another file's (`img_1.jpg.xmp`
+/// or `img_1.xmp` beside both `IMG_1.JPG` and `img_1.jpg`) is that file's and is left alone. On a
+/// case-insensitive volume (where the photo answers to its name in another case) the candidates
+/// already found it: nothing is listed.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = candidates.collect();
+    let found = listed_in_another_case(original, candidates.iter().cloned(), fresh)?;
+    // a name from a cached listing may be gone by now (moved, deleted): only a file that is there counts
+    if fresh || found.is_file() {
+        return Some(found);
+    }
+    listed_in_another_case(original, candidates.into_iter(), true).filter(|p| p.is_file())
+}
+
+/// [`find_in_another_case`]'s match in the folder's listing, cached unless `fresh`.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
+    let (dir, name) = (original.parent()?, original.file_name()?.to_str()?);
+    let names = case_sensitive_listing(dir, name, fresh)?;
+    let wanted: Vec<String> = candidates.filter_map(|c| c.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)).collect();
+    let others: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != name && !crate::sidecar_owner::is_xmp(n)).collect();
+    // in the candidates' order: the preferred naming first
+    wanted
+        .iter()
+        .find_map(|w| {
+            names.iter().find(|n| {
+                if n.to_lowercase() != *w {
+                    return false;
+                }
+                let base = n.rsplit_once('.').map_or(n.as_str(), |(b, _)| b);
+                !others.iter().any(|o| *o == base || o.rsplit_once('.').is_some_and(|(stem, _)| stem == base))
+            })
+        })
+        .map(|n| dir.join(n))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn find_in_another_case(_: &Path, _: impl Iterator<Item = PathBuf>, _: bool) -> Option<PathBuf> {
+    None
+}
+
+/// The names in folder `dir` when it is on a case-sensitive volume (`name`, a file in it, doesn't answer to its
+/// name in another case), else `None`; also `None` when it can't be listed or is too big. Answered from
+/// [`CASE_FOLDERS`] while fresh, unless `fresh` (a save or an import: what another app wrote a moment ago counts).
+#[cfg(not(target_arch = "wasm32"))]
+fn case_sensitive_listing(dir: &Path, name: &str, fresh: bool) -> Option<std::sync::Arc<Vec<String>>> {
+    let now = std::time::Instant::now();
+    {
+        let cache = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref().and_then(|c| c.get(dir)) {
+            Some((false, _)) => return None,
+            Some((true, Some((at, names)))) if !fresh && now.saturating_duration_since(*at) < CASE_LISTING_FOR => return Some(names.clone()),
+            _ => {}
+        }
+    }
+    let known = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|c| c.get(dir)).map(|e| e.0);
+    let sensitive = match known {
+        Some(s) => s,
+        None => {
+            let swapped: String =
+                name.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect();
+            // a name with no letters to swap, or a photo that isn't there, tells nothing: asked again next time
+            if swapped == name || !dir.join(name).is_file() {
+                return None;
+            }
+            !dir.join(&swapped).is_file()
+        }
+    };
+    let names = if sensitive {
+        let listing = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let mut names = Vec::new();
+        let mut ok = true;
+        match std::fs::read_dir(listing) {
+            Ok(rd) => {
+                for entry in rd {
+                    let Ok(entry) = entry else {
+                        ok = false;
+                        break;
+                    };
+                    if names.len() >= MAX_CASE_LISTING {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(n) = entry.file_name().to_str() {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+            Err(_) => ok = false,
+        }
+        ok.then(|| std::sync::Arc::new(names))
+    } else {
+        None
+    };
+    let mut cache = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = cache.get_or_insert_with(HashMap::new);
+    if c.len() >= 1024 {
+        c.clear();
+    }
+    c.insert(dir.to_path_buf(), (sensitive, names.clone().map(|n| (now, n))));
+    names
 }
 
 /// Find the sidecar for a file an import is adding, by the ownership [`ImportStems`] worked out
@@ -104,11 +249,16 @@ pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
 /// own its stem sidecar reads its own `<file>.xmp` (the name it writes) and never the packet of
 /// the sibling that owns the stem one.
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str, listing: &mut FolderListing) -> Option<PathBuf> {
+    // a sidecar spelled in another letter case on a case-sensitive volume (`img_1.xmp` beside `IMG_1.PNG`) is read
+    // too, as a save would merge into it (issue #1588)
     if stems.owns(original) {
-        return sidecar_candidates(original, naming).find(|p| listing.is_file(p));
+        return sidecar_candidates(original, naming)
+            .find(|p| listing.is_file(p))
+            .or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false));
     }
     let shared = xmp_cases(sidecar_path(original, SidecarNaming::Stem));
-    sidecar_candidates(original, SidecarNaming::Full).filter(|p| !shared.contains(p)).find(|p| listing.is_file(p))
+    let own = || sidecar_candidates(original, SidecarNaming::Full).filter(|p| !shared.contains(p));
+    own().find(|p| listing.is_file(p)).or_else(|| find_in_another_case(Path::new(original), own(), false))
 }
 
 /// The folders an import has listed, so a sidecar name it looks for is answered from one listing
@@ -1441,11 +1591,11 @@ pub struct SidecarSaved {
 /// packet keeps its spelling and style, so foreign properties survive the save and later Undo / Redo writes. On a
 /// case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder lists comes first, so the atomic
 /// write doesn't rename the packet.
-fn sidecar_target(candidates: Vec<PathBuf>, preferred: PathBuf) -> PathBuf {
+fn sidecar_target(candidates: Vec<PathBuf>, preferred: PathBuf, original: &Path) -> PathBuf {
     use crate::rename::MoveFs;
-    let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
+    let existing: Vec<PathBuf> = candidates.iter().filter(|path| path.is_file()).cloned().collect();
     let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
-    listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred)
+    listed.or_else(|| existing.into_iter().next()).or_else(|| find_in_another_case(original, candidates.into_iter(), true)).unwrap_or(preferred)
 }
 
 /// Most keywords a sidecar may add to a photo the library has no sync record for (issue #1310).
@@ -1589,7 +1739,7 @@ pub(crate) fn write_job(job: &crate::sidecar_writer::Job, own: Option<SidecarSta
     if !job.original.exists() {
         return Ok(Written::Gone);
     }
-    let path = sidecar_target(job.candidates.clone(), job.preferred.clone());
+    let path = sidecar_target(job.candidates.clone(), job.preferred.clone(), &job.original);
     if let Some(expect) = job.expect
         && changed_by_another_app(stat_file(&path), expect, own)
     {
@@ -2245,7 +2395,8 @@ impl Session {
         // occupies its destination; a failure preserves the queue and both existing packets.
         self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
             .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
-        let path = sidecar_target(candidates, preferred);
+        let original = PathBuf::from(self.catalog.photo(id).and_then(|p| file_path(p)).unwrap_or_default());
+        let path = sidecar_target(candidates, preferred, &original);
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         self.adopt_sidecar_keywords(id, &path);
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
@@ -2498,7 +2649,8 @@ impl Session {
                 if p.xmp.is_none()
                     && let Ok((preferred, candidates)) = self.sidecar_paths(id, &owners)
                 {
-                    let path = sidecar_target(candidates, preferred);
+                    let original = PathBuf::from(file_path(p).unwrap_or_default());
+                    let path = sidecar_target(candidates, preferred, &original);
                     self.adopt_sidecar_keywords(id, &path);
                 }
                 let Some(p) = self.catalog.photo(id) else { continue };

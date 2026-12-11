@@ -159,6 +159,7 @@ pub mod sched;
 pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
+mod sidecar_owner;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
 pub mod slideshow_legacy;
@@ -3390,6 +3391,8 @@ mod tests_sensor;
 mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
+#[cfg(test)]
+mod tests_sidecar_owner;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_source_colour_scan;
