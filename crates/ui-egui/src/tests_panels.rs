@@ -3274,7 +3274,7 @@ fn export_folder_shows_the_folder_selects_its_photos_and_opens_export() {
     let selected: std::collections::BTreeSet<u64> = h.app.session.selection.ids.iter().map(|i| i.0).collect();
     assert_eq!(selected.len(), 2, "the folder's photo and the one in the folder inside it");
     assert_eq!(selected, photos_in(&h, "/pics/trip"));
-    assert_eq!(h.app.ui.module, crate::module::ModuleId::Export, "the Export module is open");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. })), "the Export dialog is open: {:?}", h.app.ui.dialog);
     assert!(!popup_open(&h), "choosing closes the menu");
 }
 
