@@ -17,6 +17,9 @@ pub struct Model {
     pub hsm: Option<[HsvTable; 2]>,
     /// EV added to raws without colour tags (`ColorData::raw_baseline_exposure`, #1485).
     pub raw_baseline: f64,
+    /// EV a converted DNG gets in place of its own `BaselineExposure` (`ColorData::dng_baseline_exposure`, #1485):
+    /// `Some(0.0)` for a model fitted on raws alone, whose tone holds the camera's baseline.
+    pub dng_baseline: Option<f64>,
 }
 
 /// A look on top of the camera model.

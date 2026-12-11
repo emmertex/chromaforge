@@ -954,6 +954,12 @@ pub struct ColorData {
     /// ([`dcp::Dcp::apply`], issue #1485). 0 on a decoded file. Not a DNG or DCP tag.
     #[serde(default)]
     pub raw_baseline_exposure: f64,
+    /// On a camera profile only: the EV a converted DNG (a file with colour tags of its own) gets in place of its own
+    /// `BaselineExposure`. `Some(0.0)` on a calibration fitted on raws alone, whose tone curve already holds the
+    /// camera's baseline, so the DNG's own would count it twice ([`dcp::Dcp::apply`], issue #1485). `None`: the
+    /// file's own stands. Not a DNG tag.
+    #[serde(default)]
+    pub dng_baseline_exposure: Option<f64>,
     /// `BaselineSharpness`: sharpening relative to a reference camera (`None`: the DNG default,
     /// 1). Read and written back by DNG export; rendering doesn't use it yet.
     #[serde(default)]

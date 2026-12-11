@@ -10,7 +10,7 @@
 | `CHROMAFORGE_DIAG_DIR` | Output dir (default: `<config>/diag/`; empty string = disabled). Required when `--memory`/`--demo`/`CHROMAFORGE_NO_PREFS`. |
 
 - **Levels**: `critical` (per-user-action + panics, fsynced immediately), `normal` (stages/batches), `detail` (per-command persistence), `trace` (per-file/photo).
-- **Subsystems**: `app`, `import`, `probe`, `commit`, `catalog`. `--version`/`--help` record nothing.
+- **Subsystems**: `app`, `import`, `probe`, `commit`, `catalog`, `reader` (another app's catalog read), `ui` (frames), `control` (control-server requests). `--version`/`--help` record nothing.
 
 ## Output files (`<kind>-<pid>-<start_ms>.json`)
 
@@ -27,4 +27,5 @@
 - `lcc_diag::finish` marks clean exit on shutdown (incl. macOS `process::exit`); panic hook runs after existing hooks (skips if lock contended).
 - Overhead (`cargo run --release -p lcc-diag --example bench` on M4 Max): ~50 ns/item, ~0.2 µs/step; 1M-photo import added 51 ms worker / 0.73 s writer time.
 - **Sites**: `probe_all` / `probe_file` (`engine/src/import.rs`), `import_commit` (`import::commit_prepared`), `lightroom_commit` (`critical`, `apply_photos`/`apply_collections`/`index_json`/`apply_photo`), `persist`/`flush_catalog` (`engine/src/library.rs`, `detail`), `logging::start_diagnostics` + `lcc_diag::finish` (`apps/app/src/main.rs`, `apps/cli/src/lib.rs`).
+- **Later sites**: `read_catalog` (`normal`, `lightroom_catalog::read_with_progress`) and `read_table` (`normal`, one per table with `table` and `rows`, `Reader::each_row_with`; Capture One's tables too); `frame_logic`/`frame_layout` (`trace`, `App::logic`/`App::ui` in `ui-egui`; `ui=trace` shows which half of a hung frame was running) and `slow_frame` events (`normal`, `ms`/`logic_ms`/`layout_ms`; what ran stays in the log only); `request` (`detail`, `apps/app/src/control_server.rs`, arrival to reply, `method` kept only when it is a protocol name, else `other`; a reply with `ok: false` ends `failed`).
 - **Helpers**: `lcc_diag::traced` (maps `EngineError::Cancelled` → `cancelled`), `Span::finish` (else `abandoned`), `lcc_diag::item_timer`.

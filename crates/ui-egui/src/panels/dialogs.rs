@@ -952,6 +952,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let selected_count = app.session.selected().len();
                         let confirmed_mode = matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed");
                         ui.horizontal_wrapped(|ui| {
+                            // a choice that does not fit at the end of a row starts the next one whole, instead of
+                            // wrapping its label into the sliver left over, a letter per line (issue #1994)
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             for (value, label) in [
                                 ("visible", "the photos in view"),
                                 ("selected", "the selected photos"),
@@ -3847,9 +3850,15 @@ pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> R
             crate::pick::Picked::Unavailable => Err("no folder dialog here: pass `dir`".into()),
         };
     };
+    let module_column = app.ui.module == crate::module::ModuleId::Export && !crate::modern::on(app);
     match app.ui.dialog.as_mut() {
         Some(Dialog::Export { dir, .. }) => {
             *dir = d.to_string();
+            Ok(json!({"dir": d}))
+        }
+        // the Export module's settings column (no dialog: the module keeps its own form)
+        _ if module_column => {
+            app.ui.export_module_folder = Some(d.to_string());
             Ok(json!({"dir": d}))
         }
         // the dialog was closed while the chooser was up: nothing to fill

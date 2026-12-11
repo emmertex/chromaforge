@@ -311,7 +311,6 @@
   "Version {version}": "Phiên bản {version}",
   "Version {version} is available": "Đã có phiên bản {version}",
   "Version {version} is available.": "Đã có phiên bản {version}.",
-  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Các clip video không được xoay ({n}): khung hình được hiển thị đúng như lúc quay.",
   "Video in {dir}": "Video trong {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Không áp dụng hiệu chuẩn tối góc cho {n} ảnh: không có ảnh tham chiếu cho máy ảnh, ống kính và khẩu độ của chúng",
   "Waiting for {names} to stop…": "Đang chờ {names} dừng…",

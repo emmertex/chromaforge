@@ -453,6 +453,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.newLibrary", "New Catalog…", None, "File"),
     ("app.openLibrary", "Open Catalog…", Some("Cmd+O"), "File"),
     ("app.renameLibrary", "Rename Catalog…", None, "File>Catalog"),
+    ("app.revealCatalog", "Show Catalog in Finder", None, "File>Catalog"),
     // libraries (crate::catalog_ui; the ids keep their older catalog name)
     ("catalog.new", "New Catalog…", None, ""),
     ("catalog.open", "Open Catalog…", None, ""),
@@ -3894,6 +3895,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
+        "app.revealCatalog" => reveal_catalog(app),
         "app.website" | "app.github" | "app.help" | "app.feedback" | "app.discord" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::APP_PAGE);
             crate::links::open(app, url)
@@ -4038,6 +4040,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "file.addFolder" => (app.services.pick_folder.is_some() || app.services.picker.is_some()) && !crate::lightroom_import::is_running(app),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "app.openLogFolder" => app.services.reveal.is_some() && app.services.log_file.is_some(),
+        "app.revealCatalog" => app.services.reveal.is_some() && app.session.library.as_ref().is_some_and(|l| l.on_disk),
         "app.openReleasePage" => app.services.open_url.is_some(),
         "app.allFilesAccess" => app.services.storage_access.is_some(),
         "file.addCameraRoll" => app.services.camera_roll.is_some(),
@@ -4179,6 +4182,46 @@ pub fn reveal_label() -> &'static str {
         "Show in Explorer"
     } else {
         "Show in File Manager"
+    }
+}
+
+/// Platform-appropriate label for File ▸ Catalog ▸ Show Catalog in Finder, worded apart from
+/// Photo ▸ Show in Finder ([`reveal_label`]).
+pub fn catalog_reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Show Catalog in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Show Catalog in Explorer"
+    } else {
+        "Show Catalog in File Manager"
+    }
+}
+
+/// File ▸ Catalog ▸ Show Catalog in Finder: reveal the open catalog in the system file manager,
+/// its entry file (`<name>.<catalog_ext>`) selected in the catalog's folder, or the folder itself
+/// when it has no entry file.
+fn reveal_catalog(app: &mut LccApp) -> Result<Value, String> {
+    let dir = match app.session.library.as_ref() {
+        Some(l) if l.on_disk => l.dir.clone(),
+        Some(_) => return Err("this catalog is in memory and has no folder".into()),
+        None => return Err("no catalog is open".into()),
+    };
+    let path = catalog_entry_or_dir(dir).to_string_lossy().into_owned();
+    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+    reveal(&path)?;
+    Ok(json!({"path": path}))
+}
+
+/// What a catalog reveal selects: the entry file in `dir`, or `dir` when it has none. The web
+/// keeps no catalog folders (and has no file manager), so there it is `dir` as given.
+fn catalog_entry_or_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lcc_catalog::library::find_entry(&dir).unwrap_or(dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        dir
     }
 }
 

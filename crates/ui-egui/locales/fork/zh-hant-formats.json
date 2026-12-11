@@ -264,7 +264,6 @@
   "Version {version}": "版本 {version}",
   "Version {version} is available": "版本 {version} 可用",
   "Version {version} is available.": "版本 {version} 已推出。",
-  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "影片片段未旋轉（{n} 個）：其畫面依拍攝時的方向顯示。",
   "Video in {dir}": "視訊位於 {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "{n} 張照片未套用暗角校準：沒有其相機、鏡頭和光圈的參考照片",
   "Waiting for {names} to stop…": "正在等待 {names} 停止…",

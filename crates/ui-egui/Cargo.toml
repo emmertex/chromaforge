@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-ui = { workspace = true }
 lcc-brand = { workspace = true }
+lcc-diag = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-color = { workspace = true }

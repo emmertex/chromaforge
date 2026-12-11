@@ -1688,3 +1688,48 @@ fn shared_settings_gathers_presets_without_a_library() {
     assert_eq!(std::fs::read(backup.join("prefs.json")).unwrap(), prefs);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Issue #1768: `run --library` scans a folder of JPEGs in subfolders to the end with `wait`, in the CLI process (the
+/// next scan is not told one is in progress), and a scan started without `wait` is finished before the process ends, its
+/// scores kept in the library.
+#[test]
+fn run_quality_scan_finishes_in_the_cli_process() {
+    let base = tmp("qscan");
+    let _ = std::fs::remove_dir_all(&base);
+    let shoot = base.join("photos").join("2003");
+    let mut n = 0u64;
+    for (m, month) in ["08", "09"].into_iter().enumerate() {
+        std::fs::create_dir_all(shoot.join(month)).unwrap();
+        for k in 0..12usize {
+            // different pictures (the same bytes would import as one photo)
+            let img = lcc_raster::Rgba8::from_fn(160, 120, |x, y| [(x + k * 7) as u8, (y * 2) as u8, (k * 19 + m * 100) as u8, 255]);
+            let jpeg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 85, Default::default(), &Default::default()).unwrap();
+            std::fs::write(shoot.join(month).join(format!("IMG_{k:04}.jpg")), jpeg).unwrap();
+            n += 1;
+        }
+    }
+    let lib = base.join("lib");
+    let (lib_s, shoot_s) = (lib.to_str().unwrap(), shoot.to_str().unwrap());
+    let path = serde_json::to_string(shoot_s).unwrap();
+    // import, then a background scan the process does not wait for: it is finished, not dropped, when the run ends
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--import", shoot_s, "photo.qualityScan", "scope=catalog"], None);
+    assert!(ok, "{err}");
+    assert_eq!(lines[0]["result"]["started"], true, "{lines:?}");
+    // every photo carries the score it wrote: a waited unscanned-only scan of the folder measures nothing
+    let script = format!("{{\"command\": \"photo.qualityScan\", \"params\": {{\"scope\": \"folder\", \"path\": {path}, \"wait\": true}}}}\n");
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&script));
+    assert!(ok, "{err}");
+    assert_eq!((lines[0]["result"]["measured"].as_u64(), lines[0]["result"]["skipped"].as_u64()), (Some(0), Some(n)), "{lines:?}");
+    // `wait` with `rescan`: every photo of the folder (subfolders included) measured here, twice in one script
+    let step = format!(
+        "{{\"command\": \"photo.qualityScan\", \"params\": {{\"scope\": \"folder\", \"path\": {path}, \"rescan\": true, \"wait\": true}}}}\n"
+    );
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&format!("{step}{step}")));
+    assert!(ok, "{err}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        let r = &line["result"];
+        assert_eq!((r["done"].clone(), r["measured"].as_u64(), r["failed"].as_u64()), (json!(true), Some(n), Some(0)), "{line}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

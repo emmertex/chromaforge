@@ -256,10 +256,19 @@ pub(super) mod loaded {
     }
 
     static FACE: Slot<FaceModel> = Mutex::new(None);
+    static FACE_FOR_EDITS: Slot<FaceModel> = Mutex::new(None);
     static PEOPLE: Slot<PeopleModel> = Mutex::new(None);
 
+    /// The face model Detect Faces runs, which may move to the graphics card.
     pub fn face(dir: &Path) -> Result<Arc<FaceModel>, String> {
         get(&FACE, dir, FaceModel::load, "MediaPipe faces")
+    }
+
+    /// The face model whose results a photo's settings keep (Smooth Skin, Retouch). It stays on the processor:
+    /// each graphics card places a face a little differently, and what is kept here shapes the exported pixels,
+    /// so the same photo must get the same answer on every card.
+    pub fn face_for_edits(dir: &Path) -> Result<Arc<FaceModel>, String> {
+        get(&FACE_FOR_EDITS, dir, FaceModel::load, "MediaPipe faces")
     }
 
     pub fn people(dir: &Path) -> Result<Arc<PeopleModel>, String> {
@@ -287,7 +296,7 @@ fn analyse(
 ) -> Result<SkinFound, String> {
     use lcc_segment::people::{PeopleRequest, people_mask};
     let pm = loaded::people(people)?;
-    let fm = loaded::face(face)?;
+    let fm = loaded::face_for_edits(face)?;
     let map = pm.segment(rgb, w, h).map_err(|e| e.to_string())?;
     let faces = fm.faces(rgb, w, h).map_err(|e| e.to_string())?;
     let parts: Vec<String> = match area {
@@ -321,7 +330,7 @@ impl Session {
         for b in crate::media::content_key(p).bytes() {
             look = (look ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
-        let job = self.preview_job(id, INPUT_EDGE, INPUT_EDGE, false, &d).ok_or("no such photo")?;
+        let job = self.model_input_job(id, INPUT_EDGE, &d).ok_or("no such photo")?;
         Ok((job, look))
     }
 
@@ -355,7 +364,7 @@ impl Session {
         }
         #[cfg(feature = "sam")]
         {
-            let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+            let img = job.run_for_edits().rendered.map_err(crate::EngineError::Other)?.image;
             let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             let found = analyse(&rgb, img.width, img.height, area, person, &people, &face).map_err(crate::EngineError::Other)?;
             self.skin_keep(key, look, &found);
@@ -377,7 +386,7 @@ impl Session {
         if let Some(f) = self.skin_cached(&key, look) {
             return Ok(f);
         }
-        let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+        let img = job.run_for_edits().rendered.map_err(crate::EngineError::Other)?.image;
         let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         let found = stub(&rgb, img.width, img.height, area, person);
         self.skin_keep(key, look, &found);
@@ -446,7 +455,7 @@ impl Session {
                         } else {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 crate::analysis_pool::capped(|| {
-                                    let img = job.run().rendered?.image;
+                                    let img = job.run_for_edits().rendered?.image;
                                     if stop.is_set() {
                                         return Err(SKIPPED.to_string());
                                     }
@@ -677,6 +686,44 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The picture the models read comes from the file even when a decode of it is in memory: which decode is
+    /// there, and whether the graphics card or the processor made it, depends on what the app happens to be doing.
+    #[test]
+    fn the_models_read_the_file_never_a_picture_in_memory() {
+        let mut s = crate::Session::with_demo();
+        let id = PhotoId(1);
+        let photo = s.rendered_photo_of(id).unwrap();
+        let (job, _) = s.skin_render(id).unwrap();
+        let level = job.level;
+        let decoded = job.source.load_source().unwrap();
+        s.media.insert_source(id, level, decoded);
+        assert!(matches!(s.media.source_ref(&photo, level), crate::media::SourceRef::Loaded(_)), "the decode is in memory");
+        let (job, _) = s.skin_render(id).unwrap();
+        assert!(!matches!(job.source, crate::media::SourceRef::Loaded(_)));
+        assert!(job.run_for_edits().rendered.is_ok());
+    }
+
+    /// Detect Faces moves its model to the graphics card; the one behind Smooth Skin and Retouch is another, so
+    /// what a photo keeps is the processor's answer on every machine.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn what_a_photo_keeps_comes_from_a_face_model_of_its_own() {
+        let Some(root) = std::env::var_os("LC_AI_MODELS_TEST_DIR") else {
+            lcc_testkit::skip!(Model, "LC_AI_MODELS_TEST_DIR is not set");
+            return;
+        };
+        let mut s = crate::Session::with_demo();
+        s.segmenter.models_root = Some(root.into());
+        let Ok(dir) = s.segmenter.require_open_model("face", crate::AiModel::FaceDetector) else {
+            lcc_testkit::skip!(Model, "the face model is not in LC_AI_MODELS_TEST_DIR");
+            return;
+        };
+        let (shared, kept) = (loaded::face(&dir).unwrap(), loaded::face_for_edits(&dir).unwrap());
+        assert!(!std::sync::Arc::ptr_eq(&shared, &kept));
+        assert!(!kept.accelerated());
+        assert!(std::sync::Arc::ptr_eq(&kept, &loaded::face_for_edits(&dir).unwrap()), "loaded once");
+    }
 
     fn face(mesh: bool) -> FoundFace {
         let mut lm = vec![[0.5f32, 0.5]; 478];

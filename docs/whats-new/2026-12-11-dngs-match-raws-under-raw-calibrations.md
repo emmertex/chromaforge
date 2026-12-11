@@ -1,0 +1,2 @@
+### Converted DNGs no longer brighter under a calibration fitted on raws
+- A Lightroom calibration fitted on raws alone (CR2, NEF, ARW…) already holds the camera's baseline exposure in its tone, so converted DNGs of that camera now drop their own `BaselineExposure` under it instead of counting it twice (about 0.3 EV too bright before). The `.dcp` files `calibrate-lightroom` writes now carry this and the raw baseline, so they render like their calibration. Refit an older calibration to get it.

@@ -278,8 +278,8 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 ## Licence and credits
 
 The app and every `lcc-*` crate are licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt).
-Code adopted from other sources must be GPL-3.0-compatible or Apache-2.0; MIT is allowed only as a complete,
-isolated module/library or plugin. Adopted code keeps its original licence (see [NOTICE](NOTICE)); the combined
+Code adopted from other sources must be under a GPL-3.0-compatible licence (GPL, LGPL, Apache-2.0, MIT, BSD,
+ISC, Zlib); there is no CLA or copyright assignment, so contributions stay GPL. Adopted code keeps its original licence (see [NOTICE](NOTICE)); the combined
 work is distributed under GPL-3.0-or-later. It is a fork of an
 open-source project; that project's copyright notices and required third-party notices are in
 [LICENSE](LICENSE) and [NOTICE](NOTICE).

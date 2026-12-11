@@ -853,7 +853,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.compare", "Secondary Compare", None, "Window>Secondary Display"),
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
-    ("second.filter", "Secondary Window Filter", None, ""),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     ("slideshow.get", "Slideshow Settings", None, ""),
@@ -1011,8 +1010,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return second(app, mode);
     }
     match id {
-        "second.filter" => crate::panels::second::set_filter(app, p),
-
         "view.activityList" => {
             let open = bool_param(p, "open").unwrap_or(!app.activity_list);
             if open && app.activity_plate.is_none() {
