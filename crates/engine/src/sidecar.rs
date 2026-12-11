@@ -302,7 +302,8 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         copyright_url: m.copyright_url.clone(),
         creator: m.artist.clone(),
         contact: (!m.contact.is_empty()).then(|| m.contact.clone()),
-        location: lc("location").or_else(|| m.sublocation.clone()),
+        // the standard field first: another app's edit wins over the app's older private copy (issue #1589, entry 2)
+        location: m.sublocation.clone().or_else(|| lc("location")),
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
@@ -322,7 +323,13 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         // One without it (most writers) says nothing about regions, and the photo's are kept. The
         // app writes the photo's own list ([`REGIONS`]); faces ignored here that a list leaves out
         // are kept on read ([`keep_own_faces`]).
-        regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
+        // A list whose every entry is malformed (a pixel unit with no image size, say) isn't "no regions": it says
+        // nothing readable, so the photo's are kept rather than wiped (issue #1589, entry 6).
+        regions: d
+            .values
+            .get("mwg-rs:Regions")
+            .filter(|r| !m.regions.is_empty() || r.field("mwg-rs:RegionList").is_none_or(|l| l.items().is_empty()))
+            .map(|_| m.regions.clone()),
         regions_drawn_on: d.regions_drawn_on(),
         regions_turn: d.regions_drawn_on().map(|_| d.regions_turn()),
         // (only what the regions need: a packet that says nothing else still says nothing)
@@ -341,16 +348,28 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         out.video_trim = Some((t_in, vid("trimOut")));
     }
     out.video_poster = vid("posterTime");
+    // The standard `xmp:Rating` decides reject or not, as Lightroom and other apps read and write it; the app's own
+    // `lc:flag` adds what the standard can't say (a pick) and `lc:rating` the stars of a reject the app wrote as -1.
+    // A reject another app set (-1) wins over an older `lc:flag`, and a reject the app wrote that another app took
+    // back (a rating of 0 or more beside `lc:rating`) is taken back here too (issue #1589, entry 2). A sidecar the
+    // app wrote before rejects were written as -1 has `lc:flag` reject beside the stars and no `lc:rating`: a reject.
+    let lc_stars = lc("rating").and_then(|r| r.trim().parse::<u8>().ok()).map(|r| r.min(5));
     if let Some(r) = m.rating {
         if r < 0 {
             out.flag = Some(Flag::Reject);
-            out.rating = Some(0);
+            out.rating = Some(lc_stars.unwrap_or(0));
         } else {
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
     if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
-        out.flag = Some(f);
+        let rejected_elsewhere = m.rating.is_some_and(|r| r < 0);
+        let reject_taken_back = f == Flag::Reject && lc_stars.is_some() && m.rating.is_some_and(|r| r >= 0);
+        if reject_taken_back {
+            out.flag = Some(Flag::None);
+        } else if !rejected_elsewhere {
+            out.flag = Some(f);
+        }
     }
     if let Some(l) = &m.label {
         out.label = Some(ColorLabel::parse(l.trim()));
@@ -507,9 +526,17 @@ fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Reg
 }
 
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
-    // (a date import guessed from the file's modification time is no capture time: the sidecar's wins)
-    if p.captured_stated().is_none() && sc.captured.is_some() {
-        p.captured = sc.captured.clone();
+    // A capture time the sidecar states wins over a date guessed from the file's modification time, and for a raw
+    // over the camera's Exif time too: a raw's sidecar is where another app (Lightroom's Edit Capture Time) puts a
+    // corrected time (issue #1589, entry 8). Another image's own embedded time still wins over its sidecar's.
+    if let Some(t) = &sc.captured
+        && p.captured.as_ref() != Some(t)
+        && (p.captured_stated().is_none() || p.kind == lcc_catalog::MediaKind::Raw)
+    {
+        if p.captured_stated().is_some() {
+            log::info!("{}: the sidecar's capture time {t} replaces {}", p.file_name, p.captured.as_deref().unwrap_or_default());
+        }
+        p.captured = Some(t.clone());
     }
     if let Some(r) = sc.rating {
         p.rating = r;
@@ -746,10 +773,12 @@ pub(crate) fn orient_lightroom_patch(v: &mut Value, o: lcc_meta::Orientation, st
 
 impl SidecarData {
     /// Read the label through the catalog's label names: other editors write the label's name
-    /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
+    /// (a custom set's "To Do" as well as "Red"). A name the library doesn't know ("To Print", Lightroom's
+    /// "Approved") changes nothing: the photo keeps its label, and a save leaves the name in the file
+    /// ([`Packets::known_label`], issue #1589, entry 3).
     pub fn resolve_label(mut self, cat: &lcc_catalog::Catalog) -> Self {
         if let Some(t) = &self.label_text {
-            self.label = Some(if t.is_empty() { None } else { cat.label_from_name(t) });
+            self.label = if t.is_empty() { Some(None) } else { cat.label_from_name(t).map(Some) };
         }
         self
     }
@@ -984,7 +1013,9 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(file_rating(p.rating)),
+        // a reject as other apps write and read it (Lightroom's -1), its stars kept in `lc:rating` (issue #1589,
+        // entry 2); an export states the stars
+        rating: Some(if p.flag == Flag::Reject && export.is_none() { -1 } else { file_rating(p.rating) }),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -1041,9 +1072,13 @@ fn packet(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: boo
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
+    let stars = file_rating(p.rating).to_string();
     let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
     if all {
         lc.push(("flag", flag));
+        if p.flag == Flag::Reject && export.is_none() {
+            lc.push(("rating", stars.as_str()));
+        }
     }
     if all && !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
@@ -1219,7 +1254,7 @@ impl SavePacket {
     pub(crate) fn plain(fresh: &str) -> SavePacket {
         let photo =
             Photo::new(lcc_catalog::PhotoId(1), lcc_catalog::Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "2026-01-01T00:00:00");
-        SavePacket { photo: Arc::new(photo), packets: Packets { with_gps: fresh.into(), without_gps: fresh.into() } }
+        SavePacket { photo: Arc::new(photo), packets: Packets::plain(fresh.into(), fresh.into()) }
     }
 }
 
@@ -1236,11 +1271,23 @@ fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<St
         .chain(gps.owned_tags())
         .copied()
         .chain(partial_capture.then_some("exif:DateTimeOriginal"))
+        // a capture time cleared here goes from the file too, or the next read would put it back (#1589, entry 8)
+        .chain(p.captured.is_none().then_some(["exif:DateTimeOriginal", "photoshop:DateCreated"]).into_iter().flatten())
         .chain(regions_differ(old, p).then_some(REGIONS))
+        .filter(|tag| *tag != "xmp:Label" || !keeps_foreign_label(old, p, packets))
         .collect();
     let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
     lcc_meta::merge_xmp(old, fresh, rules)
+}
+
+/// A photo without a label saved over a sidecar whose label is a name the library doesn't know: the name stays.
+fn keeps_foreign_label(old: &str, p: &Photo, packets: &Packets) -> bool {
+    let Some(known) = &packets.known_label else { return false };
+    if p.label.is_some() {
+        return false;
+    }
+    lcc_meta::parse_xmp(old).ok().and_then(|d| d.metadata.label).is_some_and(|l| !l.trim().is_empty() && !known(&l))
 }
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
@@ -1336,15 +1383,36 @@ fn sidecar_contents(path: &Path, p: &Photo, cat: &lcc_catalog::Catalog, stamp: &
 
 /// A photo's fresh packets: the whole one, and the one without its GPS position (merged into a sidecar that already
 /// states that position, or one cleared here). Made from the catalog, so a background write needs no catalog.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Packets {
     pub(crate) with_gps: String,
     pub(crate) without_gps: String,
+    /// Whether a label name read from a sidecar is one the library knows (its label set or a colour word). A save
+    /// of a photo without a label leaves a name it doesn't know in the file ("To Print", Lightroom's "Approved"),
+    /// rather than deleting it (issue #1589, entry 3). `None`: every name counts as known.
+    pub(crate) known_label: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Packets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Packets").field("with_gps", &self.with_gps).field("without_gps", &self.without_gps).finish_non_exhaustive()
+    }
 }
 
 impl Packets {
     pub(crate) fn of(p: &Photo, cat: &lcc_catalog::Catalog) -> Packets {
-        Packets { with_gps: packet(p, cat, false, true, None), without_gps: packet(p, cat, false, false, None) }
+        let names: Vec<String> = lcc_catalog::ColorLabel::ALL.iter().map(|l| cat.label_name(*l).trim().to_lowercase()).collect();
+        let known = move |name: &str| {
+            let n = name.trim().to_lowercase();
+            names.contains(&n) || lcc_catalog::ColorLabel::parse(name.trim()).is_some()
+        };
+        Packets { with_gps: packet(p, cat, false, true, None), without_gps: packet(p, cat, false, false, None), known_label: Some(Arc::new(known)) }
+    }
+
+    /// Packets made elsewhere (tests, a sidecar writer's job): every label name counts as known.
+    #[cfg(test)]
+    pub(crate) fn plain(with_gps: String, without_gps: String) -> Packets {
+        Packets { with_gps, without_gps, known_label: None }
     }
 }
 
@@ -3781,5 +3849,120 @@ mod tests_streamed_image_xmp {
         let mut many = tiff(true, false, 0, XMP.as_bytes(), 7);
         many[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
         let _ = image_xmp_streamed(&mut counted(many));
+    }
+}
+
+/// Issue #1589 (entries 2, 3, 6, 8): what another app changed in a sidecar is read, and a save keeps what the app
+/// can't hold.
+#[cfg(test)]
+mod tests_foreign_edits {
+    use super::*;
+    use lcc_catalog::{Catalog, Flag, PhotoId, Source};
+
+    fn photo() -> Photo {
+        Photo::new(PhotoId(1), Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 4, 4, "2020-01-01T00:00:00")
+    }
+    fn read(x: &str) -> SidecarData {
+        parse_sidecar(x, crate::crs::Target::Rendered).unwrap()
+    }
+    const RDF: &str = r#"xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#;
+    fn packet(attrs: &str, body: &str) -> String {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF {RDF}><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:lc="{}" xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#" {attrs}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            lcc_meta::LC_NS
+        )
+    }
+
+    #[test]
+    fn a_reject_is_written_as_other_apps_read_it_and_keeps_its_stars() {
+        let cat = Catalog::new();
+        let mut p = photo();
+        p.rating = 3;
+        p.flag = Flag::Reject;
+        let x = sidecar_packet(&p, &cat);
+        let d = lcc_meta::parse_xmp(&x).unwrap();
+        assert_eq!(d.metadata.rating, Some(-1), "{x}");
+        let sc = read(&x);
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Reject), Some(3)));
+        // another app takes the reject back (gives it two stars): it is no longer rejected here either
+        let taken_back =
+            read(&x.replace("xmp:Rating=\"-1\"", "xmp:Rating=\"2\"").replace("<xmp:Rating>-1</xmp:Rating>", "<xmp:Rating>2</xmp:Rating>"));
+        assert_eq!((taken_back.flag, taken_back.rating), (Some(Flag::None), Some(2)));
+        // an export states the stars
+        let export = crate::export::ExportOptions::default();
+        let e = export_packet(&p, &cat, &export);
+        assert_ne!(lcc_meta::parse_xmp(&e).unwrap().metadata.rating, Some(-1), "{e}");
+    }
+
+    #[test]
+    fn a_reject_another_app_set_wins_over_the_apps_older_flag() {
+        let sc = read(&packet(r#"xmp:Rating="-1" lc:flag="none""#, ""));
+        assert_eq!(sc.flag, Some(Flag::Reject));
+        let sc = read(&packet(r#"xmp:Rating="-1" lc:flag="pick""#, ""));
+        assert_eq!(sc.flag, Some(Flag::Reject));
+        // a sidecar the app wrote before rejects were -1: lc:flag reject beside the stars, no lc:rating
+        let sc = read(&packet(r#"xmp:Rating="3" lc:flag="reject""#, ""));
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Reject), Some(3)));
+        let sc = read(&packet(r#"xmp:Rating="4" lc:flag="pick""#, ""));
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Pick), Some(4)));
+    }
+
+    #[test]
+    fn a_location_another_app_changed_wins_over_the_apps_copy() {
+        let sc = read(&packet(r#"Iptc4xmpCore:Location="Harbour" lc:location="Old""#, ""));
+        assert_eq!(sc.location.as_deref(), Some("Harbour"));
+        let sc = read(&packet(r#"lc:location="Only ours""#, ""));
+        assert_eq!(sc.location.as_deref(), Some("Only ours"));
+    }
+
+    #[test]
+    fn the_sidecars_capture_time_wins_and_a_cleared_one_leaves_the_file() {
+        let mut p = photo();
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.captured = Some("2020-01-01T00:00:00".into());
+        let sc = SidecarData { captured: Some("2021-05-05T10:00:00".into()), ..Default::default() };
+        merge_into(&mut p, &sc, "2026-01-01T00:00:00");
+        assert_eq!(p.captured.as_deref(), Some("2021-05-05T10:00:00"), "Lightroom's corrected time wins over the raw's Exif");
+        // a JPEG's own embedded time still wins over its sidecar's
+        let mut jpeg = photo();
+        jpeg.captured = Some("2020-01-01T00:00:00".into());
+        merge_into(&mut jpeg, &sc, "2026-01-01T00:00:00");
+        assert_eq!(jpeg.captured.as_deref(), Some("2020-01-01T00:00:00"));
+        // cleared here: the save removes the time from the sidecar
+        let cat = Catalog::new();
+        let mut cleared = photo();
+        cleared.captured = None;
+        let old = packet(r#"exif:DateTimeOriginal="2021-05-05T10:00:00""#, "");
+        let merged = merge_save(&old, &cleared, &Packets::of(&cleared, &cat)).unwrap();
+        assert!(read(&merged).captured.is_none(), "{merged}");
+    }
+
+    #[test]
+    fn a_label_the_library_doesnt_know_is_kept_in_the_file() {
+        let cat = Catalog::new();
+        let p = photo();
+        let sc = read(&packet(r#"xmp:Label="To Print""#, "")).resolve_label(&cat);
+        assert_eq!(sc.label, None, "an unknown name changes nothing");
+        let old = packet(r#"xmp:Label="To Print""#, "");
+        let merged = merge_save(&old, &p, &Packets::of(&p, &cat)).unwrap();
+        assert!(merged.contains("To Print"), "{merged}");
+        // a known label cleared here goes
+        let old = packet(r#"xmp:Label="Red""#, "");
+        let merged = merge_save(&old, &p, &Packets::of(&p, &cat)).unwrap();
+        assert!(!merged.contains("Red"), "{merged}");
+        // a label set here replaces the unknown one
+        let mut green = photo();
+        green.label = Some(lcc_catalog::ColorLabel::Green);
+        let merged = merge_save(&packet(r#"xmp:Label="To Print""#, ""), &green, &Packets::of(&green, &cat)).unwrap();
+        assert!(!merged.contains("To Print") && merged.contains("Green"), "{merged}");
+    }
+
+    #[test]
+    fn a_region_list_with_nothing_readable_keeps_the_photos_regions() {
+        // pixel units without the image's size: unreadable
+        let bad = r#"<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-rs:Name>Anna</mwg-rs:Name><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Area stArea:x="10" stArea:y="10" stArea:w="5" stArea:h="5" stArea:unit="pixel"/></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>"#;
+        assert!(read(&packet("", bad)).regions.is_none());
+        let empty = r#"<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag/></mwg-rs:RegionList></mwg-rs:Regions>"#;
+        assert_eq!(read(&packet("", empty)).regions.map(|r| r.len()), Some(0), "an empty list still says there are none");
     }
 }

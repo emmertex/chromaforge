@@ -15,21 +15,21 @@ Namespace prefix `lc:` resolves to `xmp_namespace_uri` / `xmp_namespace_prefix` 
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 (`-1` on read = reject) | `xmp:Rating` |
-| Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
+| Rating 0–5; a rejected photo is written as `-1`, its stars kept in `lc:rating` (a `-1` read from another app = reject) | `xmp:Rating`, `lc:rating` |
+| Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`; a name the app doesn't know is left in the file on save) |
 | Title / description / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status / usage terms / URL | `xmpRights:Marked` (`True`/`False`/absent) / `UsageTerms` / `WebStatement` |
 | Keywords | `dc:subject` |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
-| Location | `lc:location` |
+| Location | `lc:location` (the standard `Iptc4xmpCore:Location` wins on read, so another app's edit is kept) |
 | Develop settings | `lc:settings` (exact JSON `DevelopSettings`; absent `process` → V1, [process-versions.md](process-versions.md)) |
 
 Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`, `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:CaptionWriter`/`Category`/`SupplementalCategories`, `Iptc4xmpCore:SubjectCode`, `photoshop:City`/`State`/`Country`.
 
 ## Merge, precedence & JPEG rereading
 
-- **Sidecar wins** over catalog except **capture time**, where valid embedded EXIF/IPTC wins (EXIF timestamps with >3 clock components skipped, falling back to DateTimeDigitized, IFD0 DateTime, or embedded XMP). Fallback order when absent: sidecar `exif:DateTimeOriginal` → `photoshop:DateCreated` → `xmp:CreateDate` (ISO 8601; year `1983` or month `1983-04` preserved without day padding).
+- **Sidecar wins** over catalog except **capture time** of a non-raw image, where valid embedded EXIF/IPTC wins; a raw's sidecar time wins over its Exif (Lightroom's Edit Capture Time writes the corrected time there) (EXIF timestamps with >3 clock components skipped, falling back to DateTimeDigitized, IFD0 DateTime, or embedded XMP). Fallback order when absent: sidecar `exif:DateTimeOriginal` → `photoshop:DateCreated` → `xmp:CreateDate` (ISO 8601; year `1983` or month `1983-04` preserved without day padding).
 - **GPS**: XMP replaces embedded EXIF (MWG rule).
 - **Orientation**: XMP `tiff:Orientation` projected only for integers 1–8 (valid EXIF wins).
 - **Foreign `crs:` warnings**: `library.import` emits per-photo `warnings` for unsupported profiles, recalculated Upright geometry, or unmapped adjustments.
@@ -42,7 +42,7 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 ## Preserving existing sidecars on save
 
 - Owned properties replaced/removed in one dedicated `rdf:Description` (stripped from other descriptions by **namespace URI**, not prefix spelling; foreign namespaces bound to `lc:`/`xmp:` stay untouched; character-ref namespace aliases handled).
-- **Capture time & GPS**: written only when app holds a value; year/month-only dates go to `photoshop:DateCreated` (removing any `exif:DateTimeOriginal`); existing sidecar GPS matching within ~1 cm keeps original precision; clearing GPS removes lat/lon/alt only if sidecar still holds that position. Reused by Update DNG Preview & Metadata and Immich sidecar sync.
+- **Capture time & GPS**: written only when app holds a value (a capture time cleared in the app removes `exif:DateTimeOriginal` and `photoshop:DateCreated`); year/month-only dates go to `photoshop:DateCreated` (removing any `exif:DateTimeOriginal`); existing sidecar GPS matching within ~1 cm keeps original precision; clearing GPS removes lat/lon/alt only if sidecar still holds that position. Reused by Update DNG Preview & Metadata and Immich sidecar sync.
 - **Everything else preserved byte-for-byte**: `crs:`, `xmpMM:History`, `lr:hierarchicalSubject`, unknown namespaces, `xmp:CreatorTool`, comments, packet wrapper, padding.
 - **Corrupt XMP**: copied to `<name>.xmp.bak-<date><time>` (`-1`, `-2`…) before overwrite; unreadable permissions fail save without touching file.
 - **Limits**: keywords write only `dc:subject` (`lr:hierarchicalSubject` untouched); `crs:` never written; Levels and Brightness exist only in `lc:settings`.

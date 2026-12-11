@@ -250,7 +250,7 @@ mod tests {
                 preferred: sidecar.clone(),
                 candidates: vec![sidecar.clone()],
                 photo: Box::new(lcc_catalog::Photo::new(PhotoId(i), lcc_catalog::Source::Demo { scene: 0 }, "p.png", "PNG", 1, 1, "s")),
-                packets: crate::sidecar::Packets { with_gps: packet.clone(), without_gps: packet.clone() },
+                packets: crate::sidecar::Packets::plain(packet.clone(), packet.clone()),
                 stamp: "s".into(),
             });
             sidecars.push(sidecar);
@@ -290,7 +290,7 @@ mod tests {
             preferred: sidecar.clone(),
             candidates: vec![sidecar.clone()],
             photo: Box::new(lcc_catalog::Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.png", "PNG", 1, 1, "s")),
-            packets: crate::sidecar::Packets { with_gps: packet.clone(), without_gps: packet },
+            packets: crate::sidecar::Packets::plain(packet.clone(), packet),
             stamp: "s".into(),
         });
         // the write has started (and is held)

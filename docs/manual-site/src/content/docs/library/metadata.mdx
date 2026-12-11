@@ -26,6 +26,7 @@ import Shot from '../../../components/Shot.astro';
 - A sidecar the library has never been in step with (it appeared after import, or its keywords weren't imported) keeps its keywords when you save: they are added to the photo first, then written back with yours. Once a photo is in step, a keyword you remove is removed from the file too.
 - Sidecar naming: `name.xmp` or `name.ext.xmp` (**Library** preferences).
 - Face names from other apps (MWG regions) are read, and named and ignored faces are written back to the sidecar the same way.
+- Edits other apps made to a sidecar are kept: a reject or rating set in Lightroom is read (and a rejected photo is written as Lightroom's reject, with its stars kept for when you take the reject back), a location changed in another app wins over the app's own copy, a colour label name the app doesn't know is left in the file, and a raw's corrected capture time in its sidecar wins over the camera's. A list of face regions the app can't read leaves the photo's faces as they were.
 
 <Aside type="note" title="Modern layout">
   **Metadata** menu and **Window ▸ Panels ▸ Info** in the ☰ menu.
