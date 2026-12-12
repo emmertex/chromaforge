@@ -2485,6 +2485,8 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
     }
     // in a published collection, as in Lightroom: the menu's published photos go out again with the next publish
+    // (publishing is native-only)
+    #[cfg(not(target_arch = "wasm32"))]
     if let lcc_engine::LibrarySource::Album(aid) = app.session.source
         && let Some(sections) = lcc_engine::cmd::publish::sections(&app.session, aid)
     {
