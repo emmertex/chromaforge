@@ -1697,3 +1697,64 @@ fn a_photo_with_a_gain_map_shows_its_denoised_picture_binned_and_at_full_size() 
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #2245: while photos are edited the index looks again every couple of seconds, at the photos the edits changed
+/// only (the whole library's product names were half a second of the interface's thread on 386,000 photos), and finds
+/// what the whole look finds.
+#[test]
+fn an_edit_looks_again_only_at_the_photos_it_changed_and_finds_what_a_whole_look_finds() {
+    let mut x = setup("reindex", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    // more photos, none with a picture made
+    let originals = x.dir.join("more");
+    std::fs::create_dir_all(&originals).unwrap();
+    let paths: Vec<String> = (0..12)
+        .map(|i| {
+            let p = originals.join(format!("ramp{i}.dng"));
+            std::fs::write(&p, ramp_dng(192 + 2 * i, 160, "RGGB")).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    x.s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert!(x.s.catalog.len() > 10, "{}", x.s.catalog.len());
+    x.s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+
+    // an edit of the one photo: it alone is looked at, and it keeps its picture (the edit doesn't change the picture)
+    let before = x.s.denoise.looked_at;
+    x.s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise.looked_at - before, 1, "only the edited photo is looked at");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    // nothing changed: nothing is looked at
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise.looked_at, before);
+
+    // its file replaced: the picture of what it was is not its picture, as a whole look finds too
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    x.s.commit(
+        "test",
+        lcc_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size + 1,
+            content_hash: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        },
+    )
+    .unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "the old picture is let go");
+    x.s.denoise.touch();
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert!(x.s.denoise.looked_at - before > 10, "a whole look goes through every photo");
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "and finds the same");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}

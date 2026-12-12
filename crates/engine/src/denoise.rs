@@ -1912,6 +1912,9 @@ pub(crate) struct State {
     backlog: VecDeque<PhotoId>,
     /// How many photos the queue holds (tests make it small).
     pub(crate) queue_cap: usize,
+    /// Photos the index has looked at, in all (tests: an edit looks at the photos it changed, not at every photo).
+    #[cfg(test)]
+    pub(crate) looked_at: usize,
 }
 
 impl Default for State {
@@ -1936,6 +1939,8 @@ impl Default for State {
             held: HashSet::new(),
             backlog: VecDeque::new(),
             queue_cap: MAX_QUEUE,
+            #[cfg(test)]
+            looked_at: 0,
         }
     }
 }
@@ -2095,6 +2100,62 @@ impl Session {
     /// opened). Pictures that appeared or vanished drop the decoded sources they affect. The photo being made is its
     /// job's to report (see [`Self::denoise_check_photo`]).
     pub(crate) fn denoise_reindex(&mut self) {
+        // Only the photos that changed since the last look, while the catalog still knows which: the whole look works
+        // out every photo's product name (its camera's mosaic settings included), which on a library of 386,000 photos
+        // was half a second of the interface's thread every two seconds of editing (issue #2245).
+        if !self.denoise.dirty
+            && let Some((rev, _)) = self.denoise.reindexed
+            && let Some(ids) = self.catalog.touched_since(rev)
+            && let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active())
+        {
+            self.denoise_reindex_photos(&dir, &ids);
+            return;
+        }
+        self.denoise_reindex_all();
+    }
+
+    /// [`Self::denoise_reindex`] for photos `ids` only (the products in `dir`): what the whole look would find for them.
+    fn denoise_reindex_photos(&mut self, dir: &Path, ids: &[PhotoId]) {
+        self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
+        let damage = self.media.denoise.damage.clone();
+        let mut changed = false;
+        for &id in ids {
+            #[cfg(test)]
+            {
+                self.denoise.looked_at += 1;
+            }
+            // (a photo being made is left out, as the whole look leaves it out: its job reports its picture)
+            let running = self.denoise.running.iter().any(|r| r.photo == id);
+            let spec = self.catalog.photo(id).filter(|p| !running && eligible(p)).and_then(|p| {
+                let active = self.denoise_active_for(p)?;
+                let key = product_key(&active.fingerprint, p, &mosaic_of(p));
+                let product = product_path(dir, &key);
+                product.is_file().then(|| DenoiseSpec { product, key, make: None, damage: damage.clone() })
+            });
+            match spec {
+                Some(spec) => {
+                    if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
+                        self.media.denoise.set(id, spec);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if self.media.denoise.spec(id).is_some() {
+                        self.media.denoise.remove(id);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.denoise.generation += 1;
+        }
+    }
+
+    /// [`Self::denoise_reindex`] over every photo, from the products the folder holds.
+    fn denoise_reindex_all(&mut self) {
         self.denoise.dirty = false;
         self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
         let running: Vec<PhotoId> = self.denoise.running.iter().map(|r| r.photo).collect();
@@ -2105,6 +2166,10 @@ impl Session {
                 products_in(&dir).into_iter().filter_map(|(p, _, _)| p.file_stem().and_then(|s| s.to_str()).map(str::to_string)).collect();
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && !running.contains(&p.id)) {
+                    #[cfg(test)]
+                    {
+                        self.denoise.looked_at += 1;
+                    }
                     let Some(active) = self.denoise_active_for(p) else { continue };
                     let key = product_key(&active.fingerprint, p, &mosaic_of(p));
                     if names.contains(&key) {
