@@ -790,6 +790,7 @@
   "Couldn't get the chosen files": "No se pudieron obtener los archivos elegidos",
   "Couldn't open the editor": "No se pudo abrir el editor",
   "Couldn't open the file chooser:": "No se pudo abrir el selector de archivos:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Los datos EXIF de las fotos no indican cuántas exposiciones se tomaron en cada posición. En las opciones junto a esta vista previa, ajuste «Fotos por horquillado» al número de exposiciones de cada horquillado (por ejemplo, 3); la vista previa se actualizará.",
   "Country": "País",
   "Country Code": "Código de país",
   "Country contains": "El país contiene",

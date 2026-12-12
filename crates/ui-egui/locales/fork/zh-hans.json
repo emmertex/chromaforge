@@ -777,6 +777,7 @@
   "Couldn't get the chosen files": "无法获取所选文件",
   "Couldn't open the editor": "无法打开编辑器",
   "Couldn't open the file chooser:": "无法打开文件选择器：",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "无法从照片的 EXIF 判断每个位置拍摄了几张曝光。请在此预览旁的选项中将“每组包围曝光的照片数”设为每组包围曝光的张数（例如 3），预览会随之更新。",
   "Country": "国家/地区",
   "Country Code": "国家代码",
   "Country contains": "国家包含",

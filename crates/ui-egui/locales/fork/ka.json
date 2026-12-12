@@ -847,6 +847,7 @@
   "Couldn't get the chosen files": "არჩეული ფაილების მიღება ვერ მოხერხდა",
   "Couldn't open the editor": "რედაქტორის გახსნა ვერ მოხერხდა",
   "Couldn't open the file chooser:": "ფაილის ამრჩევის გახსნა ვერ მოხერხდა:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "ფოტოების EXIF-დან ვერ დადგინდა, რამდენი ექსპოზიცია გადაიღეს თითოეულ პოზიციაზე. ამ გადახედვის გვერდით პარამეტრებში „ფოტო ექსპოზიციის სერიაში“ დააყენეთ თითოეული სერიის ექსპოზიციების რაოდენობაზე (მაგალითად 3); გადახედვა განახლდება.",
   "Country": "ქვეყანა",
   "Country Code": "ქვეყნის კოდი",
   "Country contains": "ქვეყანა შეიცავს",

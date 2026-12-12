@@ -2008,3 +2008,99 @@ fn a_collapsed_stack_stands_for_its_photos_in_a_merge() {
     s.execute("library.select", &json!({"ids": [a.0, b.0]})).unwrap();
     assert_eq!(nums(s.mark_targets(&json!({})).unwrap()), nums(vec![a, b]));
 }
+
+/// Issue #2237: an HDR panorama's bracket size (`bracket = 0`) is found from the photos' EXIF even when the camera
+/// metered each position again (aperture priority, auto ISO: a Sony a6400's brackets), from the exposure compensation
+/// auto-exposure bracketing writes, and not from a burst at one exposure or from unreadable values.
+#[test]
+fn hdr_panorama_bracket_size_is_found_from_exif() {
+    use crate::merge::{BracketExposure, detect_bracket};
+    let ev = |v: &[f64]| v.iter().map(|&e| BracketExposure { ev: Some(e), bias: None }).collect::<Vec<_>>();
+    let bias = |v: &[f64]| v.iter().map(|&b| BracketExposure { ev: None, bias: Some(b) }).collect::<Vec<_>>();
+    // manual exposure: the same exposures at each position
+    assert_eq!(detect_bracket(&ev(&[0.0, -2.0, 2.0, 0.0, -2.0, 2.0, 0.0, -2.0, 2.0])), Some(3));
+    // aperture priority at f/8, ISO 100, a Sony-order 0/−1/+1 bracket: each position metered again, nominal speeds
+    let shutter = |t: &[f64]| {
+        t.iter()
+            .map(|&t| {
+                let m = lcc_meta::Metadata {
+                    exposure_time: Some(t),
+                    f_number: Some(8.0),
+                    iso: Some(100),
+                    exposure_bias: Some(0.0),
+                    ..Default::default()
+                };
+                BracketExposure::of(&m)
+            })
+            .collect::<Vec<_>>()
+    };
+    let drifting = shutter(&[1.0 / 250.0, 1.0 / 500.0, 1.0 / 125.0, 1.0 / 100.0, 1.0 / 200.0, 1.0 / 50.0, 1.0 / 160.0, 1.0 / 320.0, 1.0 / 80.0]);
+    assert_eq!(detect_bracket(&drifting), Some(3), "a re-metered bracket at each position");
+    // auto ISO at one shutter speed, 5-shot brackets ±⅔ EV, two positions
+    let iso = |i: &[u32]| {
+        i.iter()
+            .map(|&iso| {
+                BracketExposure::of(&lcc_meta::Metadata {
+                    exposure_time: Some(1.0 / 125.0),
+                    f_number: Some(5.6),
+                    iso: Some(iso),
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(detect_bracket(&iso(&[400, 250, 640, 160, 1000, 800, 500, 1250, 320, 2000])), Some(5));
+    // the exposure compensation auto-exposure bracketing writes, with the exposures unreadable
+    assert_eq!(detect_bracket(&bias(&[0.0, -1.0, 1.0, 0.0, -1.0, 1.0])), Some(3));
+    let mut mixed = bias(&[0.0, -0.7, 0.7, 0.0, -0.7, 0.7, 0.0, -0.7, 0.7, 0.0, -0.7, 0.7]);
+    mixed[4].ev = Some(3.0);
+    assert_eq!(detect_bracket(&mixed), Some(3));
+
+    // not brackets: a burst at one exposure, one position only, a run that steps differently, nothing to read
+    assert_eq!(detect_bracket(&ev(&[5.0; 6])), None);
+    assert_eq!(detect_bracket(&bias(&[0.0; 6])), None);
+    assert_eq!(detect_bracket(&ev(&[0.0, -2.0, 2.0])), None);
+    assert_eq!(detect_bracket(&ev(&[0.0, -2.0, 2.0, 0.0, 2.0, -2.0])), None);
+    assert_eq!(detect_bracket(&[BracketExposure::default(); 6]), None);
+    assert_eq!(detect_bracket(&[]), None);
+    // hostile values never panic and never count
+    let hostile = lcc_meta::Metadata {
+        exposure_time: Some(f64::NAN),
+        f_number: Some(f64::INFINITY),
+        iso: Some(0),
+        exposure_bias: Some(f64::NAN),
+        ..Default::default()
+    };
+    assert_eq!(BracketExposure::of(&hostile), BracketExposure::default());
+    for v in [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 0.0] {
+        let _ = detect_bracket(&ev(&[v, -v, v, -v]));
+        let _ = detect_bracket(&bias(&[v, 0.0, v, 0.0, v, 0.0]));
+    }
+}
+
+/// Issue #2237: an HDR panorama merges its photos in shooting order whatever order they were picked in (its brackets
+/// are runs of consecutive shots), and when the bracket size cannot be found it says where to set it.
+#[test]
+fn hdr_panorama_orders_its_photos_and_explains_an_unknown_bracket() {
+    let mut s = Session::new();
+    let times = ["2026-10-16T10:00:04", "2026-10-16T10:00:00", "2026-10-16T10:00:00", "2026-10-16T10:00:04"];
+    let mut ids = Vec::new();
+    for (i, t) in times.iter().enumerate() {
+        let id = s.catalog.alloc_photo_id();
+        let path = format!("DSC0{}.ARW", [3, 1, 2, 4][i]);
+        let mut photo = lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.clone() }, &path, "ARW", 64, 48, "2026-10-16T00:00:00Z");
+        photo.captured = Some(t.to_string());
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        ids.push(id);
+    }
+    let (kind, finish) = crate::merge::parse("merge.hdrPanorama", &json!({})).unwrap();
+    let job = s.plan_merge(kind, finish, &ids, true).unwrap();
+    let names: Vec<&str> = job.sources.iter().map(|(_, p)| p.as_str()).collect();
+    assert_eq!(names, ["DSC01.ARW", "DSC02.ARW", "DSC03.ARW", "DSC04.ARW"]);
+
+    s.media.file_bytes = Some(std::sync::Arc::new(|_| Ok(b"not a photo".to_vec())));
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let e = s.execute("merge.hdrPanorama", &json!({"ids": ids, "preview": true})).unwrap_err().to_string();
+    assert!(e.contains(crate::merge::BRACKET_NOT_DETECTED), "{e}");
+    assert!(e.contains("Photos per bracket"), "{e}");
+}

@@ -791,6 +791,7 @@
   "Couldn't get the chosen files": "Não foi possível obter os arquivos escolhidos",
   "Couldn't open the editor": "Não foi possível abrir o editor",
   "Couldn't open the file chooser:": "Não foi possível abrir o seletor de arquivos:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Não foi possível saber pelo EXIF das fotos quantas exposições foram feitas em cada posição. Nas opções ao lado desta pré-visualização, defina \"Fotos por bracketing\" como o número de exposições de cada bracketing (por exemplo, 3); a pré-visualização será atualizada.",
   "Country": "País",
   "Country Code": "Código do país",
   "Country contains": "O país contém",

@@ -800,6 +800,7 @@
   "Couldn't get the chosen files": "Tidak dapat mengambil file yang dipilih",
   "Couldn't open the editor": "Tidak dapat membuka editor",
   "Couldn't open the file chooser:": "Tidak dapat membuka pemilih file:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Tidak dapat mengetahui dari EXIF foto berapa eksposur yang diambil di setiap posisi. Atur \"Foto per bracket\" di opsi di samping pratinjau ini ke jumlah eksposur di setiap bracket (misalnya 3); pratinjau akan diperbarui.",
   "Country": "Negara",
   "Country Code": "Kode negara",
   "Country contains": "Negara mengandung",
