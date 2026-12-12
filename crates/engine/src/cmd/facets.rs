@@ -392,7 +392,7 @@ fn facets(s: &mut Session, p: &Value) -> Result<Value> {
                 key(&a.0).total_cmp(&key(&b.0)).then_with(|| a.0.cmp(&b.0))
             });
         } else {
-            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| lcc_catalog::names::name_order(&a.0, &b.0)));
         }
         let shown: Vec<Value> = rows.into_iter().take(limit).map(|(value, count)| json!({"value": value, "count": count})).collect();
         let mut entry = json!({"photos": ids.len(), "none": none, "distinct": distinct, "values": shown, "chosen": chosen(s, field), "noneChosen": none_chosen(s, field)});
