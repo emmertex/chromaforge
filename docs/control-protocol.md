@@ -11,6 +11,8 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 
 ## Embedded JPEG XMP import (partial)
 
+`engine.execute` can first run `photo.previewEmbeddedJpegMetadata` with `{ "ids": [<photo id>], "onlyChanged": true }` to list catalog fields that an import would change. This is not a complete mismatch check: unstated fields are not compared and the newer side is unknown. Preview does not lock the file or the catalog, so they may change before import.
+
 `engine.execute` can run `photo.readEmbeddedJpegMetadata` with `{"ids": [<photo id>], "confirm": true}`.
 It imports stated XMP fields from the JPEG header into the catalog in one undo step, ignoring any
 sidecar and leaving unstated values and develop settings alone. It does not read Exif/IPTC-only

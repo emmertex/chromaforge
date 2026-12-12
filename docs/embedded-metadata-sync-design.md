@@ -15,6 +15,8 @@ reconciliation; a sidecar sync status alone does not satisfy that requirement.
 * `lcc_meta::merge_jpeg_xmp` prepares an in-memory JPEG with merged XMP; it does not write files, reconcile Exif/IPTC,
   inspect metadata in trailing images, or guarantee that a JPEG is decodable. It refuses extended/duplicate packets
   and packets after the first scan. It is not wired to a command or UI and is not sufficient for syncing originals.
+* The control command `photo.previewEmbeddedJpegMetadata` previews changes from a JPEG XMP import and can return only
+  affected photos. It does not compare unstated fields, lock data, or infer which side is newer.
 * The control command `photo.readEmbeddedJpegMetadata` explicitly imports stated JPEG XMP fields into the catalog,
   bypassing sidecars, after `confirm: true`. It is undoable and does not write the file, but does not provide an app UI,
   import Exif/IPTC-only fields, clear unstated fields, or establish a sync baseline.
