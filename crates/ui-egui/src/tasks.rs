@@ -21,6 +21,10 @@ pub struct Tasks {
     /// Tests: how long [`spawn_tracked`]'s work waits before it starts, so a stop lands first.
     #[cfg(test)]
     pub(crate) start_delay: Option<std::time::Duration>,
+    /// Tests: a slideshow export's worker dies (unwinds) as soon as it starts, to prove the
+    /// export's busy flag and activity row do not outlive it.
+    #[cfg(test)]
+    pub(crate) worker_dies: bool,
 }
 
 impl Tasks {
@@ -34,6 +38,20 @@ impl Tasks {
 
     pub fn is_running(&self, label: &str) -> bool {
         self.running.iter().any(|t| t.label == label)
+    }
+}
+
+/// Run `work` (on a worker thread) so a panic in it ends as `died(message)`, a result like any
+/// other, instead of unwinding past the code that sends the task's `done` step: without that the
+/// caller's busy flag is never cleared, and every later task of its kind is refused until the app
+/// restarts (AGENTS.md: a panic is caught around import and export).
+pub fn guarded<T>(work: impl FnOnce() -> T, died: impl FnOnce(String) -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let why = payload.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| payload.downcast_ref::<String>().cloned());
+            died(why.unwrap_or_else(|| "no message".into()))
+        }
     }
 }
 
@@ -206,6 +224,17 @@ pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, label: &str, timeout: std
 #[cfg(test)]
 mod worker_died_tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_worker_ends_as_a_result_not_an_unwind() {
+        assert_eq!(guarded(|| 7, |_| 0), 7);
+        let r = guarded(|| -> Result<u8, String> { std::panic::resume_unwind(Box::new("boom")) }, Err);
+        assert_eq!(r, Err("boom".to_string()));
+        let r = guarded(|| -> Result<u8, String> { std::panic::resume_unwind(Box::new(String::from("owned"))) }, Err);
+        assert_eq!(r, Err("owned".to_string()));
+        let r = guarded(|| -> Result<u8, String> { std::panic::resume_unwind(Box::new(5_u8)) }, Err);
+        assert_eq!(r, Err("no message".to_string()));
+    }
 
     #[test]
     fn a_task_whose_worker_died_says_so_as_an_error() {

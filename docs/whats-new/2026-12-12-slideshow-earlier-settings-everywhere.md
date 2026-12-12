@@ -1,0 +1,4 @@
+### Earlier slideshow settings come over from every way into the slideshow
+- The earlier slideshow settings are brought over for each library, the first time you use the Slideshow with that library open: opening the module, a slideshow command or Window ▸ Slideshow ▸ Slideshow all do it. Before, only a slideshow command did, once, and a library opened later was never read. Nothing is read before a library is open.
+- What could not come over (a picture, a position, a token the Slideshow does not have) and any template file that was left out is now shown: a message when it happens, and **Earlier settings not brought over** under the template list.
+- Saved slideshows an older state file held are moved into the catalog once a library is open, and stay until they are saved there; a blank or taken name is renamed instead of the slideshow being dropped.
