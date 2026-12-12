@@ -740,7 +740,9 @@ fn remove_spots_by_pointer_and_keyboard() {
     assert_eq!(spots(&h).len(), 1);
     assert_eq!((spots(&h)[0].feather, spots(&h)[0].opacity), (30.0, 80.0));
     assert_eq!(h.app.session.active_spot, Some(0));
-    // [ / ] resize the selected spot, Shift+[ / Shift+] feather it
+    // clicked, it is picked: [ / ] resize it, Shift+[ / Shift+] feather it
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "up", "x": 0.3, "y": 0.6}]));
+    assert_eq!((spots(&h).len(), h.app.session.picked_spot()), (1, Some(0)));
     let s0 = spots(&h)[0].size;
     h.request("ui.key", json!({"key": "]"}), T);
     assert!(spots(&h)[0].size > s0 * 1.1, "{} vs {s0}", spots(&h)[0].size);
@@ -3884,6 +3886,8 @@ fn alt_wheel_resizes_the_eraser() {
 #[test]
 fn alt_uses_the_erasers_size_feather_and_flow() {
     let mut h = detail("panel.masking");
+    // tall enough that the brush's Size slider is on screen whatever optional rows (feature-gated models) the panel has
+    h.size = egui::vec2(1200.0, 1400.0);
     exec(&mut h, "tool.brush", json!({"new": true}));
     (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow) = (10.0, 30.0, 40.0);
     (h.app.ui.erase_brush.size, h.app.ui.erase_brush.feather, h.app.ui.erase_brush.flow) = (30.0, 70.0, 80.0);

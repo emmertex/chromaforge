@@ -36,6 +36,12 @@ pub fn migration_progress() -> Option<lcc_catalog::progress::MigrationProgress> 
     lcc_catalog::progress::migration()
 }
 
+/// How far the catalog being opened has come while its store is read (bytes, then photo records),
+/// if one is being read: what frontends show while a library opens on a worker thread.
+pub fn open_progress() -> Option<lcc_catalog::progress::OpenProgress> {
+    lcc_catalog::progress::opening()
+}
+
 /// Whether opening the library in `dir` first upgrades its catalog (a one-time step that takes
 /// tens of seconds for a library of hundreds of thousands of photos).
 #[cfg(not(target_arch = "wasm32"))]
@@ -865,6 +871,7 @@ impl Session {
         self.settle_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
+        self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
         // a damaged catalog-settings.json is set aside here, before anything else reads it, so
         // the user is told (the defaults of a new library, backups on, stand in)
         #[cfg(not(target_arch = "wasm32"))]
@@ -883,6 +890,8 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
         self.ml.library_changed();
+        // (written for the old library; the new one's is loaded at its first use)
+        self.skips.library_changed();
         let mut stages = OpenStages::start();
         let (mut journal, mut catalog, report) = match loaded {
             Some(l) => l,
@@ -1479,6 +1488,8 @@ impl Session {
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();
+        // and what the background jobs learned they can't do (issue #2236)
+        self.skips.save();
         // the device-sync replica of this catalogue is written now, not on the next tick
         #[cfg(not(target_arch = "wasm32"))]
         crate::device_sync::flush(self);

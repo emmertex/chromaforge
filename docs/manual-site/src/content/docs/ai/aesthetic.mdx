@@ -13,7 +13,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **What it is**: a score from 1 to 10 for how good a photo looks (composition, light, subject), kept on the photo. It is a judgement of taste, not of technical quality: for sharpness, noise and exposure use the [Image Quality Scanner](../../library/quality-scanner/).
 - **Automatic**: every photo indexed for [AI search](../search/) is scored, as it is indexed. Nothing more is downloaded and nothing is rendered again: the score is worked out from what the index already holds, so a library of any size is scored within moments of being indexed.
 - **Sort**: **View ▸ Sort ▸ AI Aesthetic** (or the bottom bar's sort menu). Choose descending for the best first; photos without a score come last.
-- **Filter**: in a smart collection or a rule, the **AI** group has **AI Aesthetic Score** (for example *is ≥ 7*).
+- **Filter**: in a smart collection or a rule, the **Image Quality** group has **AI Aesthetic Score** (for example *is ≥ 7*).
 - **See it**: the Info panel shows **AI aesthetic 7.8 / 10** under the photo's details.
 - **Needs** the CLIP model (`clip-vit-b32-laion2b`, MIT) from Settings ▸ **AI Models** ▸ Semantic search, with indexing on. Scores are not edits: they have no undo step and never touch your files or sidecars.
 

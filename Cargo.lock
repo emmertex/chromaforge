@@ -4737,6 +4737,7 @@ dependencies = [
  "log",
  "proptest",
  "redb",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "siphasher",

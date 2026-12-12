@@ -3308,6 +3308,7 @@ fn render_pair(
     // SDR render leaves for the HDR one is never another export's to take meanwhile).
     let one_turn = hdr_job.is_some();
     let renders = || -> Result<(lcc_pipeline::Rendered, Option<DeepImage>, Option<String>), String> {
+        // (with two cards the wait is inside the render, after its plan: counted as "render")
         lap("waiting for the GPU", t);
         // (cancelled while it waited for its turn: give the turn back at once)
         check()?;
@@ -3351,17 +3352,10 @@ fn render_pair(
             }
         }
     } else if gpu && two_cards() {
-        // two cards: the photo waits for whichever has room and would finish it
-        // soonest, holding that card's turn for both its renditions (one card: as
-        // before, each render queues at the card after its plan)
-        match card_turn_waiting(src_px, out_px, &|| check().is_err() || lcc_gpu::shutting_down()) {
-            Some(_turn) => renders(),
-            // no GPU to wait for (the renders go to the processor by themselves), or cancelled
-            None => {
-                check()?;
-                renders()
-            }
-        }
+        // two cards: each render, once planned, waits for whichever has room and would
+        // finish it soonest (the plan is the processor's work: a card taken before it sat
+        // idle through it). A gain map's two renditions keep the first one's card.
+        lcc_gpu::card_after_plan(cards_now, one_turn, renders)
     } else if one_turn {
         lcc_gpu::in_one_turn(src_px, out_px, renders)
     } else {
@@ -4456,30 +4450,15 @@ fn cards_for(cards: ExportCards, helper_ready: bool) -> &'static [bool] {
 /// A photo's turn on a card with room now ([`export_cards`]); `None`: busy (or no GPU), the photo
 /// renders on the processor.
 fn card_turn_now(src_px: usize, out_px: usize) -> Option<lcc_gpu::BatchTurn> {
-    match cards_for(export_cards(), lcc_gpu::helper_ready()) {
+    match cards_now() {
         [] => lcc_gpu::try_batch_turn(src_px, out_px),
         only => only.iter().find_map(|h| lcc_gpu::try_batch_turn_on(*h, src_px, out_px)),
     }
 }
 
-/// [`card_turn_now`], waiting until the card has room. `None` when `stop()` says so (cancelled),
-/// or at once without a GPU to wait for. A second card lost while the photo waits for it stops
-/// being waited for: the card for editing takes the photo.
-fn card_turn_waiting(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> Option<lcc_gpu::BatchTurn> {
-    loop {
-        let only = cards_for(export_cards(), lcc_gpu::helper_ready());
-        if only.is_empty() {
-            return lcc_gpu::wait_batch_turn_any(src_px, out_px, stop);
-        }
-        if let Some(t) = only.iter().find_map(|h| lcc_gpu::try_batch_turn_on(*h, src_px, out_px)) {
-            return Some(t);
-        }
-        // (no GPU at all: the renders go to the processor by themselves)
-        if lcc_gpu::batch_cards() == 0 || stop() || lcc_gpu::shutting_down() {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+/// The cards a photo of the export may take now ([`export_cards`], [`lcc_gpu::card_after_plan`]).
+fn cards_now() -> &'static [bool] {
+    cards_for(export_cards(), lcc_gpu::helper_ready())
 }
 
 static LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
