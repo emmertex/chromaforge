@@ -2495,9 +2495,9 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // (publishing is native-only)
     #[cfg(not(target_arch = "wasm32"))]
     if let lcc_engine::LibrarySource::Album(aid) = app.session.source
-        && let Some(sections) = lcc_engine::cmd::publish::sections(&app.session, aid)
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
     {
-        let published = t.photos(&app.session).iter().any(|p| sections.get(p) == Some(&2));
+        let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
         if item(ui, "markToRepublish", crate::i18n::tr("Mark to Republish"), published).clicked() {
             let _ = app.run("publish.markToRepublish", t.ids(json!({"collection": aid.0})));
         }

@@ -1183,3 +1183,74 @@ fn mark_to_republish_sends_a_published_photo_again() {
     // not a published collection: an error, not a panic
     assert!(s.execute("publish.markToRepublish", &json!({"collection": 999_999, "ids": [ids[0]]})).is_err());
 }
+
+/// The menus ask on every frame whether the album on screen is a published collection and whether the photos under
+/// the menu are published: a lookup kept in memory, right after creating and deleting collections and after the
+/// library is opened again, and no count when nothing changed.
+#[test]
+fn published_collection_lookups_follow_the_publish_settings() {
+    let (root, mut s) = library("lookup");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plain = s.execute("album.create", &json!({"name": "Plain"})).unwrap()["id"].as_u64().unwrap();
+    let (coll_id, plain_id) = (lcc_catalog::AlbumId(coll), lcc_catalog::AlbumId(plain));
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(!super::is_published_collection(&s, plain_id), "a plain collection isn't published");
+
+    let p = |i: u64| lcc_catalog::PhotoId(i);
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]), "new photos aren't published yet");
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert!(super::any_published(&s, coll_id, &[p(ids[0])]));
+    assert!(!super::any_published(&s, coll_id, &[p(ids[2])]), "a photo outside the collection");
+    assert!(!super::any_published(&s, plain_id, &[p(ids[0])]));
+    let before = s.publish_count_work();
+    for _ in 0..5 {
+        assert!(super::is_published_collection(&s, coll_id));
+        assert!(super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]));
+    }
+    assert_eq!(s.publish_count_work(), before, "asking again with nothing changed counts nothing");
+
+    // opened again: read from publish.json
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(super::any_published(&s, coll_id, &[p(ids[1])]));
+
+    s.execute("publish.deleteCollection", &json!({"collection": coll})).unwrap();
+    assert!(!super::is_published_collection(&s, coll_id), "deleted");
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0])]));
+}
+
+/// Called with `ids`, Mark to Republish works with nothing selected (an agent or the CLI); with no `ids` and nothing
+/// selected there is nothing to mark, and it says so.
+#[test]
+fn mark_to_republish_takes_ids_without_a_selection() {
+    let (root, mut s) = library("republish-ids");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[1]]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    let err = s.execute("publish.markToRepublish", &json!({"collection": coll})).unwrap_err().to_string();
+    assert!(err.contains("no photos"), "{err}");
+}

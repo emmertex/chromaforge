@@ -367,12 +367,12 @@ pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     }
 }
 
-/// The source is a published collection (publishing is native-only: never on the web build).
+/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(crate) fn in_published_collection(app: &LccApp) -> bool {
     match app.session.source {
         #[cfg(not(target_arch = "wasm32"))]
-        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::sections(&app.session, a).is_some(),
+        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
         _ => false,
     }
 }
