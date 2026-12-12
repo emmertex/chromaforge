@@ -247,6 +247,7 @@ fn preview_job(path: &str, repair: MosaicRepair, cache: &FrameCache) -> MergeJob
         sources: vec![(lcc_catalog::PhotoId(1), path.to_string())],
         pixel_shift: None,
         preview: Some(1024),
+        work_scale: None,
         album: None,
         read: Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
         frames: Some(cache.clone()),
