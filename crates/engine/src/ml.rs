@@ -75,6 +75,9 @@ const MIN_RAW_PREVIEW_EDGE: usize = 224;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 
+/// What a count of the photos left to index was made for ([`State`]'s `unindexed_count`).
+type UnindexedKey = (u64, Option<(String, usize)>, u64, (u64, u64));
+
 /// How long the cached model check is reused by per-frame `ml.pump`.
 const MODEL_RECHECK: Duration = Duration::from_secs(1);
 
@@ -452,10 +455,11 @@ pub(crate) struct State {
     pub failed_photos: HashSet<(u64, u64)>,
     /// Photos that failed in a row since one was last indexed ([`FAIL_STREAK_PAUSE`]).
     fail_streak: u32,
-    /// Photos whose job failed because their picture couldn't be read, not because of the model: their failures
-    /// don't count towards [`FAIL_STREAK_PAUSE`]. Jobs add to it, `drain_ml_results` takes from it.
+    /// Photos whose job failed because their picture couldn't be read, not because of the model, and whether their
+    /// original was away: their failures don't count towards [`FAIL_STREAK_PAUSE`], and they are remembered across
+    /// launches ([`crate::skip_record`], issue #2236). Jobs add to it, `drain_ml_results` takes from it.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    unreadable: Arc<Mutex<HashSet<u64>>>,
+    unreadable: Arc<Mutex<HashMap<u64, bool>>>,
     /// Failures this session (for [`FAILURES_LOGGED`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     failures_seen: u32,
@@ -470,6 +474,10 @@ pub(crate) struct State {
     pub(crate) last_query: Option<CachedQuery>,
     /// The result channel for an off-thread keyword-category suggestion run.
     keyword_suggestions: Option<Receiver<Result<Vec<Vec<String>>, String>>>,
+    /// The last count of photos left to index and what it was counted for (the catalog's revision, the store's model
+    /// and length, and the indexing epoch): the per-second `ml.pump` counts again only when one of them moved, not
+    /// through every photo of a large library each time (issue #2245).
+    unindexed_count: Mutex<Option<(UnindexedKey, usize)>>,
 }
 
 impl Default for State {
@@ -511,6 +519,7 @@ impl Default for State {
             query_seq: 0,
             last_query: None,
             keyword_suggestions: None,
+            unindexed_count: Mutex::new(None),
         }
     }
 }
@@ -1220,10 +1229,25 @@ impl Session {
     }
 
     fn unindexed_photo_count(&self) -> usize {
-        let Some(store) = &self.ml.store else {
-            return self.catalog.photos().filter(|p| p.in_library()).count();
+        let key = (self.catalog.revision, self.ml.store.as_ref().map(|st| (st.tag().to_string(), st.len())), self.ml.epoch, self.skips.stamp());
+        let mut cached = self.ml.unindexed_count.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((k, n)) = cached.as_ref()
+            && *k == key
+        {
+            return *n;
+        }
+        let n = match &self.ml.store {
+            None => self.catalog.photos().filter(|p| p.in_library()).count(),
+            // (a photo left out for good, its picture unreadable or its original away, is not one left to do: issue #2236)
+            Some(store) => self
+                .catalog
+                .photos()
+                .filter(|p| p.in_library())
+                .filter(|p| !store.has(p.id.0, photo_fingerprint(p)) && !self.skips.skips(crate::skip_record::Work::Index, p))
+                .count(),
         };
-        self.catalog.photos().filter(|p| p.in_library()).filter(|p| !store.has(p.id.0, photo_fingerprint(p))).count()
+        *cached = Some((key, n));
+        n
     }
 
     /// `ml.enable {enabled: bool}`.
@@ -1289,6 +1313,7 @@ impl Session {
             store.retain(|_| false);
         }
         self.ml.failed_photos.clear();
+        self.skip_record().clear(crate::skip_record::Work::Index);
         self.ml.paused_row = None;
         if let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
             && let Ok(entries) = std::fs::read_dir(&dir)
@@ -1823,6 +1848,7 @@ impl Session {
                         {
                             added += 1;
                             self.ml.fail_streak = 0;
+                            self.skips.forget(crate::skip_record::Work::Index, out.photo_id);
                             #[cfg(not(target_arch = "wasm32"))]
                             self.ml.aesthetic.embedded(out.photo_id);
                         }
@@ -1830,8 +1856,15 @@ impl Session {
                     Outcome::Failed(why) => {
                         failed += 1;
                         let unreadable = self.ml.unreadable.lock().unwrap_or_else(PoisonError::into_inner).remove(&raw_id);
-                        if !unreadable {
-                            self.ml.fail_streak = self.ml.fail_streak.saturating_add(1);
+                        match unreadable {
+                            // the photo's own fault (a picture that can't be read, an original that is away): it is
+                            // skipped, at this launch and the next ones, and never pauses indexing (#2066, #2236)
+                            Some(offline) => {
+                                if let Some(photo) = self.catalog.photo(pid) {
+                                    self.skips.remember(crate::skip_record::Work::Index, photo, offline);
+                                }
+                            }
+                            None => self.ml.fail_streak = self.ml.fail_streak.saturating_add(1),
                         }
                         self.ml.failures_seen = self.ml.failures_seen.saturating_add(1);
                         let n = self.ml.failures_seen;
@@ -1866,6 +1899,7 @@ impl Session {
                 log::warn!("ml: could not save the pause: {e}");
             }
         }
+        self.skips.save_if_due();
         let should_save =
             self.ml.store.as_ref().is_some_and(Store::is_dirty) && (!busy || self.ml.last_saved.is_none_or(|t| t.elapsed() >= SAVE_EVERY));
         if should_save {
@@ -1904,6 +1938,11 @@ impl Session {
 
     /// Submit unindexed photos to `ml_queue`.
     fn queue_ml_photos(&mut self, encoder: &Arc<dyn Encoder>, targets: Option<&[PhotoId]>, priority: Priority) -> usize {
+        // (loaded for this library, with what the look at originals that were away found); the automatic run waits for
+        // it, so the photos it can't do aren't tried while it is read (issue #2236)
+        if !self.skip_record().ready() && targets.is_none() && priority == Priority::Background {
+            return 0;
+        }
         let Some(store) = &self.ml.store else {
             return 0;
         };
@@ -1929,7 +1968,7 @@ impl Session {
             if self.ml.store.as_ref().is_some_and(|st| st.has(id.0, fp)) {
                 continue;
             }
-            if targets.is_none() && self.ml.failed_photos.contains(&(id.0, fp)) {
+            if targets.is_none() && (self.ml.failed_photos.contains(&(id.0, fp)) || self.skips.skips(crate::skip_record::Work::Index, photo)) {
                 continue;
             }
             to_submit.push((id, fp, photo.file_name.clone()));
@@ -1949,6 +1988,10 @@ impl Session {
             let place = match &photo.source {
                 Source::File { path } => path.clone(),
                 Source::Demo { .. } => photo.file_name.clone(),
+            };
+            let original = match &photo.source {
+                Source::File { path } => Some(path.clone()),
+                Source::Demo { .. } => None,
             };
             let unreadable = Arc::clone(&self.ml.unreadable);
             let enc = Arc::clone(encoder);
@@ -1982,8 +2025,10 @@ impl Session {
                             match rendered {
                                 Ok(r) => r.image,
                                 Err(why) => {
-                                    // the photo's fault, not the model's: skip it and go on (#2066)
-                                    unreadable.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0);
+                                    // the photo's fault, not the model's: skip it and go on (#2066), and say whether its
+                                    // original is away, so it is tried again once it is back (#2236)
+                                    let offline = original.as_deref().is_some_and(|p| !cfg!(target_arch = "wasm32") && !Path::new(p).exists());
+                                    unreadable.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0, offline);
                                     return Err(JobError::Failed(format!("cannot read the picture of photo {} ({place}): {why}", id.0)));
                                 }
                             }
@@ -2038,6 +2083,8 @@ impl Session {
         // a background Auto Orient run (or fit) follows the spare capacity, not the indexing pause switch
         #[cfg(not(target_arch = "wasm32"))]
         self.ml.orient.pace.store(spare as u8, Ordering::Relaxed);
+        // (the photos it can't do, remembered across launches: issue #2236)
+        self.skip_record();
         let (added, _) = self.drain_ml_results();
 
         let mut ready = false;
@@ -2047,8 +2094,11 @@ impl Session {
             && let Ok(enc) = self.ensure_ml_encoder(false)
         {
             ready = true;
+            // (a library with every photo indexed is not looked through again each second: issue #2245)
             if pace != Pace::Pause {
-                let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                if self.unindexed_photo_count() > 0 {
+                    let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                }
                 // the AI aesthetic score keeps up with the index (#488)
                 aesthetic_scored = self.aesthetic_pump(&enc);
             }
@@ -2137,9 +2187,13 @@ impl Session {
             Some(ids) => {
                 for id in ids {
                     self.ml.failed_photos.retain(|&(pid, _)| pid != id.0);
+                    self.skip_record().forget(crate::skip_record::Work::Index, *id);
                 }
             }
-            None => self.ml.failed_photos.clear(),
+            None => {
+                self.ml.failed_photos.clear();
+                self.skip_record().clear(crate::skip_record::Work::Index);
+            }
         }
         self.drain_ml_results();
         let priority = if wait { Priority::Interactive } else { Priority::Background };
