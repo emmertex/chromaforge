@@ -252,6 +252,9 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
         relink_moved: *relink_moved,
         remove_missing: *remove_missing,
         read_metadata: *read_metadata,
+        // (the dialog shows the person's own choices: a ticked box reads every update, an unticked one none; the command's
+        // automatic read is not run here)
+        auto_read: false,
     };
     app.sync_owns_changes = false;
     let started = match app.session.take_folder_changes(path) {

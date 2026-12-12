@@ -497,6 +497,10 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
+    /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
+    /// when the command ends.
+    pub(crate) skip_auto_write_of: Vec<PhotoId>,
     /// The library's `people.json` (roles, appearance examples), loaded when first needed.
     pub(crate) people: people_smart::PeopleState,
     pub(crate) concepts: concepts_store::ConceptState,
@@ -970,6 +974,7 @@ impl Session {
             change_seq: 0,
             silent_changes: 0,
             skip_auto_write: false,
+            skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
             appearance: Default::default(),
@@ -1214,8 +1219,9 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
+            let skip_photos = std::mem::take(&mut self.skip_auto_write_of);
             if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
-                self.auto_write_sidecars_since(log_start);
+                self.auto_write_sidecars_since(log_start, &skip_photos);
             }
         }
         if self.depth == 0 {

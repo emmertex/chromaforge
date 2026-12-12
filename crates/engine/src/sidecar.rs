@@ -102,16 +102,35 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// never takes the raw's packet (issue #1588, entry 1). That folder is listed only when such a
 /// stem sidecar is there and the photo's own one isn't.
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    let stem_names = (naming == SidecarNaming::Full).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
-    let mut stem_ok: Option<bool> = None;
-    let mut ours = |p: &PathBuf| {
-        if !stem_names.as_ref().is_some_and(|s| s.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(p.as_os_str()))) {
+    let mut claim = StemClaim::new(original, naming);
+    let found = sidecar_candidates(original, naming).find(|p| p.is_file() && claim.ours(p));
+    found.or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false).filter(|p| claim.ours(p)))
+}
+
+/// Whether a name [`sidecar_candidates`] lists may be read as `original`'s sidecar: the one rule of ownership that
+/// [`find_sidecar`] and the folder scan's look for sidecar news ([`crate::sync`]) share, so the scan never lists as news a
+/// sidecar the read would refuse (the JPEG of a raw + JPEG pair, whose stem sidecar is the raw's: issue #1588).
+pub(crate) struct StemClaim<'a> {
+    original: &'a str,
+    /// The stem sidecar's names, when the naming is Full (the stem one is then somebody else's unless `original` owns it).
+    stem_names: Option<Vec<PathBuf>>,
+    /// Whether `original` owns its stem's sidecar, worked out (a listing of its folder) the first time it is needed.
+    owns: Option<bool>,
+}
+
+impl<'a> StemClaim<'a> {
+    pub(crate) fn new(original: &'a str, naming: SidecarNaming) -> StemClaim<'a> {
+        let stem_names = (naming == SidecarNaming::Full).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)).into());
+        StemClaim { original, stem_names, owns: None }
+    }
+
+    pub(crate) fn ours(&mut self, candidate: &Path) -> bool {
+        if !self.stem_names.as_ref().is_some_and(|s| s.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(candidate.as_os_str()))) {
             return true;
         }
-        *stem_ok.get_or_insert_with(|| owns_stem_beside(Path::new(original)))
-    };
-    let found = sidecar_candidates(original, naming).find(|p| p.is_file() && ours(p));
-    found.or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false).filter(|p| ours(p)))
+        let original = self.original;
+        *self.owns.get_or_insert_with(|| owns_stem_beside(Path::new(original)))
+    }
 }
 
 /// Whether the file at `original` owns its stem's sidecar among the files beside it (a folder that can't be listed:
@@ -915,6 +934,105 @@ fn same_xmp_values(a: &Photo, b: &Photo) -> bool {
     a.rating == b.rating && a.flag == b.flag && a.label == b.label && a.develop == b.develop && keywords(a) == keywords(b) && rest(a) == rest(b)
 }
 
+/// The parts of a photo that reading a sidecar ([`merge_into`]) can replace, as one value to compare: the single list that
+/// the news check (does the sidecar say something the library doesn't: [`read_changes`]), the staleness guard of a scan
+/// ([`crate::sync`]: has the photo changed in what a read would go over) and the read's own ops ([`Session::sidecar_applied`])
+/// are all held to. A field `merge_into` learns to carry goes in here, or none of them sees it. The scores are compared as a
+/// sidecar writes them ([`analysis_to_lc`]: a decimal for most, three for the 0..1 ones), so the library's own sidecar, which
+/// rounds, does not differ from the exact scores it was written from, and no tolerance picked by hand hides a change a sidecar
+/// can show; the burst group and what a scan wrote here (this catalog's own) are no part of it. `regions` are left out when
+/// asked: the faces and pets found in the background meanwhile are no change of the person's.
+#[derive(PartialEq)]
+pub(crate) struct Carried<'a> {
+    rating: u8,
+    flag: Flag,
+    label: Option<ColorLabel>,
+    captured: &'a Option<String>,
+    develop: &'a DevelopSettings,
+    meta: lcc_catalog::Meta,
+    scores: Option<Vec<(&'static str, String)>>,
+    /// A clip's trim in and out, and poster frame.
+    video: Option<(f64, Option<f64>, Option<f64>)>,
+}
+
+pub(crate) fn carried(p: &Photo, with_regions: bool) -> Carried<'_> {
+    let meta = if with_regions { p.meta.clone() } else { lcc_catalog::Meta { regions: Vec::new(), ..p.meta.clone() } };
+    Carried {
+        rating: p.rating,
+        flag: p.flag,
+        label: p.label,
+        captured: &p.captured,
+        develop: &p.develop,
+        meta,
+        scores: p.analysis.as_ref().map(analysis_to_lc),
+        video: p.video.as_ref().map(|v| (v.trim_in, v.trim_out, v.poster_time)),
+    }
+}
+
+/// Whether reading `sc` (resolved against the library's label names) onto `p` would change what the photo carries
+/// ([`carried`]), or bring a flat-field map the library lacks: what the news check asks, by the very merge the read makes.
+pub(crate) fn read_changes(p: &Photo, sc: &SidecarData, cat: &lcc_catalog::Catalog) -> bool {
+    let mut q = p.clone();
+    merge_into(&mut q, sc, "");
+    carried(&q, true) != carried(p, true) || !sc.vignetting_calibration_ops(cat, "").is_empty()
+}
+
+/// One sidecar's file read onto a photo: [`Session::read_sidecar_op_named`].
+pub(crate) struct FileRead {
+    pub op: Op,
+    /// The file the settings came from (a sidecar, or the photo itself for XMP embedded in it).
+    pub from: PathBuf,
+    /// What the sidecar says that could not be carried over whole, typed and naming the photo.
+    pub warnings: Vec<crate::import::ImportWarning>,
+    pub fields: Vec<(String, String, String)>,
+    /// The sidecar as it was when it was read (before it): `None` when there was no sidecar file (embedded XMP).
+    pub stat: Option<SidecarStat>,
+}
+
+/// What [`Session::sidecar_applied`] makes of a sidecar.
+pub(crate) struct Applied {
+    pub op: Op,
+    /// Reading it changes something the photo carries ([`carried`]).
+    pub differs: bool,
+}
+
+/// One sidecar read, ready for [`Session::commit_sidecar_reads`].
+pub(crate) struct ReadItem {
+    pub id: PhotoId,
+    pub op: Op,
+    pub fields: Vec<(String, String, String)>,
+    /// The sidecar's stat from when it was read (see [`FileRead::stat`]).
+    pub stat: Option<SidecarStat>,
+}
+
+impl Session {
+    /// What every read of sidecars into the catalog does, in one place (Read Metadata from File, the folder-wide read,
+    /// Synchronize's explicit read): commit the ops as one undo step `label`; record each photo in step with the sidecar
+    /// as it was when it was read (not as it is now: one another app saved meanwhile is read at the next sync); leave
+    /// those photos' sidecars out of the automatic write that ends the command (it would add our `lc:settings` to one that
+    /// had only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's next edits would be
+    /// ignored: issue #934); and hand the plug-in fields back to the plug-ins. Returns how many plug-in values changed.
+    pub(crate) fn commit_sidecar_reads(&mut self, label: &str, items: Vec<ReadItem>) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut ops = Vec::with_capacity(items.len());
+        let mut stats = Vec::with_capacity(items.len());
+        let mut fields = Vec::with_capacity(items.len());
+        for i in items {
+            ops.push(i.op);
+            stats.push((i.id, i.stat));
+            if !i.fields.is_empty() {
+                fields.push((i.id, i.fields));
+            }
+        }
+        self.commit(label, Op::Batch { ops })?;
+        self.record_xmp_stamps_at(&stats);
+        self.skip_auto_write_of.extend(stats.iter().map(|(id, _)| *id));
+        Ok(crate::cmd::plugins::restore_fields(self, &fields))
+    }
+}
+
 impl SidecarData {
     /// The typed warning for this sidecar's `lc:settings` block, when it was not (fully) used ([`SidecarData::settings_error`]):
     /// code [`crate::import::ImportWarningCode::SettingsUnreadable`] naming what was dropped, with no path or photo (the
@@ -1038,6 +1156,34 @@ impl SidecarData {
             return self;
         }
         SidecarData { orientation: file_orientation(original).or(self.orientation), ..self }
+    }
+
+    /// The sidecar as it applies to photo `p` (file `original`), for every reader of one: the import's frame. A
+    /// sidecar with regions takes the file's orientation ([`SidecarData::with_file_orientation`]); another editor's develop
+    /// settings (`crs:`) are turned by what the sidecar's orientation adds to the file's and put in the app's frame
+    /// ([`SidecarData::turn_from`], [`SidecarData::crop_from`]: `crs:CropLeft`…`CropBottom` are corners of the straightened
+    /// crop on the stored image, not an upright box), as the import puts them, so a sidecar read after the import lands as
+    /// it did then. The file is looked at only when one of those needs it.
+    pub fn for_photo(self, p: &Photo, original: &str) -> Self {
+        if self.regions_drawn_on.is_none() && !matches!(self.develop, Some(DevelopPatch::Partial(_))) {
+            return self;
+        }
+        let file = file_orientation(original);
+        let sc = self.turn_from(file).crop_from(file, (p.width, p.height));
+        SidecarData { orientation: file.or(sc.orientation), ..sc }
+    }
+
+    /// What reading this sidecar onto photo `id` (file `original`) could not carry over whole: its own warnings and the
+    /// unreadable-settings one ([`SidecarData::settings_warning`]; `file` names the sidecar for the log), each typed as an
+    /// import's are, with `path` the photo's file and `photo` its id. The one list every reader reports.
+    pub fn read_warnings(&self, id: PhotoId, original: &str, file: impl FnOnce() -> String) -> Vec<crate::import::ImportWarning> {
+        let mut out = self.warnings.clone();
+        out.extend(self.settings_warning(file));
+        for w in &mut out {
+            w.path = original.to_string();
+            w.photo = Some(id.0);
+        }
+        out
     }
 }
 
@@ -1758,11 +1904,15 @@ fn changed_by_another_app(now: Option<SidecarStat>, expect: Option<SidecarStat>,
 }
 
 /// The size and modification time of the file at `path`, if there is one.
-fn stat_file(path: &Path) -> Option<SidecarStat> {
-    let m = std::fs::metadata(path).ok()?;
+pub(crate) fn stat_file(path: &Path) -> Option<SidecarStat> {
+    std::fs::metadata(path).ok().map(|m| stat_of(&m))
+}
+
+/// The size and modification time in `m` (the file's metadata), as a stamp holds them.
+pub(crate) fn stat_of(m: &std::fs::Metadata) -> SidecarStat {
     let mtime =
         m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
-    Some(SidecarStat { mtime, size: m.len() })
+    SidecarStat { mtime, size: m.len() }
 }
 
 /// The GPS tags a sidecar can state, all removed together when a cleared position is saved.
@@ -1893,7 +2043,13 @@ fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
 pub fn read_packet(original: &str, kind: MediaKind, naming: SidecarNaming) -> Option<(String, PathBuf)> {
-    if let Some(sc) = find_sidecar(original, naming) {
+    read_packet_at(original, kind, find_sidecar(original, naming))
+}
+
+/// [`read_packet`] with the photo's sidecar already found (`None`: it has none), for a caller that looks at the file
+/// before it reads it ([`Session::read_sidecar_op_named`] takes its stat first).
+fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> Option<(String, PathBuf)> {
+    if let Some(sc) = sidecar {
         // A discovered sidecar keeps precedence even when reading it fails.
         return read_capped(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
     }
@@ -2459,35 +2615,38 @@ impl Session {
         &self,
         id: PhotoId,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>, Vec<(String, String, String)>)>> {
-        self.read_sidecar_op_named(id, self.sidecar_naming(id))
+        let read = self.read_sidecar_op_named(id, self.sidecar_naming(id))?;
+        Ok(read.map(|r| (r.op, r.from, r.warnings, r.fields)))
     }
 
     /// [`Session::read_sidecar_op_with_warnings`] with the photo's sidecar naming already worked
     /// out ([`Session::sidecar_namings`] once for many photos: per photo it is quadratic).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn read_sidecar_op_named(
-        &self,
-        id: PhotoId,
-        naming: SidecarNaming,
-    ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>, Vec<(String, String, String)>)>> {
+    ///
+    /// The sidecar's size and time are taken BEFORE the file is read ([`FileRead::stat`]): what is stamped as "in step"
+    /// is then never newer than what was read, so a file another app saves meanwhile is read at the next sync, not
+    /// taken for read.
+    pub(crate) fn read_sidecar_op_named(&self, id: PhotoId, naming: SidecarNaming) -> Result<Option<FileRead>> {
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, naming) else { return Ok(None) };
+        let found = find_sidecar(orig, naming);
+        let stat = found.as_deref().and_then(stat_file);
+        let Some((packet, from)) = read_packet_at(orig, p.kind, found) else { return Ok(None) };
         let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        let mut sc = sc.with_file_orientation(orig);
-        sc.warnings.extend(sc.settings_warning(|| from.display().to_string()));
-        let mut warnings = sc.warnings.clone();
-        for warning in &mut warnings {
-            warning.path = orig.to_string();
-        }
+        let sc = sc.for_photo(p, orig);
+        let warnings = sc.read_warnings(id, orig, || from.display().to_string());
         let fields = sc.plugin_fields.clone();
-        let op = self.sidecar_op(id, sc)?;
-        Ok(Some((op, from, warnings, fields)))
+        let applied = self.sidecar_applied(id, sc)?;
+        Ok(Some(FileRead { op: applied.op, from, warnings, fields, stat }))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
+        self.sidecar_applied(id, sc).map(|a| a.op)
+    }
+
+    /// [`Session::sidecar_op`], and whether it changes any part of the photo a sidecar carries ([`carried`]).
+    pub(crate) fn sidecar_applied(&self, id: PhotoId, sc: SidecarData) -> Result<Applied> {
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
@@ -2505,10 +2664,19 @@ impl Session {
         if q.analysis != p.analysis {
             ops.push(Op::SetAnalysis { id, analysis: q.analysis });
         }
+        // a clip's trim and poster (the sidecar states them: `lcvid:`), as the news check ([`carried`]) counts them
+        if let (Some(was), Some(now)) = (&p.video, &q.video) {
+            if (was.trim_in, was.trim_out) != (now.trim_in, now.trim_out) {
+                ops.push(Op::SetVideoTrim { id, trim_in: now.trim_in, trim_out: now.trim_out });
+            }
+            if was.poster_time != now.poster_time {
+                ops.push(Op::SetVideoPoster { id, time: now.poster_time });
+            }
+        }
         if develop_changed {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
         }
-        Ok(Op::Batch { ops })
+        Ok(Applied { op: Op::Batch { ops }, differs: carried(&q, true) != carried(p, true) })
     }
 
     /// What the file system says about photo `id`'s sidecar now (`None`: it has none, or isn't a file).
@@ -2555,13 +2723,21 @@ impl Session {
     /// With `only_with_sidecar`, photos without a sidecar file are skipped.
     pub(crate) fn record_xmp_stamps(&mut self, ids: &[PhotoId], only_with_sidecar: bool) {
         let namings = self.sidecar_namings(ids);
-        for (id, naming) in ids.iter().zip(namings) {
-            let stat = self.sidecar_stat_named(*id, naming);
-            if only_with_sidecar && stat.is_none() {
-                continue;
-            }
+        let stats: Vec<(PhotoId, Option<SidecarStat>)> = ids
+            .iter()
+            .zip(namings)
+            .map(|(id, naming)| (*id, self.sidecar_stat_named(*id, naming)))
+            .filter(|(_, stat)| !only_with_sidecar || stat.is_some())
+            .collect();
+        self.record_xmp_stamps_at(&stats);
+    }
+
+    /// [`Session::record_xmp_stamps`] with each photo's sidecar stat already taken: for a read, the stat of the file as it
+    /// was when it was read ([`FileRead::stat`]), whatever it has become since.
+    pub(crate) fn record_xmp_stamps_at(&mut self, stats: &[(PhotoId, Option<SidecarStat>)]) {
+        for (id, stat) in stats {
             let Some(p) = self.catalog.photo(*id) else { continue };
-            let stamp = Some(p.xmp_stamp_now(stat));
+            let stamp = Some(p.xmp_stamp_now(*stat));
             if p.xmp == stamp {
                 continue;
             }
@@ -2612,7 +2788,9 @@ impl Session {
     }
 
     /// Gather changed IDs before the saves mutate retained physical repair queues.
-    pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) {
+    ///
+    /// `skip`: photos left out (a sidecar was just read onto them: [`Session::commit_sidecar_reads`]).
+    pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize, skip: &[PhotoId]) {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
             ops.iter().for_each(|o| op_photos(o, &mut ids));
@@ -2621,6 +2799,7 @@ impl Session {
                 ops.iter().for_each(|o| analysis_photos(o, &mut ids));
             }
         }
+        ids.retain(|id| !skip.contains(id));
         self.auto_write_sidecars_of(ids);
     }
 

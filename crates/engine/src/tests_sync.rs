@@ -1334,6 +1334,9 @@ fn synchronize_reading_a_sidecar_does_not_rewrite_it_with_auto_write_on() {
     // the other app edits the file as it is now: the next read takes it
     let text = std::fs::read_to_string(&sidecar).unwrap();
     write_crs_sidecar(&dir.path("trip/a.png"), "1.2", "");
+    // (the library tells a sidecar it read from one saved since by its size and time to the second: this one is the same size,
+    // so it was saved a few seconds later)
+    saved_later(&sidecar, 5);
     assert_ne!(std::fs::read_to_string(&sidecar).unwrap(), text);
     let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
     assert_eq!(r["read"], 1, "{r}");
@@ -1402,24 +1405,381 @@ fn analysed(sharpness: f32) -> lcc_catalog::Analysis {
     lcc_catalog::Analysis { sharpness, ..Default::default() }
 }
 
-/// A sidecar another machine saved with only the quality scores changed is a metadata update; the library's own sidecar,
-/// which writes the scores rounded, is not (the scores differ in the digits it cuts off).
+/// Date `file` `secs` seconds after now (a sidecar another app saved a moment after the library last read it).
+fn saved_later(file: &Path, secs: u64) {
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(SystemTime::now() + Duration::from_secs(secs)).unwrap();
+}
+
+fn id_of(s: &Session, file: &str) -> lcc_catalog::PhotoId {
+    s.catalog.photos().find(|p| p.file_name == file).unwrap().id
+}
+
+/// Whether a scan of the trip folder lists `a.png` as a metadata update.
+fn a_has_news(s: &mut Session, dir: &Scratch) -> bool {
+    let r = scan(s, &dir.path("trip"));
+    paths(&r, "metadata").contains(&dir.path("trip/a.png"))
+}
+
+/// A sidecar saved by another app that carries only these `lc:` score properties, saved now.
+fn write_scores_sidecar(png: &str, scores: &[(&str, &str)]) {
+    let xmp = Path::new(png).with_extension("xmp");
+    std::fs::write(&xmp, lcc_meta::write_xmp_filters(&lcc_meta::Metadata::default(), scores, &[], &[], &[])).unwrap();
+    std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now()).unwrap();
+}
+
+/// A sidecar the library saved with its scores (`writeAnalysis`), then re-scored and re-rated here, is the library's own
+/// work, not news: the scores and the rating are in no date the scan reads, so only the library's record of the file
+/// it last wrote says so. Another app saving it again is news. (The scan used to list the library's own stale sidecar at every
+/// scan and poll, and an explicit read then put the older scores over the newer ones.)
 #[test]
-fn a_sidecar_that_changes_only_the_scores_is_a_metadata_update() {
-    let dir = Scratch::new("meta-scores");
+fn a_sidecar_the_library_saved_is_news_only_once_another_app_saves_it_again() {
+    let dir = Scratch::new("meta-own-stale");
     let mut s = library(&dir);
-    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    let id = id_of(&s, "a.png");
     s.execute("library.xmpPreferences", &json!({"writeAnalysis": true})).unwrap();
-    // the library's score has digits the sidecar cuts off (40.04 is written as 40)
     s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(40.04)) }).unwrap();
     s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
-    let r = scan(&mut s, &dir.path("trip"));
-    assert!(paths(&r, "metadata").is_empty(), "the library's own scores are no news: {r}");
-    // another machine scored it again: the library's scores are now the older ones
-    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(40.5)) }).unwrap();
-    let r = scan(&mut s, &dir.path("trip"));
-    assert_eq!(paths(&r, "metadata"), vec![dir.path("trip/a.png")], "{r}");
+    assert!(!a_has_news(&mut s, &dir), "the library's own scores are no news");
+    // scored again here, and rated: the sidecar is now the older side, which no date shows
     s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: Some(analysed(80.0)) }).unwrap();
-    let r = scan(&mut s, &dir.path("trip"));
-    assert_eq!(paths(&r, "metadata"), vec![dir.path("trip/a.png")], "{r}");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert!(!a_has_news(&mut s, &dir), "a sidecar the library saved is the library's, whatever it changed since");
+    // a synchronize that reads (explicit) leaves the newer scores and the rating where they are
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 0, "{r}");
+    assert_eq!((s.catalog.photo(id).unwrap().analysis.map(|a| a.sharpness), s.catalog.photo(id).unwrap().rating), (Some(80.0), 4));
+    // another app saves it
+    let side = Path::new(&dir.path("trip/a.png")).with_extension("xmp");
+    let text = std::fs::read_to_string(&side).unwrap() + "\n<!-- saved elsewhere -->\n";
+    std::fs::write(&side, text).unwrap();
+    saved_later(&side, 5);
+    assert!(a_has_news(&mut s, &dir), "a sidecar saved by another app since is news again");
+}
+
+/// What a sidecar carries of the scores, each at the precision it writes it at (a decimal; three for the 0..1 ones): the
+/// scan lists a sidecar as news when what it holds is not what the library would write from its own scores.
+/// At, just below and just above each rounding, for each field, and the cases where one side has a score the other doesn't.
+#[test]
+fn scores_in_a_sidecar_are_news_exactly_when_they_differ_as_the_sidecar_writes_them() {
+    use lcc_catalog::{Analysis, QualityScan, QualityVerdict};
+    let quality = |verdict| {
+        Some(QualityScan {
+            sharpness: 60.0,
+            noise: 10.0,
+            exposure: 70.0,
+            compression: None,
+            score: 50.0,
+            verdict,
+            flag_written: Some(lcc_catalog::Flag::Pick),
+            rating_written: Some(4),
+        })
+    };
+    let base = |f: &dyn Fn(&mut Analysis)| {
+        let mut a = Analysis { sharpness: 40.0, clipped: 0.02, ..Default::default() };
+        f(&mut a);
+        Some(a)
+    };
+    let q_file = |verdict: &'static str| -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("sharpness", "40"),
+            ("clipped", "0.02"),
+            ("qualityScore", "50"),
+            ("qualityVerdict", verdict),
+            ("qualitySharpness", "60"),
+            ("qualityNoise", "10"),
+            ("qualityExposure", "70"),
+        ]
+    };
+    let with = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        let mut v: Vec<(&'static str, &'static str)> = vec![("sharpness", "40"), ("clipped", "0.02")];
+        v.extend_from_slice(extra);
+        v
+    };
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, Option<Analysis>, Vec<(&str, &str)>, bool)> = vec![
+        ("sharpness the library rounds to what the file says", base(&|a| a.sharpness = 40.04), with(&[]), false),
+        (
+            "sharpness one decimal apart (inside the old 0.06 window)",
+            base(&|a| a.sharpness = 40.04),
+            vec![("sharpness", "40.1"), ("clipped", "0.02")],
+            true,
+        ),
+        ("sharpness far apart", base(&|a| a.sharpness = 40.04), vec![("sharpness", "80"), ("clipped", "0.02")], true),
+        ("clipped to three decimals, below the rounding", base(&|a| a.clipped = 0.0204), with(&[]), false),
+        ("clipped to three decimals, at the rounding", base(&|a| a.clipped = 0.0205), vec![("sharpness", "40"), ("clipped", "0.021")], false),
+        ("clipped to three decimals, above the rounding", base(&|a| a.clipped = 0.0206), with(&[]), true),
+        ("clipped 0.005 apart (inside the old 0.06 window)", base(&|_| {}), vec![("sharpness", "40"), ("clipped", "0.025")], true),
+        ("eyes open the same", base(&|a| a.eyes_open = Some(0.9)), with(&[("eyesOpen", "0.9")]), false),
+        ("eyes open 0.05 apart (inside the old 0.06 window)", base(&|a| a.eyes_open = Some(0.9)), with(&[("eyesOpen", "0.95")]), true),
+        ("cull score 0.05 apart", base(&|a| a.cull_score = Some(0.5)), with(&[("cullScore", "0.55")]), true),
+        ("cull score the same", base(&|a| a.cull_score = Some(0.5)), with(&[("cullScore", "0.5")]), false),
+        ("aesthetic the library rounds", base(&|a| a.aesthetic = Some(6.04)), with(&[("aesthetic", "6")]), false),
+        ("aesthetic one decimal apart", base(&|a| a.aesthetic = Some(6.04)), with(&[("aesthetic", "6.1")]), true),
+        ("AI aesthetic one decimal apart", base(&|a| a.ai_aesthetic = Some(7.0)), with(&[("aiAesthetic", "7.1")]), true),
+        ("suggested stars the same", base(&|a| a.suggested = Some(3)), with(&[("suggestedStars", "3")]), false),
+        ("suggested stars differ", base(&|a| a.suggested = Some(3)), with(&[("suggestedStars", "4")]), true),
+        ("the file has a score the library lacks", base(&|_| {}), with(&[("eyesOpen", "0.9")]), true),
+        ("the library has a score the file lacks (a read would clear it)", base(&|a| a.eyes_open = Some(0.9)), with(&[]), true),
+        ("the library has no scores, the file has", None, with(&[]), true),
+        ("the file says nothing of scores", base(&|_| {}), Vec::new(), false),
+        ("quality the same", base(&|a| a.quality = quality(QualityVerdict::Accepted)), q_file("accepted"), false),
+        ("quality verdict differs", base(&|a| a.quality = quality(QualityVerdict::Pending)), q_file("accepted"), true),
+        ("the file has a quality scan the library lacks", base(&|_| {}), q_file("accepted"), true),
+        ("the library has a quality scan the file lacks", base(&|a| a.quality = quality(QualityVerdict::Accepted)), with(&[]), true),
+    ];
+    let dir = Scratch::new("meta-scores-table");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    for (name, library_scores, file, news) in cases {
+        s.commit("Scores", lcc_catalog::Op::SetAnalysis { id, analysis: library_scores }).unwrap();
+        if file.is_empty() {
+            // (no scores at all: the sidecar carries only a star the library already has)
+            write_sidecar(&dir.path("trip/a.png"), 0, Duration::ZERO);
+        } else {
+            write_scores_sidecar(&dir.path("trip/a.png"), &file);
+        }
+        assert_eq!(a_has_news(&mut s, &dir), news, "{name}: library {library_scores:?}, file {file:?}");
+    }
+}
+
+/// A scan whose photo got other scores meanwhile (a Quality Scanner or Assisted Culling run, which edits nothing else) is
+/// stale for a read of that photo's sidecar: the sidecar's older scores would go over the new ones. A change to what a
+/// sidecar can't carry (the burst group, the best of the group) is not.
+#[test]
+fn rescoring_a_photo_whose_sidecar_has_news_makes_the_scan_stale_but_regrouping_it_does_not() {
+    let dir = Scratch::new("stale-scores");
+    let mut s = library(&dir);
+    let a = id_of(&s, "a.png");
+    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id: a, analysis: Some(analysed(40.0)) }).unwrap();
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    assert!(a_has_news(&mut s, &dir));
+    // grouped meanwhile: still the scan the person saw
+    let grouped = lcc_catalog::Analysis { group: Some(3), best: true, ..analysed(40.0) };
+    s.commit("Group", lcc_catalog::Op::SetAnalysis { id: a, analysis: Some(grouped) }).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "scanned": true, "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 5);
+    // scored again meanwhile
+    write_sidecar(&dir.path("trip/a.png"), 2, Duration::ZERO);
+    saved_later(Path::new(&dir.path("trip/a.xmp")), 5);
+    assert!(a_has_news(&mut s, &dir));
+    s.commit("Scores", lcc_catalog::Op::SetAnalysis { id: a, analysis: Some(analysed(75.0)) }).unwrap();
+    let e = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "scanned": true, "readMetadata": true})).unwrap_err().to_string();
+    assert!(e.contains("scan again"), "{e}");
+    assert_eq!(
+        (s.catalog.photo(a).unwrap().analysis.map(|x| x.sharpness), s.catalog.photo(a).unwrap().rating),
+        (Some(75.0), 5),
+        "nothing was read over it"
+    );
+}
+
+fn write_jpeg(path: &str) {
+    std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+    let img = lcc_raster::Rgba8::from_fn(40, 24, |x, y| [(x * 6) as u8, (y * 9) as u8, 7, 255]);
+    let jpg =
+        crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Jpeg, ..Default::default() }).unwrap();
+    std::fs::write(path, jpg).unwrap();
+}
+
+/// `IMG_1.xmp` beside `IMG_1.jpg` and `IMG_1.png` is the first by name's (the JPEG's: no raw here): the PNG, which uses
+/// `IMG_1.png.xmp`, is not told of news in a sidecar its own read would refuse (issue #1588); the JPEG, its owner, is.
+#[test]
+fn the_stem_sidecar_of_another_file_is_no_news_for_a_file_that_does_not_own_it() {
+    let dir = Scratch::new("news-owner");
+    write_jpeg(&dir.path("shots/IMG_1.jpg"));
+    write_png(&dir.path("shots/IMG_1.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("shots")]})).unwrap();
+    assert_eq!(s.catalog.len(), 2);
+    std::fs::write(dir.path("shots/IMG_1.xmp"), sidecar(5)).unwrap();
+    let r = scan(&mut s, &dir.path("shots"));
+    assert_eq!(paths(&r, "metadata"), vec![dir.path("shots/IMG_1.jpg")], "{r}");
+    // and a read of the owner takes it, the other photo staying as it is
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("shots"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["failed"].clone()), (Some(1), json!([])), "{r}");
+    assert_eq!(
+        (
+            s.catalog.photos().find(|p| p.file_name == "IMG_1.jpg").unwrap().rating,
+            s.catalog.photos().find(|p| p.file_name == "IMG_1.png").unwrap().rating
+        ),
+        (5, 0)
+    );
+}
+
+/// A sidecar that says nothing of a field (an absent property) leaves the library's value: what another app emptied or
+/// removed is no news and is not read (a deliberate limit: an absent property is also what an app that never knew the
+/// field writes).
+#[test]
+fn a_field_another_app_removed_from_the_sidecar_is_not_news_and_stays_in_the_library() {
+    let dir = Scratch::new("news-removed");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["alpine".into()];
+    meta.title = "Pass".into();
+    s.commit("Keywords", lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    // the other app's sidecar: no keywords, no title (and the star the library already has)
+    write_sidecar(&dir.path("trip/a.png"), 0, Duration::ZERO);
+    assert!(!a_has_news(&mut s, &dir));
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 0, "{r}");
+    let m = &s.catalog.photo(id).unwrap().meta;
+    assert_eq!((m.keywords.clone(), m.title.clone()), (vec!["alpine".to_string()], "Pass".to_string()));
+}
+
+/// A clip's trim and poster in a sidecar are news, are read by Synchronize (they were parsed and then dropped), and are no
+/// news once read.
+#[test]
+fn a_clips_trim_and_poster_in_a_sidecar_are_news_and_are_read() {
+    let dir = Scratch::new("news-video");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    let clip = lcc_catalog::VideoMeta {
+        duration: 10.0,
+        fps_num: 25,
+        fps_den: 1,
+        width: 24,
+        height: 16,
+        codec: "h264".into(),
+        has_audio: false,
+        trim_in: 0.0,
+        trim_out: None,
+        poster_time: None,
+    };
+    s.commit("Clip", lcc_catalog::Op::SetVideoMeta { id, meta: Some(clip) }).unwrap();
+    let put = |video: &[(&str, &str)]| {
+        let xmp = dir.path("trip/a.xmp");
+        std::fs::write(&xmp, lcc_meta::write_xmp_filters(&lcc_meta::Metadata::default(), &[], &[], video, &[])).unwrap();
+        std::fs::File::options().write(true).open(&xmp).unwrap().set_modified(SystemTime::now()).unwrap();
+    };
+    put(&[("trimIn", "1"), ("trimOut", "5"), ("posterTime", "2")]);
+    assert!(a_has_news(&mut s, &dir), "a trim is news");
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    let v = s.catalog.photo(id).unwrap().video.clone().unwrap();
+    assert_eq!((v.trim_in, v.trim_out, v.poster_time), (1.0, Some(5.0), Some(2.0)));
+    assert!(!a_has_news(&mut s, &dir), "read: nothing left to read");
+    // only the poster
+    put(&[("trimIn", "1"), ("trimOut", "5"), ("posterTime", "3")]);
+    saved_later(Path::new(&dir.path("trip/a.xmp")), 5);
+    assert!(a_has_news(&mut s, &dir), "a poster alone is news");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().video.clone().unwrap().trim_in, 0.0, "one undo step takes the read back");
+}
+
+/// Another editor's crop and turn in a sidecar read after the import land as the import put them (the crop is the corners of
+/// the straightened crop on the stored image, not an upright box): two photos of the same size with the same `crs:`
+/// sidecar, one imported with it, one reading it through Synchronize, end up with the same crop and orientation.
+#[test]
+fn a_crs_sidecar_read_by_synchronize_lands_as_the_import_put_it() {
+    let dir = Scratch::new("read-crs-frame");
+    write_png(&dir.path("trip/a.png"), 1);
+    write_png(&dir.path("trip/day1/b.png"), 2);
+    let extra = r#"xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6" crs:HasCrop="True" crs:CropTop="0.1" crs:CropLeft="0.2" crs:CropBottom="0.9" crs:CropRight="0.6" crs:CropAngle="0""#;
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", extra);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("trip")]})).unwrap();
+    // b.png came in without a sidecar; the same one is saved beside it now
+    write_crs_sidecar(&dir.path("trip/day1/b.png"), "0.5", extra);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true})).unwrap();
+    assert!(r["read"].as_u64().unwrap_or(0) >= 1, "{r}");
+    let (a, b) = (s.catalog.photos().find(|p| p.file_name == "a.png").unwrap(), s.catalog.photos().find(|p| p.file_name == "b.png").unwrap());
+    assert_ne!(a.develop.crop.geometry, lcc_develop::Crop::default().geometry, "the import took the crop");
+    assert_eq!(
+        (&a.develop.crop.geometry, a.develop.orientation),
+        (&b.develop.crop.geometry, b.develop.orientation),
+        "the read put it where the import did"
+    );
+}
+
+/// The explicit read (the dialog's "Read metadata updates", `readMetadata: true`) goes over what the library changed since it was
+/// last in step with the sidecar, and says which photos: `replaced`, typed. A photo only the sidecar changed is not in it.
+#[test]
+fn the_explicit_read_names_the_photos_whose_own_changes_it_replaced() {
+    let dir = Scratch::new("read-replaced");
+    let mut s = library(&dir);
+    let (a, b) = (id_of(&s, "a.png"), id_of(&s, "b.png"));
+    for id in [a, b] {
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    }
+    // another app saves both sidecars (rating 5); here, only a was rated again since
+    for png in ["trip/a.png", "trip/day1/b.png"] {
+        let side = Path::new(&dir.path(png)).with_extension("xmp");
+        let text =
+            std::fs::read_to_string(&side).unwrap().replace("<xmp:Rating>3</xmp:Rating>", "<xmp:Rating>5</xmp:Rating>") + "\n<!-- elsewhere -->\n";
+        std::fs::write(&side, text).unwrap();
+        saved_later(&side, 5);
+    }
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 1})).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: false, read_metadata: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!((r.read, r.replaced.clone()), (2, vec![a.0]), "{r:?}");
+    assert_eq!((s.catalog.photo(a).unwrap().rating, s.catalog.photo(b).unwrap().rating), (5, 5), "the sidecar wins");
+}
+
+/// The explicit read records each photo in step with its sidecar as it was read: afterwards the photo is `inSync`, the
+/// baseline the automatic read and conflict detection work from. And a sidecar another app saved between the worker's read and
+/// the commit of it (the app's halves are a poll apart) is NOT taken as read: the photo shows it changed on disk, and the next
+/// automatic read takes it.
+#[test]
+fn reading_a_sidecar_stamps_it_as_it_was_read_not_as_it_is_at_the_commit() {
+    let dir = Scratch::new("read-stamp-race");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { import_new: false, read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    // another app saves it again after the worker read it, before it is committed
+    let side = Path::new(&dir.path("trip/a.png")).with_extension("xmp");
+    std::fs::write(&side, format!("{}\n<!-- saved again -->\n", sidecar(3))).unwrap();
+    saved_later(&side, 5);
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!(r.read, 1, "{r:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "what the worker read");
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::ChangedOnDisk, "the later save is not stamped away");
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["failed"].clone()), (Some(1), json!([])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "the automatic read takes the later save");
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+}
+
+/// After an ordinary explicit read the photo is in step with the file (without the stamp it would stay `unknown`, and the
+/// other app's next edit would be left alone as "no record" instead of read).
+#[test]
+fn an_explicit_read_leaves_the_photo_in_step_with_its_sidecar() {
+    let dir = Scratch::new("read-stamp");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::Unknown);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { import_new: false, read_metadata: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!(r.read, 1, "{r:?}");
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+}
+
+/// With XMP auto-write on, a read of a sidecar leaves out of the automatic write that ends the command the sidecar it read onto
+/// a photo, and no other: an edit made to another photo in the same command (a batch, or the one-command host's whole run)
+/// still has its sidecar written, as it does when each step is a command of its own (the app).
+#[test]
+fn an_explicit_read_leaves_only_the_sidecars_it_read_out_of_the_auto_write() {
+    let dir = Scratch::new("read-autowrite-scope");
+    let mut s = library(&dir);
+    let b = id_of(&s, "b.png");
+    let (side_a, side_b) = (Path::new(&dir.path("trip/a.png")).with_extension("xmp"), Path::new(&dir.path("trip/day1/b.png")).with_extension("xmp"));
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", "");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let before = std::fs::read(&side_a).unwrap();
+    s.execute_fn("batch", |s| {
+        s.execute("photo.rate", &json!({"ids": [b.0], "rating": 2}))?;
+        s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "importNew": false, "readMetadata": true}))
+    })
+    .unwrap();
+    assert_eq!(exposure_of(&s, "a.png"), 0.5, "the sidecar was read");
+    assert!(std::fs::read(&side_a).unwrap() == before, "the sidecar it read is left as the other app saved it");
+    assert!(side_b.exists(), "the edit made to another photo in the same command has its sidecar written");
 }
