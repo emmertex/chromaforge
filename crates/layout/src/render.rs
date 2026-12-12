@@ -287,7 +287,10 @@ fn draw_graphic(img: &mut Rgba8, r: Rect, g: &GraphicCell, k: f32) {
     match g.shape {
         Shape::Rect => {
             if let Some(f) = g.fill {
-                fill_rect(img, r.x, r.y, r.right(), r.bottom(), f);
+                // a hairline (a cut guide: 0.5 pt) is at least a pixel wide, as on the screen
+                let (x0, x1) = at_least_a_pixel(r.x, r.right());
+                let (y0, y1) = at_least_a_pixel(r.y, r.bottom());
+                fill_rect(img, x0, y0, x1, y1, f);
             }
             if let Some(st) = g.stroke {
                 draw_stroke(img, r, st, k);
@@ -320,6 +323,17 @@ fn draw_graphic(img: &mut Rgba8, r: Rect, g: &GraphicCell, k: f32) {
                 }
             }
         }
+    }
+}
+
+/// `a..b` widened around its middle to one pixel when it is thinner (and not empty).
+fn at_least_a_pixel(a: f32, b: f32) -> (f32, f32) {
+    let d = b - a;
+    if d > 0.0 && d < 1.0 {
+        let mid = (a + b) / 2.0;
+        (mid - 0.5, mid + 0.5)
+    } else {
+        (a, b)
     }
 }
 
@@ -484,6 +498,54 @@ mod tests {
         let huge = RenderOptions { dpi: 2400.0, ..opt };
         assert!(render_cells(&Page::new(Size::new(14_000.0, 14_000.0)), &[], &Solid, &huge).is_err());
         assert!(render_cells(&page(), &[], &Solid, &RenderOptions { dpi: f32::NAN, ..opt }).is_err());
+    }
+
+    /// A 0.5 pt cut guide hairline is a pixel wide at any resolution (rounding its two edges
+    /// apart used to drop it at 72 ppi), wherever it falls between pixels.
+    #[test]
+    fn hairline_graphics_keep_a_pixel() {
+        let line = |r: Rect| Cell::graphic(r, GraphicCell { shape: Shape::Rect, fill: Some([0, 0, 0, 255]), stroke: None });
+        for dpi in [36.0f32, 72.0, 100.0, 150.0] {
+            for x in [10.0f32, 10.3, 10.5, 10.7, 33.25] {
+                let opt = RenderOptions { dpi, ..Default::default() };
+                let img = render_cells(&page(), &[line(Rect::new(x - 0.25, 0.0, 0.5, 100.0))], &Solid, &opt).unwrap().image;
+                let dark = (0..img.width).filter(|&px| img.get(px, img.height / 2)[0] < 128).count();
+                assert!(dark >= 1, "dpi {dpi} x {x}: no pixel drawn");
+            }
+        }
+        // and horizontal ones (the y axis is widened on its own)
+        for dpi in [36.0f32, 72.0, 100.0, 150.0] {
+            for y in [10.0f32, 10.3, 10.5, 10.7, 33.25] {
+                let opt = RenderOptions { dpi, ..Default::default() };
+                let img = render_cells(&page(), &[line(Rect::new(0.0, y - 0.25, 100.0, 0.5))], &Solid, &opt).unwrap().image;
+                let dark = (0..img.height).filter(|&py| img.get(img.width / 2, py)[0] < 128).count();
+                assert!(dark >= 1, "dpi {dpi} y {y}: no pixel drawn");
+            }
+        }
+        // an empty rectangle still draws nothing, either way round
+        let img = render_cells(&page(), &[line(Rect::new(10.0, 10.0, 0.0, 50.0))], &Solid, &RenderOptions::default()).unwrap().image;
+        assert!(img.data.iter().all(|p| p[0] == 255));
+        let img = render_cells(&page(), &[line(Rect::new(10.0, 10.0, 50.0, 0.0))], &Solid, &RenderOptions::default()).unwrap().image;
+        assert!(img.data.iter().all(|p| p[0] == 255));
+        // 1 pt and wider are untouched: exactly the pixels they cover
+        let img = render_cells(&page(), &[line(Rect::new(10.0, 0.0, 2.0, 100.0))], &Solid, &RenderOptions::default()).unwrap().image;
+        assert_eq!((0..img.width).filter(|&px| img.get(px, 50)[0] < 128).count(), 2);
+    }
+
+    /// The widening applies below one pixel only: exactly one pixel and thicker are unchanged, a
+    /// sliver is centred on where it was, and nothing (empty, backwards, NaN) is made up.
+    #[test]
+    fn a_pixel_minimum_widens_only_what_is_thinner() {
+        assert_eq!(at_least_a_pixel(10.0, 11.0), (10.0, 11.0), "exactly one pixel");
+        assert_eq!(at_least_a_pixel(10.0, 11.01), (10.0, 11.01), "just over a pixel");
+        assert_eq!(at_least_a_pixel(10.0, 11.5), (10.0, 11.5), "thicker");
+        assert_eq!(at_least_a_pixel(10.0, 10.5), (9.75, 10.75), "a half pixel is centred");
+        let (a, b) = at_least_a_pixel(10.0, 10.99);
+        assert!((b - a - 1.0).abs() < 1e-5 && ((a + b) / 2.0 - 10.495).abs() < 1e-5, "{a}..{b}: just under a pixel");
+        assert_eq!(at_least_a_pixel(10.0, 10.0), (10.0, 10.0), "empty");
+        assert_eq!(at_least_a_pixel(10.0, 9.0), (10.0, 9.0), "backwards");
+        let (a, b) = at_least_a_pixel(f32::NAN, 10.0);
+        assert!(a.is_nan() && b == 10.0, "NaN is left alone");
     }
 
     #[test]

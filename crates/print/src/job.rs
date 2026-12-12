@@ -186,7 +186,9 @@ pub enum CutGuides {
 }
 
 /// Cut guide hairline width, crop mark length and the gap between a photo corner and its mark
-/// (points).
+/// (points). These are not the page's trim marks (`output::MARK_OFFSET`/`MARK_LENGTH`: 9 and
+/// 18 pt, outside the paper's trim edge, drawn by the PDF output): a cut mark sits close to
+/// its photo and is made of cells, so the preview, the PDF and the JPEG all draw it alike.
 const CUT_LINE_PT: f32 = 0.5;
 const CUT_MARK_PT: f32 = 9.0;
 const CUT_MARK_GAP_PT: f32 = 2.0;
@@ -207,8 +209,11 @@ fn cut_guide_cells(guides: CutGuides, page: &Page, photos: &[Rect], ink: Color) 
                 v.sort_by(f32::total_cmp);
                 v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
             }
-            out.extend(xs.into_iter().filter(|x| (0.0..=w).contains(x)).map(|x| line(Rect::new((x - half).max(0.0), 0.0, CUT_LINE_PT, h))));
-            out.extend(ys.into_iter().filter(|y| (0.0..=h).contains(y)).map(|y| line(Rect::new(0.0, (y - half).max(0.0), w, CUT_LINE_PT))));
+            // a line on the page edge keeps the half of its width that is on the page
+            let across = xs.into_iter().filter(|x| (0.0..=w).contains(x)).filter_map(|x| clip(Rect::new(x - half, 0.0, CUT_LINE_PT, h), w, h));
+            out.extend(across.map(line));
+            let down = ys.into_iter().filter(|y| (0.0..=h).contains(y)).filter_map(|y| clip(Rect::new(0.0, y - half, w, CUT_LINE_PT), w, h));
+            out.extend(down.map(line));
         }
         CutGuides::CropMarks => {
             for r in photos {
@@ -840,6 +845,131 @@ mod tests {
         assert!(doc.pages[0].cells.len() <= lcc_layout::MAX_CELLS);
     }
 
+    /// Edges closer than 0.01 pt merge into the line already kept, so a chain of edges each under
+    /// 0.01 pt from the next still splits where it has drifted 0.01 pt or more from the kept one.
+    /// (The `<` against exactly 0.01 is not testable: no f32 sum is exactly 0.01 pt apart.)
+    #[test]
+    fn cut_guide_edges_merge_against_the_line_kept_not_the_neighbour() {
+        let page = Page::new(inch(8.5, 11.0));
+        let photos: Vec<Rect> = [0.0f32, 0.006, 0.012].iter().map(|d| Rect::new(100.0 + d, 100.0, 50.0, 50.0)).collect();
+        let lines = cut_guide_cells(CutGuides::Lines, &page, &photos, lcc_layout::BLACK);
+        let vertical = lines.iter().filter(|c| c.rect.h > c.rect.w).count();
+        assert_eq!(vertical, 4, "100.000 and 100.006 merge, 100.012 is a line of its own; likewise at 150");
+    }
+
+    /// Cut guide ink follows the page colour's brightness as Rec. 601 luma (a mid-dark green is
+    /// dark by it, light by Rec. 709) and ignores the page colour's alpha.
+    #[test]
+    fn cut_guide_ink_uses_rec_601_luma_and_ignores_alpha() {
+        let ink = |bg: Color| {
+            let mut s = PrintSettings {
+                layout: LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(200.0, 150.0)], gap: 9.0 }),
+                ..PrintSettings::default()
+            };
+            s.options.cut_guides = CutGuides::Lines;
+            s.options.background = bg;
+            s.build(&ids(1)).unwrap().pages[0].cells.iter().find_map(|c| match &c.kind {
+                CellKind::Graphic(g) => g.fill,
+                _ => None,
+            })
+        };
+        // 0.299·0 + 0.587·200 + 0.114·0 = 117.4 (Rec. 709: 143.0)
+        assert_eq!(ink([0, 200, 0, 255]), Some(lcc_layout::WHITE));
+        // 0.299·200 + 0.587·200 + 0.114·0 = 177.2 (Rec. 709: 185.6): light on both
+        assert_eq!(ink([200, 200, 0, 255]), Some(lcc_layout::BLACK));
+        // the alpha channel is not part of the brightness: a dark transparent page still gets white guides
+        assert_eq!(ink([10, 10, 10, 0]), Some(lcc_layout::WHITE));
+        assert_eq!(ink([250, 250, 250, 0]), Some(lcc_layout::BLACK));
+    }
+
+    /// Where Cut Guides crop marks go: each corner's two marks point out from the photo, along
+    /// its edges extended, 2 pt away and 9 pt long, and sit outside the photo.
+    #[test]
+    fn crop_mark_cut_guides_point_away_from_the_photo() {
+        let page = Page::new(inch(8.5, 11.0));
+        let photo = Rect::new(100.0, 200.0, 150.0, 100.0);
+        let marks: Vec<Rect> = cut_guide_cells(CutGuides::CropMarks, &page, &[photo], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert_eq!(marks.len(), 8);
+        let (gap, len, half) = (CUT_MARK_GAP_PT, CUT_MARK_PT, CUT_LINE_PT / 2.0);
+        let near = |a: &Rect, b: Rect| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3 && (a.w - b.w).abs() < 1e-3 && (a.h - b.h).abs() < 1e-3;
+        // (corner x, corner y, direction out of the photo)
+        for (x, y, dx, dy) in [(100.0f32, 200.0f32, -1.0f32, -1.0f32), (250.0, 200.0, 1.0, -1.0), (100.0, 300.0, -1.0, 1.0), (250.0, 300.0, 1.0, 1.0)]
+        {
+            let hx = if dx < 0.0 { x - gap - len } else { x + gap };
+            let vy = if dy < 0.0 { y - gap - len } else { y + gap };
+            let horizontal = Rect::new(hx, y - half, len, CUT_LINE_PT);
+            let vertical = Rect::new(x - half, vy, CUT_LINE_PT, len);
+            assert!(marks.iter().any(|m| near(m, horizontal)), "horizontal mark at ({x}, {y}): {marks:?}");
+            assert!(marks.iter().any(|m| near(m, vertical)), "vertical mark at ({x}, {y}): {marks:?}");
+        }
+        // a photo flush with the page edge: marks that would lie off the page are cut to it or dropped
+        let flush = Rect::new(0.0, 0.0, 612.0, 100.0);
+        let edge: Vec<Rect> = cut_guide_cells(CutGuides::CropMarks, &page, &[flush], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert!(!edge.is_empty() && edge.len() < 8, "{edge:?}");
+        for m in &edge {
+            assert!(m.x >= 0.0 && m.y >= 0.0 && m.right() <= 612.0 && m.bottom() <= 792.0 && m.w > 0.0 && m.h > 0.0, "{m:?} is off the page");
+        }
+        // no mark enters the photo or touches its corner
+        for m in &marks {
+            let inside = m.x < photo.right() && m.right() > photo.x && m.y < photo.bottom() && m.bottom() > photo.y;
+            assert!(!inside, "{m:?} overlaps the photo");
+        }
+        // lines: a hairline on each photo edge, full page across
+        let lines: Vec<Rect> = cut_guide_cells(CutGuides::Lines, &page, &[photo], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().any(|r| near(r, Rect::new(100.0 - half, 0.0, CUT_LINE_PT, 792.0))));
+        assert!(lines.iter().any(|r| near(r, Rect::new(0.0, 300.0 - half, 612.0, CUT_LINE_PT))));
+    }
+
+    /// Lines at and just past the page edge, and edges that are the same line within 0.01 pt.
+    #[test]
+    fn cut_guide_lines_deduplicate_and_stay_on_the_page() {
+        let page = Page::new(inch(8.5, 11.0));
+        let lines = |photos: &[Rect]| -> Vec<Rect> {
+            cut_guide_cells(CutGuides::Lines, &page, photos, lcc_layout::BLACK).into_iter().map(|c| c.rect).collect()
+        };
+        let vertical = |v: &[Rect]| v.iter().filter(|r| r.h > r.w).count();
+        // two photos side by side: the shared edge is one line unless the edges differ by 0.01 pt or more
+        let pair = |gap: f32| [Rect::new(100.0, 100.0, 100.0, 50.0), Rect::new(200.0 + gap, 100.0, 100.0, 50.0)];
+        assert_eq!(vertical(&lines(&pair(0.0))), 3);
+        assert_eq!(vertical(&lines(&pair(0.005))), 3, "0.005 pt apart is the same line");
+        assert_eq!(vertical(&lines(&pair(0.02))), 4, "0.02 pt apart are two lines");
+        // an edge exactly on the page edge is drawn, half of it on the page; just past it is not
+        let flush = lines(&[Rect::new(0.0, 0.0, 612.0, 792.0)]);
+        assert_eq!(flush.len(), 4, "{flush:?}");
+        for r in &flush {
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 612.0 && r.bottom() <= 792.0, "{r:?} is off the page");
+            assert!(r.w.min(r.h) > 0.0);
+        }
+        assert!(lines(&[Rect::new(612.1, 792.1, 10.0, 10.0)]).iter().all(|r| r.x < 612.0 && r.y < 792.0));
+        assert_eq!(lines(&[Rect::new(612.1, 792.1, 10.0, 10.0)]).len(), 0);
+    }
+
+    /// Black ink on a light page, white on a dark one; 127/128 is the boundary.
+    #[test]
+    fn cut_guide_ink_follows_the_page_brightness() {
+        let ink = |bg: Color| {
+            let mut s = PrintSettings {
+                layout: LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(200.0, 150.0)], gap: 9.0 }),
+                ..PrintSettings::default()
+            };
+            s.options.cut_guides = CutGuides::Lines;
+            s.options.background = bg;
+            let doc = s.build(&ids(1)).unwrap();
+            doc.pages[0].cells.iter().find_map(|c| match &c.kind {
+                CellKind::Graphic(g) => g.fill,
+                _ => None,
+            })
+        };
+        assert_eq!(ink(lcc_layout::WHITE), Some(lcc_layout::BLACK), "the default page");
+        assert_eq!(ink(PageOptions::default().background), Some(lcc_layout::BLACK));
+        assert_eq!(ink([127, 127, 127, 255]), Some(lcc_layout::WHITE), "just below mid-grey");
+        assert_eq!(ink([129, 129, 129, 255]), Some(lcc_layout::BLACK), "just above");
+        assert_eq!(ink([128, 128, 128, 255]), Some(lcc_layout::BLACK), "mid-grey takes black: the threshold is `< 128`");
+        assert_eq!(ink([0, 0, 0, 255]), Some(lcc_layout::WHITE));
+        assert_eq!(ink([255, 0, 0, 255]), Some(lcc_layout::WHITE), "red is dark (luma 76)");
+        assert_eq!(ink([0, 255, 0, 255]), Some(lcc_layout::BLACK), "green is light (luma 150)");
+    }
     #[test]
     fn japanese_papers_answer_to_their_customary_names() {
         assert_eq!(paper("L判").map(|p| p.key), Some("l"));
