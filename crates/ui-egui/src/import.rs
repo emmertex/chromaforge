@@ -468,6 +468,9 @@ pub struct ImportTask {
     camera_roll: bool,
     /// Auto Import: the files it was handed (tried again later when the import can't start).
     auto_paths: Vec<String>,
+    /// Auto Import: files the import left undone for a reason outside the file (still being copied in,
+    /// a drive that stopped responding): offered again by a later scan when it ends.
+    auto_unfinished: Vec<String>,
     /// Auto Import: the selection to keep.
     keep_selection: Option<lcc_engine::Selection>,
     /// The selection and source as the import last left them: a change between frames is the
@@ -1340,6 +1343,9 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
             task.duplicates += len("duplicates");
             task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
             tally_failures(task, &v);
+            if task.auto {
+                task.auto_unfinished.extend(lcc_engine::cmd::library::retryable_files(&v));
+            }
             task.moved += len("moved");
             task.kept += len("kept");
             task.warnings
@@ -1428,7 +1434,17 @@ fn interruptions(task: &ImportTask) -> String {
 fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     // a cancelled Auto Import: the files it never read are tried again by the next scans (#1302)
     if task.auto && task.cancelled {
-        app.session.auto_import_retry(&task.auto_paths);
+        app.session.auto_import_release(&task.auto_paths);
+    }
+    // files it left undone for a reason outside the file (still being copied, a drive that stopped
+    // responding), and, when the library couldn't add a batch, every file it was handed that isn't in
+    // the library: tried again after a wait, and given up on after a few tries (not for ever)
+    if task.auto && !task.cancelled {
+        let gave_up = app.session.auto_import_retry(&task.auto_unfinished);
+        let gave_up = gave_up.len() + if task.not_added > 0 { app.session.auto_import_retry(&task.auto_paths).len() } else { 0 };
+        if gave_up > 0 {
+            log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
+        }
     }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -2705,7 +2721,8 @@ pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
     let paths: Vec<String> =
         params.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
     if app.import.is_some() {
-        app.session.auto_import_retry(&paths);
+        // (no failure: another import was running)
+        app.session.auto_import_release(&paths);
         return;
     }
     if let Some(o) = params.as_object_mut() {

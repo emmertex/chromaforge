@@ -11,17 +11,25 @@
 //! (`lcc_tether::fresh`): change notifications ([`OsWatch`]) say when to look, polling covers
 //! folders the OS can't watch (and shares whose server sends nothing, every [`POLL_NOTIFIED`]), and
 //! a file is reported once it kept its size and modification time across two looks
-//! [`SETTLE_GAP`] apart (a file still being written waits). Files already there when a watch
-//! starts (or resumes at start) are not reported; a file written again later is.
+//! [`SETTLE_GAP`] apart and was left alone for [`lcc_watch::QUIET`] (a file still being written
+//! waits). Files already there when a watch starts (or resumes at start) are not reported; a file
+//! written again later is. "Already there" is what the first look that could read the folder sees,
+//! with the parts of it that look could not read (a subfolder that refused, an entry that could not
+//! be examined) taken as there too, once they can be read; and a folder too big for one look
+//! ([`MAX_SCAN_FILES`] files, [`MAX_SCAN_ENTRIES`] entries) reports nothing, and what it holds
+//! beyond the look is taken as already there when a whole look comes.
 //!
 //! What is due is handed to the plug-in's hook on a worker of its own
 //! ([`crate::cmd::plugin_programs::BackgroundTo::deliver`]): `{"hook": "watch", ...}` with up to
 //! [`lcc_plugins::background::MAX_WATCH_FILES`] files (lent for reading), or `{"hook": "timer"}`,
 //! with an activity row while the hook runs and its catalog requests relayed to the session's
 //! thread, as a `program.end` hook's are. One hook per watch or timer runs at a time: files that
-//! settle meanwhile wait for the next call; a timer that comes round while its last call still
-//! runs skips that turn. A hook that fails is logged in the plug-in's log; its files are not
-//! offered again.
+//! settle meanwhile wait for the next call (up to [`MAX_HELD`]; past that they wait for a later
+//! look); a timer that comes round while its last call still runs skips that turn. A call that
+//! fails, or is refused or never starts (the app is quitting, the plug-in stayed busy, the folder
+//! moved), is said in the plug-in's log with the number of files it held; those files are not
+//! offered again (until written again), and neither are the settled files a watch still held when
+//! it was changed or stopped (the log says that too).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -48,10 +56,11 @@ pub const DEBOUNCE: Duration = Duration::from_secs(1);
 pub const POLL_NOTIFIED: Duration = Duration::from_secs(60);
 /// How often a folder without them is looked at (and one that can't be read is tried again).
 pub const POLL_UNWATCHED: Duration = Duration::from_secs(10);
-/// Most files one look lists; past it the rest of the folder is left for later looks.
+/// Most files one look lists; past it the look stops (the folder is too big to follow: nothing is
+/// reported while it is, see [`Settle::absorb`]).
 pub const MAX_SCAN_FILES: usize = 50_000;
-/// Most entries (files and folders) one look reads.
-pub const MAX_SCAN_ENTRIES: usize = 200_000;
+/// Most entries (files and folders) one look reads: the one Auto Import's listing reads.
+pub const MAX_SCAN_ENTRIES: usize = crate::import::AUTO_IMPORT_ENTRIES;
 /// How long the service waits for a look it just started; one taking longer is taken at a later
 /// tick, so a folder that stopped answering holds up nothing else.
 pub const SCAN_WAIT: Duration = Duration::from_secs(1);
@@ -81,66 +90,167 @@ pub struct Due {
 /// What a look sees of a file (size and modification time): the shared watched-folder signature.
 type Sig = lcc_watch::Sig;
 
+/// Most unreadable places one look names ([`Listing::gaps`]); past it the whole folder is named.
+const MAX_GAPS: usize = 256;
+
 /// One look at a folder: its files with their [`Sig`], and whether the look stopped at
 /// [`MAX_SCAN_FILES`] or [`MAX_SCAN_ENTRIES`] (the listing is then not the whole folder).
 struct Listing {
     files: Vec<(PathBuf, Sig)>,
     truncated: bool,
+    /// Folders the look could not read all of (a subfolder that refused, an entry that couldn't be
+    /// read): what is below them is not in `files` though it may be there, so it is not forgotten.
+    gaps: Vec<PathBuf>,
 }
 
+/// Notes that `place` (a folder, or an entry in one) could not be read all of: the whole of `root`
+/// once there are many such places.
+fn note_gap(gaps: &mut Vec<PathBuf>, root: &Path, place: &Path) {
+    if gaps.last().is_some_and(|g| g == place || g == root) {
+        return;
+    }
+    gaps.push(if gaps.len() < MAX_GAPS { place.to_path_buf() } else { root.to_path_buf() });
+}
+
+/// What a directory entry is, as its listing says (links not followed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Folder,
+    Link,
+    Other,
+}
+
+/// One directory entry as the lister asks about it. Each question can fail on its own (an entry
+/// that listed but can't be examined), which the lister names as a gap instead of passing over.
+struct Item {
+    path: PathBuf,
+    name: std::ffi::OsString,
+    /// Hidden by the rule every watched folder shares ([`crate::walk::is_hidden_entry`]: a leading
+    /// `.`, or the operating system's hidden attribute).
+    hidden: bool,
+    kind: std::io::Result<Kind>,
+    /// Its size and modification time (asked only for the files the patterns take).
+    sig: Box<dyn FnOnce() -> std::io::Result<Sig>>,
+}
+
+/// Where the lister reads folders from: the disk, or (in tests) a place that fails on cue.
+trait Source {
+    fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Item>>>>;
+}
+
+struct Disk;
+
+impl Source for Disk {
+    fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Item>>>> {
+        let rd = std::fs::read_dir(dir)?;
+        Ok(Box::new(rd.map(|e| {
+            let e = e?;
+            let kind = e.file_type().map(|t| {
+                if t.is_symlink() {
+                    Kind::Link
+                } else if t.is_dir() {
+                    Kind::Folder
+                } else if t.is_file() {
+                    Kind::File
+                } else {
+                    Kind::Other
+                }
+            });
+            let (path, name, hidden) = (e.path(), e.file_name(), crate::walk::is_hidden_entry(&e));
+            let sig: Box<dyn FnOnce() -> std::io::Result<Sig>> = Box::new(move || e.metadata().map(|m| Sig::new(m.len(), m.modified().ok())));
+            Ok(Item { path, name, hidden, kind, sig })
+        })))
+    }
+}
+
+/// What one look may read.
+#[derive(Clone, Copy)]
+struct Caps {
+    files: usize,
+    entries: usize,
+    depth: usize,
+}
+
+const CAPS: Caps = Caps { files: MAX_SCAN_FILES, entries: MAX_SCAN_ENTRIES, depth: MAX_DEPTH };
+
 /// The regular files below `root` (in its subfolders too when `recursive`, to [`MAX_DEPTH`])
-/// whose names match `patterns`, with their [`Sig`]. Hidden names (a leading `.`, as many programs
-/// write their partial files), names that aren't UTF-8 (a plug-in can't be told them) and links
-/// are left out. An error when `root` itself can't be read, or now leads elsewhere than it says
-/// (it was stored resolved: a folder swapped for a link is not looked in); past
-/// [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops.
+/// whose names match `patterns`, with their [`Sig`]. Hidden entries (by the rule Auto Import and
+/// tethered capture use: a leading `.`, as many programs write their partial files, or the
+/// operating system's hidden attribute), names that aren't UTF-8 (a plug-in can't be told them) and
+/// links are left out. An error when `root` itself can't be read, or now leads elsewhere than it
+/// says (it was stored resolved: a folder swapped for a link is not looked in); past
+/// [`MAX_SCAN_FILES`] files or [`MAX_SCAN_ENTRIES`] entries the listing stops. A subfolder or
+/// entry that can't be read is named in [`Listing::gaps`], not taken for empty.
 fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listing, String> {
     let real = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let said = root.to_str().map(lcc_plugins::background::plain);
     if said.is_none() || said != real.to_str().map(lcc_plugins::background::plain) {
         return Err(format!("{} now leads to {}; it isn't looked in", root.display(), real.display()));
     }
+    scan(&Disk, root, recursive, patterns, CAPS)
+}
+
+/// [`list_files`] over `src`, within `caps`.
+fn scan(src: &dyn Source, root: &Path, recursive: bool, patterns: &[String], caps: Caps) -> Result<Listing, String> {
     let mut out = Vec::new();
+    let mut gaps: Vec<PathBuf> = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut entries = 0usize;
     let mut first = true;
     while let Some((dir, depth)) = stack.pop() {
-        let rd = match std::fs::read_dir(&dir) {
+        let rd = match src.read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if first => return Err(format!("{}: {e}", dir.display())),
-            Err(_) => continue,
+            Err(_) => {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            }
         };
         first = false;
-        for e in rd.flatten() {
+        for item in rd {
+            // (an entry that failed to list has no name: what is in this folder is not all known)
+            let Ok(item) = item else {
+                note_gap(&mut gaps, root, &dir);
+                continue;
+            };
             entries += 1;
-            if entries > MAX_SCAN_ENTRIES || out.len() >= MAX_SCAN_FILES {
-                return Ok(Listing { files: out, truncated: true });
+            if entries > caps.entries || out.len() >= caps.files {
+                return Ok(Listing { files: out, truncated: true, gaps });
             }
-            let name = e.file_name();
             // a name a plug-in can't be told (it gets text) is left out
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with('.') {
+            let Some(name) = item.name.to_str() else { continue };
+            if item.hidden {
                 continue;
             }
             // the entry itself, links not followed
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if recursive && depth < MAX_DEPTH {
-                    stack.push((e.path(), depth + 1));
+            let kind = match item.kind {
+                Ok(k) => k,
+                Err(_) => {
+                    note_gap(&mut gaps, root, &item.path);
+                    continue;
                 }
+            };
+            match kind {
+                Kind::Link | Kind::Other => continue,
+                Kind::Folder => {
+                    if recursive && depth < caps.depth {
+                        stack.push((item.path, depth + 1));
+                    }
+                    continue;
+                }
+                Kind::File => {}
+            }
+            if !matches(patterns, name) {
                 continue;
             }
-            if !ft.is_file() || !matches(patterns, name) {
-                continue;
+            match (item.sig)() {
+                Ok(sig) => out.push((item.path, sig)),
+                Err(_) => note_gap(&mut gaps, root, &item.path),
             }
-            let Ok(m) = e.metadata() else { continue };
-            out.push((e.path(), Sig::new(m.len(), m.modified().ok())));
         }
     }
-    Ok(Listing { files: out, truncated: false })
+    Ok(Listing { files: out, truncated: false, gaps })
 }
 
 /// One folder's files already reported (or there when the watch began), and the shared
@@ -151,33 +261,64 @@ struct Settle {
     known: HashMap<PathBuf, Sig>,
     /// Files new or changed since: reported once they settle.
     settle: lcc_watch::Settle<PathBuf>,
+    /// Places no look has read yet (the first look's gaps): a file first seen at or below one of
+    /// them was there when the watch began, so it is taken as known, not reported.
+    unread: Vec<PathBuf>,
+    /// No look has listed the whole folder yet (every look so far stopped at the caps): a file
+    /// first seen by the first whole look may have been there all along, so it is taken as known.
+    partial: bool,
 }
 
 impl Settle {
-    /// What is there now is not news.
-    fn baseline(&mut self, listing: Vec<(PathBuf, Sig)>) {
+    /// What is there now is not news: the files listed, and what a place of `gaps` or the part of
+    /// the folder past a `truncated` look holds, whenever it is first seen.
+    fn baseline(&mut self, listing: Vec<(PathBuf, Sig)>, gaps: &[PathBuf], truncated: bool) {
         self.known = listing.into_iter().collect();
         self.settle = lcc_watch::Settle::default();
+        self.unread = gaps.to_vec();
+        self.partial = truncated;
     }
 
     /// A look that didn't list the whole folder: which files it shows shifts from look to look,
     /// so it says nothing about what is new or gone. What it shows is taken as known (never
-    /// reported), nothing is forgotten.
+    /// reported), nothing is forgotten, and what the whole look that follows shows for the first
+    /// time is taken as known too (it may have been there all along): nothing is reported while the
+    /// folder is too big to list.
     fn absorb(&mut self, listing: Vec<(PathBuf, Sig)>) {
         self.known.extend(listing);
         self.settle = lcc_watch::Settle::default();
+        self.partial = true;
     }
 
     /// The files of `listing` (a whole folder) that settled since the last look (not empty, size
     /// and time as the last look saw them): `(path, size)`. Files that went are forgotten, so one
-    /// written there again is news again.
-    fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>) -> Vec<(PathBuf, u64)> {
+    /// written there again is news again; but not those below a folder of `gaps` (a place the look
+    /// couldn't read, whose files only seem to have gone: they are not news when it can be read).
+    /// A file first seen below a place no look has read yet ([`Settle::unread`]), or by the first
+    /// whole look after truncated ones ([`Settle::partial`]), is taken as known, not reported.
+    fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>, gaps: &[PathBuf]) -> Vec<(PathBuf, u64)> {
+        for (p, sig) in &listing {
+            if !self.known.contains_key(p) && (self.partial || self.unread.iter().any(|g| p.starts_with(g))) {
+                self.known.insert(p.clone(), *sig);
+            }
+        }
+        // a place read now, or all of the folder listed, is read for good
+        self.partial = false;
+        self.unread.retain(|g| gaps.iter().any(|c| c.starts_with(g) || g.starts_with(c)));
         let present: HashSet<PathBuf> = listing.iter().map(|(p, _)| p.clone()).collect();
         let changed: Vec<(PathBuf, Sig)> = listing.into_iter().filter(|(p, sig)| self.known.get(p) != Some(sig)).collect();
         let out = self.settle.look(changed);
         self.known.extend(out.iter().cloned());
-        self.known.retain(|p, _| present.contains(p));
+        self.known.retain(|p, _| present.contains(p) || gaps.iter().any(|g| p.starts_with(g)));
         out.into_iter().map(|(p, sig)| (p, sig.size)).collect()
+    }
+
+    /// Files [`Settle::fresh`] gave that nobody took (too many waiting for the hook): not reported
+    /// after all, so seen afresh by the next looks and offered then.
+    fn give_back(&mut self, files: &[(PathBuf, u64)]) {
+        for (p, _) in files {
+            self.known.remove(p);
+        }
     }
 
     /// Something is waiting for a second look (an empty file waits for its contents, which a
@@ -209,6 +350,11 @@ struct LiveWatch {
     failing: bool,
     /// The last look stopped short of the whole folder (said once in the plug-in's log).
     truncated: bool,
+    /// The last look couldn't read all of the folder (said once in the plug-in's log).
+    gapped: bool,
+    /// More files settled than the hook can be given ([`MAX_HELD`]); the rest wait for a later
+    /// look (said once in the plug-in's log).
+    crowded: bool,
 }
 
 impl LiveWatch {
@@ -223,12 +369,23 @@ impl LiveWatch {
             held: Vec::new(),
             failing: false,
             truncated: false,
+            gapped: false,
+            crowded: false,
             plugin_name: plugin_name.to_string(),
             spec,
         };
         w.watch_os();
         w.look(plugin, now);
         w
+    }
+
+    /// Says in the plug-in's log that the settled files this watch still held (waiting for its
+    /// hook) are not handed over, as the watch `why` (changed: it looks afresh; stopped).
+    fn say_unhanded(&self, plugin: &str, why: &str) {
+        if !self.held.is_empty() {
+            let (id, n) = (&self.spec.id, self.held.len());
+            background_log(plugin, &format!("watch {id:?} {why}: {n} new files that were waiting for its hook are not handed over"));
+        }
     }
 
     /// Change notifications for its folder, when the OS gives them.
@@ -285,10 +442,12 @@ impl LiveWatch {
     }
 
     fn scanned(&mut self, plugin: &str, got: Result<Listing, String>, now: Instant) {
-        let first = !self.baselined;
-        self.baselined = true;
         match got {
             Ok(l) => {
+                // the first look that could read the folder is what is there when the watch begins
+                // (a folder not there yet at the start: its files are not news when it appears)
+                let first = !self.baselined;
+                self.baselined = true;
                 if self.failing {
                     self.failing = false;
                     background_log(plugin, &format!("watch {:?}: its folder can be read again", self.spec.id));
@@ -298,23 +457,46 @@ impl LiveWatch {
                     let id = &self.spec.id;
                     background_log(
                         plugin,
-                        &format!("watch {id:?}: its folder holds more than {MAX_SCAN_FILES} files; new files there may not be reported"),
+                        &format!(
+                            "watch {id:?}: its folder holds more than {MAX_SCAN_FILES} files or {MAX_SCAN_ENTRIES} entries, too many to follow; \
+                             new files there are not reported while it does, nor are those that arrive meanwhile once it holds fewer"
+                        ),
                     );
                 }
                 self.truncated = l.truncated;
+                if !l.gaps.is_empty() && !self.gapped {
+                    let id = &self.spec.id;
+                    background_log(plugin, &format!("watch {id:?}: part of its folder can't be read; files there are left alone until it can"));
+                }
+                self.gapped = !l.gaps.is_empty();
                 if first {
-                    self.settle.baseline(l.files);
+                    self.settle.baseline(l.files, &l.gaps, l.truncated);
                 } else if l.truncated {
                     self.settle.absorb(l.files);
                 } else {
-                    let fresh = self.settle.fresh(l.files);
+                    let mut fresh = self.settle.fresh(l.files, &l.gaps);
                     let room = MAX_HELD.saturating_sub(self.held.len());
-                    if fresh.len() > room {
-                        background_log(plugin, &format!("watch {:?}: {} new files left out (too many waiting)", self.spec.id, fresh.len() - room));
+                    // (the crowd is over once its hook took what waited, not at a look that settled nothing)
+                    if self.held.is_empty() {
+                        self.crowded = false;
                     }
-                    self.held.extend(fresh.into_iter().take(room));
+                    if fresh.len() > room {
+                        // not dropped: given back, they are seen again and offered when there is room
+                        let rest = fresh.split_off(room);
+                        self.settle.give_back(&rest);
+                        if !std::mem::replace(&mut self.crowded, true) {
+                            let id = &self.spec.id;
+                            background_log(
+                                plugin,
+                                &format!("watch {id:?}: more new files than its hook can be given at once; {} wait for a later look", rest.len()),
+                            );
+                        }
+                    }
+                    self.held.extend(fresh);
                 }
-                self.next_scan = now + if self.settle.pending() { SETTLE_GAP } else { self.poll() };
+                // (a crowd waits for its hook, not for a second look of every few seconds)
+                let soon = self.settle.pending() && !self.crowded;
+                self.next_scan = now + if soon { SETTLE_GAP } else { self.poll() };
             }
             Err(e) => {
                 self.fail(plugin, &e);
@@ -353,6 +535,9 @@ impl Service {
                 match self.watches.get_mut(&key) {
                     Some(l) if l.spec == *w => l.plugin_name.clone_from(&p.plugin_name),
                     _ => {
+                        if let Some(old) = self.watches.get(&key) {
+                            old.say_unhanded(&p.plugin, "was changed");
+                        }
                         self.watches.insert(key, LiveWatch::start(&p.plugin, &p.plugin_name, w.clone(), now));
                     }
                 }
@@ -369,6 +554,9 @@ impl Service {
                     }
                 }
             }
+        }
+        for ((plugin, _), w) in self.watches.iter().filter(|(k, _)| !want_w.contains(*k)) {
+            w.say_unhanded(plugin, "stopped");
         }
         self.watches.retain(|k, _| want_w.contains(k));
         self.timers.retain(|k, _| want_t.contains(k));
@@ -466,7 +654,10 @@ fn serve() {
             for d in due {
                 match &to {
                     Some(to) => dispatch(to.clone(), d),
-                    None => d.busy.store(false, Ordering::Release),
+                    None => {
+                        say_failed(&d, "the app has no session to run it in");
+                        d.busy.store(false, Ordering::Release);
+                    }
                 }
             }
         }
@@ -483,15 +674,35 @@ impl Drop for Busy {
     }
 }
 
+/// Calls the hook for `d` and says in the plug-in's log, with the app's, when it failed.
+pub(crate) fn deliver_logged(to: &BackgroundTo, d: &Due) {
+    if let Err(e) = to.deliver(&d.plugin, &d.plugin_name, &d.event) {
+        log::info!("plug-in {}: background hook: {e}", d.plugin);
+        say_failed(d, &e);
+    }
+}
+
+/// Says in plug-in `d.plugin`'s log that the call for `d` failed (or never ran), and, for a watch,
+/// which files it held: they are not offered again. (The manager logs a call that began and
+/// failed; one refused or never started, or a busy plug-in that stayed busy, leaves no other trace
+/// the plug-in's author or the user sees.)
+fn say_failed(d: &Due, why: &str) {
+    let line = match &d.event {
+        Event::Watch { id, files, .. } => {
+            format!("watch {id:?}: the call for {} new files failed ({why}); they are not offered again unless written again", files.len())
+        }
+        Event::Timer { id } => format!("timer {id:?}: its call failed ({why})"),
+    };
+    background_log(&d.plugin, &line);
+}
+
 /// Runs `d` on a worker of its own.
 pub(crate) fn dispatch(to: BackgroundTo, d: Due) {
     let busy = Busy(d.busy.clone());
     let plugin = d.plugin.clone();
     let work = move || {
         let _busy = busy;
-        if let Err(e) = to.deliver(&d.plugin, &d.plugin_name, &d.event) {
-            log::info!("plug-in {}: background hook: {e}", d.plugin);
-        }
+        deliver_logged(&to, &d);
     };
     if let Err(e) = std::thread::Builder::new().name("plugin-background-hook".into()).spawn(work) {
         // the closure (and its Busy) is dropped with the error
@@ -508,6 +719,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.canonicalize().unwrap()
+    }
+
+    /// Writes `bytes` to `path`, last modified `age` seconds ago (the watched-folder rule waits for
+    /// a file to be left alone for [`lcc_watch::QUIET`], measured against the real clock, while
+    /// the tests move the service's own clock by hand).
+    fn put(path: &Path, bytes: &[u8], age: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
     }
 
     fn planned(path: &Path, recursive: bool, patterns: &[&str], every: Option<u64>) -> Vec<Planned> {
@@ -539,18 +759,18 @@ mod tests {
     #[test]
     fn files_are_reported_once_they_settle() {
         let d = dir("settle");
-        std::fs::write(d.join("old.cr3"), b"old").unwrap();
+        put(&d.join("old.cr3"), b"old", 600);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&d, false, &["*.cr3", "*.NEF"], None), t0);
         assert_eq!(s.running(), vec![("test.bg".to_string(), "watch", "in".to_string())]);
-        std::fs::write(d.join("a.cr3"), b"raw").unwrap();
-        std::fs::write(d.join("b.nef"), b"raw").unwrap();
-        std::fs::write(d.join(".partial.cr3"), b"raw").unwrap();
-        std::fs::write(d.join("notes.txt"), b"txt").unwrap();
-        std::fs::write(d.join("empty.cr3"), b"").unwrap();
-        std::fs::write(d.join("sub").join("deep.cr3"), b"raw").unwrap();
+        put(&d.join("a.cr3"), b"raw", 60);
+        put(&d.join("b.nef"), b"raw", 60);
+        put(&d.join(".partial.cr3"), b"raw", 60);
+        put(&d.join("notes.txt"), b"txt", 60);
+        put(&d.join("empty.cr3"), b"", 60);
+        put(&d.join("sub").join("deep.cr3"), b"raw", 60);
         // the first look only sees them; the second (SETTLE_GAP later) reports them
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t1)).is_empty());
@@ -562,10 +782,10 @@ mod tests {
         due[0].busy.store(false, Ordering::Release);
         assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty());
         // a file still growing waits; one rewritten is news again
-        std::fs::write(d.join("c.cr3"), b"r").unwrap();
+        put(&d.join("c.cr3"), b"r", 60);
         let t2 = t1 + SETTLE_GAP * 2 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t2)).is_empty());
-        std::fs::write(d.join("c.cr3"), b"raw raw").unwrap();
+        put(&d.join("c.cr3"), b"raw raw", 50);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "it grew since the last look");
         assert_eq!(files(&s.due(t2 + SETTLE_GAP * 2)), ["c.cr3"]);
         let _ = std::fs::remove_dir_all(&d);
@@ -579,12 +799,12 @@ mod tests {
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&d, true, &[], None), t0);
-        std::fs::write(d.join("a").join("b").join("x.jpg"), b"jpeg").unwrap();
+        put(&d.join("a").join("b").join("x.jpg"), b"jpeg", 60);
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t1);
         let due = s.due(t1 + SETTLE_GAP);
         assert_eq!(files(&due), ["x.jpg"]);
-        std::fs::write(d.join("y.jpg"), b"jpeg").unwrap();
+        put(&d.join("y.jpg"), b"jpeg", 60);
         let t2 = t1 + SETTLE_GAP + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t2);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty(), "the last hook still runs");
@@ -617,7 +837,8 @@ mod tests {
 
     /// A look that stops short of the whole folder (past the most one look lists) reports nothing
     /// and forgets nothing: files there at the start, which a later look shows only because the
-    /// listing shifted, are never reported. A whole look afterwards reports only what is new.
+    /// listing shifted, are never reported. The whole look afterwards takes what it shows for the
+    /// first time as there already; only files written after it are news.
     #[test]
     fn truncated_looks_report_nothing_old() {
         let d = dir("truncated");
@@ -626,18 +847,29 @@ mod tests {
         let sig = |n: u64| Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH));
         let (a, b, c, new) = (d.join("a"), d.join("b"), d.join("c"), d.join("new"));
         // the first look: a, b and c are there (it saw only a and b)
-        w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true }), t0);
+        w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true, gaps: vec![] }), t0);
         for k in 1..4u32 {
             let files = vec![(b.clone(), sig(1)), (c.clone(), sig(1))];
-            w.scanned("test.bg", Ok(Listing { files, truncated: true }), t0 + SETTLE_GAP * k);
-            w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (c.clone(), sig(1))], truncated: true }), t0 + SETTLE_GAP * k);
+            w.scanned("test.bg", Ok(Listing { files, truncated: true, gaps: vec![] }), t0 + SETTLE_GAP * k);
+            w.scanned(
+                "test.bg",
+                Ok(Listing { files: vec![(a.clone(), sig(1)), (c.clone(), sig(1))], truncated: true, gaps: vec![] }),
+                t0 + SETTLE_GAP * k,
+            );
         }
         assert!(w.held.is_empty(), "{:?}", w.held);
-        // whole again: only the new file is reported
-        let whole = vec![(a, sig(1)), (b, sig(1)), (c, sig(1)), (new.clone(), sig(5))];
-        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false }), t0 + SETTLE_GAP * 10);
-        w.scanned("test.bg", Ok(Listing { files: whole, truncated: false }), t0 + SETTLE_GAP * 11);
-        assert_eq!(w.held, vec![(new, 5)]);
+        // whole again: what arrived while the looks stopped short can't be told from what was
+        // there, so nothing is reported; a file written after is
+        let whole = vec![(a.clone(), sig(1)), (b.clone(), sig(1)), (c.clone(), sig(1)), (new.clone(), sig(5))];
+        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 10);
+        w.scanned("test.bg", Ok(Listing { files: whole.clone(), truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 11);
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        let late = d.join("late");
+        let mut with_late = whole;
+        with_late.push((late.clone(), sig(6)));
+        w.scanned("test.bg", Ok(Listing { files: with_late.clone(), truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 12);
+        w.scanned("test.bg", Ok(Listing { files: with_late, truncated: false, gaps: vec![] }), t0 + SETTLE_GAP * 13);
+        assert_eq!(w.held, vec![(late, 6)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -649,7 +881,7 @@ mod tests {
         let inn = d.join("in");
         std::fs::create_dir_all(&inn).unwrap();
         let inn = inn.canonicalize().unwrap();
-        std::fs::write(inn.join("old.jpg"), b"old").unwrap();
+        put(&inn.join("old.jpg"), b"old", 600);
         let t0 = Instant::now();
         let mut s = Service::default();
         s.plan(&planned(&inn, false, &[], None), t0);
@@ -658,7 +890,7 @@ mod tests {
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         assert!(files(&s.due(t1)).is_empty());
         std::fs::rename(&away, &inn).unwrap();
-        std::fs::write(inn.join("shot.jpg"), b"new shot").unwrap();
+        put(&inn.join("shot.jpg"), b"new shot", 60);
         let t2 = t1 + POLL_UNWATCHED;
         assert!(files(&s.due(t2)).is_empty());
         assert_eq!(files(&s.due(t2 + SETTLE_GAP)), ["shot.jpg"]);
@@ -679,7 +911,7 @@ mod tests {
         s.plan(&planned(&inn, false, &[], None), t0);
         // (a file system that takes only UTF-8 names refuses it: nothing to leave out then)
         let _ = std::fs::write(inn.join(std::ffi::OsStr::from_bytes(b"bad\xff.jpg")), b"raw");
-        std::fs::write(inn.join("good.jpg"), b"raw").unwrap();
+        put(&inn.join("good.jpg"), b"raw", 60);
         let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t1);
         let due = s.due(t1 + SETTLE_GAP);
@@ -697,6 +929,450 @@ mod tests {
         let t2 = t1 + SETTLE_GAP + POLL_NOTIFIED.max(POLL_UNWATCHED);
         let _ = s.due(t2);
         assert!(files(&s.due(t2 + SETTLE_GAP)).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two looks that agree are not enough for a file written just now (a copy that stalled for a
+    /// moment, or a look made right after the first): it is reported once it has been left alone
+    /// for the window, and a file rewritten at the same size is news again.
+    #[test]
+    fn a_file_written_just_now_waits_and_a_same_size_rewrite_is_news() {
+        let d = dir("quiet");
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&d, false, &[], None), t0);
+        std::fs::write(d.join("new.jpg"), b"just written").unwrap();
+        let t1 = t0 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t1)).is_empty());
+        assert!(files(&s.due(t1 + SETTLE_GAP)).is_empty(), "the same size and time on two looks, but written moments ago");
+        let f = std::fs::File::options().write(true).open(d.join("new.jpg")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - lcc_watch::QUIET - Duration::from_secs(1)).unwrap();
+        drop(f);
+        assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty(), "its time changed: seen afresh");
+        let due = s.due(t1 + SETTLE_GAP * 3);
+        assert_eq!(files(&due), ["new.jpg"]);
+        for x in due {
+            x.busy.store(false, Ordering::Release);
+        }
+        // rewritten at the same size, a later time: news again
+        put(&d.join("new.jpg"), b"JUST WRITTEN", 30);
+        let t4 = t1 + SETTLE_GAP * 3 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        assert!(files(&s.due(t4)).is_empty());
+        assert_eq!(files(&s.due(t4 + SETTLE_GAP)), ["new.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder that can't be read when the watch starts (a share not mounted yet) has no baseline
+    /// yet: the files it holds when it can be read are not news, a file written after is.
+    #[test]
+    fn a_folder_unreadable_at_the_start_is_baselined_when_it_first_reads() {
+        let d = dir("late");
+        let inn = d.join("later");
+        let t0 = Instant::now();
+        let mut s = Service::default();
+        s.plan(&planned(&inn, false, &[], None), t0);
+        std::fs::create_dir_all(&inn).unwrap();
+        put(&inn.join("old.jpg"), b"already there", 600);
+        let t1 = t0 + POLL_UNWATCHED;
+        assert!(files(&s.due(t1)).is_empty());
+        assert!(files(&s.due(t1 + SETTLE_GAP)).is_empty(), "what was there is not news");
+        assert!(files(&s.due(t1 + SETTLE_GAP * 2)).is_empty());
+        put(&inn.join("shot.jpg"), b"new shot", 60);
+        let t2 = t1 + SETTLE_GAP * 2 + POLL_NOTIFIED.max(POLL_UNWATCHED);
+        let _ = s.due(t2);
+        assert_eq!(files(&s.due(t2 + SETTLE_GAP)), ["shot.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A subfolder a look couldn't read is not taken for empty: its files are not forgotten, so
+    /// they are not news when it can be read again; the rest of the folder is looked at as ever.
+    #[test]
+    fn files_of_an_unreadable_subfolder_are_not_news_when_it_returns() {
+        let d = dir("gap");
+        let t0 = Instant::now();
+        let mut w = LiveWatch::start("test.bg", "Bg", planned(&d, true, &[], None)[0].watches[0].clone(), t0);
+        let sig = |n: u64| Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH));
+        let (a, b, new) = (d.join("sub").join("a.jpg"), d.join("b.jpg"), d.join("new.jpg"));
+        let whole = |extra: Option<&PathBuf>| {
+            let mut files = vec![(a.clone(), sig(1)), (b.clone(), sig(1))];
+            files.extend(extra.map(|p| (p.clone(), sig(5))));
+            Listing { files, truncated: false, gaps: vec![] }
+        };
+        // (the watch began on an empty folder: these are new, and reported once they settle)
+        w.scanned("test.bg", Ok(whole(None)), t0 + SETTLE_GAP);
+        w.scanned("test.bg", Ok(whole(None)), t0 + SETTLE_GAP * 2);
+        assert_eq!(w.held.len(), 2);
+        w.held.clear();
+        // the subfolder refuses: only b is listed (and a new file shows up in the rest)
+        let gapped = |extra: Option<&PathBuf>| {
+            let mut l = whole(extra);
+            l.files.retain(|(p, _)| *p != a);
+            l.gaps = vec![d.join("sub")];
+            l
+        };
+        for k in 3..6u32 {
+            w.scanned("test.bg", Ok(gapped(Some(&new))), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(new.clone(), 5)], "the readable part is looked at as ever");
+        w.held.clear();
+        // it can be read again: a.jpg is not news
+        for k in 6..10u32 {
+            w.scanned("test.bg", Ok(whole(Some(&new))), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A subfolder that can't be read is named in the listing, not taken for empty.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subfolder_is_a_gap_in_the_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("chmod");
+        std::fs::create_dir_all(d.join("locked")).unwrap();
+        std::fs::write(d.join("locked").join("x.jpg"), b"x").unwrap();
+        std::fs::write(d.join("ok.jpg"), b"x").unwrap();
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(d.join("locked")).is_ok();
+        let l = list_files(&d, true, &[]).unwrap();
+        std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // (a process that can read it anyway, as root, has no gap to see)
+        if !readable {
+            assert_eq!(l.gaps, vec![d.join("locked")]);
+            assert_eq!(l.files.len(), 1);
+        }
+        assert!(list_files(&d, true, &[]).unwrap().gaps.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Many unreadable places are named as the whole folder, so the list stays small.
+    #[test]
+    fn gaps_are_bounded() {
+        let root = PathBuf::from("/w");
+        let mut gaps = Vec::new();
+        for i in 0..MAX_GAPS * 3 {
+            note_gap(&mut gaps, &root, &root.join(format!("d{i}")));
+        }
+        assert_eq!(gaps.len(), MAX_GAPS + 1);
+        assert_eq!(gaps.last(), Some(&root));
+        note_gap(&mut gaps, &root, &root.join("same"));
+        assert_eq!(gaps.len(), MAX_GAPS + 1, "the whole folder is named already");
+    }
+
+    /// A look at a folder that isn't there yet: a watch with nothing baselined, whose first look
+    /// is the one the test hands it.
+    fn unbaselined(tag: &str, recursive: bool) -> (LiveWatch, PathBuf, Instant) {
+        let d = dir(tag);
+        let missing = d.join("missing");
+        let t0 = Instant::now();
+        let w = LiveWatch::start("test.bg", "Bg", planned(&missing, recursive, &[], None)[0].watches[0].clone(), t0);
+        assert!(!w.baselined, "the folder isn't there");
+        (w, d, t0)
+    }
+
+    fn sig(n: u64) -> Sig {
+        Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH))
+    }
+
+    fn look(files: &[(&PathBuf, u64)], gaps: &[&PathBuf], truncated: bool) -> Result<Listing, String> {
+        Ok(Listing {
+            files: files.iter().map(|(p, n)| ((*p).clone(), sig(*n))).collect(),
+            truncated,
+            gaps: gaps.iter().map(|g| (*g).clone()).collect(),
+        })
+    }
+
+    /// The first successful look with a subfolder that refused: the files it holds when it can be
+    /// read were there when the watch began, so they are not news; a file written after is (also
+    /// one written elsewhere while the subfolder still refused). A place that still refuses
+    /// further down keeps its files quiet until it is read too.
+    #[test]
+    fn files_of_a_subfolder_unreadable_at_the_first_look_are_not_news() {
+        let (mut w, d, t0) = unbaselined("gapfirst", true);
+        let (sub, deep) = (d.join("sub"), d.join("sub").join("deep"));
+        let (b, a, a2, new, y, later) =
+            (d.join("b.jpg"), sub.join("a.jpg"), sub.join("a2.jpg"), d.join("new.jpg"), deep.join("y.jpg"), sub.join("later.jpg"));
+        // the first look: sub refuses
+        w.scanned("test.bg", look(&[(&b, 1)], &[&sub], false), t0);
+        // sub reads (deep still refuses): a and a2 were there; new is news
+        for k in 1..4u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&a2, 1), (&new, 5)], &[&deep], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(new.clone(), 5)], "only what arrived elsewhere is news");
+        w.held.clear();
+        // deep reads: y was there under the place nobody had read
+        for k in 4..8u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&a2, 1), (&new, 5), (&y, 1)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        // everything is read now: a file written below it is news
+        for k in 8..11u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&a2, 1), (&new, 5), (&y, 1), (&later, 7)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(later, 7)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A first look that stopped at the caps lists only part of the folder: the files a later
+    /// whole look shows beyond it were there all along, not news; nothing is reported while the
+    /// looks stop short; a file written once the folder can be listed whole is news.
+    #[test]
+    fn files_past_the_cap_at_the_first_look_are_not_news_when_a_whole_look_comes() {
+        let (mut w, d, t0) = unbaselined("capfirst", false);
+        let (a, b, c, e, f) = (d.join("a"), d.join("b"), d.join("c"), d.join("e"), d.join("f"));
+        w.scanned("test.bg", look(&[(&a, 1), (&b, 1)], &[], true), t0);
+        w.scanned("test.bg", look(&[(&a, 1), (&b, 1), (&f, 3)], &[], true), t0 + SETTLE_GAP);
+        assert!(w.held.is_empty() && w.truncated);
+        // whole at last: c and e were never listed, f arrived meanwhile: none is reported
+        for k in 2..6u32 {
+            w.scanned("test.bg", look(&[(&a, 1), (&b, 1), (&c, 1), (&e, 1), (&f, 3)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        // and from then on a new file is news
+        let g = d.join("g");
+        for k in 6..9u32 {
+            w.scanned("test.bg", look(&[(&a, 1), (&b, 1), (&c, 1), (&e, 1), (&f, 3), (&g, 9)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(g, 9)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The first look stopped at the caps and the very next one is whole: what only the whole look
+    /// shows was there at the start, so it is not news.
+    #[test]
+    fn a_whole_look_right_after_a_truncated_first_one_reports_nothing_old() {
+        let (mut w, d, t0) = unbaselined("capdirect", false);
+        let (a, b, c) = (d.join("a"), d.join("b"), d.join("c"));
+        w.scanned("test.bg", look(&[(&a, 1)], &[], true), t0);
+        for k in 1..4u32 {
+            w.scanned("test.bg", look(&[(&a, 1), (&b, 1), (&c, 1)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A truncated look *after* the first still ends with a whole look that takes what it first
+    /// shows as known.
+    #[test]
+    fn a_look_that_stops_short_later_hides_nothing_old_when_it_is_whole_again() {
+        let (mut w, d, t0) = unbaselined("capmid", false);
+        let (a, b, c) = (d.join("a"), d.join("b"), d.join("c"));
+        w.scanned("test.bg", look(&[(&a, 1), (&b, 1)], &[], false), t0);
+        w.scanned("test.bg", look(&[(&a, 1)], &[], true), t0 + SETTLE_GAP);
+        for k in 2..5u32 {
+            w.scanned("test.bg", look(&[(&a, 1), (&b, 1), (&c, 2)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "c arrived while the look stopped short; it is not reported: {:?}", w.held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// More files settle than the hook can be given: the excess are not forgotten, they are offered
+    /// by a later look once there is room.
+    #[test]
+    fn files_past_the_most_held_wait_for_a_later_look() {
+        let (mut w, d, t0) = unbaselined("held", false);
+        w.scanned("test.bg", look(&[], &[], false), t0);
+        w.held = (0..MAX_HELD - 1).map(|n| (PathBuf::from(format!("/queued/{n}")), 1)).collect();
+        let (x, y, z) = (d.join("x"), d.join("y"), d.join("z"));
+        let all = [(&x, 4), (&y, 4), (&z, 4)];
+        for k in 1..4u32 {
+            w.scanned("test.bg", look(&all, &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held.len(), MAX_HELD, "room for exactly one");
+        assert!(w.crowded);
+        // the hook took them: the two left over are offered, not lost
+        w.held.clear();
+        for k in 4..7u32 {
+            w.scanned("test.bg", look(&all, &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held.len(), 2, "{:?}", w.held);
+        assert!(!w.crowded);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A lister that fails on cue: each folder's entries, or no listing at all.
+    #[derive(Clone)]
+    enum Spec {
+        File(&'static str, u64),
+        Folder(&'static str),
+        Hidden(&'static str),
+        Link(&'static str),
+        /// An entry that fails to list at all.
+        Lost,
+        /// An entry whose type can't be had.
+        KindFails(&'static str),
+        /// A file whose size and time can't be had.
+        MetaFails(&'static str),
+    }
+
+    struct Fake(HashMap<PathBuf, Vec<Spec>>);
+
+    impl Source for Fake {
+        fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = std::io::Result<Item>>>> {
+            let specs = self.0.get(dir).ok_or_else(|| std::io::Error::other("refused"))?;
+            let items: Vec<std::io::Result<Item>> = specs
+                .iter()
+                .map(|sp| {
+                    let item = |name: &str, hidden: bool, kind: std::io::Result<Kind>, sig: std::io::Result<Sig>| {
+                        Ok(Item { path: dir.join(name), name: name.into(), hidden, kind, sig: Box::new(move || sig) })
+                    };
+                    let no_sig = || Err(std::io::Error::other("failed"));
+                    let no_kind = || Err(std::io::Error::other("failed"));
+                    match sp {
+                        Spec::File(n, size) => item(n, false, Ok(Kind::File), Ok(Sig::sized(*size))),
+                        Spec::Folder(n) => item(n, false, Ok(Kind::Folder), no_sig()),
+                        Spec::Hidden(n) => item(n, true, Ok(Kind::File), Ok(Sig::sized(1))),
+                        Spec::Link(n) => item(n, false, Ok(Kind::Link), Ok(Sig::sized(1))),
+                        Spec::Lost => Err(std::io::Error::other("lost")),
+                        Spec::KindFails(n) => item(n, false, no_kind(), Ok(Sig::sized(1))),
+                        Spec::MetaFails(n) => item(n, false, Ok(Kind::File), no_sig()),
+                    }
+                })
+                .collect();
+            Ok(Box::new(items.into_iter()))
+        }
+    }
+
+    fn names(l: &Listing, root: &Path) -> Vec<String> {
+        l.files.iter().map(|(p, _)| p.strip_prefix(root).unwrap().display().to_string()).collect()
+    }
+
+    /// Every way a single entry can fail to be examined is named as a gap (the entry's own path, or
+    /// its folder when it has no name to give), and a folder that refuses is one too; none is
+    /// taken for empty or passed over. The rest of the folder is listed as ever.
+    #[test]
+    fn each_entry_that_cannot_be_examined_is_a_gap() {
+        let root = PathBuf::from("/w");
+        let fake = Fake(HashMap::from([
+            (
+                root.clone(),
+                vec![
+                    Spec::File("a.jpg", 1),
+                    Spec::KindFails("k"),
+                    Spec::MetaFails("m.jpg"),
+                    Spec::Folder("refuses"),
+                    Spec::Folder("ok"),
+                    Spec::File("z.jpg", 2),
+                ],
+            ),
+            (root.join("ok"), vec![Spec::File("inner.jpg", 3), Spec::Lost]),
+        ]));
+        let l = scan(&fake, &root, true, &[], CAPS).unwrap();
+        // (the stack pops the folders last-pushed first: ok is read, then refuses; an entry that fails to list
+        // names its folder)
+        assert_eq!(l.gaps, vec![root.join("k"), root.join("m.jpg"), root.join("ok"), root.join("refuses")]);
+        let mut got = names(&l, &root);
+        got.sort();
+        assert_eq!(got, ["a.jpg", "ok/inner.jpg", "z.jpg"]);
+        assert!(!l.truncated);
+        // each site alone
+        for (spec, gap) in [(Spec::Lost, "/w"), (Spec::KindFails("k"), "/w/k"), (Spec::MetaFails("m.jpg"), "/w/m.jpg")] {
+            let fake = Fake(HashMap::from([(root.clone(), vec![Spec::File("a.jpg", 1), spec])]));
+            let l = scan(&fake, &root, false, &[], CAPS).unwrap();
+            assert_eq!(l.gaps, vec![PathBuf::from(gap)]);
+            assert_eq!(names(&l, &root), ["a.jpg"]);
+        }
+        // a root that refuses is an error, not a gap
+        assert!(scan(&Fake(HashMap::new()), &root, true, &[], CAPS).is_err());
+    }
+
+    /// Hidden entries, links and entries other than files and folders are left out; a pattern
+    /// leaves out names it doesn't take, without asking their size.
+    #[test]
+    fn hidden_entries_links_and_unmatched_names_are_left_out() {
+        let root = PathBuf::from("/w");
+        let fake = Fake(HashMap::from([(
+            root.clone(),
+            vec![
+                Spec::File("a.cr3", 1),
+                Spec::Hidden("b.cr3"),
+                Spec::Link("c.cr3"),
+                Spec::File("d.txt", 1),
+                Spec::MetaFails("e.txt"),
+                Spec::Folder("sub"),
+            ],
+        )]));
+        let l = scan(&fake, &root, false, &["*.cr3".to_string()], CAPS).unwrap();
+        assert_eq!(names(&l, &root), ["a.cr3"]);
+        assert!(l.gaps.is_empty(), "e.txt isn't taken by the patterns, so nothing is asked of it: {:?}", l.gaps);
+    }
+
+    /// The caps, each at, below and above: a look stops (truncated) when it meets the entry after
+    /// the last file it may keep, or the entry after the most it may read; the depth cap stops
+    /// the descent without calling the look truncated.
+    #[test]
+    fn caps_are_pinned_at_below_and_above() {
+        let root = PathBuf::from("/w");
+        let files = |n: usize| (0..n).map(|i| Spec::File(["f0", "f1", "f2", "f3", "f4", "f5"][i], 1)).collect::<Vec<_>>();
+        let at = |specs: Vec<Spec>, caps: Caps| scan(&Fake(HashMap::from([(root.clone(), specs)])), &root, false, &[], caps).unwrap();
+        let caps = Caps { files: 3, entries: 5, depth: 1 };
+        // files: 2 and 3 (the cap) fit; a fourth entry after 3 files is where it stops
+        assert!(!at(files(2), caps).truncated);
+        let l = at(files(3), caps);
+        assert!(!l.truncated && l.files.len() == 3, "exactly the cap is the whole folder");
+        let l = at(files(4), caps);
+        assert!(l.truncated && l.files.len() == 3);
+        // (any entry after the cap shows there is more, a hidden one included)
+        let mut hid = files(3);
+        hid.push(Spec::Hidden("h"));
+        assert!(at(hid, caps).truncated);
+        // entries: 5 hidden entries are the cap; a sixth stops it
+        let hidden = |n: usize| (0..n).map(|_| Spec::Hidden("h")).collect::<Vec<_>>();
+        assert!(!at(hidden(4), caps).truncated);
+        assert!(!at(hidden(5), caps).truncated);
+        assert!(at(hidden(6), caps).truncated);
+        // depth 1: the folder below the root is looked in, the one below it is not
+        let tree = HashMap::from([
+            (root.clone(), vec![Spec::Folder("one")]),
+            (root.join("one"), vec![Spec::File("a.jpg", 1), Spec::Folder("two")]),
+            (root.join("one").join("two"), vec![Spec::File("b.jpg", 1)]),
+        ]);
+        let l = scan(&Fake(tree), &root, true, &[], caps).unwrap();
+        assert_eq!(names(&l, &root), ["one/a.jpg"]);
+        assert!(!l.truncated && l.gaps.is_empty());
+    }
+
+    /// The listing leaves out what the rule every watched folder shares ([`crate::walk::is_hidden_entry`])
+    /// calls hidden: here the entries a real folder holds, each checked against that rule itself.
+    #[test]
+    fn hidden_is_decided_by_the_shared_rule() {
+        let d = dir("hidden");
+        std::fs::create_dir_all(d.join(".dotdir")).unwrap();
+        std::fs::create_dir_all(d.join("shown")).unwrap();
+        for f in [".dot.jpg", "shown.jpg", ".dotdir/in.jpg", "shown/in.jpg"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let mut expected: Vec<String> = Vec::new();
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let hidden = crate::walk::is_hidden_entry(&e);
+            assert_eq!(hidden, e.file_name().to_string_lossy().starts_with('.'), "(a dot name is hidden on every platform)");
+            if !hidden && e.file_type().unwrap().is_file() {
+                expected.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        expected.push("shown/in.jpg".into());
+        expected.sort();
+        let l = list_files(&d, true, &[]).unwrap();
+        let mut got = names(&l, &d);
+        got.sort();
+        assert_eq!(got, expected);
+        assert_eq!(got, ["shown.jpg", "shown/in.jpg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// macOS's hidden flag (Finder's "hidden", as `chflags hidden` sets it) hides a folder and what
+    /// is below it, as it does for Auto Import and tethered capture.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_hidden_by_the_system_flag_is_not_looked_in() {
+        let d = dir("flag");
+        std::fs::create_dir_all(d.join("flagged")).unwrap();
+        std::fs::write(d.join("flagged").join("in.jpg"), b"x").unwrap();
+        std::fs::write(d.join("shown.jpg"), b"x").unwrap();
+        let ok = std::process::Command::new("/usr/bin/chflags").arg("hidden").arg(d.join("flagged")).status().map(|s| s.success());
+        assert_eq!(ok.ok(), Some(true), "chflags hidden");
+        assert_eq!(names(&list_files(&d, true, &[]).unwrap(), &d), ["shown.jpg"]);
+        let _ = std::process::Command::new("/usr/bin/chflags").arg("nohidden").arg(d.join("flagged")).status();
         let _ = std::fs::remove_dir_all(&d);
     }
 

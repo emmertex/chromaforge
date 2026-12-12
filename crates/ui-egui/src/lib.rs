@@ -2979,9 +2979,9 @@ impl LccApp {
                 let scope = self.session.auto_import_scope();
                 let work = move || match scope {
                     Some(scope) => scope.list(),
-                    None => Ok(Vec::new()),
+                    None => Ok(Default::default()),
                 };
-                let done = move |app: &mut LccApp, _ctx: &egui::Context, listing: Result<Vec<(String, u64)>, String>| {
+                let done = move |app: &mut LccApp, _ctx: &egui::Context, listing: Result<lcc_engine::cmd::library::AutoImportListing, String>| {
                     // the watched folder changed while this one was listed: its result is for nothing on screen
                     if app.session.import_defaults.auto_active_folder() != Some(&folder) {
                         return;
@@ -3012,7 +3012,7 @@ impl LccApp {
                     if import::running(app) || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
-                    let p = serde_json::json!({"listing": listing, "start": false});
+                    let p = listing.params(false);
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };
                     import::auto_import_take(app, &r);
                 };

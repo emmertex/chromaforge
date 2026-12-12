@@ -135,7 +135,7 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
     configure(s, &mut ses, p, C)?;
     ses.active = true;
     if !resume && bool_or(p, "skipExisting", true) {
-        let listing = lcc_tether::list_folder(Path::new(&folder)).map_err(|e| bad(C, e))?;
+        let listing = list_session_folder(&folder).map_err(|e| bad(C, e))?;
         ses.skip_existing(&listing);
     }
     StudioSession::save(Some(&ses), &dir).map_err(|e| bad(C, e))?;
@@ -164,6 +164,13 @@ fn stop(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ses.to_json())
 }
 
+/// The session folder's shots, hidden by the rule Auto Import's top-level listing uses (the same
+/// function: [`crate::walk::is_hidden_listed`], a name starting with `.` or the operating system's
+/// hidden attribute, read for a regular file as well).
+pub(crate) fn list_session_folder(folder: &str) -> std::result::Result<lcc_tether::Listing, String> {
+    lcc_tether::list_folder_with(Path::new(folder), crate::walk::is_hidden_listed)
+}
+
 fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "tether.scan";
     let (dir, ses) = load(s, C)?;
@@ -173,14 +180,21 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     if connection_tick() {
         camera_error = Some("camera: disconnected (cancelled)".to_string());
     }
-    if lcc_tether::link::connected()
-        && let Err(e) = lcc_tether::link::poll(Path::new(&ses.folder))
-    {
-        camera_error = Some(format!("camera: {e}"));
+    if lcc_tether::link::connected() {
+        match lcc_tether::link::poll(Path::new(&ses.folder)) {
+            Ok(downloaded) => ses.vouch(&downloaded),
+            Err(e) => camera_error = Some(format!("camera: {e}")),
+        }
     }
-    let listing = match p.get("listing").and_then(Value::as_array) {
-        Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))).collect(),
-        None => match lcc_tether::list_folder(Path::new(&ses.folder)) {
+    // files a caller knows are complete (the camera link's own downloads of `tether.capture`)
+    if let Some(done) = p.get("complete").and_then(Value::as_array) {
+        let done: Vec<String> = done.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        ses.vouch(&done);
+    }
+    // the folder as a caller lists it (the one parser `library.autoImportScan` reads its `listing` with), or as listed here
+    let listing = match crate::walk::parse_listing(p.get("listing")) {
+        Some(l) => l,
+        None => match list_session_folder(&ses.folder) {
             Ok(l) => l,
             // the card or share went away: say so, keep the session
             Err(e) => return Ok(json!({"active": true, "imported": [], "error": e})),
@@ -190,15 +204,30 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     let fresh = ses.fresh(&listing);
     let mut imported: Vec<u64> = Vec::new();
     let mut error = None;
+    let mut report = json!({});
     if !fresh.is_empty() {
         let originals = s.library.as_ref().map(|l| l.originals_dir());
         let params = ses.import_params(&fresh, originals.as_deref());
-        match s.execute("library.import", &params) {
+        let outcome = match s.execute("library.import", &params) {
             Ok(r) => {
                 imported = ["imported", "restored"].iter().flat_map(|k| r[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
+                // the shots still being copied or kept out by a drive that stopped responding are offered again
+                Outcome::imported(&r, super::library::retryable_files(&r))
             }
-            Err(e) => error = Some(e.to_string()),
-        }
+            Err(e) => {
+                // an import that failed as a whole: the shots the library already has (it can fail
+                // after the photos went in, creating the collection) are in; the others are offered again
+                let known = super::library::known_paths(&s.catalog);
+                let have: Vec<String> = fresh.iter().filter(|f| known.contains_key(*f)).cloned().collect();
+                imported = have.iter().filter_map(|f| known.get(f).copied()).collect();
+                let retry: Vec<String> = fresh.iter().filter(|f| !known.contains_key(*f)).cloned().collect();
+                Outcome::failed_as_a_whole(&e.to_string(), retry)
+            }
+        };
+        let gave_up = ses.retry(&outcome.retry);
+        ses.done(&fresh.iter().filter(|f| !outcome.retry.contains(f)).cloned().collect::<Vec<_>>());
+        error = outcome.message(&ses, &gave_up);
+        report = outcome.fields(&gave_up);
         ses.imported(&imported);
         if ses.same_as_previous
             && let Some(prev) = previous
@@ -214,8 +243,94 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // the session file holds what was taken: saved every scan that saw something change
     StudioSession::save(Some(&ses), &dir).map_err(|e| bad(C, e))?;
-    let error = error.or(camera_error);
-    Ok(json!({"active": true, "imported": imported, "newest": ses.newest, "shots": ses.shots, "error": error}))
+    let error = [error, camera_error].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+    let mut reply = json!({"active": true, "imported": imported, "newest": ses.newest, "shots": ses.shots, "error": error});
+    if let (Some(o), Some(r)) = (reply.as_object_mut(), report.as_object()) {
+        o.extend(r.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Ok(reply)
+}
+
+/// What one `library.import` of a scan's new shots came to, as tethered capture says it: what the
+/// report held besides the photos that got in, and the shots to offer again.
+struct Outcome {
+    /// The report's [`super::library::WATCHED_REPORT_KEYS`] that it held (as `library.autoImportScan` passes them on).
+    report: Vec<(&'static str, Value)>,
+    /// Shots whose import didn't run or finish: offered again after a wait.
+    retry: Vec<String>,
+    /// Shots that failed for their own reasons: `(path, why)`; not tried again (they would fail again).
+    failed: Vec<(String, String)>,
+    /// The error of an import that failed as a whole.
+    whole: Option<String>,
+}
+
+impl Outcome {
+    fn imported(r: &Value, retry: Vec<String>) -> Outcome {
+        let report = super::library::WATCHED_REPORT_KEYS.iter().filter_map(|k| r.get(*k).map(|v| (*k, v.clone()))).collect();
+        let failed = r
+            .get("failed")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| Some((f.get(0)?.as_str()?.to_string(), f.get(1)?.as_str()?.to_string())))
+            .filter(|(p, _)| !retry.contains(p))
+            .collect();
+        Outcome { report, retry, failed, whole: None }
+    }
+
+    fn failed_as_a_whole(why: &str, retry: Vec<String>) -> Outcome {
+        Outcome { report: Vec::new(), retry, failed: Vec::new(), whole: Some(why.to_string()) }
+    }
+
+    /// What to tell the user, once: a failure of the whole import on its first try and when the last
+    /// is made (not at every retry in between), shots that failed on their own, shots given up on.
+    fn message(&self, ses: &StudioSession, gave_up: &[String]) -> Option<String> {
+        let name = |p: &str| Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().to_string());
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(why) = &self.whole {
+            let first = self.retry.iter().any(|p| ses.attempts(p) == 1);
+            if !gave_up.is_empty() {
+                parts.push(format!("{why} (given up on {} shots after {} tries: import them by hand)", gave_up.len(), lcc_watch::MAX_ATTEMPTS));
+            } else if self.retry.is_empty() {
+                // (it failed after the shots went in, creating the collection, say: nothing is left to try again)
+                parts.push(why.clone());
+            } else if first {
+                parts.push(format!("{why} (tried again by the next scans)"));
+            }
+        } else if !gave_up.is_empty() {
+            let names: Vec<String> = gave_up.iter().take(3).map(|p| name(p)).collect();
+            let more = gave_up.len().saturating_sub(names.len());
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            parts.push(format!(
+                "given up on {}{more} after {} tries (still being copied, or a drive that stopped responding): import them by hand",
+                names.join(", "),
+                lcc_watch::MAX_ATTEMPTS
+            ));
+        }
+        if !self.failed.is_empty() {
+            let shown: Vec<String> = self.failed.iter().take(3).map(|(p, why)| format!("{}: {why}", name(p))).collect();
+            let more = self.failed.len().saturating_sub(shown.len());
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            parts.push(format!("{} shot(s) could not be imported ({}{more})", self.failed.len(), shown.join("; ")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// The reply's parts: the report's, the shots waiting for another try and those given up on.
+    fn fields(&self, gave_up: &[String]) -> Value {
+        let mut o = serde_json::Map::new();
+        for (k, v) in &self.report {
+            o.insert((*k).to_string(), v.clone());
+        }
+        let waiting = self.retry.iter().filter(|p| !gave_up.contains(p)).count();
+        if waiting > 0 {
+            o.insert("retrying".into(), json!(waiting));
+        }
+        if !gave_up.is_empty() {
+            o.insert("gaveUp".into(), json!(gave_up));
+        }
+        Value::Object(o)
+    }
 }
 
 /// Give the new shots `ids` the develop settings (the copy groups) of shot `prev`.
@@ -298,7 +413,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     let files = lcc_tether::link::capture(&folder).map_err(|e| bad(C, e.to_string()))?;
     connection_tick();
     // downloaded files are complete: two scans import them now
-    s.execute("tether.scan", &json!({}))?;
+    s.execute("tether.scan", &json!({"complete": files}))?;
     let r = s.execute("tether.scan", &json!({}))?;
     Ok(json!({"files": files, "imported": r["imported"], "newest": r["newest"], "error": r["error"]}))
 }
@@ -425,7 +540,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import New Shots",
             [],
             None,
-            "{listing?: [[path, size]]}: imports the watched folder's new shots (a file whose size held still since the last scan); the newest becomes the selection → {active, imported: ids, newest, shots, error?}",
+            "{listing?: [[path, size, modified?: nanoseconds since 1970]], complete?: [path] (files the caller knows are finished)}: imports the watched folder's new shots (a file whose size and modification time held still since the last scan and that was left alone for 2 seconds; the camera link's own downloads need no wait); the newest becomes the selection → {active, imported: ids, newest, shots, error?: what the user is told (once): an import that failed as a whole (on its first try and when given up on), shots that failed on their own, shots given up on, the camera, warnings?, failed?, duplicates?, interrupted?, still_copying?, skippedByPlugin? (as library.import reports them), retrying?: n (shots offered again after a wait: the first retry is at once, then 4 s, 8 s, ... up to 5 minutes; the 8th failure of a shot gives up), gaveUp?: [path] (shots left alone: import them by hand)}",
             always,
             scan
         ),

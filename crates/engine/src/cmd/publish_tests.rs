@@ -13,6 +13,13 @@ fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-pub-{tag}-{n}"))
 }
 
+/// A shot written by studio capture software some time ago: the watched-folder rule waits for a
+/// file to be left alone for `lcc_watch::QUIET`, and these tests scan twice in a row.
+fn aged(path: &Path) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+}
+
 fn png(path: &Path, seed: u8) {
     let (w, h) = (40usize, 30usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
@@ -359,6 +366,30 @@ fn immich_album_names_follow_renames_and_sets() {
     assert!(s.execute("publish.createCollection", &p).is_err());
 }
 
+/// An import that fails as a whole (a preset deleted meanwhile) doesn't lose the shots of its batch: they are
+/// offered again, and arrive once the import can run.
+#[test]
+fn studio_capture_offers_shots_of_a_failed_import_again() {
+    let (root, mut s) = library("studio-retry");
+    let watch = root.join("camera");
+    std::fs::create_dir_all(&watch).unwrap();
+    let preset = s.presets.first().cloned().expect("a built-in preset");
+    s.execute("tether.start", &json!({"folder": watch.to_string_lossy(), "session": "Shoot", "preset": preset.id})).unwrap();
+    png(&watch.join("IMG_1.png"), 2);
+    aged(&watch.join("IMG_1.png"));
+    s.presets.retain(|p| p.id != preset.id);
+    s.execute("tether.scan", &json!({})).unwrap();
+    let r = s.execute("tether.scan", &json!({})).unwrap();
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("preset")), "the import failed: {r}");
+    assert_eq!(r["imported"], json!([]));
+    // the preset is back: the shot settles again and arrives
+    s.presets.push(preset);
+    s.execute("tether.scan", &json!({})).unwrap();
+    let r = s.execute("tether.scan", &json!({})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(s.catalog.len(), 1);
+}
+
 #[test]
 fn studio_capture_imports_new_shots() {
     let (root, mut s) = library("studio");
@@ -374,6 +405,7 @@ fn studio_capture_imports_new_shots() {
     assert_eq!((r["name"].as_str(), r["collection"].as_str(), r["active"].as_bool()), (Some("Shoot"), Some("Shoot"), Some(true)));
     // a shot arrives: imported on the scan after its size held still
     png(&watch.join("IMG_1.png"), 2);
+    aged(&watch.join("IMG_1.png"));
     let r = s.execute("tether.scan", &json!({})).unwrap();
     assert_eq!(r["imported"], json!([]));
     let r = s.execute("tether.scan", &json!({})).unwrap();
@@ -394,6 +426,7 @@ fn studio_capture_imports_new_shots() {
     assert!(s.catalog.albums().any(|a| a.name == "Shoot" && a.photos.contains(&id)));
     // the next shot continues the numbering
     png(&watch.join("IMG_2.png"), 3);
+    aged(&watch.join("IMG_2.png"));
     s.execute("tether.scan", &json!({})).unwrap();
     let r = s.execute("tether.scan", &json!({})).unwrap();
     let id2 = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
