@@ -2296,7 +2296,13 @@ impl LccApp {
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
     fn place_names_outcome(&mut self, ctx: &egui::Context) {
         use lcc_engine::cmd::geocode::DownloadOutcome;
-        match self.session.place_names.take_outcome() {
+        let outcome = self.session.place_names.take_outcome();
+        if outcome.is_some() {
+            // the folder just changed (a cancelled or failed run may have replaced some files too): the Map's info
+            // box must ask again rather than keep the name, or the lack of one, it worked out for this centre
+            self.map.forget_centre_name();
+        }
+        match outcome {
             Some(DownloadOutcome::Done(_)) => {
                 // a download that finished with something to say (a file missing, a list cut short) is not plain
                 // success, whichever button started it

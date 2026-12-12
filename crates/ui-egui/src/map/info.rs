@@ -32,6 +32,13 @@ impl MapUi {
         }
     }
 
+    /// Forget the place name worked out for the centre, so the next frame reads the names again. The name is cached
+    /// until the centre moves, and a lookup that found none is cached too: after a place-names download that would
+    /// keep the box empty until the user panned.
+    pub(crate) fn forget_centre_name(&mut self) {
+        self.centre_name = None;
+    }
+
     fn centre_place(&mut self) -> Option<String> {
         let c = self.centre();
         if let Some((at, text)) = &self.centre_name

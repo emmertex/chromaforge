@@ -477,6 +477,27 @@ fn info_and_key_boxes_follow_their_menu_toggles() {
     assert!(widget(&h, "map:info").is_none() && widget(&h, "map:key").is_some());
 }
 
+/// The info box keeps the place it worked out for the centre until the centre moves, a lookup that found no name
+/// included. A place-names download that finishes with the map standing still must make it ask again, or the box
+/// stays empty until the user pans (`forget_centre_name`, called when a download's outcome is reported).
+#[test]
+fn info_box_reads_names_again_once_a_download_has_ended() {
+    let mut h = map_on_fake_tiles();
+    let place = |h: &mut Headless| h.app.map.info_rows().into_iter().map(|r| r.text).find(|t| t.contains("Paris"));
+    h.app.map.centre_name = None;
+    assert!(place(&mut h).is_none(), "no names yet, so no place");
+
+    // the download finishes: the names are there now, but the centre has not moved
+    let cities = "1\tParis\tParis\t\t48.85\t2.35\tP\tPPLC\tFR\t\t11\n";
+    let names = lcc_geo::geocode::GeoNames::parse(cities, Some("FR.11\tIle-de-France\n"), Some("FR\tFRA\t250\tFR\tFrance\n"));
+    h.app.map.names = lcc_geo::geocode::GeoNamesCache::pinned(std::sync::Arc::new(names));
+    assert!(place(&mut h).is_none(), "the answer for this centre is kept until something says the names changed");
+
+    h.app.map.forget_centre_name();
+    let got = place(&mut h).expect("asked again, the box names the place without the map moving");
+    assert!(got.contains("France"), "{got}");
+}
+
 #[test]
 fn saved_locations_are_moved_resized_and_edited_on_the_map() {
     let mut h = map_on_fake_tiles();
