@@ -163,6 +163,8 @@ fn shift_h_and_the_command_cycle_the_tool_overlay() {
 #[test]
 fn view_menu_and_remove_panel_choose_the_tool_overlay() {
     let mut h = three_spots();
+    // (the picked spot's controls are what the panel shows; a spot just added is not picked)
+    exec(&mut h, "spot.select", json!({"index": 2}));
     exec(&mut h, "view.toolOverlay", json!({"mode": "never"}));
     let bar = crate::menubar::menu_bar(&h.app);
     let tools = &bar.iter().find(|(t, _)| t == "Tools").expect("Develop's Tools menu").1;
@@ -254,6 +256,8 @@ fn tool_overlay_is_saved_and_old_settings_open_in_auto() {
 fn esc_deselects_spot_without_leaving_remove_tool() {
     let mut h = three_spots();
     assert_eq!(h.app.session.active_spot, Some(2));
+    // (a spot the user picks arms its tool; one just added keeps the brush as it is)
+    exec(&mut h, "spot.select", json!({"index": 2}));
     assert_eq!(h.app.ui.right, RightPanel::Remove);
     assert_eq!(h.app.ui.tool, "heal", "the selected spot's tool is armed");
 
@@ -473,7 +477,7 @@ fn a_mask_pins_menu_stays_open_with_the_pointer_away() {
     assert!(menu_open(&h), "still open with the pointer off the photo");
 }
 
-/// With a Remove spot selected a stroke adds to its selection; after + New (nothing selected) a stroke is a new spot.
+/// With Add latched a stroke adds to the selected Remove spot; after + New a stroke is a new spot.
 #[test]
 fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
     let mut h = detail("panel.remove");
@@ -488,11 +492,15 @@ fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
         assert_eq!(r["ok"], true, "{r}");
         h.settle(Duration::from_secs(120));
     };
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeSelAdd"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     stroke(&mut h, 0.6);
     let s = spots(&h);
     assert_eq!(s.len(), 1, "added to the selected spot");
     assert_eq!(s[0].selection.as_ref().map(|s| s.parts.len()), Some(2), "the painted stroke and the new one");
-    exec(&mut h, "spot.select", json!({"index": null}));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeNew"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     stroke(&mut h, 0.3);
     assert_eq!(spots(&h).len(), 2);
     // Clone makes a clone of every stroke, whichever selection tool was picked for Remove

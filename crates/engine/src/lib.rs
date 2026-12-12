@@ -671,6 +671,9 @@ pub struct Session {
     pub segmenter: segment::Segmenter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// The spot last picked with `spot.select`; a spot just made is selected without being picked
+    /// ([`Session::picked_spot`]).
+    pub spot_picked: Option<usize>,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -880,6 +883,12 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The selected spot when the user picked it, to change it on purpose. A spot just painted stays
+    /// selected (Add grows it, Delete removes it), but the brush's settings are for the next stroke.
+    pub fn picked_spot(&self) -> Option<usize> {
+        self.active_spot.filter(|i| self.spot_picked == Some(*i))
+    }
+
     /// What the next Auto Import listing looks at (`None`: no active watched folder).
     pub fn auto_import_scope(&self) -> Option<cmd::library::AutoImportScope> {
         let folder = self.import_defaults.auto_active_folder()?.clone();
@@ -1054,6 +1063,7 @@ impl Session {
             module_request: None,
             segmenter: segment::Segmenter::default(),
             active_spot: None,
+            spot_picked: None,
             library: None,
             library_identity: Arc::new(()),
             plugin_library: String::new(),

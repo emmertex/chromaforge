@@ -136,6 +136,7 @@ pub mod render_dng_task;
 pub mod run_presets_ui;
 pub mod settings_screen;
 mod settings_search;
+mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
@@ -490,6 +491,8 @@ mod tests_read_originals;
 mod tests_recheck;
 #[cfg(test)]
 mod tests_remote_render;
+#[cfg(test)]
+mod tests_remove_clicks;
 #[cfg(test)]
 mod tests_remove_no_mask_buttons;
 #[cfg(test)]
@@ -1225,6 +1228,8 @@ pub struct LccApp {
     /// The zoomed view the loupe asked tiles for last (see [`region`]): the frame, the part its
     /// on-screen tiles cover and their look; for drawing while a pinch runs, and the inspector.
     pub region_view: Option<region::RegionView>,
+    /// The looks the zoomed loupe showed that differ only in their spots ([`sharp_hold`]).
+    pub(crate) sharp_hold: sharp_hold::SharpHold,
     /// The same for the Before side of a Before/After view.
     pub region_before_view: Option<region::RegionView>,
     /// The loupe's render sizes while a pinch or two-finger scroll runs.
@@ -1618,6 +1623,7 @@ impl LccApp {
             video_view: Default::default(),
             video_focus: Default::default(),
             region_view: None,
+            sharp_hold: Default::default(),
             region_before_view: None,
             size_hold: Default::default(),
             drag_scale: Default::default(),
