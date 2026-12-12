@@ -26,6 +26,7 @@ struct Form {
     immich_account: String,
     immich_send: String,
     delete_removed: bool,
+    stack_tops_only: bool,
     plugin_settings: String,
     servers: Vec<String>,
     accounts: Vec<(String, String)>,
@@ -314,6 +315,7 @@ impl Form {
                     self.immich_send = x.to_string();
                 }
                 self.delete_removed = st["deleteRemoved"].as_bool().unwrap_or(false);
+                self.stack_tops_only = svc["stackTopsOnly"].as_bool().unwrap_or(false);
                 if self.kind.starts_with("plugin:") {
                     self.plugin_settings = serde_json::to_string_pretty(st).unwrap_or_else(|_| "{}".into());
                 }
@@ -449,13 +451,21 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
             crate::access::label(&r, "Settings (JSON)");
         }
     }
+    let r = ui.checkbox(&mut form.stack_tops_only, crate::i18n::tr("Publish only the top photo of each stack"));
+    register(ui.ctx(), "publishSetUpStackTops", r.rect);
     ui.horizontal(|ui| {
         let r = ui.button(crate::i18n::tr(if form.editing.is_some() { "Save" } else { "Create" }));
         register(ui.ctx(), "publishSetUpCreate", r.rect);
         if r.clicked() {
             let res = form.settings().and_then(|settings| match &form.editing {
-                Some(id) => app.run("publish.updateService", json!({"service": id, "name": form.name.trim(), "settings": settings})),
-                None => app.run("publish.createService", json!({"kind": form.kind, "name": form.name.trim(), "settings": settings})),
+                Some(id) => app.run(
+                    "publish.updateService",
+                    json!({"service": id, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only}),
+                ),
+                None => app.run(
+                    "publish.createService",
+                    json!({"kind": form.kind, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only}),
+                ),
             });
             match res {
                 Ok(_) => {
