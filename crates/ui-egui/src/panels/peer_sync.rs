@@ -836,7 +836,7 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
     }
     let mut own: Vec<&lcc_catalog::Album> =
         app.session.catalog.albums().filter(|a| a.smart.is_none() && !a.quick && !a.folder && !listed.contains(&a.id.0)).collect();
-    own.sort_by_key(|a| a.name.to_lowercase());
+    own.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
     for a in own {
         out.push(Row {
             key: format!("album{}", a.id.0),
