@@ -1261,6 +1261,9 @@ pub struct LccApp {
     pub(crate) full_preview_loaded: Option<(lcc_catalog::PhotoId, u64)>,
     /// Photo Merge dialog previews and background merges.
     pub merge: merge::MergeState,
+    /// The publish running now, and when its sent photos were last recorded (`panels::publish::pump`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_live: Option<(lcc_engine::cmd::publish::Live, f64)>,
     /// The Enhance dialog's preview and photos.
     pub enhance: enhance_ui::EnhanceUi,
     /// An import in progress (the import review dialog's batches).
@@ -1641,6 +1644,8 @@ impl LccApp {
             window_refused: None,
             full_preview_loaded: None,
             merge: merge::MergeState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_live: None,
             enhance: enhance_ui::EnhanceUi::default(),
             import: None,
             import_report: None,
@@ -2915,6 +2920,8 @@ impl LccApp {
         self.lap(&mut lap, "logic.faces");
         #[cfg(not(target_arch = "wasm32"))]
         panels::connections::pump(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::publish::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         panels::peer_sync::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
