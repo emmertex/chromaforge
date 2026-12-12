@@ -384,6 +384,8 @@ mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
+mod tests_loupe_area;
+#[cfg(test)]
 mod tests_lrc_menus;
 #[cfg(test)]
 mod tests_marketplace;

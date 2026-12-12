@@ -221,12 +221,13 @@ fn high_quality_adjustments_use_one_native_window_per_pane_instead_of_tiles() {
     h.app.ui.zoom = Zoom::Percent(100.0);
     h.app.ui.before_after = BeforeAfter::SideBySide;
     assert!(h.settle(TIMEOUT));
-    work.borrow_mut().asked.clear();
+    let from = work.borrow().asked.len();
     h.app.session.begin_interaction("Exposure").unwrap();
     h.app.session.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
     assert!(h.settle(TIMEOUT));
     assert_eq!(h.app.renderer.tiles_pending(), 0);
-    assert!(work.borrow().asked.iter().all(|(s, _)| !matches!(s, Slot::Tile { .. })));
+    assert!(work.borrow().asked.iter().skip(from).all(|(s, _)| !matches!(s, Slot::Tile { .. })));
+    // (the Before side's window from before the drag is the same render, so it isn't asked for again)
     for pane in [PANE_AFTER, PANE_BEFORE] {
         let job = latest(&work, Slot::Window(pane));
         assert_eq!(job.request.quality, Quality::Full);

@@ -838,6 +838,9 @@ pub(crate) struct WindowCtx {
     pub(crate) texture_side: usize,
     pub(crate) crop_tool: bool,
     pub(crate) interacting: bool,
+    /// An interaction is open but the photo has held still for a moment (a slider held, not
+    /// moved): the view refines to full quality ([`crate::region::StillRefine`]).
+    pub(crate) still: bool,
     /// Hash of the photo's develop settings.
     pub(crate) look: u64,
     /// Hash of everything in the look but the spots: while it stands, a retouch keeps the sharp
@@ -929,7 +932,6 @@ pub(crate) fn wait_budget(frame: f32, drafting: bool) -> std::time::Duration {
     // (a frame time that is not a number waits for nothing)
     std::time::Duration::try_from_secs_f32(frame * share).unwrap_or_default()
 }
-const TILE_RING_PRIORITY: u32 = 70;
 
 /// What of a `full` frame drawn in `rect` (points) is inside `visible`, in frame pixels.
 fn visible_px(full: (usize, usize), rect: Rect, visible: Rect) -> (f32, f32, f32, f32) {
@@ -943,15 +945,18 @@ fn visible_px(full: (usize, usize), rect: Rect, visible: Rect) -> (f32, f32, f32
     )
 }
 
-/// Ask for the tiles of `v` that are on screen (and a ring around them), nearest the centre first;
-/// put a 1:1 preview's part in place of each until it is rendered. `None`: no tiles are wanted (or
+/// Ask for the part of `v` that is on screen, as tiles; put a 1:1 preview's part in place of each
+/// until it is rendered. Nothing off screen is asked for. `None`: no tiles are wanted (or
 /// possible) for this view. `wanted` collects the slots asked for; `prev` is the view of the
 /// last frame (kept while a pinch or scroll runs).
 ///
-/// While a slider drags, the tiles are not drafted one by one (each its own job with no stage
-/// cache: every tick redid every stage once per tile, 10-15x slower than one window): the window
-/// on screen is drafted as one job in the pane's [`Slot::Window`], whose stage cache the drag
-/// reuses, and is drawn over the tiles until the tiles of the final look arrive.
+/// With nothing on screen rendered for the look (an edit, a zoom, a jump), the part on screen is
+/// one window in the pane's [`Slot::Window`], cut into tiles when it arrives. After a pan only the
+/// tiles that came into view are rendered, as one or two rectangles. (A render per tile redid the
+/// context around each, several times the pixels of the view.)
+///
+/// While a slider drags, the window on screen is drafted in the same slot, whose stage cache the
+/// drag reuses, and is drawn over the tiles until the final look arrives.
 pub(crate) fn request_window(
     app: &mut LccApp,
     c: &WindowCtx,
@@ -970,52 +975,62 @@ pub(crate) fn request_window(
         if c.aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / c.aspect) } else { (frame_edge as f32 * c.aspect, frame_edge as f32) };
     let full = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
     let side = crate::region::tile_side(c.texture_side);
-    // (a ring of tiles around the view is prepared for a pan, but not drafted in a slider drag)
-    let tiles = crate::region::tiles_for(full, side, visible_px(full, v.target, v.visible), if c.interacting { 0 } else { 1 });
-    if !tiles.iter().any(|t| t.1) {
+    let tiles = crate::region::tiles_for(full, side, visible_px(full, v.target, v.visible), 0);
+    if tiles.is_empty() {
         return None;
     }
     // the look every tile of this view shares: the key of a job for a fixed window (photo, side,
     // frame size, settings, overlay, proof and quality all go into it)
-    let job_for = |app: &mut LccApp, win: lcc_engine::pipeline::PixelWindow| {
+    // whether the pictures asked for are drafts: a slider is moving
+    let drafting = c.interacting && !c.still && adjust_drafts(app);
+    let job_for = |app: &mut LccApp, frame: (usize, usize), win: lcc_engine::pipeline::PixelWindow| {
         let job = if v.before {
-            app.session.region_job_before(c.id, full.0, full.1, win, !c.crop_tool)
+            app.session.region_job_before(c.id, frame.0, frame.1, win, !c.crop_tool)
         } else {
-            app.session.region_job(c.id, full.0, full.1, win, !c.crop_tool)
+            app.session.region_job(c.id, frame.0, frame.1, win, !c.crop_tool)
         }?;
-        let job = if c.interacting && adjust_drafts(app) { job.draft() } else { job };
+        let job = if drafting { job.draft() } else { job };
         let job = if v.before { job } else { job.with_hidden_grading(app.ui.grading_hidden_for(c.id)) };
         let (overlay, proof) = if v.before { (lcc_pipeline::Overlay::None, None) } else { (c.overlay, c.proof) };
         Some(job.with_overlay(overlay).with_proof(proof))
     };
     let probe = lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: 1, h: 1 };
-    let Some(look) = job_for(app, probe).map(|j| j.key) else {
+    let Some(look) = job_for(app, full, probe).map(|j| j.key) else {
         app.window_refused = Some((c.id, c.look, frame_edge));
         return None;
     };
     if c.interacting {
-        let window = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), crate::region::max_span(c.texture_side))?;
-        let Some(job) = job_for(app, window) else {
+        let span = crate::region::max_span(c.texture_side);
+        let window = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), span)?;
+        // A big window drafts in a smaller frame, so the picture follows the slider; the same
+        // look with less detail until it rests. (A mask being moved stays sharp: `SHARP_DRAG`.)
+        let sharp = app.session.interaction.as_ref().is_some_and(|i| i.label == crate::region::SHARP_DRAG);
+        let small = (drafting && !sharp)
+            .then(|| crate::region::draft_frame(full, window.w.saturating_mul(window.h)))
+            .filter(|&frame| frame != full)
+            .and_then(|frame| Some((frame, crate::region::window_for(frame.0, frame.1, visible_px(frame, v.target, v.visible), span)?)));
+        let (frame, rendered) = small.unwrap_or((full, window));
+        let Some(job) = job_for(app, frame, rendered) else {
             app.window_refused = Some((c.id, c.look, frame_edge));
             return None;
         };
         // (an HDR window drawn in its place, or on its way, needs no 8-bit draft as well)
         if matches!(hdr_window(app, c, v, full), HdrPane::Sdr) {
             let full_quality = job.request.quality == lcc_pipeline::Quality::Full;
-            let geom = crate::render::WindowGeom { photo: c.id, full, window, look: c.look, full_quality };
+            // a slider held still: its full-quality window is also kept as tiles, so letting go
+            // renders nothing again
+            let tiles = (c.still && full_quality && frame == full && !app.ui.settings.high_quality_adjustment_previews).then_some((look, side));
+            let geom = crate::render::WindowGeom { photo: c.id, full: frame, window: rendered, look: c.look, key: look, full_quality, tiles };
             app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY);
         }
         wanted.push(Slot::Window(v.pane));
         return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
     }
-    // a spot added, moved or deleted: what is on screen stays until the new render of it lands
-    let retouched = match c.spot_base.filter(|_| v.pane == crate::render::PANE_AFTER) {
-        Some(base) => {
-            app.sharp_hold.note(c.id, full, base, crate::sharp_hold::Look { settings: c.look, tiles: look });
-            app.sharp_hold.earlier().next().is_some()
-        }
-        None => false,
-    };
+    // a spot added, moved or deleted: what is on screen stays sharp under the new render of it
+    // (`draw_held`); the rest follows the new look, whose window then feeds the tiles
+    if let Some(base) = c.spot_base.filter(|_| v.pane == crate::render::PANE_AFTER) {
+        app.sharp_hold.note(c.id, full, base, crate::sharp_hold::Look { settings: c.look, tiles: look });
+    }
     // the original is decoded once: until it is held, one tile at a time asks for it (each worker
     // would decode its own copy), the After side first
     let original_held = app.session.media.has_source(c.id, lcc_engine::SourceLevel::for_size(full.0.max(full.1)));
@@ -1027,78 +1042,99 @@ pub(crate) fn request_window(
         1
     };
     // the part of the frame on screen: the tiles that cover it
-    let mut cover: Option<(usize, usize, usize, usize)> = None;
-    for rect in tiles.iter().filter(|t| t.1).filter_map(|t| crate::region::tile_rect(full, side, t.0)) {
-        let (x1, y1) = (rect.x + rect.w, rect.y + rect.h);
-        cover = Some(cover.map_or((rect.x, rect.y, x1, y1), |(a, b, cc, d)| (a.min(rect.x), b.min(rect.y), cc.max(x1), d.max(y1))));
-    }
-    let (x0, y0, x1, y1) = cover?;
-    let window = lcc_engine::pipeline::PixelWindow { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    let ids: Vec<crate::region::TileId> = tiles.iter().map(|t| t.0).collect();
+    let window = crate::region::bounds(full, side, &ids)?;
     // an HDR edit shown in HDR: its HDR window (or the whole frame's HDR until it comes) is what
     // shows, so no 8-bit tiles are rendered beside it (they would only hold it up)
     let sdr = matches!(hdr_window(app, c, v, full), HdrPane::Sdr);
     if !sdr {
         budget = 0;
     }
-    // After an edit here (a slider let go, a preset, a spot): the part on screen once more as one
-    // window at full quality, in the pane's own slot, whose stage cache the drag kept warm, in place
-    // of a render for each tile on screen, each from the original with no stage cache (a release
-    // took 0.2-4.9 s). A high quality drag's last update is that window already. The ring of tiles
-    // around it is still prepared for a pan, and a pan past the window tiles as before.
-    let vis = visible_px(full, v.target, v.visible);
-    let mut window_stands_in = false;
-    let held = app.renderer.window_texture(v.pane).map(|(_, g)| g).filter(|g| g.photo == c.id && g.full == full);
-    // (a retouch asks for the window with none on screen yet, unless its tiles are all there already)
-    let retouch_wants = retouched
-        && tiles
-            .iter()
-            .filter(|t| t.1)
-            .any(|t| !app.renderer.tiles.has_render(&crate::region::TileKey { photo: c.id, pane: v.pane, full, tile: t.0, look }));
-    if sdr && (held.is_some() || retouch_wants) {
-        if held.is_some_and(|g| g.look == c.look && g.full_quality && covers(full, vis, g.window)) {
-            window_stands_in = true;
-        } else if held.is_none_or(|g| g.look != c.look || !g.full_quality)
-            && let Some(window) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
-            && let Some(job) = job_for(app, window)
-        {
-            let geom = crate::render::WindowGeom { photo: c.id, full, window, look: c.look, full_quality: true };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
-            // (the tiles on screen wait for it; if it fails, they render)
-            window_stands_in = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_none();
-        }
-        wanted.push(Slot::Window(v.pane));
-    }
+    let key_of = |tile| crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look };
     let placeholder = c
         .full_preview
         .as_ref()
         .filter(|p| budget > 0 && !v.before && c.overlay == lcc_pipeline::Overlay::None && c.proof.is_none() && (p.width, p.height) == full);
-    for &(tile, on_screen) in &tiles {
-        let Some(rect) = crate::region::tile_rect(full, side, tile) else { continue };
-        let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look };
-        if on_screen
-            && let Some(p) = placeholder
-            && !c.interacting
-            && let Some(part) = crate::region::crop_tile(p, lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: p.width, h: p.height }, rect)
+    if let Some(p) = placeholder {
+        for &tile in &ids {
+            let key = key_of(tile);
+            if !app.renderer.tiles.contains(&key)
+                && let Some(rect) = crate::region::tile_rect(full, side, tile)
+                && let Some(part) = crate::region::crop_tile(p, lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: p.width, h: p.height }, rect)
+            {
+                app.renderer.tile_placeholder(ctx, key, &part);
+            }
+        }
+    }
+    // What is not there yet: no tile, and not in the pane's window render of this look (a high
+    // quality drag's last update is one), whether it has arrived or is on its way
+    let held = |g: crate::render::WindowGeom| {
+        (g.photo == c.id && g.full == full && g.key == look && g.full_quality).then(|| crate::region::accurate_part(full, g.window)).flatten()
+    };
+    let arrived = app.renderer.window_texture(v.pane).and_then(|(_, g)| held(g));
+    let coming = app.renderer.pending_window(v.pane).and_then(held);
+    let missing: Vec<crate::region::TileId> = ids
+        .iter()
+        .copied()
+        .filter(|&tile| !app.renderer.tiles.has_render(&key_of(tile)))
+        .filter(|&tile| crate::region::tile_rect(full, side, tile).is_some_and(|r| !arrived.is_some_and(|a| crate::region::holds(a, r))))
+        .collect();
+    if missing.is_empty() {
+        return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
+    }
+    // Nothing on screen is there with this look: the part on screen as one window at full quality,
+    // in the pane's own slot, whose stage cache a drag has kept warm
+    let window_failed = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_some();
+    if missing.len() == ids.len() && sdr && !window_failed {
+        let vis = visible_px(full, v.target, v.visible);
+        if budget > 0
+            && let Some(win) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
+            && crate::region::accurate_part(full, win)
+                .is_some_and(|a| missing.iter().any(|&t| crate::region::tile_rect(full, side, t).is_some_and(|r| crate::region::holds(a, r))))
         {
-            app.renderer.tile_placeholder(ctx, key, &part);
+            let Some(job) = job_for(app, full, win) else {
+                app.window_refused = Some((c.id, c.look, frame_edge));
+                return None;
+            };
+            let geom =
+                crate::render::WindowGeom { photo: c.id, full, window: win, look: c.look, key: look, full_quality: true, tiles: Some((look, side)) };
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
+            wanted.push(Slot::Window(v.pane));
+            return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
         }
-        if app.renderer.tiles.has_render(&key) {
+    }
+    if coming.is_some() {
+        wanted.push(Slot::Window(v.pane));
+    }
+    // A pan: only the tiles that came into view, those the window or an earlier render on its way
+    // doesn't bring
+    let mut new = Vec::new();
+    for tile in missing {
+        if crate::region::tile_rect(full, side, tile).is_some_and(|r| coming.is_some_and(|a| crate::region::holds(a, r))) {
             continue;
         }
-        let slot = Slot::Tile { pane: v.pane, col: tile.col, row: tile.row };
-        if budget == 0 || (on_screen && window_stands_in) {
-            continue;
+        match app.renderer.tile_slot(&key_of(tile)) {
+            Some(slot) => wanted.push(slot),
+            None => new.push(tile),
         }
-        let window = crate::region::tile_render_window(full, rect);
-        // refused: what the tile reads (a spot's source, an Auto Mask stroke) is too far for one
+    }
+    for batch in crate::region::batches(&new) {
+        if budget == 0 {
+            break;
+        }
+        let Some(area) = crate::region::bounds(full, side, &batch) else { continue };
+        let render = crate::region::tile_render_window(full, area);
+        // refused: what these tiles read (a spot's source, an Auto Mask stroke) is too far for one
         // render, so the whole frame is rendered at the drawn size instead (see `region::plan`)
-        let Some(job) = job_for(app, window) else {
+        let Some(job) = job_for(app, full, render) else {
             app.window_refused = Some((c.id, c.look, frame_edge));
             return None;
         };
-        budget -= 1;
-        wanted.push(slot);
-        app.renderer.request_tile(key, job, window, rect, if on_screen { TILE_PRIORITY } else { TILE_RING_PRIORITY });
+        let cut = batch.iter().filter_map(|&t| Some((key_of(t), crate::region::tile_rect(full, side, t)?))).collect();
+        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY) {
+            budget -= 1;
+            wanted.push(slot);
+        }
     }
     Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side })
 }
@@ -1161,7 +1197,8 @@ fn draw_held(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView,
 
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
 /// or (in a drag) the newest of its place, or its part of the 1:1 preview. The pane's drag window
-/// goes under them while it shows the current settings, and alone while a slider drags. An HDR
+/// goes under them while it shows the current settings, and alone while a slider drags; a drag's
+/// smaller draft is magnified to its place, and stays until the sharp pixels are there. An HDR
 /// edit on an HDR display draws its HDR window ([`hdr_window`]) instead, and nothing while that
 /// is on its way: the whole frame's HDR render under it shows, softer but just as bright.
 pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView, view: &crate::region::RegionView) {
@@ -1185,10 +1222,10 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
     let mut drag_drawn = false;
     if let Some((tex, g)) = app.renderer.window_texture(v.pane)
         && g.photo == c.id
-        && g.full == full
+        && (g.full == full || !g.full_quality)
         && (c.interacting || g.look == c.look)
     {
-        p.image(tex.id(), place(g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(tex.id(), place_in(v.img, g.full, g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         drag_drawn = true;
     }
     if drag_drawn && c.interacting {
@@ -1776,6 +1813,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         texture_side,
         crop_tool,
         interacting,
+        still: interacting && !changing,
         look,
         holding: navigating || app.size_hold.holding(now),
         overlay,
