@@ -2489,17 +2489,18 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
                 disarm(app);
             }
         });
-        let mut auto = app.ui.brush_auto_mask;
-        if ui
-            .checkbox(&mut auto, crate::i18n::tr("Auto Mask"))
-            .on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush"))
-            .changed()
-        {
-            app.ui.brush_auto_mask = auto;
+        // painting and erasing each keep their own
+        let mut auto = app.ui.brush_set(erasing).auto_mask;
+        let check =
+            ui.checkbox(&mut auto, crate::i18n::tr("Auto Mask")).on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush"));
+        register(ui.ctx(), "check:brushAutoMask", check.rect);
+        if check.changed() {
+            let s = app.ui.brush_set(erasing);
+            app.ui.set_brush_set(erasing, BrushPreset { auto_mask: auto, ..s });
         }
     });
     // under Auto Mask, lined up with the brush's other sliders
-    if app.ui.brush_auto_mask {
+    if app.ui.brush_set(erasing).auto_mask {
         auto_range_slider(app, ui);
     }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 0, bottom: 0 }).show(ui, |ui| {
@@ -2960,7 +2961,7 @@ mod tests {
     /// written through one row is read back by that row and by no other, and changes no other field.
     #[test]
     fn each_brush_slider_reads_and_writes_its_own_field() {
-        let base = BrushPreset { size: 11.0, feather: 22.0, flow: 33.0, density: 44.0 };
+        let base = BrushPreset { size: 11.0, feather: 22.0, flow: 33.0, density: 44.0, auto_mask: false };
         let expected = [("ui.brushSize", 11.0), ("ui.brushFeather", 22.0), ("ui.brushFlow", 33.0), ("ui.brushDensity", 44.0)];
         assert_eq!(BRUSH_SLIDERS.len(), expected.len());
         for row in &BRUSH_SLIDERS {

@@ -337,6 +337,7 @@ fn immich_albums_are_collections_every_device_shares_but_members_come_from_the_s
     assert!(b.r.collection("immich:u1").is_some_and(|c| c.kind == CollectionKind::Set));
     let now = b.tick();
     assert_eq!(b.r.set_take("immich:u1:al1", Take::FullSync, now), Err(Refused::NotAllowed));
+    assert_eq!(b.r.set_take("immich:u1:al1", Take::Thumbnails, now), Err(Refused::NotAllowed), "Immich has no thumbnails to give");
     b.r.set_take("immich:u1:al1", Take::Previews, now).unwrap();
     let now = a.tick();
     a.r.set_member("immich:u1:al1", "p", true, now);
@@ -462,4 +463,38 @@ fn a_desktop_and_a_phone_a_patch_apart_pair_and_sync_both_ways() {
     assert_eq!(send(&mut mac, &mut phone) + send(&mut phone, &mut mac), 0, "settled");
     let old = wire(hello(&phone, "26.46.1", None));
     assert_eq!(proto::check(&from_mac, &old), Err(proto::Refusal::Version("26.46.1".into())));
+}
+
+/// A replica file written before the thumbnail level (depths `none`/`preview`/`full`, takes up to
+/// `fullSync`) loads as it was; one holding a thumbnail and a thumbnails take saves and loads back.
+#[test]
+fn replica_files_from_before_thumbnails_still_load() {
+    let old = json!({
+        "device": "b",
+        "collections": {"c": {"c": {
+            "id": "c", "owner": "a", "kind": "album",
+            "meta": {"v": {"name": "Trip"}, "s": {"t": 1, "c": 0, "d": 0}},
+            "grant": {"v": "preview", "s": {"t": 1, "c": 0, "d": 0}},
+            "takes": {"b": {"v": "previews", "s": {"t": 2, "c": 0, "d": 0}}}
+        }, "seq": 1}},
+        "photos": {"p": {"fields": {}, "seq": 2, "have": "preview"}, "q": {"fields": {}, "seq": 3, "have": "full"}}
+    });
+    let r: Replica = serde_json::from_value(old).unwrap();
+    assert_eq!(r.photos["p"].have, Depth::Preview);
+    assert_eq!(r.photos["q"].have, Depth::Full);
+    assert_eq!(r.collection("c").unwrap().take_of("b"), Take::Previews);
+    let mut r = r;
+    r.photos.get_mut("p").unwrap().have = Depth::Thumb;
+    let now = 10;
+    r.collections
+        .get_mut("c")
+        .unwrap()
+        .c
+        .takes
+        .insert("b".into(), crate::clock::Lww::new(Take::Thumbnails, crate::clock::Stamp { t: now, c: 0, d: 0 }));
+    let text = serde_json::to_string(&r).unwrap();
+    assert!(text.contains(r#""have":"thumb""#) && text.contains(r#""v":"thumbnails""#), "{text}");
+    let back: Replica = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.photos["p"].have, Depth::Thumb);
+    assert_eq!(back.collection("c").unwrap().take_of("b"), Take::Thumbnails);
 }

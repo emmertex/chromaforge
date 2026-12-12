@@ -185,3 +185,26 @@ fn backups_of_one_second_are_ordered_by_their_number() {
     assert_eq!(stamp_order("2026-11-29 121649-x"), None);
     assert_eq!(stamp_order("2000 Wedding"), None);
 }
+
+/// Months after an upgrade, the restore hint names the newest backup by the time in its name, not the pre-upgrade
+/// copy (whose `before-v…` name sorts after every date): following it must not lose months of edits. A copy newer
+/// than every scheduled backup is still the one named (issue #1588, entry 5).
+#[test]
+fn the_restore_hint_names_the_newest_backup_by_date_not_the_pre_upgrade_copy() {
+    let s = Scratch::new("hint-by-date");
+    let dir = s.path().join("lib");
+    let (_j, _c) = library(&dir);
+    let root = dir.join(BACKUPS_DIR);
+    let backup = |name: &str| {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(DB_FILE), b"store").unwrap();
+        d
+    };
+    let _copy = backup(&format!("{}11 2026-01-05 100000", library::BEFORE_UPGRADE_PREFIX));
+    let last_night = backup("2026-06-01 020000");
+    backup("2026-05-31 020000");
+    assert_eq!(library::latest_backup(&dir), Some(last_night));
+    let newer_copy = backup(&format!("{}12 2026-06-02 090000", library::BEFORE_UPGRADE_PREFIX));
+    assert_eq!(library::latest_backup(&dir), Some(newer_copy));
+}
