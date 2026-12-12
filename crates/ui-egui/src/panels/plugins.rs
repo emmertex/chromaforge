@@ -1245,12 +1245,19 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 let body = ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_min_size(egui::vec2(LIST_W, body_h));
-                        egui::ScrollArea::vertical()
-                            .id_salt("plugin-list")
-                            .auto_shrink([false, false])
-                            .max_height(body_h - 28.0)
-                            .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
-                        ui.weak(tr("Drop a .wasm file here to install it"));
+                        ui.set_max_height(body_h);
+                        // the hint sits at the bottom with whatever height it wraps to; the list takes the rest. A fixed
+                        // allowance for it let a wrapped hint push the column past `body_h`, and the window grew each frame.
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.weak(tr("Drop a .wasm file here to install it"));
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("plugin-list")
+                                    .auto_shrink([false, false])
+                                    .max_height(ui.available_height())
+                                    .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
+                            });
+                        });
                     });
                     // a line as tall as the list (a separator here would take the screen's height)
                     let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, body_h), egui::Sense::hover());
