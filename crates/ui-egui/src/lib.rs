@@ -4376,10 +4376,9 @@ impl Caches {
             let mut cameras = distinct(lib().map(|p| p.meta.camera.as_str()).filter(named).collect());
             let mut lenses = distinct(lib().map(|p| p.meta.lens.as_str()).filter(named).collect());
             let mut keywords = distinct(lib().flat_map(|p| p.meta.keywords.iter().map(String::as_str)).collect());
-            for v in [&mut cameras, &mut lenses] {
-                v.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
+            for v in [&mut cameras, &mut lenses, &mut keywords] {
+                v.sort_by_cached_key(|s| lcc_catalog::names::name_key(s));
             }
-            keywords.sort();
             std::sync::Arc::new(FilterValues { cameras, lenses, keywords })
         });
         self.filter_values = Some((cat.revision, v.clone()));

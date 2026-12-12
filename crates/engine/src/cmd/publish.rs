@@ -47,6 +47,27 @@ pub fn is_published_collection(s: &Session, album: AlbumId) -> bool {
     s.publish_albums.contains_key(&album)
 }
 
+/// The published collection on screen, for the Publish buttons (the left panel's bottom bar, the grid's title row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnScreen {
+    pub album: AlbumId,
+    pub service: String,
+    /// The service's name, as the Publish Services panel shows it.
+    pub service_name: String,
+    /// Photos to send or take off the service.
+    pub pending: usize,
+}
+
+/// The published collection on screen, if the source is one: from memory and the kept counts, as the buttons that
+/// show it ask on every frame.
+pub fn on_screen(s: &Session) -> Option<OnScreen> {
+    let crate::LibrarySource::Album(album) = s.source else { return None };
+    let service = s.publish_albums.get(&album)?.clone();
+    let service_name = s.catalog.publish_service_name(&service).unwrap_or(&service).to_owned();
+    let pending = counted(s, &service, album).pending();
+    Some(OnScreen { album, service, service_name, pending })
+}
+
 fn service_names(cfg: &PublishConfig) -> std::collections::BTreeMap<String, String> {
     cfg.services.iter().map(|x| (x.id.clone(), x.name.clone())).collect()
 }

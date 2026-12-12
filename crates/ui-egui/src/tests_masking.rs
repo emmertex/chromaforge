@@ -3886,6 +3886,8 @@ fn alt_wheel_resizes_the_eraser() {
 #[test]
 fn alt_uses_the_erasers_size_feather_and_flow() {
     let mut h = detail("panel.masking");
+    // tall enough that the brush's Size slider is on screen whatever optional rows (feature-gated models) the panel has
+    h.size = egui::vec2(1200.0, 1400.0);
     exec(&mut h, "tool.brush", json!({"new": true}));
     (h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow) = (10.0, 30.0, 40.0);
     (h.app.ui.erase_brush.size, h.app.ui.erase_brush.feather, h.app.ui.erase_brush.flow) = (30.0, 70.0, 80.0);

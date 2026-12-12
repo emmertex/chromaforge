@@ -983,7 +983,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 v.push(MenuNode::Separator);
             }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();
             v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
             if any {
@@ -1658,8 +1658,8 @@ mod tests {
     /// third level.
     #[test]
     fn menus_stay_short_and_two_levels_deep() {
-        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's seven with the Image Quality Scanner)
-        const MAX_ROWS: usize = 39;
+        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's eight with the Image Quality Scanner and Clear Analysis Results)
+        const MAX_ROWS: usize = 40;
         let mut a = app();
         let check = |a: &LccApp| {
             for (title, items) in menu_bar(a) {
