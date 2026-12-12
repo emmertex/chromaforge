@@ -297,7 +297,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
                 m.len().cmp(&n.len()).then_with(|| m.cmp(n))
             }
-            ((_, m), (_, n)) => m.to_lowercase().cmp(&n.to_lowercase()),
+            ((_, m), (_, n)) => lcc_catalog::names::sort_key(m).cmp(&lcc_catalog::names::sort_key(n)),
         };
         if o != Ordering::Equal {
             return o;

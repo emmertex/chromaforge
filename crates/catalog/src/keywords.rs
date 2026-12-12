@@ -1128,7 +1128,7 @@ mod tests {
         }
         fn build(at: Option<String>, levels: &HashMap<String, Level>, kids: &mut HashMap<Option<String>, Vec<String>>) -> Vec<KeywordNode> {
             let Some(mut list) = kids.remove(&at) else { return Vec::new() };
-            list.sort_by_key(|l| levels[l].name.to_lowercase());
+            list.sort_by_cached_key(|l| crate::names::name_key(&levels[l].name));
             list.into_iter()
                 .map(|l| {
                     let lv = &levels[&l];
@@ -1238,7 +1238,7 @@ mod tests {
 
     fn listed(c: &Catalog) -> Vec<(String, KeywordInfo)> {
         let mut v: Vec<(String, KeywordInfo)> = c.listed_keywords().map(|k| (k.path.clone(), k.info.clone())).collect();
-        v.sort_by_key(|(p, _)| p.to_lowercase());
+        v.sort_by_cached_key(|(p, _)| crate::names::name_key(p));
         v
     }
 
@@ -2159,7 +2159,7 @@ impl KeywordIndex {
     /// first and then the photos in order, so a level's name and path are as first written.
     pub(crate) fn tree(&self, cat: &Catalog) -> Vec<KeywordNode> {
         // every keyword level (`travel`, `travel|italy`…), one per lower-case path; `seen` is the
-        // last photo counted (photo numbers start at 1), `sort` the name in lower case
+        // last photo counted (photo numbers start at 1), `sort` the name's list order key (`names::sort_key`)
         struct Level {
             name: String,
             sort: String,
@@ -2187,8 +2187,7 @@ impl KeywordIndex {
                     lower.push(SEP);
                 }
                 path.push_str(part);
-                let sort = part.to_lowercase();
-                lower.push_str(&sort);
+                lower.push_str(&part.to_lowercase());
                 let i = match by_lower.get(&lower) {
                     Some(&i) => i,
                     None => {
@@ -2197,7 +2196,7 @@ impl KeywordIndex {
                             Some(k) => k.push(i),
                             None => roots.push(i),
                         }
-                        levels.push(Level { name: part.to_string(), sort, path: path.clone(), count: 0, seen: 0 });
+                        levels.push(Level { name: part.to_string(), sort: crate::names::sort_key(part), path: path.clone(), count: 0, seen: 0 });
                         kids.push(Vec::new());
                         by_lower.insert(lower.clone(), i);
                         i
@@ -2231,7 +2230,7 @@ impl KeywordIndex {
         }
         // (recursion as deep as MAX_TREE_LEVELS)
         fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
-            list.sort_by(|&a, &b| levels.get(a).map(|l| &l.sort).cmp(&levels.get(b).map(|l| &l.sort)));
+            list.sort_by(|&a, &b| levels.get(a).map(|l| (&l.sort, &l.name)).cmp(&levels.get(b).map(|l| (&l.sort, &l.name))));
             list.into_iter()
                 .filter_map(|i| {
                     let lv = levels.get(i)?;

@@ -1679,7 +1679,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !known_groups.iter().any(|g| g == lcc_engine::app_store::DEFAULT_PRESET_GROUP) {
                         known_groups.push(lcc_engine::app_store::DEFAULT_PRESET_GROUP.to_string());
                     }
-                    known_groups.sort_by_key(|g| g.to_lowercase());
+                    known_groups.sort_by_cached_key(|g| lcc_catalog::names::name_key(g));
                     known_groups.dedup();
                     // (an empty or new name is typed; one of the list's is picked from it)
                     let typing = !known_groups.iter().any(|g| g == group.trim());
@@ -2344,8 +2344,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // (on the left of the row: Cancel and the confirm sit on the right)
                     if crate::button::Button::new("Delete from Disk").widget("button:dialogDeleteFromDisk").show(ui).clicked() {
                         // the photos the dialog asked about, not the selection now (issue #1588)
-                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
-                            app.toast_error(ui.ctx(), e);
+                        match app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
+                            // some files stayed (a locked file, a share): say so (issue #1588)
+                            Ok(r) => {
+                                if let Some(partial) = r.get("message").and_then(serde_json::Value::as_str).map(str::to_string) {
+                                    app.toast_error(ui.ctx(), partial);
+                                }
+                            }
+                            Err(e) => app.toast_error(ui.ctx(), e),
                         }
                         close = true;
                     }

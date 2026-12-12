@@ -155,7 +155,13 @@ impl Session {
         let Some(active) = self.active() else { return ids };
         let view = self.visible_cloned();
         let Some(at) = view.iter().position(|id| *id == active) else { return ids };
-        let place = |i: u64| view.iter().position(|id| id.0 == i).map(|p| p.abs_diff(at));
+        // (looked up, not searched for: a plan of 300,000 photos in a view of as many, taken up again after a restart
+        // on the interface's thread, was 300,000 searches of the view)
+        let mut where_in_view: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(view.len());
+        for (p, id) in view.iter().enumerate() {
+            where_in_view.entry(id.0).or_insert(p);
+        }
+        let place = |i: u64| where_in_view.get(&i).map(|p| p.abs_diff(at));
         let mut keyed: Vec<(usize, usize, u64)> = ids.iter().enumerate().map(|(n, i)| (place(*i).unwrap_or(usize::MAX), n, *i)).collect();
         keyed.sort();
         keyed.into_iter().map(|(_, _, i)| i).collect()

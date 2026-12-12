@@ -4,8 +4,10 @@
 //!
 //! A selection is an ordered list of parts. Each part adds an area or subtracts one, and holds that area as a small
 //! grid over the photo (normalized oriented coordinates, the same space as a spot's points), so later parts never
-//! need the photo again.
+//! need the photo again. A brush part also keeps its stroke: the grid's cells are wider than a fine brush, so a
+//! selection made with the brush alone is drawn from the strokes themselves.
 
+use lcc_geom::Point;
 use serde::{Deserialize, Serialize};
 
 use crate::SegMask;
@@ -13,6 +15,8 @@ use crate::settings::capped;
 
 /// Most parts one selection keeps (each is one undo step).
 pub const MAX_SEL_PARTS: usize = 64;
+/// Most points one brush stroke keeps.
+pub const MAX_SEL_STROKE_POINTS: usize = 8192;
 
 /// Whether a part joins its area to the selection or takes it out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +35,18 @@ pub struct SelPart {
     pub label: String,
     /// The area: logits above 0 are inside.
     pub seg: SegMask,
+    /// The stroke that painted a brush part (`None`: an area made another way, or saved before strokes were kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<SelStroke>,
+}
+
+/// A brush stroke exactly as painted: discs of radius `size` (a fraction of the long edge) along the points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelStroke {
+    #[serde(deserialize_with = "capped::<MAX_SEL_STROKE_POINTS, _, _>")]
+    pub points: Vec<Point>,
+    pub size: f64,
 }
 
 /// The selection of one Remove spot.
@@ -49,7 +65,7 @@ impl RemoveSelection {
     /// A part from the cells of a `SIDE × SIDE` grid that are inside.
     pub fn part(op: SelOp, label: &str, inside: &[bool]) -> SelPart {
         let logits: Vec<f32> = inside.iter().take(Self::SIDE * Self::SIDE).map(|v| if *v { 8.0 } else { -8.0 }).collect();
-        SelPart { op, label: label.to_string(), seg: SegMask::from_logits(Self::SIDE, &logits) }
+        SelPart { op, label: label.to_string(), seg: SegMask::from_logits(Self::SIDE, &logits), stroke: None }
     }
 
     /// Add a part; `false` when the selection already has [`Self::MAX_PARTS`].
@@ -132,6 +148,7 @@ mod tests {
             op: SelOp::Add,
             label: "x".into(),
             seg: SegMask { side: RemoveSelection::SIDE as u32, data: "!!".into(), rect: None },
+            stroke: None,
         });
         assert!(!s.any());
         for _ in 0..RemoveSelection::MAX_PARTS {

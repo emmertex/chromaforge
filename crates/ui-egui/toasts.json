@@ -1071,6 +1071,11 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
+   "class": "failure",
+   "note": "Delete from Disk: some files could not go to the trash"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
    "class": "failure"
   },

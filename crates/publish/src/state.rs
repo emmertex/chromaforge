@@ -72,6 +72,12 @@ pub fn links<'a>(cat: &'a Catalog, service: &str, album: AlbumId) -> impl Iterat
 /// Sort a collection's photos by publish state. A collection whose album is gone has only photos
 /// to remove. A smart collection's photos are the ones its rules match now.
 pub fn status(cat: &Catalog, service: &str, album: AlbumId) -> Status {
+    status_with(cat, service, album, &mut |p: &Photo| fingerprint(p))
+}
+
+/// [`status`] with the photos' fingerprints from `fingerprint_of` (a caller that keeps them between counts: a
+/// fingerprint is a hash of the photo's whole develop settings, the larger part of a count's time).
+pub fn status_with(cat: &Catalog, service: &str, album: AlbumId, fingerprint_of: &mut dyn FnMut(&Photo) -> String) -> Status {
     let acct = account_id(service, album);
     let mut st = Status::default();
     let members: Vec<PhotoId> = cat.album_photos(album);
@@ -86,7 +92,7 @@ pub fn status(cat: &Catalog, service: &str, album: AlbumId) -> Status {
             (true, Some(_)) => st.to_remove.push(id),
             (true, None) => {}
             (false, None) => st.new.push(id),
-            (false, Some(l)) if l.remote_checksum.as_deref() == Some(fingerprint(p).as_str()) => st.published.push(id),
+            (false, Some(l)) if l.remote_checksum.as_deref() == Some(fingerprint_of(p).as_str()) => st.published.push(id),
             (false, Some(_)) => st.modified.push(id),
         }
     }
