@@ -757,10 +757,54 @@ fn merge_named<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T
     added
 }
 
+/// The retired print dialog's templates (a JSON list kept as read): `theirs` added to `mine` by name like the other
+/// presets ([`merge_named`]); one that has no name is added unless `mine` has it already. A value that isn't a list
+/// is nobody's template and is left out. → how many were added.
+fn merge_legacy_templates(mine: &mut Option<Value>, theirs: Option<Value>) -> usize {
+    let Some(Value::Array(theirs)) = theirs else { return 0 };
+    let (named, nameless): (Vec<Value>, Vec<Value>) = theirs.into_iter().partition(|v| v.get("name").is_some_and(Value::is_string));
+    let mut list = match mine.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let mut added = merge_named(&mut list, named);
+    for v in nameless {
+        if !list.contains(&v) {
+            list.push(v);
+            added += 1;
+        }
+    }
+    *mine = (!list.is_empty()).then_some(Value::Array(list));
+    added
+}
+
+/// The retired print dialog's template folders (a JSON list of names kept as read): the ones of `theirs` that `mine`
+/// lacks (names compared ignoring case) added after it.
+fn merge_legacy_folders(mine: &mut Option<Value>, theirs: Option<Value>) {
+    let Some(Value::Array(theirs)) = theirs else { return };
+    let mut list = match mine.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let same = |a: &Value, b: &Value| match (a.as_str(), b.as_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => a == b,
+    };
+    for v in theirs {
+        if !list.iter().any(|h| same(h, &v)) {
+            list.push(v);
+        }
+    }
+    *mine = (!list.is_empty()).then_some(Value::Array(list));
+}
+
 impl Habits {
-    /// Add `other`'s named presets ([`merge_named`]) → how many were added.
+    /// Add `other`'s named presets ([`merge_named`]), the retired print dialog's templates among them → how many were
+    /// added.
     fn merge_named_presets(&mut self, other: Habits) -> usize {
         let mut n = merge_named(&mut self.export_presets, other.export_presets);
+        n += merge_legacy_templates(&mut self.print_templates, other.print_templates);
+        merge_legacy_folders(&mut self.print_template_folders, other.print_template_folders);
         n += merge_named(&mut self.metadata_presets, other.metadata_presets);
         n += merge_named(&mut self.filter_presets, other.filter_presets);
         n += merge_named(&mut self.curve_presets, other.curve_presets);
@@ -778,14 +822,13 @@ impl Habits {
         for (k, v) in &other.last_merge {
             self.last_merge.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        // the retired slideshow settings: a library's only where the store has none
+        // the retired slideshow settings: a library's only where the store has none (the print dialog's templates are
+        // named presets: merged by name in `merge_named_presets`)
         for (mine, theirs) in [
             (&mut self.slideshow, &other.slideshow),
             (&mut self.slide_layout, &other.slide_layout),
             (&mut self.slide_overlays, &other.slide_overlays),
             (&mut self.slide_titles, &other.slide_titles),
-            (&mut self.print_templates, &other.print_templates),
-            (&mut self.print_template_folders, &other.print_template_folders),
         ] {
             if mine.is_none() {
                 mine.clone_from(theirs);
@@ -1111,6 +1154,7 @@ impl Session {
     }
 
     pub(crate) fn habits(&self) -> Habits {
+        let [slideshow, slide_layout, slide_overlays, slide_titles, print_templates, print_template_folders] = self.legacy_stored();
         Habits {
             export_presets: self.export_presets.clone(),
             last_export: self.last_export.clone(),
@@ -1121,12 +1165,12 @@ impl Session {
             label_sets: self.label_sets.clone(),
             keyword_sets: self.keyword_sets.clone(),
             keyword_set: self.keyword_set.clone(),
-            slideshow: self.legacy_slideshow.playback.clone(),
-            slide_layout: self.legacy_slideshow.layout.clone(),
-            slide_overlays: self.legacy_slideshow.overlays.clone(),
-            slide_titles: self.legacy_slideshow.titles.clone(),
-            print_templates: self.legacy_print[0].clone(),
-            print_template_folders: self.legacy_print[1].clone(),
+            slideshow,
+            slide_layout,
+            slide_overlays,
+            slide_titles,
+            print_templates,
+            print_template_folders,
             hold_view: self.hold_view,
             grid_sort: self.uses_app_store().then_some(self.sort),
             dialogs: self.dialogs.clone(),
@@ -1160,15 +1204,7 @@ impl Session {
         self.label_sets = h.label_sets;
         self.keyword_sets = h.keyword_sets;
         self.keyword_set = h.keyword_set;
-        {
-            use crate::slideshow_legacy::section;
-            let l = &mut self.legacy_slideshow;
-            l.playback = section(h.slideshow);
-            l.layout = section(h.slide_layout);
-            l.overlays = section(h.slide_overlays);
-            l.titles = section(h.slide_titles);
-        }
-        self.legacy_print = [crate::slideshow_legacy::list(h.print_templates), crate::slideshow_legacy::list(h.print_template_folders)];
+        self.set_legacy_stored([h.slideshow, h.slide_layout, h.slide_overlays, h.slide_titles, h.print_templates, h.print_template_folders]);
         self.hold_view = h.hold_view;
         if let Some(sort) = h.grid_sort {
             self.sort = sort;
@@ -1762,6 +1798,86 @@ mod tests {
         for k in NOT_FROZEN {
             assert!(map.contains_key(k), "{k} is named as excluded but shared.json has no such key");
         }
+    }
+
+    fn habits_with(templates: Option<Value>, folders: Option<Value>) -> Habits {
+        Habits { print_templates: templates, print_template_folders: folders, ..Habits::default() }
+    }
+
+    /// The retired print dialog's lists merge by name and folder, and empty, missing and damaged sides lose nothing.
+    #[test]
+    fn merging_retired_print_lists_keeps_both_sides_and_loses_nothing_on_empty_or_damaged_ones() {
+        use serde_json::json;
+        let (a, b) = (json!({"name": "A", "p": 1}), json!({"name": "B", "p": 2}));
+        // both sides: by name, the same one once, a clash as "A 2", counted in the presets added
+        let mut mine = habits_with(Some(json!([a])), Some(json!(["X"])));
+        let n = mine.merge(habits_with(Some(json!([a, b, {"name": "A", "p": 3}])), Some(json!(["x", "Y"]))));
+        assert_eq!(mine.print_templates, Some(json!([a, b, {"name": "A 2", "p": 3}])));
+        assert_eq!(n, 2);
+        assert_eq!(mine.print_template_folders, Some(json!(["X", "Y"])), "a folder once, whatever its case");
+        // an empty or missing side on either end
+        for (m, t, want) in [
+            (None, Some(json!([a])), Some(json!([a]))),
+            (Some(json!([a])), None, Some(json!([a]))),
+            (Some(json!([a])), Some(json!([])), Some(json!([a]))),
+            (Some(json!([])), Some(json!([a])), Some(json!([a]))),
+            (None, None, None),
+            (Some(json!([a])), Some(json!({"name": "B"})), Some(json!([a]))),
+            (Some(json!([a])), Some(json!([{"p": 9}, {"p": 9}, 5])), Some(json!([a, {"p": 9}, 5]))),
+        ] {
+            let mut mine = habits_with(m.clone(), m.clone());
+            mine.merge(habits_with(t.clone(), t.clone()));
+            assert_eq!(mine.print_templates, want, "{m:?} + {t:?}");
+        }
+        // gathering from a library's backups merges them too (as `store.gatherPresets` says)
+        let mut mine = habits_with(Some(json!([a])), None);
+        assert_eq!(mine.merge_named_presets(habits_with(Some(json!([b])), Some(json!(["F"])))), 1);
+        assert_eq!(mine.print_template_folders, Some(json!(["F"])));
+    }
+
+    /// A single retired setting a library has comes over only where the store has none (and a store's own is never
+    /// replaced); an object that is empty is still a value.
+    #[test]
+    fn merging_retired_slideshow_sections_takes_the_librarys_only_where_the_store_has_none() {
+        use serde_json::json;
+        let mut mine = Habits { slide_layout: Some(json!({"m": 1})), slide_titles: Some(json!({})), ..Habits::default() };
+        let theirs = Habits {
+            slideshow: Some(json!({"d": 6})),
+            slide_layout: Some(json!({"m": 2})),
+            slide_overlays: Some(json!({"o": 1})),
+            slide_titles: Some(json!({"t": 1})),
+            ..Habits::default()
+        };
+        mine.merge(theirs);
+        assert_eq!(mine.slideshow, Some(json!({"d": 6})));
+        assert_eq!(mine.slide_layout, Some(json!({"m": 1})), "the store's is kept");
+        assert_eq!(mine.slide_overlays, Some(json!({"o": 1})));
+        assert_eq!(mine.slide_titles, Some(json!({})), "an empty object is the store's value");
+    }
+
+    /// What the session keeps of the retired settings goes to shared.json and comes back whole; an empty list or a
+    /// value of another shape is not kept, an empty object is.
+    #[test]
+    fn the_stores_retired_settings_round_trip_through_the_session_and_drop_only_what_is_damaged() {
+        use serde_json::json;
+        let mut s = Session::new();
+        let h = Habits {
+            slideshow: Some(json!({"d": 6})),
+            slide_layout: Some(json!({})),
+            slide_overlays: Some(json!(7)),
+            slide_titles: Some(json!({"t": 1})),
+            print_templates: Some(json!([{"name": "A"}])),
+            print_template_folders: Some(json!([])),
+            ..Habits::default()
+        };
+        s.set_content(Content { habits: h, ..Content::default() });
+        let back = s.habits();
+        assert_eq!(back.slideshow, Some(json!({"d": 6})));
+        assert_eq!(back.slide_layout, Some(json!({})), "an empty object is kept");
+        assert_eq!(back.slide_overlays, None, "not an object");
+        assert_eq!(back.slide_titles, Some(json!({"t": 1})));
+        assert_eq!(back.print_templates, Some(json!([{"name": "A"}])));
+        assert_eq!(back.print_template_folders, None, "an empty list holds nothing");
     }
 
     fn temp(tag: &str) -> lcc_testkit::TempDir {

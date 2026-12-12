@@ -596,3 +596,86 @@ fn a_damaged_older_install_camera_profile_is_reported() {
     assert!(s.body_profiles.is_empty(), "an over-long body isn't kept");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn write_prefs(lib: &Path, prefs: serde_json::Value) {
+    std::fs::create_dir_all(lib).unwrap();
+    std::fs::write(lib.join("prefs.json"), prefs.to_string()).unwrap();
+}
+
+fn read_json(file: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+fn template_names(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Templates saved in the retired Print dialog (#2065) of two libraries that differ: the shared store takes both by name
+/// (a same-name clash kept as "name 2"), the library that merges second finds its own in its preferences when it keeps
+/// its own copy, and a third library with the same ones adds nothing.
+#[test]
+fn retired_print_templates_of_two_libraries_merge_by_name_in_the_store() {
+    let root = temp("print-merge");
+    let (store, a, b, c) = (root.join("store"), root.join("a"), root.join("b"), root.join("c"));
+    let wedding_4x6 = json!({"name": "Wedding", "folder": "Clients", "paper": "4x6"});
+    let wedding_5x7 = json!({"name": "Wedding", "folder": "Clients", "paper": "5x7"});
+    let proof = json!({"name": "Proof", "folder": "Proofs", "future": {"x": 1}});
+    write_prefs(&a, json!({"printTemplates": [wedding_4x6], "printTemplateFolders": ["Clients"]}));
+    write_prefs(&b, json!({"printTemplates": [proof, wedding_5x7], "printTemplateFolders": ["proofs", "Proofs", "Clients"]}));
+    write_prefs(&c, json!({"printTemplates": [wedding_4x6, proof], "printTemplateFolders": ["Proofs"]}));
+    drop(with_store(&store, &a));
+    let mut s = with_store(&store, &b);
+    let names = template_names(s.legacy_print[0].as_ref().unwrap());
+    assert_eq!(names, ["Wedding", "Proof", "Wedding 2"], "the store's own first, then the library's");
+    assert_eq!(s.legacy_print[0].as_ref().unwrap()[1], proof, "kept as read");
+    assert_eq!(s.legacy_print[0].as_ref().unwrap()[2]["paper"], "5x7", "the clash keeps its content under a new name");
+    // a folder once, whatever its case
+    assert_eq!(s.legacy_print[1], Some(json!(["Clients", "proofs"])));
+    let shared = read_json(&store.join("shared.json"));
+    assert_eq!(template_names(&shared["printTemplates"]), ["Wedding", "Proof", "Wedding 2"]);
+    // b was only read: its own file is as it was while the store holds the lists
+    s.save_prefs().unwrap();
+    assert_eq!(read_json(&b.join("prefs.json"))["printTemplates"], json!([proof, wedding_5x7]));
+    // keeping its own copy writes the session's lists into its preferences: they must hold b's own templates
+    s.execute("store.useLibrary", &json!({"keep": true})).unwrap();
+    let own = read_json(&b.join("prefs.json"));
+    assert!(template_names(&own["printTemplates"]).contains(&"Proof".to_string()), "{own}");
+    assert!(own["printTemplates"].as_array().unwrap().iter().any(|t| t["paper"] == "5x7"), "{own}");
+    drop(s);
+    // c's are a's and b's again: nothing is added
+    drop(with_store(&store, &c));
+    assert_eq!(template_names(&read_json(&store.join("shared.json"))["printTemplates"]), ["Wedding", "Proof", "Wedding 2"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The slideshow settings the store holds (shared.json) reach a library that has none, and a library that merges later
+/// doesn't replace the store's. The store's sections round-trip through a restart.
+#[test]
+fn retired_slideshow_settings_in_the_store_reach_other_libraries_and_survive_a_restart() {
+    let root = temp("slideshow-store");
+    let (store, a, b, c) = (root.join("store"), root.join("a"), root.join("b"), root.join("c"));
+    let layout = json!({"marginTop": 0.2, "future": [1, 2]});
+    write_prefs(&a, json!({"slideLayout": layout, "slideTitles": {"intro": "Hi"}}));
+    write_prefs(&b, json!({"slideLayout": {"marginTop": 0.9}, "slideOverlays": {"rating": true}}));
+    drop(with_store(&store, &a));
+    let shared = read_json(&store.join("shared.json"));
+    assert_eq!(shared["slideLayout"], layout);
+    assert_eq!(shared["slideTitles"], json!({"intro": "Hi"}));
+    // b has its own layout (the store's wins) and an overlays section the store lacks (taken)
+    let s = with_store(&store, &b);
+    assert_eq!(s.legacy_slideshow.layout.as_ref(), Some(&layout));
+    assert_eq!(s.legacy_slideshow.overlays, Some(json!({"rating": true})));
+    drop(s);
+    // a library with none of its own shows the store's, and its preferences stay without
+    let s = with_store(&store, &c);
+    assert_eq!(s.legacy_slideshow.layout.as_ref(), Some(&layout));
+    assert_eq!(s.legacy_slideshow.titles, Some(json!({"intro": "Hi"})));
+    drop(s);
+    // a restart (no library) reads them back from shared.json and writes them back unchanged
+    let mut s = Session::new().with_app_store(&store);
+    assert_eq!(s.legacy_slideshow.layout.as_ref(), Some(&layout));
+    assert_eq!(s.legacy_slideshow.overlays, Some(json!({"rating": true})));
+    s.save_app_store().unwrap();
+    assert_eq!(read_json(&store.join("shared.json"))["slideLayout"], layout);
+    let _ = std::fs::remove_dir_all(&root);
+}

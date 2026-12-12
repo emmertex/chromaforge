@@ -1,0 +1,2 @@
+### Templates from the old Print dialog join the shared settings by name
+- When a second library joins the shared settings, or a library's backups are gathered, the templates it holds from the old Print dialog are added to the shared ones by name, like your other presets (the same template once, a clash kept as "name 2"), instead of being left out. Each template is kept as it was, for an older version to find, and choosing "keep its own copy" for a library writes its own templates, with the shared ones, into its preferences.

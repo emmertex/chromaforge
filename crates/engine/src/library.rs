@@ -1030,16 +1030,14 @@ impl Session {
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        {
-            use crate::slideshow_legacy::section;
-            let l = &mut self.legacy_slideshow;
-            l.playback = section(prefs.slideshow.clone());
-            l.layout = section(prefs.slide_layout.clone());
-            l.overlays = section(prefs.slide_overlays.clone());
-            l.titles = section(prefs.slide_titles.clone());
-        }
-        self.legacy_print =
-            [crate::slideshow_legacy::list(prefs.print_templates.clone()), crate::slideshow_legacy::list(prefs.print_template_folders.clone())];
+        self.set_legacy_stored([
+            prefs.slideshow.clone(),
+            prefs.slide_layout.clone(),
+            prefs.slide_overlays.clone(),
+            prefs.slide_titles.clone(),
+            prefs.print_templates.clone(),
+            prefs.print_template_folders.clone(),
+        ]);
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -1635,6 +1633,7 @@ impl Session {
 
     /// prefs.json (and the previews in the catalog's settings) of the open library.
     fn write_prefs_file(&mut self) -> Result<()> {
+        let [slideshow, slide_layout, slide_overlays, slide_titles, print_templates, print_template_folders] = self.legacy_stored();
         let prefs = PrefsFile {
             xmp: self.xmp,
             last_export: self.last_export.clone(),
@@ -1665,12 +1664,12 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow: self.legacy_slideshow.playback.clone(),
-            slide_layout: self.legacy_slideshow.layout.clone(),
-            slide_overlays: self.legacy_slideshow.overlays.clone(),
-            slide_titles: self.legacy_slideshow.titles.clone(),
-            print_templates: self.legacy_print[0].clone(),
-            print_template_folders: self.legacy_print[1].clone(),
+            slideshow,
+            slide_layout,
+            slide_overlays,
+            slide_titles,
+            print_templates,
+            print_template_folders,
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),
