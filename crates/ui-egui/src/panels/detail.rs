@@ -2439,7 +2439,8 @@ fn info_overlay(app: &LccApp, p: &egui::Painter, canvas: Rect, photo: &lcc_catal
     let Some(lines) = info_overlay_lines(app, photo) else { return };
     let t = Tokens::get(p.ctx());
     let mut y = pill.map_or(canvas.top() + info_overlay_top(app, &t), |r| r.bottom() + INFO_OVERLAY_BELOW_PILL);
-    let start_y = pill.map_or(canvas.top(), |r| r.bottom() + 2.0);
+    // (the registered box starts at the canvas' top, or below what floats there)
+    let start_y = pill.map_or(canvas.top() + info_overlay_top(app, &t) - INFO_OVERLAY_TOP, |r| r.bottom() + 2.0);
     for (i, l) in lines.iter().enumerate() {
         // laid out uncoloured: `galley` only fills placeholder text with its colour, so a white
         // layout made the shadow a second white copy (#1690)
@@ -2478,10 +2479,19 @@ fn info_overlay_extent(app: &LccApp, p: &egui::Painter, photo: &lcc_catalog::Pho
 }
 
 /// Where the info overlay's text starts below the canvas' top: the full-screen preview has no top
-/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460).
+/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460); in the Modern
+/// layout, below its floating buttons.
 fn info_overlay_top(app: &LccApp, t: &Tokens) -> f32 {
     let controls = app.ui.fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
-    if controls { t.top_bar_h } else { INFO_OVERLAY_TOP }
+    if controls {
+        t.top_bar_h
+    } else if crate::modern::on(app) && !app.ui.fullscreen {
+        // the Modern layout's menu button and Library/Develop switch float over the canvas' top (as the
+        // pills below them are placed)
+        crate::modern::chrome_top(app)
+    } else {
+        INFO_OVERLAY_TOP
+    }
 }
 
 /// The info overlay's lines for `photo`, or `None` when it is off.
