@@ -1,3 +1,3 @@
 ### Slideshow templates are not overwritten by a name that is taken
-- Save Template refuses a name another user template has, instead of replacing that template's settings. Saving over the template that is applied updates it, and `slideshow.saveTemplate` takes `replace: true` to do the same.
-- Applying a template finds it by its name in any case, and renaming one to a name made only of control characters or blanks is refused.
+- Save Template refuses a name another template has, in any case (a built-in one's too: "simple" is not a new template), instead of replacing that template's settings. Saving over the template that is applied updates it, and `slideshow.saveTemplate` takes `replace: true` to do the same. The refusal says to choose another name, in the app's language.
+- Applying, exporting, renaming, deleting and saving a template, and a request's `template`, find it the same way: the exact name, else in any case, and two templates of one name are refused with their folders named. A template name loses control characters and is cut at 80 characters whichever command takes it, and at most 1000 templates are kept.

@@ -92,12 +92,17 @@ pub fn refresh(app: &mut LccApp) -> Result<(), String> {
         };
         ctx.request_repaint();
     };
-    crate::tasks::spawn(
+    crate::tasks::spawn_died(
         app,
         TASK,
         crate::tasks::Row::Show(KIND, lcc_engine::activity::Cancel::Drop("fetches the comments; writes nothing")),
         work,
         done,
+        // (a worker that died never reaches `done`: the list would say "loading" for good)
+        |app, ctx, why| {
+            app.review_comments.state = State::Failed(why);
+            ctx.request_repaint();
+        },
     )
 }
 

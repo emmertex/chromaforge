@@ -15,12 +15,24 @@ use lcc_raster::Rgba8;
 use serde_json::{Value, json};
 
 use crate::compose::{MAX_EDGE, compose_slide, compose_title};
-use crate::export::{Prepared, VideoFormat, backdrop, checked_name, default_name, render_box};
+use crate::export::{
+    MAX_PHOTOS, MAX_VIDEO_EDGE, MAX_VIDEO_PIXELS, MIN_VIDEO_EDGE, Prepared, VideoFormat, backdrop, checked_name, default_name, render_box,
+};
 use crate::settings::{Settings, resolve_settings};
 use crate::tokens::SlideInfo;
 
 /// Long side of a slide when the request names no size.
 pub const DEFAULT_SIDE: usize = 1920;
+/// Long side of a slide `slideshow.renderSlide` makes when the request names no size.
+pub const DEFAULT_SLIDE_SIDE: usize = 1280;
+/// Shortest side (or long side) a request may name, in pixels.
+pub const MIN_SIDE: u64 = 16;
+/// JPEG quality when the request names none.
+pub const DEFAULT_QUALITY: u64 = 90;
+/// Frames a second of a movie when the request names none.
+pub const DEFAULT_FPS: u64 = 30;
+/// Most frames a second a request may name.
+pub const MAX_FPS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -53,7 +65,7 @@ impl Size {
             Size::Exact(w, h) => (w, h),
             Size::Long(side) => {
                 let r = settings.layout.aspect.ratio().unwrap_or(16.0 / 9.0).max(1e-3);
-                let short = ((side as f32 / r.max(1.0 / r)).round() as usize).clamp(16, MAX_EDGE);
+                let short = ((side as f32 / r.max(1.0 / r)).round() as usize).clamp(MIN_SIDE as usize, MAX_EDGE);
                 if r >= 1.0 { (side, short) } else { (short, side) }
             }
         }
@@ -135,8 +147,8 @@ fn ids_of(p: &Args) -> Result<Option<Vec<PhotoId>>, String> {
     match p.get("ids") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(a)) => {
-            if a.len() > crate::export::MAX_PHOTOS {
-                return Err(format!("`ids`: at most {} photos", crate::export::MAX_PHOTOS));
+            if a.len() > MAX_PHOTOS {
+                return Err(format!("`ids`: at most {MAX_PHOTOS} photos"));
             }
             a.iter()
                 .map(|v| v.as_u64().map(PhotoId).ok_or_else(|| format!("`ids` must hold photo ids, not {v}")))
@@ -150,7 +162,7 @@ fn ids_of(p: &Args) -> Result<Option<Vec<PhotoId>>, String> {
 /// The size keys: `width` + `height`, or `size` (the long side), not both.
 fn size_param(p: &Args) -> Result<Size, String> {
     let max = MAX_EDGE as u64;
-    let (w, h, side) = (whole(p, "width", 16, max)?, whole(p, "height", 16, max)?, whole(p, "size", 16, max)?);
+    let (w, h, side) = (whole(p, "width", MIN_SIDE, max)?, whole(p, "height", MIN_SIDE, max)?, whole(p, "size", MIN_SIDE, max)?);
     Ok(match (w, h, side) {
         (Some(_), Some(_), Some(_)) => return Err("give `size` (the long side) or `width` + `height`, not both".into()),
         (Some(w), Some(h), None) => Size::Exact(w as usize, h as usize),
@@ -161,11 +173,12 @@ fn size_param(p: &Args) -> Result<Size, String> {
 }
 
 /// The parameters `slideshow.export` takes: exactly the ones [`parse_export`] reads (a test sends a
-/// request through the parser and compares the names it read with this list).
-const EXPORT_KEYS: &[&str] =
+/// request through the parser and compares the names it read with this list), and the ones
+/// [`export_params_doc`] documents (a test compares those too).
+pub const EXPORT_KEYS: &[&str] =
     &["format", "path", "dir", "name", "size", "width", "height", "quality", "fps", "codec", "container", "ids", "wait", "template", "settings"];
 /// The parameters `slideshow.renderSlide` takes: exactly the ones [`parse_slide`] reads (tested like [`EXPORT_KEYS`]).
-const SLIDE_KEYS: &[&str] = &["id", "title", "size", "width", "height", "path", "template", "settings"];
+pub const SLIDE_KEYS: &[&str] = &["id", "title", "size", "width", "height", "path", "template", "settings"];
 
 /// `Err` for a parameter of `p` that isn't in `known`: a misspelled `quailty` or `Wait` would
 /// otherwise take its default (and a misspelled `wait` turn a blocking export into a background one).
@@ -297,8 +310,8 @@ fn parse_export_args(p: &Args) -> Result<ExportRequest, String> {
         dir,
         name,
         size: size_param(p)?,
-        quality: whole(p, "quality", 1, 100)?.unwrap_or(90) as u8,
-        fps: whole(p, "fps", 1, 60)?.unwrap_or(30) as u32,
+        quality: whole(p, "quality", 1, 100)?.unwrap_or(DEFAULT_QUALITY) as u8,
+        fps: whole(p, "fps", 1, MAX_FPS)?.unwrap_or(DEFAULT_FPS) as u32,
         ids: ids_of(p)?,
         wait,
         template: string(p, "template")?.map(str::to_string),
@@ -396,13 +409,18 @@ impl ExportRun {
         // what this run replaces, and the frames of an earlier longer sequence it leaves beside its own
         let (replaced, stale) = (job.replaced(), job.stale_frames());
         let total = self.total;
-        let r = job
-            .run(&mut |k, label| {
+        // a panic in a renderer, an encoder or the host's `progress` ends the run with an error that is
+        // recorded like any other: without that a dead worker leaves the run "running" for good, and
+        // whoever waits for it (a busy flag, `slideshow.exportStatus`) never hears it ended
+        let r = lcc_engine::guard::catch("The slideshow export", || {
+            job.run(&mut |k, label| {
                 self.done.store(k, Ordering::Relaxed);
                 progress(k, total, label);
                 !self.cancel.load(Ordering::Relaxed)
             })
-            .map(|files| json!({"format": self.format, "dir": self.dir, "frames": frames, "files": files, "replaced": replaced, "stale": stale, "warning": warning}));
+        })
+        .and_then(|r| r)
+        .map(|files| json!({"format": self.format, "dir": self.dir, "frames": frames, "files": files, "replaced": replaced, "stale": stale, "warning": warning}));
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.clone());
         r
     }
@@ -453,7 +471,7 @@ fn parse_slide_args(p: &Args) -> Result<SlideRequest, String> {
         return Err("give `id` or `title`, not both".into());
     }
     let size = match size_param(p)? {
-        Size::Long(DEFAULT_SIDE) if p.get("size").is_none_or(Value::is_null) => Size::Long(1280),
+        Size::Long(DEFAULT_SIDE) if p.get("size").is_none_or(Value::is_null) => Size::Long(DEFAULT_SLIDE_SIDE),
         s => s,
     };
     let settings = match p.get("settings") {
@@ -462,6 +480,114 @@ fn parse_slide_args(p: &Args) -> Result<SlideRequest, String> {
         Some(v) => return Err(format!("`settings` must be an object, not {v}")),
     };
     Ok(SlideRequest { id, title, size, path: string(p, "path")?.map(str::to_string), template: string(p, "template")?.map(str::to_string), settings })
+}
+
+/// `slideshow.renderSlide`'s whole answer, for every host: the request's checks that need the
+/// session (a file it would write over), the slide composed ([`render_slide`]) and its PNG, as
+/// `{width, height, id | title, path | png (base64)}`. `settings` is the request's resolved
+/// ([`SlideRequest::settings`]), `active` the photo to show when the request names neither `id`
+/// nor `title` (the app's selection; the headless host's), `plate` the identity plate's text.
+pub fn render_slide_reply(
+    session: &mut Session,
+    req: &SlideRequest,
+    settings: &Settings,
+    active: Option<PhotoId>,
+    plate: &str,
+) -> Result<Value, String> {
+    let what = match (req.title, req.id) {
+        (Some(intro), _) => Err(intro),
+        (None, Some(id)) => Ok(id),
+        (None, None) => Ok(active.ok_or("no photo selected (select one or pass `id`)")?),
+    };
+    if let Some(path) = &req.path {
+        session.check_write_target(path)?;
+    }
+    let img = render_slide(session, what, settings, req.size, plate)?;
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).map_err(|e| format!("PNG: {e}"))?;
+    let mut out = json!({"width": img.width, "height": img.height});
+    match what {
+        Ok(id) => out["id"] = json!(id.0),
+        Err(intro) => out["title"] = json!(if intro { "intro" } else { "ending" }),
+    }
+    match &req.path {
+        Some(path) => {
+            lcc_engine::export::write_file(path, &png)?;
+            out["path"] = json!(path);
+        }
+        None => out["png"] = json!(lcc_engine::base64::encode(&png)),
+    }
+    Ok(out)
+}
+
+/// The words of a command listing that depend on the host: where its photos and templates come from
+/// and how it runs an export. The rest of the listing ([`export_params_doc`], [`slide_params_doc`])
+/// is the same in every host, made from the parsers' own limits.
+#[derive(Clone, Copy, Debug)]
+pub struct HostWords<'a> {
+    /// What `ids` defaults to.
+    pub ids: &'a str,
+    /// What `template` may name.
+    pub templates: &'a str,
+    /// What `wait` does here.
+    pub wait: &'a str,
+    /// The `slideshow.export` reply, as `{field, ...}`.
+    pub reply: &'a str,
+}
+
+/// One entry of a listing: the parameters it covers and its text.
+pub type DocRow = (&'static [&'static str], String);
+
+/// `slideshow.export`'s parameters as listing rows: [`EXPORT_KEYS`] exactly (a test compares the
+/// keys the rows cover with the list the parser reads), with every limit and default taken from the
+/// constants the parser uses.
+pub fn export_doc_rows(host: &HostWords<'_>) -> Vec<DocRow> {
+    let (min, max) = (MIN_SIDE, MAX_EDGE);
+    let movie_w = MAX_VIDEO_EDGE;
+    let movie_h = MAX_VIDEO_PIXELS / MAX_VIDEO_EDGE;
+    vec![
+        (&["format"], "format: \"pdf\"|\"jpeg\"|\"video\"".into()),
+        (&["path", "dir", "name"], "path: the .pdf / .mp4 / .mov file, or for jpeg the folder | dir + name?".into()),
+        (
+            &["size", "width", "height"],
+            format!(
+                "size?: long side in pixels ({min}\u{2013}{max}, default {DEFAULT_SIDE}; a video's {MIN_VIDEO_EDGE}\u{2013}{MAX_VIDEO_EDGE} and at most {movie_w}\u{d7}{movie_h} pixels, rounded down to even; the other side from the slide aspect, 16:9 for Screen) | width? + height?"
+            ),
+        ),
+        (&["quality"], format!("quality?: 1\u{2013}100 (default {DEFAULT_QUALITY})")),
+        (&["fps"], format!("fps?: 1\u{2013}{MAX_FPS} (video, default {DEFAULT_FPS})")),
+        (
+            &["codec", "container"],
+            "codec?: \"h264\" (MP4 with the music as AAC, default) | \"prores\" (MOV with PCM sound), container?: \"mp4\"|\"mov\" (the codec by its file type)".into(),
+        ),
+        (&["ids"], format!("ids?: photo ids (at most {MAX_PHOTOS}; default {})", host.ids)),
+        (&["template"], format!("template?: a template name ({})", host.templates)),
+        (&["settings"], "settings?: changes in slideshow.set's form (playback, layout, options, overlays, backdrop, titles, music)".into()),
+        (&["wait"], format!("wait?: {}", host.wait)),
+    ]
+}
+
+/// `slideshow.export`'s listing text (`engine.commands`).
+pub fn export_params_doc(host: &HostWords<'_>) -> String {
+    let rows: Vec<String> = export_doc_rows(host).into_iter().map(|(_, t)| t).collect();
+    format!("{{{}}}: the photos' slides with intro/ending screens, fades, pan and zoom and the mixed music \u{2192} {}", rows.join(", "), host.reply)
+}
+
+/// `slideshow.renderSlide`'s parameters as listing rows: [`SLIDE_KEYS`] exactly.
+pub fn slide_doc_rows(host: &HostWords<'_>) -> Vec<DocRow> {
+    vec![
+        (&["id"], "id?: photo (default the active one)".into()),
+        (&["title"], "title?: \"intro\"|\"ending\" (instead of id)".into()),
+        (&["size", "width", "height"], format!("size? | width? + height? (default {DEFAULT_SLIDE_SIDE} long)")),
+        (&["template"], format!("template?: a template name ({})", host.templates)),
+        (&["settings"], "settings?: changes in slideshow.set's form".into()),
+        (&["path"], "path?: write the PNG here".into()),
+    ]
+}
+
+/// `slideshow.renderSlide`'s listing text.
+pub fn slide_params_doc(host: &HostWords<'_>) -> String {
+    let rows: Vec<String> = slide_doc_rows(host).into_iter().map(|(_, t)| t).collect();
+    format!("{{{}}}: one slide composed as export composes it \u{2192} {{id | title, width, height, path | png (base64)}}", rows.join(", "))
 }
 
 /// Compose one slide (the photo rendered with its edits) or a title screen, exactly as export does:
@@ -551,6 +677,92 @@ mod tests {
         let t = render_slide(&mut session, Err(true), &s, Size::Long(64), "Plate").unwrap();
         assert_eq!((t.width, t.height), (64, 36));
         assert!(render_slide(&mut session, Ok(PhotoId(u64::MAX)), &s, Size::Long(64), "").is_err());
+    }
+
+    fn host() -> HostWords<'static> {
+        HostWords { ids: "the photos in view", templates: "built-in", wait: "bool", reply: "{frames}" }
+    }
+
+    /// The listing covers exactly the parameters the parsers read (no more, no fewer), and its numbers
+    /// are the parsers' own constants.
+    #[test]
+    fn the_listing_covers_exactly_the_parameters_the_parsers_take_with_their_own_limits() {
+        let keys = |rows: &[DocRow]| {
+            let mut k: Vec<&str> = rows.iter().flat_map(|(k, _)| k.iter().copied()).collect();
+            k.sort_unstable();
+            k
+        };
+        let mut want: Vec<&str> = EXPORT_KEYS.to_vec();
+        want.sort_unstable();
+        assert_eq!(keys(&export_doc_rows(&host())), want);
+        let mut want: Vec<&str> = SLIDE_KEYS.to_vec();
+        want.sort_unstable();
+        assert_eq!(keys(&slide_doc_rows(&host())), want);
+        // a key is documented as itself, whole: "size?:" / "width?" / "dir +" (not found inside another word)
+        let doc = export_params_doc(&host());
+        for k in EXPORT_KEYS {
+            let named = doc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == *k);
+            assert!(named, "`{k}` is not named in the listing");
+        }
+        for n in [MAX_EDGE as u64, MIN_SIDE, DEFAULT_SIDE as u64, DEFAULT_QUALITY, DEFAULT_FPS, MAX_FPS, MIN_VIDEO_EDGE as u64, MAX_VIDEO_EDGE as u64]
+        {
+            assert!(doc.contains(&n.to_string()), "{n} is not in the listing: {doc}");
+        }
+        assert!(slide_params_doc(&host()).contains(&DEFAULT_SLIDE_SIDE.to_string()));
+        // the parser really takes the documented extremes
+        assert!(parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "size": MAX_EDGE, "fps": MAX_FPS})).is_ok());
+        assert!(parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "size": MAX_EDGE + 1})).is_err());
+        assert!(parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "size": MIN_SIDE - 1})).is_err());
+        assert!(parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "fps": MAX_FPS + 1})).is_err());
+        assert_eq!(
+            parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf"})).map(|r| (r.quality as u64, r.fps as u64)),
+            Ok((DEFAULT_QUALITY, DEFAULT_FPS))
+        );
+    }
+
+    /// A worker that panics ends its run with an error the run records: it is not left "running", and
+    /// `exportStatus` (`json`) says why.
+    #[test]
+    fn a_panic_in_a_run_is_recorded_as_its_error() {
+        let dir = std::env::temp_dir().join(format!("lc-run-panics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(2).map(|p| p.id).collect();
+        let req = parse_export(&json!({"format": "pdf", "dir": dir.to_string_lossy(), "name": "Show", "size": 64})).unwrap();
+        let job = req.prepare(&mut session, &ids, &Settings::default(), "Plate", "Slideshow").unwrap();
+        let run = ExportRun::new(7, req.kind, &req.dir, job.len(), Default::default());
+        let r = run.run(job, &|_, _, _| std::panic::resume_unwind(Box::new("the encoder fell over")));
+        let e = r.unwrap_err();
+        assert!(e.contains("failed unexpectedly") && e.contains("the encoder fell over"), "{e}");
+        assert!(!run.running());
+        assert_eq!(run.json()["error"], json!(e));
+        assert!(!dir.join("Show.pdf").exists(), "nothing was put in place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reply of `renderSlide` is one function for every host: the photo or title it names, the PNG or
+    /// the path it wrote, and the refusals before anything is drawn.
+    #[test]
+    fn the_slide_reply_names_what_it_drew_and_where_it_wrote_it() {
+        let dir = std::env::temp_dir().join(format!("lc-slide-reply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::with_demo();
+        let id = session.catalog.photos().next().map(|p| p.id).unwrap();
+        let s = Settings::default();
+        let req = |v: Value| parse_slide(&v).unwrap();
+        let r = render_slide_reply(&mut session, &req(json!({"width": 64, "height": 48})), &s, Some(id), "P").unwrap();
+        assert_eq!((r["id"].as_u64(), r["width"].as_u64(), r["png"].is_string()), (Some(id.0), Some(64), true), "{r}");
+        let r = render_slide_reply(&mut session, &req(json!({"title": "ending", "size": 64})), &s, None, "P").unwrap();
+        assert_eq!(r["title"], "ending");
+        // no id, no title, nothing active
+        let e = render_slide_reply(&mut session, &req(json!({"size": 64})), &s, None, "P").unwrap_err();
+        assert!(e.contains("no photo selected"), "{e}");
+        let file = dir.join("out.png");
+        let r = render_slide_reply(&mut session, &req(json!({"id": id.0, "size": 64, "path": file.to_string_lossy()})), &s, None, "P").unwrap();
+        assert_eq!(r["path"], json!(file.to_string_lossy()));
+        assert!(r.get("png").is_none() && std::fs::read(&file).unwrap().starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn err(p: Value) -> String {

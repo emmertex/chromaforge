@@ -35,8 +35,9 @@ pub const MAX_FILES: usize = 1000;
 /// Directory entries looked at before giving up on a huge folder.
 const MAX_SCAN: usize = 20_000;
 
-/// Where in the old settings a token (or a text) sat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where in the old settings a token (or a text) sat. (Serializable so a host can keep what did not
+/// carry over across a restart, as the typed list it is.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Place {
     /// The text overlay at this position, counting from 1.
     Text(usize),
@@ -46,8 +47,9 @@ pub enum Place {
 
 /// Something in the old settings that did not carry over as it was. A closed list: show it by
 /// matching on it (and word it with `tr`), never by reading [`Note`]'s `Display` text, which is
-/// English for the log.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// English for the log. (Serializable, like [`Place`]: a host keeps the list across a restart and
+/// words it when it is shown.)
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Note {
     /// The identity plate had a colour other than white; the module draws it in one fixed colour.
     PlateColor,
@@ -105,6 +107,16 @@ impl std::fmt::Display for Note {
             Note::NameKeepsExtension { place } => write!(f, "{place}: the file name now shows its extension"),
             Note::NoCounterpart { place, tag } => write!(f, "{place}: {{{tag}}} is not a token here and shows as typed"),
         }
+    }
+}
+
+/// The file of the catalog photo `id`, for a retired setting that named a photo by id (a template's
+/// background picture): the one lookup every host gives [`settings_from_noted`] and
+/// [`read_template_folder_noted`]. `None` when the catalog has no such photo, or it is not a file.
+pub fn catalog_photo_file(catalog: &lcc_catalog::Catalog, id: u64) -> Option<String> {
+    match catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.source.clone()) {
+        Some(lcc_catalog::Source::File { path }) => Some(path),
+        _ => None,
     }
 }
 

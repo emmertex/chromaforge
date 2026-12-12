@@ -4,7 +4,10 @@ use std::cell::RefCell;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::{Flag, PhotoId};
 use lcc_classic_slideshow::compose::{Geometry, geometry};
-use lcc_classic_slideshow::settings::{Anchor, Aspect, TextOverlay, TitleScreen};
+use lcc_classic_slideshow::settings::{
+    Anchor, Aspect, MAX_OVERLAY_CHARS, MAX_TEXT_OVERLAYS, MAX_TRACKS, TextOverlay, TitleScreen, find_template, normalized_template_name,
+    template_name_taken, template_names_match,
+};
 use lcc_classic_slideshow::timeline::{Plan, Segment, pan_zoom};
 use lcc_classic_slideshow::tokens::{SlideInfo, TOKENS, expand};
 use lcc_classic_slideshow::{SavedSlideshow, Settings, Template, builtin_templates};
@@ -25,23 +28,33 @@ pub enum UsePhotos {
     Flagged,
 }
 
-fn backdrop_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+/// The backdrop picture as a texture, or why it cannot be used. Read by the export's own reader
+/// ([`lcc_classic_slideshow::export::load_background`]: a regular file of at most
+/// [`lcc_classic_slideshow::export::MAX_BACKDROP_BYTES`], nothing else), and the answer kept per path
+/// for the session, a failure too: a picture the export refuses is a picture the preview says it
+/// cannot use, not one it quietly leaves out.
+fn backdrop_texture(ctx: &egui::Context, path: &str) -> Result<Option<egui::TextureHandle>, String> {
     let path = path.trim();
     if path.is_empty() {
-        return None;
+        return Ok(None);
     }
     let key = egui::Id::new(("slideshow-backdrop", path.to_string()));
-    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
-        return cached;
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Result<egui::TextureHandle, String>>(key)) {
+        return cached.map(Some);
     }
-    let tex = lcc_classic_slideshow::export::load_background(path).ok().map(|img| {
+    let tex = lcc_classic_slideshow::export::load_background(path).map(|img| {
         let pixels = img.data.iter().map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])).collect();
         let size = [img.width, img.height];
         let color = egui::ColorImage { size, source_size: vec2(size[0] as f32, size[1] as f32), pixels };
         ctx.load_texture("slideshow-backdrop", color, egui::TextureOptions::LINEAR)
     });
     ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
-    tex
+    tex.map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn backdrop_texture_for_test(ctx: &egui::Context, path: &str) -> Result<Option<egui::TextureHandle>, String> {
+    backdrop_texture(ctx, path)
 }
 
 #[derive(Clone, Debug)]
@@ -82,11 +95,6 @@ pub struct SlideshowState {
     #[serde(skip)]
     pub export_busy: bool,
 
-    /// The export worker panicked (its message): the run never recorded an outcome, so
-    /// `slideshow.exportStatus` reports this, and the busy flag was cleared all the same.
-    #[serde(skip)]
-    pub export_died: Option<String>,
-
     /// Photos a playing show has asked to render ([`crate::render::Slot::Show`]).
     #[serde(skip)]
     pub shown: Vec<PhotoId>,
@@ -99,43 +107,38 @@ pub struct SlideshowState {
     /// brought over (once; #2065).
     pub legacy_migrated: bool,
 
-    /// The libraries whose retired slideshow settings have been brought over (their folders, see
-    /// [`crate::slideshow_show::library_key`]): each library keeps its own, so each is read once
-    /// when it is open and a slideshow entry point runs.
+    /// What of the retired slideshow settings has been brought over, each once: a section (`playback`,
+    /// `layout`, `overlays`, `titles`) of the app store's place
+    /// ([`lcc_engine::slideshow_legacy::STORE_SOURCE_KEY`], shared by every library on it) or of a
+    /// library's own (its folder), as `<place>\u{1f}<section>`; or, as an earlier build marked it, a
+    /// whole library by its folder (see [`crate::slideshow_show::migrate_legacy`]).
     pub legacy_migrated_libraries: Vec<String>,
 
-    /// What the last migration could not bring over, in the user's language (also in
-    /// `slideshow.get` and the module's template column).
-    #[serde(skip)]
-    pub legacy_report: Vec<String>,
+    /// How `legacy_migrated_libraries` was decided: set once the sources are keyed as above. Before
+    /// it, an earlier build's marks (a library's folder, which then covered the store's sections too)
+    /// are read as covering the store.
+    pub legacy_sources_keyed: bool,
+
+    /// What the move of the retired settings could not bring over or keep, typed (worded in the user's
+    /// language when it is shown, in the module's template column and `slideshow.get`). Kept across
+    /// restarts: it is the only record of what the old settings held that this version does not.
+    #[serde(deserialize_with = "crate::slideshow_show::lenient_issues")]
+    pub legacy_report: Vec<crate::slideshow_show::LegacyIssue>,
 
     /// Why the old saved slideshows could not move into the catalog yet (logged once per cause).
     #[serde(skip)]
     pub saved_error: Option<String>,
-}
 
-impl SlideshowState {
-    /// The last export's outcome as `slideshow.exportStatus` reports it, if one ended.
-    pub fn export_outcome(&self) -> Option<Value> {
-        match (self.export_run.as_ref().and_then(|r| r.result()), &self.export_died) {
-            (Some(Ok(v)), _) => Some(v),
-            (Some(Err(e)), _) => Some(json!({"error": e})),
-            (None, Some(e)) => Some(json!({"error": e})),
-            (None, None) => None,
-        }
-    }
-}
+    /// The library (its generation) whose retired settings were last looked at with nothing left to
+    /// bring over: the module's frames do not look again until another library opens.
+    #[serde(skip)]
+    pub legacy_checked: Option<u64>,
 
-/// Most text overlays a slide has (`Settings::sanitized` keeps this many: a test pins the two
-/// together). Not the template-file cap ([`crate::slideshow_show::MAX_USER_TEMPLATES`]).
-pub(crate) const MAX_TEXT_OVERLAYS: usize = 32;
-/// Most music tracks a slideshow has (`Settings::sanitized` keeps this many).
-pub(crate) const MAX_TRACKS: usize = 64;
-/// Longest overlay text kept, in characters.
-pub(crate) const MAX_OVERLAY_CHARS: usize = 2000;
-/// Longest template or saved-slideshow name a command takes, in characters (the retired
-/// template reader keeps the same).
-pub(crate) const MAX_NAME_CHARS: usize = 80;
+    /// The library whose saved slideshows failed to move, and how many passes failed: the move is
+    /// tried [`MAX_SAVED_PASSES`] times for it, not on every frame.
+    #[serde(skip)]
+    pub saved_failures: Option<(String, u8)>,
+}
 
 thread_local! {
 
@@ -190,29 +193,64 @@ pub(crate) fn all_templates(app: &LccApp) -> Vec<Template> {
     v
 }
 
+/// The `name` of a command: [`normalized_template_name`], the one rule for every template name (control
+/// characters dropped, trimmed, cut at [`lcc_classic_slideshow::settings::MAX_NAME_CHARS`]); saved
+/// slideshows are named by it too.
 pub(crate) fn name_param(p: &Value) -> Result<String, String> {
-    let n = p.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("missing name")?;
-    Ok(n.chars().take(MAX_NAME_CHARS).collect())
+    p.get("name").and_then(Value::as_str).and_then(normalized_template_name).ok_or_else(|| "missing name".to_string())
+}
+
+/// Whether `name` is a built-in template's or a user template's (any case), not counting the user template
+/// `renaming`. The one "is it taken" every command asks, and the toolbar's naming.
+pub(crate) fn template_name_in_use(app: &LccApp, name: &str, renaming: Option<&str>) -> bool {
+    template_name_taken(&builtin_templates(), name, None) || template_name_taken(&app.ui.slides.templates, name, renaming)
+}
+
+/// `name`, or `name (2)`, `name (3)`… — the first no template has.
+pub(crate) fn free_template_name(app: &LccApp, name: &str) -> String {
+    lcc_engine::cmd::metadata_files::free_name(name, |n| template_name_in_use(app, n, None))
+}
+
+/// The index of the user template `name` names ([`find_template`]: exact, then any case; two of the
+/// name are an error naming their folders), `None` when there is none.
+pub(crate) fn user_template_index(app: &LccApp, name: &str) -> Result<Option<usize>, String> {
+    let list = &app.ui.slides.templates;
+    match find_template(list, name) {
+        Ok(found) => Ok(list.iter().position(|t| std::ptr::eq(t, found))),
+        Err(e) if list.iter().any(|t| template_names_match(&t.name, name)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether the Save Template button replaces the applied template: the box (as the command reads
+/// it) names the applied template, which is one of the user's. Any other name that is taken is
+/// refused by the command, never overwritten.
+pub(crate) fn save_replaces_applied(templates: &[Template], applied: &str, draft: &str) -> bool {
+    normalized_template_name(draft).is_some_and(|n| template_names_match(&n, applied) && template_name_taken(templates, &n, None))
+}
+
+/// The Save Template button: the module's settings under the name in the box, over the applied
+/// template when that is the name, otherwise as a new one.
+pub(crate) fn save_template_from_box(app: &mut LccApp, draft: &str) -> Result<Value, String> {
+    let replace = save_replaces_applied(&app.ui.slides.templates, &app.ui.slides.template, draft);
+    app.run("slideshow.saveTemplate", json!({"name": draft, "replace": replace}))
 }
 
 fn saved_list(app: &LccApp) -> Vec<lcc_engine::creations::SavedCreation> {
     lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Slideshow))
 }
 
-/// `name`, or `name (2)`, `name (3)`… — the first no saved slideshow has.
-fn unused_saved_name(app: &LccApp, name: &str) -> String {
-    let taken = |n: &str| lcc_engine::creations::find_creation(&app.session, lcc_layout::CreationKind::Slideshow, n).is_some();
-    if !taken(name) {
-        return name.to_string();
-    }
-    (2..10_000).map(|k| format!("{name} ({k})")).find(|n| !taken(n)).unwrap_or_else(|| format!("{name} (copy)"))
-}
+/// How many passes that fail to move a library's old saved slideshows into its catalog are tried before the
+/// move waits for the next start (or another library): a catalog that refuses saves (read-only, a full disk)
+/// is not asked again on every frame and every command.
+pub(crate) const MAX_SAVED_PASSES: u8 = 3;
 
 /// Move the saved slideshows an older state file kept into the catalog (once they are saved there).
-/// Nothing leaves the old list until its catalog entry exists: with no library open, or a save
-/// that fails, the entry stays and is tried again; a blank name becomes "Saved Slideshow" and a
-/// taken one "(2)", as templates are renamed, and one already there with the same photos is the
-/// earlier move and is not repeated.
+/// Nothing leaves the old list until its catalog entry exists: with no library open, or a save that
+/// fails, the entry stays (listed in the module's Saved Slideshows column as not moved yet) and is tried
+/// again, at most [`MAX_SAVED_PASSES`] times for a library; a blank name becomes "Saved Slideshow" and a
+/// taken one "(2)", as templates are renamed, and one already there with the same photos is the earlier
+/// move and is not repeated. The first failure is told once (a message and the log).
 pub(crate) fn migrate_saved(app: &mut LccApp) {
     migrate_saved_with(app, &mut |app, name, s| {
         app.run("creation.save", json!({"kind": "slideshow", "name": name, "settings": s.settings, "ids": s.photos})).map(|_| ())
@@ -224,8 +262,13 @@ pub(crate) fn migrate_saved_with(app: &mut LccApp, save: &mut dyn FnMut(&mut Lcc
     if app.ui.slides.saved.is_empty() || !crate::slideshow_show::library_ready(app) {
         return;
     }
+    let key = crate::slideshow_show::library_key(app).unwrap_or_default();
+    if matches!(&app.ui.slides.saved_failures, Some((k, n)) if *k == key && *n >= MAX_SAVED_PASSES) {
+        return;
+    }
     let old = std::mem::take(&mut app.ui.slides.saved);
     let mut left = Vec::new();
+    let mut first_error: Option<String> = None;
     for s in old {
         let name = if s.name.trim().is_empty() { "Saved Slideshow".to_string() } else { s.name.trim().to_string() };
         let photos: Vec<PhotoId> = s.photos.iter().map(|i| PhotoId(*i)).collect();
@@ -234,22 +277,43 @@ pub(crate) fn migrate_saved_with(app: &mut LccApp, save: &mut dyn FnMut(&mut Lcc
         {
             continue;
         }
-        let name = unused_saved_name(app, &name);
-        match save(app, &name, &s) {
-            Ok(()) => {}
-            Err(e) => {
-                if app.ui.slides.saved_error.as_deref() != Some(e.as_str()) {
-                    log::warn!("saved slideshow {:?} could not move into the catalog (it is kept and tried again): {e}", s.name);
-                    app.ui.slides.saved_error = Some(e);
-                }
-                left.push(s);
-            }
+        let name = lcc_engine::cmd::metadata_files::free_name(&name, |n| {
+            lcc_engine::creations::find_creation(&app.session, lcc_layout::CreationKind::Slideshow, n).is_some()
+        });
+        if let Err(e) = save(app, &name, &s) {
+            log::warn!("saved slideshow {:?} could not move into the catalog (it is kept and tried again): {e}", s.name);
+            first_error.get_or_insert(e);
+            left.push(s);
         }
     }
-    if left.is_empty() {
-        app.ui.slides.saved_error = None;
-    }
     app.ui.slides.saved = left;
+    let Some(why) = first_error else {
+        app.ui.slides.saved_error = None;
+        app.ui.slides.saved_failures = None;
+        return;
+    };
+    let passes = match app.ui.slides.saved_failures.take() {
+        Some((k, n)) if k == key => n.saturating_add(1),
+        _ => 1,
+    };
+    app.ui.slides.saved_failures = Some((key, passes));
+    // told once per cause (a message and the log), not on every pass
+    if app.ui.slides.saved_error.as_deref() != Some(why.as_str()) {
+        let n = app.ui.slides.saved.len();
+        let text = crate::i18n::tr_format!(
+            "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}",
+            n = n,
+            e = why
+        );
+        let at = now(app);
+        app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, text, at));
+        app.ui.slides.saved_error = Some(why);
+    }
+    if passes >= MAX_SAVED_PASSES {
+        log::warn!(
+            "saved slideshows: moving them into the catalog failed {passes} times; they stay listed and are tried again when the app starts or another library opens"
+        );
+    }
 }
 
 fn open_saved(app: &mut LccApp, p: &Value) -> Result<Value, String> {
@@ -284,10 +348,12 @@ pub(crate) fn state_json(app: &mut LccApp) -> Value {
         "photos": photos,
         "playing": s.playing.as_ref().map(|p| json!({"full": p.full, "paused": p.paused_at.is_some(), "slides": p.plan.segments.len()})),
         "canPlayMusic": lcc_classic_slideshow::music::CAN_PLAY,
-        // what the earlier settings left behind that did not come over (in the user's language), and the
-        // saved slideshows still waiting to move into the catalog
-        "earlierSettingsNotes": s.legacy_report,
+        // what the earlier settings left behind that did not come over (in the user's language, and
+        // typed), and the saved slideshows still waiting to move into the catalog
+        "earlierSettingsNotes": s.legacy_report.iter().map(crate::slideshow_show::issue_text).collect::<Vec<_>>(),
+        "earlierSettingsIssues": s.legacy_report,
         "savedPending": s.saved.len(),
+        "savedPendingNames": s.saved.iter().map(|x| x.name.clone()).collect::<Vec<_>>(),
     })
 }
 
@@ -414,47 +480,15 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "slideshow.applyTemplate" => {
             let name = name_param(p)?;
-            // the exact name first, else any case (a request names a template the same way)
+            // the same lookup a request's `template` uses: the exact name, else any case, and two of a name are refused
             let all = all_templates(app);
-            let t = all
-                .iter()
-                .find(|t| t.name == name)
-                .or_else(|| all.iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
-                .ok_or_else(|| format!("no template named {name}"))?;
+            let t = find_template(&all, &name)?;
             let (settings, name) = (t.settings.clone().sanitized(), t.name.clone());
             app.ui.slides.settings = settings;
             app.ui.slides.template = name;
             Ok(state_json(app))
         }
-        "slideshow.saveTemplate" => {
-            let name = name_param(p)?;
-            if builtin_templates().iter().any(|t| t.name == name) {
-                return Err(format!("{name} is a built-in template; choose another name"));
-            }
-            let replace = match p.get("replace") {
-                None | Some(Value::Null) => false,
-                Some(v) => v.as_bool().ok_or_else(|| format!("`replace` must be true or false, not {v}"))?,
-            };
-            let settings = app.ui.slides.settings.clone();
-            let given = crate::template_browser::folder_param(&app.ui.slides.template_folders, p)?;
-            let list = &mut app.ui.slides.templates;
-            match list.iter_mut().find(|t| t.name == name) {
-                // a saved template is only replaced when the caller says so: the name typed in the
-                // module's box must not silently overwrite another template's settings
-                Some(_) if !replace => {
-                    return Err(format!("a template named {name} already exists (give `replace: true` to overwrite its settings)"));
-                }
-                Some(t) => {
-                    t.settings = settings;
-                    if let Some(f) = given {
-                        t.folder = f;
-                    }
-                }
-                None => list.push(Template { name: name.clone(), folder: given.flatten(), settings }),
-            }
-            app.ui.slides.template = name;
-            Ok(state_json(app))
-        }
+        "slideshow.saveTemplate" => save_template(app, p),
         "slideshow.createTemplateFolder" | "slideshow.renameTemplateFolder" | "slideshow.deleteTemplateFolder" | "slideshow.moveTemplate" => {
             let op = match id {
                 "slideshow.createTemplateFolder" => "create",
@@ -467,11 +501,13 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "slideshow.deleteTemplate" => {
             let name = name_param(p)?;
-            let before = app.ui.slides.templates.len();
-            app.ui.slides.templates.retain(|t| t.name != name);
-            if before == app.ui.slides.templates.len() {
-                return Err(format!("no user template named {name}"));
-            }
+            match user_template_index(app, &name)? {
+                Some(at) => app.ui.slides.templates.remove(at),
+                None if template_name_taken(&builtin_templates(), &name, None) => {
+                    return Err(format!("{name} is a built-in template and cannot be deleted"));
+                }
+                None => return Err(format!("no user template named {name}")),
+            };
             Ok(state_json(app))
         }
         "slideshow.saveSlideshow" => {
@@ -582,8 +618,52 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// `slideshow.saveTemplate {name, folder?, replace?}`: the module's settings as a user template. A name
+/// that is a template's already (any case, built-in or yours) is refused: a built-in one always, one of
+/// yours unless `replace` is true (the name typed in the module's box must not overwrite another
+/// template's settings). At most [`crate::slideshow_show::MAX_USER_TEMPLATES`] are kept.
+fn save_template(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let name = name_param(p)?;
+    if template_name_taken(&builtin_templates(), &name, None) {
+        return Err(format!("{name} is a built-in template; choose another name"));
+    }
+    let replace = match p.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| format!("`replace` must be true or false, not {v}"))?,
+    };
+    let settings = app.ui.slides.settings.clone();
+    let given = crate::template_browser::folder_param(&app.ui.slides.template_folders, p)?;
+    let at = user_template_index(app, &name)?;
+    let list = &mut app.ui.slides.templates;
+    let saved = match at {
+        Some(_) if !replace => {
+            return Err(crate::i18n::tr_format!(
+                "A template named {name} already exists: choose another name (a script can give `replace: true` to overwrite it)",
+                name = name
+            ));
+        }
+        Some(i) => {
+            let t = list.get_mut(i).ok_or("the template is gone")?;
+            t.settings = settings;
+            if let Some(f) = given {
+                t.folder = f;
+            }
+            t.name.clone()
+        }
+        None => {
+            if list.len() >= crate::slideshow_show::MAX_USER_TEMPLATES {
+                return Err(format!("at most {} user templates", crate::slideshow_show::MAX_USER_TEMPLATES));
+            }
+            list.push(Template { name: name.clone(), folder: given.flatten(), settings });
+            name
+        }
+    };
+    app.ui.slides.template = saved;
+    Ok(state_json(app))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Out {
+pub(crate) enum Out {
     Jpeg,
     Pdf,
     Video,
@@ -592,16 +672,18 @@ enum Out {
 /// The toolbar's and menus' `slideshow.exportJpeg` / `exportPdf` / `exportVideo`: `slideshow.export`
 /// with the format fixed. Every parameter `slideshow.export` takes is passed on as given (so a
 /// misspelled one is refused there, once, by the one parser), except `format`: for a video it is
-/// the codec (`h264` | `prores`, as `codec`), for the others it is not a parameter. `size` is the
-/// long side in pixels for all three, a video's too (it was a video's height before #2065).
-/// Without `dir` or `path` a folder dialog asks.
+/// the codec (`h264` | `prores`, as `codec`), for the others it can only repeat what the command
+/// makes. A `format` that says otherwise is refused ([`export_request`]). `size` is the long side in
+/// pixels for all three, a video's too (it was a video's height before #2065). Without `dir` or
+/// `path` a folder dialog asks.
 fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
     let id = match out {
         Out::Jpeg => "slideshow.exportJpeg",
         Out::Pdf => "slideshow.exportPdf",
         Out::Video => "slideshow.exportVideo",
     };
-    let given = |k: &str| p.get(k).and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty());
+    let request = export_request(id, p, out)?;
+    let given = |k: &str| request.get(k).and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty());
     if !given("dir") && !given("path") {
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Export Slideshow"));
         return match crate::pick::ask(app, id, p, "dir", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])) {
@@ -613,21 +695,53 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
             crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}")),
         };
     }
-    let mut q = p.as_object().cloned().unwrap_or_default();
-    let codec = q.remove("format");
-    let format = match out {
-        Out::Jpeg => "jpeg",
-        Out::Pdf => "pdf",
-        Out::Video => {
-            if let Some(c) = codec {
-                q.insert("codec".into(), c);
-            }
-            "video"
-        }
-    };
-    q.insert("format".into(), json!(format));
-    let req = lcc_classic_slideshow::request::parse_export(&Value::Object(q))?;
+    let req = lcc_classic_slideshow::request::parse_export(&request)?;
     crate::slideshow_show::start_export(app, &req)
+}
+
+/// The `slideshow.export` request a wrapper command stands for: `p` with `format` fixed to the
+/// command's, and for a video the `format` given (`h264` | `prores`) as its `codec`. Refused, not
+/// quietly dropped or overwritten: a `format` that is not the command's own (`exportPdf {format:
+/// "jpeg"}`), a `format` and a `codec` that name different codecs, and parameters that are not an object.
+pub(crate) fn export_request(id: &str, p: &Value, out: Out) -> Result<Value, String> {
+    let mut q = match p {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(o) => o.clone(),
+        other => return Err(format!("{id}: parameters must be an object, not {other}")),
+    };
+    let given = match q.remove("format") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(f)) => Some(f.trim().to_string()),
+        Some(other) => return Err(format!("{id}: `format` must be text, not {other}")),
+    };
+    let says = |names: &[&str]| given.as_deref().is_none_or(|f| f.is_empty() || names.iter().any(|n| f.eq_ignore_ascii_case(n)));
+    let (format, own) = match out {
+        Out::Jpeg => ("jpeg", &["jpeg", "jpg"][..]),
+        Out::Pdf => ("pdf", &["pdf"][..]),
+        Out::Video => ("video", &["video", "movie"][..]),
+    };
+    match out {
+        Out::Video => {
+            // `format: "video"` repeats what the command makes; anything else names the codec
+            if let Some(codec) = given.as_deref().filter(|f| !f.is_empty() && !says(own)) {
+                match q.get("codec").and_then(Value::as_str).map(str::trim) {
+                    Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case(codec) => {
+                        return Err(format!("{id}: `format` ({codec}) and `codec` ({c}) both name the codec and differ: give one"));
+                    }
+                    _ => {
+                        q.insert("codec".into(), json!(codec));
+                    }
+                }
+            }
+        }
+        _ if !says(own) => {
+            let other = given.as_deref().unwrap_or_default();
+            return Err(format!("{id} makes a {format} slideshow: `format` {other:?} conflicts (use slideshow.export, or leave `format` out)"));
+        }
+        _ => {}
+    }
+    q.insert("format".into(), json!(format));
+    Ok(Value::Object(q))
 }
 
 fn c32(c: [u8; 3], a: f32) -> Color32 {
@@ -733,14 +847,24 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
 
     let b = &s.backdrop;
     p.rect_filled(slide, 0.0, c32(b.color, alpha));
-    if b.image_opacity > 0.0
-        && let Some(bg) = backdrop_texture(ui.ctx(), &b.image)
-    {
-        let [bw, bh] = bg.size().map(|v| v.max(1) as f32);
-        let k = (slide.width() / bw).max(slide.height() / bh).max(1e-6);
-        let (u, v) = ((slide.width() / k / bw).min(1.0), (slide.height() / k / bh).min(1.0));
-        let uv = egui::Rect::from_min_max(egui::pos2((1.0 - u) / 2.0, (1.0 - v) / 2.0), egui::pos2((1.0 + u) / 2.0, (1.0 + v) / 2.0));
-        p.image(bg.id(), slide, uv, Color32::from_white_alpha((b.image_opacity * alpha * 255.0).clamp(0.0, 255.0) as u8));
+    if b.image_opacity > 0.0 {
+        match backdrop_texture(ui.ctx(), &b.image) {
+            Ok(Some(bg)) => {
+                let [bw, bh] = bg.size().map(|v| v.max(1) as f32);
+                let k = (slide.width() / bw).max(slide.height() / bh).max(1e-6);
+                let (u, v) = ((slide.width() / k / bw).min(1.0), (slide.height() / k / bh).min(1.0));
+                let uv = egui::Rect::from_min_max(egui::pos2((1.0 - u) / 2.0, (1.0 - v) / 2.0), egui::pos2((1.0 + u) / 2.0, (1.0 + v) / 2.0));
+                p.image(bg.id(), slide, uv, Color32::from_white_alpha((b.image_opacity * alpha * 255.0).clamp(0.0, 255.0) as u8));
+            }
+            Ok(None) => {}
+            // the export refuses this picture: the slide being designed says so rather than showing one the export will not make
+            // (not over a show that is playing full screen, which is for the audience)
+            Err(e) if !app.ui.slides.playing.as_ref().is_some_and(|pl| pl.full) => {
+                let note = crate::i18n::tr_format!("The backdrop picture cannot be used, so an export would refuse it: {e}", e = e);
+                p.text(slide.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, note, egui::FontId::proportional(12.0), Color32::from_rgb(235, 130, 110));
+            }
+            Err(_) => {}
+        }
     }
     if b.wash && b.wash_opacity > 0.0 {
         let a = b.wash_angle.to_radians();
@@ -992,8 +1116,9 @@ pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
 fn run_reporting(app: &mut LccApp, ctx: &egui::Context, id: &str) {
     match app.run(id, json!({})) {
         Ok(v) => {
-            // (an export says `warning`, a show `music`)
-            if let Some(w) = v.get("warning").or_else(|| v.get("music")).and_then(Value::as_str) {
+            // (a show says `music`; an export's `warning` is toasted when the export ends, where the
+            // menus' exports get it too: slideshow_show::start_export)
+            if let Some(w) = v.get("music").and_then(Value::as_str) {
                 app.toast(ctx, w.to_string());
             }
         }
@@ -1106,8 +1231,7 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
         crate::access::label(&r, "Template name");
         if ui.button(crate::i18n::tr("Save Template")).clicked() {
             // saving over the template that is applied updates it; any other name that is taken is refused
-            let replace = app.ui.slides.templates.iter().any(|t| t.name == draft) && app.ui.slides.template == draft;
-            if let Err(e) = app.run("slideshow.saveTemplate", json!({"name": draft, "replace": replace})) {
+            if let Err(e) = save_template_from_box(app, &draft) {
                 app.toast_error(ui.ctx(), e);
             }
         }
@@ -1133,8 +1257,8 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     if !app.ui.slides.legacy_report.is_empty() {
         egui::CollapsingHeader::new(crate::i18n::tr("Earlier settings not brought over")).id_salt("slideshow-legacy-report").show(ui, |ui| {
-            for line in &app.ui.slides.legacy_report {
-                ui.label(egui::RichText::new(line.as_str()).color(Tokens::get(ui.ctx()).text_dim));
+            for issue in &app.ui.slides.legacy_report {
+                ui.label(egui::RichText::new(crate::slideshow_show::issue_text(issue)).color(Tokens::get(ui.ctx()).text_dim));
             }
         });
     }
@@ -1154,6 +1278,11 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
                 let _ = app.run("slideshow.deleteSaved", json!({"id": id}));
             }
         });
+    }
+    // old saved slideshows the catalog would not take yet: listed, not hidden (they are tried again later)
+    for old in &app.ui.slides.saved {
+        let line = crate::i18n::tr_format!("{name} ({n}): not in the catalog yet", name = old.name.trim(), n = old.photos.len());
+        ui.label(egui::RichText::new(line).color(Tokens::get(ui.ctx()).text_dim));
     }
     if ui.button(crate::i18n::tr("Create Saved Slideshow")).clicked() {
         let name = if draft.trim().is_empty() { crate::i18n::tr_format!("Slideshow {n}", n = count + 1) } else { draft.clone() };
@@ -1472,7 +1601,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!h.app.ui.slides.export_busy, "export did not finish");
-        h.app.ui.slides.export_outcome().unwrap()
+        // what `slideshow.exportStatus` says the last export ended with: its result, or `{error}`
+        let st = ok(h, "slideshow.exportStatus", json!({}));
+        assert_eq!(st["running"], false, "{st}");
+        match st.get("result") {
+            Some(r) => r.clone(),
+            None => json!({"error": st["error"]}),
+        }
     }
 
     fn has_widget(h: &Headless, id: &str) -> bool {

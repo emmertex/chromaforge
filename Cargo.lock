@@ -4779,6 +4779,7 @@ dependencies = [
  "dhat",
  "lcc-brand",
  "lcc-camdb",
+ "lcc-classic-slideshow",
  "lcc-codecs",
  "lcc-color",
  "lcc-colourfit",

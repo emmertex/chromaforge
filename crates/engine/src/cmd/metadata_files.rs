@@ -367,8 +367,9 @@ impl FreeNames {
     }
 }
 
-/// `name`, or `name (2)`, `name (3)`… — the first `taken` doesn't know.
-pub(crate) fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+/// `name`, or `name (2)`, `name (3)`… — the first `taken` doesn't know. (Public: the Slideshow
+/// module names its templates and saved slideshows the same way.)
+pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) {
         return name.to_string();
     }

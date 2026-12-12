@@ -125,7 +125,16 @@ pub fn tick(app: &mut LccApp) {
             Err(e) => log::warn!("reading originals: {e}"),
         }
     };
-    if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "readOriginals", cancel, work, done) {
+    // (a worker that died never reaches `done`, the step that lets the next batch start: it stops the
+    // reading for this library, with the reason, instead of leaving it "running" for good)
+    let died = |app: &mut LccApp, _ctx: &egui::Context, why: String| {
+        log::warn!("reading originals: {why}");
+        app.ui.originals.running = false;
+        app.ui.originals.idle = true;
+        app.ui.originals.total = 0;
+        app.ui.originals.run = None;
+    };
+    if let Err(e) = crate::tasks::spawn_tracked_died(app, LABEL, "readOriginals", cancel, work, done, died) {
         log::warn!("{e}");
         app.ui.originals.running = false;
         app.ui.originals.idle = true;
