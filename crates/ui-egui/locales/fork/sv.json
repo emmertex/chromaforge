@@ -813,6 +813,7 @@
   "Couldn't get the chosen files": "Kunde inte hämta de valda filerna",
   "Couldn't open the editor": "Kunde inte öppna redigeraren",
   "Couldn't open the file chooser:": "Kunde inte öppna filväljaren:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Det gick inte att avgöra från bildernas EXIF hur många exponeringar som togs vid varje position. Ställ in ”Foton per gaffling” i alternativen bredvid förhandsvisningen på antalet exponeringar i varje gaffling (till exempel 3); förhandsvisningen uppdateras.",
   "Country": "Land",
   "Country Code": "Landskod",
   "Country contains": "Landet innehåller",

@@ -27,6 +27,13 @@ use crate::{EngineError, Result, Session};
 pub const NO_BRACKET_SETS: &str =
     "no bracket sets among these photos: select stacks, or photos taken less than a second apart at different exposures";
 
+/// Why an HDR panorama merge with `bracket = 0` (auto) could not start: the photos' EXIF does not show how many
+/// exposures were shot at each position. The app's Photo Merge dialog recognises this text and tells the user where
+/// its "Photos per bracket" option is.
+pub const BRACKET_NOT_DETECTED: &str = "could not tell from the photos' EXIF how many exposures were shot at each position: \
+     set the photos per bracket (the `bracket` option; in the Photo Merge dialog, \"Photos per bracket\") to the number of \
+     exposures in each bracket, for example 3";
+
 /// Long edge of the frames of a preview merge.
 pub const PREVIEW_EDGE: usize = 1024;
 /// Photos a preview decodes at once.
@@ -478,12 +485,12 @@ impl MergeJob {
                     *bracket
                 } else {
                     // the bracket size from the photos' EXIF exposures (read without decoding them)
-                    let ev: Option<Vec<f64>> = self
+                    let shots: Vec<BracketExposure> = self
                         .sources
                         .iter()
-                        .map(|(_, path)| (self.read)(path).ok().and_then(|bytes| lcc_merge::frame::exif_exposure(&lcc_meta::extract(&bytes))))
+                        .map(|(_, path)| (self.read)(path).map(|bytes| BracketExposure::of(&lcc_meta::extract(&bytes))).unwrap_or_default())
                         .collect();
-                    ev.as_deref().and_then(detect_bracket).ok_or("could not detect the bracket size from EXIF; set it")?
+                    detect_bracket(&shots).ok_or(BRACKET_NOT_DETECTED)?
                 };
                 if !n.is_multiple_of(b) || n / b < 2 {
                     return Err(format!("{n} photos don't form brackets of {b} for at least two positions"));
@@ -908,10 +915,56 @@ fn panorama_output_pixel_limit(available: usize, frame_pixels: usize) -> std::re
 /// The smallest size [`fit_in_memory`] holds a panorama to (megapixels).
 pub(crate) const MIN_FITTED_MEGAPIXELS: f64 = 40.0;
 
-/// Bracket size from EXIF: the smallest period of the exposure sequence (≥ 2).
-pub fn detect_bracket(ev: &[f64]) -> Option<usize> {
-    let n = ev.len();
-    (2..=n / 2).find(|&b| n.is_multiple_of(b) && (0..n).all(|k| (ev[k] - ev[k % b]).abs() < 0.2) && (1..b).any(|k| (ev[k] - ev[0]).abs() > 0.5))
+/// One photo's exposure as its EXIF records it, for [`detect_bracket`]. Unknown or non-finite values are `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BracketExposure {
+    /// log2(exposure time × ISO / f-number²) ([`lcc_merge::frame::exif_exposure`]).
+    pub ev: Option<f64>,
+    /// Exif `ExposureBiasValue` (EV): the camera's exposure compensation, which auto-exposure bracketing offsets.
+    pub bias: Option<f64>,
+}
+
+impl BracketExposure {
+    pub fn of(m: &lcc_meta::Metadata) -> Self {
+        BracketExposure { ev: lcc_merge::frame::exif_exposure(m).filter(|v| v.is_finite()), bias: m.exposure_bias.filter(|v| v.is_finite()) }
+    }
+}
+
+/// How far two exposures may differ and still count as the same bracket step (EV): nominal shutter speeds and
+/// f-numbers are rounded (1/125 s is 1.06 EV from 1/60 s), and a step is ⅓ EV at least.
+const SAME_STEP_EV: f64 = 0.25;
+/// The spread a bracket needs (EV) to be one: a burst at one exposure is not.
+const MIN_BRACKET_SPREAD_EV: f64 = 0.5;
+
+/// Bracket size of an HDR panorama from its photos' EXIF, in shooting order: the smallest `b ≥ 2` that splits the
+/// photos into at least two runs of `b` that each step through the same exposures. A run's steps are read from the
+/// exposure compensation the camera wrote (auto-exposure bracketing offsets it), else from the exposures themselves,
+/// either absolute (manual exposure) or relative to the run's first photo: the camera meters each position of the
+/// panorama again in aperture priority, shutter priority, program or auto ISO, so the bracket's exposures shift from
+/// one position to the next while their steps stay put. `None` when no size fits.
+pub fn detect_bracket(shots: &[BracketExposure]) -> Option<usize> {
+    let n = shots.len();
+    let bias: Option<Vec<f64>> = shots.iter().map(|s| s.bias).collect();
+    let ev: Option<Vec<f64>> = shots.iter().map(|s| s.ev).collect();
+    (2..=n / 2).filter(|b| n.is_multiple_of(*b)).find(|&b| {
+        bias.as_deref().is_some_and(|v| repeats_steps(v, b, false))
+            || ev.as_deref().is_some_and(|v| repeats_steps(v, b, false) || repeats_steps(v, b, true))
+    })
+}
+
+/// Whether every run of `b` in `v` steps through the values of the first run (each taken relative to its run's first
+/// value when `relative`), and the first run spans a bracket's spread.
+fn repeats_steps(v: &[f64], b: usize, relative: bool) -> bool {
+    if b < 2 {
+        return false;
+    }
+    let at = |k: usize| -> Option<f64> {
+        let x = *v.get(k)?;
+        if relative { Some(x - *v.get(k - k % b)?) } else { Some(x) }
+    };
+    let Some(first) = at(0) else { return false };
+    let spread = (1..b).any(|k| at(k).is_some_and(|x| (x - first).abs() > MIN_BRACKET_SPREAD_EV));
+    spread && (0..v.len()).all(|k| matches!((at(k), at(k % b)), (Some(x), Some(y)) if (x - y).abs() < SAME_STEP_EV))
 }
 
 /// Render a merged DNG like the library will show it (default raw settings, optionally Auto
@@ -1111,8 +1164,9 @@ impl Session {
         if sources.len() < kind.min_photos() {
             return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos())));
         }
-        if matches!(kind, MergeKind::FocusStack { .. }) {
-            // each frame is aligned to its neighbour: shooting order, whatever order they were picked in
+        if matches!(kind, MergeKind::FocusStack { .. } | MergeKind::HdrPanorama { .. }) {
+            // each frame is aligned to its neighbour, or an HDR panorama's brackets are runs of consecutive shots:
+            // shooting order, whatever order they were picked in
             let key = |id: &PhotoId| self.catalog.photo(*id).map(|p| (p.captured.clone(), p.file_name.clone()));
             sources.sort_by_cached_key(|(id, _)| key(id));
         }

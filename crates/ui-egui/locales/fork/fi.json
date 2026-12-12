@@ -798,6 +798,7 @@
   "Couldn't get the chosen files": "Valittujen tiedostojen haku epäonnistui",
   "Couldn't open the editor": "Muokkausohjelman avaaminen epäonnistui",
   "Couldn't open the file chooser:": "Tiedostonvalitsimen avaaminen epäonnistui:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Kuvien EXIF-tiedoista ei selviä, montako valotusta kussakin kohdassa otettiin. Aseta tämän esikatselun vieressä olevista asetuksista ”Kuvia haarukointisarjaa kohden” kunkin haarukointisarjan valotusten määrään (esimerkiksi 3); esikatselu päivittyy.",
   "Country": "Maa",
   "Country Code": "Maakoodi",
   "Country contains": "Maa sisältää",

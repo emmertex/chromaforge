@@ -856,6 +856,7 @@
   "Couldn't get the chosen files": "Không lấy được các tệp đã chọn",
   "Couldn't open the editor": "Không mở được trình chỉnh sửa",
   "Couldn't open the file chooser:": "Không mở được hộp chọn tệp:",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "Không xác định được từ EXIF của ảnh số lần phơi sáng đã chụp ở mỗi vị trí. Trong tùy chọn bên cạnh bản xem trước này, đặt \"Ảnh mỗi nhóm bracket\" bằng số lần phơi sáng trong mỗi nhóm bracket (ví dụ 3); bản xem trước sẽ cập nhật.",
   "Country": "Quốc gia",
   "Country Code": "Mã quốc gia",
   "Country contains": "Quốc gia chứa",

@@ -234,6 +234,19 @@ pub fn delete_sources(app: &mut LccApp, id: u64) -> Result<Value, String> {
     Ok(r)
 }
 
+/// A merge error as the user reads it: an HDR panorama whose bracket size its photos' EXIF doesn't show (#2237) says
+/// where in the dialog to set it; other errors are shown as the engine words them.
+fn error_text(e: &str) -> String {
+    if e.contains(lcc_engine::merge::BRACKET_NOT_DETECTED) {
+        crate::i18n::tr(
+            "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.",
+        )
+        .to_string()
+    } else {
+        e.to_string()
+    }
+}
+
 fn refusal_text(r: &lcc_engine::merge::PixelShiftRefusal) -> String {
     use lcc_engine::merge::PixelShiftRefusal as R;
     use lcc_raw::pixel_shift::{HeaderError as H, SeriesError as S};
@@ -478,7 +491,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     Err(e) => {
                         app.ui.status = e.to_string();
-                        app.toast_error(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
+                        app.toast_error(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = error_text(&e.to_string()), what = what));
                     }
                 }
 
@@ -642,7 +655,10 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
                 );
             }
             if let Some(e) = &app.merge.error {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
+                // wrapped to the preview box: an explanation runs longer than one line
+                let galley = ui.painter().layout(error_text(e), t.font(13.0), t.text, (rect.width() - 32.0).max(1.0));
+                let at = rect.center() - galley.size() / 2.0;
+                ui.painter().galley(at, galley, t.text);
             }
             let info = app.merge.preview.as_ref().map(|p| p.3.clone());
             if let Some(info) = info {

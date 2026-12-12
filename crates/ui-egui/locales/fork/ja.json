@@ -792,6 +792,7 @@
   "Couldn't get the chosen files": "選択したファイルを取得できませんでした",
   "Couldn't open the editor": "エディターを開けませんでした",
   "Couldn't open the file chooser:": "ファイル選択画面を開けませんでした：",
+  "Couldn't tell from the photos' EXIF how many exposures were shot at each position. Set \"Photos per bracket\" in the options beside this preview to the number of exposures in each bracket (for example 3); the preview updates.": "写真の EXIF から、各位置で何枚の露出を撮影したか判別できませんでした。このプレビューの横のオプションで「ブラケットあたりの枚数」を各ブラケットの露出枚数（例: 3）に設定してください。プレビューが更新されます。",
   "Country": "国",
   "Country Code": "国コード",
   "Country contains": "国を含む",
