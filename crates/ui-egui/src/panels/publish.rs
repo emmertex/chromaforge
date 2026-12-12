@@ -492,10 +492,14 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }
+    // the photos sent are recorded while the run goes on (`pump`), so the grid's sections follow photo by photo
+    let live = plan.live.clone();
     // two tasks: the photos are sent and then recorded here, and only then is the service told the run is over, so
     // a `finish` that Quit Anyway cuts off loses no link
     let work = move |task: lcc_engine::activity::TaskHandle| plan.send_tracked(&task);
     let sent = |app: &mut LccApp, ctx: &egui::Context, sent: lcc_engine::cmd::publish::Sent| {
+        // what the pump hasn't recorded yet is recorded below, with the sidecars and Immich links
+        app.publish_live = None;
         // links that can't be saved are told in the report; the service still hears the run is over
         let warnings = match lcc_engine::cmd::publish::record(&mut app.session, &sent.out) {
             Ok(w) => w,
@@ -517,9 +521,37 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
             app.toast_error(ctx, e);
         }
     };
-    if let Err(e) = crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
-        app.toast_error(ctx, e);
+    match crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
+        Ok(_) => app.publish_live = Some((live, ctx.input(|i| i.time))),
+        Err(e) => app.toast_error(ctx, e),
     }
+}
+
+/// How often a running publish's sent photos are recorded: each record changes the catalog, and the counts of the
+/// collections on screen follow it, so not every frame.
+const LIVE_EVERY_S: f64 = 1.0;
+
+/// While a publish runs: record the photos it has sent, at most once a second, so the published collection's sections
+/// (New, Modified, Published, Deleted to Remove) and the Publish Services counts follow the run photo by photo, as in
+/// Lightroom Classic. The rest is recorded when the run's photos are all sent.
+pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
+    let Some((live, at)) = app.publish_live.clone() else { return };
+    let now = ctx.input(|i| i.time);
+    if now - at < LIVE_EVERY_S {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_EVERY_S - (now - at)));
+        return;
+    }
+    if live.waiting() == 0 {
+        app.publish_live = Some((live, now));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_EVERY_S));
+        return;
+    }
+    match lcc_engine::cmd::publish::record_live(&mut app.session, &live) {
+        Ok(_) => ctx.request_repaint(),
+        // left waiting: the run's end records them
+        Err(e) => log::warn!("publish: recording the photos sent so far: {e}"),
+    }
+    app.publish_live = Some((live, now));
 }
 
 /// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.

@@ -162,6 +162,7 @@ pub mod sidecar;
 mod sidecar_owner;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
+mod skip_record;
 pub mod slideshow_legacy;
 pub mod smart;
 pub mod smart_masks;
@@ -571,6 +572,9 @@ pub struct Session {
     /// Reading the source colour of photos imported before it was read (`photo.readSourceColour`, `sourceColour.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) colour_scan: source_colour_scan::ColourScan,
+    /// Photos the background jobs failed for on their own account (an original that is away, a picture that can't be
+    /// decoded), remembered across launches so they are not tried at every start ([`skip_record`], issue #2236).
+    pub(crate) skips: skip_record::SkipRecord,
     /// Photo ▸ Enhance jobs on worker threads (`enhance.rawDetails`, `enhance.superResolution`, `enhance.pump`).
     pub(crate) enhance: enhance::EnhanceJobs,
     /// Copied develop settings for Paste: the copied photo's whole settings (JSON, portable: a flat-field
@@ -1029,6 +1033,7 @@ impl Session {
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             colour_scan: Default::default(),
+            skips: Default::default(),
             enhance: Default::default(),
             clipboard: None,
             clipboard_dims: None,

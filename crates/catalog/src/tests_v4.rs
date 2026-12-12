@@ -444,6 +444,104 @@ fn loading_reads_the_store_from_memory() {
     assert!(crate::db::MemFile::read(&s.path().join("missing"), u64::MAX).is_err());
 }
 
+/// A store too large to read into memory first (issue #2244: 5 GB on an external hard disk, 38 minutes page by page)
+/// loads the same catalog read in large pieces, each part of the file once.
+#[test]
+fn a_store_too_large_for_memory_loads_the_same_catalog_read_in_pieces() {
+    let s = Scratch::new("pieces");
+    let want = {
+        let (mut j, mut c, _) = open(s.path());
+        fill(&mut j, &mut c, 2000);
+        j.snapshot(&c).unwrap();
+        c.to_snapshot()
+    };
+    let p = s.path().join(DB_FILE);
+    let mut db = crate::db::CatalogDb::open(&p).unwrap();
+    db.set_memory_max(0);
+    let (got, _, bad) = db.load().unwrap();
+    assert_eq!(bad, 0);
+    assert_eq!(got.to_snapshot(), want, "the same catalog as read from memory");
+    assert!(crate::progress::opening().is_none_or(|o| o.library != p.display().to_string()), "the load's progress went with it");
+    // and the store still opens as usual afterwards (nothing was written into it but redb's own marks)
+    let (_j, again, r) = open(s.path());
+    assert_eq!((r.failed, again.to_snapshot()), (0, want));
+}
+
+/// Issue #2244: the reporter's 5.1 GB store, on a computer of 16 GB or more (theirs has 64), is read into memory front to
+/// back in one pass rather than in pieces some of which run out; a computer that doesn't say keeps the fixed limit, and
+/// no figure for the memory panics or gives a load nothing.
+#[test]
+fn a_store_of_five_gigabytes_is_read_whole_on_a_computer_with_the_memory_for_it() {
+    use crate::db::load_memory_for;
+    let store = 5_111_705_600u64;
+    if cfg!(target_pointer_width = "64") {
+        assert!(load_memory_for(Some(64 << 30)) >= store);
+        assert!(load_memory_for(Some(16 << 30)) >= store);
+        assert!(load_memory_for(Some(8 << 30)) <= 4 << 30, "half an 8 GB computer at most");
+        assert_eq!(load_memory_for(None), 4 << 30);
+    }
+    for total in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let max = load_memory_for(total);
+        assert!(max >= 256 << 20, "{total:?}: {max}");
+    }
+}
+
+/// [`crate::db::ChunkedFile`] as redb's storage: every read gives the file's bytes whichever pieces it spans, each
+/// piece is read from the file once, a write is seen by the next read, what doesn't fit the budget is read as asked,
+/// and no offset or length redb could ask for panics.
+#[test]
+fn the_piecewise_store_reads_each_piece_once_and_never_serves_old_bytes() {
+    use crate::db::{ChunkedFile, MemFile};
+    use redb::StorageBackend;
+    let s = Scratch::new("chunked");
+    let path = s.path().join("bytes");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let len = bytes.len() as u64;
+    let f = ChunkedFile::with_chunk(MemFile::read(&path, u64::MAX).unwrap(), u64::MAX, 64 << 10).unwrap();
+    let reads = f.file_reads();
+    assert_eq!(f.len().unwrap(), len);
+    // pages in a scattered order, some across a piece's edge
+    for k in 0..400u64 {
+        let off = (k * 7919 * 4096 + 4000 * (k % 3)) % (len - 5000);
+        let mut out = vec![0u8; 4096 + (k % 5) as usize * 100];
+        f.read(off, &mut out).unwrap();
+        assert_eq!(out, bytes[off as usize..off as usize + out.len()], "read at {off}");
+    }
+    let pieces = len.div_ceil(64 << 10);
+    let (n, read) = reads.get();
+    assert!(n <= pieces, "{n} reads of the file for {pieces} pieces");
+    assert!(read <= len, "each piece read once: {read} of {len} bytes");
+    // a write is seen by the next read, across a piece's edge too
+    let edge = (64 << 10) - 10;
+    f.write(edge, &[0xAB; 20]).unwrap();
+    let mut out = [0u8; 40];
+    f.read(edge - 10, &mut out).unwrap();
+    assert_eq!(&out[10..30], &[0xAB; 20]);
+    assert_eq!(&out[..10], &bytes[edge as usize - 10..edge as usize]);
+    // hostile offsets and lengths: errors, never a panic
+    let mut buf = [0u8; 16];
+    for off in [len - 8, len, len + 1, u64::MAX - 4, u64::MAX] {
+        assert!(f.read(off, &mut buf).is_err(), "read at {off}");
+    }
+    f.read(len - 16, &mut buf).unwrap();
+    f.read(0, &mut []).unwrap();
+    f.write(len, &[]).unwrap();
+    // shrunk and grown: the pieces held are let go
+    f.set_len(1000).unwrap();
+    assert!(f.read(990, &mut buf).is_err());
+    f.set_len(2000).unwrap();
+    f.read(1500, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16], "new bytes are zero, not the old ones");
+
+    // no budget: every read goes to the file as asked, with the same bytes
+    let g = ChunkedFile::with_chunk(MemFile::read(&path, u64::MAX).unwrap(), 0, 64 << 10).unwrap();
+    let mut out = vec![0u8; 5000];
+    g.read(64_000, &mut out).unwrap();
+    assert_eq!(out, bytes[64_000..69_000]);
+    assert_eq!(g.file_reads().get(), (2, 5000), "two pieces spanned, read as asked");
+}
+
 #[test]
 fn a_store_changed_by_another_writer_is_rewritten_whole() {
     // (the app allows one session per library, `LibraryLock`; this is the store's own guard)
