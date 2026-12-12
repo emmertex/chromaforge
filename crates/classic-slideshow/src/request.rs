@@ -15,8 +15,8 @@ use lcc_raster::Rgba8;
 use serde_json::{Value, json};
 
 use crate::compose::{MAX_EDGE, compose_slide, compose_title};
-use crate::export::{Prepared, VideoFormat, load_background, render_box};
-use crate::settings::Settings;
+use crate::export::{Prepared, VideoFormat, backdrop, checked_name, render_box, safe_name};
+use crate::settings::{Settings, resolve_settings};
 use crate::tokens::SlideInfo;
 
 /// Long side of a slide when the request names no size.
@@ -66,7 +66,9 @@ pub struct ExportRequest {
     pub kind: Kind,
     /// The folder the files go into.
     pub dir: PathBuf,
-    /// File name (PDF / movie) or prefix (`<name>-001.jpg`); `None`: the caller's default.
+    /// File name without extension (PDF / movie) or prefix (`<name>-001.jpg`), exactly as written
+    /// ([`checked_name`] refused anything that would have had to change); `None`: the caller's
+    /// default.
     pub name: Option<String>,
     pub size: Size,
     pub quality: u8,
@@ -114,16 +116,45 @@ pub fn ids_param(p: &Value) -> Result<Option<Vec<PhotoId>>, String> {
     }
 }
 
-/// The size keys: `width` + `height`, or `size` (the long side).
+/// The size keys: `width` + `height`, or `size` (the long side), not both.
 fn size_param(p: &Value) -> Result<Size, String> {
     let max = MAX_EDGE as u64;
     let (w, h, side) = (whole(p, "width", 16, max)?, whole(p, "height", 16, max)?, whole(p, "size", 16, max)?);
     Ok(match (w, h, side) {
-        (Some(w), Some(h), _) => Size::Exact(w as usize, h as usize),
+        (Some(_), Some(_), Some(_)) => return Err("give `size` (the long side) or `width` + `height`, not both".into()),
+        (Some(w), Some(h), None) => Size::Exact(w as usize, h as usize),
         (Some(_), None, _) | (None, Some(_), _) => return Err("give both `width` and `height`, or `size` (the long side)".into()),
         (None, None, Some(s)) => Size::Long(s as usize),
         (None, None, None) => Size::Long(DEFAULT_SIDE),
     })
+}
+
+/// The parameters `slideshow.export` takes.
+const EXPORT_KEYS: &[&str] =
+    &["format", "path", "dir", "name", "size", "width", "height", "quality", "fps", "codec", "container", "ids", "wait", "template", "settings"];
+/// The parameters `slideshow.renderSlide` takes.
+const SLIDE_KEYS: &[&str] = &["id", "title", "size", "width", "height", "path", "template", "settings"];
+
+/// `Err` for a parameter of `p` that isn't in `known`: a misspelled `quailty` or `Wait` would
+/// otherwise take its default (and a misspelled `wait` turn a blocking export into a background one).
+fn known_keys(p: &Value, known: &[&str]) -> Result<(), String> {
+    let Some(o) = p.as_object() else { return Ok(()) };
+    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(match k.as_str() {
+            "fullScreen" | "fullscreen" => "`fullScreen` is no longer a setting: a slideshow PDF opens as an ordinary document".into(),
+            "speed" => "`speed` is no longer a setting: AV1 slideshow movies are not made any more".into(),
+            _ => format!("unknown parameter `{k}` (one of {})", known.join(", ")),
+        });
+    }
+    Ok(())
+}
+
+/// A video container name (`mp4`, `mov`, …) as its format; WebM is refused with its reason.
+fn container_format(c: &str) -> Result<VideoFormat, String> {
+    if c.eq_ignore_ascii_case("webm") {
+        return Err("WebM (AV1) slideshow movies are no longer made: use \"mp4\" (H.264 with sound) or \"mov\" (ProRes)".into());
+    }
+    VideoFormat::parse(c)
 }
 
 fn extension(path: &Path) -> String {
@@ -132,22 +163,22 @@ fn extension(path: &Path) -> String {
 
 /// Check a `slideshow.export` request: `{format: "pdf"|"jpeg"|"video", path | dir (+ name), size?
 /// | width? + height?, quality?, fps?, codec?: "h264"|"prores", ids?, wait?, template?, settings?}`.
+/// `size` is the long side in pixels (the other from the slide's aspect), for a movie too; a
+/// parameter that isn't one of these is an error.
 pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
     if !p.is_object() {
         return Err("parameters must be an object".into());
     }
+    known_keys(p, EXPORT_KEYS)?;
     let format = string(p, "format")?.ok_or("missing `format` (\"pdf\", \"jpeg\" or \"video\")")?;
-    let codec = match (string(p, "codec")?, string(p, "container")?) {
-        (Some(c), _) => Some(VideoFormat::parse(c)?),
-        (None, Some(c)) if c.eq_ignore_ascii_case("webm") => {
-            return Err("WebM (AV1) slideshow movies are no longer made: use \"mp4\" (H.264 with sound) or \"mov\" (ProRes)".into());
-        }
-        (None, Some(c)) => Some(VideoFormat::parse(c)?),
+    let codec = match (string(p, "codec")?.map(VideoFormat::parse).transpose()?, string(p, "container")?.map(container_format).transpose()?) {
+        (Some(a), Some(b)) if a != b => return Err("`codec` and `container` name different movies: give one".into()),
+        (Some(a), _) | (None, Some(a)) => Some(a),
         (None, None) => None,
     };
     let path = string(p, "path")?.map(PathBuf::from);
     let dir = string(p, "dir")?.map(PathBuf::from);
-    let mut name = string(p, "name")?.map(str::to_string);
+    let mut name = string(p, "name")?.map(checked_name).transpose()?;
     let kind = match format.to_ascii_lowercase().as_str() {
         "jpeg" | "jpg" => Kind::Jpeg,
         "pdf" => Kind::Pdf,
@@ -165,14 +196,24 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
         }
         other => return Err(format!("unknown format \"{other}\" (pdf, jpeg or video)")),
     };
+    if codec.is_some() && !matches!(kind, Kind::Video(_)) {
+        return Err("`codec` and `container` are for video exports only".into());
+    }
     let dir = match (kind, path, dir) {
         (_, Some(_), Some(_)) => return Err("give `path` or `dir`, not both".into()),
         (_, None, None) => return Err("missing `path` (the file, or for jpeg the folder) or `dir`".into()),
         (_, None, Some(d)) => d,
         // JPEG slides: the folder (the files are named after it unless `name` says otherwise)
         (Kind::Jpeg, Some(folder), None) => {
+            let ext = extension(&folder);
+            if matches!(ext.as_str(), "jpg" | "jpeg" | "pdf" | "mp4" | "mov") {
+                return Err(format!(
+                    "for a jpeg export `path` is the folder the slides go into, not a .{ext} file (`dir` + `name` choose the folder and the file names)"
+                ));
+            }
             if name.is_none() {
-                name = folder.file_name().map(|n| n.to_string_lossy().to_string());
+                // only a default prefix: a folder's own name may hold characters a prefix can't
+                name = folder.file_name().map(|n| safe_name(&n.to_string_lossy()));
             }
             folder
         }
@@ -185,9 +226,11 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
             if extension(&file) != want {
                 return Err(format!("`path` must end in .{want} for this export"));
             }
-            if name.is_none() {
-                name = file.file_stem().map(|n| n.to_string_lossy().to_string());
+            if name.is_some() {
+                return Err("`path` already names the file: give `dir` with `name`, or `path` alone".into());
             }
+            // the file is written exactly where `path` says, or the export is refused
+            name = file.file_stem().map(|n| checked_name(&n.to_string_lossy())).transpose().map_err(|e| format!("`path`: {e}"))?;
             file.parent().map(Path::to_path_buf).filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."))
         }
     };
@@ -215,26 +258,18 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
 }
 
 impl ExportRequest {
-    /// Render settings: `base`, or the named template from `templates`, with the request's changes.
+    /// Render settings: `base`, or the named template from `templates`, with the request's
+    /// changes ([`resolve_settings`]).
     pub fn settings(&self, base: &Settings, templates: &[crate::Template]) -> Result<Settings, String> {
-        let s = match &self.template {
-            Some(n) => templates
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(n))
-                .map(|t| t.settings.clone())
-                .ok_or_else(|| format!("no template named {n}"))?,
-            None => base.clone(),
-        };
-        match &self.settings {
-            Some(patch) => s.patched(patch),
-            None => Ok(s.sanitized()),
-        }
+        resolve_settings(base, templates, self.template.as_deref(), self.settings.as_ref())
     }
 
     /// Prepare the export of `ids` (on the calling thread: renders are set up, nothing drawn yet).
     pub fn prepare(&self, session: &mut Session, ids: &[PhotoId], settings: &Settings, plate: &str, default_name: &str) -> Result<Prepared, String> {
         let (w, h) = self.size.pixels(settings);
-        let name = self.name.as_deref().unwrap_or(default_name);
+        // a name the request gave is used as it is; a default (a saved slideshow's name) is made safe
+        let default_name = safe_name(default_name);
+        let name = self.name.as_deref().unwrap_or(&default_name);
         match self.kind {
             Kind::Jpeg => crate::export::prepare(session, ids, settings, w, h, self.quality, &self.dir, name, plate),
             Kind::Pdf => crate::export::prepare_pdf(session, ids, settings, w, h, self.quality, &self.dir, name, plate),
@@ -334,11 +369,20 @@ pub struct SlideRequest {
     pub settings: Option<Value>,
 }
 
+impl SlideRequest {
+    /// Render settings, as [`ExportRequest::settings`] makes them: `base`, or the named template
+    /// from `templates`, with the request's changes ([`resolve_settings`]).
+    pub fn settings(&self, base: &Settings, templates: &[crate::Template]) -> Result<Settings, String> {
+        resolve_settings(base, templates, self.template.as_deref(), self.settings.as_ref())
+    }
+}
+
 /// `{id? | title?: "intro"|"ending", size? | width? + height? (default 1280 long), path?, template?, settings?}`.
 pub fn parse_slide(p: &Value) -> Result<SlideRequest, String> {
     if !p.is_object() {
         return Err("parameters must be an object".into());
     }
+    known_keys(p, SLIDE_KEYS)?;
     let id = match p.get("id") {
         None | Some(Value::Null) => None,
         Some(v) => Some(PhotoId(v.as_u64().ok_or_else(|| format!("`id` must be a photo id, not {v}"))?)),
@@ -364,7 +408,8 @@ pub fn parse_slide(p: &Value) -> Result<SlideRequest, String> {
     Ok(SlideRequest { id, title, size, path: string(p, "path")?.map(str::to_string), template: string(p, "template")?.map(str::to_string), settings })
 }
 
-/// Compose one slide (the photo rendered with its edits) or a title screen, exactly as export does.
+/// Compose one slide (the photo rendered with its edits) or a title screen, exactly as export does:
+/// a backdrop picture that can't be read is an error here too, as it is for the export.
 pub fn render_slide(session: &mut Session, what: Result<PhotoId, bool>, settings: &Settings, size: Size, plate: &str) -> Result<Rgba8, String> {
     let (w, h) = size.pixels(settings);
     let id = match what {
@@ -377,7 +422,7 @@ pub fn render_slide(session: &mut Session, what: Result<PhotoId, bool>, settings
     let (bw, bh) = render_box(w, h, p.width, p.height, settings);
     let job = session.export_job(id, bw, bh, lcc_pipeline::OutputSpace::Srgb, lcc_pipeline::OutputDepth::U8)?;
     let photo = job.run().rendered?.image;
-    let background = if settings.backdrop.image.trim().is_empty() { None } else { load_background(&settings.backdrop.image).ok() };
+    let background = backdrop(settings)?;
     compose_slide(w, h, Some(&photo), &info, settings, (1.0, 0.5, 0.5), background.as_ref(), plate)
 }
 
@@ -407,6 +452,7 @@ mod tests {
             json!({"format": "pdf", "path": "/tmp/a.pdf", "dir": "/tmp"}),
             json!({"format": "pdf", "path": "/tmp/a.pdf", "size": -5}),
             json!({"format": "pdf", "path": "/tmp/a.pdf", "size": 1e9}),
+            json!({"format": "pdf", "path": "/tmp/a.pdf", "size": 8193}),
             json!({"format": "pdf", "path": "/tmp/a.pdf", "width": 100}),
             json!({"format": "video", "path": "/tmp/a.webm"}),
             json!({"format": "video", "path": "/tmp/a.mp4", "container": "webm"}),
@@ -449,5 +495,217 @@ mod tests {
         let t = render_slide(&mut session, Err(true), &s, Size::Long(64), "Plate").unwrap();
         assert_eq!((t.width, t.height), (64, 36));
         assert!(render_slide(&mut session, Ok(PhotoId(u64::MAX)), &s, Size::Long(64), "").is_err());
+    }
+
+    fn err(p: Value) -> String {
+        parse_export(&p).unwrap_err()
+    }
+
+    /// Every numeric key holds at its limits and is refused one past them, with the range in the
+    /// message (an integer, so it is the range that refuses, not "not a whole number"); defaults.
+    #[test]
+    fn numbers_hold_at_their_bounds() {
+        let at = |k: &str, v: u64| parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", k: v}));
+        for (k, lo, hi) in [("size", 16u64, 8192u64), ("width", 16, 8192), ("height", 16, 8192), ("quality", 1, 100), ("fps", 1, 60)] {
+            let with_pair = |v: u64| {
+                // a width alone is refused for another reason: give its partner
+                match k {
+                    "width" => parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "width": v, "height": 100})),
+                    "height" => parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "height": v, "width": 100})),
+                    _ => at(k, v),
+                }
+            };
+            assert!(with_pair(lo).is_ok(), "{k} {lo}");
+            assert!(with_pair(hi).is_ok(), "{k} {hi}");
+            for out in [lo - 1, hi + 1] {
+                let e = with_pair(out).unwrap_err();
+                assert!(e.contains(&format!("`{k}` must be a whole number from {lo} to {hi}")), "{k} {out}: {e}");
+            }
+        }
+        let r = parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf"})).unwrap();
+        assert_eq!((r.quality, r.fps, r.size, r.wait), (90, 30, Size::Long(DEFAULT_SIDE), false));
+        for ok in [5000usize, 0] {
+            let ids: Vec<u64> = (0..ok as u64).collect();
+            assert_eq!(parse_export(&json!({"format": "pdf", "path": "/tmp/a.pdf", "ids": ids})).unwrap().ids.map(|v| v.len()), Some(ok));
+        }
+        let ids: Vec<u64> = (0..5001).collect();
+        assert!(err(json!({"format": "pdf", "path": "/tmp/a.pdf", "ids": ids})).contains("at most 5000"));
+        // a float or a negative is refused as not a whole number
+        assert!(err(json!({"format": "pdf", "path": "/tmp/a.pdf", "size": 1e9})).contains("whole number"));
+        assert!(err(json!({"format": "pdf", "path": "/tmp/a.pdf", "size": -5})).contains("whole number"));
+        // a slide: 16 holds, 15 is refused, and the default long side is 1280 only when `size` is absent
+        assert_eq!(parse_slide(&json!({"size": 16})).unwrap().size, Size::Long(16));
+        assert!(parse_slide(&json!({"size": 15})).unwrap_err().contains("16 to 8192"));
+        assert_eq!(parse_slide(&json!({"size": DEFAULT_SIDE})).unwrap().size, Size::Long(DEFAULT_SIDE));
+        assert_eq!(parse_slide(&json!({"size": null})).unwrap().size, Size::Long(1280));
+    }
+
+    /// A parameter that isn't one of the command's is refused, so a typo can't take a default (a
+    /// misspelled `wait` would have made a blocking export a background one).
+    #[test]
+    fn unknown_parameters_are_refused() {
+        let base = json!({"format": "pdf", "path": "/tmp/a.pdf"});
+        for typo in ["quailty", "Wait", "sise", "fullcreen", "templat", "setings", "ids "] {
+            let mut p = base.clone();
+            p[typo] = json!(1);
+            let e = err(p);
+            assert!(e.contains(&format!("unknown parameter `{typo}`")) && e.contains("quality"), "{typo}: {e}");
+        }
+        assert!(err(json!({"format": "pdf", "path": "/tmp/a.pdf", "fullScreen": true})).contains("no longer"));
+        assert!(err(json!({"format": "video", "path": "/tmp/a.mp4", "speed": 5})).contains("no longer"));
+        assert!(parse_slide(&json!({"titel": "intro"})).unwrap_err().contains("unknown parameter `titel`"));
+        assert!(parse_slide(&json!({"id": 1, "path": "/tmp/a.png", "template": "x", "settings": {}})).is_ok());
+    }
+
+    /// The file is written where `path` says, or the request is refused: no rewriting of the name.
+    #[test]
+    fn a_requested_file_name_is_kept_or_refused() {
+        let r = parse_export(&json!({"format": "pdf", "path": "/x/Trip (2024).pdf"})).unwrap();
+        assert_eq!((r.dir, r.name.as_deref()), (PathBuf::from("/x"), Some("Trip (2024)")));
+        let r = parse_export(&json!({"format": "pdf", "path": "/x/a.b.pdf"})).unwrap();
+        assert_eq!(r.name.as_deref(), Some("a.b"));
+        let r = parse_export(&json!({"format": "jpeg", "dir": "/x", "name": "Trip (2024)"})).unwrap();
+        assert_eq!(r.name.as_deref(), Some("Trip (2024)"));
+        assert!(err(json!({"format": "pdf", "path": "/x/CON.pdf"})).contains("`path`: "), "a reserved stem");
+        assert!(err(json!({"format": "pdf", "dir": "/x", "name": "a/b"})).contains("can't hold"));
+        assert!(err(json!({"format": "pdf", "dir": "/x", "name": "x".repeat(121)})).contains("too long"));
+        assert!(err(json!({"format": "pdf", "path": "/x/a.pdf", "name": "b"})).contains("already names the file"));
+        // a JPEG folder's own name is only a default prefix: made safe, not refused
+        let r = parse_export(&json!({"format": "jpeg", "path": "/x/Trip: 2024"})).unwrap();
+        assert_eq!(r.name.as_deref(), Some("Trip_ 2024"));
+    }
+
+    /// Ambiguous requests, pinned: what each one means now (or that it is refused).
+    #[test]
+    fn ambiguous_requests_are_pinned() {
+        // JPEG `path` is a folder: a file name there is refused, not made a folder named show.jpg
+        assert!(err(json!({"format": "jpeg", "path": "/x/show.jpg"})).contains("is the folder"));
+        assert!(err(json!({"format": "jpeg", "path": "/x/show.PDF"})).contains("is the folder"));
+        assert_eq!(parse_export(&json!({"format": "jpeg", "path": "/x/show.2024"})).unwrap().name.as_deref(), Some("show_2024"));
+        // size with width + height: refused, not the pair silently winning
+        assert!(err(json!({"format": "pdf", "path": "/x/a.pdf", "size": 800, "width": 100, "height": 100})).contains("not both"));
+        // codec / container
+        assert!(err(json!({"format": "pdf", "path": "/x/a.pdf", "codec": "h264"})).contains("video exports only"));
+        assert!(err(json!({"format": "jpeg", "dir": "/x", "container": "mp4"})).contains("video exports only"));
+        assert!(err(json!({"format": "video", "path": "/x/a.mp4", "codec": "prores"})).contains("must end in .mov"), "codec against the extension");
+        assert!(err(json!({"format": "video", "dir": "/x", "codec": "h264", "container": "mov"})).contains("different movies"));
+        assert_eq!(parse_export(&json!({"format": "video", "dir": "/x", "container": "mov"})).unwrap().kind, Kind::Video(VideoFormat::ProRes));
+        assert_eq!(parse_export(&json!({"format": "video", "dir": "/x", "container": "mp4"})).unwrap().kind, Kind::Video(VideoFormat::H264));
+        assert_eq!(
+            parse_export(&json!({"format": "video", "dir": "/x", "codec": "mp4", "container": "mp4"})).unwrap().kind,
+            Kind::Video(VideoFormat::H264)
+        );
+        assert_eq!(parse_export(&json!({"format": "video", "dir": "/x"})).unwrap().kind, Kind::Video(VideoFormat::H264), "h264 unless said");
+        // case and spaces of the format; an empty text is no text
+        assert_eq!(parse_export(&json!({"format": " PDF ", "dir": "/x"})).unwrap().kind, Kind::Pdf);
+        assert_eq!(parse_export(&json!({"format": "pdf", "dir": "/x", "name": ""})).unwrap().name, None);
+        assert_eq!(parse_export(&json!({"format": "pdf", "dir": "/x", "template": "  "})).unwrap().template, None);
+        // the sizes: `Long` keeps the slide's aspect, with a floor of 16 px on the short side
+        let s = Settings::default();
+        assert_eq!(Size::Long(16).pixels(&s), (16, 16));
+        assert_eq!(Size::Long(8192).pixels(&s), (8192, 4608));
+    }
+
+    #[test]
+    fn requests_resolve_templates_and_changes_the_same_way() {
+        let templates = crate::builtin_templates();
+        let base = Settings::default();
+        let req =
+            parse_export(&json!({"format": "pdf", "dir": "/x", "template": "caPtion AND rating", "settings": {"playback": {"slideSecs": 9.0}}}))
+                .unwrap();
+        let s = req.settings(&base, &templates).unwrap();
+        assert!(s.overlays.rating && s.playback.slide_secs == 9.0, "template, then the changes");
+        let slide = parse_slide(&json!({"template": "caption and rating", "settings": {"playback": {"slideSecs": 9.0}}})).unwrap();
+        assert_eq!(slide.settings(&base, &templates).unwrap(), s, "a slide request resolves as an export does");
+        let e = parse_export(&json!({"format": "pdf", "dir": "/x", "template": "Nope"})).unwrap().settings(&base, &templates).unwrap_err();
+        assert!(e.contains("no template named Nope"), "{e}");
+        let e = parse_export(&json!({"format": "pdf", "dir": "/x", "settings": {"playback": {"slideDuration": 3}}}))
+            .unwrap()
+            .settings(&base, &templates)
+            .unwrap_err();
+        assert!(e.contains("`playback.slideDuration`") && e.contains("slideSecs"), "{e}");
+    }
+
+    fn backdrop_png(dir: &Path) -> String {
+        let mut img = Rgba8::new(8, 8);
+        img.data.fill([200, 30, 30, 255]);
+        let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+        let f = dir.join("back.png");
+        std::fs::write(&f, png).unwrap();
+        f.display().to_string()
+    }
+
+    /// One `Settings`, one result for the preview and for the export: a backdrop picture that can't
+    /// be read refuses both, and one that can is used by both.
+    #[test]
+    fn a_slide_preview_and_the_export_agree_about_the_backdrop() {
+        let mut session = Session::with_demo();
+        let id = session.catalog.photos().next().map(|p| p.id).unwrap();
+        let dir = std::env::temp_dir().join(format!("lcc-slideshow-parity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = backdrop_png(&dir);
+        let req = parse_export(&json!({"format": "jpeg", "dir": dir.display().to_string(), "size": 64})).unwrap();
+        let mut plain = Settings::default();
+        plain.layout.margins = [0.3; 4];
+        let without = render_slide(&mut session, Ok(id), &plain, Size::Long(64), "").unwrap();
+        for (image, ok) in
+            [(good.as_str(), true), ("/nonexistent/b.png", false), ("/dev/null", false), (dir.to_str().unwrap_or("/"), false), ("", true)]
+        {
+            let mut s = plain.clone();
+            s.backdrop.image = image.to_string();
+            s.backdrop.image_opacity = 1.0;
+            let shown = render_slide(&mut session, Ok(id), &s, Size::Long(64), "");
+            let exported = req.prepare(&mut session, &[id], &s, "", "Show").map(|_| ());
+            assert_eq!((shown.is_ok(), exported.is_ok()), (ok, ok), "{image}: {:?} {:?}", shown.as_ref().err(), exported.as_ref().err());
+            if let (true, Ok(img)) = (!image.is_empty(), &shown) {
+                assert_ne!(*img, without, "the picture is drawn");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `ExportRun`: progress, the result and a stop through its flag, as the app and the headless
+    /// server drive it. A stopped run writes no files and says it was stopped.
+    #[test]
+    fn an_export_run_records_progress_results_and_a_stop() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(3).map(|p| p.id).collect();
+        let dir = std::env::temp_dir().join(format!("lcc-slideshow-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let req = parse_export(&json!({"format": "jpeg", "dir": dir.display().to_string(), "size": 64, "name": "Show"})).unwrap();
+        let s = Settings::default();
+
+        // stopped after the first frame
+        let job = req.prepare(&mut session, &ids, &s, "", "x").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run = ExportRun::new(7, Kind::Jpeg, &dir, job.len(), cancel.clone());
+        assert!(run.running() && run.result().is_none());
+        assert_eq!(run.json()["taskId"], 7);
+        let steps = Mutex::new(Vec::new());
+        let r = run.run(job, &|k, total, _| {
+            steps.lock().unwrap_or_else(PoisonError::into_inner).push((k, total));
+            if k == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(r.as_ref().unwrap_err().contains("cancelled"), "{r:?}");
+        assert_eq!(*steps.lock().unwrap_or_else(PoisonError::into_inner), [(0, 3), (1, 3)], "stopped at the second frame");
+        let j = run.json();
+        assert_eq!((j["running"].as_bool(), j["cancelled"].as_bool(), j["done"].as_u64()), (Some(false), Some(true), Some(1)), "{j}");
+        assert!(j["error"].as_str().is_some_and(|e| e.contains("cancelled")) && j.get("result").is_none(), "{j}");
+        assert!(!run.running());
+        assert!(std::fs::read_dir(&dir).map(|d| d.count() == 0).unwrap_or(true), "no frames left");
+
+        // run to its end
+        let job = req.prepare(&mut session, &ids, &s, "", "x").unwrap();
+        let run = ExportRun::new(8, Kind::Jpeg, &dir, job.len(), Arc::new(AtomicBool::new(false)));
+        let v = run.run(job, &|_, _, _| {}).unwrap();
+        assert_eq!(v["frames"], 3);
+        assert_eq!(v["files"].as_array().map(Vec::len), Some(3));
+        let j = run.json();
+        assert_eq!((j["running"].as_bool(), j["cancelled"].as_bool(), j["done"].as_u64()), (Some(false), Some(false), Some(3)), "{j}");
+        assert_eq!(j["result"], v);
+        assert_eq!(run.result(), Some(Ok(v)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

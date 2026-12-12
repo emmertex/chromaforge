@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::PhotoId;
+use lcc_engine::bounded_read::{ReadError, read_bounded};
 use lcc_engine::export::{ExportFormat, ExportOptions, encode_image, write_file};
+use lcc_engine::originals::OriginalGuard;
 use lcc_engine::{RenderJob, Session};
 use lcc_pipeline::{OutputDepth, OutputSpace};
 use lcc_raster::Rgba8;
@@ -20,17 +22,32 @@ use crate::tokens::SlideInfo;
 
 pub const MAX_PHOTOS: usize = 5000;
 
-/// Decode a backdrop image (any format the app reads), fitted within 4096 px.
+/// Most bytes of a backdrop image that are read.
+pub const MAX_BACKDROP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Decode a backdrop image (any format the app reads), fitted within 4096 px. Only a regular file
+/// of at most [`MAX_BACKDROP_BYTES`] is read: a FIFO or a device (`/dev/zero`) reports no length
+/// and would be read until memory ran out.
 pub fn load_background(path: &str) -> Result<Rgba8, String> {
+    load_background_capped(path, MAX_BACKDROP_BYTES)
+}
+
+fn load_background_capped(path: &str, max: u64) -> Result<Rgba8, String> {
     if path.trim().is_empty() {
         return Err("no backdrop image".into());
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-    if meta.len() > 256 * 1024 * 1024 {
-        return Err(format!("{path}: larger than 256 MiB"));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = read_bounded(Path::new(path), max).map_err(|e| match e {
+        ReadError::TooLarge(_) => format!("{path}: larger than {max} bytes"),
+        e => format!("{path}: {e}"),
+    })?;
     lcc_codecs::decode_thumbnail(&bytes, 4096).map(|t| t.image).map_err(|e| format!("{path}: not a usable image: {e}"))
+}
+
+/// The backdrop picture `settings` name (`None`: no picture). A picture that can't be read is an
+/// error, for an export and for a slide preview alike (a preview that left it out would show a
+/// slide the export refuses).
+pub fn backdrop(settings: &Settings) -> Result<Option<Rgba8>, String> {
+    if settings.backdrop.image.trim().is_empty() { Ok(None) } else { load_background(&settings.backdrop.image).map(Some) }
 }
 
 /// Render size a photo needs in a `w × h` slide: its drawn rectangle (larger when filling).
@@ -65,6 +82,8 @@ pub struct Prepared {
     video: Option<VideoSpec>,
     /// Hold/fade seconds per segment (movies).
     timing: (f64, f64),
+    /// The library's originals: no output file may land on one (checked before and at every write).
+    guard: OriginalGuard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,10 +122,44 @@ struct VideoSpec {
     warning: Option<String>,
 }
 
-fn safe_name(name: &str) -> String {
+/// A file name made from `name` for a default (a saved slideshow's name, a folder's): every
+/// character that isn't a letter, digit, `-`, `_` or space becomes `_`, cut to 80 characters;
+/// empty gives "Slideshow". For a name the caller asked for, [`checked_name`] refuses instead.
+pub(crate) fn safe_name(name: &str) -> String {
     let n: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' }).collect();
     let n = n.trim().to_string();
     if n.is_empty() { "Slideshow".into() } else { n.chars().take(80).collect() }
+}
+
+/// Most characters / bytes of an export's file name (the `-001.jpg` or `.pdf` goes on top of
+/// these, inside a file system's 255 bytes).
+pub const MAX_NAME_CHARS: usize = 120;
+const MAX_NAME_BYTES: usize = 200;
+
+/// `name` as the file name (without extension) an export writes, exactly as asked: it is trimmed,
+/// and refused, never rewritten, when it is empty, too long, holds a control or separator or
+/// reserved character (`/ \ : * ? " < > |`), is `.` / `..`, ends in a dot, or is a Windows device
+/// name. A name that was quietly changed would be written somewhere the caller isn't looking.
+pub fn checked_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("the file name is empty".into());
+    }
+    if n.chars().count() > MAX_NAME_CHARS || n.len() > MAX_NAME_BYTES {
+        return Err(format!("the file name is too long (at most {MAX_NAME_CHARS} characters)"));
+    }
+    if let Some(c) = n.chars().find(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err(format!("the file name “{n}” can't hold {}", if c.is_control() { "a control character".to_string() } else { format!("“{c}”") }));
+    }
+    if n.ends_with('.') || n.chars().all(|c| c == '.') {
+        return Err(format!("“{n}” isn't a usable file name (it ends in a dot)"));
+    }
+    let device = n.split('.').next().unwrap_or(n).trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| device.strip_prefix(p).is_some_and(|d| d.len() == 1 && d.chars().all(|c| ('1'..='9').contains(&c)));
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+        return Err(format!("“{n}” is a reserved file name on Windows"));
+    }
+    Ok(n.to_string())
 }
 
 /// Prepare a JPEG-sequence export of `ids` at `width × height` into `dir`.
@@ -130,6 +183,7 @@ pub fn prepare(
     if width < 16 || height < 16 || width > MAX_EDGE || height > MAX_EDGE {
         return Err(format!("slide size must be 16…{MAX_EDGE} px a side"));
     }
+    let name = checked_name(name)?;
     let settings = settings.clone().sanitized();
     // no timing, but the order and the title screens apply
     let mut ordered = settings.clone();
@@ -143,14 +197,14 @@ pub fn prepare(
         let job = session.export_job(*id, bw, bh, OutputSpace::Srgb, OutputDepth::U8)?;
         items.push(Item { info, job });
     }
-    let background = if settings.backdrop.image.trim().is_empty() { None } else { Some(load_background(&settings.backdrop.image)?) };
+    let background = backdrop(&settings)?;
     Ok(Prepared {
         settings,
         width,
         height,
         quality: quality.clamp(1, 100),
         dir: dir.to_path_buf(),
-        name: safe_name(name),
+        name,
         plate: plate.to_string(),
         segments: plan.segments,
         items,
@@ -158,8 +212,17 @@ pub fn prepare(
         pdf: false,
         video: None,
         timing: (plan.hold, plan.fade),
+        guard: session.original_guard(),
     })
 }
+
+/// Longest side of a movie frame (4K). Every frame is held as 32-bit float RGB (12 bytes a pixel)
+/// beside its composed copies, so a frame of the slide limit (8192 × 8192) took ~0.8 GB.
+pub const MAX_VIDEO_EDGE: usize = 4096;
+/// Shortest side of a movie frame.
+pub const MIN_VIDEO_EDGE: usize = 64;
+/// Most pixels of a movie frame (4096 × 2304: 4K UHD and DCI 4K fit).
+pub const MAX_VIDEO_PIXELS: usize = 4096 * 2304;
 
 pub const MAX_VIDEO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
 
@@ -204,6 +267,11 @@ pub fn prepare_video(
         return Err("frame rate must be 1…60".into());
     }
     let (width, height) = (width & !1, height & !1);
+    if width < MIN_VIDEO_EDGE || height < MIN_VIDEO_EDGE || width > MAX_VIDEO_EDGE || height > MAX_VIDEO_EDGE || width * height > MAX_VIDEO_PIXELS {
+        return Err(format!(
+            "a movie frame is {MIN_VIDEO_EDGE}…{MAX_VIDEO_EDGE} px a side and at most {MAX_VIDEO_PIXELS} pixels (4096 × 2304), not {width} × {height}"
+        ));
+    }
     let mut p = prepare(session, ids, settings, width, height, quality, dir, name, plate)?;
     let (music, warning) = match mixed_music(&p.settings) {
         Ok(m) => (m, None),
@@ -278,6 +346,24 @@ impl Prepared {
         self.video.as_ref().map_or(0, |v| (self.plan().duration() * f64::from(v.fps)).ceil().max(1.0) as u64)
     }
 
+    /// Every file this export writes, in order: `<name>-001.jpg` …, `<name>.pdf` or `<name>.mp4` / `.mov`.
+    fn targets(&self) -> Vec<PathBuf> {
+        if let Some(v) = &self.video {
+            vec![self.dir.join(format!("{}.{}", self.name, v.format.extension()))]
+        } else if self.pdf {
+            vec![self.dir.join(format!("{}.pdf", self.name))]
+        } else {
+            (1..=self.segments.len()).map(|k| self.dir.join(format!("{}-{k:03}.jpg", self.name))).collect()
+        }
+    }
+
+    /// `Err` when writing any of [`Self::targets`] would replace a library original or create one's
+    /// sidecar. The one place every output file is checked: the run checks all of them before it
+    /// renders anything, and [`write_checked`] checks each again as it writes.
+    fn check_targets(&self) -> Result<(), String> {
+        self.targets().iter().try_for_each(|t| self.guard.check(t))
+    }
+
     /// Write the movie: frames sampled from the show's timeline, music muxed in.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_video(mut self, spec: VideoSpec, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Vec<String>, String> {
@@ -302,6 +388,7 @@ impl Prepared {
             _ => None,
         };
         let out = self.dir.join(format!("{}.{}", self.name, spec.format.extension()));
+        self.guard.check(&out)?;
         let mut writer = SequenceWriter::create_with_audio(&out, format, self.quality, self.width as u32, self.height as u32, spec.fps, 1, audio)
             .map_err(|e| e.to_string())?;
         let items = std::mem::take(&mut self.items);
@@ -344,7 +431,8 @@ impl Prepared {
                     Segment::Slide(i) => {
                         if !rendered.iter().any(|(j, _)| *j == i) {
                             let job = jobs.get_mut(i).and_then(Option::take).ok_or("slide out of range")?;
-                            rendered.push((i, job.run().rendered?.image));
+                            let name = infos.get(i).map(|x| x.filename.as_str()).unwrap_or_default();
+                            rendered.push((i, job.run().rendered.map_err(|e| format!("{name}: {e}"))?.image));
                         }
                         let photo = rendered.iter().find(|(j, _)| *j == i).map(|(_, p)| p);
                         let info = infos.get(i).cloned().unwrap_or_default();
@@ -378,14 +466,28 @@ impl Prepared {
         Err("slideshow video export is not available in the web build".into())
     }
 
+    /// Write the export. Every output file is checked against the library's originals first (an
+    /// original is never replaced), and a run that fails or is stopped part way removes the frames
+    /// it wrote: no partial set is left.
     pub fn run(mut self, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Vec<String>, String> {
+        self.check_targets()?;
         if let Some(spec) = self.video.take() {
             return self.run_video(spec, progress);
         }
+        let mut written: Vec<String> = Vec::with_capacity(self.segments.len());
+        let r = self.run_stills(progress, &mut written);
+        if r.is_err() {
+            for f in &written {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        r
+    }
+
+    fn run_stills(self, progress: &mut dyn FnMut(usize, &str) -> bool, written: &mut Vec<String>) -> Result<Vec<String>, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let o = ExportOptions { format: ExportFormat::Jpeg, quality: self.quality, ..Default::default() };
         let mut items: Vec<Option<Item>> = self.items.into_iter().map(Some).collect();
-        let mut written = Vec::with_capacity(self.segments.len());
         let mut doc = self.pdf.then(|| {
             let mut d = lcc_pdf::Document::new();
             d.metadata.title = Some(self.name.clone());
@@ -403,9 +505,6 @@ impl Prepared {
                 Segment::Slide(i) => items.get(*i).and_then(|x| x.as_ref()).map(|x| x.info.filename.clone()).unwrap_or_default(),
             };
             if !progress(k, &label) {
-                for f in &written {
-                    let _ = std::fs::remove_file(f);
-                }
                 return Err("Slideshow export cancelled".into());
             }
             let img = match seg {
@@ -413,7 +512,7 @@ impl Prepared {
                 Segment::Ending => compose_title(self.width, self.height, &self.settings.titles.ending, &self.plate)?,
                 Segment::Slide(i) => {
                     let item = items.get_mut(*i).and_then(Option::take).ok_or("slide out of range")?;
-                    let photo = item.job.run().rendered?.image;
+                    let photo = item.job.run().rendered.map_err(|e| format!("{}: {e}", item.info.filename))?.image;
                     compose_slide(
                         self.width,
                         self.height,
@@ -435,19 +534,25 @@ impl Prepared {
                 continue;
             }
             let path = self.dir.join(format!("{}-{:03}.jpg", self.name, k + 1));
-            let path_s = path.display().to_string();
-            write_file(&path_s, &bytes)?;
-            written.push(path_s);
+            write_checked(&self.guard, &path, &bytes)?;
+            written.push(path.display().to_string());
         }
         if let Some(d) = doc {
             let bytes = d.to_bytes().map_err(|e| format!("PDF: {e}"))?;
-            let path = self.dir.join(format!("{}.pdf", self.name)).display().to_string();
-            write_file(&path, &bytes)?;
-            written.push(path);
+            let path = self.dir.join(format!("{}.pdf", self.name));
+            write_checked(&self.guard, &path, &bytes)?;
+            written.push(path.display().to_string());
         }
         progress(self.segments.len(), "");
-        Ok(written)
+        Ok(std::mem::take(written))
     }
+}
+
+/// Write `bytes` to `path` unless that would replace one of the library's originals (or create a
+/// sidecar of one): the only way an export writes a file.
+fn write_checked(guard: &OriginalGuard, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    guard.check(path)?;
+    write_file(&path.display().to_string(), bytes)
 }
 
 #[cfg(test)]
@@ -552,5 +657,197 @@ mod tests {
         assert!(VideoFormat::parse("avi").is_err());
         assert_eq!(VideoFormat::parse("ProRes").unwrap(), VideoFormat::ProRes);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lcc-slideshow-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Make `path` (a file there) the original of a new photo of the library.
+    fn add_original(session: &mut Session, path: &Path, n: u64) {
+        use lcc_catalog::{Op, Photo, Source};
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let p = Photo::new(PhotoId(900_000 + n), Source::File { path: path.display().to_string() }, &name, "JPEG", 10, 10, "2026-01-01");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    /// An export names its files `<name>-NNN.jpg`, `<name>.pdf`, `<name>.mp4`: when one of those is
+    /// a catalogued photo's own file, the run refuses (before it writes anything) and the original
+    /// is as it was. The check is in the export, so the app, the command line and the MCP server
+    /// all have it.
+    #[test]
+    fn an_export_never_replaces_a_library_original() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(2).map(|p| p.id).collect();
+        let dir = temp("originals");
+        let jpg = dir.join("Show-002.jpg");
+        let pdf = dir.join("Show.pdf");
+        let mp4 = dir.join("Show.mp4");
+        for (n, f) in [&jpg, &pdf, &mp4].into_iter().enumerate() {
+            std::fs::write(f, b"ORIGINAL").unwrap();
+            add_original(&mut session, f, n as u64);
+        }
+        let s = Settings::default();
+        let p = prepare(&mut session, &ids, &s, 160, 90, 85, &dir, "Show", "").unwrap();
+        let e = p.run(&mut |_, _| true).unwrap_err();
+        assert!(e.contains("original") && e.contains("Show-002.jpg"), "{e}");
+        assert!(!dir.join("Show-001.jpg").exists(), "refused before the first frame was written");
+        let p = prepare_pdf(&mut session, &ids, &s, 160, 90, 85, &dir, "Show", "").unwrap();
+        let e = p.run(&mut |_, _| true).unwrap_err();
+        assert!(e.contains("original") && e.contains("Show.pdf"), "{e}");
+        let p = prepare_video(&mut session, &ids, &s, 128, 72, 70, 10, VideoFormat::H264, &dir, "Show", "").unwrap();
+        let e = p.run(&mut |_, _| true).unwrap_err();
+        assert!(e.contains("original") && e.contains("Show.mp4"), "{e}");
+        for f in [&jpg, &pdf, &mp4] {
+            assert_eq!(std::fs::read(f).unwrap(), b"ORIGINAL", "{}", f.display());
+        }
+        // a name that is free is written
+        let p = prepare_pdf(&mut session, &ids, &s, 160, 90, 85, &dir, "Other", "").unwrap();
+        assert!(p.run(&mut |_, _| true).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file name is used exactly as asked or refused, never rewritten to another file.
+    #[test]
+    fn a_name_is_written_exactly_or_refused() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(1).map(|p| p.id).collect();
+        let dir = temp("names");
+        let p = prepare_pdf(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, "Trip (2024).v2", "").unwrap();
+        let files = p.run(&mut |_, _| true).unwrap();
+        assert!(files[0].ends_with("Trip (2024).v2.pdf"), "{files:?}");
+        assert!(dir.join("Trip (2024).v2.pdf").exists());
+        for bad in ["", "  ", "a/b", "../x", "x:y"] {
+            let e = prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, bad, "").map(|_| ()).unwrap_err();
+            assert!(!e.is_empty(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        for ok in ["Trip 2026", "Trip (2024)", "a.b", "été", "COM0", "COM10", "console", "-x-"] {
+            assert_eq!(checked_name(&format!("  {ok} ")).as_deref(), Ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "a\\b",
+            "x:y",
+            "a*",
+            "q?",
+            "\"q\"",
+            "<a>",
+            "a|b",
+            "..",
+            ".",
+            "a.",
+            "tab\there",
+            "nul\u{0}x",
+            "CON",
+            "con",
+            "Nul.txt",
+            "COM1",
+            "lpt9.log",
+        ] {
+            assert!(checked_name(bad).is_err(), "{bad:?}");
+        }
+        // 120 characters and 200 bytes are the limits
+        assert!(checked_name(&"x".repeat(120)).is_ok());
+        assert!(checked_name(&"x".repeat(121)).unwrap_err().contains("too long"));
+        assert!(checked_name(&"é".repeat(100)).is_ok(), "200 bytes");
+        assert!(checked_name(&"é".repeat(101)).is_err(), "202 bytes");
+    }
+
+    /// A movie frame is 64…4096 px a side and at most 4096 × 2304 pixels (the slide limit of 8192
+    /// would hold ~0.8 GB per frame); sizes are rounded down to even first.
+    #[test]
+    fn a_movie_frame_has_a_size_limit() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(1).map(|p| p.id).collect();
+        let dir = std::env::temp_dir();
+        let mut size_ok = |w: usize, h: usize| {
+            let r = prepare_video(&mut session, &ids, &Settings::default(), w, h, 70, 10, VideoFormat::H264, &dir, "x", "");
+            match r {
+                Ok(_) => true,
+                Err(e) => {
+                    assert!(e.contains("movie frame"), "{w}×{h}: {e}");
+                    false
+                }
+            }
+        };
+        assert!(size_ok(4096, 2304), "the limit");
+        assert!(size_ok(3840, 2160));
+        assert!(size_ok(64, 64), "the smallest");
+        assert!(size_ok(4097, 2304), "rounded down to 4096");
+        assert!(size_ok(65, 65), "rounded down to 64");
+        assert!(!size_ok(4096, 2306), "above the pixel limit");
+        assert!(!size_ok(4098, 100), "4098 is past a side's limit");
+        assert!(!size_ok(63, 64), "62 after rounding");
+        assert!(!size_ok(8192, 8192), "a slide, not a movie frame");
+    }
+
+    /// A backdrop picture is a regular file of at most the cap: a device, a FIFO or a folder is
+    /// refused without being read (`/dev/zero` and a FIFO report no length and were read until
+    /// memory ran out or forever), and the cap holds at, just below and just above its size.
+    #[cfg(unix)]
+    #[test]
+    fn a_backdrop_is_a_regular_file_within_the_cap() {
+        let dir = temp("backdrop");
+        for not_a_file in [Path::new("/dev/null"), dir.as_path()] {
+            let e = load_background(&not_a_file.display().to_string()).unwrap_err();
+            assert!(e.contains("not a regular file"), "{e}");
+        }
+        let fifo = dir.join("pipe");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            // no writer: reading it would wait forever
+            let e = load_background(&fifo.display().to_string()).unwrap_err();
+            assert!(e.contains("not a regular file"), "{e}");
+        }
+        let f = dir.join("b.bin");
+        for (len, too_large) in [(63usize, false), (64, false), (65, true)] {
+            std::fs::write(&f, vec![7u8; len]).unwrap();
+            let e = load_background_capped(&f.display().to_string(), 64).unwrap_err();
+            assert_eq!(e.contains("larger than"), too_large, "{len} bytes: {e}");
+            assert_eq!(e.contains("not a usable image"), !too_large, "{len} bytes: {e}");
+        }
+        assert!(load_background("/nonexistent/backdrop.png").is_err());
+        assert!(load_background("  ").unwrap_err().contains("no backdrop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A photo that can't be rendered stops the export, the error names it, and the frames
+    /// already written (of the photos before it) are removed: no partial set is left.
+    #[test]
+    fn an_unrenderable_photo_stops_the_export_names_it_and_leaves_no_frames() {
+        let mut session = Session::with_demo();
+        let mut ids: Vec<PhotoId> = session.catalog.photos().take(2).map(|p| p.id).collect();
+        let dir = temp("unrenderable");
+        let broken = dir.join("broken-photo.jpg");
+        std::fs::write(&broken, b"not a picture at all").unwrap();
+        add_original(&mut session, &broken, 1);
+        ids.push(PhotoId(900_001));
+        let out = dir.join("out");
+        let p = match prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &out, "Show", "") {
+            Ok(p) => p,
+            Err(e) => panic!("the photo is only found unreadable when it is rendered: {e}"),
+        };
+        let e = p.run(&mut |_, _| true).unwrap_err();
+        assert!(e.contains("broken-photo.jpg"), "names the photo: {e}");
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "the frames of the photos before it are removed: {left:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A slide is 16…8192 px a side: the limits hold, one past either is refused.
+    #[test]
+    fn a_slide_has_a_size_limit_at_each_side() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(1).map(|p| p.id).collect();
+        let dir = std::env::temp_dir();
+        let mut ok = |w: usize, h: usize| prepare(&mut session, &ids, &Settings::default(), w, h, 85, &dir, "x", "").is_ok();
+        assert!(ok(16, 16) && ok(8192, 16) && ok(16, 8192));
+        assert!(!ok(15, 16) && !ok(16, 15) && !ok(8193, 16) && !ok(16, 8193));
     }
 }

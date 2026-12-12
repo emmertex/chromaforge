@@ -316,17 +316,106 @@ impl Settings {
         self
     }
 
-    /// Parse + sanitize settings JSON; unknown keys ignored, missing ones defaulted.
+    /// Parse + sanitize settings JSON; unknown keys ignored, missing ones defaulted. For files and
+    /// stored settings (a newer version's extra keys must not stop an older one); a request from a
+    /// caller goes through [`Settings::patched`], which refuses a key that isn't a setting.
     pub fn from_json(v: &serde_json::Value) -> Result<Settings, String> {
         serde_json::from_value::<Settings>(v.clone()).map(Settings::sanitized).map_err(|e| format!("bad slideshow settings: {e}"))
     }
 
-    /// Deep-merge a partial settings JSON `patch` into these settings.
+    /// Deep-merge a partial settings JSON `patch` into these settings. A key that is not a setting
+    /// (`playback.slideDuration`, a misspelling) is an error naming it and the keys that are there,
+    /// not a silent no-op: the caller meant something, and the show would be made without it.
     pub fn patched(&self, patch: &serde_json::Value) -> Result<Settings, String> {
         let mut base = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let mut schema = base.clone();
+        // an empty list of text lines shows no element to take the keys of one from
+        if let Some(serde_json::Value::Array(texts)) = schema.pointer_mut("/overlays/texts")
+            && texts.is_empty()
+            && let Ok(t) = serde_json::to_value(TextOverlay::default())
+        {
+            texts.push(t);
+        }
+        let mut unknown = Vec::new();
+        unknown_keys(&schema, patch, "", &mut unknown);
+        if let Some((_, known)) = unknown.first() {
+            let names: Vec<String> = unknown.iter().take(8).map(|(k, _)| format!("`{k}`")).collect();
+            let more = unknown.len().saturating_sub(8);
+            return Err(format!(
+                "unknown slideshow setting {}{} (the settings there are: {})",
+                names.join(", "),
+                if more > 0 { format!(" and {more} more") } else { String::new() },
+                known.join(", ")
+            ));
+        }
         merge(&mut base, patch);
         Settings::from_json(&base)
     }
+}
+
+/// The keys of `patch` that `schema` (a full settings value) has no key for, as (dotted path, the
+/// keys known where it sits). A list of objects (the text lines) is checked element by element
+/// against the schema's first element.
+fn unknown_keys(schema: &serde_json::Value, patch: &serde_json::Value, path: &str, out: &mut Vec<(String, Vec<String>)>) {
+    use serde_json::Value;
+    match (schema, patch) {
+        (Value::Object(s), Value::Object(p)) => {
+            for (k, v) in p {
+                let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                match s.get(k) {
+                    Some(sv) => unknown_keys(sv, v, &here, out),
+                    None => out.push((here, s.keys().cloned().collect())),
+                }
+            }
+        }
+        (Value::Array(s), Value::Array(p)) => {
+            if let Some(proto @ Value::Object(_)) = s.first() {
+                for (i, v) in p.iter().enumerate() {
+                    unknown_keys(proto, v, &format!("{path}[{i}]"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The settings a request works with: `base`, or the template named `template` from `templates`
+/// instead, with the changes `patch` (`slideshow.set`'s form) on top; sanitized. The one place a
+/// request's template and settings are resolved: the app's `slideshow.export` and
+/// `slideshow.renderSlide`, and the headless server's (with `builtin_templates()` and the default
+/// settings), all call it, so they find the same template and report the same errors.
+///
+/// A template is found by its name, an exact match before a case-insensitive one. Two templates
+/// of one name (in different folders) are an error naming the folders, not the first of them.
+pub fn resolve_settings(
+    base: &Settings,
+    templates: &[Template],
+    template: Option<&str>,
+    patch: Option<&serde_json::Value>,
+) -> Result<Settings, String> {
+    let s = match template {
+        Some(n) => find_template(templates, n)?.settings.clone(),
+        None => base.clone(),
+    };
+    match patch {
+        Some(p) => s.patched(p),
+        None => Ok(s.sanitized()),
+    }
+}
+
+fn find_template<'a>(templates: &'a [Template], name: &str) -> Result<&'a Template, String> {
+    for exact in [true, false] {
+        let hits: Vec<&Template> = templates.iter().filter(|t| if exact { t.name == name } else { t.name.eq_ignore_ascii_case(name) }).collect();
+        match hits.as_slice() {
+            [] => {}
+            [one] => return Ok(one),
+            many => {
+                let folders: Vec<String> = many.iter().map(|t| t.folder.clone().unwrap_or_else(|| "no folder".into())).collect();
+                return Err(format!("{} templates are named {name} (in {}): rename one", many.len(), folders.join(", ")));
+            }
+        }
+    }
+    Err(format!("no template named {name}"))
 }
 
 fn merge(base: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -436,5 +525,68 @@ mod tests {
         assert!(s.options.zoom_to_fill);
         assert_eq!(s.options.shadow, Settings::default().options.shadow);
         assert!(Settings::default().patched(&serde_json::json!({"playback": {"slideSecs": "x"}})).is_err());
+    }
+
+    /// A key that isn't a setting is an error naming it and what is there, at any depth and in a
+    /// text line; every real key is accepted (the serialized settings patch themselves).
+    #[test]
+    fn a_patch_with_an_unknown_key_is_refused() {
+        let s = Settings::default();
+        for (patch, named) in [
+            (serde_json::json!({"playback": {"slideDuration": 3}}), "`playback.slideDuration`"),
+            (serde_json::json!({"layout": {"marginLeft": 0.1}}), "`layout.marginLeft`"),
+            (serde_json::json!({"titel": {}}), "`titel`"),
+            (serde_json::json!({"titles": {"intro": {"txt": "x"}}}), "`titles.intro.txt`"),
+            (serde_json::json!({"overlays": {"texts": [{"text": "a"}, {"colour": [1, 2, 3]}]}}), "`overlays.texts[1].colour`"),
+        ] {
+            let e = s.patched(&patch).unwrap_err();
+            assert!(e.contains("unknown slideshow setting") && e.contains(named), "{patch}: {e}");
+        }
+        let e = s.patched(&serde_json::json!({"playback": {"slideDuration": 3}})).unwrap_err();
+        assert!(e.contains("slideSecs") && e.contains("fadeSecs"), "it lists the keys there: {e}");
+        // every key the settings have is accepted, and so is a list of text lines
+        let mut full = s.clone();
+        full.overlays.texts = vec![TextOverlay::default()];
+        let all = serde_json::to_value(&full).unwrap();
+        assert_eq!(s.patched(&all).unwrap(), full);
+        let one = s.patched(&serde_json::json!({"overlays": {"texts": [{"text": "a", "size": 0.1}]}})).unwrap();
+        assert_eq!(one.overlays.texts.len(), 1);
+        // loading stored settings stays forgiving
+        assert!(Settings::from_json(&serde_json::json!({"playback": {"slideDuration": 3}, "fromTheFuture": 1})).is_ok());
+    }
+
+    fn named(name: &str, folder: Option<&str>, secs: f32) -> Template {
+        let mut t = Template { name: name.into(), folder: folder.map(str::to_string), ..Template::default() };
+        t.settings.playback.slide_secs = secs;
+        t
+    }
+
+    #[test]
+    fn a_template_is_found_by_exact_name_then_any_case_and_a_clash_is_an_error() {
+        let base = Settings::default();
+        let ts = vec![
+            named("Trip", None, 1.0),
+            named("trip", None, 2.0),
+            named("Solo", Some("A"), 3.0),
+            named("Pair", Some("A"), 4.0),
+            named("Pair", Some("B"), 5.0),
+        ];
+        let secs = |n: &str| resolve_settings(&base, &ts, Some(n), None).map(|s| s.playback.slide_secs);
+        assert_eq!(secs("Trip"), Ok(1.0), "an exact match first");
+        assert_eq!(secs("trip"), Ok(2.0));
+        assert_eq!(secs("SOLO"), Ok(3.0), "any case when nothing is exact");
+        let e = secs("Pair").unwrap_err();
+        assert!(e.contains("2 templates are named Pair") && e.contains("A, B"), "{e}");
+        assert_eq!(secs("TRIP").unwrap_err(), "2 templates are named TRIP (in no folder, no folder): rename one");
+        assert_eq!(secs("Nope").unwrap_err(), "no template named Nope");
+        // no template: the base; with changes on top of either; the result is sanitized
+        assert_eq!(resolve_settings(&base, &ts, None, None).unwrap(), base);
+        let patch = serde_json::json!({"playback": {"fadeSecs": 2.5}});
+        let s = resolve_settings(&base, &ts, Some("Solo"), Some(&patch)).unwrap();
+        assert_eq!((s.playback.slide_secs, s.playback.fade_secs), (3.0, 2.5));
+        let mut wild = base.clone();
+        wild.playback.slide_secs = -9.0;
+        assert_eq!(resolve_settings(&wild, &ts, None, None).unwrap().playback.slide_secs, 0.1);
+        assert!(resolve_settings(&base, &ts, None, Some(&serde_json::json!({"nope": 1}))).is_err());
     }
 }

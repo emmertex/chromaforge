@@ -14,8 +14,12 @@ import { Aside } from '@astrojs/starlight/components';
 - **JPEG**: `name-001.jpg`, `-002.jpg`… into a folder.
 - **Video**: H.264 + AAC in MP4, or ProRes in MOV; includes fades, pan and zoom, overlays, titles and the mixed music.
 - Playback and export use the same renderer, so they match.
-- Runs in the background (activity stack); a cancelled export leaves no partial file; a photo that cannot be rendered stops the export and the message says why.
-- From a script or the command line: the `slideshow.export` command.
+- Runs in the background (activity stack); a cancelled export leaves no partial file; a photo that cannot be rendered stops the export, removes the frames already written, and the message names the photo and says why.
+- An export never writes over one of your photos' own files (or their sidecars): if a file it would write is one of them, it stops before writing anything and names it.
+- File names are kept exactly as you give them. A name with a character a file name can't hold (`/ \ : * ? " < > |`), one longer than 120 characters, or a Windows device name such as `CON` is refused, not changed.
+- A video is at most 4096 pixels a side (4096 × 2304 pixels in all).
+- A backdrop picture that can't be read stops the export; the slide preview refuses it too.
+- From a script or the command line: the `slideshow.export` command. `size` is the long side of the slide (a video too); give `size` or `width` and `height`, not both. A misspelled parameter or setting is refused with the names that are valid.
 - 🟡 Other codecs (AV1, WebM) are not made.
 
 <NeedsImage what="A slideshow video playing in an external player, with a fade between slides" />
