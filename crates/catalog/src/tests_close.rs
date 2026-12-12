@@ -733,9 +733,9 @@ fn set_head_counter(dir: &Path, field: &str, value: u64) {
     {
         let mut meta = txn.open_table(META).unwrap();
         let head = meta.get("head").unwrap().unwrap().value().to_vec();
-        let mut v: serde_json::Value = serde_json::from_slice(&head).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(crate::sealed::json_of(&head)).unwrap();
         v[field] = serde_json::json!(value);
-        meta.insert("head", serde_json::to_vec(&v).unwrap().as_slice()).unwrap();
+        meta.insert("head", crate::sealed::seal("meta", b"head", &serde_json::to_vec(&v).unwrap()).as_slice()).unwrap();
     }
     txn.commit().unwrap();
 }

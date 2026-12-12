@@ -95,7 +95,9 @@ fn note_eyes(outcome: Option<std::result::Result<Option<f32>, String>>, gap: &mu
 }
 
 /// The suggested stars and flag (0 none, 1 pick, 2 reject) for a cull score. No score, no
-/// suggestion: a photo whose measures are not numbers is neither one star nor a reject.
+/// suggestion: a photo whose measures are not numbers is neither one star nor a reject. (A run spreads its stars by
+/// rank, [`lcc_pipeline::cull::spread_stars`]; this is one photo's own suggestion.)
+#[cfg(test)]
 fn suggestion(score: Option<f32>) -> (Option<u8>, u8) {
     (score.and_then(lcc_pipeline::cull::suggested_stars), score.map_or(0, lcc_pipeline::cull::suggested_flag))
 }
@@ -902,7 +904,15 @@ fn apply_batch_ops(
             Some(CullBadge::Reject) => reject_stars.or(if apply_ratings && !use_suggested { Some(1) } else { None }),
             None => None,
         }
-        .or_else(|| if apply_ratings && use_suggested { lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)) } else { None });
+        .or_else(|| {
+            // the stars the run suggested (spread by rank, issue #1769), else the report's own score's
+            let run = photo.analysis.and_then(|a| a.suggested);
+            if apply_ratings && use_suggested {
+                run.or_else(|| lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)))
+            } else {
+                None
+            }
+        });
         if let Some(stars) = want_stars
             && (overwrite || photo.rating == 0)
             && photo.rating != stars
@@ -1309,6 +1319,24 @@ impl Session {
         let mut out = Vec::with_capacity(rows.len());
         let mut report_map: HashMap<PhotoId, CullReport> = HashMap::with_capacity(rows.len());
         let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
+        // every photo's cull score first, so the run's suggested stars can be spread by rank (issue #1769)
+        let scores: Vec<Option<f32>> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let g = group_of.get(i).copied().flatten();
+                let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
+                lcc_pipeline::cull::cull_score(
+                    row.report.subject_focus,
+                    row.report.clipped,
+                    is_best,
+                    g.is_some(),
+                    row.legacy_eyes,
+                    row.report.aesthetic,
+                )
+            })
+            .collect();
+        let spread = lcc_pipeline::cull::spread_stars(&scores);
 
         for (i, row) in rows.iter_mut().enumerate() {
             let g = group_of.get(i).copied().flatten();
@@ -1324,8 +1352,9 @@ impl Session {
             let sharp = row.report.subject_focus;
             let clip = row.report.clipped;
             let aesthetic = row.report.aesthetic;
-            let score = lcc_pipeline::cull::cull_score(sharp, clip, is_best, g.is_some(), row.legacy_eyes, aesthetic);
-            let (stars, suggest) = suggestion(score);
+            let score = scores.get(i).copied().flatten();
+            let stars = spread.get(i).copied().flatten();
+            let suggest = score.map_or(0, |v| lcc_pipeline::cull::spread_flag(v, stars));
 
             let photo = self.catalog.photo(row.id);
             let next_analysis = Analysis {
@@ -1337,8 +1366,9 @@ impl Session {
                 aesthetic: Some(aesthetic),
                 cull_score: score,
                 suggested: stars,
-                // preserve any Image Quality Scanner verdict/score on the photo
+                // preserve any Image Quality Scanner verdict/score and AI aesthetic score on the photo
                 quality: photo.and_then(|ph| ph.analysis).and_then(|a| a.quality),
+                ai_aesthetic: photo.and_then(|ph| ph.analysis).and_then(|a| a.ai_aesthetic),
             };
             if photo.and_then(|ph| ph.analysis) != Some(next_analysis) {
                 ops.push(Op::SetAnalysis { id: row.id, analysis: Some(next_analysis) });
@@ -1661,6 +1691,73 @@ fn reevaluate(s: &mut Session, p: &Value) -> Result<Value> {
         "unscanned": unscanned,
         "counts": count_badges(badges.into_iter()),
     }))
+}
+
+/// What `photo.clearAnalysis` removes: everything, only the Image Quality Scanner's result, or only Assisted Culling's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClearWhat {
+    All,
+    Quality,
+    Culling,
+}
+
+/// A photo's analysis with `what` taken out (`None` when nothing is left). Clearing culling keeps a quality scan and the
+/// sharpness it measured; clearing quality keeps culling's measures, and drops the whole record when it held only the scan.
+/// The AI aesthetic score (#488) is neither: it comes from the semantic index, so every clear keeps it.
+fn cleared_analysis(a: Option<Analysis>, what: ClearWhat) -> Option<Analysis> {
+    let a = a?;
+    let ai = Analysis { ai_aesthetic: a.ai_aesthetic, ..Analysis::default() };
+    let next = match what {
+        ClearWhat::All => ai,
+        ClearWhat::Quality => {
+            // a record that held only the scan (and the sharpness it measured) goes with it
+            let has_cull = a.cull_score.is_some() || a.suggested.is_some() || a.aesthetic.is_some() || a.group.is_some() || a.eyes_open.is_some();
+            if has_cull { Analysis { quality: None, ..a } } else { ai }
+        }
+        ClearWhat::Culling => match a.quality {
+            Some(q) => Analysis { sharpness: q.sharpness, quality: Some(q), ..ai },
+            None => ai,
+        },
+    };
+    // nothing left but defaults: no record at all
+    (next != Analysis::default()).then_some(next)
+}
+
+/// Remove stored Image Quality Scanner and/or Assisted Culling results (issue #1769) in one undo step. Flags, ratings,
+/// labels and stacks a run wrote stay: they are the photo's own metadata now.
+fn clear_analysis(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "photo.clearAnalysis";
+    let what = match p.get("what").and_then(Value::as_str).unwrap_or("all") {
+        "all" => ClearWhat::All,
+        "quality" => ClearWhat::Quality,
+        "culling" | "cull" => ClearWhat::Culling,
+        other => return Err(bad(C, format!("unknown `what` {other:?}; expected all, quality or culling"))),
+    };
+    let ids = if p.get("scope").is_some_and(|v| !v.is_null()) || p.get("ids").is_some_and(|v| !v.is_null()) {
+        resolve_targets(s, p, C)?
+    } else {
+        dedup_ids(s.targets(p)?)
+    };
+    let (mut ops, mut cleared) = (Vec::new(), 0usize);
+    for id in &ids {
+        let Some(photo) = s.catalog.photo(*id) else { continue };
+        let analysis = cleared_analysis(photo.analysis, what);
+        let drop_report = what != ClearWhat::Quality && photo.cull_report.is_some();
+        let before = ops.len();
+        if analysis != photo.analysis {
+            ops.push(Op::SetAnalysis { id: *id, analysis });
+        }
+        if drop_report {
+            ops.push(Op::SetCullReport { id: *id, report: None });
+        }
+        if ops.len() > before {
+            cleared += 1;
+        }
+    }
+    if !ops.is_empty() {
+        s.commit("Clear Analysis Results", Op::Batch { ops })?;
+    }
+    Ok(json!({"cleared": cleared, "unchanged": ids.len().saturating_sub(cleared)}))
 }
 
 /// Manual Assisted Culling badge override (`select`, `reject`, `clear`, or `auto` to restore).
@@ -2341,6 +2438,15 @@ pub fn specs() -> Vec<CommandSpec> {
             reevaluate
         ),
         cmd!(
+            "photo.clearAnalysis",
+            "Clear Analysis Results",
+            ["Library"],
+            None,
+            "{ids?, scope?: selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, what?: all|quality|culling (all)}: remove the stored Image Quality Scanner and/or Assisted Culling results (scores, factors, verdict, suggested stars and flag, culling report) from `ids`, else `scope`, else the selected photos; flags, ratings, labels and stacks a run wrote stay; one undo step → {cleared, unchanged}",
+            always,
+            clear_analysis
+        ),
+        cmd!(
             "cull.setBadge",
             "Set Assisted Culling Badge",
             [],
@@ -2430,6 +2536,66 @@ mod tests {
         assert_eq!(super::secs("1983"), None);
         assert_eq!(super::secs("1983-04"), None);
         assert_eq!(super::secs("1983-04-01T00:00:00"), Some(418_003_200));
+    }
+
+    /// `photo.clearAnalysis` (issue #1769): `quality` keeps culling's measures, `culling` keeps the scan and its sharpness,
+    /// `all` leaves nothing; flags stay, the clear is one undo step, and a bad `what` is an error, not a guess.
+    #[test]
+    fn clear_analysis_removes_what_it_is_asked_and_undoes_in_one_step() {
+        use lcc_catalog::{Analysis, Op, QualityScan, QualityVerdict};
+        let mut s = Session::with_demo();
+        let id = *s.visible_cloned().first().unwrap();
+        let scan = QualityScan {
+            sharpness: 28.4,
+            noise: 84.2,
+            exposure: 96.9,
+            compression: Some(100.0),
+            score: 71.9,
+            verdict: QualityVerdict::Accepted,
+            ..Default::default()
+        };
+        let both =
+            Analysis { sharpness: 40.0, cull_score: Some(0.8), suggested: Some(5), aesthetic: Some(6.5), quality: Some(scan), ..Default::default() };
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
+        s.execute("photo.flag", &json!({"ids": [id.0], "flag": "pick"})).unwrap();
+
+        let r = s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "quality"})).unwrap();
+        assert_eq!(r["cleared"].as_u64(), Some(1));
+        let a = s.catalog.photo(id).unwrap().analysis.unwrap();
+        assert_eq!((a.quality, a.cull_score, a.suggested), (None, Some(0.8), Some(5)));
+
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "culling"})).unwrap();
+        let a = s.catalog.photo(id).unwrap().analysis.unwrap();
+        assert_eq!((a.quality, a.cull_score, a.suggested, a.aesthetic, a.sharpness), (Some(scan), None, None, None, 28.4));
+        assert!(s.catalog.photo(id).unwrap().cull_report.is_none());
+
+        // a quality-only record is gone entirely once its scan is cleared
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "quality"})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().analysis, None);
+
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.analysis, p.flag), (None, Flag::Pick), "the results go, the flag stays");
+        // the AI aesthetic score is not a scan result: it stays
+        let with_ai = Analysis { ai_aesthetic: Some(7.0), ..both };
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(with_ai) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().analysis, Some(Analysis { ai_aesthetic: Some(7.0), ..Analysis::default() }));
+        s.undo_step().unwrap();
+        s.catalog.apply(Op::SetAnalysis { id, analysis: Some(both) }).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().analysis, Some(both), "one undo brings everything back");
+
+        let again = s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "quality"})).unwrap();
+        s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "all"})).unwrap();
+        let nothing = s.execute("photo.clearAnalysis", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!((again["cleared"].as_u64(), nothing["cleared"].as_u64(), nothing["unchanged"].as_u64()), (Some(1), Some(0), Some(1)));
+        assert!(s.execute("photo.clearAnalysis", &json!({"ids": [id.0], "what": "everything"})).is_err());
+        assert!(s.execute("photo.clearAnalysis", &json!({"ids": ["x"]})).is_err());
+        assert!(s.execute("photo.clearAnalysis", &json!({"ids": [u64::MAX]})).is_ok(), "an unknown photo is skipped");
     }
 
     #[test]

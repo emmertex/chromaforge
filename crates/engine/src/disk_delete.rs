@@ -10,6 +10,8 @@
 //! - its virtual copies (they share its file and would be left without one);
 //! - its XMP sidecar: `<file>.xmp`, and `<stem>.xmp` unless another file in the folder shares the
 //!   stem (`IMG_1.CR3` beside `IMG_1.JPG`: the stem sidecar may be the JPEG's too, so it stays).
+//!   When both leave, `<stem>.xmp` goes only once both originals went: a JPEG whose trash failed
+//!   or was cancelled stays, and keeps it.
 //!
 //! What stays:
 //! - a file another photo still uses (a virtual copy deleted on its own): the photo only leaves
@@ -57,7 +59,7 @@ pub(crate) struct Group {
 }
 
 /// What Delete from Disk would do with a set of photos, from the catalog alone (no file is
-/// touched: the sidecars are looked up while trashing, see [`sidecars_of`]).
+/// touched: the sidecars are looked up while trashing, see [`Folders::split_sidecars_of`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub groups: Vec<Group>,
@@ -186,15 +188,15 @@ impl FolderIndex {
     /// The XMP sidecars of `original` (a file of this folder) that go with it: `<file>.xmp`
     /// always, `<stem>.xmp` only when no other file in the folder (besides the originals leaving)
     /// shares its stem. Only listed files are named.
-    fn sidecars_of(&self, original: &Path) -> Vec<PathBuf> {
-        let (Some(name), Some(dir)) = (original.file_name(), original.parent()) else { return Vec::new() };
+    fn sidecars_of(&self, original: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (Some(name), Some(dir)) = (original.file_name(), original.parent()) else { return (Vec::new(), Vec::new()) };
         let name = name.to_string_lossy();
         let (whole, stem) = sidecar_names(&name, &self.files);
-        let mut v: Vec<PathBuf> = whole.into_iter().map(|n| dir.join(n)).collect();
-        if !stem.is_empty() && !self.stem_shared(&name) {
-            v.extend(stem.into_iter().map(|n| dir.join(n)));
+        let whole = whole.into_iter().map(|n| dir.join(n)).collect();
+        if stem.is_empty() || self.stem_shared(&name) {
+            return (whole, Vec::new());
         }
-        v
+        (whole, stem.into_iter().map(|n| dir.join(n)).collect())
     }
 }
 
@@ -211,12 +213,29 @@ impl Folders {
     }
 
     /// The XMP sidecars that go with `original`, from its folder's listing (read on first use).
+    #[cfg(test)]
     pub(crate) fn sidecars_of(&mut self, original: &Path) -> Vec<PathBuf> {
-        let Some(dir) = original.parent() else { return Vec::new() };
+        let (mut whole, stem) = self.split_sidecars_of(original);
+        whole.extend(stem);
+        whole
+    }
+
+    /// [`Folders::sidecars_of`], split: `<file>.xmp` (only this photo's), and `<stem>.xmp`, which
+    /// may also belong to other originals leaving with it ([`Folders::stem_partners`]).
+    pub(crate) fn split_sidecars_of(&mut self, original: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let Some(dir) = original.parent() else { return (Vec::new(), Vec::new()) };
         if !self.indexes.contains_key(dir) {
             self.indexes.insert(dir.to_path_buf(), FolderIndex::read(dir, &self.leaving));
         }
         self.indexes.get(dir).map(|i| i.sidecars_of(original)).unwrap_or_default()
+    }
+
+    /// The originals leaving from `sidecar`'s folder whose stem is the stem sidecar's (compared
+    /// without case): `IMG_1.CR3` and `IMG_1.JPG` for `IMG_1.xmp`.
+    fn stem_partners(&self, sidecar: &Path) -> Vec<&PathBuf> {
+        let (Some(dir), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else { return Vec::new() };
+        let stem = stem.to_string_lossy().to_lowercase();
+        self.leaving.iter().filter(|l| l.parent() == Some(dir) && l.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)).collect()
     }
 
     /// How many folders were listed so far.
@@ -226,20 +245,14 @@ impl Folders {
     }
 }
 
-/// The entries of `names` (one folder's file names, as listed) that are `original`'s sidecars,
-/// compared without case: `<original>.xmp` and `<stem>.xmp`. Each listed file appears at most once.
+/// The entries of `names` (one folder's file names, as listed) that are `original`'s sidecars, by the rule of
+/// [`crate::sidecar_owner`]: `<original>.xmp` and `<stem>.xmp` compared without case, unless the spelling is exactly
+/// another listed file's (on a case-sensitive volume `img_1.jpg.xmp` is `img_1.jpg`'s, not `IMG_1.JPG`'s). Whether a
+/// stem one goes is decided by the caller (every file sharing its stem must be leaving).
 fn sidecar_names<'a>(original: &str, names: &'a [String]) -> (Vec<&'a str>, Vec<&'a str>) {
-    let lower = original.to_lowercase();
-    let whole = format!("{lower}.xmp");
-    let stem = Path::new(original).file_stem().map(|s| format!("{}.xmp", s.to_string_lossy().to_lowercase()));
     let (mut w, mut st) = (Vec::new(), Vec::new());
-    for n in names {
-        let l = n.to_lowercase();
-        if l == whole {
-            w.push(n.as_str());
-        } else if stem.as_deref() == Some(l.as_str()) && l != lower {
-            st.push(n.as_str());
-        }
+    for (n, stem) in crate::sidecar_owner::sidecars_of(original, names, true) {
+        if stem { st.push(n) } else { w.push(n) }
     }
     (w, st)
 }
@@ -257,6 +270,10 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         return Err(crate::cmd::bad("photo.deleteFromDisk", "no photos to delete"));
     }
+    // a background sidecar write still queued could re-create `<file>.xmp` beside a file now in the trash: they are
+    // made first, and a write stuck on a share that stopped answering refuses the delete before anything goes
+    // (issue #1588, entry 8)
+    s.settle_sidecar_writes()?;
     let plan = plan(&s.catalog, &targets);
     let mut folders = Folders::new(originals(&plan));
     let shown = |path: &Path| path.to_string_lossy().to_string();
@@ -264,6 +281,8 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
     let total = u64::try_from(plan.groups.len()).unwrap_or(u64::MAX);
     let mut cancelled = 0usize;
+    // the originals that went to the trash, and the stem sidecars (`IMG_1.xmp`) to send after them
+    let (mut gone, mut shared_stem) = (HashSet::<PathBuf>::new(), BTreeSet::<PathBuf>::new());
     for (i, g) in plan.groups.iter().enumerate() {
         if task.is_cancelled() {
             cancelled = cancelled.saturating_add(1);
@@ -290,13 +309,16 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(_) => {}
         }
         // from the folder's listing, read before its first file goes (see `FolderIndex`)
-        let sidecars = folders.sidecars_of(&g.original);
+        let (sidecars, stem) = folders.split_sidecars_of(&g.original);
         if let Err(e) = trash(&g.original) {
             failed.push((shown(&g.original), e));
             continue;
         }
         trashed.push(shown(&g.original));
+        gone.insert(g.original.clone());
         remove.extend(g.photos.iter().copied());
+        // a stem sidecar may be another leaving photo's too: decided once every original's outcome is known
+        shared_stem.extend(stem);
         for sc in &sidecars {
             // (on a case-insensitive disk `a.xmp` and `a.XMP` are one file, gone with the first)
             if !sc.is_file() {
@@ -306,6 +328,18 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
                 Ok(()) => trashed.push(shown(sc)),
                 Err(e) => failed.push((shown(sc), e)),
             }
+        }
+    }
+    // Issue #1588 (entry 6): `IMG_1.xmp` is shared by `IMG_1.CR3` and `IMG_1.JPG`. It goes only when
+    // every original sharing its stem went: when the JPEG's trash failed or was cancelled, the JPEG stays
+    // in the library and on disk, and keeps its sidecar.
+    for sc in &shared_stem {
+        if !folders.stem_partners(sc).iter().all(|p| gone.contains(*p)) || !sc.is_file() {
+            continue;
+        }
+        match trash(sc) {
+            Ok(()) => trashed.push(shown(sc)),
+            Err(e) => failed.push((shown(sc), e)),
         }
     }
     drop(task);
@@ -328,7 +362,13 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     let op = s.catalog.delete_photos_permanently_ops(&remove);
     s.commit("Delete from Disk", op)?;
     kept.dedup();
-    Ok(json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled}))
+    let mut out = json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled});
+    // some files went and some didn't: say so, as the photos whose file stayed are still in the library (issue #1588)
+    if let Some((path, why)) = failed.first() {
+        out["message"] =
+            json!(format!("{} of the files could not be moved to the system trash; their photos stay in the library. {path}: {why}", failed.len()));
+    }
+    Ok(out)
 }
 
 /// The photos among `targets` (with their virtual copies) whose file Delete from Disk would move
@@ -742,5 +782,108 @@ mod tests {
         assert!(!one.stem_shared("img.jpg"));
         // a folder that couldn't be listed keeps every stem sidecar
         assert!(FolderIndex::default().stem_shared("img.jpg"));
+    }
+
+    /// A trash function that records what it moved and fails for the paths named `refuse` (a locked
+    /// file, a trash that refuses it).
+    fn recording_trash(s: &mut Session, refuse: &[PathBuf]) -> Arc<Mutex<Vec<PathBuf>>> {
+        let trashed = Arc::new(Mutex::new(Vec::new()));
+        let (t, refuse) = (trashed.clone(), refuse.to_vec());
+        s.trash = Some(Arc::new(move |p: &Path| {
+            if refuse.iter().any(|r| r == p) {
+                return Err("the file is locked (test)".into());
+            }
+            t.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        }));
+        trashed
+    }
+
+    /// Issue #1588 (entry 6): `IMG_1.CR3` and `IMG_1.JPG` share `IMG_1.xmp`. Both are deleted, but
+    /// the JPEG can't go (locked): it stays in the library and on disk, and keeps its sidecar.
+    #[test]
+    fn a_shared_stem_sidecar_stays_when_its_other_photo_stays() {
+        let tmp = TempDir::new("stem-stays");
+        let (cr3, jpg, xmp) = (tmp.path.join("IMG_1.CR3"), tmp.path.join("IMG_1.JPG"), tmp.path.join("IMG_1.xmp"));
+        for f in [&cr3, &jpg, &xmp] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut s = Session::new();
+        let (ic, ij) = (add_test_photo(&mut s, &cr3), add_test_photo(&mut s, &jpg));
+        s.selection = crate::Selection::single(ic);
+        let trashed = recording_trash(&mut s, std::slice::from_ref(&jpg));
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": [ic.0, ij.0], "confirm": true})).unwrap();
+        let gone = trashed.lock().unwrap().clone();
+        assert_eq!(gone, vec![cr3.clone()], "{r}");
+        assert!(s.catalog.photo(ic).is_none());
+        assert!(s.catalog.photo(ij).is_some(), "the JPEG that couldn't go stays in the library");
+        assert!(!r["trashed"].to_string().contains("IMG_1.xmp"), "{r}");
+
+        // and when both go, so does their sidecar
+        let mut s = Session::new();
+        let (ic, ij) = (add_test_photo(&mut s, &cr3), add_test_photo(&mut s, &jpg));
+        s.selection = crate::Selection::single(ic);
+        let trashed = recording_trash(&mut s, &[]);
+        s.execute("photo.deleteFromDisk", &json!({"ids": [ic.0, ij.0], "confirm": true})).unwrap();
+        let gone = trashed.lock().unwrap().clone();
+        assert!(gone.contains(&cr3) && gone.contains(&jpg) && gone.contains(&xmp), "{gone:?}");
+
+        // a cancel before the JPEG keeps it with its sidecar too
+        let mut s = Session::new();
+        let (ic, ij) = (add_test_photo(&mut s, &cr3), add_test_photo(&mut s, &jpg));
+        s.selection = crate::Selection::single(ic);
+        let trashed = Arc::new(Mutex::new(Vec::new()));
+        let (t, activity) = (trashed.clone(), s.activity.clone());
+        s.trash = Some(Arc::new(move |p: &Path| {
+            activity.cancel_all();
+            t.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        }));
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": [ic.0, ij.0], "confirm": true})).unwrap();
+        assert_eq!(r["cancelled"], 1, "{r}");
+        assert!(!trashed.lock().unwrap().contains(&xmp), "{:?}", trashed.lock().unwrap());
+    }
+
+    /// Issue #1588 (entry 10): a catalog path that names a folder never sends the folder to the
+    /// trash, and the photo stays.
+    #[test]
+    fn a_folder_is_never_trashed_as_a_photo() {
+        let tmp = TempDir::new("folder-guard");
+        let folder = tmp.path.join("looks_like.jpg");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inside.jpg"), b"x").unwrap();
+        let mut s = Session::new();
+        let id = add_test_photo(&mut s, &folder);
+        s.selection = crate::Selection::single(id);
+        let trashed = recording_trash(&mut s, &[]);
+        let err = s.execute("photo.deleteFromDisk", &json!({"ids": [id.0], "confirm": true})).unwrap_err();
+        assert!(err.to_string().contains("folder"), "{err}");
+        assert!(trashed.lock().unwrap().is_empty());
+        assert!(folder.join("inside.jpg").is_file());
+        assert!(s.catalog.photo(id).is_some());
+    }
+
+    /// Issue #1588 (entry 10): a photo whose file couldn't be moved to the trash stays in the
+    /// library; the others leave, and the report names the failure.
+    #[test]
+    fn a_photo_whose_file_failed_to_go_stays_in_the_library() {
+        let tmp = TempDir::new("failed-stays");
+        let (a, b) = (tmp.path.join("a.jpg"), tmp.path.join("b.jpg"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut s = Session::new();
+        let (ia, ib) = (add_test_photo(&mut s, &a), add_test_photo(&mut s, &b));
+        s.selection = crate::Selection::single(ia);
+        recording_trash(&mut s, std::slice::from_ref(&b));
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": [ia.0, ib.0], "confirm": true})).unwrap();
+        assert_eq!(r["deleted"], 1, "{r}");
+        assert!(s.catalog.photo(ia).is_none());
+        assert!(s.catalog.photo(ib).is_some(), "b's file is still on disk, so b stays");
+        assert!(r["failed"].to_string().contains("b.jpg"), "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.starts_with("1 of the files") && m.contains("b.jpg")), "said so: {r}");
+        // nothing went: an error, and nothing leaves
+        let err = s.execute("photo.deleteFromDisk", &json!({"ids": [ib.0], "confirm": true})).unwrap_err();
+        assert!(err.to_string().contains("Nothing was moved"), "{err}");
+        assert!(s.catalog.photo(ib).is_some());
     }
 }

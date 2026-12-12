@@ -719,6 +719,7 @@ fn large_sorts_match_the_plain_sort() {
         SortKey::Random,
         SortKey::Custom,
         SortKey::Quality,
+        SortKey::AiAesthetic,
     ] {
         for ascending in [true, false] {
             let sort = Sort { key, ascending, seed: 7, ..Default::default() };
@@ -733,9 +734,9 @@ fn large_sorts_match_the_plain_sort() {
                     SortKey::Rating => a.rating.cmp(&b.rating),
                     SortKey::FileSize => a.file_size.cmp(&b.file_size),
                     SortKey::Random => query::mix64(query::mix64(7) ^ a.id.0).cmp(&query::mix64(query::mix64(7) ^ b.id.0)),
-                    // no photo in this fixture was quality scanned: every score is absent and the
+                    // no photo in this fixture was quality scanned or AI scored: every score is absent and the
                     // key ties, as the query's own key does
-                    SortKey::Quality => std::cmp::Ordering::Equal,
+                    SortKey::Quality | SortKey::AiAesthetic => std::cmp::Ordering::Equal,
                 }
                 // ties: by file name (not the name sort, nor the shuffle), then id
                 .then_with(|| match key {
@@ -864,7 +865,7 @@ pub(crate) fn stored_meta(dir: &Path, key: &str) -> Option<String> {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let r = db.begin_read().unwrap();
     let t = r.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta")).unwrap();
-    t.get(key).unwrap().map(|v| String::from_utf8(v.value().to_vec()).unwrap())
+    t.get(key).unwrap().map(|v| String::from_utf8(crate::sealed::json_of(v.value()).to_vec()).unwrap())
 }
 
 /// A library with photos in its store, then marked as an older build left it: `version` set to

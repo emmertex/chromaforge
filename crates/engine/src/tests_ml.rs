@@ -661,7 +661,7 @@ fn search_indexing_pauses_resumes_clears_restarts_and_semantic_search_switches_o
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A fault that fails every photo (here: originals that can't be read) pauses background indexing after a run of
+/// A fault that fails every photo (here: a model whose weights have gone) pauses background indexing after a run of
 /// failures instead of going through the whole library, on every start; the row says why on hover, and resuming tries
 /// again.
 #[test]
@@ -676,19 +676,21 @@ fn a_run_of_failures_pauses_background_indexing() {
     for (i, p) in paths.iter().enumerate() {
         write_solid_png(p, [(i * 7) as u8, 100, 50, 255]);
     }
-    {
-        let mut s = Session::new().with_fs();
-        s.open_library(&lib_dir, false).unwrap();
-        let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        s.execute("library.import", &json!({"paths": list})).unwrap();
-    }
-    for p in &paths {
-        std::fs::write(p, b"not an image").unwrap();
-    }
     let mut s = Session::new().with_fs();
     s.ml_models_dir = Some(models_dir.clone());
     s.open_library(&lib_dir, false).unwrap();
     s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    // the model loads (its weights are read on first use), then its weights go
+    assert_eq!(s.execute("ml.pump", &json!({"pace": "full"})).unwrap()["ready"], true);
+    let weights = std::fs::read_dir(&models_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("model.safetensors"))
+        .find(|p| p.is_file())
+        .expect("the installed model's weights");
+    std::fs::remove_file(&weights).unwrap();
+    let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": list})).unwrap();
 
     let v = pump_ml_until(&mut s, |v| v["paused"] == true);
     assert_eq!(v["paused"], true, "{v}");
@@ -705,6 +707,50 @@ fn a_run_of_failures_pauses_background_indexing() {
     drop(again);
 
     assert_eq!(s.execute("ml.resume", &json!({})).unwrap()["paused"], false);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Photos whose pictures can't be read (corrupt originals), however many in a row, are skipped and the rest of the
+/// library is indexed: indexing doesn't pause on them (#2066), and each failure names the file.
+#[test]
+fn photos_that_cant_be_read_are_skipped_and_indexing_goes_on() {
+    let d = temp_dir("unreadable");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let bad = crate::ml::FAIL_STREAK_PAUSE as usize * 2;
+    let good = 3usize;
+    let paths: Vec<PathBuf> = (0..bad + good).map(|i| d.join("photos").join(format!("p{i:03}.png"))).collect();
+    for (i, p) in paths.iter().enumerate() {
+        write_solid_png(p, [(i * 7) as u8, 100, 50, 255]);
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib_dir, false).unwrap();
+        let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        s.execute("library.import", &json!({"paths": list})).unwrap();
+    }
+    for p in &paths[..bad] {
+        std::fs::write(p, b"not an image").unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(models_dir);
+    s.open_library(&lib_dir, false).unwrap();
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+
+    let v = pump_ml_until(&mut s, |v| v["paused"] == true || (v["indexedPhotos"] == good && v["inFlight"] == 0));
+    assert_eq!(v["paused"], false, "{v}");
+    assert_eq!(v["indexedPhotos"], good, "{v}");
+    for _ in 0..5 {
+        assert_eq!(s.execute("ml.pump", &json!({"pace": "full"})).unwrap()["paused"], false);
+    }
+    assert_eq!(s.execute("ml.indexStatus", &json!({})).unwrap()["paused"], false);
+    // the failures name the file, so it can be found
+    let live = rows(&s).into_iter().find(|t| t.failed > 0).and_then(|t| t.first_failure);
+    let ended = s.activity.finished().into_iter().find(|b| b.kind == ROW_KIND && b.failed > 0).and_then(|b| b.reasons.first().cloned());
+    let why = live.or(ended).unwrap_or_default();
+    assert!(why.contains(".png"), "{why}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -741,4 +787,104 @@ fn a_model_reinstall_that_fails_keeps_the_installed_model() {
     std::fs::create_dir_all(&first).unwrap();
     replace_model_dir(&first, &root.join("clip-y")).unwrap();
     assert_eq!(names(), ["clip-x", "clip-y"]);
+}
+
+#[test]
+fn ai_keywords_add_words_once_skip_tagged_photos_and_write_sidecars() {
+    let d = temp_dir("aikw");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let warm_path = d.join("photos").join("warm.png");
+    let cool_path = d.join("photos").join("cool.png");
+    write_solid_png(&warm_path, [240, 30, 20, 255]);
+    write_solid_png(&cool_path, [20, 50, 240, 255]);
+
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(models_dir.clone());
+    s.open_library(&lib_dir, false).unwrap();
+    s.execute("library.import", &json!({"paths": [warm_path.to_string_lossy(), cool_path.to_string_lossy()]})).unwrap();
+    let warm = s.catalog.photos().find(|p| p.file_name == "warm.png").unwrap().id;
+    let cool = s.catalog.photos().find(|p| p.file_name == "cool.png").unwrap().id;
+
+    // no model yet: says so, nothing changes
+    assert!(s.execute("photo.aiKeywords", &json!({"ids": [warm.0], "wait": true})).is_err());
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+
+    // our own words only, every one allowed through; one banned
+    let set = s
+        .execute(
+            "ml.keywords.settings",
+            &json!({"builtin": false, "extra": "golden sunset, deep blue ocean, green forest, grey stone, purple flower", "banned": ["grey stone"], "minScore": -1, "minZ": 0, "maxKeywords": 2}),
+        )
+        .unwrap();
+    assert_eq!(set["words"], 4, "{set}");
+    assert!(models_dir.join("ai-keywords.json").is_file());
+
+    // a report only: nothing added
+    let r = s.execute("photo.aiKeywords", &json!({"ids": [warm.0], "apply": false, "wait": true})).unwrap();
+    assert_eq!(r["done"], true, "{r}");
+    assert_eq!(r["taggedCount"], 0, "{r}");
+    assert!(s.catalog.photo(warm).unwrap().meta.keywords.is_empty());
+
+    let r = s.execute("photo.aiKeywords", &json!({"ids": [warm.0, cool.0], "wait": true, "writeFiles": true})).unwrap();
+    assert_eq!(r["done"], true, "{r}");
+    assert_eq!(r["taggedCount"], 2, "{r}");
+    let warm_kw = s.catalog.photo(warm).unwrap().meta.keywords.clone();
+    let cool_kw = s.catalog.photo(cool).unwrap().meta.keywords.clone();
+    assert!((1..=2).contains(&warm_kw.len()), "{warm_kw:?}");
+    assert!(!warm_kw.iter().any(|k| k == "grey stone"));
+    // the warm photo leans to the sunset, the cool one to the ocean
+    assert_eq!(warm_kw[0], "golden sunset", "{r}");
+    assert_eq!(cool_kw[0], "deep blue ocean", "{r}");
+    // and the files' sidecars carry them
+    assert_eq!(r["written"].as_array().unwrap().len(), 2, "{r}");
+    let xmp = std::fs::read_to_string(r["written"][0].as_str().unwrap()).unwrap();
+    assert!(xmp.contains("golden sunset") || xmp.contains("deep blue ocean"), "{xmp}");
+
+    // tagged photos are skipped the next time, unless asked
+    let again = s.execute("photo.aiKeywords", &json!({"ids": [warm.0, cool.0], "wait": true})).unwrap();
+    assert_eq!(again["skipped"], 2, "{again}");
+    assert_eq!(again["taggedCount"], 0, "{again}");
+    let forced = s.execute("photo.aiKeywords", &json!({"ids": [warm.0], "wait": true, "skipTagged": false, "parent": "AI"})).unwrap();
+    assert_eq!(forced["taggedCount"], 1, "{forced}");
+    assert!(s.catalog.photo(warm).unwrap().meta.keywords.iter().any(|k| k == "AI|golden sunset"), "{forced}");
+
+    // one undo takes a run's keywords off
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(warm).unwrap().meta.keywords, warm_kw);
+
+    // junk params are refused before anything runs
+    for bad in [json!({"ids": [warm.0], "maxKeywords": 0}), json!({"ids": [warm.0], "extra": 3}), json!({"ids": []})] {
+        assert!(s.execute("photo.aiKeywords", &bad).is_err(), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
+    let d = temp_dir("aikw-bg");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let path = d.join("photos").join("warm.png");
+    write_solid_png(&path, [240, 30, 20, 255]);
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(d.join("ml-models"));
+    s.open_library(d.join("lib"), false).unwrap();
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("ml.keywords.settings", &json!({"builtin": false, "extra": ["red", "blue", "green", "black"], "minScore": -1, "minZ": 0})).unwrap();
+
+    let started = s.execute("photo.aiKeywords", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(started["done"], false, "{started}");
+    assert!(s.activity.list().iter().any(|t| t.kind == "mlKeywords"));
+    let pumped = pump_ml_until(&mut s, |v| !v["keywordsDone"].is_null());
+    assert_eq!(pumped["keywordsDone"]["taggedCount"], 1, "{pumped}");
+    assert!(!s.catalog.photo(id).unwrap().meta.keywords.is_empty());
+    assert!(!s.activity.list().iter().any(|t| t.kind == "mlKeywords"));
+    // reported once
+    assert!(s.execute("ml.pump", &json!({})).unwrap()["keywordsDone"].is_null());
+    let _ = std::fs::remove_dir_all(&d);
 }

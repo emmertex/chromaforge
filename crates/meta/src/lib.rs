@@ -46,13 +46,14 @@ pub use iptc::parse_iptc;
 pub use lcc_geom::{Orientation, Rect};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
-    CRS_NS, FILTERS_PREFIX, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp, plugin_fields,
-    plugin_fields_ns, plugin_filters, plugin_filters_ns, video_ns, write_xmp, write_xmp_ext, write_xmp_filters, write_xmp_lc, write_xmp_video,
+    CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
+    plugin_fields, plugin_fields_ns, plugin_filters, plugin_filters_ns, regions_element, video_ns, write_xmp, write_xmp_ext, write_xmp_filters,
+    write_xmp_lc, write_xmp_video,
 };
 pub use xmp_merge::{MergeRules, merge_xmp};
 
 mod exif_carry;
-pub use exif_carry::{exif_leaves_out, metadata_fields};
+pub use exif_carry::{exif_leaves_out, exr_carries, exr_leaves_out, metadata_fields};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,8 +93,8 @@ pub struct Region {
 pub enum RegionKind {
     Face,
     /// A face the user chose to ignore (a blurry crop, a false detection): kept in the catalog so it is not
-    /// detected again and can be restored, left out of people, matching and the face gallery. Catalog-only:
-    /// regions are never written to XMP.
+    /// detected again and can be restored, left out of people, matching and the face gallery. Written to
+    /// sidecars as `mwg-rs:Type` [`IGNORED_FACE_TYPE`] and read back from it (issue #1799).
     IgnoredFace,
     Pet,
     Focus,

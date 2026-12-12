@@ -152,9 +152,100 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     show_controls(app, ui, id);
 }
 
+/// The histogram at the top of the right panel. Folded (`view.histogram` off) or floated into a window
+/// of its own (`view.histogram.float`), it leaves a slim bar that unfolds or docks it again, so the panel
+/// never loses the way back to it (issue #2097).
 pub fn pinned_histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    if app.ui.histogram {
+    if app.ui.histogram && !app.ui.histogram_floating {
         histogram(app, ui, id);
+        return;
+    }
+    histogram_bar(app, ui);
+    if app.ui.histogram && app.ui.histogram_floating {
+        floating_histogram(app, ui.ctx(), id);
+    }
+}
+
+/// The tooltip of a histogram command: its label, with the key that runs it when it has one.
+fn histogram_tip(app: &LccApp, ui: &egui::Ui, label: &str, command: &str) -> String {
+    crate::widgets::command_tooltip(ui, label, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command))
+}
+
+/// The slim bar the histogram leaves in the panel while it is folded or floating: the bar unfolds a folded
+/// histogram (or docks a floating one), and its icon at the right floats or docks it.
+fn histogram_bar(app: &mut LccApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let floating = app.ui.histogram_floating;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HISTOGRAM_BAR_H), Sense::click());
+    register(ui.ctx(), "histogram:bar", r);
+    let (bar_label, bar_command) =
+        if floating && app.ui.histogram { ("Dock Histogram", "view.histogram.float") } else { ("Show Histogram", "view.histogram") };
+    let bar_tip = histogram_tip(app, ui, bar_label, bar_command);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, bar_tip.as_str()));
+    let p = ui.painter();
+    p.rect_filled(r, 0.0, if resp.hovered() { t.hover } else { t.button });
+    let col = if resp.hovered() { t.text } else { t.text_label };
+    let chevron = if floating && app.ui.histogram { Icon::PopOut } else { Icon::ChevronRight };
+    paint(p, Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(12.0, 12.0)), chevron, col);
+    p.text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Histogram"), t.font(11.5), col);
+    let icon_rect = Rect::from_center_size(pos2(r.right() - crate::widgets::PAD_R - 10.0, r.center().y), vec2(20.0, 18.0));
+    let (icon, label, on) = if floating { (Icon::SidebarRight, "Dock Histogram", false) } else { (Icon::PopOut, "Float Histogram", true) };
+    let tip = histogram_tip(app, ui, label, "view.histogram.float");
+    let icon_clicked = histogram_icon(ui, icon_rect, "histogram:float", icon, false, &tip).clicked();
+    if icon_clicked {
+        let _ = app.run("view.histogram.float", json!({"on": on}));
+    } else if resp.on_hover_text(bar_tip).clicked() {
+        let _ = app.run(bar_command, if bar_command == "view.histogram.float" { json!({"on": false}) } else { json!({}) });
+    }
+}
+
+const HISTOGRAM_BAR_H: f32 = 24.0;
+
+/// A small icon button painted over the histogram (its fold, float and second-histogram toggles).
+fn histogram_icon(ui: &egui::Ui, rect: Rect, name: &str, icon: Icon, active: bool, tip: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(rect, ui.id().with(name), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tip));
+    register(ui.ctx(), name, rect);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 3.0, t.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let c = if active {
+        t.pick
+    } else if resp.hovered() {
+        t.text
+    } else {
+        t.text_label
+    };
+    paint(p, Rect::from_center_size(rect.center(), vec2(13.0, 13.0)), icon, c);
+    resp.on_hover_text(tip)
+}
+
+/// The histogram floated free (`view.histogram.float`): a window over the photo that moves and sizes
+/// freely, holding the histogram and its second one. Closing it docks the histogram again.
+fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
+    let screen = ctx.content_rect();
+    // first shown at the photo's top right, beside the right panel
+    let at = pos2(screen.right() - app.ui.right_width - 340.0, screen.top() + 90.0);
+    let mut open = true;
+    egui::Window::new(crate::i18n::tr("Histogram"))
+        .id(egui::Id::new("histogramWindow"))
+        .open(&mut open)
+        .collapsible(true)
+        .resizable([true, false])
+        .default_pos(at.max(screen.min))
+        .default_width(320.0)
+        .min_width(220.0)
+        .max_width((screen.width() - 40.0).max(220.0))
+        .show(ctx, |ui| {
+            register(ui.ctx(), "window:histogram", ui.max_rect());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            histogram(app, ui, id);
+        });
+    if !open {
+        let _ = app.run("view.histogram.float", json!({"on": false}));
     }
 }
 
@@ -1270,7 +1361,44 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         crate::i18n::tr(scale.label())
     ));
     egui::Popup::menu(&menu).show(|ui| histogram_display_menu(app, ui, mode, scale));
-    if clicked && !menu_clicked {
+    // the panel's own toggles (issue #2097): the second histogram beside the mode menu; floating and
+    // folding at the far end of the row (in the dense layout, all three before the mode menu)
+    let icon = vec2(20.0, 18.0);
+    let [second_rect, float_rect, fold_rect] = if dense {
+        let y = menu_rect.center().y;
+        let x = menu_rect.left() - 2.0 - icon.x / 2.0;
+        [0.0, 1.0, 2.0].map(|k| Rect::from_center_size(pos2(x - k * (icon.x + 2.0), y), icon))
+    } else {
+        let y = menu_rect.center().y;
+        let right = r.right() - crate::widgets::PAD_R - icon.x / 2.0;
+        [
+            Rect::from_center_size(pos2(menu_rect.right() + 2.0 + icon.x / 2.0, y), icon),
+            Rect::from_center_size(pos2(right - icon.x - 2.0, y), icon),
+            Rect::from_center_size(pos2(right, y), icon),
+        ]
+    };
+    let second_on = !app.ui.histogram_second.is_empty();
+    let second_tip =
+        format!("{}\n{}", crate::i18n::tr("Second Histogram"), crate::i18n::tr("Click to show or hide it. Right-click to choose what it draws."));
+    let second_resp = histogram_icon(ui, second_rect, "histogram:second", Icon::PanelBottom, second_on, &second_tip);
+    let mut icon_clicked = second_resp.clicked();
+    if second_resp.clicked() {
+        let _ = app.run("view.histogram.second", json!({}));
+    }
+    crate::widgets::context_menu(&second_resp, |ui| second_histogram_menu(app, ui));
+    let floating = app.ui.histogram_floating;
+    let (float_icon, float_label) = if floating { (Icon::SidebarRight, "Dock Histogram") } else { (Icon::PopOut, "Float Histogram") };
+    let float_tip = histogram_tip(app, ui, float_label, "view.histogram.float");
+    if histogram_icon(ui, float_rect, "histogram:float", float_icon, false, &float_tip).clicked() {
+        icon_clicked = true;
+        let _ = app.run("view.histogram.float", json!({"on": !floating}));
+    }
+    let fold_tip = histogram_tip(app, ui, "Hide Histogram", "view.histogram");
+    if histogram_icon(ui, fold_rect, "histogram:fold", Icon::ChevronUp, false, &fold_tip).clicked() {
+        icon_clicked = true;
+        let _ = app.run("view.histogram", json!({}));
+    }
+    if clicked && !menu_clicked && !icon_clicked {
         let _ = app.run("view.clipping", json!({}));
     }
     let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
@@ -1289,8 +1417,6 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     crate::widgets::context_menu(&resp, |ui| {
         histogram_display_menu(app, ui, mode, scale);
         ui.separator();
-        ui.menu_button(crate::i18n::tr("Second Histogram"), |ui| second_histogram_menu(app, ui));
-        ui.separator();
         for f in crate::color_readout::ColorReadout::ALL {
             let label = match f {
                 crate::color_readout::ColorReadout::Rgb => crate::i18n::tr("Show RGB Color Values"),
@@ -1306,7 +1432,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let footer = if dense {
         Rect::from_min_max(pos2(r.left(), r.bottom() - options - 26.0), pos2(r.right(), r.bottom() - options))
     } else {
-        Rect::from_min_max(pos2(menu_rect.right() + 4.0, r.bottom() - 26.0), pos2(r.right(), r.bottom()))
+        Rect::from_min_max(pos2(second_rect.right() + 4.0, r.bottom() - 26.0), pos2(float_rect.left() - 4.0, r.bottom()))
     };
     let footer_x = footer.center().x;
     let footer_y = footer.bottom() - 13.0;
@@ -1332,10 +1458,15 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         .flatten()
         .collect();
 
-        if !parts.is_empty() {
-            let text = parts.join(" · ");
-            let fits = |size: f32| p.layout_no_wrap(text.clone(), t.font(size), t.text_label).size().x <= footer.width() - 6.0;
-            let size = [12.5, 11.5, 10.5].into_iter().find(|s| fits(*s)).unwrap_or(10.5);
+        // the largest size the line fits at, dropping its last parts (shutter, then aperture…) when it
+        // fits at none: it never runs under the histogram's buttons beside it
+        let fits = |text: &str, size: f32| p.layout_no_wrap(text.to_string(), t.font(size), t.text_label).size().x <= footer.width() - 6.0;
+        let shown = (1..=parts.len()).rev().find_map(|n| {
+            let text = parts.get(..n)?.join(" · ");
+            let size = [12.5, 11.5, 10.5].into_iter().find(|s| fits(&text, *s))?;
+            Some((text, size))
+        });
+        if let Some((text, size)) = shown {
             p.text(pos2(footer_x, footer_y), Align2::CENTER_CENTER, text, t.font(size), t.text_label);
         }
     }
@@ -1343,7 +1474,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         original_photo_box(
             app,
             ui,
-            Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(menu_rect.left() - 4.0, r.bottom())),
+            Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(fold_rect.left() - 4.0, r.bottom())),
         );
     }
     if let Some(second) = HistogramMode::parse(&app.ui.histogram_second) {
@@ -1436,6 +1567,8 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
             ui.close();
         }
     }
+    ui.separator();
+    ui.menu_button(crate::i18n::tr("Second Histogram"), |ui| second_histogram_menu(app, ui));
 }
 
 fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -2572,33 +2705,47 @@ fn contrast_mode_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let active = CONTRAST_MODES.iter().position(|(m, _, _)| *m == d.light.contrast_mode);
     let mut chosen = None;
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 2 }).show(ui, |ui| {
+        // The label column is as wide as the label at the current UI font size and language, so the
+        // switch never covers it (#2041); when both don't fit side by side the switch goes underneath.
         let full_w = ui.available_width();
-        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(full_w, 24.0), egui::Sense::hover());
-        let label_w = 90.0f32.min(full_w * 0.4);
-        let label_rect = egui::Rect::from_min_size(row_rect.min, egui::vec2(label_w, row_rect.height()));
-        let seg_rect = egui::Rect::from_min_max(
-            egui::pos2(row_rect.min.x + label_w + 8.0, row_rect.min.y),
-            row_rect.max,
-        );
-        let resp = ui.interact(label_rect, ui.id().with("contrast_mode_label"), egui::Sense::hover());
+        let galley = ui.painter().layout_no_wrap(crate::i18n::tr("Contrast Mode").to_string(), t.font(11.5), t.text_dim);
+        let gap = 8.0;
+        let label_w = galley.size().x.max(90.0f32.min(full_w * 0.4));
+        let side_by_side = label_w + gap + contrast_mode_switch_min_width(ui, &items) <= full_w;
+        let label_h = if side_by_side { 24.0f32.max(galley.size().y) } else { galley.size().y + 4.0 };
+        let label_rect_w = if side_by_side { label_w } else { full_w };
+        let (label_rect, resp) = ui.allocate_exact_size(egui::vec2(label_rect_w, label_h), egui::Sense::hover());
+        register(ui.ctx(), "label:contrastMode", egui::Rect::from_min_size(label_rect.min, egui::vec2(galley.size().x.min(label_rect.width()), label_rect.height())));
         resp.on_hover_text(crate::i18n::tr(
             "Luminance adjusts tonal brightness while keeping linear channel ratios; RGB applies Contrast and Blacks across the Red, Green and Blue channels like an RGB tone curve",
         ));
-        ui.painter().text(
-            egui::pos2(label_rect.left(), label_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            crate::i18n::tr("Contrast Mode"),
-            t.font(11.5),
-            t.text_dim,
-        );
-        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(seg_rect));
+        ui.painter().galley(egui::pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        let seg_rect = if side_by_side {
+            egui::Rect::from_min_max(egui::pos2(label_rect.right() + gap, label_rect.top()), egui::pos2(label_rect.left() + full_w, label_rect.bottom()))
+        } else {
+            ui.available_rect_before_wrap()
+        };
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(seg_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         chosen = crate::widgets::segmented(&mut child_ui, "contrastMode", &items, active, 2);
+        // The switch may be taller than the label row (touch sizes): claim the space it used.
+        let used = child_ui.min_rect().union(label_rect);
+        ui.advance_cursor_after_rect(used);
     });
     if let Some((mode, _, _)) = chosen.and_then(|i| CONTRAST_MODES.get(i)).copied()
         && mode != d.light.contrast_mode
     {
         let _ = app.run("develop.merge", json!({"settings": {"light": {"contrast_mode": mode}}, "label": "Contrast Mode"}));
     }
+}
+
+/// The narrowest the Contrast Mode switch can be with each choice still readable beside its label.
+fn contrast_mode_switch_min_width(ui: &egui::Ui, items: &[(&str, &str)]) -> f32 {
+    let t = Tokens::get(ui.ctx());
+    let widest = items
+        .iter()
+        .map(|(l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), t.semibold(11.5), t.text).size().x)
+        .fold(0.0_f32, f32::max);
+    (widest + 16.0) * items.len() as f32 + 4.0
 }
 
 const GRADING_TABS: [(&str, &str, Icon); 4] = [

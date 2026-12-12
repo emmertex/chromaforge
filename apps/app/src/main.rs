@@ -275,6 +275,16 @@ fn window_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     window_gpu::base_options()
 }
 
+/// The window renderer Settings ▸ Performance ▸ Graphics interface puts first (issue #1736: the
+/// choice used to apply to GPU rendering only, and the window stayed on DirectX 12); `None` for
+/// Automatic.
+fn window_preference(choice: lcc_ui_egui::state::GpuBackend) -> Option<lcc_engine::gpu::backend::WindowRenderer> {
+    match choice {
+        lcc_ui_egui::state::GpuBackend::Auto => None,
+        other => lcc_engine::gpu::backend::WindowRenderer::parse(other.name()),
+    }
+}
+
 /// Where the window's renderer files live (`window_gpu::Files`): nothing for `--memory` sessions
 /// and `<PREFIX>_NO_PREFS`.
 fn window_files(in_memory: bool) -> window_gpu::Files {
@@ -1096,24 +1106,6 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         }),
-        pick_print_templates: picker!(|| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Import Print Templates"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
-        }),
-        save_print_template: picker!(|name: &str| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Export Print Template"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .set_file_name(name)
-                .save_file()
-                .map(|p| p.to_string_lossy().to_string())
-        }),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
         write_shared: Some(std::sync::Arc::new(lcc_engine::export::write_file)),
         write: Some(Box::new(lcc_engine::export::write_file)),
@@ -1217,7 +1209,7 @@ fn unopened_session() -> Session {
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there.
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread.
     s.apple_photos_background = true;
@@ -1225,8 +1217,8 @@ fn unopened_session() -> Session {
     s
 }
 
-/// The library session with the folders face models (`<config>/models`) and slideshow templates
-/// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
+/// The library session with the folders face models (`<config>/models`) and the retired slideshow
+/// templates (`<config>/slideshow-templates`, brought into the Slideshow module once) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: bool) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
@@ -1238,7 +1230,7 @@ fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: b
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread
@@ -1755,7 +1747,7 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window);
+        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);

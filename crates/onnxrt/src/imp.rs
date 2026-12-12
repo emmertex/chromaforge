@@ -4,6 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use sha2::{Digest, Sha256};
+
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session as OrtSession;
 use ort::value::{Tensor as OrtTensor, TensorElementType, ValueType};
@@ -157,6 +159,9 @@ fn providers(env: &ort::environment::Environment) -> Vec<Provider> {
     if has(ep::CoreML::is_available()) {
         out.push(Provider::CoreMl);
     }
+    if has(ep::TensorRT::is_available()) {
+        out.push(Provider::TensorRt);
+    }
     if has(ep::CUDA::is_available()) {
         out.push(Provider::Cuda);
     }
@@ -171,18 +176,30 @@ type LoadedSession = (Session, Provider, Vec<String>, Vec<String>);
 pub(crate) fn load(rt: &Runtime, bytes: &[u8], want: Want, shape: &[usize]) -> Result<LoadedSession, Error> {
     let env = env()?;
     let fixed = if shape.is_empty() { Vec::new() } else { guarded("reading the model", || fixed_dimensions(env, bytes, shape))? };
-    let session = |p, threads| session(env, bytes, p, threads, &fixed);
+    let session = |p, threads| session(rt, env, bytes, p, threads, &fixed, shape);
     match want {
         Want::Gpu => {
+            let mut candidates = Vec::with_capacity(4);
+            if crate::tensorrt_preferred() {
+                candidates.push(Provider::TensorRt);
+            }
+            candidates.extend_from_slice(Provider::gpu_candidates());
             let mut why = Vec::new();
-            for &p in Provider::gpu_candidates() {
+            for p in candidates {
                 if !rt.providers.contains(&p) {
-                    why.push(format!("{} is not in this ONNX Runtime", p.label()));
+                    let reason = format!("{} is not in this ONNX Runtime", p.label());
+                    if p == Provider::TensorRt {
+                        log::warn!("{reason}; continuing with the configured GPU fallback");
+                    }
+                    why.push(reason);
                     continue;
                 }
                 match guarded("loading the model", || session(p, 0)) {
                     Ok(s) => return Ok(s),
-                    Err(e) => why.push(format!("{}: {e}", p.label())),
+                    Err(e) => {
+                        log::warn!("ONNX Runtime {} provider did not load this model: {e}", p.label());
+                        why.push(format!("{}: {e}", p.label()));
+                    }
                 }
             }
             if why.is_empty() {
@@ -190,6 +207,8 @@ pub(crate) fn load(rt: &Runtime, bytes: &[u8], want: Want, shape: &[usize]) -> R
             }
             Err(Error::Load(why.join("; ")))
         }
+        Want::TensorRt if rt.providers.contains(&Provider::TensorRt) => guarded("loading the model", || session(Provider::TensorRt, 0)),
+        Want::TensorRt => Err(Error::Load("TensorRT is not available in this ONNX Runtime".into())),
         Want::Cpu { threads } => guarded("loading the model", || session(Provider::Cpu, threads)),
     }
 }
@@ -236,12 +255,100 @@ fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[
     Ok(fixed)
 }
 
+/// Configure TensorRT engine caching. The cache prefix is content-addressed by the model, concrete input shape,
+/// ONNX Runtime version, CUDA-visible device selection and precision. TensorRT also checks whether serialized engines
+/// are compatible with the installed TensorRT/CUDA stack and hardware before reuse.
+pub(super) fn tensorrt_cache_prefix(
+    model: &[u8],
+    ort_version: &str,
+    fixed: &[(String, i64)],
+    shape: &[usize],
+    visible_devices: &str,
+    device_id: u32,
+    fp16: bool,
+) -> String {
+    let mut key = Sha256::new();
+    key.update(b"tensorrt-engine-cache-v1\0");
+    key.update(model);
+    key.update(ort_version.as_bytes());
+    key.update(visible_devices.as_bytes());
+    key.update(device_id.to_le_bytes());
+    key.update([u8::from(fp16)]);
+    key.update(shape.len().to_le_bytes());
+    for dimension in shape {
+        key.update(dimension.to_le_bytes());
+    }
+    key.update(fixed.len().to_le_bytes());
+    for (name, size) in fixed {
+        key.update(name.len().to_le_bytes());
+        key.update(name.as_bytes());
+        key.update(size.to_le_bytes());
+    }
+    let digest = key.finalize();
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+}
+
+fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape: &[usize]) -> (ep::TensorRT, String) {
+    const DEVICE_ID: u32 = 0;
+    const FP16: bool = true;
+    let visible_devices = format!(
+        "cuda={};nvidia={}",
+        std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy(),
+        std::env::var_os("NVIDIA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy()
+    );
+    let prefix =
+        tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, &visible_devices, DEVICE_ID, FP16);
+    let base = ep::TensorRT::default().with_device_id(DEVICE_ID as i32).with_fp16(FP16);
+    let Some(dir) = tensorrt_cache_dir() else {
+        return (base, "TensorRT engine caching is disabled; building engines for this session".into());
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("Cannot create TensorRT engine cache {}: {e}; caching disabled", dir.display());
+        return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
+    }
+    let cached =
+        std::fs::read_dir(&dir).ok().is_some_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
+    let message = if cached {
+        format!("Loading cached TensorRT engine ({prefix})")
+    } else {
+        format!("Building TensorRT engine ({prefix}); later runs reuse the disk cache")
+    };
+    (base.with_engine_cache(true).with_engine_cache_path(dir.display().to_string()).with_engine_cache_prefix(prefix), message)
+}
+
+/// User override first; otherwise follow the platform's per-user cache convention. An explicit `off` opts out.
+fn tensorrt_cache_dir() -> Option<PathBuf> {
+    if let Some(value) = lcc_brand::env_os("ONNXRUNTIME_TENSORRT_CACHE") {
+        let value = value.to_string_lossy();
+        if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("disabled") {
+            return None;
+        }
+        if !value.trim().is_empty() {
+            return Some(PathBuf::from(value.as_ref()));
+        }
+    }
+    let root = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join(lcc_brand::SETTINGS_DIR))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join("Library/Caches").join(lcc_brand::SETTINGS_DIR))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join(".cache")))
+            .map(|p| p.join(lcc_brand::SETTINGS_DIR))
+    };
+    root.map(|p| p.join("tensorrt-engines"))
+}
+
 fn session(
+    rt: &Runtime,
     env: &ort::environment::Environment,
     bytes: &[u8],
     provider: Provider,
     threads: usize,
     fixed: &[(String, i64)],
+    shape: &[usize],
 ) -> Result<LoadedSession, Error> {
     let load = |e: ort::Error<_>| Error::Load(e.to_string());
     let mut b = OrtSession::builder(env).map_err(|e| Error::Load(e.to_string()))?;
@@ -265,6 +372,11 @@ fn session(
         Provider::CoreMl => b
             .with_execution_providers([ep::CoreML::default().with_compute_units(ep::coreml::ComputeUnits::All).build().error_on_failure()])
             .map_err(load)?,
+        Provider::TensorRt => {
+            let (provider, cache_state) = tensorrt_provider(rt, bytes, fixed, shape);
+            log::info!("{cache_state}");
+            b.with_execution_providers([provider.build().error_on_failure()]).map_err(load)?
+        }
         Provider::Cuda => b.with_execution_providers([ep::CUDA::default().build().error_on_failure()]).map_err(load)?,
         Provider::Cpu if threads > 0 => b.with_intra_threads(threads).map_err(load)?,
         Provider::Cpu => b,

@@ -22,13 +22,15 @@ Chromaforge's AI features are optional. Nothing is bundled, nothing is downloade
 | [Faces and people](faces/) | MediaPipe face model; optional recognition model | partial |
 | [AI search](search/) | a CLIP model | available |
 | [Auto orient](orientation/) | the CLIP model and an orientation classifier you fit | partial |
+| [AI keywords](keywords/) | the CLIP model | partial |
+| [AI aesthetic score](aesthetic/) | the CLIP model; optionally fitted to your ratings | available |
 | [People retouch](retouch/): Skin, Blemishes, Teeth | MediaPipe people and face models | available |
 
 Set-up and model locations: [Models and set-up](models/).
 
 ## Where the work runs
 
-- **Locally, Rust first.** Segmentation, denoise, upscaling, face and search models run on this computer: on the GPU where one works (Metal, Vulkan, DirectX 12), otherwise the CPU. No Python. On the desktop, AI Denoise, Super Resolution, AI search and Auto orient can also run through ONNX Runtime (MIT, loaded from beside the app) on the graphics card; the app's own Rust code is always there as the fallback.
+- **Locally, Rust first.** Segmentation, denoise, upscaling, face and search models run on this computer: on the GPU where one works (Metal, Vulkan, DirectX 12), otherwise the CPU. No Python. On the desktop, AI Denoise, Super Resolution, AI search, Auto orient and AI keywords can also run through ONNX Runtime (MIT, loaded from beside the app) on the graphics card; the app's own Rust code is always there as the fallback.
 - **Downloads are the only network use** for these models. Each asks first, shows the licence, and is checked against a pinned size and SHA-256 before it is used.
 - **One exception: Generative remove** sends a cropped part of your photo to the cloud service you chose, and so does **Crop ▸ Fill Edges ▸ Generative** ([Crop and straighten](../develop/crop/)). Read [Generative remove](generative-remove/) first.
 - **Models stay out of your edits.** An AI mask stores its result with the mask, so renders and exports never need the model and the library still opens without it.
@@ -39,8 +41,8 @@ Set-up and model locations: [Models and set-up](models/).
 These are planned or absent. Do not expect them:
 
 - **Landscape** mask classes (Mountains, Architecture, ground): no screen for them; only Sky, Water and Vegetation exist internally.
-- **Aesthetic scores and culling suggestions** on the search model: planned.
-- **Automatic keyword tagging or captions by AI**: not built.
+- **Culling suggestions** on the search model: planned.
+- **Captions by AI**: not built yet ([AI keywords](keywords/) are).
 - **An on-device generative model**: Generative remove is cloud-only.
 - **AI Denoise on X-Trans or Foveon raws**: not supported.
 - **Raw-preserving Super Resolution** (an enhanced DNG that stays editable): AI Super Resolution writes a 16-bit TIFF.

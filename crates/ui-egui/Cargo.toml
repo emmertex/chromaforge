@@ -10,8 +10,11 @@ description = "Egui frontend (Lightroom-style UI); swappable — nothing below d
 workspace = true
 
 [dependencies]
+# PNG of a rendered slide (slideshow.renderSlide), on every target
+lcc-codecs = { workspace = true }
 craft-ui = { workspace = true }
 lcc-brand = { workspace = true }
+lcc-diag = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-color = { workspace = true }
@@ -27,7 +30,6 @@ lcc-layout = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-print = { workspace = true }
 lcc-preview = { workspace = true }
-lcc-slideshow = { workspace = true }
 lcc-classic-slideshow = { workspace = true }
 # the Book module (owned, Phase 3)
 lcc-book = { workspace = true }
@@ -45,7 +47,6 @@ lcc-immich = { workspace = true }
 lcc-publish = { workspace = true }
 # the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
 lcc-sync = { workspace = true }
-lcc-codecs = { workspace = true }
 # identity plate graphic from an SVG (MIT/Apache-2.0, pure Rust); no text or system fonts
 resvg = { workspace = true }
 

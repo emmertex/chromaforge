@@ -164,7 +164,7 @@ fn the_first_edit_of_a_damaged_library_writes_only_what_it_changes() {
         assert_eq!(&after[table], rows, "the table {table} was not touched by the edit");
     }
     let lifted = |t: &BTreeMap<&str, Vec<(String, Vec<u8>)>>| {
-        serde_json::from_slice::<serde_json::Value>(&t["meta.head"][0].1).unwrap()["next_album"].as_u64().unwrap()
+        serde_json::from_slice::<serde_json::Value>(crate::sealed::json_of(&t["meta.head"][0].1)).unwrap()["next_album"].as_u64().unwrap()
     };
     assert_eq!(lifted(&before), 1, "setup: the stored counter was behind");
     assert!(lifted(&after) > 1, "the first checkpoint wrote the lifted head");

@@ -926,6 +926,20 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
 /// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned (plain means: the
 /// plain development's clip mask tells highlight reconstruction which of them held clipped samples). `None` when
 /// the product is missing, damaged, made from something else or not the size of this raw's active area.
+/// A denoised picture read for `spec`, or `None` when it cannot be (the photo is then rendered plain). A damaged file
+/// (a strip failing its checksum) is also reported to the session through `spec.damage`, which stops counting the
+/// photo as denoised (issue #1947); a missing or stale file is an ordinary cache miss and is not.
+fn noted<T>(spec: &DenoiseSpec, r: Result<T, lcc_denoise::product::ProductError>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e @ lcc_denoise::product::ProductError::Damaged { .. }) => {
+            spec.damage.report(&spec.product, e.to_string());
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usize) -> Option<Rgb32f> {
     use lcc_denoise::product::{self, Window};
     let a = raw.active_area;
@@ -936,10 +950,10 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
     if raw.opcodes.list3.is_empty() {
         let c = raw.develop_crop(a.width, a.height);
         let window = Window { x: c.x, y: c.y, width: c.width, height: c.height };
-        product::read_window(&spec.product, &spec.key, Some(window), factor, None).ok()
+        noted(spec, product::read_window(&spec.product, &spec.key, Some(window), factor, None))
     } else if factor <= 1 {
         // (full size: the opcodes work on the whole demosaiced area, then the default crop)
-        let whole = product::read(&spec.product, &spec.key, 1).ok()?;
+        let whole = noted(spec, product::read(&spec.product, &spec.key, 1))?;
         // (no memory for a warp: no twin; the plain development, which reports it, is what the caller falls back on)
         raw.finish_demosaiced(whole).ok()
     } else {
@@ -947,7 +961,7 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
         // plain development bins the whole area, applies the list at the binned scale, then crops there. The same here,
         // from the product's block means of the whole area.
         let whole = Window { x: 0, y: 0, width: a.width, height: a.height };
-        let binned = product::read_window(&spec.product, &spec.key, Some(whole), factor, None).ok()?;
+        let binned = noted(spec, product::read_window(&spec.product, &spec.key, Some(whole), factor, None))?;
         raw.finish_binned_demosaiced(binned, factor)
     }
 }
@@ -1260,7 +1274,7 @@ fn denoised_finished(d: &lcc_codecs::Decoded, spec: &DenoiseSpec) -> Option<Rgb3
         return None;
     }
     let factor = (header.width / w).min(header.height / h).max(1);
-    let encoded = product::read(&spec.product, &spec.key, factor).ok()?;
+    let encoded = noted(spec, product::read(&spec.product, &spec.key, factor))?;
     let encoded = if (encoded.width, encoded.height) == (w, h) { encoded } else { lcc_raster::resample::resize(&encoded, w, h, Filter::Mitchell) };
     let linear = encoded.map(|p| p.map(lcc_color::transfer::srgb_to_linear));
     let m = lcc_codecs::SourceSpace::named(lcc_codecs::NamedSpace::Srgb, lcc_codecs::SpaceOrigin::Untagged).to_working().to_f32();
@@ -2726,7 +2740,7 @@ pub(crate) mod tests {
         let key = "synthetic-color-finish";
         let path = dir.join("same.lcdn");
         product::write(&path, &camera_rgb, key).unwrap();
-        let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+        let spec = DenoiseSpec { product: path, key: key.into(), ..Default::default() };
         let (ordinary, _) = load_bytes(&bytes, 2048).unwrap();
         let (plain, cached, _) = load_vec_pair(bytes, 2048, &spec, LoadOptions::default()).unwrap();
         assert_eq!(plain.data, ordinary.data, "requesting a twin must not change the ordinary path");

@@ -208,6 +208,34 @@ fn an_extended_collection_adds_only_the_missing_photos_in_order() {
     assert_eq!(file_names(&here, &t.photos), ["z.jpg", "a.jpg", "b.jpg", "c.jpg"]);
 }
 
+/// Issue #2106: a collection both catalogs have takes the other's Custom Order when it has none of its own; one it
+/// has is kept.
+#[test]
+fn an_extended_collection_takes_the_custom_order_only_when_it_has_none() {
+    let (other, _, _) = other_with_trip();
+    let mut here = Catalog::new();
+    let a = photo(&mut here, "a.jpg", 1);
+    let z = photo(&mut here, "z.jpg", 5);
+    let trip = album(&mut here, "Trip", &[z, a]);
+    import(&mut here, &other);
+    assert_eq!(file_names(&here, &here.album_photo_order(trip)), ["c.jpg", "a.jpg", "b.jpg", "z.jpg"], "the other's order, then the rest");
+    // an order of its own stays
+    let mut here = Catalog::new();
+    let a = photo(&mut here, "a.jpg", 1);
+    let z = photo(&mut here, "z.jpg", 5);
+    let trip = album(&mut here, "Trip", &[z, a]);
+    here.apply(Op::SetAlbumPhotoOrder { id: trip, order: vec![a, z] }).unwrap();
+    import(&mut here, &other);
+    assert_eq!(file_names(&here, &here.album_photo_order(trip)), ["a.jpg", "z.jpg", "b.jpg", "c.jpg"]);
+    // an order is brought even when no photo is: the same photos, here without an order
+    let (other, _, _) = other_with_trip();
+    let mut here = Catalog::new();
+    let ids: Vec<PhotoId> = [("a.jpg", 1), ("b.jpg", 2), ("c.jpg", 3)].iter().map(|(n, d)| photo(&mut here, n, *d)).collect();
+    let trip = album(&mut here, "Trip", &ids);
+    import(&mut here, &other);
+    assert_eq!(file_names(&here, &here.album_photo_order(trip)), ["c.jpg", "a.jpg", "b.jpg"]);
+}
+
 #[test]
 fn a_stack_comes_only_when_all_its_photos_are_new() {
     let mut other = Catalog::new();
@@ -356,13 +384,13 @@ fn the_leftover_totals_count_each_field_once() {
         skipped_batch_ops: 5,
         repaired: 1000,
     };
-    let report = ReadReport { legacy: Some(legacy), unreadable_records: 512, log_records_failed: 7 };
+    let report = ReadReport { legacy: Some(legacy), unreadable_records: 512, damaged_records: 0, log_records_failed: 7 };
     assert_eq!(report.left_out(), 1023, "1 + 2 + … + 512: every thing once, not the put-right lines or the photos read");
     assert_eq!(report.events_failed(), 15, "3 + 5 + 7");
-    let native = ReadReport { legacy: None, unreadable_records: 2, log_records_failed: 1 };
+    let native = ReadReport { legacy: None, unreadable_records: 2, damaged_records: 0, log_records_failed: 1 };
     assert_eq!((native.left_out(), native.events_failed()), (2, 1));
     assert_eq!((ReadReport::default().left_out(), ReadReport::default().events_failed()), (0, 0));
-    let huge = ReadReport { legacy: None, unreadable_records: usize::MAX, log_records_failed: usize::MAX };
+    let huge = ReadReport { legacy: None, unreadable_records: usize::MAX, damaged_records: 0, log_records_failed: usize::MAX };
     assert_eq!((huge.left_out(), huge.events_failed()), (usize::MAX, usize::MAX), "saturates");
     let dropped = ImportDropped {
         album_photos: 1,

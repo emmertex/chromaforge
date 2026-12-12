@@ -1,4 +1,4 @@
-//! The shared AI backend (#491): `ml.status`, `ml.enable`, `ml.models.*`, `ml.pump`, `ml.index`, `ml.orientation.*` (#490), and
+//! The shared AI backend (#491): `ml.status`, `ml.enable`, `ml.models.*`, `ml.pump`, `ml.index`, `ml.orientation.*` (#490), `ml.aesthetic.*` (#488), and
 //! `search.semantic`.
 //! The queue, encoder and embedding store live in `crate::ml`.
 
@@ -11,9 +11,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Backend Status",
             [],
             None,
-            "{preference?: auto | cpu, device?: string} → {device: {kind: gpu | cpu, name, whyCpu} | null (until the first job), preference, deviceChoice, availableDevices, pending, running (the running job's key), done, failed, cancelled, threaded, enabled, modelId, modelInstalled, indexedPhotos, unindexedPhotos, onnxRuntime: {state: notLoaded | ready | unavailable, compiledIn, version?, library?, providers?, webgpu?, webgpuMissing?, reason?}}: the shared queue the AI features (search embeddings, scores, culling, orientation) run their models through, on a worker thread with one `mlIndex` row in the activity stack while busy (its ✕ cancels the batch). `preference: cpu` keeps the jobs on the CPU; `auto` (the default, or `{ENV_PREFIX}_ML_DEVICE`) takes the GPU when GPU rendering may use one, and a job that fails on the GPU runs again on the CPU",
+            "{preference?: auto | cpu, device?: string, onnxBackend?: auto | tensorrt} → {device: {kind: gpu | cpu, name, whyCpu} | null (until the first job), preference, deviceChoice, availableDevices, pending, running (the running job's key), done, failed, cancelled, threaded, enabled, modelId, modelInstalled, indexedPhotos, unindexedPhotos, onnxBackendPreference, onnxRuntime: {state: notLoaded | ready | unavailable, compiledIn, version?, library?, providers?, webgpu?, webgpuMissing?, reason?}}: the shared queue the AI features (search embeddings, scores, culling, orientation) run their models through, on a worker thread with one `mlIndex` row in the activity stack while busy (its ✕ cancels the batch). `preference: cpu` keeps the jobs on the CPU; `auto` (the default, or `{ENV_PREFIX}_ML_DEVICE`) takes the GPU when GPU rendering may use one, and a job that fails on the GPU runs again on the CPU. `onnxBackend: tensorrt` prefers TensorRT for new ONNX GPU sessions and persists in app settings; incompatible models fall back to the normal GPU providers. `auto` restores the normal provider order",
             super::always,
             |s, p| s.ml_status(p)
+        ),
+        cmd!(
+            query "ml.onnxRuntime.configure",
+            "Configure ONNX Runtime Library",
+            [],
+            None,
+            "{path: string, probe?: bool} → {libraryOrFolder, runtime, probeError?, nvidiaGpuDetected, tensorRtAvailable, cudaAvailable}: select an externally installed ONNX Runtime library or a folder containing it, or pass an empty string for automatic discovery; `probe: true` loads the runtime and checks its TensorRT/CUDA providers and detected NVIDIA adapters; the app does not download or install the library or dependencies",
+            super::always,
+            |s, p| s.ml_onnx_runtime_configure(p)
         ),
         cmd!(
             query "ml.enable",
@@ -176,6 +185,60 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} → {removed, path?}: delete the fitted orientation classifier file for the active CLIP model so a new one can be fitted",
             super::always,
             |s, p| s.ml_orientation_clear(p)
+        ),
+        cmd!(
+            "photo.aiKeywords",
+            "Find Keywords with AI",
+            ["Metadata"],
+            None,
+            "{ids?, skipTagged?: true, apply?: true, writeFiles?: false, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?: false, budgetMs?: 120000} → {done, checked, total, taggedCount, skipped, words, photos: [{id, keywords: [{keyword, score, z}], added: [keyword]}], failed: [{id, error}], written: [path], fileErrors: [{id, error}]} (or {done: false, queued, skipped} while it runs; {done, cancelled} when stopped): give the selected photos (or `ids`) keywords chosen on this machine by the active CLIP model: each word of the vocabulary (the built-in list of everyday subjects plus your own words, without banned ones; see ml.keywords.settings) is compared with the photo's search embedding, and the words that stand out are added to its keywords in one undoable \"AI Keywords\" step. Photos that already have keywords are skipped (`skipTagged: false` does them too). The keywords are written to the photos' XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlKeywords` row in the activity stack (its ✕ stops it, nothing is added) and finishes via `ml.pump` (`keywordsDone`); `wait: true` waits for the answer; `apply: false` only reports. The other fields override the saved settings for this run. Needs the CLIP model (Settings ▸ AI Models); not in the web build",
+            super::has_selection,
+            |s, p| s.photo_ai_keywords(p)
+        ),
+        cmd!(
+            query "ml.keywords.settings",
+            "AI Keyword Settings",
+            [],
+            None,
+            "{builtin?: bool, extra?: [word] | \"a, b\", banned?: [word] | \"a, b\", maxKeywords?: 1..50, minScore?: -1..1, minZ?: 0..10, parent?: keyword | null, reset?: false} → {builtin, builtinWords, extra, banned, maxKeywords, minScore, minZ, parent, words, running, last}: read or change what photo.aiKeywords uses, saved beside the AI models (`ai-keywords.json`): the built-in word list on or off, your own words, words never given, at most how many keywords a photo gets (default 8), the least CLIP similarity a word needs (default 0.20), how far above the photo's average similarity over all the words it must be in standard deviations (default 2.0), and a keyword to put the AI keywords inside (`AI` gives `AI|dog`; default none)",
+            super::always,
+            |s, p| s.ml_keywords_settings(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.status",
+            "AI Aesthetic Score Status",
+            [],
+            None,
+            "{} → {modelInstalled, head: {available, origin?: prompts | fitted, embedder?, source?, report?: {photos, holdoutPhotos, holdoutSpearman, priorSpearman, holdoutMae, l2}, path?, reason?}, scoredPhotos, ratedPhotos, minRatedPhotos, backlog, fitting, lastFit}: which head the AI aesthetic score (1..10, `Analysis.ai_aesthetic`) uses, how many library photos are scored, and how the last fit went",
+            super::always,
+            |s, p| s.ml_aesthetic_status(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.score",
+            "Score Photos (AI Aesthetic)",
+            [],
+            None,
+            "{ids?: [PhotoId], wait?: true, budgetMs?: 120000} → {done, photos, scored, changed, notIndexed, head, scores?: [{id, score}]} (or {done: false, queued, photos} when `wait: false`): score the library's photos (or `ids`) 1..10 from their CLIP embeddings now, indexing the ones that aren't within the budget. Scores are kept on the photos (sort by AI Aesthetic, smart-album field AI Aesthetic Score) and kept up by `ml.pump` as photos are indexed, without undo steps",
+            super::always,
+            |s, p| s.ml_aesthetic_score(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.fit",
+            "Fit AI Aesthetic Score to My Ratings",
+            [],
+            None,
+            "{wait?: true, budgetMs?: 120000} → {done, ok, path, embedder, photos, notIndexed, report: {photos, holdoutPhotos, holdoutSpearman, priorSpearman, holdoutMae, l2}} (or {done: false, photos, notIndexed} when `wait: false`): fit the AI aesthetic score to the library's star ratings (1–5 stars → 2–10) and rejects (→ 1) on indexed photos (at least 20), starting from the zero-shot prompts head, measured on one photo in five held out, and saved as `<models>/aesthetic-<model id>.json`; every photo is then rescored with it. With `wait: false` it runs in the background with a `mlAesthetic` activity row (its ✕ cancels it) and finishes via `ml.pump`. Only the fitted numbers are kept, never the photos",
+            super::always,
+            |s, p| s.ml_aesthetic_fit(p)
+        ),
+        cmd!(
+            query "ml.aesthetic.clear",
+            "Reset AI Aesthetic Score",
+            [],
+            None,
+            "{} → {removed, path?}: delete the AI aesthetic head fitted to your ratings for the active CLIP model; photos are rescored with the zero-shot prompts head",
+            super::always,
+            |s, p| s.ml_aesthetic_clear(p)
         ),
         cmd!(
             query "search.semantic",

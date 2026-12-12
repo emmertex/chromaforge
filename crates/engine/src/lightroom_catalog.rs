@@ -339,6 +339,34 @@ impl Reader {
         cancel: &AtomicBool,
         mut f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
     ) -> Result<(), String> {
+        // one step per table (issue #1363): a read that hangs or is killed names the table and how many rows it had
+        // read; table names are the catalog's schema, never a user's text
+        let mut span = lcc_diag::span(lcc_diag::Subsystem::Reader, "read_table", lcc_diag::Class::Top, &[("table", lcc_diag::Val::text(name))]);
+        let mut rows = 0u64;
+        let read = self.walk_rows(name, required, kept, large, cancel, |row, blobs| {
+            rows = rows.saturating_add(1);
+            span.note("rows", lcc_diag::Val::U64(rows));
+            f(row, blobs)
+        });
+        span.set("rows", lcc_diag::Val::U64(rows));
+        span.finish(match &read {
+            Ok(()) => lcc_diag::Outcome::Ok,
+            Err(_) if cancel.load(Ordering::Relaxed) => lcc_diag::Outcome::Cancelled,
+            Err(_) => lcc_diag::Outcome::Failed,
+        });
+        read
+    }
+
+    /// [`Self::each_row_with`]'s walk, without its diagnostics step.
+    fn walk_rows(
+        &self,
+        name: &str,
+        required: bool,
+        kept: bool,
+        large: Option<&dyn Fn(&str, bool) -> Option<Box<dyn crate::lightroom_sqlite::ValueFilter>>>,
+        cancel: &AtomicBool,
+        mut f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let Some(t) = self.db.live_table(name, cancel)? else {
             return if required { Err(format!("unsupported Lightroom catalog: missing {name}")) } else { Ok(()) };
         };
@@ -1260,8 +1288,20 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     // 14 catalog tables plus one validation stage; ImportJob adds one unit per original path.
     total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
-    let (reader, source_guard) = open_catalog(path, cancel)?;
-    read_lightroom(path, reader, source_guard, cancel, done)
+    // the whole read, its tables as steps inside it (issue #1363)
+    lcc_diag::traced(
+        lcc_diag::Level::Normal,
+        lcc_diag::Subsystem::Reader,
+        "read_catalog",
+        &[],
+        |_| if cancel.load(Ordering::Relaxed) { lcc_diag::Outcome::Cancelled } else { lcc_diag::Outcome::Failed },
+        |span| {
+            let (reader, source_guard) = open_catalog(path, cancel)?;
+            let read = read_lightroom(path, reader, source_guard, cancel, done)?;
+            span.note("photos", lcc_diag::Val::U64(read.photos.len() as u64));
+            Ok(read)
+        },
+    )
 }
 
 /// Open a catalog's SQLite file (and its committed `-wal` pages) read-only, with a guard that tells

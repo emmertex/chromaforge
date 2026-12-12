@@ -38,7 +38,6 @@ const SECTIONS: &[Section] = &[
     Section { key: "display", label: "Display", icon: Icon::Monitor, tabs: &["display"] },
     Section { key: "interface", label: "Interface", icon: Icon::Palette, tabs: &["interface"] },
     Section { key: "notifications", label: "Notifications", icon: Icon::Chat, tabs: &["notifications"] },
-    Section { key: "slideshow", label: "Slideshow", icon: Icon::Slideshow, tabs: &["slideshow"] },
     Section { key: "faces", label: "Faces", icon: Icon::FaceBox, tabs: &["faces"] },
     Section { key: "profiles", label: "Profiles", icon: Icon::ProfileGrid, tabs: &["profiles"] },
     Section { key: "develop", label: "Develop", icon: Icon::Sliders, tabs: &["develop"] },
@@ -101,12 +100,8 @@ pub struct SettingsScreen {
     scrolled_to: (String, u8),
 }
 
-fn shown(app: &LccApp, s: &Section) -> bool {
-    if cfg!(target_arch = "wasm32") && matches!(s.key, "sync" | "controls" | "connections") {
-        return false;
-    }
-
-    s.key != "slideshow" || !crate::modern::on(app)
+fn shown(_app: &LccApp, s: &Section) -> bool {
+    !(cfg!(target_arch = "wasm32") && matches!(s.key, "sync" | "controls" | "connections"))
 }
 
 fn legacy(tab: &str) -> &str {
@@ -230,8 +225,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         ui.painter().hline(bg.x_range(), header.bottom(), Stroke::new(1.0, t.divider));
         let body = Rect::from_min_max(pos2(bg.left(), header.bottom() + 1.0), bg.max);
 
-        let cramped = open == "slideshow" && body.width() - RAIL_WIDE < crate::panels::settings::SLIDESHOW_W + 80.0;
-        let names = wide && !(roomy && cramped);
+        let names = wide;
         let rail_w = if wide && !roomy {
             body.width()
         } else if names {
@@ -369,10 +363,9 @@ fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f3
     let next_key = !back_key && (ctrl_key(&ctx, egui::Key::Tab, false) || ctrl_key(&ctx, egui::Key::PageDown, false));
     let mut picked = if back_key || next_key { step_section(app, open, if back_key { -1 } else { 1 }) } else { None };
 
-    let cramped = open == "slideshow" && rect.width() - LIST_W < crate::panels::settings::SLIDESHOW_W + 80.0;
-    let list_w = if cramped { LIST_ITEM_H + 8.0 } else { LIST_W.min(rect.width() * 0.4) };
+    let list_w = LIST_W.min(rect.width() * 0.4);
     let list = Rect::from_min_size(rect.min, vec2(list_w, rect.height()));
-    picked = rail_ui(app, ui, list, open, !cramped, true).or(picked);
+    picked = rail_ui(app, ui, list, open, true, true).or(picked);
     ui.painter().vline(list.right(), rect.y_range(), Stroke::new(1.0, t.divider));
     if let Some(p) = picked {
         *tab = p.to_string();
@@ -469,7 +462,7 @@ fn rows(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, open: &str, asked: &str
     let Some(section) = SECTIONS.iter().find(|s| s.key == open) else { return };
     let stacked = area.width() < 520.0;
 
-    let max = if open == "slideshow" { crate::panels::settings::SLIDESHOW_W + 2.0 * crate::dialog_frame::GROUP_PAD + 40.0 } else { CONTENT_MAX };
+    let max = CONTENT_MAX;
     let w = area.width().min(max + 32.0);
     let column = Rect::from_min_size(pos2(area.left() + ((area.width() - w) / 2.0).max(0.0), area.top()), vec2(w, area.height()));
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(column.shrink2(vec2(16.0, 0.0))));

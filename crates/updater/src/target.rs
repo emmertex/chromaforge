@@ -88,6 +88,10 @@ impl Kind {
     }
 }
 
+/// The extensions an installable artifact ends with (lower case), longest first so `.tar.gz` is
+/// not read as `.gz`. Keep in step with [`Kind::of`].
+const INSTALL_EXTENSIONS: &[&str] = &[".tar.gz", ".appimage", ".flatpak", ".msi", ".dmg", ".tgz", ".zip"];
+
 /// One asset of a release, as the feed describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
@@ -143,24 +147,37 @@ impl Target {
         Some(Target { os, arch })
     }
 
-    /// Whether `name` names an artifact for this platform: it carries the OS and architecture slug.
+    /// Whether `name` names an artifact for this platform: `<binary>-<version>-<os>-<arch><ext>`,
+    /// with this OS and architecture exactly before a known extension (anchored, so
+    /// `-windows-x86` is not `-windows-x86_64`, and a `-debug` or renamed file is not ours).
     /// The portable Windows zip is deliberately not matched (installing it is a manual unpack).
     pub fn matches_name(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("portable") {
-            return false;
-        }
-        if !lower.contains(&format!("-{}-", self.os.slug())) {
-            return false;
-        }
-        lower.contains(&format!("-{}-{}", self.os.slug(), self.arch))
+        matches!(self.platform_part(name), Some(false))
     }
 
     /// [`Target::matches_name`] for a portable copy: the portable zip is its file, and an installer
     /// is not (it would install the app somewhere else and leave this folder as it was).
     pub fn matches_portable(&self, name: &str) -> bool {
-        let plain = name.to_ascii_lowercase().replace("-portable", "");
-        Kind::of(&plain) != Some(Kind::Msi) && self.matches_name(&plain)
+        match self.platform_part(name) {
+            Some(true) => true,
+            Some(false) => Kind::of(name) != Some(Kind::Msi),
+            None => false,
+        }
+    }
+
+    /// `Some(portable)` when `name` is `<something>-<os>-<arch>[-portable]<ext>` for this platform,
+    /// with `<ext>` one [`Kind::of`] installs from; `None` otherwise.
+    fn platform_part(&self, name: &str) -> Option<bool> {
+        let lower = name.to_ascii_lowercase();
+        let stem = INSTALL_EXTENSIONS.iter().find_map(|ext| lower.strip_suffix(ext))?;
+        let (stem, portable) = match stem.strip_suffix("-portable") {
+            Some(stem) => (stem, true),
+            None => (stem, false),
+        };
+        let front = stem.strip_suffix(&format!("-{}-{}", self.os.slug(), self.arch))?;
+        // `<binary>-<version>` before it: at least one character of each
+        front.split_once('-').filter(|(binary, version)| !binary.is_empty() && !version.is_empty())?;
+        Some(portable)
     }
 
     /// What the update will do, in one line, before anything is downloaded.

@@ -53,7 +53,6 @@ fn screens() -> Vec<(String, Vec<(&'static str, serde_json::Value)>)> {
         "dialog.profileManager",
         "dialog.labelNames",
         "dialog.editInPresets",
-        "dialog.slideshowExport",
         "dialog.autoStack",
         "plugins.manager",
         "plugins.marketplace",

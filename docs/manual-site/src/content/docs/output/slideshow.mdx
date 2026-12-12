@@ -10,7 +10,8 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 - Open: **Slideshow** in the module bar. Plays the photos in the filmstrip ("Use: All Filmstrip Photos").
-- **Template Browser** (left): Default, Caption and Rating, Crop to Fill, Exif Metadata, Simple, Widescreen. **Save Template** keeps your own.
+- **Template Browser** (left): Default, Caption and Rating, Crop to Fill, Exif Metadata, Simple, Widescreen. **Save Template** keeps your own. **Import Template…** and **Export Template…** (under the list) read and write template files.
+- Slideshow settings and templates made before the app had only this module are brought over once, as templates in the **Imported** folder.
 - **Saved Slideshows**: **Create Saved Slideshow** stores it as a collection.
 - **Options**: Zoom to Fill Frame, Stroke Border, Cast Shadow (opacity, offset, radius, angle).
 - **Layout**: Show Guides, margins linked (**Link All**) or per side, aspect preview (Screen and others).
@@ -19,11 +20,12 @@ import { Aside } from '@astrojs/starlight/components';
 - **Titles**: **Intro Screen** and **Ending Screen** (colour, identity plate or text).
 - **Playback**: Manual Slideshow, slide and fade durations, fade colour, Random Order, Repeat Slideshow, Pan and Zoom, Draft Quality.
 - **Music**: **Soundtrack** (WAV, FLAC, Ogg Vorbis; **Add**), **Fit to Music**, Volume, Balance. 🟡 MP3 and AAC are not decoded.
-- Bottom bar: **Preview** (in the module), **Play** (full screen; ⌥⌘↩, also **Window ▸ Slideshow ▸ Slideshow**).
+- Bottom bar: **Preview** (in the module), **Play** (full screen). While a slideshow plays: Space pauses, ← / → step, Esc ends.
+- **Impromptu slideshow**: **Window ▸ Slideshow ▸ Slideshow** (⌥⌘↩) plays the photos in view full screen from the selected one, from any module (Library grid, loupe, Develop…), with this module's template and settings.
 
 <Shot name="slideshow-module" alt="Slideshow module with the template browser and options" menu="Window ▸ Modules ▸ Slideshow" />
 <Shot name="slideshow-template" alt="Caption and Rating template, with playback and music options" menu="Window ▸ Modules ▸ Slideshow" />
 
 <Aside type="note" title="Modern layout">
-  Modern has no Slideshow button. Use **Window ▸ Modules ▸ Slideshow**, **Window ▸ Slideshow ▸ Slideshow** to play and **Window ▸ Slideshow ▸ Slideshow Options…** for the settings.
+  Modern has no Slideshow button. Use **Window ▸ Modules ▸ Slideshow**, **Window ▸ Slideshow ▸ Slideshow** to play and **Window ▸ Slideshow ▸ Slideshow Options…** to open the module and its settings.
 </Aside>

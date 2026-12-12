@@ -37,11 +37,16 @@ pub struct FolderRecord {
     /// Custom Order (issue #1583, `SortKey::Custom`, format v23) for direct children; unlisted photos follow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub photo_order: Vec<PhotoId>,
+    /// The folder's path as spelled on disk, when Folders lists it while no photo is in it: a
+    /// folder made with `folder.create` (issue #2000, format v29). `None` for a folder the library
+    /// knows only by its photos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 impl FolderRecord {
     pub fn is_empty(&self) -> bool {
-        self.label.is_none() && self.photo_order.is_empty()
+        self.label.is_none() && self.photo_order.is_empty() && self.kept.is_none()
     }
 }
 
@@ -173,6 +178,10 @@ pub struct Mounts {
     skipped: usize,
     /// Startup disk aliases (e.g. macOS `/Volumes/Macintosh HD` -> `/`).
     root_aliases: Vec<Vec<String>>,
+    /// Mount points inside a drive or share (a Windows mounted folder: a volume mounted at
+    /// `D:\Cards\A` rather than at a drive letter): the prefix as [`VolumeKey::id`] keys the drive
+    /// (`d:`, `//server/share`) and the folder's components (folded like `points`).
+    prefixed: Vec<(String, Vec<String>)>,
 }
 
 impl Mounts {
@@ -246,16 +255,26 @@ impl Mounts {
     }
 
     fn push(&mut self, point: &str) -> bool {
-        if self.points.len() >= MAX_MOUNTS {
+        if self.len() >= MAX_MOUNTS {
             self.truncated = true;
             return false;
         }
         let sp = split_path(point, false);
-        if !sp.absolute || !sp.prefix.is_empty() {
+        let fold = self.fold_case;
+        if !sp.prefix.is_empty() {
+            // A drive or share alone is keyed by its prefix already; a bare `//server/` is no volume.
+            let id = sp.prefix.trim_end_matches('/').to_lowercase();
+            if sp.prefix.ends_with('/') || sp.parts.is_empty() {
+                self.skipped = self.skipped.saturating_add(usize::from(sp.prefix.ends_with('/')));
+                return true;
+            }
+            self.prefixed.push((id, sp.parts.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect()));
+            return true;
+        }
+        if !sp.absolute {
             self.skipped = self.skipped.saturating_add(1);
             return true;
         }
-        let fold = self.fold_case;
         self.points.push(sp.parts.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect());
         true
     }
@@ -272,12 +291,13 @@ impl Mounts {
         self.skipped
     }
 
+    /// Mount points held: at a path, and inside a drive or share.
     pub fn len(&self) -> usize {
-        self.points.len()
+        self.points.len().saturating_add(self.prefixed.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.points.is_empty()
+        self.points.is_empty() && self.prefixed.is_empty()
     }
 }
 
@@ -336,16 +356,23 @@ impl VolumeKeys {
 
 fn key_in(path: &str, mounts: &Mounts, aliases: bool) -> VolumeKey {
     let sp = split_path(path, false);
+    let fold = |s: &str| if mounts.fold_case { s.to_lowercase() } else { s.to_string() };
+    let folded: Vec<String> = sp.parts.iter().map(|p| fold(p)).collect();
+    let within = |m: &Vec<String>| m.len() <= folded.len() && m.iter().zip(&folded).all(|(a, b)| a == b);
     if !sp.prefix.is_empty() {
         let name = sp.prefix.trim_end_matches('/').to_string();
-        return VolumeKey { id: name.to_lowercase(), name };
+        let id = name.to_lowercase();
+        // the deepest folder mount inside this drive or share, else the drive or share itself
+        let best = mounts.prefixed.iter().filter(|(p, m)| *p == id && within(m)).max_by_key(|(_, m)| m.len());
+        if let Some((_, m)) = best {
+            let names: Vec<&str> = sp.parts.iter().take(m.len()).map(String::as_str).collect();
+            return VolumeKey { id: format!("{id}/{}", m.join("/")), name: format!("{name}/{}", names.join("/")) };
+        }
+        return VolumeKey { id, name };
     }
     if !sp.absolute {
         return VolumeKey::unplaced();
     }
-    let fold = |s: &str| if mounts.fold_case { s.to_lowercase() } else { s.to_string() };
-    let folded: Vec<String> = sp.parts.iter().map(|p| fold(p)).collect();
-    let within = |m: &Vec<String>| m.len() <= folded.len() && m.iter().zip(&folded).all(|(a, b)| a == b);
     if aliases && let Some(alias) = mounts.root_aliases.iter().find(|a| within(a)) {
         let rest: Vec<&str> = sp.parts.iter().skip(alias.len()).map(String::as_str).collect();
         return key_in(&format!("/{}", rest.join("/")), mounts, false);
@@ -397,6 +424,33 @@ impl Catalog {
         Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
     }
 
+    /// The op that lists the folder at `path` in Folders even while no photo is in it (a folder made
+    /// with `folder.create`); `None` for a path that is no absolute folder.
+    pub fn folder_keep_op(&self, path: &str) -> Option<Op> {
+        record_key(path)?;
+        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        record.kept = Some(path.to_string());
+        Some(Op::SetFolderRecord { folder: path.to_string(), record: Some(record) })
+    }
+
+    /// Whether Folders lists the folder at `path`, or one inside it, without photos (see
+    /// [`Catalog::folder_keep_op`]): such a folder can be chosen and labelled like one with photos.
+    pub fn folder_kept_within(&self, path: &str) -> bool {
+        let Some(root) = record_key(path) else { return false };
+        self.folder_records.iter().any(|(k, r)| r.kept.is_some() && key_within(k, &root))
+    }
+
+    /// Ops that stop listing the folders at or inside `path` that Folders keeps without photos
+    /// (Remove from Catalog, a folder deleted on disk); what else the library knows about them stays.
+    pub fn folder_unkeep_ops(&self, path: &str) -> Vec<Op> {
+        let Some(root) = record_key(path) else { return Vec::new() };
+        self.folder_records
+            .iter()
+            .filter(|(k, r)| r.kept.is_some() && key_within(k, &root))
+            .map(|(k, r)| Op::SetFolderRecord { folder: k.clone(), record: Some(FolderRecord { kept: None, ..r.clone() }) })
+            .collect()
+    }
+
     /// True if folder view is flat (`!subfolders`) or has no photos in subfolders.
     pub fn folder_view_has_custom_order(&self, path: &str, subfolders: bool) -> bool {
         record_key(path).is_some_and(|root| !subfolders || !self.holds_photos_below(&root))
@@ -445,7 +499,17 @@ impl Catalog {
                 let rest = folder_rest(k, &root)?;
                 let base = dest.trim_end_matches('/');
                 let path = if rest.is_empty() { dest.clone() } else { format!("{base}/{}", rest.join("/")) };
-                Some((folder_key(&path), r.clone()))
+                let mut r = r.clone();
+                // a kept folder keeps its spelling: its names come from its own path, not the key
+                // (lowered on Windows), and the new place from `to` as given
+                if let Some(kept) = r.kept.take() {
+                    let names = folder_rest(&kept, from).unwrap_or(rest);
+                    // (a stored path is hostile: a name that isn't plain would land it elsewhere, so it is dropped)
+                    let plain = names.iter().all(|n| !matches!(n.as_str(), "." | "..") && !n.contains(':'));
+                    let moved = names.iter().fold(std::path::PathBuf::from(to.trim_end_matches(['/', '\\'])), |d, n| d.join(n));
+                    r.kept = plain.then(|| moved.to_string_lossy().to_string());
+                }
+                Some((folder_key(&path), r))
             })
             .collect();
         let stale = self.folder_records.keys().filter(|k| carried(k) || (key_within(k, &dest) && !keep(k)));
@@ -463,6 +527,10 @@ impl Catalog {
             {
                 *dirs.entry(dir).or_default() += 1;
             }
+        }
+        // folders made in the app are listed before a photo is in them (issue #2000)
+        for kept in self.folder_records.values().filter_map(|r| r.kept.as_deref()) {
+            dirs.entry(kept).or_default();
         }
         let mut levels: HashMap<String, Level> = HashMap::new();
         let mut roots: Vec<String> = Vec::new();

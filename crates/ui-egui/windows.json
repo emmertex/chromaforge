@@ -42,6 +42,10 @@
     },
     { "name": "A different signer", "file": "src/panels/marketplace.rs", "function": "signer_ask_ui", "kind": "modal", "id": ["plugin-manager", "signer"], "survey": "the Marketplace's signer question" },
     {
+      "name": "Histogram (the floating histogram)", "file": "src/panels/edit.rs", "function": "floating_histogram", "kind": "exception", "id": ["histogramWindow"],
+      "reason": "a scope beside the photo while editing (issue #2097): the photo and the panels stay in use with it up"
+    },
+    {
       "name": "Masks (the detached mask list)", "file": "src/panels/masking.rs", "function": "mask_list_window", "kind": "exception", "id": ["maskListWindow"],
       "reason": "a tool palette beside the photo while masking, as Lightroom Classic floats its mask list: the photo and the panel stay in use with it up"
     },

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::library::{BACKUPS_DIR, SETTINGS_FILE, find_entry, now_secs};
+use crate::library::{BACKUPS_DIR, BEFORE_UPGRADE_PREFIX, SETTINGS_FILE, find_entry, now_secs};
 use crate::{CatalogError, Result};
 
 pub const README: &str = "README.txt";
@@ -16,9 +16,13 @@ const MAX_SCAN: usize = 10_000;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Fault {
-    DiskFull { after: u64 },
+    DiskFull {
+        after: u64,
+    },
     Crash,
     FlushFails,
+    /// The copy reads back different from what was written (a failing drive).
+    Spoiled,
 }
 
 #[cfg(test)]
@@ -47,12 +51,12 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
     std::fs::create_dir_all(&root)?;
     remove_partials(&root);
     let stamp = crate::library::stamp(now_secs());
-    let mut name = format!("before-v{to} {stamp}");
+    let mut name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}");
     for n in 2..1000 {
         if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
             break;
         }
-        name = format!("before-v{to} {stamp}-{n}");
+        name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}-{n}");
     }
     let partial = root.join(format!(".{name}.partial"));
     let done = root.join(&name);
@@ -151,6 +155,14 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
     }
     crate::safe_file::sync_file(&out, false)?;
     drop(out);
+    #[cfg(test)]
+    if fault() == Some(Fault::Spoiled) {
+        let mut bytes = std::fs::read(dst)?;
+        if let Some(b) = bytes.first_mut() {
+            *b ^= 0xff;
+        }
+        std::fs::write(dst, bytes)?;
+    }
     if !same_bytes(src, dst)? {
         return Err(io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));
     }
@@ -192,7 +204,7 @@ fn remove_partials(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     for e in rd.take(MAX_SCAN).flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".before-v") && name.ends_with(".partial") && e.path().is_dir() {
+        if name.strip_prefix('.').is_some_and(|n| n.starts_with(BEFORE_UPGRADE_PREFIX)) && name.ends_with(".partial") && e.path().is_dir() {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }

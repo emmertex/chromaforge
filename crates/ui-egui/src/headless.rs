@@ -1141,7 +1141,7 @@ mod tests {
         let r = h.request("ui.clickWidget", json!({"id": "button:contextDeletePhoto"}), t);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0 }));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "{:?}", h.app.ui.dialog);
         assert!(!h.app.session.catalog.photo(id).unwrap().deleted, "not deleted before the answer");
         h.request("ui.dialog.confirm", json!({}), t);
         h.settle(SETTLE);
@@ -1544,6 +1544,55 @@ mod tests {
         assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "Escape leaves the mode");
     }
 
+    /// The loupe's Add face pill (issue #1998): it shows with the face boxes, turns Draw Face Regions on and off, and a
+    /// drag inside a face box at Fit moves the box (one undo step, its size kept, the box still inside the photo).
+    #[test]
+    fn add_face_pill_draws_and_a_face_box_can_be_moved() {
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let id = h.app.session.active().unwrap();
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        let rect = lcc_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.5 };
+        meta.regions = vec![lcc_meta::Region { rect, kind: lcc_meta::RegionKind::Face, name: None, description: None }];
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+        h.settle(SETTLE);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "loupe:addFace"), "no pill while face boxes are hidden");
+        h.request("engine.execute", json!({"command": "view.faceBoxes", "params": {"show": true}}), t);
+        h.step();
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(true), "the pill turns drawing on");
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "and off again");
+        // point at the box so its move area is there, then drag it right and down
+        let c = h.app.canvas_rect.expect("the loupe is on screen");
+        let box_at = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "regionMove:0").map(|(_, r)| *r);
+        let mid = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).unwrap_or(c);
+        let over = (mid.left() + mid.width() * 0.4, mid.top() + mid.height() * 0.35);
+        h.request("ui.move", json!({"x": over.0, "y": over.1}), t);
+        h.step();
+        h.step();
+        let inner = box_at(&h).expect("the move area of the box pointed at");
+        let undo = h.app.session.undo.len();
+        let (x, y) = (inner.center().x, inner.center().y);
+        let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x + 40.0, "toY": y + 30.0, "steps": 8}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let moved = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+        assert!(moved.x0 > rect.x0 + 0.005 && moved.y0 > rect.y0 + 0.005, "the box moved: {moved:?}");
+        assert!(((moved.x1 - moved.x0) - (rect.x1 - rect.x0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert!(((moved.y1 - moved.y0) - (rect.y1 - rect.y0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
     /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
     /// accepted, and a file the app cannot use only says why.
     #[test]
@@ -1919,6 +1968,62 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The People view's sort picker orders the person cards, `people.sort` drives it, and a sort nobody knows is
+    /// refused (issue #1691).
+    #[test]
+    fn the_people_sort_picker_orders_the_cards() {
+        use crate::state::PeopleSort;
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+        let face = |x: f64, name: &str| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.2, x1: x + 0.2, y1: 0.6 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        };
+        // Zed is in two photos, Amy in one, newer than both of his
+        for (id, regions) in [(ids[0], vec![face(0.1, "Zed")]), (ids[1], vec![face(0.1, "Zed")]), (ids[2], vec![face(0.5, "Amy")])] {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions = regions;
+            h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[0], captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[1], captured: Some("2021-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[2], captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.settle(SETTLE);
+        h.step();
+        // which card comes first: the one further left on the same row
+        let first = |h: &mut Headless| {
+            let x = |name: &str| h.app.widgets.iter().find(|(w, _)| *w == format!("person:{name}")).map(|(_, r)| r.left());
+            let (zed, amy) = (x("Zed").expect("Zed's card"), x("Amy").expect("Amy's card"));
+            if zed < amy { "Zed" } else { "Amy" }
+        };
+        let widgets = h.request("ui.widgets", json!({}), t).to_string();
+        assert!(widgets.contains("\"combo:peopleSort\""), "the picker is there: {widgets}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count);
+        assert_eq!(first(&mut h), "Zed", "most photos first by default");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "recent"})).unwrap().unwrap();
+        assert_eq!(r["sort"], "recent");
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "the most recently photographed first");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "name"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "by name");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "count"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Zed");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "sharpness"})).unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count, "the choice stays");
     }
 
     /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
@@ -3296,11 +3401,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
-    /// FX-187: a foreground `app.export` stops at the first failed photo, and the files it wrote before that are
-    /// still reported (with the failed photo's entry and `stopped: "failed"`) and their photos marked exported. A
-    /// batch that fails at its first photo, having written nothing, is an error as before.
+    /// #1800: a foreground `app.export` goes on past a photo that fails, as the MCP export does: every other photo is
+    /// written and marked exported, and the failed photo has an entry with its error (FX-187 stopped at it). A
+    /// single photo that fails is an error.
     #[test]
-    fn a_foreground_export_stopped_by_a_failure_reports_what_it_wrote() {
+    fn a_foreground_export_goes_on_past_a_failed_photo() {
         use lcc_catalog::{Op, Photo, PhotoId, Source};
         let out = lcc_testkit::TempDir::new("lc-export-stopped");
         let mut h = demo([1200.0, 900.0]);
@@ -3311,29 +3416,26 @@ mod tests {
             Photo::new(PhotoId(9_187), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-01T00:00:00");
         h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
         let exported = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().exported.is_some();
-        let dir = out.join("stopped");
+        let dir = out.join("past");
         let p = json!({"ids": [ok[0], 9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
         let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
         assert_eq!(r["ok"], true, "{r}");
         let files = r["result"]["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2, "{r}");
-        assert!(std::path::Path::new(files[0]["path"].as_str().unwrap()).is_file(), "{r}");
-        assert_eq!((files[1]["photo"].as_u64(), files[1]["error"].is_string()), (Some(9_187), true), "{r}");
-        assert_eq!(r["result"]["stopped"], "failed", "{r}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing after the failure is written");
-        assert!(exported(&h, ok[0]) && !exported(&h, ok[1]), "only the photo written is marked exported");
-        // failing at the first photo: nothing written, an error
-        let dir = out.join("first");
-        let p = json!({"ids": [9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        assert_eq!(files.len(), 3, "{r}");
+        let failed: Vec<_> = files.iter().filter(|f| f["error"].is_string()).collect();
+        assert_eq!(failed.len(), 1, "{r}");
+        assert_eq!(failed[0]["photo"].as_u64(), Some(9_187), "{r}");
+        assert!(failed[0]["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
+        assert!(r["result"].get("stopped").is_none(), "{r}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "both other photos are written");
+        assert!(exported(&h, ok[0]) && exported(&h, ok[1]), "both written photos are marked exported");
+        // a single photo that fails: an error
+        let dir = out.join("single");
+        let p = json!({"ids": [9_187], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
         let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0, "nothing written");
-        assert!(!exported(&h, ok[1]));
-        // nothing failed: no `stopped`
-        let p = json!({"ids": [ok[1]], "dir": out.join("done").to_string_lossy(), "longEdge": 32, "format": "png"});
-        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
-        assert_eq!((r["ok"].as_bool(), r["result"].get("stopped")), (Some(true), None), "{r}");
     }
 
     #[test]
@@ -6487,7 +6589,7 @@ mod tests {
         assert_eq!(h.app.ui.dialog, None);
         let active = h.app.session.active().unwrap();
         h.request("ui.key", json!({"key": "delete"}), t);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0 }));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "{:?}", h.app.ui.dialog);
         assert!(!h.app.session.catalog.photo(active).unwrap().deleted);
         let r = h.request("ui.dialog.confirm", json!({}), t);
         assert_eq!(r["ok"], true, "{r}");

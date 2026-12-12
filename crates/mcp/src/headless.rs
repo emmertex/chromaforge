@@ -15,8 +15,10 @@ pub struct Headless {
     pub session: Session,
     progress: Option<ProgressHook>,
     /// The caller is the user at a shell (`run`), not an agent (`mcp`): it may choose the program
-    /// Edit In starts. Off unless set.
+    /// Edit In starts, and a quality scan it left running is measured to its end at exit. Off unless set.
     pub trusted: bool,
+    /// The last `slideshow.export`'s status ([`crate::slideshow`]).
+    pub(crate) slideshow_last: Option<Value>,
 }
 
 impl Drop for Headless {
@@ -26,6 +28,9 @@ impl Drop for Headless {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.wait_for_photos_imports();
+        // nothing pumps a background quality scan without a window: end it with its scores written (#1768) — the
+        // user's `run` measures the rest, an agent's server stops it between batches
+        let _ = self.session.finish_quality_scan_before_exit(self.trusted);
         let _ = self.session.close_library();
     }
 }
@@ -42,15 +47,14 @@ impl Default for Headless {
                 .with_default_face_models()
                 .with_default_ml_models()
                 .with_default_lens_profiles()
-                .with_default_sam3_model()
-                .with_default_slide_templates(),
+                .with_default_sam3_model(),
         )
     }
 }
 
 impl Headless {
     pub fn new(session: Session) -> Self {
-        Self { session, progress: None, trusted: false }
+        Self { session, progress: None, trusted: false, slideshow_last: None }
     }
 
     /// A headless session with the procedurally generated demo library.
@@ -65,8 +69,7 @@ impl Headless {
                 .with_default_face_models()
                 .with_default_ml_models()
                 .with_default_lens_profiles()
-                .with_default_sam3_model()
-                .with_default_slide_templates(),
+                .with_default_sam3_model(),
         )
     }
 
@@ -201,6 +204,9 @@ impl Backend for Headless {
                 if id == "app.export" {
                     return self.export(&params);
                 }
+                if let Some(r) = crate::slideshow::run(self, id, &params) {
+                    return r;
+                }
                 self.session.execute(id, &params).map_err(|e| e.to_string())
             }
             "engine.commands" => {
@@ -208,6 +214,9 @@ impl Backend for Headless {
                 v.push(json!({"id": "app.export", "label": "Export Now", "menu": [], "shortcut": null,
                     "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none, removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
                     "enabled": self.session.active().is_some()}));
+                for (id, label, params) in crate::slideshow::COMMANDS {
+                    v.push(json!({"id": id, "label": label, "menu": [], "shortcut": null, "params": params, "enabled": true}));
+                }
                 Ok(Value::Array(v))
             }
             "ui.render" => {

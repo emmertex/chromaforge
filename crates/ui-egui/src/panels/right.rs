@@ -50,7 +50,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let tools = classic_tools::develop_tools(app);
         let footer = (app.ui.right == RightPanel::Edit || tools).then(|| Rect::from_min_max(pos2(full.left(), full.bottom() - SYNC_BAR_H), full.max));
         let mut body = footer.map_or(full, |f| Rect::from_min_max(full.min, pos2(full.right(), f.top())));
-        if (app.ui.right == RightPanel::Edit || tools) && (app.ui.histogram || tools) {
+        if app.ui.right == RightPanel::Edit || tools {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 super::edit::pinned_histogram(app, ui, id);

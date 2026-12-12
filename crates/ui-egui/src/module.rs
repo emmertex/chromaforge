@@ -747,13 +747,6 @@ pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
             app.ui.tool.clear();
         }
         _ => {
-            if matches!(to, ModuleId::Export | ModuleId::Print)
-                && app.ui.module == ModuleId::Develop
-                && let Some(active) = app.session.active()
-                && !(app.session.selection.ids.as_slice() == [active])
-            {
-                let _ = app.run("library.select", json!({ "ids": [active.0] }));
-            }
             swap(app, to, true);
             app.ui.placeholder_from = Some((app.ui.view, app.ui.right));
         }
@@ -853,7 +846,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.compare", "Secondary Compare", None, "Window>Secondary Display"),
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
-    ("second.filter", "Secondary Window Filter", None, ""),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     ("slideshow.get", "Slideshow Settings", None, ""),
@@ -882,6 +874,16 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("slideshow.exportJpeg", "Export JPEG Slideshow…", None, "Slideshow"),
     ("slideshow.exportPdf", "Export PDF Slideshow…", None, "Slideshow"),
     ("slideshow.exportVideo", "Export Video Slideshow…", None, "Slideshow"),
+    ("slideshow.export", "Export Slideshow", None, ""),
+    ("slideshow.exportStatus", "Slideshow Export Status", None, ""),
+    ("slideshow.renderSlide", "Slideshow Slide Preview", None, ""),
+    ("slideshow.importTemplate", "Import Slideshow Template", None, ""),
+    ("slideshow.exportTemplate", "Export Slideshow Template", None, ""),
+    ("slideshow.renameTemplate", "Rename Slideshow Template", None, ""),
+    ("slideshow.addText", "Add Text Overlay…", None, ""),
+    // the playback keys' ids from before #2065 (menus and scripts keep working)
+    ("slideshow.togglePause", "Pause / Resume Slideshow", None, ""),
+    ("slideshow.end", "End Slideshow", None, ""),
     ("webui.export", "Export Web Gallery…", None, ""),
     ("webui.upload", "Upload Web Gallery", None, ""),
     ("webui.shareImmich", "Share Web Gallery via Immich", None, ""),
@@ -1001,8 +1003,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return second(app, mode);
     }
     match id {
-        "second.filter" => crate::panels::second::set_filter(app, p),
-
         "view.activityList" => {
             let open = bool_param(p, "open").unwrap_or(!app.activity_list);
             if open && app.activity_plate.is_none() {

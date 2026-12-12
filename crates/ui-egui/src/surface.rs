@@ -242,7 +242,7 @@ fn zoom_percent(app: &LccApp) -> f64 {
     }
 }
 
-fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
+pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
     let v = spec.clamp(v) as f32;
     match target {
@@ -290,8 +290,12 @@ fn begin(app: &mut LccApp, target: &str) {
     let Some(photo) = app.session.active() else { return };
     let label = label_of(target);
 
+    // Apply to Selected moves each selected photo by the dial's step from its own value. Auto Sync
+    // wins over it and needs no `ids`: the engine's live follow gives every selected photo the same
+    // value as the one on screen, as a slider drag does
     let ids: Vec<u64> = if spec.kind == TargetKind::Develop
-        && (app.surface.settings().apply_to_selected || app.session.auto_sync)
+        && app.surface.settings().apply_to_selected
+        && !app.session.auto_sync
         && app.session.selection.ids.len() > 1
         && app.session.selection.ids.contains(&photo)
     {
@@ -498,6 +502,8 @@ impl Host for AppHost<'_> {
             "tool.brush" => app.ui.tool == "brush",
             "tool.linear" => app.ui.tool == "linear",
             "tool.radial" => app.ui.tool == "radial",
+            "tool.path" => app.ui.tool == "path",
+            "tool.lasso" => app.ui.tool == "lasso",
             "tool.wbPicker" => app.ui.tool == "wbPicker",
             "tool.fringe" => app.ui.tool == "fringe",
             "photo.rate" => photo.is_some_and(|p| params.get("rating").and_then(Value::as_u64) == Some(u64::from(p.rating))),

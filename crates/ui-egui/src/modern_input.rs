@@ -883,7 +883,7 @@ mod tests {
 
     #[test]
     fn a_long_press_on_photos_waits_longer_than_a_press_and_hold_elsewhere() {
-        assert_eq!(LONG_PRESS_PHOTOS, 0.6);
+        assert!(hold_secs(Region::Photos) > hold_secs(Region::Strip), "longer than a press and hold, so a resting finger does not pick photos");
         assert_eq!(hold_secs(Region::Photos), LONG_PRESS_PHOTOS);
         assert_eq!(hold_secs(Region::Strip), LONG_PRESS);
         let a = Pos2::new(10.0, 10.0);

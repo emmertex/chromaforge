@@ -318,7 +318,7 @@ fn track_offset(s: &mut crate::Session, p: &Value) -> Result<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 mod geocoding {
     use super::*;
-    use lcc_geo::geocode::{Consent, GEONAMES_ATTRIBUTION, GeoNames, NOMINATIM_ATTRIBUTION, NOMINATIM_DEFAULT, Nominatim, Place};
+    use lcc_geo::geocode::{Consent, GEONAMES_ATTRIBUTION, NOMINATIM_ATTRIBUTION, NOMINATIM_DEFAULT, Nominatim, Place};
 
     pub fn geonames_dir(p: &Value) -> Option<std::path::PathBuf> {
         str_param(p, "dataset").map(std::path::PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("geonames")))
@@ -334,13 +334,18 @@ mod geocoding {
         }))
     }
 
-    pub fn download(_s: &mut crate::Session, p: &Value) -> Result<Value> {
+    /// The Map module's name for `metadata.downloadPlaceNames`: one download, in the background,
+    /// always from GeoNames into `<settings>/geonames` (a caller-chosen folder or server is refused,
+    /// #2575). `consent: true` stays required here, as the Map panel's opt-in.
+    pub fn download(s: &mut crate::Session, p: &Value) -> Result<Value> {
         const C: &str = "map.geonamesDownload";
-        let consent = if bool_or(p, "consent", false) { Consent::Granted } else { Consent::Denied };
-        let dir = geonames_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-        let base = str_param(p, "base").unwrap_or(lcc_geo::geocode::GEONAMES_BASE);
-        let n = lcc_geo::geocode::download_geonames(consent, base, &dir).map_err(|e| bad(C, e.to_string()))?;
-        Ok(json!({"places": n, "path": dir, "attribution": GEONAMES_ATTRIBUTION}))
+        if !bool_or(p, "consent", false) {
+            return Err(bad(C, "downloading place names contacts download.geonames.org: pass `consent: true` (the user's opt-in)"));
+        }
+        if p.get("dataset").is_some() || p.get("base").is_some() {
+            return Err(bad(C, "the place names always download from GeoNames into the settings folder: `dataset` and `base` are not accepted"));
+        }
+        s.execute("metadata.downloadPlaceNames", &json!({}))
     }
 
     pub fn reverse(s: &mut crate::Session, p: &Value) -> Result<Value> {
@@ -363,7 +368,8 @@ mod geocoding {
         let mut lookup: Box<dyn FnMut(LatLon) -> Result<Option<Place>>> = match provider {
             "offline" => {
                 let dir = geonames_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
-                let g = GeoNames::load(&dir).map_err(|e| bad(C, format!("{e}: run map.geonamesDownload first")))?;
+                // the session's parsed place names, shared with metadata.reverseGeocode
+                let g = s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (map.geonamesDownload)")))?;
                 Box::new(move |at| Ok(g.reverse(at)))
             }
             "online" => {
@@ -482,7 +488,7 @@ pub fn specs() -> Vec<CommandSpec> {
     #[cfg(not(target_arch = "wasm32"))]
     v.extend([
         cmd!(query "map.geocodeStatus", "Reverse Geocoding Status", [], None, "{dataset?: folder} → {offline: {downloaded, bytes, path, attribution}, online: {endpoint, attribution, rateLimit}}", always, geocoding::status),
-        cmd!(query "map.geonamesDownload", "Download Place Names", [], None, "{consent: true (contacts download.geonames.org), dataset?: folder} → {places, path, attribution}: the offline GeoNames cities list (CC-BY 4.0) for reverse geocoding", always, geocoding::download),
+        cmd!("map.geonamesDownload", "Download Place Names", [], None, "{consent: true (contacts download.geonames.org)} → {started, path, attribution}: starts metadata.downloadPlaceNames (background, cancellable, always into the settings folder); the offline GeoNames cities list (CC-BY 4.0) for reverse geocoding", always, geocoding::download),
         cmd!("map.reverseGeocode", "Reverse Geocode", [], None, "{ids?, provider?: offline (default; needs map.geonamesDownload) | online (Nominatim-compatible, needs consent: true) | given (with places: [{id, sublocation, city, state, country, countryCode}]), endpoint?, overwrite?: bool (also photos that have location fields), dryRun?} → {looked, found, photos: [{id, place: {sublocation, city, state, country, iso}}], attribution}: fills Sublocation/City/State/Country from GPS; one undo step", has_selection, geocoding::reverse),
     ]);
     v

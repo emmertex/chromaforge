@@ -173,7 +173,7 @@ enum NotApplied {
     ApplyOff,
     /// It was turned by hand while the run looked at it: the answer was about how it was.
     TurnedMeanwhile,
-    /// A video clip: its frames are never turned (see `photo.rotateLeft`).
+    /// A video clip: Auto Orient judges one poster frame, so it leaves a clip to Rotate Left / Right.
     VideoClip,
     /// The photo has no settings to turn (it left the catalog), or the batch could not be saved.
     NotSaved,

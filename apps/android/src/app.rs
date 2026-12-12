@@ -35,11 +35,12 @@ pub fn main(activity: AndroidApp) {
     });
 
     // the system asking for memory (`onTrimMemory`): the GPU's recycled buffers and the allocator's free
-    // pages go at once, on the activity's thread (an app in the background draws no frames, which
-    // would otherwise do it); the caches the frames own follow in the next frame (`App::raw_input_hook`)
+    // pages go at once, on a thread of its own so the activity's thread does not wait (an app in the background
+    // draws no frames, which would otherwise do it); the caches the frames own follow in the next frame
+    // (`App::raw_input_hook`)
     lcc_android_host::set_trim_handler(Box::new(|level| {
         if level >= lcc_android_host::trim::RUNNING_LOW {
-            lcc_engine::memory::trim_now();
+            lcc_engine::memory::trim_in_background();
         }
     }));
     let host = match Host::new(&activity) {
@@ -115,7 +116,7 @@ fn open_session(dir: Option<PathBuf>) -> (Session, Option<LibraryProblem>) {
         s.face_models_dir = lcc_engine::config::default_face_models_dir();
         s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
         s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-        s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+        s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
         s
     };
     let Some(dir) = dir else {

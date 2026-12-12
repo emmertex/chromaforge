@@ -41,6 +41,9 @@ pub(super) struct FaceSettings {
     /// Compute precision for GPU face models (`None` or `"auto"` = FP16 when supported & accurate else FP32, `"fp16"`, `"fp32"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) precision: Option<String>,
+    /// Prefer TensorRT for ONNX recognition models (`None`/`auto`: existing checked Rust/GPU runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) onnx_backend: Option<String>,
     /// How many of a person's best matching faces a match is based on (`None`: [`lcc_faces::matching::TOP_FACES`]).
     #[serde(deserialize_with = "lenient_count", skip_serializing_if = "Option::is_none")]
     pub(super) top_faces: Option<usize>,
@@ -107,6 +110,13 @@ impl FaceSettings {
             _ => "auto",
         }
     }
+
+    pub(super) fn effective_onnx_backend(&self) -> &'static str {
+        match self.onnx_backend.as_deref().map(str::trim) {
+            Some(p) if p.eq_ignore_ascii_case("tensorrt") => "tensorrt",
+            _ => "auto",
+        }
+    }
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
@@ -137,8 +147,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// Persist the face GPU device and precision preferences (`settings.json`).
-pub(super) fn set_gpu_settings(dir: &Path, device: Option<&str>, precision: Option<&str>) -> Result<FaceSettings> {
+/// Persist the face GPU device, precision and ONNX inference backend preferences (`settings.json`).
+pub(super) fn set_gpu_settings(dir: &Path, device: Option<&str>, precision: Option<&str>, onnx_backend: Option<&str>) -> Result<FaceSettings> {
     let mut st = read_settings(dir);
     if let Some(dev) = device {
         let trimmed = dev.trim();
@@ -161,6 +171,16 @@ pub(super) fn set_gpu_settings(dir: &Path, device: Option<&str>, precision: Opti
             Some("fp16".to_string())
         } else {
             Some("fp32".to_string())
+        };
+    }
+    if let Some(backend) = onnx_backend {
+        let trimmed = backend.trim();
+        st.onnx_backend = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else if trimmed.eq_ignore_ascii_case("tensorrt") {
+            Some("tensorrt".to_string())
+        } else {
+            return Err(fail("invalid TensorRT backend preference", "expected `auto` or `tensorrt`"));
         };
     }
     write_settings(dir, &st)?;
@@ -786,5 +806,15 @@ mod sensitivity_tests {
         assert_eq!(st.detection_score(), 0.85);
         let copy: FaceSettings = serde_json::from_value(serde_json::to_value(st).unwrap()).unwrap();
         assert_eq!(copy.detection_score(), 0.85);
+    }
+
+    #[test]
+    fn face_onnx_backend_preference_round_trips_and_defaults_to_auto() {
+        let old: FaceSettings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(old.effective_onnx_backend(), "auto");
+        let selected: FaceSettings = serde_json::from_value(json!({"onnxBackend": "tensorrt"})).unwrap();
+        assert_eq!(selected.effective_onnx_backend(), "tensorrt");
+        let copy: FaceSettings = serde_json::from_value(serde_json::to_value(selected).unwrap()).unwrap();
+        assert_eq!(copy.effective_onnx_backend(), "tensorrt");
     }
 }
