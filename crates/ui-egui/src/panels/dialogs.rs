@@ -2344,8 +2344,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // (on the left of the row: Cancel and the confirm sit on the right)
                     if crate::button::Button::new("Delete from Disk").widget("button:dialogDeleteFromDisk").show(ui).clicked() {
                         // the photos the dialog asked about, not the selection now (issue #1588)
-                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
-                            app.toast_error(ui.ctx(), e);
+                        match app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
+                            // some files stayed (a locked file, a share): say so (issue #1588)
+                            Ok(r) => {
+                                if let Some(partial) = r.get("message").and_then(serde_json::Value::as_str).map(str::to_string) {
+                                    app.toast_error(ui.ctx(), partial);
+                                }
+                            }
+                            Err(e) => app.toast_error(ui.ctx(), e),
                         }
                         close = true;
                     }

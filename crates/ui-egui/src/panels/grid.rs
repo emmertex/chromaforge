@@ -1364,6 +1364,13 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     if !kept && app.renderer.thumb_failure(id).is_none() {
         return;
     }
+    // a file of it came from another device since (peer sync): the failure was from before it
+    if !kept {
+        app.renderer.retry_arrived(id, app.session.media.arrival(id));
+        if app.renderer.thumb_failure(id).is_none() {
+            return;
+        }
+    }
     let Some(lcc_catalog::Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return };
     let availability = &app.session.media.availability;
     match availability.exists(path) {
@@ -2483,6 +2490,17 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
+    }
+    // in a published collection, as in Lightroom: the menu's published photos go out again with the next publish
+    // (publishing is native-only)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
+    {
+        let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
+        if item(ui, "markToRepublish", crate::i18n::tr("Mark to Republish"), published).clicked() {
+            let _ = app.run("publish.markToRepublish", t.ids(json!({"collection": aid.0})));
+        }
     }
     submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
         // (the new copy becomes the selection, as in the Photo menu)

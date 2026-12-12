@@ -211,8 +211,8 @@ pub struct Shares {
     pub kept_thumbs: usize,
 }
 
-/// An RGBA tile of the zoomed view (1024 × 1024 px), for [`Shares::max_tiles`].
-pub const TILE_BYTES: usize = 4 << 20;
+/// An RGBA tile of the zoomed view (256 × 256 px), for [`Shares::max_tiles`].
+pub const TILE_BYTES: usize = 256 << 10;
 /// One grid thumbnail's texture, about (what a 512 px cell holds, a little less).
 const THUMB_BYTES: usize = 700 << 10;
 /// What a render worker may count on of the budget on a phone (a window's float planes and its stages).
@@ -227,7 +227,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
             stage_cache: budget / 4,
             stage_hard_factor: 4,
             tiles: 384 << 20,
-            max_tiles: 64,
+            max_tiles: 512,
             workers: 6,
             kept_thumbs: 600,
         };
@@ -239,7 +239,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
         stage_cache: eighth.clamp(64 << 20, 1 << 30),
         stage_hard_factor: 2,
         tiles,
-        max_tiles: (tiles / TILE_BYTES).clamp(6, 64),
+        max_tiles: (tiles / TILE_BYTES).clamp(96, 512),
         workers: (budget / WORKER_BYTES).clamp(2, 6),
         kept_thumbs: (eighth / THUMB_BYTES).clamp(96, 600),
     }
@@ -1064,10 +1064,10 @@ mod tests {
             let s = shares(b, false);
             assert_eq!(
                 (s.gpu_pool, s.stage_cache, s.stage_hard_factor, s.tiles, s.max_tiles, s.workers, s.kept_thumbs),
-                ((b / 8) as u64, b / 4, 4, 384 << 20, 64, 6, 600)
+                ((b / 8) as u64, b / 4, 4, 384 << 20, 512, 6, 600)
             );
             println!(
-                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (64) | workers 6",
+                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (512) | workers 6",
                 mb(b as u64),
                 mb(s.gpu_pool),
                 mb(s.stage_cache as u64),

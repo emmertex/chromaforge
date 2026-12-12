@@ -747,13 +747,6 @@ pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
             app.ui.tool.clear();
         }
         _ => {
-            if matches!(to, ModuleId::Export | ModuleId::Print)
-                && app.ui.module == ModuleId::Develop
-                && let Some(active) = app.session.active()
-                && !(app.session.selection.ids.as_slice() == [active])
-            {
-                let _ = app.run("library.select", json!({ "ids": [active.0] }));
-            }
             swap(app, to, true);
             app.ui.placeholder_from = Some((app.ui.view, app.ui.right));
         }

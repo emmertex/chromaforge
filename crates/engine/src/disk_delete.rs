@@ -245,20 +245,14 @@ impl Folders {
     }
 }
 
-/// The entries of `names` (one folder's file names, as listed) that are `original`'s sidecars,
-/// compared without case: `<original>.xmp` and `<stem>.xmp`. Each listed file appears at most once.
+/// The entries of `names` (one folder's file names, as listed) that are `original`'s sidecars, by the rule of
+/// [`crate::sidecar_owner`]: `<original>.xmp` and `<stem>.xmp` compared without case, unless the spelling is exactly
+/// another listed file's (on a case-sensitive volume `img_1.jpg.xmp` is `img_1.jpg`'s, not `IMG_1.JPG`'s). Whether a
+/// stem one goes is decided by the caller (every file sharing its stem must be leaving).
 fn sidecar_names<'a>(original: &str, names: &'a [String]) -> (Vec<&'a str>, Vec<&'a str>) {
-    let lower = original.to_lowercase();
-    let whole = format!("{lower}.xmp");
-    let stem = Path::new(original).file_stem().map(|s| format!("{}.xmp", s.to_string_lossy().to_lowercase()));
     let (mut w, mut st) = (Vec::new(), Vec::new());
-    for n in names {
-        let l = n.to_lowercase();
-        if l == whole {
-            w.push(n.as_str());
-        } else if stem.as_deref() == Some(l.as_str()) && l != lower {
-            st.push(n.as_str());
-        }
+    for (n, stem) in crate::sidecar_owner::sidecars_of(original, names, true) {
+        if stem { st.push(n) } else { w.push(n) }
     }
     (w, st)
 }
@@ -276,6 +270,10 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         return Err(crate::cmd::bad("photo.deleteFromDisk", "no photos to delete"));
     }
+    // a background sidecar write still queued could re-create `<file>.xmp` beside a file now in the trash: they are
+    // made first, and a write stuck on a share that stopped answering refuses the delete before anything goes
+    // (issue #1588, entry 8)
+    s.settle_sidecar_writes()?;
     let plan = plan(&s.catalog, &targets);
     let mut folders = Folders::new(originals(&plan));
     let shown = |path: &Path| path.to_string_lossy().to_string();
@@ -364,7 +362,13 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     let op = s.catalog.delete_photos_permanently_ops(&remove);
     s.commit("Delete from Disk", op)?;
     kept.dedup();
-    Ok(json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled}))
+    let mut out = json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled});
+    // some files went and some didn't: say so, as the photos whose file stayed are still in the library (issue #1588)
+    if let Some((path, why)) = failed.first() {
+        out["message"] =
+            json!(format!("{} of the files could not be moved to the system trash; their photos stay in the library. {path}: {why}", failed.len()));
+    }
+    Ok(out)
 }
 
 /// The photos among `targets` (with their virtual copies) whose file Delete from Disk would move
@@ -876,6 +880,7 @@ mod tests {
         assert!(s.catalog.photo(ia).is_none());
         assert!(s.catalog.photo(ib).is_some(), "b's file is still on disk, so b stays");
         assert!(r["failed"].to_string().contains("b.jpg"), "{r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.starts_with("1 of the files") && m.contains("b.jpg")), "said so: {r}");
         // nothing went: an error, and nothing leaves
         let err = s.execute("photo.deleteFromDisk", &json!({"ids": [ib.0], "confirm": true})).unwrap_err();
         assert!(err.to_string().contains("Nothing was moved"), "{err}");
