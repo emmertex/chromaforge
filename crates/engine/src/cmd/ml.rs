@@ -205,6 +205,42 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| s.ml_keywords_settings(p)
         ),
         cmd!(
+            "photo.aiCaption",
+            "Write Captions with AI",
+            ["Metadata"],
+            None,
+            "{ids?, detail?: short | detailed | paragraph (default detailed), overwrite?: false, apply?: true, writeFiles?: false, wait?: false, budgetMs?: 300000} → {done, checked, total, captionedCount, skipped, detail, device, photos: [{id, caption, applied}], failed: [{id, error}], written: [path], fileErrors: [{id, error}], ok?, error?} (or {done: false, queued, checked, skipped} while it runs; {done, cancelled} when stopped): write a caption for the selected photos (or `ids`) with Florence-2 through ONNX Runtime on this machine (graphics card when it can, else CPU), into each photo's Caption, as one undoable \"AI Captions\" step. Photos that already have a caption are skipped unless `overwrite`. Written to the XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlCaptions` row in the activity stack (its ✕ stops it, nothing is written) and finishes via `ml.pump` (`captionsDone`); `wait: true` waits for the answer; `apply: false` only reports. Needs the caption model (ml.captions.download) and ONNX Runtime (desktop builds)",
+            super::has_selection,
+            |s, p| s.photo_ai_caption(p)
+        ),
+        cmd!(
+            query "ml.captions.status",
+            "AI Caption Model Status",
+            [],
+            None,
+            "{} → {modelId, installed, path, licence, url, attribution, sizeBytes, download: {state: running | done | failed | cancelled, bytes?, total?, error?} | null, onnxRuntime: {available, reason?}, running: {checked, total} | null, last}: whether the AI caption model (Florence-2-base-ft, MIT, about 275 MB) is installed, its download, and the last photo.aiCaption run",
+            super::always,
+            |s, p| s.ml_captions_status(p)
+        ),
+        cmd!(
+            query "ml.captions.download",
+            "Download AI Caption Model",
+            [],
+            None,
+            "{acknowledged: true, cancel?: false} → as ml.captions.status: download Florence-2-base-ft (Microsoft, MIT licence, about 275 MB) from Hugging Face at a pinned revision into the models folder, its graphs checked against pinned SHA-256 digests, with a row in the activity stack (its ✕ cancels). `acknowledged: true` says the licence was shown; `cancel: true` stops a running download",
+            super::always,
+            |s, p| s.ml_captions_download(p)
+        ),
+        cmd!(
+            query "ml.captions.remove",
+            "Remove AI Caption Model",
+            [],
+            None,
+            "{} → {removed}: delete the downloaded AI caption model",
+            super::always,
+            |s, p| s.ml_captions_remove(p)
+        ),
+        cmd!(
             query "ml.aesthetic.status",
             "AI Aesthetic Score Status",
             [],

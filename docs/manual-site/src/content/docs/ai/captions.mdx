@@ -1,0 +1,33 @@
+---
+title: AI captions
+description: Write a caption for each photo on this computer with the Florence-2 model, and save it to the files' XMP sidecars.
+sidebar:
+  order: 12
+---
+
+import NeedsImage from '../../../components/NeedsImage.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<NeedsImage what="Metadata menu with Write Captions with AI, and the Metadata panel showing the caption it wrote" />
+
+- **Where**: select photos in the Library grid or the filmstrip, then **Metadata ▸ Write Captions with AI**.
+- **What it does**: it describes each photo in a short English sentence ("A brown dog running on a sandy beach.") and puts it in the photo's **Caption** field.
+- **Photos that have a caption are skipped**, so a caption you wrote yourself is never replaced and running it again only does new photos.
+- **One undo step**: all the captions one run writes are one **Edit ▸ Undo**.
+- **In the files too**: with **XMP auto-write** on (Settings ▸ Metadata), the captions are written to each photo's XMP sidecar at once (`dc:description`), where other apps read them. Otherwise **Metadata ▸ Save Metadata to File** writes them.
+- **In the background**: an activity row "Writing captions · 3 of 20" shows progress; its **✕** stops the run, and then nothing is written.
+- **On the graphics card** where ONNX Runtime can use it, otherwise on the CPU. Nothing leaves this computer.
+
+## The model
+
+The first run asks to download the **Florence-2** caption model (Microsoft, MIT licence, about 275 MB, the int8 build from `onnx-community/Florence-2-base-ft` on Hugging Face, pinned to one revision and checked by SHA-256). It is kept with the other models ([Models and set-up](../models/)). `ml.captions.status` says whether it is there and `ml.captions.remove` deletes it.
+
+## Limits
+
+- English captions only.
+- Desktop only: it needs ONNX Runtime, which the web build does not have.
+- The caption describes what is visible; it does not know names, places or dates.
+
+<Aside type="note" title="Scripts and agents">
+`photo.aiCaption {ids?, detail?, overwrite?, apply?, writeFiles?, wait?}` is the same command. `detail` is `short` (default), `detailed` or `paragraph`; `overwrite: true` replaces existing captions; `apply: false` only reports the captions; `writeFiles: true` writes the sidecars whatever the auto-write setting; `wait: true` returns the answer. `ml.captions.download {acknowledged: true}` fetches the model.
+</Aside>
