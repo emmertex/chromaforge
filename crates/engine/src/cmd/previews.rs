@@ -946,7 +946,7 @@ type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::
 /// declares, which a look version bump can change too (#2654). And so does a raw developed through a camera
 /// profile without a tone curve of its own: it keeps the tone fitted with the photo's own colour.
 #[cfg(not(target_arch = "wasm32"))]
-fn preview_fitted_look(photo: &lcc_catalog::Photo) -> bool {
+pub(crate) fn preview_fitted_look(photo: &lcc_catalog::Photo) -> bool {
     photo.fitted_look()
         || (photo.develops_raw() && photo.format.eq_ignore_ascii_case("DNG"))
         || (photo.kind == lcc_catalog::MediaKind::Raw && photo.preview_only.is_some())
@@ -1266,10 +1266,19 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Default)]
 pub struct SmartScan {
     listing: Option<std::thread::JoinHandle<std::collections::HashSet<String>>>,
+    /// When the listing running now started.
+    listing_since: Option<web_time::Instant>,
+    /// The listing's row in the activity stack, once it has taken longer than [`SMART_SCAN_ROW_AFTER`].
+    row: Option<TaskGuard>,
     /// Another listing was asked for while one ran: that one's answer is out of date (another folder, or built since).
     again: bool,
     pub(crate) after: Option<Arc<PreviewBuild>>,
 }
+
+/// How long the smart previews folder's listing goes on before it shows in the activity stack: a folder of hundreds of
+/// thousands of previews on an external disk is minutes of disk activity, which issue #2245 saw with nothing on screen
+/// to say why; a quick one never flickers a row.
+const SMART_SCAN_ROW_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Session {
     /// Tell the catalog which photos have a smart preview file now, listing the folder here (a command's own answer
@@ -1278,6 +1287,7 @@ impl Session {
     pub fn scan_smart_previews(&mut self) {
         // a listing still running answers an older question
         self.smart_scan.listing = None;
+        self.smart_scan.row = None;
         self.smart_scan.again = false;
         let names = self.media.smart_dir.as_deref().map(crate::smart::names).unwrap_or_default();
         self.apply_smart_names(&names);
@@ -1302,7 +1312,10 @@ impl Session {
                 return;
             }
             match std::thread::Builder::new().name("lc-smart-scan".into()).spawn(move || crate::smart::names(&dir)) {
-                Ok(h) => self.smart_scan.listing = Some(h),
+                Ok(h) => {
+                    self.smart_scan.listing = Some(h);
+                    self.smart_scan.listing_since = Some(web_time::Instant::now());
+                }
                 Err(e) => {
                     log::warn!("smart preview listing could not start: {e}");
                     self.scan_smart_previews();
@@ -1314,9 +1327,18 @@ impl Session {
     /// Apply a finished listing, and start the next one when the background build that asked for it has ended
     /// (cheap; every frame, from [`Session::finishing_tick`]).
     pub fn poll_smart_scan(&mut self) {
+        let running = self.smart_scan.listing.as_ref().is_some_and(|h| !h.is_finished());
+        if running && self.smart_scan.row.is_none() && self.smart_scan.listing_since.is_some_and(|t| t.elapsed() >= SMART_SCAN_ROW_AFTER) {
+            self.smart_scan.row = Some(self.activity.start(
+                "smartPreviews",
+                "Listing smart previews",
+                crate::activity::Cancel::Drop("only lists the smart previews folder, which is listed again when needed"),
+            ));
+        }
         if self.smart_scan.listing.as_ref().is_some_and(|h| h.is_finished())
             && let Some(h) = self.smart_scan.listing.take()
         {
+            self.smart_scan.row = None;
             match h.join() {
                 Ok(_) if std::mem::take(&mut self.smart_scan.again) => self.start_smart_scan(),
                 Ok(names) => self.apply_smart_names(&names),

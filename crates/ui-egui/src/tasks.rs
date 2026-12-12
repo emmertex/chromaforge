@@ -111,6 +111,21 @@ pub fn spawn_tracked<T: Send + 'static>(
     spawn_tracked_with(app, label, kind, cancel, work, done, None).map(|_| ())
 }
 
+/// [`spawn`] with a row of `kind` whose `cancel` is any kind (a [`spawn_tracked`] row is always a flag) and whose
+/// progress the work reports through the handle it is given, in `unit`.
+pub fn spawn_with_handle<T: Send + 'static>(
+    app: &mut LccApp,
+    label: &str,
+    (kind, cancel, unit): (&'static str, Cancel, lcc_engine::activity::Unit),
+    work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
+    done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
+) -> Result<(), String> {
+    let guard = app.session.activity.start(kind, label, cancel);
+    guard.set_unit(unit);
+    let handle = guard.handle();
+    start(app, label, Some(guard), move || work(handle), done, None)
+}
+
 /// [`spawn_tracked`] with what to do when the worker died ([`Died`]): for a task whose owner holds a
 /// busy flag until `done`, which a dead worker never reaches.
 pub fn spawn_tracked_died<T: Send + 'static>(

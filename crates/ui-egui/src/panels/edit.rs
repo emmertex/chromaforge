@@ -3562,7 +3562,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
                 action = Some(serde_json::Value::Null);
             }
             let mut makers: Vec<&str> = db.lenses.iter().map(|l| l.maker.trim()).filter(|m| !m.is_empty()).collect();
-            makers.sort_unstable_by_key(|m| m.to_lowercase());
+            makers.sort_by_cached_key(|m| lcc_catalog::names::name_key(m));
             makers.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             for m in makers {
                 if ui.pick_label(make.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(m)), m).clicked() {
@@ -3584,7 +3584,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
                         .filter(|l| l.maker.trim().eq_ignore_ascii_case(mk))
                         .filter_map(|l| l.models.first().map(|m| m.trim()))
                         .collect();
-                    models.sort_unstable_by_key(|m| m.to_lowercase());
+                    models.sort_by_cached_key(|m| lcc_catalog::names::name_key(m));
                     models.dedup();
                     for m in models {
                         let on = picked.as_ref().is_some_and(|l| l.model.eq_ignore_ascii_case(m));

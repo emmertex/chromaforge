@@ -117,8 +117,16 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     }
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let open = gate.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed_in = armed.clone();
     let loader: FileLoader = Arc::new(move |path, _, _| {
         if path.contains("0002") {
+            // until the test selects the second photo, a thumbnail or a preview of it that the
+            // first frame asks for is simply missing: waiting at the gate for it holds the frame
+            // that is on screen, and the settle below would run to its timeout
+            if !armed_in.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("{path}: not decoded yet"));
+            }
             let (lock, cv) = &*open;
             let mut go = lock.lock().unwrap();
             while !*go {
@@ -142,6 +150,7 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     h.settle(SETTLE);
     assert!(shown(&h));
     let below = rect_of(&h, "slider:light.exposure").expect("the Exposure slider");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     select(&mut h, 2);
     for _ in 0..5 {
         h.step();

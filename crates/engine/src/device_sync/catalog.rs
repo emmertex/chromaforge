@@ -138,13 +138,14 @@ fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> Stri
 
 /// The photos this device should hold more of than it does.
 fn wanting(lib: &mut Lib) {
-    let r = &lib.replica;
-    lib.wanting = r
-        .photos
-        .iter()
-        .filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < r.depth_wanted(k))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let (r, opened) = (&lib.replica, &lib.opened);
+    // (an opened photo is wanted at a preview at least: `Lib::depth_wanted`)
+    let wanted = |k: &String| {
+        let d = r.depth_wanted(k);
+        if opened.contains(k) { d.max(Depth::Preview) } else { d }
+    };
+    lib.wanting =
+        r.photos.iter().filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < wanted(k)).map(|(k, _)| k.clone()).collect();
 }
 
 fn in_group(lib: &Lib) -> Option<Mode> {
@@ -658,7 +659,7 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
     // come in from the server, as this device took them (link-only or the original); one told of
     // by another device first waits for that import rather than coming in as the other device's.
     let ghosts: Vec<String> =
-        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Preview).cloned().collect();
+        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Thumb).cloned().collect();
     let mut listed = None;
     for key in ghosts {
         adopt(s, lib, &mut listed, &key);
@@ -705,8 +706,11 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
 pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     lib.missing.retain(|_, at| at.elapsed() < ASK_AGAIN);
     let smart_dir = s.media.smart_dir.clone();
+    let thumb_dir = s.media.thumb_dir.clone();
     let mut out = Vec::new();
-    for key in &lib.wanting {
+    // photos opened in the editor first (latest first), then the rest in order
+    let opened = lib.opened.iter().filter(|k| lib.wanting.contains(*k));
+    for key in opened.chain(lib.wanting.iter().filter(|k| !lib.opened.contains(*k))) {
         if out.len() >= WANTS {
             break;
         }
@@ -715,7 +719,7 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
         }
         let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { continue };
         let Source::File { path } = &p.source else { continue };
-        match lib.replica.depth_from_peers(key) {
+        match lib.depth_from_peers(key) {
             // (a link-only photo's original comes from Immich, and its file here is the preview)
             Depth::Full if !path.is_empty() && !crate::remote::is_link_only(p) => {
                 out.push(Want { key: key.clone(), depth: Depth::Full, dest: PathBuf::from(path) })
@@ -725,6 +729,11 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
                     out.push(Want { key: key.clone(), depth: Depth::Preview, dest: crate::smart::sharded_file_path(dir, p) });
                 }
             }
+            Depth::Thumb => {
+                if let Some(dir) = &thumb_dir {
+                    out.push(Want { key: key.clone(), depth: Depth::Thumb, dest: crate::smart::sharded_file_path(dir, p) });
+                }
+            }
             _ => {}
         }
     }
@@ -732,13 +741,17 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
 }
 
 /// Where the files `peer` asks for are. `Err(true)`: being made, ask again; `Err(false)`: not
-/// here, or `peer` may not have it.
+/// here, or `peer` may not have it. A thumbnail or smart preview that isn't built yet, of a photo
+/// whose original is here, goes to the front of the builder's queue ([`super::build::urgent`]); the
+/// builder makes the rest ahead of their asking.
 pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<PathBuf, bool>> {
     let smart_dir = s.media.smart_dir.clone();
-    let mut build: Vec<u64> = Vec::new();
-    let found: Vec<Result<PathBuf, bool>> = wants
-        .iter()
-        .map(|(key, depth)| {
+    let thumb_dir = s.media.thumb_dir.clone();
+    // (photo, depth, where its answer goes) of the proxies to make now
+    let mut build: Vec<(lcc_catalog::PhotoId, Depth, usize)> = Vec::new();
+    let mut found: Vec<Result<PathBuf, bool>> = Vec::with_capacity(wants.len());
+    for (i, (key, depth)) in wants.iter().enumerate() {
+        let r = (|| {
             let key = local_key(lib, key);
             if !lib.replica.may_fetch(peer, key, *depth) {
                 return Err(false);
@@ -746,29 +759,35 @@ pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(Strin
             let have = lib.replica.photos.get(key).map_or(Depth::None, |e| e.have);
             let p = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).ok_or(false)?;
             let Source::File { path } = &p.source else { return Err(false) };
-            match depth {
-                Depth::Full if have >= Depth::Full => Ok(PathBuf::from(path)),
-                Depth::Preview => {
-                    let dir = smart_dir.as_ref().ok_or(false)?;
-                    let sp = crate::smart::sharded_file_path(dir, p);
-                    if sp.is_file() {
-                        Ok(sp)
-                    } else if have >= Depth::Full {
-                        // made from the original now; the other device asks again
-                        build.push(p.id.0);
-                        Err(true)
-                    } else {
-                        Err(false)
-                    }
-                }
-                _ => Err(false),
+            let dir = match depth {
+                Depth::Full if have >= Depth::Full => return Ok(PathBuf::from(path)),
+                Depth::Preview => smart_dir.as_ref(),
+                Depth::Thumb => thumb_dir.as_ref(),
+                _ => return Err(false),
+            };
+            let proxy = crate::smart::sharded_file_path(dir.ok_or(false)?, p);
+            if proxy.is_file() {
+                Ok(proxy)
+            } else if have >= Depth::Full {
+                // made from the original now; the other device asks again
+                build.push((p.id, *depth, i));
+                Err(true)
+            } else {
+                Err(false)
             }
-        })
-        .collect();
-    if !build.is_empty() {
+        })();
+        found.push(r);
+    }
+    for (id, depth, i) in build {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(e) = s.execute("library.smartPreviews", &json!({"ids": build, "background": true})) {
-            log::info!("sync: previews for another device wait: {e}");
+        let made = super::build::urgent(s, lib, id, depth).is_ok();
+        #[cfg(target_arch = "wasm32")]
+        let made = {
+            let _ = (id, depth);
+            false
+        };
+        if !made && let Some(r) = found.get_mut(i) {
+            *r = Err(false);
         }
     }
     found

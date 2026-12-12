@@ -95,38 +95,7 @@ pub(crate) fn total_ram() -> Option<usize> {
 }
 
 fn read_total_ram() -> Option<usize> {
-    // (Android is not `target_os = "linux"`: its memory was "unknown" and the automatic budget the
-    // 1.5 GiB of an unknown computer, 1,536 MB on a 7 GB phone)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        lcc_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        let out = std::process::Command::new("/sbin/sysctl").args(["-n", "hw.physmem"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(windows)]
-    {
-        // (no native call: CIM through PowerShell, once per process)
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes up from the desktop app
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
-    {
-        None
-    }
+    lcc_sysmem::total_memory().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
@@ -211,8 +180,8 @@ pub struct Shares {
     pub kept_thumbs: usize,
 }
 
-/// An RGBA tile of the zoomed view (1024 × 1024 px), for [`Shares::max_tiles`].
-pub const TILE_BYTES: usize = 4 << 20;
+/// An RGBA tile of the zoomed view (256 × 256 px), for [`Shares::max_tiles`].
+pub const TILE_BYTES: usize = 256 << 10;
 /// One grid thumbnail's texture, about (what a 512 px cell holds, a little less).
 const THUMB_BYTES: usize = 700 << 10;
 /// What a render worker may count on of the budget on a phone (a window's float planes and its stages).
@@ -227,7 +196,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
             stage_cache: budget / 4,
             stage_hard_factor: 4,
             tiles: 384 << 20,
-            max_tiles: 64,
+            max_tiles: 512,
             workers: 6,
             kept_thumbs: 600,
         };
@@ -239,7 +208,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
         stage_cache: eighth.clamp(64 << 20, 1 << 30),
         stage_hard_factor: 2,
         tiles,
-        max_tiles: (tiles / TILE_BYTES).clamp(6, 64),
+        max_tiles: (tiles / TILE_BYTES).clamp(96, 512),
         workers: (budget / WORKER_BYTES).clamp(2, 6),
         kept_thumbs: (eighth / THUMB_BYTES).clamp(96, 600),
     }
@@ -1064,10 +1033,10 @@ mod tests {
             let s = shares(b, false);
             assert_eq!(
                 (s.gpu_pool, s.stage_cache, s.stage_hard_factor, s.tiles, s.max_tiles, s.workers, s.kept_thumbs),
-                ((b / 8) as u64, b / 4, 4, 384 << 20, 64, 6, 600)
+                ((b / 8) as u64, b / 4, 4, 384 << 20, 512, 6, 600)
             );
             println!(
-                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (64) | workers 6",
+                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (512) | workers 6",
                 mb(b as u64),
                 mb(s.gpu_pool),
                 mb(s.stage_cache as u64),

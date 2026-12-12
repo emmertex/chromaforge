@@ -624,10 +624,11 @@ pub(crate) fn lens_blur_brush_in_hand(app: &LccApp) -> bool {
 }
 
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
-/// (and its selected spot's) or the Masking brush's.
+/// (or the spot picked on the photo) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
     if app.ui.right == RightPanel::Remove {
-        if let Some(i) = app.session.active_spot
+        // (a spot just painted keeps its size: the keys are for the next stroke)
+        if let Some(i) = app.session.picked_spot()
             && let Some(id) = app.session.active()
             && let Some(d) = app.session.develop_of(id)
             && let Some(sp) = d.spots.get(i)
