@@ -608,6 +608,90 @@ pub struct Plan {
     pub failed: Vec<(PhotoId, String)>,
     /// Opens a service the session had to set up (Immich: its key and per-photo data).
     pub open: Option<super::immich::publish::Opener>,
+    /// What the run has sent so far, for the app to record while it goes on ([`record_live`]).
+    pub live: Live,
+}
+
+/// What a run has sent so far, shared by the run's worker and the app: the app records it while the run goes on
+/// ([`record_live`]), so the collection's sections follow the run photo by photo, as in Lightroom Classic, and a run
+/// cut short keeps the links of what it sent. [`record`] at the end leaves what was recorded here alone.
+#[derive(Clone)]
+pub struct Live(std::sync::Arc<std::sync::Mutex<LiveState>>);
+
+struct LiveState {
+    service: String,
+    album: AlbumId,
+    /// Sent and not recorded yet: (photo, remote id, fingerprint).
+    published: Vec<(PhotoId, String, String)>,
+    /// Taken off the service and not recorded yet.
+    removed: Vec<PhotoId>,
+    /// Recorded by [`record_live`]: [`record`] skips their links.
+    recorded: std::collections::HashSet<PhotoId>,
+}
+
+impl Live {
+    fn new(service: &str, album: AlbumId) -> Self {
+        Live(std::sync::Arc::new(std::sync::Mutex::new(LiveState {
+            service: service.to_owned(),
+            album,
+            published: Vec::new(),
+            removed: Vec::new(),
+            recorded: Default::default(),
+        })))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Photos sent and not recorded yet.
+    pub fn waiting(&self) -> usize {
+        let g = self.lock();
+        g.published.len() + g.removed.len()
+    }
+}
+
+/// The link [`record`] and [`record_live`] write for a published photo.
+fn published_link(photo: PhotoId, acct: &str, remote_id: &str, fingerprint: &str, now: &str) -> Op {
+    Catalog::link_remote_op(RemoteIdentity {
+        photo_id: photo,
+        service: lcc_publish::SERVICE.into(),
+        account_id: acct.to_owned(),
+        remote_id: remote_id.to_owned(),
+        remote_checksum: Some(fingerprint.to_owned()),
+        remote_updated_at: Some(now.to_owned()),
+        last_synced_at: Some(now.to_owned()),
+        sync_state: SyncState::Synced,
+    })
+}
+
+/// Record what a running publish has sent since the last call: each photo's link, as [`record`] does at the end, so
+/// the collection's sections follow the run. Returns how many photos were recorded; on an error they stay waiting and
+/// [`record`] writes them at the end.
+pub fn record_live(s: &mut Session, live: &Live) -> Result<usize> {
+    let (acct, published, removed) = {
+        let mut g = live.lock();
+        (lcc_publish::account_id(&g.service, g.album), std::mem::take(&mut g.published), std::mem::take(&mut g.removed))
+    };
+    if published.is_empty() && removed.is_empty() {
+        return Ok(0);
+    }
+    let now = lcc_catalog::rules::now();
+    let mut ops: Vec<Op> =
+        published.iter().filter(|(p, _, _)| s.catalog.photo(*p).is_some()).map(|(p, r, fp)| published_link(*p, &acct, r, fp, &now)).collect();
+    ops.extend(removed.iter().map(|p| Op::SetRemote { photo: *p, service: lcc_publish::SERVICE.into(), account_id: acct.clone(), record: None }));
+    let n = published.len() + removed.len();
+    if !ops.is_empty()
+        && let Err(e) = s.apply_system(Op::Batch { ops })
+    {
+        let mut g = live.lock();
+        g.published.extend(published);
+        g.removed.extend(removed);
+        return Err(e);
+    }
+    let mut g = live.lock();
+    g.recorded.extend(published.iter().map(|(p, _, _)| *p).chain(removed.iter().copied()));
+    Ok(n)
 }
 
 /// What a run did, for [`apply`].
@@ -623,6 +707,8 @@ pub struct Outcome {
     pub url: Option<String>,
     /// Problems that didn't fail a photo (the service couldn't finish the run).
     pub warnings: Vec<String>,
+    /// What [`record_live`] recorded during the run: [`record`] skips those links.
+    pub live: Live,
 }
 
 /// Set up the publish of a collection: its new and modified photos rendered with the service's
@@ -657,7 +743,8 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
             None => super::immich::publish::opener(s, &svc, &coll, &photos).map_err(|e| bad(C, e))?,
         },
     };
-    Ok(Plan { service: svc, collection: coll, jobs, removals, failed, open })
+    let live = Live::new(&svc.id, coll.album);
+    Ok(Plan { service: svc, collection: coll, jobs, removals, failed, open, live })
 }
 
 /// Opens a Hard Drive collection with what only the session has: the library's originals (no
@@ -737,6 +824,7 @@ impl Plan {
             cancelled: false,
             url: None,
             warnings: Vec::new(),
+            live: self.live.clone(),
         };
         let opened = match self.open {
             Some(open) => open(),
@@ -756,7 +844,7 @@ impl Plan {
             out.failed.extend(self.removals.iter().map(|(p, _)| (*p, why.clone())));
             return Sent { out, svc: None };
         }
-        out.cancelled = !send(svc.as_mut(), self.removals, self.jobs, progress, &mut out, total);
+        out.cancelled = !send(svc.as_mut(), self.removals, self.jobs, progress, &mut out, total, &self.live);
         Sent { out, svc: Some(svc) }
     }
 }
@@ -792,6 +880,7 @@ fn send(
     progress: &mut dyn FnMut(usize, usize) -> bool,
     out: &mut Outcome,
     total: usize,
+    live: &Live,
 ) -> bool {
     let mut done = 0;
     for (photo, remote) in removals {
@@ -799,7 +888,10 @@ fn send(
             return false;
         }
         match svc.remove(&remote) {
-            Ok(()) => out.removed.push(photo),
+            Ok(()) => {
+                out.removed.push(photo);
+                live.lock().removed.push(photo);
+            }
             Err(e) => out.failed.push((photo, e.to_string())),
         }
         done += 1;
@@ -825,7 +917,10 @@ fn send(
                 svc.publish(&up).map_err(|e| e.to_string())
             });
             match r {
-                Ok(p) => out.published.push((photo, p.remote_id, fingerprint, p.sidecars)),
+                Ok(p) => {
+                    live.lock().published.push((photo, p.remote_id.clone(), fingerprint.clone()));
+                    out.published.push((photo, p.remote_id, fingerprint, p.sidecars));
+                }
                 Err(e) => out.failed.push((photo, e)),
             }
             done += 1;
@@ -875,21 +970,14 @@ pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
     let acct = lcc_publish::account_id(&out.service, out.album);
     let now = lcc_catalog::rules::now();
     let warnings = record_sidecars(s, out, &acct);
+    // the links recorded during the run ([`record_live`]) are there already
+    let recorded = std::mem::take(&mut out.live.lock().recorded);
     let mut ops = Vec::new();
     for (photo, remote_id, fp, _) in &out.published {
-        if s.catalog.photo(*photo).is_none() {
+        if s.catalog.photo(*photo).is_none() || recorded.contains(photo) {
             continue;
         }
-        ops.push(Catalog::link_remote_op(RemoteIdentity {
-            photo_id: *photo,
-            service: lcc_publish::SERVICE.into(),
-            account_id: acct.clone(),
-            remote_id: remote_id.clone(),
-            remote_checksum: Some(fp.clone()),
-            remote_updated_at: Some(now.clone()),
-            last_synced_at: Some(now.clone()),
-            sync_state: SyncState::Synced,
-        }));
+        ops.push(published_link(*photo, &acct, remote_id, fp, &now));
     }
     // Immich: the uploaded originals become the photos' Immich links (sync needs no immich.link)
     if let Ok((_, cfg)) = load(s, "publish.run")
@@ -898,7 +986,7 @@ pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
         let sent: Vec<(PhotoId, String)> = out.published.iter().map(|(p, r, _, _)| (*p, r.clone())).collect();
         ops.extend(super::immich::publish::original_link_ops(s, svc, &sent));
     }
-    for photo in &out.removed {
+    for photo in out.removed.iter().filter(|p| !recorded.contains(p)) {
         ops.push(Op::SetRemote { photo: *photo, service: lcc_publish::SERVICE.into(), account_id: acct.clone(), record: None });
     }
     if !ops.is_empty() {
