@@ -95,8 +95,153 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// An existing sidecar for `original`: the preferred naming first, then the other one (also
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
+///
+/// Under Full naming (a photo whose stem sidecar another catalogued file owns, or the library's
+/// choice) the stem one, `IMG_1.xmp`, is read only by the file that owns it among those beside it
+/// sharing its stem, a raw first ([`crate::sidecar_owner`]): reading the JPEG of a raw + JPEG pair
+/// never takes the raw's packet (issue #1588, entry 1). That folder is listed only when such a
+/// stem sidecar is there and the photo's own one isn't.
 pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-    sidecar_candidates(original, naming).find(|p| p.is_file())
+    let stem_names = (naming == SidecarNaming::Full).then(|| xmp_cases(sidecar_path(original, SidecarNaming::Stem)));
+    let mut stem_ok: Option<bool> = None;
+    let mut ours = |p: &PathBuf| {
+        if !stem_names.as_ref().is_some_and(|s| s.iter().any(|n| n.as_os_str().eq_ignore_ascii_case(p.as_os_str()))) {
+            return true;
+        }
+        *stem_ok.get_or_insert_with(|| owns_stem_beside(Path::new(original)))
+    };
+    let found = sidecar_candidates(original, naming).find(|p| p.is_file() && ours(p));
+    found.or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false).filter(|p| ours(p)))
+}
+
+/// Whether the file at `original` owns its stem's sidecar among the files beside it (a folder that can't be listed:
+/// it does, as before).
+fn owns_stem_beside(original: &Path) -> bool {
+    let (Some(dir), Some(name)) = (original.parent(), original.file_name()) else { return true };
+    crate::sidecar_owner::list(dir).is_none_or(|names| crate::sidecar_owner::owns_stem(&name.to_string_lossy(), &names))
+}
+
+/// Most entries of a folder listed to find a sidecar spelled in another letter case.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CASE_LISTING: usize = 100_000;
+
+/// How long a folder's listing answers [`find_in_another_case`] before it is read again (the grid asks for
+/// every visible cell).
+#[cfg(not(target_arch = "wasm32"))]
+const CASE_LISTING_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Folders asked about: whether each is case-sensitive, and its listing (names, when read) while fresh.
+#[cfg(not(target_arch = "wasm32"))]
+type CaseCache = HashMap<PathBuf, (bool, Option<(std::time::Instant, std::sync::Arc<Vec<String>>)>)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static CASE_FOLDERS: std::sync::Mutex<Option<CaseCache>> = std::sync::Mutex::new(None);
+
+/// On a case-sensitive volume only: `original`'s sidecar spelled in another letter case than any
+/// of its `candidates` ([`sidecar_candidates`]: `img_1.xmp` beside `IMG_1.PNG`, as some apps write it), found in the
+/// folder's listing, so a read finds it and a save merges into it rather than writing a second
+/// one beside it (issue #1588, entry 1). A spelling that is exactly another file's (`img_1.jpg.xmp`
+/// or `img_1.xmp` beside both `IMG_1.JPG` and `img_1.jpg`) is that file's and is left alone. On a
+/// case-insensitive volume (where the photo answers to its name in another case) the candidates
+/// already found it: nothing is listed.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = candidates.collect();
+    let found = listed_in_another_case(original, candidates.iter().cloned(), fresh)?;
+    // a name from a cached listing may be gone by now (moved, deleted): only a file that is there counts
+    if fresh || found.is_file() {
+        return Some(found);
+    }
+    listed_in_another_case(original, candidates.into_iter(), true).filter(|p| p.is_file())
+}
+
+/// [`find_in_another_case`]'s match in the folder's listing, cached unless `fresh`.
+#[cfg(not(target_arch = "wasm32"))]
+fn listed_in_another_case(original: &Path, candidates: impl Iterator<Item = PathBuf>, fresh: bool) -> Option<PathBuf> {
+    let (dir, name) = (original.parent()?, original.file_name()?.to_str()?);
+    let names = case_sensitive_listing(dir, name, fresh)?;
+    let wanted: Vec<String> = candidates.filter_map(|c| c.file_name().and_then(|n| n.to_str()).map(str::to_lowercase)).collect();
+    let others: Vec<&str> = names.iter().map(String::as_str).filter(|n| *n != name && !crate::sidecar_owner::is_xmp(n)).collect();
+    // in the candidates' order: the preferred naming first
+    wanted
+        .iter()
+        .find_map(|w| {
+            names.iter().find(|n| {
+                if n.to_lowercase() != *w {
+                    return false;
+                }
+                let base = n.rsplit_once('.').map_or(n.as_str(), |(b, _)| b);
+                !others.iter().any(|o| *o == base || o.rsplit_once('.').is_some_and(|(stem, _)| stem == base))
+            })
+        })
+        .map(|n| dir.join(n))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn find_in_another_case(_: &Path, _: impl Iterator<Item = PathBuf>, _: bool) -> Option<PathBuf> {
+    None
+}
+
+/// The names in folder `dir` when it is on a case-sensitive volume (`name`, a file in it, doesn't answer to its
+/// name in another case), else `None`; also `None` when it can't be listed or is too big. Answered from
+/// [`CASE_FOLDERS`] while fresh, unless `fresh` (a save or an import: what another app wrote a moment ago counts).
+#[cfg(not(target_arch = "wasm32"))]
+fn case_sensitive_listing(dir: &Path, name: &str, fresh: bool) -> Option<std::sync::Arc<Vec<String>>> {
+    let now = std::time::Instant::now();
+    {
+        let cache = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref().and_then(|c| c.get(dir)) {
+            Some((false, _)) => return None,
+            Some((true, Some((at, names)))) if !fresh && now.saturating_duration_since(*at) < CASE_LISTING_FOR => return Some(names.clone()),
+            _ => {}
+        }
+    }
+    let known = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|c| c.get(dir)).map(|e| e.0);
+    let sensitive = match known {
+        Some(s) => s,
+        None => {
+            let swapped: String =
+                name.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect();
+            // a name with no letters to swap, or a photo that isn't there, tells nothing: asked again next time
+            if swapped == name || !dir.join(name).is_file() {
+                return None;
+            }
+            !dir.join(&swapped).is_file()
+        }
+    };
+    let names = if sensitive {
+        let listing = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        let mut names = Vec::new();
+        let mut ok = true;
+        match std::fs::read_dir(listing) {
+            Ok(rd) => {
+                for entry in rd {
+                    let Ok(entry) = entry else {
+                        ok = false;
+                        break;
+                    };
+                    if names.len() >= MAX_CASE_LISTING {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(n) = entry.file_name().to_str() {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+            Err(_) => ok = false,
+        }
+        ok.then(|| std::sync::Arc::new(names))
+    } else {
+        None
+    };
+    let mut cache = CASE_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = cache.get_or_insert_with(HashMap::new);
+    if c.len() >= 1024 {
+        c.clear();
+    }
+    c.insert(dir.to_path_buf(), (sensitive, names.clone().map(|n| (now, n))));
+    names
 }
 
 /// Find the sidecar for a file an import is adding, by the ownership [`ImportStems`] worked out
@@ -104,11 +249,16 @@ pub fn find_sidecar(original: &str, naming: SidecarNaming) -> Option<PathBuf> {
 /// own its stem sidecar reads its own `<file>.xmp` (the name it writes) and never the packet of
 /// the sibling that owns the stem one.
 pub(crate) fn find_sidecar_for_import(stems: &ImportStems, naming: SidecarNaming, original: &str, listing: &mut FolderListing) -> Option<PathBuf> {
+    // a sidecar spelled in another letter case on a case-sensitive volume (`img_1.xmp` beside `IMG_1.PNG`) is read
+    // too, as a save would merge into it (issue #1588)
     if stems.owns(original) {
-        return sidecar_candidates(original, naming).find(|p| listing.is_file(p));
+        return sidecar_candidates(original, naming)
+            .find(|p| listing.is_file(p))
+            .or_else(|| find_in_another_case(Path::new(original), sidecar_candidates(original, naming), false));
     }
     let shared = xmp_cases(sidecar_path(original, SidecarNaming::Stem));
-    sidecar_candidates(original, SidecarNaming::Full).filter(|p| !shared.contains(p)).find(|p| listing.is_file(p))
+    let own = || sidecar_candidates(original, SidecarNaming::Full).filter(|p| !shared.contains(p));
+    own().find(|p| listing.is_file(p)).or_else(|| find_in_another_case(Path::new(original), own(), false))
 }
 
 /// The folders an import has listed, so a sidecar name it looks for is answered from one listing
@@ -309,7 +459,8 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         copyright_url: m.copyright_url.clone(),
         creator: m.artist.clone(),
         contact: (!m.contact.is_empty()).then(|| m.contact.clone()),
-        location: lc("location").or_else(|| m.sublocation.clone()),
+        // the standard field first: another app's edit wins over the app's older private copy (issue #1589, entry 2)
+        location: m.sublocation.clone().or_else(|| lc("location")),
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
@@ -329,7 +480,13 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         // One without it (most writers) says nothing about regions, and the photo's are kept. The
         // app writes the photo's own list ([`REGIONS`]); faces ignored here that a list leaves out
         // are kept on read ([`keep_own_faces`]).
-        regions: d.values.contains_key("mwg-rs:Regions").then(|| m.regions.clone()),
+        // A list whose every entry is malformed (a pixel unit with no image size, say) isn't "no regions": it says
+        // nothing readable, so the photo's are kept rather than wiped (issue #1589, entry 6).
+        regions: d
+            .values
+            .get("mwg-rs:Regions")
+            .filter(|r| !m.regions.is_empty() || r.field("mwg-rs:RegionList").is_none_or(|l| l.items().is_empty()))
+            .map(|_| m.regions.clone()),
         regions_drawn_on: d.regions_drawn_on(),
         regions_turn: d.regions_drawn_on().map(|_| d.regions_turn()),
         // (only what the regions need: a packet that says nothing else still says nothing)
@@ -348,16 +505,28 @@ pub(crate) fn sidecar_from_xmp(d: &lcc_meta::XmpData, target: crate::crs::Target
         out.video_trim = Some((t_in, vid("trimOut")));
     }
     out.video_poster = vid("posterTime");
+    // The standard `xmp:Rating` decides reject or not, as Lightroom and other apps read and write it; the app's own
+    // `lc:flag` adds what the standard can't say (a pick) and `lc:rating` the stars of a reject the app wrote as -1.
+    // A reject another app set (-1) wins over an older `lc:flag`, and a reject the app wrote that another app took
+    // back (a rating of 0 or more beside `lc:rating`) is taken back here too (issue #1589, entry 2). A sidecar the
+    // app wrote before rejects were written as -1 has `lc:flag` reject beside the stars and no `lc:rating`: a reject.
+    let lc_stars = lc("rating").and_then(|r| r.trim().parse::<u8>().ok()).map(|r| r.min(5));
     if let Some(r) = m.rating {
         if r < 0 {
             out.flag = Some(Flag::Reject);
-            out.rating = Some(0);
+            out.rating = Some(lc_stars.unwrap_or(0));
         } else {
             out.rating = Some(r.clamp(0, 5) as u8);
         }
     }
     if let Some(f) = lc("flag").and_then(|f| Flag::parse(&f)) {
-        out.flag = Some(f);
+        let rejected_elsewhere = m.rating.is_some_and(|r| r < 0);
+        let reject_taken_back = f == Flag::Reject && lc_stars.is_some() && m.rating.is_some_and(|r| r >= 0);
+        if reject_taken_back {
+            out.flag = Some(Flag::None);
+        } else if !rejected_elsewhere {
+            out.flag = Some(f);
+        }
     }
     out.analysis = analysis_from_lc(&lc);
     if let Some(l) = &m.label {
@@ -515,9 +684,17 @@ fn keep_own_faces(regions: &mut Vec<lcc_meta::Region>, before: Vec<lcc_meta::Reg
 }
 
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
-    // (a date import guessed from the file's modification time is no capture time: the sidecar's wins)
-    if p.captured_stated().is_none() && sc.captured.is_some() {
-        p.captured = sc.captured.clone();
+    // A capture time the sidecar states wins over a date guessed from the file's modification time, and for a raw
+    // over the camera's Exif time too: a raw's sidecar is where another app (Lightroom's Edit Capture Time) puts a
+    // corrected time (issue #1589, entry 8). Another image's own embedded time still wins over its sidecar's.
+    if let Some(t) = &sc.captured
+        && p.captured.as_ref() != Some(t)
+        && (p.captured_stated().is_none() || p.kind == lcc_catalog::MediaKind::Raw)
+    {
+        if p.captured_stated().is_some() {
+            log::info!("{}: the sidecar's capture time {t} replaces {}", p.file_name, p.captured.as_deref().unwrap_or_default());
+        }
+        p.captured = Some(t.clone());
     }
     if let Some(r) = sc.rating {
         p.rating = r;
@@ -843,10 +1020,12 @@ pub(crate) fn orient_lightroom_patch(v: &mut Value, o: lcc_meta::Orientation, st
 
 impl SidecarData {
     /// Read the label through the catalog's label names: other editors write the label's name
-    /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
+    /// (a custom set's "To Do" as well as "Red"). A name the library doesn't know ("To Print", Lightroom's
+    /// "Approved") changes nothing: the photo keeps its label, and a save leaves the name in the file
+    /// ([`Packets::known_label`], issue #1589, entry 3).
     pub fn resolve_label(mut self, cat: &lcc_catalog::Catalog) -> Self {
         if let Some(t) = &self.label_text {
-            self.label = Some(if t.is_empty() { None } else { cat.label_from_name(t) });
+            self.label = if t.is_empty() { Some(None) } else { cat.label_from_name(t).map(Some) };
         }
         self
     }
@@ -1088,7 +1267,9 @@ fn packet(
         contact: p.meta.contact.clone(),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
-        rating: Some(file_rating(p.rating)),
+        // a reject as other apps write and read it (Lightroom's -1), its stars kept in `lc:rating` (issue #1589,
+        // entry 2); an export states the stars
+        rating: Some(if p.flag == Flag::Reject && export.is_none() { -1 } else { file_rating(p.rating) }),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
@@ -1145,9 +1326,13 @@ fn packet(
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
+    let stars = file_rating(p.rating).to_string();
     let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
     if all {
         lc.push(("flag", flag));
+        if p.flag == Flag::Reject && export.is_none() {
+            lc.push(("rating", stars.as_str()));
+        }
     }
     if all && !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
@@ -1329,7 +1514,7 @@ impl SavePacket {
     pub(crate) fn plain(fresh: &str) -> SavePacket {
         let photo =
             Photo::new(lcc_catalog::PhotoId(1), lcc_catalog::Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 1, 1, "2026-01-01T00:00:00");
-        SavePacket { photo: Arc::new(photo), packets: Packets { with_gps: fresh.into(), without_gps: fresh.into() } }
+        SavePacket { photo: Arc::new(photo), packets: Packets::plain(fresh.into(), fresh.into()) }
     }
 }
 
@@ -1346,11 +1531,23 @@ fn merge_save(old: &str, p: &Photo, packets: &Packets) -> std::result::Result<St
         .chain(gps.owned_tags())
         .copied()
         .chain(partial_capture.then_some("exif:DateTimeOriginal"))
+        // a capture time cleared here goes from the file too, or the next read would put it back (#1589, entry 8)
+        .chain(p.captured.is_none().then_some(["exif:DateTimeOriginal", "photoshop:DateCreated"]).into_iter().flatten())
         .chain(regions_differ(old, p).then_some(REGIONS))
+        .filter(|tag| *tag != "xmp:Label" || !keeps_foreign_label(old, p, packets))
         .collect();
     let rules = lcc_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let fresh = if gps.write() { &packets.with_gps } else { &packets.without_gps };
     lcc_meta::merge_xmp(old, fresh, rules)
+}
+
+/// A photo without a label saved over a sidecar whose label is a name the library doesn't know: the name stays.
+fn keeps_foreign_label(old: &str, p: &Photo, packets: &Packets) -> bool {
+    let Some(known) = &packets.known_label else { return false };
+    if p.label.is_some() {
+        return false;
+    }
+    lcc_meta::parse_xmp(old).ok().and_then(|d| d.metadata.label).is_some_and(|l| !l.trim().is_empty() && !known(&l))
 }
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
@@ -1394,11 +1591,11 @@ pub struct SidecarSaved {
 /// packet keeps its spelling and style, so foreign properties survive the save and later Undo / Redo writes. On a
 /// case-insensitive volume `a.xmp` also answers for `a.XMP`: the spelling the folder lists comes first, so the atomic
 /// write doesn't rename the packet.
-fn sidecar_target(candidates: Vec<PathBuf>, preferred: PathBuf) -> PathBuf {
+fn sidecar_target(candidates: Vec<PathBuf>, preferred: PathBuf, original: &Path) -> PathBuf {
     use crate::rename::MoveFs;
-    let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
+    let existing: Vec<PathBuf> = candidates.iter().filter(|path| path.is_file()).cloned().collect();
     let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
-    listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred)
+    listed.or_else(|| existing.into_iter().next()).or_else(|| find_in_another_case(original, candidates.into_iter(), true)).unwrap_or(preferred)
 }
 
 /// Most keywords a sidecar may add to a photo the library has no sync record for (issue #1310).
@@ -1452,10 +1649,20 @@ fn sidecar_contents(
 
 /// A photo's fresh packets: the whole one, and the one without its GPS position (merged into a sidecar that already
 /// states that position, or one cleared here). Made from the catalog, so a background write needs no catalog.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Packets {
     pub(crate) with_gps: String,
     pub(crate) without_gps: String,
+    /// Whether a label name read from a sidecar is one the library knows (its label set or a colour word). A save
+    /// of a photo without a label leaves a name it doesn't know in the file ("To Print", Lightroom's "Approved"),
+    /// rather than deleting it (issue #1589, entry 3). `None`: every name counts as known.
+    pub(crate) known_label: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for Packets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Packets").field("with_gps", &self.with_gps).field("without_gps", &self.without_gps).finish_non_exhaustive()
+    }
 }
 
 impl Packets {
@@ -1465,7 +1672,22 @@ impl Packets {
 
     /// [`Packets::of`], with the photo's quality and culling scores when `analysis` ([`XmpPrefs::write_analysis`]).
     pub(crate) fn with_analysis(p: &Photo, cat: &lcc_catalog::Catalog, analysis: bool) -> Packets {
-        Packets { with_gps: packet(p, cat, false, true, None, analysis), without_gps: packet(p, cat, false, false, None, analysis) }
+        let names: Vec<String> = lcc_catalog::ColorLabel::ALL.iter().map(|l| cat.label_name(*l).trim().to_lowercase()).collect();
+        let known = move |name: &str| {
+            let n = name.trim().to_lowercase();
+            names.contains(&n) || lcc_catalog::ColorLabel::parse(name.trim()).is_some()
+        };
+        Packets {
+            with_gps: packet(p, cat, false, true, None, analysis),
+            without_gps: packet(p, cat, false, false, None, analysis),
+            known_label: Some(Arc::new(known)),
+        }
+    }
+
+    /// Packets made elsewhere (tests, a sidecar writer's job): every label name counts as known.
+    #[cfg(test)]
+    pub(crate) fn plain(with_gps: String, without_gps: String) -> Packets {
+        Packets { with_gps, without_gps, known_label: None }
     }
 }
 
@@ -1507,19 +1729,40 @@ fn merged_contents(path: &Path, p: &Photo, packets: &Packets, stamp: &str) -> st
 }
 
 /// Make a background sidecar write ([`crate::sidecar_writer`]): the packet merged into an existing one and written
-/// atomically. Returns the path and the bytes written; `None` when the original is gone.
+/// atomically. `own` is the sidecar this writer's last write for the photo left. A sidecar another app changed since
+/// the library was last in step with it ([`crate::sidecar_writer::Job::expect`]) is left as it is (issue #1589).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_job(job: &crate::sidecar_writer::Job) -> std::result::Result<Option<(PathBuf, Vec<u8>)>, String> {
+pub(crate) fn write_job(job: &crate::sidecar_writer::Job, own: Option<SidecarStat>) -> std::result::Result<crate::sidecar_writer::Written, String> {
+    use crate::sidecar_writer::Written;
     // the photo's file moved or went after this was queued: its sidecar is written where it is now, by the auto-write
     // the move itself makes
     if !job.original.exists() {
-        return Ok(None);
+        return Ok(Written::Gone);
     }
-    let path = sidecar_target(job.candidates.clone(), job.preferred.clone());
+    let path = sidecar_target(job.candidates.clone(), job.preferred.clone(), &job.original);
+    if let Some(expect) = job.expect
+        && changed_by_another_app(stat_file(&path), expect, own)
+    {
+        return Ok(Written::ChangedOnDisk(path));
+    }
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let (data, _, _) = merged_contents(&path, &job.photo, &job.packets, &job.stamp).map_err(err)?;
     write_atomic(&path, data.as_bytes()).map_err(err)?;
-    Ok(Some((path, data.into_bytes())))
+    Ok(Written::Wrote { stat: stat_file(&path), fingerprint: job.photo.xmp_fingerprint(), bytes: data.into_bytes(), path })
+}
+
+/// Whether the sidecar there `now` holds a change the library hasn't read: it isn't the one the library was last in
+/// step with (`expect`) nor one this app wrote since (`own`). A sidecar that went has nothing to lose to a write.
+fn changed_by_another_app(now: Option<SidecarStat>, expect: Option<SidecarStat>, own: Option<SidecarStat>) -> bool {
+    now.is_some() && now != expect && now != own
+}
+
+/// The size and modification time of the file at `path`, if there is one.
+fn stat_file(path: &Path) -> Option<SidecarStat> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime =
+        m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
+    Some(SidecarStat { mtime, size: m.len() })
 }
 
 /// The GPS tags a sidecar can state, all removed together when a cleared position is saved.
@@ -2152,7 +2395,8 @@ impl Session {
         // occupies its destination; a failure preserves the queue and both existing packets.
         self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
             .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
-        let path = sidecar_target(candidates, preferred);
+        let original = PathBuf::from(self.catalog.photo(id).and_then(|p| file_path(p)).unwrap_or_default());
+        let path = sidecar_target(candidates, preferred, &original);
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         self.adopt_sidecar_keywords(id, &path);
         let p = self.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?;
@@ -2295,11 +2539,7 @@ impl Session {
     fn sidecar_stat_named(&self, id: PhotoId, naming: SidecarNaming) -> Option<SidecarStat> {
         let p = self.catalog.photo(id)?;
         let orig = file_path(p)?;
-        let f = find_sidecar(orig, naming)?;
-        let m = std::fs::metadata(f).ok()?;
-        let mtime =
-            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0);
-        Some(SidecarStat { mtime, size: m.len() })
+        stat_file(&find_sidecar(orig, naming)?)
     }
 
     /// The metadata-vs-XMP state of photo `id` (see [`lcc_catalog::xmp_state`]).
@@ -2399,22 +2639,38 @@ impl Session {
                 let Some(p) = self.catalog.photo(id).filter(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) else {
                     continue;
                 };
+                // a conflict already marked waits for the person to settle it (Read or Save Metadata)
+                if p.xmp.is_some_and(|x| x.disagrees) {
+                    log::warn!("auto-write XMP: photo {} has a metadata conflict; its sidecar is left as it is", id.0);
+                    continue;
+                }
                 // a photo never in step with its sidecar: the sidecar's own keywords are kept (issue #1310); only
                 // these photos have their sidecar looked at here, once (the write records them in step)
                 if p.xmp.is_none()
                     && let Ok((preferred, candidates)) = self.sidecar_paths(id, &owners)
                 {
-                    let path = sidecar_target(candidates, preferred);
+                    let original = PathBuf::from(file_path(p).unwrap_or_default());
+                    let path = sidecar_target(candidates, preferred, &original);
                     self.adopt_sidecar_keywords(id, &path);
                 }
                 let Some(p) = self.catalog.photo(id) else { continue };
                 let original = PathBuf::from(file_path(p).unwrap_or_default());
                 let packets = Packets::with_analysis(p, &self.catalog, self.xmp.write_analysis);
+                let expect = p.xmp.map(|x| x.file);
                 let photo = Box::new((**p).clone());
                 match self.sidecar_paths(id, &owners) {
                     Ok((preferred, candidates)) => {
                         if let Some(w) = &self.sidecar_writer {
-                            w.submit(crate::sidecar_writer::Job { id, original, preferred, candidates, photo, packets, stamp: stamp.clone() });
+                            w.submit(crate::sidecar_writer::Job {
+                                id,
+                                original,
+                                preferred,
+                                candidates,
+                                photo,
+                                packets,
+                                stamp: stamp.clone(),
+                                expect,
+                            });
                         }
                     }
                     Err(e) => {
@@ -2426,24 +2682,63 @@ impl Session {
             }
             return;
         }
-        let mut written = Vec::new();
         for id in ids {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) {
-                match self.save_sidecar_with(id, &owners) {
-                    Ok(_) => {
-                        self.unsaved_sidecars.remove(&id);
-                        written.push(id);
-                    }
-                    Err(e) => {
-                        // kept for a retry once the file is reachable: a network share that dropped out mustn't leave
-                        // the sidecar silently behind the edit
-                        log::warn!("auto-write XMP: {e}");
-                        self.unsaved_sidecars.insert(id);
-                    }
+                // a failure is kept for a retry once the file is reachable: a network share that dropped out mustn't
+                // leave the sidecar silently behind the edit
+                if let Err(e) = self.auto_save_sidecar(id, &owners) {
+                    log::warn!("auto-write XMP: {e}");
+                    self.unsaved_sidecars.insert(id);
                 }
             }
         }
-        self.record_xmp_stamps(&written, false);
+    }
+
+    /// One automatic sidecar write made here (not on the writer thread), for an edit or a retry: the sidecar is saved
+    /// and the photo recorded in step with it, unless another app changed it since the library was last in step with
+    /// it (or a conflict is already marked): then it is left as it is and the photo marked as a conflict, for the
+    /// person to settle with Read or Save Metadata (issue #1589). Whether it was written.
+    fn auto_save_sidecar(&mut self, id: PhotoId, owners: &StemOwners) -> Result<bool> {
+        if let Some(x) = self.catalog.photo(id).and_then(|p| p.xmp)
+            && (x.disagrees || changed_by_another_app(self.sidecar_stat(id), x.file, None))
+        {
+            self.unsaved_sidecars.remove(&id);
+            self.mark_xmp_conflict(id, &format!("photo {}'s sidecar", id.0));
+            return Ok(false);
+        }
+        self.save_sidecar_with(id, owners)?;
+        self.unsaved_sidecars.remove(&id);
+        self.record_xmp_stamps(&[id], false);
+        Ok(true)
+    }
+
+    /// An automatic write left photo `id`'s sidecar alone because another app changed it: the photo shows as a
+    /// conflict (its stamp otherwise as it was), and the skip is logged. App bookkeeping, journaled but not an undo step.
+    fn mark_xmp_conflict(&mut self, id: PhotoId, sidecar: &str) {
+        let Some(x) = self.catalog.photo(id).and_then(|p| p.xmp) else { return };
+        log::warn!("auto-write XMP: {sidecar} was changed by another app and not read yet; it is left as it is and marked as a conflict");
+        if x.disagrees {
+            return;
+        }
+        let op = Op::SetXmpStamp { id, stamp: Some(lcc_catalog::XmpStamp { disagrees: true, ..x }) };
+        if self.catalog.apply(op.clone()).is_ok() {
+            self.pending_log.push(op);
+        }
+    }
+
+    /// Record that photo `id` is in step with the sidecar a background write left: `fingerprint` is the photo's state
+    /// the packet was made from, so an edit made while the write ran still shows as changed in the catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_written_stamp(&mut self, id: PhotoId, fingerprint: u64, file: Option<SidecarStat>) {
+        let Some(p) = self.catalog.photo(id) else { return };
+        let stamp = Some(lcc_catalog::XmpStamp { fingerprint, file, disagrees: false });
+        if p.xmp == stamp {
+            return;
+        }
+        let op = Op::SetXmpStamp { id, stamp };
+        if self.catalog.apply(op.clone()).is_ok() {
+            self.pending_log.push(op);
+        }
     }
 
     /// No sidecar move is waiting to be repaired: what a background write needs, since only the command path keeps the
@@ -2485,18 +2780,21 @@ impl Session {
         {
             let Some(w) = &self.sidecar_writer else { return 0 };
             let mut written = 0;
-            let mut stamped = Vec::new();
             for (id, original, result) in w.take_done() {
                 match result {
-                    Ok(Some((path, bytes))) => {
+                    Ok(crate::sidecar_writer::Written::Wrote { path, bytes, stat, fingerprint }) => {
                         self.note_sidecar_write(&path, &bytes);
                         self.unsaved_sidecars.remove(&id);
-                        stamped.push(id);
+                        self.record_written_stamp(id, fingerprint, stat);
                         written += 1;
+                    }
+                    Ok(crate::sidecar_writer::Written::ChangedOnDisk(path)) => {
+                        self.unsaved_sidecars.remove(&id);
+                        self.mark_xmp_conflict(id, &path.display().to_string());
                     }
                     // the original wasn't there: when the photo is still at that path (a share that dropped out, not a
                     // move or a removal made here) the write waits for a retry, as a write made in the command does
-                    Ok(None) => {
+                    Ok(crate::sidecar_writer::Written::Gone) => {
                         let same = self
                             .catalog
                             .photo(id)
@@ -2513,7 +2811,6 @@ impl Session {
                     }
                 }
             }
-            self.record_xmp_stamps(&stamped, false);
             written
         }
         #[cfg(target_arch = "wasm32")]
@@ -2580,12 +2877,10 @@ impl Session {
         let owners = StemOwners::among(&self.catalog, &ready);
         let mut written = 0;
         for id in ready {
-            match self.save_sidecar_with(id, &owners) {
-                Ok(_) => {
-                    self.unsaved_sidecars.remove(&id);
-                    written += 1;
-                }
-                Err(e) => log::debug!("retry XMP: {e}"),
+            match self.auto_save_sidecar(id, &owners) {
+                Ok(true) => written += 1,
+                Ok(false) => {}
+                Err(e) => log::warn!("retry XMP: {e}"),
             }
         }
         written
@@ -3981,5 +4276,120 @@ mod tests_streamed_image_xmp {
         let mut many = tiff(true, false, 0, XMP.as_bytes(), 7);
         many[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
         let _ = image_xmp_streamed(&mut counted(many));
+    }
+}
+
+/// Issue #1589 (entries 2, 3, 6, 8): what another app changed in a sidecar is read, and a save keeps what the app
+/// can't hold.
+#[cfg(test)]
+mod tests_foreign_edits {
+    use super::*;
+    use lcc_catalog::{Catalog, Flag, PhotoId, Source};
+
+    fn photo() -> Photo {
+        Photo::new(PhotoId(1), Source::File { path: "/x/a.jpg".into() }, "a.jpg", "JPEG", 4, 4, "2020-01-01T00:00:00")
+    }
+    fn read(x: &str) -> SidecarData {
+        parse_sidecar(x, crate::crs::Target::Rendered).unwrap()
+    }
+    const RDF: &str = r#"xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#""#;
+    fn packet(attrs: &str, body: &str) -> String {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF {RDF}><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:lc="{}" xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/" xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#" {attrs}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+            lcc_meta::LC_NS
+        )
+    }
+
+    #[test]
+    fn a_reject_is_written_as_other_apps_read_it_and_keeps_its_stars() {
+        let cat = Catalog::new();
+        let mut p = photo();
+        p.rating = 3;
+        p.flag = Flag::Reject;
+        let x = sidecar_packet(&p, &cat);
+        let d = lcc_meta::parse_xmp(&x).unwrap();
+        assert_eq!(d.metadata.rating, Some(-1), "{x}");
+        let sc = read(&x);
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Reject), Some(3)));
+        // another app takes the reject back (gives it two stars): it is no longer rejected here either
+        let taken_back =
+            read(&x.replace("xmp:Rating=\"-1\"", "xmp:Rating=\"2\"").replace("<xmp:Rating>-1</xmp:Rating>", "<xmp:Rating>2</xmp:Rating>"));
+        assert_eq!((taken_back.flag, taken_back.rating), (Some(Flag::None), Some(2)));
+        // an export states the stars
+        let export = crate::export::ExportOptions::default();
+        let e = export_packet(&p, &cat, &export);
+        assert_ne!(lcc_meta::parse_xmp(&e).unwrap().metadata.rating, Some(-1), "{e}");
+    }
+
+    #[test]
+    fn a_reject_another_app_set_wins_over_the_apps_older_flag() {
+        let sc = read(&packet(r#"xmp:Rating="-1" lc:flag="none""#, ""));
+        assert_eq!(sc.flag, Some(Flag::Reject));
+        let sc = read(&packet(r#"xmp:Rating="-1" lc:flag="pick""#, ""));
+        assert_eq!(sc.flag, Some(Flag::Reject));
+        // a sidecar the app wrote before rejects were -1: lc:flag reject beside the stars, no lc:rating
+        let sc = read(&packet(r#"xmp:Rating="3" lc:flag="reject""#, ""));
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Reject), Some(3)));
+        let sc = read(&packet(r#"xmp:Rating="4" lc:flag="pick""#, ""));
+        assert_eq!((sc.flag, sc.rating), (Some(Flag::Pick), Some(4)));
+    }
+
+    #[test]
+    fn a_location_another_app_changed_wins_over_the_apps_copy() {
+        let sc = read(&packet(r#"Iptc4xmpCore:Location="Harbour" lc:location="Old""#, ""));
+        assert_eq!(sc.location.as_deref(), Some("Harbour"));
+        let sc = read(&packet(r#"lc:location="Only ours""#, ""));
+        assert_eq!(sc.location.as_deref(), Some("Only ours"));
+    }
+
+    #[test]
+    fn the_sidecars_capture_time_wins_and_a_cleared_one_leaves_the_file() {
+        let mut p = photo();
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.captured = Some("2020-01-01T00:00:00".into());
+        let sc = SidecarData { captured: Some("2021-05-05T10:00:00".into()), ..Default::default() };
+        merge_into(&mut p, &sc, "2026-01-01T00:00:00");
+        assert_eq!(p.captured.as_deref(), Some("2021-05-05T10:00:00"), "Lightroom's corrected time wins over the raw's Exif");
+        // a JPEG's own embedded time still wins over its sidecar's
+        let mut jpeg = photo();
+        jpeg.captured = Some("2020-01-01T00:00:00".into());
+        merge_into(&mut jpeg, &sc, "2026-01-01T00:00:00");
+        assert_eq!(jpeg.captured.as_deref(), Some("2020-01-01T00:00:00"));
+        // cleared here: the save removes the time from the sidecar
+        let cat = Catalog::new();
+        let mut cleared = photo();
+        cleared.captured = None;
+        let old = packet(r#"exif:DateTimeOriginal="2021-05-05T10:00:00""#, "");
+        let merged = merge_save(&old, &cleared, &Packets::of(&cleared, &cat)).unwrap();
+        assert!(read(&merged).captured.is_none(), "{merged}");
+    }
+
+    #[test]
+    fn a_label_the_library_doesnt_know_is_kept_in_the_file() {
+        let cat = Catalog::new();
+        let p = photo();
+        let sc = read(&packet(r#"xmp:Label="To Print""#, "")).resolve_label(&cat);
+        assert_eq!(sc.label, None, "an unknown name changes nothing");
+        let old = packet(r#"xmp:Label="To Print""#, "");
+        let merged = merge_save(&old, &p, &Packets::of(&p, &cat)).unwrap();
+        assert!(merged.contains("To Print"), "{merged}");
+        // a known label cleared here goes
+        let old = packet(r#"xmp:Label="Red""#, "");
+        let merged = merge_save(&old, &p, &Packets::of(&p, &cat)).unwrap();
+        assert!(!merged.contains("Red"), "{merged}");
+        // a label set here replaces the unknown one
+        let mut green = photo();
+        green.label = Some(lcc_catalog::ColorLabel::Green);
+        let merged = merge_save(&packet(r#"xmp:Label="To Print""#, ""), &green, &Packets::of(&green, &cat)).unwrap();
+        assert!(!merged.contains("To Print") && merged.contains("Green"), "{merged}");
+    }
+
+    #[test]
+    fn a_region_list_with_nothing_readable_keeps_the_photos_regions() {
+        // pixel units without the image's size: unreadable
+        let bad = r#"<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag><rdf:li rdf:parseType="Resource"><mwg-rs:Name>Anna</mwg-rs:Name><mwg-rs:Type>Face</mwg-rs:Type><mwg-rs:Area stArea:x="10" stArea:y="10" stArea:w="5" stArea:h="5" stArea:unit="pixel"/></rdf:li></rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>"#;
+        assert!(read(&packet("", bad)).regions.is_none());
+        let empty = r#"<mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag/></mwg-rs:RegionList></mwg-rs:Regions>"#;
+        assert_eq!(read(&packet("", empty)).regions.map(|r| r.len()), Some(0), "an empty list still says there are none");
     }
 }

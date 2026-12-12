@@ -274,7 +274,8 @@ impl CropOverlay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolOverlay {
-    /// While the pointer is over the photo (hidden while a new spot or brush stroke is painted).
+    /// Remove spots: while the pointer is over the photo. Mask pins: wherever the pointer is. Both hide while a new spot
+    /// or brush stroke is painted.
     #[default]
     Auto,
     Always,
@@ -687,6 +688,12 @@ pub struct AppSettings {
     /// empty or "auto" for Automatic, "cpu" for CPU, or a card's key.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub ml_device: String,
+    /// ONNX Runtime execution preference for AI models: `auto` or preferred, cached TensorRT engines.
+    #[serde(default)]
+    pub ml_onnx_backend: String,
+    /// Path to an optional external ONNX Runtime shared library or its containing folder (never copied or bundled by the app).
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub onnx_runtime_library: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
     /// macOS: a click in a background window also acts on what is under the pointer, or only
@@ -726,6 +733,12 @@ pub struct AppSettings {
     pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
+    /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
+    pub sync_preview_after_s: u32,
+    /// MB the previews downloaded for opened photos may take on this device (0 = automatic, a share of
+    /// the storage): one of [`SYNC_PREVIEW_KEEP`].
+    pub sync_preview_keep_mb: u32,
     /// Photos an export renders side by side (0 = automatic; `app.exportTuning`, "Test my machine").
     #[serde(deserialize_with = "lenient")]
     pub export_lanes: u32,
@@ -981,6 +994,8 @@ impl Default for AppSettings {
             gpu_card: String::new(),
             gpu_helper: String::new(),
             ml_device: String::new(),
+            ml_onnx_backend: String::new(),
+            onnx_runtime_library: String::new(),
             compose_window: false,
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
@@ -994,6 +1009,8 @@ impl Default for AppSettings {
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             default_file: EditFile::default(),
             memory_mb: 0,
+            sync_preview_after_s: 2,
+            sync_preview_keep_mb: 0,
             export_lanes: 0,
             export_cpu_only: false,
             gpu_export_mb: 0,
@@ -1110,6 +1127,12 @@ impl EditFile {
 
 /// Preview size limits offered in Settings → Performance (0 = Automatic).
 pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
+
+/// Delays offered for Settings ▸ Sync ▸ "Download full preview after" (seconds; 0 = at once).
+pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
+
+/// Sizes offered for Settings ▸ Sync ▸ "Previews kept on this device" (MB; 0 = Automatic).
+pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
 pub const LOUPE_EDGE_CEILING: u32 = 8192;
@@ -1339,8 +1362,8 @@ impl SpaceZoom {
 }
 
 /// One of the Masking brush's settings: Size (Lightroom's 1..100, a size on the screen,
-/// [`brush_core_points`]), Feather, Flow and Density (0..100). The A / B presets and the eraser's
-/// own settings are each one, like Lightroom's brush A, B and Erase.
+/// [`brush_core_points`]), Feather, Flow and Density (0..100), and Auto Mask. The A / B presets and
+/// the eraser's own settings are each one, like Lightroom's brush A, B and Erase.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrushPreset {
@@ -1348,11 +1371,13 @@ pub struct BrushPreset {
     pub feather: f32,
     pub flow: f32,
     pub density: f32,
+    /// Auto Mask: dabs stick to areas like the one under the brush centre.
+    pub auto_mask: bool,
 }
 
 impl Default for BrushPreset {
     fn default() -> Self {
-        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0 }
+        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0, auto_mask: false }
     }
 }
 
@@ -1392,6 +1417,7 @@ impl BrushPreset {
             feather: fix(self.feather, 0.0, 100.0, d.feather),
             flow: fix(self.flow, 1.0, 100.0, d.flow),
             density: fix(self.density, 0.0, 100.0, d.density),
+            auto_mask: self.auto_mask,
         }
     }
 }
@@ -2001,10 +2027,14 @@ pub struct UiState {
     pub remove_tool: String,
     /// Tools ▸ Remove Options ▸ Detect Objects: a Remove stroke picks the object under it (`spot.detectObject`).
     pub remove_detect_objects: bool,
-    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and whether it
-    /// adds or subtracts ("add" / "subtract"). Never a mask tool.
+    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and what it
+    /// does with what it selects: + New (the default; each click or stroke is a spot of its own), Add
+    /// (`remove_sel_refine`: it grows the selected spot) or Subtract (`remove_sel_refine` and `remove_sel_subtract`).
+    /// Each stays latched until another is pressed. Never a mask tool.
     #[serde(skip)]
     pub remove_sel_tool: Option<String>,
+    #[serde(skip)]
+    pub remove_sel_refine: bool,
     #[serde(skip)]
     pub remove_sel_subtract: bool,
     /// The colour key's tolerance, 0..100.
@@ -2022,14 +2052,15 @@ pub struct UiState {
     /// The A and B brush presets; the slot in use is mirrored by the `brush_*` fields above and
     /// saved back when switching (`brush.preset`).
     pub brush_presets: [BrushPreset; 2],
-    /// The eraser's own Size, Feather, Flow and Density, used while erasing (Erase picked, or ⌥ /
-    /// Alt held to switch modes) and remembered beside the brush's.
+    /// The eraser's own Size, Feather, Flow, Density and Auto Mask, used while erasing (Erase picked,
+    /// or ⌥ / Alt held to switch modes) and remembered beside the brush's.
     pub erase_brush: BrushPreset,
     /// ⌥ / Alt held over the photo with the brush this frame (it switches painting and erasing).
     #[serde(skip)]
     pub brush_alt: bool,
     pub brush_erase: bool,
-    /// Brush Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The painting brush's Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The eraser has its own (`erase_brush`).
     pub brush_auto_mask: bool,
     /// Masking's "Reset settings on new mask", saved with the UI settings (the engine holds it as
     /// `Session::mask_reset_new` while the app runs).
@@ -3322,6 +3353,7 @@ impl Default for UiState {
             remove_tool: "remove".into(),
             remove_detect_objects: false,
             remove_sel_tool: None,
+            remove_sel_refine: false,
             remove_sel_subtract: false,
             remove_sel_tolerance: 30.0,
             brush_size: BRUSH_SIZE_DEFAULT,
@@ -3329,7 +3361,7 @@ impl Default for UiState {
             brush_flow: 60.0,
             brush_density: 100.0,
             brush_slot: 0,
-            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, density: 100.0 }],
+            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, ..BrushPreset::default() }],
             erase_brush: BrushPreset { flow: 100.0, ..BrushPreset::default() },
             brush_alt: false,
             brush_erase: false,
@@ -3807,7 +3839,13 @@ impl UiState {
         if erase {
             self.erase_brush
         } else {
-            BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }
+            BrushPreset {
+                size: self.brush_size,
+                feather: self.brush_feather,
+                flow: self.brush_flow,
+                density: self.brush_density,
+                auto_mask: self.brush_auto_mask,
+            }
         }
     }
 
@@ -3818,6 +3856,7 @@ impl UiState {
             self.erase_brush = s;
         } else {
             (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (s.size, s.feather, s.flow, s.density);
+            self.brush_auto_mask = s.auto_mask;
         }
     }
 
@@ -3852,11 +3891,17 @@ impl UiState {
         }
         self.brush_slot = self.brush_slot.min(1);
         self.brush_presets = self.brush_presets.map(BrushPreset::sanitized);
-        let cur = BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }.sanitized();
+        let cur = self.brush_set(false).sanitized();
         (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (cur.size, cur.feather, cur.flow, cur.density);
         self.erase_brush = self.erase_brush.sanitized();
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
+        }
+        if !SYNC_PREVIEW_AFTER.contains(&self.settings.sync_preview_after_s) {
+            self.settings.sync_preview_after_s = AppSettings::default().sync_preview_after_s;
+        }
+        if !SYNC_PREVIEW_KEEP.contains(&self.settings.sync_preview_keep_mb) {
+            self.settings.sync_preview_keep_mb = AppSettings::default().sync_preview_keep_mb;
         }
     }
 }
@@ -3906,14 +3951,27 @@ mod loupe_info_tests {
     /// keeps the rest of its settings.
     #[test]
     fn view_options_lines_are_saved_with_the_settings() {
-        let mut settings = AppSettings::default();
-        settings.loupe_info.info2 = [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName];
-        settings.loupe_info.briefly = InfoOverlay::Exposure;
+        let settings = AppSettings {
+            ml_onnx_backend: "tensorrt".into(),
+            onnx_runtime_library: "/opt/onnxruntime/libonnxruntime.so".into(),
+            loupe_info: LoupeInfo {
+                info2: [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName],
+                briefly: InfoOverlay::Exposure,
+                ..LoupeInfo::default()
+            },
+            ..AppSettings::default()
+        };
         let saved = serde_json::to_value(&settings).unwrap();
         assert_eq!(saved["loupeInfo"]["info2"], serde_json::json!(["lens", "none", "fileName"]));
         assert_eq!(saved["loupeInfo"]["briefly"], "exposure");
+        assert_eq!(saved["mlOnnxBackend"], "tensorrt");
+        assert_eq!(saved["onnxRuntimeLibrary"], "/opt/onnxruntime/libonnxruntime.so");
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert_eq!(read.loupe_info, settings.loupe_info);
+        assert_eq!(read.ml_onnx_backend, "tensorrt");
+        assert_eq!(read.onnx_runtime_library, "/opt/onnxruntime/libonnxruntime.so");
+        let older: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(older.ml_onnx_backend.is_empty(), "older settings safely default to automatic provider selection");
 
         let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
         assert_eq!(old.loupe_info, LoupeInfo::default());

@@ -65,6 +65,39 @@ fn the_second_device_renders_alike_and_its_loss_leaves_the_editing_card() {
         });
     }
 
+    // a photo that takes its card after its plan (`card_after_plan`): nothing is held before the
+    // render, it runs on the card asked for with the same pixels, and the turn is given back after
+    // the render, or (renditions that share a card) when the photo ends
+    fn editing_card() -> &'static [bool] {
+        &[false]
+    }
+    fn second_card() -> &'static [bool] {
+        &[true]
+    }
+    let held = || (lcc_gpu::batch_usage().jobs, lcc_gpu::helper_usage().0);
+    for (cards, helper) in [(editing_card as lcc_gpu::CardsNow, false), (second_card, true)] {
+        for same_card in [false, true] {
+            lcc_gpu::as_batch(|| {
+                lcc_gpu::card_after_plan(cards, same_card, || {
+                    assert_eq!(held(), (0, 0), "no card is held before a render");
+                    let before = lcc_gpu::thread_render_counts();
+                    let r = lcc_gpu::try_render(&src, &raw, &s, &req, None).expect("renders on its card");
+                    let after = lcc_gpu::thread_render_counts();
+                    assert!(r.image.data == on_editing.image.data, "the same pixels");
+                    let (b, a) = if helper { (before.helper_batch, after.helper_batch) } else { (before.editing_batch, after.editing_batch) };
+                    assert_eq!(a, b + 1, "second card: {helper}");
+                    let kept = match (same_card, helper) {
+                        (false, _) => (0, 0),
+                        (true, false) => (1, 0),
+                        (true, true) => (0, 1),
+                    };
+                    assert_eq!(held(), kept, "after the render (second card: {helper}, same card: {same_card})");
+                });
+                assert_eq!(held(), (0, 0), "the turn was given back with the photo");
+            });
+        }
+    }
+
     // both devices take batch photos: two cards take work, a photo at a time goes to each, and
     // each photo's renders run on its turn's card
     assert_eq!(lcc_gpu::batch_cards(), 2);

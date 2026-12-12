@@ -136,6 +136,7 @@ pub mod render_dng_task;
 pub mod run_presets_ui;
 pub mod settings_screen;
 mod settings_search;
+mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
@@ -190,8 +191,6 @@ mod tests_appearance;
 mod tests_background_clicks;
 #[cfg(test)]
 mod tests_background_prep;
-#[cfg(test)]
-mod tests_loupe_area;
 #[cfg(test)]
 mod tests_backgrounds;
 #[cfg(test)]
@@ -385,6 +384,8 @@ mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
+mod tests_loupe_area;
+#[cfg(test)]
 mod tests_lrc_menus;
 #[cfg(test)]
 mod tests_marketplace;
@@ -493,6 +494,8 @@ mod tests_recheck;
 #[cfg(test)]
 mod tests_remote_render;
 #[cfg(test)]
+mod tests_remove_clicks;
+#[cfg(test)]
 mod tests_remove_no_mask_buttons;
 #[cfg(test)]
 mod tests_remove_special;
@@ -542,6 +545,8 @@ mod tests_surface;
 mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync;
+#[cfg(test)]
+mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
 #[cfg(test)]
@@ -1227,6 +1232,8 @@ pub struct LccApp {
     /// The zoomed view the loupe asked tiles for last (see [`region`]): the frame, the part its
     /// on-screen tiles cover and their look; for drawing while a pinch runs, and the inspector.
     pub region_view: Option<region::RegionView>,
+    /// The looks the zoomed loupe showed that differ only in their spots ([`sharp_hold`]).
+    pub(crate) sharp_hold: sharp_hold::SharpHold,
     /// The same for the Before side of a Before/After view.
     pub region_before_view: Option<region::RegionView>,
     /// The loupe's render sizes while a pinch or two-finger scroll runs.
@@ -1331,6 +1338,8 @@ pub struct LccApp {
     /// The graphics cards (for editing, second) last handed to the renderer.
     gpu_cards_applied: Option<(String, String)>,
     ml_device_applied: Option<String>,
+    ml_onnx_backend_applied: Option<String>,
+    onnx_runtime_library_applied: Option<String>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found
     /// ([`panels::notices::gpu_notice`]). The desktop app sets it; headless sessions and tests don't.
     pub gpu_notice: bool,
@@ -1618,6 +1627,7 @@ impl LccApp {
             video_view: Default::default(),
             video_focus: Default::default(),
             region_view: None,
+            sharp_hold: Default::default(),
             region_before_view: None,
             size_hold: Default::default(),
             drag_scale: Default::default(),
@@ -1672,6 +1682,8 @@ impl LccApp {
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
             ml_device_applied: None,
+            ml_onnx_backend_applied: None,
+            onnx_runtime_library_applied: None,
             gpu_notice: false,
             font_problems: None,
             startup_update_check: false,
@@ -1863,7 +1875,7 @@ impl LccApp {
         }
         if let Ok(v) = &r
             && id == "ml.status"
-            && (params.get("device").is_some() || params.get("preference").is_some())
+            && (params.get("device").is_some() || params.get("preference").is_some() || params.get("onnxBackend").is_some())
             && let Some(dev_choice) = v.get("deviceChoice").and_then(Value::as_str)
         {
             let choice = if dev_choice.eq_ignore_ascii_case("auto") { "" } else { dev_choice.trim() };
@@ -1871,6 +1883,15 @@ impl LccApp {
                 self.ui.settings.ml_device = choice.to_string();
             }
             self.ml_device_applied = Some(choice.to_string());
+        }
+        if let Ok(v) = &r
+            && id == "ml.status"
+            && params.get("onnxBackend").is_some()
+            && let Some(backend) = v.get("onnxBackendPreference").and_then(Value::as_str)
+        {
+            let backend = if backend == "tensorrt" { "tensorrt" } else { "auto" };
+            self.ui.settings.ml_onnx_backend = backend.to_string();
+            self.ml_onnx_backend_applied = Some(backend.to_string());
         }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
@@ -3152,6 +3173,13 @@ impl LccApp {
             }
             self.gpu_cards_applied = Some(cards);
         }
+        let runtime_library = self.ui.settings.onnx_runtime_library.clone();
+        if self.onnx_runtime_library_applied.as_ref() != Some(&runtime_library) {
+            if let Err(e) = self.session.execute("ml.onnxRuntime.configure", &serde_json::json!({"path": runtime_library})) {
+                log::warn!("Could not configure the selected ONNX Runtime library: {e}");
+            }
+            self.onnx_runtime_library_applied = Some(runtime_library);
+        }
         let ml_device = self.ui.settings.ml_device.clone();
         if self.ml_device_applied.is_none() && ml_device.is_empty() {
             if let Ok(st) = self.session.execute("ml.status", &serde_json::json!({})) {
@@ -3179,6 +3207,16 @@ impl LccApp {
                 .is_ok()
         {
             self.ml_device_applied = Some(ml_device);
+        }
+        let backend = if cfg!(any(target_os = "windows", target_os = "linux")) && self.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt") {
+            "tensorrt"
+        } else {
+            "auto"
+        };
+        if self.ml_onnx_backend_applied.as_deref() != Some(backend)
+            && self.session.execute("ml.status", &serde_json::json!({"onnxBackend": backend})).is_ok()
+        {
+            self.ml_onnx_backend_applied = Some(backend.to_string());
         }
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);

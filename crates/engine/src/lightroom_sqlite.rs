@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 const MAX_PAGE_ID: u32 = 16_777_216;
 const MAX_COLUMNS: usize = 16_384;
+/// How many unusable table names the schema read keeps, so a hostile schema can't make the list grow without bound.
+const MAX_UNREADABLE_TABLES: usize = 256;
 /// The rows a whole-table read (the schema, a test's) collects.
 const MAX_ROWS: usize = 1_000_000;
 const MAX_CELLS: usize = 4_000_000;
@@ -59,6 +61,8 @@ pub struct Database {
     page_count: u32,
     tables: Vec<LiveTable>,
     rowid_aliases: HashMap<u32, usize>,
+    /// Tables the schema names whose definition can't be used, at most [`MAX_UNREADABLE_TABLES`].
+    unreadable_tables: Vec<String>,
 }
 
 enum MainPages {
@@ -418,6 +422,7 @@ struct WalOverlay {
 struct SchemaInfo {
     tables: Vec<LiveTable>,
     aliases: HashMap<u32, usize>,
+    unreadable: Vec<String>,
 }
 
 impl Database {
@@ -542,10 +547,21 @@ impl Database {
             _ => return Err("unsupported SQLite text encoding".into()),
         };
 
-        let mut db = Self { main, wal, page_size, reserved, encoding, page_count, tables: Vec::new(), rowid_aliases: HashMap::new() };
+        let mut db = Self {
+            main,
+            wal,
+            page_size,
+            reserved,
+            encoding,
+            page_count,
+            tables: Vec::new(),
+            rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
+        };
         let schema = db.parse_schema(cancel)?;
         db.tables = schema.tables;
         db.rowid_aliases = schema.aliases;
+        db.unreadable_tables = schema.unreadable;
         Ok(db)
     }
 
@@ -564,6 +580,13 @@ impl Database {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the schema names a table `name` whose definition this reader can't use (`WITHOUT ROWID`, a definition
+    /// it can't parse, too many columns): such a table reads as absent, so a caller says why instead of importing
+    /// every photo without what it holds (issue #1590).
+    pub(crate) fn is_unreadable_table(&self, name: &str) -> bool {
+        self.unreadable_tables.iter().any(|t| t == name)
     }
 
     pub(crate) fn has_observed_source_failure(&self) -> bool {
@@ -946,6 +969,7 @@ impl Database {
         let mut tables = Vec::new();
         let mut roots = HashSet::new();
         let mut aliases = HashMap::new();
+        let mut unreadable = Vec::new();
         let mut rows = Vec::new();
         let mut state = WalkState {
             seen: HashSet::new(),
@@ -976,16 +1000,33 @@ impl Database {
             if !kind.eq_ignore_ascii_case("table") {
                 continue;
             }
+            let mut note_unreadable = |name: String| -> Result<(), String> {
+                if unreadable.len() < MAX_UNREADABLE_TABLES {
+                    unreadable.try_reserve(1).map_err(|_| "unable to reserve bounded SQLite schema tables")?;
+                    unreadable.push(name);
+                }
+                Ok(())
+            };
             let rootpage = match record.values.get(3) {
                 Some(Value::Integer(n)) if *n > 0 => u32::try_from(*n).map_err(|_| "sqlite_schema root page is invalid")?,
-                _ => continue,
+                _ => {
+                    note_unreadable(name)?;
+                    continue;
+                }
             };
             let sql = match record.values.get(4) {
                 Some(Value::Text(s)) => s,
-                _ => continue,
+                _ => {
+                    note_unreadable(name)?;
+                    continue;
+                }
             };
-            let Ok((column_names, alias)) = parse_create_table(sql) else { continue };
+            let Ok((column_names, alias)) = parse_create_table(sql) else {
+                note_unreadable(name)?;
+                continue;
+            };
             if column_names.len() > MAX_COLUMNS {
+                note_unreadable(name)?;
                 continue;
             }
             if !roots.insert(rootpage) {
@@ -999,7 +1040,7 @@ impl Database {
             tables.push(LiveTable { name, rootpage, column_names: Some(column_names) });
         }
         check_cancelled(cancel)?;
-        Ok(SchemaInfo { tables, aliases })
+        Ok(SchemaInfo { tables, aliases, unreadable })
     }
 }
 
@@ -2124,6 +2165,7 @@ mod tests {
             page_count: 5,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         CANCEL_AFTER_OVERFLOW_TEST.store(false, Ordering::Relaxed);
         OVERFLOW_PAGE_READS_TEST.store(0, Ordering::Relaxed);
@@ -2161,6 +2203,7 @@ mod tests {
             page_count: 4,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         assert_eq!(db.read_table(2, 1).unwrap().len(), 2);
     }
@@ -2191,6 +2234,7 @@ mod tests {
             page_count: 7,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let rows = db.read_table(1, 1).expect("valid five-page tree must use the production page budget in unit tests");
         assert_eq!(rows.len(), 3);
@@ -2222,6 +2266,7 @@ mod tests {
             page_count: 7,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         let error = db.read_table_with_page_budget(1, 1, &never_cancel, 3).expect_err("a five-page traversal must exceed its injected test budget");
@@ -2507,6 +2552,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: aliases,
+            unreadable_tables: Vec::new(),
         };
         let rows = db.read_table(1, 1).unwrap();
         assert_eq!(rows.first().and_then(|row| row.values.first()), Some(&Value::Integer(-1)));
@@ -2527,6 +2573,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         assert!(db.read_table(1, 1).is_err());
     }
@@ -2549,6 +2596,7 @@ mod tests {
             page_count: 2,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let mut cell_page = vec![b'x'; 512];
         // For a 512-byte table leaf & 600-byte payload, SQLite stores 92
@@ -2597,6 +2645,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         assert!(db.payload(&page, 0, 600, &never_cancel).is_err());
@@ -2641,6 +2690,7 @@ mod tests {
             page_count: u32::try_from(2 + leaves).unwrap(),
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = AtomicBool::new(false);
         let (mut count, mut sum) = (0u64, 0i64);
@@ -2691,6 +2741,7 @@ mod tests {
             page_count: 2,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = AtomicBool::new(false);
         let mut rows = 0;
@@ -2742,6 +2793,7 @@ mod tests {
             page_count: 2,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = AtomicBool::new(false);
         let mut got = Vec::new();

@@ -1067,6 +1067,11 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
+   "class": "failure",
+   "note": "Delete from Disk: some files could not go to the trash"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
    "class": "failure"
   },
@@ -1288,6 +1293,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/faces.rs::gpu_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/faces.rs::gpu_section::toast_error::<e>#3",
    "class": "failure"
   },
   {
@@ -1751,6 +1760,50 @@
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::aesthetic_section::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<error>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::TensorRT provider and NVIDIA adapter detected.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::TensorRT provider detected, but no NVIDIA adapter was found.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::No TensorRT provider or NVIDIA adapter was detected.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#6",
    "class": "failure"
   },
   {

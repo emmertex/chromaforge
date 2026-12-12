@@ -367,7 +367,7 @@ fn a_photo_that_is_not_a_dng_is_skipped_and_left_alone() {
 
 /// Update DNG Metadata merges by the sidecar save's rules (FX-13): after the capture time is set to a year alone and
 /// the position cleared, the file's XMP no longer states the older full time or the cleared position, which would
-/// otherwise win on the next read. (The DNG's own Exif date and GPS IFD are a separate question, FX-62.)
+/// otherwise win on the next read. (The DNG's own Exif date and GPS directory: [`a_cleared_position_and_a_corrected_date_reach_the_dngs_exif`].)
 #[test]
 fn a_year_only_date_and_a_cleared_position_reach_the_dngs_xmp() {
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -386,4 +386,58 @@ fn a_year_only_date_and_a_cleared_position_reach_the_dngs_xmp() {
     assert_eq!(read.properties.get("photoshop:DateCreated"), Some(&vec!["1974".to_string()]), "{after}");
     assert_eq!(read.properties.get("exif:DateTimeOriginal"), None, "the older full time is gone: {after}");
     assert_eq!(read.metadata.gps, None, "the cleared position is gone: {after}");
+}
+
+/// A DNG whose camera Exif states `when` (`YYYY-MM-DDTHH:MM:SS`) and a position, as a camera with GPS writes it.
+fn located_dng(when: &str) -> Vec<u8> {
+    let mut raw = lcc_raw::decode(&synthetic_dng_with(None, lcc_meta::Metadata::default())).unwrap();
+    raw.metadata.capture_time = lcc_meta::DateTime::parse_iso(when);
+    let plain = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { exif: true, ..Default::default() }).unwrap();
+    assert!(lcc_meta::extract(&plain).capture_time.is_some(), "fixture: the camera's date is in its Exif");
+    let jpeg_options = crate::export::ExportOptions::from_json(&json!({"format": "jpeg", "quality": 80}));
+    let jpeg = crate::export::encode_image(&lcc_raster::Rgba8::new(8, 6), &jpeg_options).unwrap();
+    let gps = lcc_raw::dngupdate::GpsEdit::Set { latitude: 48.8584, longitude: 2.2945 };
+    let edits = lcc_raw::dngupdate::ExifEdits { gps, ..Default::default() };
+    let (made, written) = lcc_raw::dngupdate::update_with_exif(
+        &plain,
+        &jpeg,
+        br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#,
+        &edits,
+    )
+    .unwrap();
+    assert!(written.gps, "fixture");
+    made.bytes
+}
+
+/// Issue #1638 entry 9: Update DNG brings the camera's own Exif in line with the photo, since a reader takes Exif
+/// first: a cleared position leaves no GPS directory, a corrected full capture time replaces DateTimeOriginal, and
+/// a moved position replaces the old one. A year alone, which Exif can't say, leaves the camera's date as it was.
+#[test]
+fn a_cleared_position_and_a_corrected_date_reach_the_dngs_exif() {
+    let (mut s, _dir, file) = with_dng("dng-update-exif", &located_dng("2026-01-14T05:58:48"));
+    let id = s.catalog.photos().next().unwrap().id;
+    let gps = s.catalog.photo(id).unwrap().meta.gps.expect("the position was read from the Exif");
+    assert!((gps.0 - 48.8584).abs() < 1e-5, "{gps:?}");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"time": "2025-03-04T05:06:07"})).unwrap();
+    s.execute("photo.setMeta", &json!({"gps": null})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!((r["updated"][0]["exifDate"].as_bool(), r["updated"][0]["exifGps"].as_bool()), (Some(true), Some(true)), "{r}");
+    let read = lcc_meta::extract(&std::fs::read(&file).unwrap());
+    assert_eq!(read.gps, None, "the cleared position doesn't come back from the Exif");
+    assert_eq!(read.capture_time.map(|t| t.to_exif()).as_deref(), Some("2025:03:04 05:06:07"));
+
+    s.execute("photo.setMeta", &json!({"gps": [-33.8568, 151.2153]})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"time": "1974"})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!((r["updated"][0]["exifDate"].as_bool(), r["updated"][0]["exifGps"].as_bool()), (Some(false), Some(true)), "{r}");
+    let read = lcc_meta::extract(&std::fs::read(&file).unwrap());
+    let g = read.gps.expect("the new position");
+    assert!((g.latitude + 33.8568).abs() < 1e-5 && (g.longitude - 151.2153).abs() < 1e-5, "{g:?}");
+    assert_eq!(read.capture_time.map(|t| t.to_exif()).as_deref(), Some("2025:03:04 05:06:07"), "a year alone isn't written to Exif");
+
+    // in step: nothing to change
+    s.execute("photo.setCaptureTime", &json!({"time": "2025-03-04T05:06:07"})).unwrap();
+    let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+    assert_eq!((r["updated"][0]["exifDate"].as_bool(), r["updated"][0]["exifGps"].as_bool()), (Some(false), Some(false)), "{r}");
 }

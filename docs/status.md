@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-12-04 · **Change:** `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
+> **Last updated:** 2026-12-11 · **Change:** optional TensorRT runtime: Settings ▸ Performance selects/probes an externally installed TensorRT-enabled ONNX Runtime without bundling it; face-recognition ONNX models can opt into cached TensorRT with a checked Rust/wgpu fallback, TFLite detection/FaceMesh unchanged (#2031); `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
 
 Detailed phased plan: gitignored `plan/completion-plan-2026-11-21.md`.
 
@@ -28,6 +28,7 @@ Same-machine before/after pairs only (`AGENTS.md`). Budgets: draft slider ≤ 16
 
 | Date | Benchmark | Machine | Before | After |
 |---|---|---|---|---|
+| 2026-12-12 | Test suite, `cargo nextest run --workspace --profile ci`, 8 threads, 14,035 tests | CachyOS Linux x64 (Strix Halo 32T) | 6,297 test-s cold scene cache / 4,701 warm; `tests_camera_colour` pending-row 120.7 s, `tests_osd` command sweep 108 s | pending-row **1.0 s**, command sweep **82 s**; `lcc-ui-egui` 52% of the suite, `pixelshift_registered` (`lcc-merge`) 10% |
 | 2026-12-04 | `DeepImage::to_rgba8` 24 MP (`to_rgba8_cost`, release, median of 5) | macOS arm64 (M4 Max), shared | 1-thread: f32 sRGB 263 ms, gamma 227 ms, Rec.709 261 ms, u16 10 ms | parallel rows: **26 / 20 / 22 / 1 ms** (identical bytes) |
 | 2026-11-25 | Export screen preview (`snapshot --demo`, headless CPU, 24 MP, `CHROMAFORGE_PROFILE=1`) | CachyOS Linux x64 | no preview | `dialog.export` 25 ms; settle 325 ms (150 ms debounce); `lc-export-preview` render 46 ms @ 2048 px (cached source; noisy 2nd run 209 ms); HDR on SDR settle 44 ms |
 | 2026-11-25 | 4.1 session open off UI thread (`startup_bench`, 100k, release, 3 interleaved, `CHROMAFORGE_PROFILE=1`) | Windows 11, ~10 parallel builds | slowest frame 4.30 / 3.92 / 3.31 s (catalog 2.9–3.7 s + view 0.2–3.5 s) | slowest frame **0.65 / 0.36 / 0.89 s**; open frame 0.34 s (catalog 0 ms on UI). Library ready 5.9–11.6 s (noise) |
