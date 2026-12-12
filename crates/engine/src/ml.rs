@@ -229,7 +229,7 @@ fn group_keyword_vectors(paths: &[String], vectors: &[Vec<f32>], threshold: f32)
         .filter(|group| group.len() >= 2)
         .map(|group| {
             let mut members: Vec<String> = group.into_iter().filter_map(|index| paths.get(index).cloned()).collect();
-            members.sort_by_key(|path| path.to_lowercase());
+            members.sort_by_cached_key(|path| lcc_catalog::names::name_key(path));
             members
         })
         .collect()

@@ -281,7 +281,7 @@ impl Prototypes {
                 trained_at: p.trained_at.clone(),
             })
             .collect();
-        people.sort_by_key(|a| a.name.to_lowercase());
+        people.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
         let file = StoredFile { version: VERSION, tag: self.tag.clone(), dim: self.dim, people };
         let bytes = serde_json::to_vec(&file).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         lcc_catalog::safe_file::write_atomic_nosync(path, &bytes)

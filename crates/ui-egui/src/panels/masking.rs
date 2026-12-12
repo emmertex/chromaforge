@@ -1691,10 +1691,10 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, 
                 .collect()
         })
         .unwrap_or_default();
-    names.sort_by_key(|n| n.to_lowercase());
+    names.sort_by_cached_key(|n| lcc_catalog::names::name_key(n));
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let mut roles: Vec<String> = app.session.people_store().roles.iter().map(|b| b.role.clone()).collect();
-    roles.sort_by_key(|r| r.to_lowercase());
+    roles.sort_by_cached_key(|r| lcc_catalog::names::name_key(r));
     roles.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let current = match who {
         Some(lcc_develop::recipe::Who::Name(n)) => n.clone(),
