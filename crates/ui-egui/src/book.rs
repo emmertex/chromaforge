@@ -415,7 +415,7 @@ pub fn saved_books() -> Vec<String> {
             rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).map(str::to_string)).collect()
         })
         .unwrap_or_default();
-    v.sort_by_key(|s| s.to_lowercase());
+    v.sort_by_cached_key(|s| lcc_catalog::names::name_key(s));
     v
 }
 

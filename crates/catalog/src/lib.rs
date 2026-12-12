@@ -26,6 +26,7 @@ mod log_writer;
 #[doc(hidden)]
 pub use log_writer::{LogWriteFault, LogWriteHold, fail_log_writes_under, hold_log_writes_under};
 pub mod model;
+pub mod names;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
 // db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

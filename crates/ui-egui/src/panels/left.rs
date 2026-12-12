@@ -1175,7 +1175,7 @@ fn list_subfolders(path: &str) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort_by_key(|(n, _)| n.to_lowercase());
+    v.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
     v
 }
 
@@ -1905,7 +1905,7 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         // move into another folder (not into itself or one of its own subfolders)
         let mut folders: Vec<(u64, String)> =
             app.session.catalog.albums().filter(|f| f.folder && !is_within(app, f.id, a.id)).map(|f| (f.id.0, f.name.clone())).collect();
-        folders.sort_by_key(|(_, n)| n.to_lowercase());
+        folders.sort_by_cached_key(|(_, n)| lcc_catalog::names::name_key(n));
         super::collections::export_item(app, ui, a.id.0, &a.name);
         // how this collection syncs with other devices: Settings ▸ Sync
         #[cfg(not(target_arch = "wasm32"))]
@@ -2084,7 +2084,7 @@ fn shape_folders(mut nodes: Vec<FolderNode>, lift: bool, shown: &std::collection
     };
     nodes = nodes.into_iter().map(shape).collect();
     disambiguate(&mut nodes);
-    nodes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    nodes.sort_by(|a, b| lcc_catalog::names::name_order(&a.name, &b.name));
     nodes
 }
 

@@ -77,7 +77,7 @@ fn tree(albums: &[&Album], parent: Option<AlbumId>, depth: usize, out: &mut Vec<
         return;
     }
     let mut here: Vec<&&Album> = albums.iter().filter(|a| a.parent == parent).collect();
-    here.sort_by_key(|a| (!a.folder, a.name.to_lowercase()));
+    here.sort_by_cached_key(|a| (!a.folder, lcc_catalog::names::name_key(&a.name)));
     for a in here {
         let at = out.len();
         out.push(Item { kind: (!a.folder).then_some(a.id), fixed: None, label: a.name.clone(), depth, heading: a.folder });

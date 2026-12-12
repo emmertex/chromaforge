@@ -44,7 +44,7 @@ pub fn clean_folder(name: &str) -> Result<String, String> {
 
 /// Sorts `folders` by name, ignoring case.
 pub fn sort_folders(folders: &mut [String]) {
-    folders.sort_by_cached_key(|f| f.to_lowercase());
+    folders.sort_by_cached_key(|f| lcc_catalog::names::name_key(f));
 }
 
 /// Makes folders and templates read from a preferences file consistent: folders with a bad,
