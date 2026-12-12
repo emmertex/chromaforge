@@ -165,6 +165,9 @@ pub fn around(app: &mut LccApp, ui: &mut Ui, tab: &str, draw: impl FnOnce(&mut L
 }
 
 fn remember(ctx: &Context, tab: &str, texts: &[(Rect, Pos2, Arc<Galley>)], ids: Vec<String>) {
+    // (the page drawn on screen skips what is scrolled or clipped out of view, so it says less than the
+    // off-screen read of the whole page: it only adds to what the index holds, never shrinks it)
+    let on_screen = !off_screen(ctx);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (_, _, galley) in texts {
         galley.text().chars().filter(|c| !c.is_ascii_digit()).for_each(|c| c.hash(&mut hasher));
@@ -178,9 +181,15 @@ fn remember(ctx: &Context, tab: &str, texts: &[(Rect, Pos2, Arc<Galley>)], ids: 
         return;
     }
     let mut said: Vec<String> = texts.iter().map(|(_, _, g)| fold(g.text())).collect();
+    let mut ids: Vec<String> = ids.iter().map(|i| fold(i)).collect();
+    if on_screen && let Some(old) = ctx.data(|d| d.get_temp::<Index>(index_id()).and_then(|i| i.0.get(&key).cloned())) {
+        said.extend(old.said.lines().map(str::to_string));
+        ids.extend(old.ids.lines().map(str::to_string));
+    }
     said.sort();
     said.dedup();
-    let ids: Vec<String> = ids.iter().map(|i| fold(i)).collect();
+    ids.sort();
+    ids.dedup();
     let page = Page { said: said.join("\n").into(), ids: ids.join("\n").into(), signature };
     ctx.data_mut(|d| {
         let index = d.get_temp_mut_or_default::<Index>(index_id());

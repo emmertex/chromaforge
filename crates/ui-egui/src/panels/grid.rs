@@ -2491,6 +2491,17 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
     }
+    // in a published collection, as in Lightroom: the menu's published photos go out again with the next publish
+    // (publishing is native-only)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
+    {
+        let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
+        if item(ui, "markToRepublish", crate::i18n::tr("Mark to Republish"), published).clicked() {
+            let _ = app.run("publish.markToRepublish", t.ids(json!({"collection": aid.0})));
+        }
+    }
     submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
         // (the new copy becomes the selection, as in the Photo menu)
         if item(ui, "virtualCopy", crate::i18n::tr("Create Virtual Copy"), true).clicked() {

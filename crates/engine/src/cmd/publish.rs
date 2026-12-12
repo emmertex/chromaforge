@@ -32,7 +32,19 @@ fn load(s: &Session, c: &str) -> Result<(PathBuf, PublishConfig)> {
 fn save(s: &mut Session, dir: &std::path::Path, cfg: &PublishConfig, c: &str) -> Result<()> {
     cfg.save(dir).map_err(|e| bad(c, e.to_string()))?;
     s.catalog.set_publish_services(service_names(cfg));
+    s.publish_albums = published_albums(cfg);
     Ok(())
+}
+
+/// Each published collection's album and its service id.
+fn published_albums(cfg: &PublishConfig) -> std::collections::HashMap<AlbumId, String> {
+    cfg.services.iter().flat_map(|x| x.collections.iter().map(move |c| (c.album, x.id.clone()))).collect()
+}
+
+/// Whether `album` is a published collection: kept in memory from `publish.json` (read when the library opens,
+/// updated on every change through the publish commands), so the menus can ask every frame without the disk.
+pub fn is_published_collection(s: &Session, album: AlbumId) -> bool {
+    s.publish_albums.contains_key(&album)
 }
 
 fn service_names(cfg: &PublishConfig) -> std::collections::BTreeMap<String, String> {
@@ -42,9 +54,9 @@ fn service_names(cfg: &PublishConfig) -> std::collections::BTreeMap<String, Stri
 /// Tell the catalog the names of the library's publish services, from its `publish.json` (none when the library
 /// isn't on disk or the file can't be read: Published Via then matches nothing).
 pub(crate) fn refresh_service_names(s: &mut Session) {
-    let names =
-        s.library.as_ref().filter(|l| l.on_disk).and_then(|l| PublishConfig::load(&l.dir).ok()).map(|c| service_names(&c)).unwrap_or_default();
-    s.catalog.set_publish_services(names);
+    let cfg = s.library.as_ref().filter(|l| l.on_disk).and_then(|l| PublishConfig::load(&l.dir).ok());
+    s.catalog.set_publish_services(cfg.as_ref().map(service_names).unwrap_or_default());
+    s.publish_albums = cfg.as_ref().map(published_albums).unwrap_or_default();
 }
 
 /// `service`: a service id, or its name.
@@ -83,6 +95,9 @@ struct Counts {
     /// Per service id and collection: the status, and the minute it holds for (`Some` for a smart collection
     /// whose rules use today's date).
     statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, std::sync::Arc<lcc_publish::Status>)>,
+    /// Per service id and collection: the published photos as a set, for the status it was made from.
+    published:
+        std::collections::HashMap<(String, AlbumId), (std::sync::Arc<lcc_publish::Status>, std::sync::Arc<std::collections::HashSet<PhotoId>>)>,
     /// Kept across libraries: [`CountWork`].
     collections_counted: u64,
     fingerprints_worked: u64,
@@ -123,6 +138,7 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
             None => c.fingerprints.clear(),
         }
         c.statuses.clear();
+        c.published.clear();
         c.revision = cat.revision;
     }
     // the clock smart rules count back from (`rules::now`), to the minute, as the grid's relative-date views
@@ -146,6 +162,24 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
     c.collections_counted += 1;
     c.statuses.insert(key, (minute, st.clone()));
     st
+}
+
+/// Whether any of `ids` is published in the published collection `album` (the context menu asks every frame while
+/// it is open): a set of the published photos kept with the collection's count.
+pub fn any_published(s: &Session, album: AlbumId, ids: &[PhotoId]) -> bool {
+    let Some(svc) = s.publish_albums.get(&album).cloned() else { return false };
+    let st = counted(s, &svc, album);
+    let mut g = s.publish_counts.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (svc, album);
+    let set = match g.published.get(&key) {
+        Some((of, set)) if std::sync::Arc::ptr_eq(of, &st) => set.clone(),
+        _ => {
+            let set = std::sync::Arc::new(st.published.iter().copied().collect::<std::collections::HashSet<_>>());
+            g.published.insert(key, (st, set.clone()));
+            set
+        }
+    };
+    ids.iter().any(|i| set.contains(i))
 }
 
 fn service_json(s: &Session, svc: &ServiceConfig) -> Value {
@@ -447,10 +481,8 @@ fn delete_collection(s: &mut Session, p: &Value) -> Result<Value> {
 /// Publish, Modified Photos to Re-Publish, Published Photos, Deleted Photos to Remove): the section
 /// of each photo (0, 1, 2, 3), or `None` when `album` isn't a published collection (or the library isn't on disk).
 pub fn sections(s: &Session, album: AlbumId) -> Option<std::collections::HashMap<PhotoId, u8>> {
-    let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())?;
-    let cfg = PublishConfig::load(&dir).ok()?;
-    let svc = cfg.service_of(album)?;
-    let st = counted(s, &svc.id, album);
+    let svc = s.publish_albums.get(&album)?;
+    let st = counted(s, svc, album);
     let mut m = std::collections::HashMap::new();
     for (rank, list) in [(0u8, &st.new), (1, &st.modified), (2, &st.published), (3, &st.to_remove)] {
         m.extend(list.iter().map(|id| (*id, rank)));
@@ -475,7 +507,8 @@ fn mark_up_to_date(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, p, C)?;
     let st = counted(s, &svc.id, coll.album);
-    let want: Option<Vec<PhotoId>> = p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect());
+    let want: Option<std::collections::HashSet<PhotoId>> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect());
     let acct = lcc_publish::account_id(&svc.id, coll.album);
     let mut ops = Vec::new();
     for id in st.modified.iter().filter(|i| want.as_ref().is_none_or(|w| w.contains(i))) {
@@ -485,6 +518,45 @@ fn mark_up_to_date(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut r = link.clone();
         r.remote_checksum = Some(lcc_publish::fingerprint(photo));
+        ops.push(Catalog::link_remote_op(r));
+    }
+    let n = ops.len();
+    if n > 0 {
+        s.apply_system(Op::Batch { ops })?;
+    }
+    let mut out = status_json(s, &cfg, coll.album)?;
+    out["marked"] = json!(n);
+    Ok(out)
+}
+
+/// Lightroom's Mark to Republish: the chosen photos that are published in the collection count as modified, so the
+/// next publish sends them again (e.g. after the published file was deleted on the service). The collection defaults
+/// to the published collection on screen, the photos to the selection; photos that are new or already modified are
+/// left as they are.
+fn mark_to_republish(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "publish.markToRepublish";
+    let (_, cfg) = load(s, C)?;
+    let mut p = p.clone();
+    if p.get("collection").is_none()
+        && let crate::LibrarySource::Album(a) = s.source
+        && let Some(o) = p.as_object_mut()
+    {
+        o.insert("collection".into(), json!(a.0));
+    }
+    let (svc, coll) = collection(&cfg, &p, C)?;
+    let want: std::collections::HashSet<PhotoId> = s.targets(&p)?.into_iter().collect();
+    if want.is_empty() {
+        return Err(bad(C, "no photos: pass `ids` or select some"));
+    }
+    let st = counted(s, &svc.id, coll.album);
+    let acct = lcc_publish::account_id(&svc.id, coll.album);
+    let mut ops = Vec::new();
+    for id in st.published.iter().filter(|i| want.contains(i)) {
+        let Some(link) = s.catalog.remote_links().get(&(*id, lcc_publish::SERVICE.to_string(), acct.clone())) else {
+            continue;
+        };
+        let mut r = link.clone();
+        r.remote_checksum = None;
         ops.push(Catalog::link_remote_op(r));
     }
     let n = ops.len();
@@ -1206,6 +1278,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{collection: albumId, ids?: photo ids (default: all modified)}: modified photos count as published again → publish.status + {marked}",
             always,
             mark_up_to_date
+        ),
+        cmd!(
+            "publish.markToRepublish",
+            "Mark to Republish",
+            [],
+            None,
+            "{collection?: albumId (default: the published collection on screen), ids?: photo ids (default: the selection)}: published photos count as modified, so the next publish sends them again; no photos (no `ids` and nothing selected) is an error → publish.status + {marked}",
+            always,
+            mark_to_republish
         ),
         cmd!(query "publish.comments", "Published Photo Comments", [], None,
             "{collection: albumId, id?: photo (default active)} → {comments: [{author, text, date}], supported, published}",
