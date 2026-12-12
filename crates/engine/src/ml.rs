@@ -75,6 +75,9 @@ const MIN_RAW_PREVIEW_EDGE: usize = 224;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 
+/// What a count of the photos left to index was made for ([`State`]'s `unindexed_count`).
+type UnindexedKey = (u64, Option<(String, usize)>, u64, (u64, u64));
+
 /// How long the cached model check is reused by per-frame `ml.pump`.
 const MODEL_RECHECK: Duration = Duration::from_secs(1);
 
@@ -471,6 +474,10 @@ pub(crate) struct State {
     pub(crate) last_query: Option<CachedQuery>,
     /// The result channel for an off-thread keyword-category suggestion run.
     keyword_suggestions: Option<Receiver<Result<Vec<Vec<String>>, String>>>,
+    /// The last count of photos left to index and what it was counted for (the catalog's revision, the store's model
+    /// and length, and the indexing epoch): the per-second `ml.pump` counts again only when one of them moved, not
+    /// through every photo of a large library each time (issue #2245).
+    unindexed_count: Mutex<Option<(UnindexedKey, usize)>>,
 }
 
 impl Default for State {
@@ -512,6 +519,7 @@ impl Default for State {
             query_seq: 0,
             last_query: None,
             keyword_suggestions: None,
+            unindexed_count: Mutex::new(None),
         }
     }
 }
@@ -1221,15 +1229,25 @@ impl Session {
     }
 
     fn unindexed_photo_count(&self) -> usize {
-        let Some(store) = &self.ml.store else {
-            return self.catalog.photos().filter(|p| p.in_library()).count();
+        let key = (self.catalog.revision, self.ml.store.as_ref().map(|st| (st.tag().to_string(), st.len())), self.ml.epoch, self.skips.stamp());
+        let mut cached = self.ml.unindexed_count.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((k, n)) = cached.as_ref()
+            && *k == key
+        {
+            return *n;
+        }
+        let n = match &self.ml.store {
+            None => self.catalog.photos().filter(|p| p.in_library()).count(),
+            // (a photo left out for good, its picture unreadable or its original away, is not one left to do: issue #2236)
+            Some(store) => self
+                .catalog
+                .photos()
+                .filter(|p| p.in_library())
+                .filter(|p| !store.has(p.id.0, photo_fingerprint(p)) && !self.skips.skips(crate::skip_record::Work::Index, p))
+                .count(),
         };
-        // (a photo left out for good, its picture unreadable or its original away, is not one left to do: issue #2236)
-        self.catalog
-            .photos()
-            .filter(|p| p.in_library())
-            .filter(|p| !store.has(p.id.0, photo_fingerprint(p)) && !self.skips.skips(crate::skip_record::Work::Index, p))
-            .count()
+        *cached = Some((key, n));
+        n
     }
 
     /// `ml.enable {enabled: bool}`.
@@ -2076,8 +2094,11 @@ impl Session {
             && let Ok(enc) = self.ensure_ml_encoder(false)
         {
             ready = true;
+            // (a library with every photo indexed is not looked through again each second: issue #2245)
             if pace != Pace::Pause {
-                let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                if self.unindexed_photo_count() > 0 {
+                    let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                }
                 // the AI aesthetic score keeps up with the index (#488)
                 aesthetic_scored = self.aesthetic_pump(&enc);
             }

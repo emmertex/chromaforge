@@ -36,6 +36,12 @@ pub fn migration_progress() -> Option<lcc_catalog::progress::MigrationProgress> 
     lcc_catalog::progress::migration()
 }
 
+/// How far the catalog being opened has come while its store is read (bytes, then photo records),
+/// if one is being read: what frontends show while a library opens on a worker thread.
+pub fn open_progress() -> Option<lcc_catalog::progress::OpenProgress> {
+    lcc_catalog::progress::opening()
+}
+
 /// Whether opening the library in `dir` first upgrades its catalog (a one-time step that takes
 /// tens of seconds for a library of hundreds of thousands of photos).
 #[cfg(not(target_arch = "wasm32"))]

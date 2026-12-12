@@ -247,6 +247,8 @@ pub(crate) struct SkipRecord {
     writer: Option<std::thread::JoinHandle<bool>>,
     /// Bumped when what was read is taken in (jobs that list once look again).
     generation: u64,
+    /// Bumped whenever an entry is added, removed or cleared (cached counts made from the record look again).
+    changes: u64,
 }
 
 impl std::fmt::Debug for SkipRecord {
@@ -361,6 +363,11 @@ impl SkipRecord {
         self.generation
     }
 
+    /// Changes with anything [`Self::skips`] answers: the generation and every entry added or removed.
+    pub(crate) fn stamp(&self) -> (u64, u64) {
+        (self.generation, self.changes)
+    }
+
     /// Whether `work` leaves `photo` out of its automatic runs: it failed for it, and the photo is as it was then.
     pub(crate) fn skips(&self, work: Work, photo: &Photo) -> bool {
         self.entries.get(&(work, photo.id.0)).is_some_and(|e| e.content == content_of(photo))
@@ -388,6 +395,7 @@ impl SkipRecord {
         self.forgotten.remove(&key);
         self.entries.insert(key, entry);
         self.dirty = true;
+        self.changes = self.changes.wrapping_add(1);
     }
 
     /// `work` succeeded for photo `id` (or is asked to try it again).
@@ -400,6 +408,7 @@ impl SkipRecord {
         }
         if self.entries.remove(&key).is_some() {
             self.dirty = true;
+            self.changes = self.changes.wrapping_add(1);
         }
     }
 
@@ -411,7 +420,10 @@ impl SkipRecord {
         }
         let before = self.entries.len();
         self.entries.retain(|(w, _), _| *w != work);
-        self.dirty |= self.entries.len() != before;
+        if self.entries.len() != before {
+            self.dirty = true;
+            self.changes = self.changes.wrapping_add(1);
+        }
     }
 
     /// How many photos `work` leaves out (tests, status).
