@@ -95,38 +95,7 @@ pub(crate) fn total_ram() -> Option<usize> {
 }
 
 fn read_total_ram() -> Option<usize> {
-    // (Android is not `target_os = "linux"`: its memory was "unknown" and the automatic budget the
-    // 1.5 GiB of an unknown computer, 1,536 MB on a 7 GB phone)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        lcc_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        let out = std::process::Command::new("/sbin/sysctl").args(["-n", "hw.physmem"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(windows)]
-    {
-        // (no native call: CIM through PowerShell, once per process)
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes up from the desktop app
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
-    {
-        None
-    }
+    lcc_sysmem::total_memory().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
