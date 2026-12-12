@@ -679,3 +679,166 @@ fn retired_slideshow_settings_in_the_store_reach_other_libraries_and_survive_a_r
     assert_eq!(read_json(&store.join("shared.json"))["slideLayout"], layout);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn dir_of(s: &Session) -> String {
+    s.library.as_ref().unwrap().dir.display().to_string()
+}
+
+fn keys_and_sections(sources: &[crate::slideshow_legacy::LegacySource]) -> Vec<(String, Vec<&'static str>)> {
+    sources
+        .iter()
+        .map(|src| {
+            let l = &src.sections;
+            let held = [("playback", &l.playback), ("layout", &l.layout), ("overlays", &l.overlays), ("titles", &l.titles)];
+            (src.key.clone(), held.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect())
+        })
+        .collect()
+}
+
+/// A library's retired slideshow section that differs from the one the shared store kept from an earlier library is not
+/// lost and not offered twice: the store's sections are one source for every library on it (offered once), and the
+/// library's own differing sections a second one keyed by its folder (#2065, delta finding 125).
+#[test]
+fn a_librarys_differing_retired_slideshow_sections_are_offered_apart_from_the_stores() {
+    use crate::slideshow_legacy::STORE_SOURCE_KEY;
+    let root = temp("slideshow-sources");
+    let (store, a, b, c, d) = (root.join("store"), root.join("a"), root.join("b"), root.join("c"), root.join("d"));
+    let layout_a = json!({"marginTop": 0.2});
+    let layout_b = json!({"marginTop": 0.9});
+    write_prefs(&a, json!({"slideLayout": layout_a, "slideTitles": {"intro": "Hi"}}));
+    write_prefs(&b, json!({"slideLayout": layout_b, "slideOverlays": {"rating": true}, "slideTitles": {"intro": "Hi"}}));
+    write_prefs(&c, json!({"slideLayout": layout_a}));
+    write_prefs(&d, json!({"slideshow": {"slideDuration": 7}, "storeWithLibrary": true}));
+    let b_before = std::fs::read(b.join("prefs.json")).unwrap();
+    // the first library on the store put its sections there: one source, the store's
+    let s = with_store(&store, &a);
+    assert_eq!(keys_and_sections(&s.legacy_slideshow_sources()), [(STORE_SOURCE_KEY.to_string(), vec!["layout", "titles"])]);
+    drop(s);
+    // b: the store's (its layout was left out, its overlays taken) and b's own layout apart; its titles are the same
+    let mut s = with_store(&store, &b);
+    let sources = s.legacy_slideshow_sources();
+    assert_eq!(keys_and_sections(&sources), [(STORE_SOURCE_KEY.to_string(), vec!["layout", "overlays", "titles"]), (dir_of(&s), vec!["layout"])]);
+    assert_eq!(sources[0].sections.layout, Some(layout_a.clone()), "the store's layout is the first library's");
+    assert_eq!(sources[1].sections.layout, Some(layout_b.clone()), "b's own is not lost");
+    assert!(sources.iter().all(|src| src.sections.templates_dir.is_none()));
+    // nothing was written to b's file, before or after a save: the value is still there for the next session
+    s.save_prefs().unwrap();
+    assert_eq!(read_json(&b.join("prefs.json"))["slideLayout"], layout_b);
+    drop(s);
+    assert_eq!(read_json(&b.join("prefs.json"))["slideOverlays"], json!({"rating": true}));
+    let _ = b_before;
+    // c has what the store has: only the store's source (the same sections are not offered under a second key)
+    let s = with_store(&store, &c);
+    assert_eq!(keys_and_sections(&s.legacy_slideshow_sources()).len(), 1);
+    drop(s);
+    // a library keeping its own settings: only its own, keyed by its folder
+    let s = with_store(&store, &d);
+    assert_eq!(keys_and_sections(&s.legacy_slideshow_sources()), [(dir_of(&s), vec!["playback"])]);
+    drop(s);
+    // a library without any section: nothing to bring over
+    let e = root.join("e");
+    write_prefs(&e, json!({}));
+    let s = own(&e);
+    assert!(s.legacy_slideshow_sources().is_empty());
+    // no library (a demo session): the session's sections under the empty key
+    let mut s = Session::new();
+    s.legacy_slideshow.titles = Some(json!({"intro": "x"}));
+    assert_eq!(keys_and_sections(&s.legacy_slideshow_sources()), [(String::new(), vec!["titles"])]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `store.mergeLibraries` names the retired slideshow sections of a library the store kept its earlier ones over (they
+/// stay in that library's file), counts the print dialog's templates among the presets added (its folders are not
+/// counted), and says when the shared list was full.
+#[test]
+fn merging_a_library_reports_the_slideshow_sections_kept_apart_and_counts_print_templates_not_folders() {
+    let root = temp("merge-report-legacy");
+    let (store, a, b) = (root.join("store"), root.join("a"), root.join("b"));
+    // (a library folder: made by opening it once, its prefs.json then written as the old build left it)
+    drop(own(&b));
+    write_prefs(&a, json!({"slideLayout": {"m": 1}, "slideTitles": {"t": 1}}));
+    write_prefs(
+        &b,
+        json!({
+            "slideLayout": {"m": 2}, "slideTitles": {"t": 1}, "slideOverlays": {"o": 1},
+            "printTemplates": [{"name": "P1", "x": 1}, {"name": "P2", "x": 2}], "printTemplateFolders": ["F1", "F2", "F3"],
+        }),
+    );
+    let mut s = Session::new().with_app_store(&store);
+    s.open_library(&a, false).unwrap();
+    s.execute("store.useLibrary", &json!({"keep": false})).unwrap();
+    let r = s.execute("store.mergeLibraries", &json!({"paths": [b.to_string_lossy()]})).unwrap();
+    let rep = &r["merged"][0];
+    assert_eq!(rep["slideshowKeptApart"], json!(["slideLayout"]), "{rep}");
+    assert_eq!(rep["presets"], 2, "two templates, no folders: {rep}");
+    assert!(rep.get("printEntriesLeftOut").is_none(), "{rep}");
+    assert_eq!(template_names(&read_json(&store.join("shared.json"))["printTemplates"]), ["P1", "P2"]);
+    // (b is only read)
+    assert_eq!(read_json(&b.join("prefs.json"))["slideLayout"], json!({"m": 2}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The six retired values keep their file keys through a library's own prefs.json and the store's shared.json, each in
+/// its own place: loaded, saved, read back, in every direction (a swap of two sections once compiled).
+#[test]
+fn the_six_retired_values_keep_their_own_keys_through_prefs_json_and_shared_json() {
+    let six = json!({
+        "slideshow": {"v": "playback"}, "slideLayout": {"v": "layout"}, "slideOverlays": {"v": "overlays"},
+        "slideTitles": {"v": "titles"}, "printTemplates": [{"name": "T"}], "printTemplateFolders": ["Fo"],
+    });
+    let check = |s: &Session, what: &str| {
+        let (l, p) = (&s.legacy_slideshow, &s.legacy_print);
+        assert_eq!(l.playback, Some(json!({"v": "playback"})), "{what}");
+        assert_eq!(l.layout, Some(json!({"v": "layout"})), "{what}");
+        assert_eq!(l.overlays, Some(json!({"v": "overlays"})), "{what}");
+        assert_eq!(l.titles, Some(json!({"v": "titles"})), "{what}");
+        assert_eq!(p[0], Some(json!([{"name": "T"}])), "{what}");
+        assert_eq!(p[1], Some(json!(["Fo"])), "{what}");
+    };
+    let root = temp("six-keys");
+    // a library keeping its own: prefs.json -> session -> prefs.json (the six values travel through `LegacyStored`)
+    let own_lib = root.join("own");
+    let mut prefs = six.clone();
+    prefs["storeWithLibrary"] = json!(true);
+    write_prefs(&own_lib, prefs);
+    let mut s = own(&own_lib);
+    check(&s, "read from prefs.json");
+    std::fs::write(own_lib.join("prefs.json"), "{}").unwrap();
+    s.save_prefs().unwrap();
+    let back = read_json(&own_lib.join("prefs.json"));
+    for (k, v) in six.as_object().unwrap() {
+        assert_eq!(&back[k], v, "{k} written by a library keeping its own");
+    }
+    // the store: prefs.json of the first library -> shared.json -> a restart -> another library's session
+    let (store, a, b) = (root.join("store"), root.join("a"), root.join("b"));
+    write_prefs(&a, six.clone());
+    write_prefs(&b, json!({}));
+    drop(with_store(&store, &a));
+    let shared = read_json(&store.join("shared.json"));
+    for (k, v) in six.as_object().unwrap() {
+        assert_eq!(&shared[k], v, "{k} written to shared.json");
+    }
+    check(&with_store(&store, &b), "read from shared.json by another library");
+    let mut s = Session::new().with_app_store(&store);
+    check(&s, "read from shared.json at start");
+    s.save_app_store().unwrap();
+    let again = read_json(&store.join("shared.json"));
+    for (k, v) in six.as_object().unwrap() {
+        assert_eq!(&again[k], v, "{k} written back unchanged");
+    }
+    // the library keeps its own copy again (store.useLibrary keep): the session's six go to its prefs.json
+    let mut s = with_store(&store, &b);
+    s.execute("store.useLibrary", &json!({"keep": true})).unwrap();
+    let back = read_json(&b.join("prefs.json"));
+    for (k, v) in six.as_object().unwrap() {
+        assert_eq!(&back[k], v, "{k} written by a library that took its own copy");
+    }
+    // a value of the wrong shape is dropped, an empty object is kept (read as the library's own file says)
+    let c = root.join("c");
+    write_prefs(&c, json!({"storeWithLibrary": true, "slideshow": 5, "slideLayout": {}, "printTemplates": [], "printTemplateFolders": {"x": 1}}));
+    let s = own(&c);
+    assert_eq!(s.legacy_slideshow.playback, None);
+    assert_eq!(s.legacy_slideshow.layout, Some(json!({})));
+    assert_eq!(s.legacy_print, [None, None]);
+    let _ = std::fs::remove_dir_all(&root);
+}

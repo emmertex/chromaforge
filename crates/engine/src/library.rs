@@ -494,21 +494,10 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    /// The retired slideshow settings (playback, layout, overlays, titles), kept as read for the
-    /// Slideshow module to bring over once ([`crate::slideshow_legacy`]); never made anew.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slideshow: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slide_layout: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slide_overlays: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slide_titles: Option<serde_json::Value>,
-    /// The retired print dialog's templates and folders, kept as read (`Session::legacy_print`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    print_templates: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    print_template_folders: Option<serde_json::Value>,
+    /// The retired slideshow settings and print dialog templates, kept as read ([`crate::slideshow_legacy`]); never
+    /// made anew.
+    #[serde(flatten)]
+    legacy: crate::slideshow_legacy::LegacyStored,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
     /// Folder polling (issue #123).
@@ -520,6 +509,14 @@ struct PrefsFile {
     /// What dialogs remember (while the library keeps its own; else in the app store).
     #[serde(skip_serializing_if = "crate::app_store::DialogMemory::is_default", deserialize_with = "crate::app_store::lenient_dialogs")]
     dialogs: crate::app_store::DialogMemory,
+}
+
+impl Library {
+    /// The retired slideshow and print-dialog values this library's own `prefs.json` held when it was opened, as read
+    /// (while the app store holds them they are written back unchanged): [`Session::legacy_slideshow_sources`].
+    pub(crate) fn frozen_legacy(&self) -> crate::slideshow_legacy::LegacyStored {
+        crate::slideshow_legacy::LegacyStored::from_keys(&self.frozen)
+    }
 }
 
 /// The keys of `store`'s prefs.json the app store holds, as they are on disk.
@@ -1030,14 +1027,7 @@ impl Session {
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        self.set_legacy_stored([
-            prefs.slideshow.clone(),
-            prefs.slide_layout.clone(),
-            prefs.slide_overlays.clone(),
-            prefs.slide_titles.clone(),
-            prefs.print_templates.clone(),
-            prefs.print_template_folders.clone(),
-        ]);
+        self.set_legacy_stored(prefs.legacy.clone());
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -1633,7 +1623,6 @@ impl Session {
 
     /// prefs.json (and the previews in the catalog's settings) of the open library.
     fn write_prefs_file(&mut self) -> Result<()> {
-        let [slideshow, slide_layout, slide_overlays, slide_titles, print_templates, print_template_folders] = self.legacy_stored();
         let prefs = PrefsFile {
             xmp: self.xmp,
             last_export: self.last_export.clone(),
@@ -1664,12 +1653,7 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow,
-            slide_layout,
-            slide_overlays,
-            slide_titles,
-            print_templates,
-            print_template_folders,
+            legacy: self.legacy_stored(),
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),
