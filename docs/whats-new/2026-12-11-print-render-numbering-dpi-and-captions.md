@@ -1,0 +1,3 @@
+### Print: page numbering, resolution and captions
+- A file name with a line break (or a Unicode line or paragraph separator) prints on one line in captions.
+- `print.render` refuses a `dpi` that is not a positive number (at most 2400 for JPEG and PNG), numbers page files before the extension even when a folder name has a dot (a name that starts with its only dot, such as `.jpg`, has no extension and is numbered after it), checks every page file against your originals before it writes the first (and a PDF again just before it is written), and counts `{Shutter}` the way the library does (capital S, ″ and ' marks, exact exposure times).
