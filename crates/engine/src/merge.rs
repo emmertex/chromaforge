@@ -750,6 +750,41 @@ impl MergeDimensions {
         Ok(d)
     }
 
+    /// An HDR panorama's bracket size and number of positions: from the command (`bracket` of 2 or more), else from the
+    /// photos' exposures, else the worst case for each (half the photos in one bracket, half as many positions as photos).
+    fn hdr_pano_layout(&self, bracket: usize) -> (usize, usize) {
+        let n = self.count.max(1);
+        match Some(bracket).filter(|b| *b >= 2).or(self.bracket).map(|b| b.min(n)) {
+            Some(b) => (b, (n / b).max(1)),
+            None => ((n / 2).max(1), (n / 2).max(1)),
+        }
+    }
+
+    /// Whether a panorama of these photos gets the canvas memory allows: the room the photos leave for it while they
+    /// are projected ([`panorama_output_pixel_limit`], what the stitch holds its canvas to at run time) is at least the
+    /// smaller of its native size (taken as the photos' own area, or the size asked when smaller) and the largest canvas
+    /// any read size could give (the blend's limit). Photos read so large that they crowd out their own panorama make a
+    /// smaller one than the same photos read smaller (issue #2238 review). `None` for a merge that is not a panorama.
+    fn canvas_fits(&self, kind: &MergeKind, available: usize) -> std::result::Result<Option<bool>, String> {
+        let (pano, input_pixels) = match kind {
+            MergeKind::Panorama { pano } => (pano, self.frame_pixels),
+            MergeKind::HdrPanorama { pano, bracket, .. } => {
+                let positions = self.hdr_pano_layout(*bracket).1;
+                let merged =
+                    self.largest_frame.checked_mul(positions).ok_or("Photo Merge cannot safely estimate memory: HDR panorama dimensions overflow")?;
+                (pano, merged)
+            }
+            _ => return Ok(None),
+        };
+        if !(pano.max_megapixels.is_finite() && pano.max_megapixels > 0.0) {
+            return Err("Photo Merge cannot safely estimate memory for an invalid panorama size".into());
+        }
+        // (finite, at least 1 and at most 512 million: the cast is exact)
+        let asked = (pano.max_megapixels.min(MAX_MEGAPIXELS) * 1_000_000.0).floor().max(1.0) as usize;
+        let wanted = input_pixels.min(asked).min(available / PANO_BLEND_BYTES);
+        Ok(Some(panorama_output_pixel_limit(available, input_pixels)? >= wanted))
+    }
+
     fn working_bytes(&self, kind: &MergeKind, preview: bool) -> std::result::Result<usize, String> {
         let overflow = |what: &str| format!("Photo Merge cannot safely estimate memory: {what} overflow");
         let rgb_bytes = |pixels: usize, what: &str| pixels.checked_mul(std::mem::size_of::<[f32; 3]>()).ok_or_else(|| overflow(what));
@@ -810,12 +845,7 @@ impl MergeDimensions {
             // nor the photos' exposures give is taken at its worst for each stage: half the photos in one bracket, and
             // half as many positions as photos.
             MergeKind::HdrPanorama { pano, bracket, .. } => {
-                let n = self.count.max(1);
-                let given = Some(*bracket).filter(|b| *b >= 2).or(self.bracket).map(|b| b.min(n));
-                let (bracket_size, positions) = match given {
-                    Some(b) => (b, (n / b).max(1)),
-                    None => ((n / 2).max(1), (n / 2).max(1)),
-                };
+                let (bracket_size, positions) = self.hdr_pano_layout(*bracket);
                 let bracket_pixels = self.largest_frame.checked_mul(bracket_size).ok_or_else(|| overflow("HDR bracket dimensions"))?;
                 let merged_pixels = self.largest_frame.checked_mul(positions).ok_or_else(|| overflow("HDR panorama dimensions"))?;
                 let held_before = rgb_bytes(merged_pixels.saturating_sub(self.largest_frame), "HDR panorama dimensions")?;
@@ -896,17 +926,25 @@ pub(crate) fn plan_merge_memory(
 }
 
 /// The smallest long edge a full-size panorama's photos are read at to fit in memory: below it a merge is no better
-/// than its preview, and it is refused instead.
+/// than its preview, and it is refused instead. Up to 1200 px a raw is read with the quick decode
+/// ([`lcc_merge::load_frame_prepared`]: whole blocks of photosites averaged, as a preview reads them), which at a
+/// reduction of five times or more (a 1024–1200 px read of a raw of 6000 px or more) is a downscale of its own and
+/// loses no detail the reduced frame could hold.
 pub(crate) const MIN_WORK_EDGE: usize = PREVIEW_EDGE;
 
-/// A full-size merge of `dimensions` held to `available` bytes: its photos at their own size when that fits; a
-/// panorama's (and an HDR panorama's) photos otherwise read with their longest edge held to the largest size that fits
-/// (no smaller than [`MIN_WORK_EDGE`]), as Lightroom merges dozens of photos on any computer (issue #2238). Returns how
-/// the photos are read and the estimated working set, or the refusal when even that does not fit.
+/// A full-size merge of `dimensions` held to `available` bytes. Photos at their own size when they fit and leave the
+/// panorama the canvas memory allows ([`MergeDimensions::canvas_fits`]). Otherwise a panorama's (and an HDR panorama's)
+/// photos are read with their longest edge held to the largest size that both fits and leaves that canvas (no smaller
+/// than [`MIN_WORK_EDGE`]), as Lightroom merges dozens of photos on any computer (issue #2238): reading the photos as
+/// large as memory holds would leave the panorama a canvas of about one of them. Returns how the photos are read and
+/// the estimated working set, or the refusal when even the smallest read size does not fit.
 fn fit_merge_memory(dimensions: &MergeDimensions, kind: &MergeKind, available: usize) -> std::result::Result<(Option<WorkScale>, usize), String> {
     let estimated = dimensions.working_bytes(kind, false)?;
     let scalable = matches!(kind, MergeKind::Panorama { .. } | MergeKind::HdrPanorama { .. });
-    if estimated <= available || !scalable || dimensions.longest_edge <= MIN_WORK_EDGE {
+    let good = |d: &MergeDimensions, bytes: usize| -> std::result::Result<bool, String> {
+        Ok(bytes <= available && d.canvas_fits(kind, available)?.unwrap_or(true))
+    };
+    if !scalable || dimensions.longest_edge <= MIN_WORK_EDGE || good(dimensions, estimated)? {
         check_merge_memory_budget(estimated, available)?;
         return Ok((None, estimated));
     }
@@ -917,13 +955,15 @@ fn fit_merge_memory(dimensions: &MergeDimensions, kind: &MergeKind, available: u
     };
     let (smallest, smallest_bytes) = at(MIN_WORK_EDGE)?;
     check_merge_memory_budget(smallest_bytes, available)?;
-    // the largest edge that fits: the working set grows with the edge (bisection, at most ~32 steps)
+    // The largest edge that fits and leaves the canvas: the working set grows with the edge and the room left for the
+    // canvas shrinks, so past it neither comes back (bisection, at most ~32 steps). When even the smallest edge leaves
+    // less than that canvas, the smallest gives the largest one.
     let (mut low, mut high) = (MIN_WORK_EDGE, dimensions.longest_edge);
     let mut best = (smallest, smallest_bytes);
     while high.saturating_sub(low) > 1 {
         let mid = low + (high - low) / 2;
         let (d, bytes) = at(mid)?;
-        if bytes <= available {
+        if good(&d, bytes)? {
             low = mid;
             best = (d, bytes);
         } else {
@@ -934,6 +974,14 @@ fn fit_merge_memory(dimensions: &MergeDimensions, kind: &MergeKind, available: u
     // how many times fewer pixels the photos are read with (at least 1)
     let area = if d.frame_pixels > 0 { (dimensions.frame_pixels as f64 / d.frame_pixels as f64).max(1.0) } else { 1.0 };
     Ok((Some(WorkScale { edge: low, area }), bytes))
+}
+
+/// The canvas (pixels) a panorama of `dimensions` read as `work` plans gets at run time: the smaller of its native size
+/// (the photos' own area) and what the stitch holds it to beside them ([`panorama_output_pixel_limit`]).
+#[cfg(test)]
+pub(crate) fn planned_canvas_pixels(dimensions: &[(u32, u32)], work: Option<WorkScale>, available: usize) -> std::result::Result<usize, String> {
+    let d = test_dimensions(dimensions, work.map(|w| w.edge))?;
+    Ok(d.frame_pixels.min(panorama_output_pixel_limit(available, d.frame_pixels)?))
 }
 
 pub(crate) fn check_merge_memory_budget(needed: usize, available: usize) -> std::result::Result<(), String> {

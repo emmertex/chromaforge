@@ -119,7 +119,7 @@ fn panorama_memory_estimate_allows_projected_canvas_larger_than_source_area() {
 /// the merge being refused.
 #[test]
 fn a_large_hdr_panorama_fits_in_memory_instead_of_being_refused() {
-    use crate::merge::{MIN_WORK_EDGE, MergeKind, estimate_merge_working_bytes, plan_merge_memory};
+    use crate::merge::{MIN_WORK_EDGE, MergeKind, estimate_merge_working_bytes, plan_merge_memory, planned_canvas_pixels};
     use lcc_merge::{PanoOptions, Projection};
     let gib = 1usize << 30;
     // 16 GB: three quarters, less the app's 4 GB cache budget
@@ -144,6 +144,14 @@ fn a_large_hdr_panorama_fits_in_memory_instead_of_being_refused() {
         let (work, full) = plan_merge_memory(&plain, &[photo; 60], available).unwrap();
         let work = work.expect("60 photos of 45 MP do not fit at full size in 8 GiB");
         assert!(full <= available && work.edge >= MIN_WORK_EDGE && work.edge < 8256 && work.area > 1.0, "{work:?} {full}");
+        // and they are read small enough to leave the panorama the largest canvas memory allows (the blend's limit), not
+        // as large as memory holds them, which leaves a canvas of about one of them
+        let best = available / 68;
+        for count in [15, 60] {
+            let (work, _) = plan_merge_memory(&plain, &vec![photo; count], available).unwrap();
+            let canvas = planned_canvas_pixels(&vec![photo; count], work, available).unwrap();
+            assert!(canvas * 100 >= best * 95, "{projection:?} {count} photos: a canvas of {canvas} pixels, {best} possible ({work:?})");
+        }
         let hdr60 = MergeKind::HdrPanorama { hdr: Default::default(), pano: pano.clone(), bracket: 3 };
         let (work, full) = plan_merge_memory(&hdr60, &[photo; 60], available).unwrap();
         assert!(work.is_some() && full <= available, "{work:?} {full}");
@@ -162,6 +170,52 @@ fn a_large_hdr_panorama_fits_in_memory_instead_of_being_refused() {
     let _ = plan_merge_memory(&odd, &[photo; 5], available);
     let nan = MergeKind::Panorama { pano: PanoOptions { max_megapixels: f64::NAN, ..Default::default() } };
     assert!(plan_merge_memory(&nan, &[photo; 3], available).is_err());
+}
+
+/// Issue #2238: a full-size panorama planned to read its photos smaller ([`crate::merge::WorkScale`]) reads every frame at
+/// that edge, leaves the preview frame cache alone, and reports the memory limit with the native size of the photos'
+/// own resolution.
+#[test]
+fn a_panorama_read_smaller_to_fit_reads_its_frames_at_the_work_edge() {
+    use crate::merge::{FrameCache, MergeJob, MergeKind, WorkScale};
+    use lcc_merge::{PanoOptions, Projection};
+    let dir = temp_dir("pano-work-scale");
+    let mut paths = Vec::new();
+    for (i, v) in lcc_merge::synth::pano_views(480, 360, 420.0, &[-25.0, 0.0, 25.0]).unwrap().into_iter().enumerate() {
+        let img = v.to_srgb8();
+        let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+        let p = dir.join(format!("W_{i}.png"));
+        std::fs::write(&p, png).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let cache = FrameCache::default();
+    let job = |work_scale: Option<WorkScale>| MergeJob {
+        kind: MergeKind::Panorama { pano: PanoOptions { projection: Projection::Cylindrical, ..Default::default() } },
+        finish: Default::default(),
+        sources: paths.iter().enumerate().map(|(i, p)| (lcc_catalog::PhotoId(i as u64 + 1), p.clone())).collect(),
+        pixel_shift: None,
+        preview: None,
+        work_scale,
+        album: None,
+        read: std::sync::Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
+        frames: Some(cache.clone()),
+        repair: Default::default(),
+    };
+    let full = job(None).run(&|_, _| true).unwrap().info;
+    let scaled = job(Some(WorkScale { edge: 240, area: 4.0 }));
+    for p in &paths {
+        let f = scaled.load_one(p, true).unwrap();
+        assert_eq!(f.image.width.max(f.image.height), 240, "{p}");
+    }
+    let info = scaled.run(&|_, _| true).unwrap().info;
+    assert!(cache.is_empty(), "a full-size merge read smaller must not fill the preview frame cache");
+    assert_eq!(info["limit"], "memory", "{info}");
+    let (mp, native, full_native) =
+        (info["megapixels"].as_f64().unwrap(), info["nativeMegapixels"].as_f64().unwrap(), full["nativeMegapixels"].as_f64().unwrap());
+    // a quarter of the pixels read, so about a quarter of the panorama; its native size is that of the photos' own
+    assert!(mp < full_native * 0.4 && mp > full_native * 0.15, "{info} vs {full}");
+    assert!((native / full_native - 1.0).abs() < 0.1, "{info} vs {full}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
