@@ -25,6 +25,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
         .chain(GRADING_COMMANDS)
+        .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
         .chain(crate::quick_bar::COMMANDS)
@@ -33,6 +34,9 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
+
+/// The Publish button of a published collection on screen (`panels::publish::now`).
+const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, "")];
 
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
@@ -71,6 +75,12 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     }
     if let Some(r) = crate::module::run(app, id, p) {
         return Some(r);
+    }
+    if id == "publish.now" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::now(app));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
     }
     if let Some(r) = crate::catalog_ui::run(app, id, p) {
         return Some(r);
@@ -328,6 +338,14 @@ pub(crate) fn updates_disabled_by_env() -> bool {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn publish_now_enabled(app: &LccApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::panels::publish::now_enabled(app);
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
 pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if crate::lrc_menus::is_coming_soon(id) {
         return Some(false);
@@ -346,6 +364,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| crate::comments_ui::enabled(app, id))
         .or_else(|| crate::face_menu::enabled(app, id))
         .or_else(|| crate::video_ui::enabled(app, id))
+        .or_else(|| (id == "publish.now").then(|| publish_now_enabled(app)))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
 }

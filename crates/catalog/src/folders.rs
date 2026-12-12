@@ -595,5 +595,5 @@ fn mark_selectable(nodes: &mut [FolderNode], mounts: &[String]) {
 }
 
 fn sort(v: &mut [FolderNode]) {
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    v.sort_by(|a, b| crate::names::name_order(&a.name, &b.name));
 }

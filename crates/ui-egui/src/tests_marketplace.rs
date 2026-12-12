@@ -390,12 +390,19 @@ fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
     h.settle(T);
 }
 
-/// Footer sits at the window's bottom edge and inside it on both tabs; window size is stable frame to frame.
-fn footers_fit(h: &mut Headless, when: &str) {
+/// The window's default height and its minimum (`WINDOW_SIZE`, `MIN_SIZE` in `panels/plugins.rs`).
+const OPENS_HIGH: f32 = 640.0;
+const SMALLEST_HIGH: f32 = 420.0;
+
+/// Footer sits at the window's bottom edge and inside it on both tabs; window is `height` high and stays that size.
+/// An absolute height: a window that grows by itself has already reached the screen's height by the time a test looks,
+/// so "unchanged since" proves nothing.
+fn footers_fit(h: &mut Headless, when: &str, height: f32) {
     for t in ["installed", "marketplace"] {
         click(h, &format!("pluginsTab:{t}"));
         finish(h);
         let before = window_rect(h);
+        assert!((before.height() - height).abs() < 4.0, "{when}, {t}: the window is {height} high, not {}", before.height());
         for _ in 0..30 {
             h.step();
         }
@@ -414,17 +421,37 @@ fn the_plug_in_manager_opens_at_the_marketplace_width_and_resizes_both_ways() {
     exec(&mut h, "plugins.manager", json!({"open": true}));
     let start = window_rect(&h);
     assert!(start.width() >= 850.0, "it opens at the Marketplace's width or wider: {start:?}");
-    footers_fit(&mut h, "at first");
+    footers_fit(&mut h, "at first", OPENS_HIGH);
 
     let start = window_rect(&h);
     drag(&mut h, start.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(160.0, 140.0));
     let grown = window_rect(&h);
     assert!(grown.width() > start.width() + 100.0 && grown.height() > start.height() + 100.0, "{start:?} → {grown:?}");
-    footers_fit(&mut h, "made larger");
+    footers_fit(&mut h, "made larger", OPENS_HIGH + 140.0);
 
     drag(&mut h, grown.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(-1500.0, -1500.0));
     let small = window_rect(&h);
     assert!(small.width() >= 650.0 && small.width() < start.width(), "it stops at its minimum width: {small:?}");
     assert!(small.height() < start.height(), "and gets shorter: {small:?}");
-    footers_fit(&mut h, "at its smallest");
+    footers_fit(&mut h, "at its smallest", SMALLEST_HIGH);
+}
+
+#[test]
+fn the_installed_tab_doesnt_grow_by_itself_with_large_interface_text() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _) = served_app();
+    // large text makes the hint under the list taller than the room the list's column once left for it
+    h.app.ui.settings.ui_font_size = crate::state::UiFontSize::Large;
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    for i in 0..60 {
+        h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(300.0 + (i % 7) as f32, 300.0 + (i % 5) as f32)));
+        h.step();
+    }
+    let size = window_rect(&h).size();
+    // the screen here is 1100 high: a window growing by itself ends up there
+    assert!(
+        (size.y - OPENS_HIGH).abs() < 10.0,
+        "the window stays about {OPENS_HIGH} high (large text adds a few pixels), not growing frame by frame: {size:?}"
+    );
 }
