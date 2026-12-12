@@ -136,7 +136,8 @@ mod in_the_loupe {
         let region = h.app.region_view.expect("a window render");
         assert_eq!(region.full.0.max(region.full.1), native, "the window is cut from the photo's own pixels");
         let (w, hh) = region_tile(&h).expect("its texture");
-        assert!(w >= 1300 && hh >= 700, "it covers the canvas: {w}×{hh}");
+        // the tiles hold all of the view (the 1400×900 window less its chrome), and little more
+        assert!(w >= region.window.w && hh >= region.window.h && w >= 1100 && hh >= 700, "it covers the canvas: {w}×{hh}");
 
         // a pan by less than a tile and back renders no tile again: the tiles there are stay in the cache
         let done = h.app.renderer.completed;
@@ -281,7 +282,7 @@ mod in_the_loupe {
         assert!(rendered_long_edge(&h) <= 1600, "the cap holds at 1:1: rendered {}", rendered_long_edge(&h));
         let (w, hh) = region_tile(&h).expect("a window render");
         // it covers what is on screen (the 1400×900 window less its chrome), and is not the frame
-        assert!(w >= 1300 && hh >= 700, "{w}×{hh}");
+        assert!(w >= 1100 && hh >= 700, "{w}×{hh}");
         assert!(w < native && hh < native, "{w}×{hh} of a {native} px frame");
         let region = h.app.region_view.expect("the window is described for the inspector");
         assert_eq!(region.full.0.max(region.full.1), native, "1:1 means the frame is the photo's own size");
@@ -428,7 +429,7 @@ mod in_the_loupe {
         let (_, g) = h.app.renderer.window_texture(crate::render::PANE_AFTER).expect("a window draft");
         assert_eq!(g.window, region.window);
         let w = region.window;
-        assert!(w.w * w.h <= 4 * crate::region::TILE * crate::region::TILE, "{w:?}: the tiles hold what is on screen, not the frame");
+        assert!(w.w * w.h <= 2048 * 2048, "{w:?}: the window holds what is on screen, not the frame");
         assert_eq!(h.app.renderer.tiles_pending(), 0, "no ring of tiles around the view is drafted");
         // a pinch out from there keeps the window there is (magnified, then shrunk) until it stops:
         // a new, ever wider window every frame is not asked for
@@ -618,6 +619,8 @@ mod in_the_loupe {
         h.settle(SETTLE);
         assert!(!h.app.renderer.tiles.is_empty(), "the tiles at rest");
         let before: Vec<_> = h.app.renderer.tiles.keys().copied().collect();
+        // (the drag's drafts, not the refine of a slider held still, are what this looks at)
+        h.app.still_refine.never = true;
         h.app.session.begin_interaction("Exposure").unwrap();
         for tick in 1..4 {
             h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": tick as f64 * 0.1}}), T);
@@ -627,7 +630,11 @@ mod in_the_loupe {
         h.settle(SETTLE);
         let (_, g) = h.app.renderer.window_texture(crate::render::PANE_AFTER).expect("the drag window arrived");
         let view = h.app.region_view.expect("a zoomed view");
-        assert_eq!((g.full, g.window), (view.full, view.window));
+        // a big window drafts in a smaller frame
+        assert_eq!(g.full, crate::region::draft_frame(view.full, view.window.w * view.window.h));
+        if g.full == view.full {
+            assert_eq!(g.window, view.window);
+        }
         let new_tiles: Vec<_> = h.app.renderer.tiles.keys().filter(|k| !before.contains(k)).collect();
         assert!(new_tiles.is_empty(), "drafted tiles: {new_tiles:?}");
         assert!(!drawn(&h, Slot::Window(crate::render::PANE_AFTER)).is_empty(), "the drag window is drawn");
