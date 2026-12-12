@@ -60,7 +60,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 || sc.as_deref().is_some_and(|sc| sc.to_lowercase().contains(&needle) || menu_text(sc, mac).to_lowercase().contains(&needle))
         })
         .collect();
-    rows.sort_by_cached_key(|(b, _)| crate::i18n::tr(b.label).to_lowercase());
+    rows.sort_by_cached_key(|(b, _)| lcc_catalog::names::name_key(crate::i18n::tr(b.label)));
 
     let h = crate::panels::dialogs::list_height(ui, 400.0);
     let h = if crate::dialog_frame::plain(ui) { (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(h) } else { h };
