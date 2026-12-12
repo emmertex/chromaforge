@@ -740,7 +740,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // Versions, History and Collections. What is left below is upstream's My Photos column,
         // which Develop offers as its hidden "My Photos" panel (`classic_left::columns`).
         match app.ui.module {
-            crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::LIBRARY_BAR)),
+            crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
             crate::module::ModuleId::Develop => return classic::show(app, ui, crate::module::DEVELOP_LEFT, Some(classic::DEVELOP_BAR)),
             _ => {}
         }
