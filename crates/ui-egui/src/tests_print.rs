@@ -255,36 +255,39 @@ fn print_module_cells_in_cm_typed_and_resized_with_the_pointer() {
 fn print_cell_rejects_hostile_arguments() {
     let mut h = demo(Services::default());
     cmd(&mut h, "printui.template", json!({"name": "2×2 Cells"}));
-    let bad = |h: &mut Headless, p: Value| {
+    // each refusal is for the named reason (a typo in an argument would also be refused)
+    let bad = |h: &mut Headless, p: Value, why: &str| {
         let r = h.request("engine.execute", json!({"command": "printui.cell", "params": p}), T);
         assert_eq!(r["ok"], false, "{p}: {r}");
+        assert!(r.to_string().contains(why), "{p}: wanted {why:?} in {r}");
     };
-    bad(&mut h, json!({"w": 2, "h": 2}));
+    bad(&mut h, json!({"w": 2, "h": 2}), "cells are sized in Picture Package");
     cmd(&mut h, "module.print", json!({}));
     click(&mut h, "print:style:1");
     assert!(matches!(h.app.print.settings.layout, lcc_print::LayoutStyle::PicturePackage(_)));
     cmd(&mut h, "printui.cell", json!({"index": 0, "remove": true}));
-    for p in [
-        json!({"w": 2}),
-        json!({"w": -1, "h": 2}),
-        json!({"w": 1e30, "h": 2}),
-        json!({"w": "x", "h": 2}),
-        json!({"w": 2, "h": 2, "unit": "furlong"}),
-        json!({"w": 2, "h": 2, "x": 1}),
-        json!({"index": 99, "w": 2}),
-        json!({"index": -1, "remove": true}),
-        json!({"index": 99, "remove": true}),
+    for (p, why) in [
+        (json!({"w": 2}), "a new cell needs w and h"),
+        (json!({"w": -1, "h": 2}), "w must be between"),
+        (json!({"w": 1e30, "h": 2}), "w must be between"),
+        (json!({"w": "x", "h": 2}), "w must be a number"),
+        (json!({"w": 2, "h": 2, "unit": "furlong"}), "unknown unit"),
+        (json!({"w": 2, "h": 2, "x": 1}), "places its cells itself"),
+        (json!({"index": 99, "w": 2}), "no cell 99"),
+        (json!({"index": -1, "remove": true}), "index must be a cell number"),
+        (json!({"index": 99, "remove": true}), "no cell 99"),
     ] {
-        bad(&mut h, p);
+        bad(&mut h, p, why);
     }
 
     cmd(&mut h, "printui.cell", json!({"w": 10, "h": 15, "unit": "cm"}));
-    assert!(has(&h, "field:print:cellW:0") || has(&h, "print:cellW:0") || has(&h, "print:removeCell:0"));
+    assert!(has(&h, "print:removeCell:0"), "the new cell has its row in the panel");
     cmd(&mut h, "printui.cell", json!({"index": 0, "remove": true}));
-    for _ in 0..64 {
+    // a package holds at most MAX_CELLS cells: that many are added, one more is refused
+    for _ in 0..crate::print_ui::MAX_CELLS {
         cmd(&mut h, "printui.cell", json!({"w": 1, "h": 1, "unit": "in"}));
     }
-    bad(&mut h, json!({"w": 1, "h": 1}));
+    bad(&mut h, json!({"w": 1, "h": 1}), &format!("at most {} cells", crate::print_ui::MAX_CELLS));
 }
 
 #[test]
