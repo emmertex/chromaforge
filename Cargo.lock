@@ -5841,6 +5841,7 @@ name = "lcc-watch"
 version = "26.50.2"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

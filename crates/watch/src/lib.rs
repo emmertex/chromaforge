@@ -106,6 +106,103 @@ impl<K: Eq + Hash + Clone> Settle<K> {
     }
 }
 
+/// The most failed tries one [`Retries`] remembers at once (a folder of thousands of files whose
+/// imports all fail can't grow it without bound; a file past it is given up on at once).
+pub const MAX_RETRY_TRACKED: usize = 10_000;
+
+/// How many failed tries of one file are followed by another (the failure that makes this many is
+/// the last: the file is given up on). A batch that always fails is tried this many times, not
+/// for ever.
+pub const MAX_ATTEMPTS: u32 = 8;
+
+/// The wait before the second try, doubled for each further one (the first is made at once: the
+/// next look).
+pub const RETRY_BASE: Duration = Duration::from_secs(4);
+
+/// The longest wait between two tries.
+pub const RETRY_CAP: Duration = Duration::from_secs(300);
+
+/// What a failed try of a file leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// Try it again, not before this time.
+    After(SystemTime),
+    /// Enough tries: it is left alone (until [`Retries::clear`], which a changed file or a success
+    /// calls).
+    GaveUp,
+}
+
+/// The tries made at files whose import failed for a reason outside the file (the one rule for
+/// tethered capture and Auto Import, so neither retries for ever or toasts every cycle): each
+/// failure waits longer than the one before ([`RETRY_BASE`], doubled, up to [`RETRY_CAP`]) and
+/// the [`MAX_ATTEMPTS`]th gives up. Callers leave out the files that are [not due](Retries::due)
+/// from their look, and say each give-up once.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Retries<K: Eq + Hash> {
+    /// Failed tries so far, and the time of the next one (`None` once given up), nanoseconds since 1970.
+    tries: HashMap<K, (u32, Option<u64>)>,
+}
+
+impl<K: Eq + Hash + Clone> Retries<K> {
+    /// `key` failed (again) as of `now`.
+    pub fn failed_at(&mut self, key: &K, now: SystemTime) -> Retry {
+        let before = self.tries.get(key).map_or(0, |t| t.0);
+        if before == 0 && self.tries.len() >= MAX_RETRY_TRACKED {
+            return Retry::GaveUp;
+        }
+        let n = before.saturating_add(1);
+        if n >= MAX_ATTEMPTS {
+            self.tries.insert(key.clone(), (n, None));
+            return Retry::GaveUp;
+        }
+        // the first retry is at once; then 4 s, 8 s, 16 s, ... up to the cap
+        let wait = match n {
+            1 => Duration::ZERO,
+            _ => RETRY_BASE.saturating_mul(1u32.checked_shl(n - 2).unwrap_or(u32::MAX)).min(RETRY_CAP),
+        };
+        let at = now.checked_add(wait).unwrap_or(now);
+        // (a time that can't be told is due at once; `None` means given up)
+        self.tries.insert(key.clone(), (n, Some(nanos(at).unwrap_or(0))));
+        Retry::After(at)
+    }
+
+    /// [`Retries::failed_at`] now.
+    pub fn failed(&mut self, key: &K) -> Retry {
+        self.failed_at(key, SystemTime::now())
+    }
+
+    /// Whether `key` may be looked at as of `now`: it never failed, or its wait is over. A file
+    /// given up on is not due (it stays out until [`Retries::clear`]).
+    pub fn due(&self, key: &K, now: SystemTime) -> bool {
+        match self.tries.get(key) {
+            None => true,
+            Some((_, Some(at))) => nanos(now).is_none_or(|n| n >= *at),
+            Some((_, None)) => false,
+        }
+    }
+
+    /// Whether `key` was given up on.
+    pub fn gave_up(&self, key: &K) -> bool {
+        self.tries.get(key).is_some_and(|t| t.1.is_none())
+    }
+
+    /// How many tries of `key` have failed.
+    pub fn attempts(&self, key: &K) -> u32 {
+        self.tries.get(key).map_or(0, |t| t.0)
+    }
+
+    /// `key` got in, or changed (a new file): start over.
+    pub fn clear(&mut self, key: &K) {
+        self.tries.remove(key);
+    }
+
+    /// Whether any file waits for its next try.
+    pub fn waiting(&self) -> bool {
+        self.tries.values().any(|t| t.1.is_some())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +307,63 @@ mod tests {
         let mut s = Settle::default();
         s.look((0..MAX_TRACKED as u64 + 10).map(|i| (i, Sig::sized(1))));
         assert_eq!(s.last.len(), MAX_TRACKED);
+    }
+
+    /// A file that fails is retried at once, then after 4 s, 8 s, 16 s, ... (at most the cap), and the
+    /// `MAX_ATTEMPTS`th failure gives up: just below, at and above the bound.
+    #[test]
+    fn retries_back_off_and_give_up_at_the_attempt_bound() {
+        let now = at(10_000, 0);
+        let mut r: Retries<&str> = Retries::default();
+        assert!(r.due(&"a", now), "never failed");
+        assert_eq!(r.failed_at(&"a", now), Retry::After(now), "the first retry is at once");
+        assert!(r.due(&"a", now));
+        let mut waits = Vec::new();
+        for n in 2..MAX_ATTEMPTS {
+            let Retry::After(t) = r.failed_at(&"a", now) else { panic!("attempt {n} must retry") };
+            waits.push(t.duration_since(now).unwrap().as_secs());
+            assert!(!r.due(&"a", now), "waiting");
+            assert!(!r.due(&"a", t - Duration::from_nanos(1)), "a nanosecond short");
+            assert!(r.due(&"a", t), "at the time");
+            assert!(r.due(&"a", t + Duration::from_nanos(1)), "past it");
+        }
+        assert_eq!(waits, [4, 8, 16, 32, 64, 128], "doubling");
+        assert_eq!(r.attempts(&"a"), MAX_ATTEMPTS - 1, "just below the bound");
+        assert!(!r.gave_up(&"a"));
+        assert_eq!(r.failed_at(&"a", now), Retry::GaveUp, "at the bound");
+        assert!(r.gave_up(&"a") && !r.due(&"a", at(u64::from(u32::MAX), 0)), "given up: never due again");
+        assert_eq!(r.failed_at(&"a", now), Retry::GaveUp, "and above it");
+        assert!(!r.waiting());
+        r.clear(&"a");
+        assert!(r.due(&"a", now) && !r.gave_up(&"a") && r.attempts(&"a") == 0, "a changed file starts over");
+        // the wait is capped
+        let mut r: Retries<&str> = Retries::default();
+        r.tries.insert("b", (MAX_ATTEMPTS - 2, Some(0)));
+        let Retry::After(t) = r.failed_at(&"b", now) else { panic!("retries") };
+        assert!(t.duration_since(now).unwrap() <= RETRY_CAP);
+        // files are independent
+        assert!(r.due(&"c", now));
+    }
+
+    /// A flood of failing files can't grow the memory without bound: the one past the cap is given up on.
+    #[test]
+    fn retries_are_capped() {
+        let now = at(10, 0);
+        let mut r: Retries<u64> = Retries::default();
+        for i in 0..MAX_RETRY_TRACKED as u64 {
+            assert!(matches!(r.failed_at(&i, now), Retry::After(_)));
+        }
+        assert_eq!(r.failed_at(&(MAX_RETRY_TRACKED as u64), now), Retry::GaveUp);
+        assert!(matches!(r.failed_at(&0, now), Retry::After(_)), "one already tracked keeps its place");
+    }
+
+    /// A saved session keeps its tries (they are part of a tethered session's file).
+    #[test]
+    fn retries_round_trip_through_json() {
+        let mut r: Retries<String> = Retries::default();
+        r.failed_at(&"a".to_string(), at(5, 0));
+        let back: Retries<String> = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(serde_json::from_str::<Retries<String>>("{}").unwrap(), Retries::default());
     }
 }

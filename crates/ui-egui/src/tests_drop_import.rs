@@ -38,6 +38,15 @@ fn write_png(path: &str, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// A file in a watched folder, last modified an hour ago: the watched-folder rule waits for a file to
+/// be left alone for two seconds of real time, which a test that steps a few frames would race
+/// against (on a fast machine the scan that should hand the file out comes too early and the test
+/// passes without testing anything).
+fn age(path: &str) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+}
+
 fn app(dir: &Scratch) -> Headless {
     write_png(&dir.path("trip/a.png"), 1);
     write_png(&dir.path("trip/b.png"), 2);
@@ -384,6 +393,7 @@ fn a_dropped_folder_that_vanished_says_so_and_leaves_nothing_running() {
 
 fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
     write_png(&dir.path("watch/w.png"), 3);
+    age(&dir.path("watch/w.png"));
     h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
     assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")), "the watched folder is listed");
     assert!(h.step_until(T, |h| !h.app.tasks.is_running("Auto Import")));
@@ -417,11 +427,13 @@ fn auto_import_tries_again_a_photo_whose_copy_was_partial_when_tried() {
     };
     std::fs::create_dir_all(dir.path("watch")).unwrap();
     std::fs::write(dir.path("watch/w.png"), &full[..full.len() / 2]).unwrap();
+    age(&dir.path("watch/w.png"));
     h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
     let tried = |h: &Headless| h.app.session.auto_import_tried.keys().any(|k| k.ends_with("w.png"));
     assert!(h.step_until(T, |h| tried(h) && h.app.import.is_none()), "the partial file is tried");
     assert_eq!(photos(&h), 0, "and can't be read");
     std::fs::write(dir.path("watch/w.png"), &full).unwrap();
+    age(&dir.path("watch/w.png"));
     assert!(h.step_until(T, |h| photos(h) == 1), "the finished copy arrives: {}", photos(&h));
     h.app.session.import_defaults.auto_folder = None;
 }
@@ -469,6 +481,7 @@ fn auto_import_notes_a_watched_folder_it_cannot_read() {
     h.app.session.import_defaults.auto_folder = Some(watch.clone());
     assert!(h.step_until(T, |h| h.app.ui.auto_import_error.is_some()), "back to the missing folder: noted again");
     write_png(&dir.path("watch/w.png"), 3);
+    age(&dir.path("watch/w.png"));
     assert!(h.step_until(T, |h| h.app.ui.auto_import_error.is_none()), "readable again: the note goes");
     assert!(h.step_until(T, |h| photos(h) == 1), "and the photo arrives");
     h.app.session.import_defaults.auto_folder = None;
@@ -535,4 +548,20 @@ fn cancelled_auto_import_leaves_its_unread_files_for_the_next_scan() {
     h.app.session.activity.cancel(id).unwrap();
     assert!(h.step_until(T, |h| h.app.import.is_none()), "the import ends");
     assert!(!h.app.session.auto_import_tried.contains_key(&unread), "the file can be tried again");
+}
+
+/// A file the import skipped as still being copied in is released by the Auto Import that was handed it
+/// (a later scan offers it again after the first, immediate retry), not marked tried for good.
+#[test]
+fn auto_import_offers_a_file_that_was_still_being_copied_again() {
+    let dir = Scratch::new("auto-copying");
+    let mut h = app(&dir);
+    let part = dir.path("watch/w.png.part");
+    write_png(&part, 3);
+    h.app.session.auto_import_tried.insert(part.clone(), std::fs::metadata(&part).unwrap().len());
+    h.app.import = Some(crate::import::ImportTask::new(vec![part.clone()], json!({"mode": "add"}), 0, false).auto());
+    assert!(h.step_until(T, |h| h.app.import.is_none()), "the import ends");
+    assert_eq!(photos(&h), 0, "a file being copied in is not imported");
+    assert!(!h.app.session.auto_import_tried.contains_key(&part), "and is offered again");
+    assert_eq!(h.app.session.auto_import_retries.attempts(&part), 1);
 }

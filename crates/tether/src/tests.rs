@@ -46,11 +46,7 @@ fn session_file_round_trips_and_damage_is_reported() {
     assert_eq!(StudioSession::load(&d).unwrap(), None);
     std::fs::write(d.join(FILE), b"[1,").unwrap();
     assert!(StudioSession::load(&d).is_err());
-    std::fs::write(d.join("f.jpg"), b"x").unwrap();
-    std::fs::write(d.join(".hidden"), b"x").unwrap();
-    let names: Vec<String> = list_folder(&d).unwrap().into_iter().map(|(p, _)| p).collect();
-    assert!(names.iter().any(|p| p.ends_with("f.jpg")) && !names.iter().any(|p| p.ends_with(".hidden")));
-    assert!(list_folder(&d.join("nope")).is_err());
+    assert!(list_folder_with(&d.join("nope"), |_, _| false).is_err(), "a folder that can't be read is an error, not an empty listing");
 }
 
 #[test]
@@ -99,34 +95,105 @@ fn shots_of_a_failed_import_are_offered_again() {
     s.fresh(&both);
     assert_eq!(s.fresh(&both).len(), 2);
     assert!(s.fresh(&both).is_empty(), "taken");
-    s.retry(&["/in/a.cr3".to_string()]);
+    assert!(s.retry(&["/in/a.cr3".to_string()]).is_empty());
     assert_eq!(s.taken(), 1);
     assert!(s.fresh(&both).is_empty(), "first sight again");
     assert_eq!(s.fresh(&both), vec!["/in/a.cr3"], "and again once it holds still");
-    s.retry(&["/in/never-seen".to_string()]);
+    assert!(s.retry(&["/in/never-seen".to_string()]).is_empty());
     assert_eq!(s.taken(), 2);
 }
 
-/// The hook leaves out what the caller says is hidden, besides dot-prefixed names.
+/// The file's name, whichever separator the platform's paths use.
+fn name_of(p: &str) -> String {
+    std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// The listing is the caller's hidden rule over the folder's regular files (the crate has no rule
+/// of its own: a dot name is the caller's to hide), and carries each file's size and time.
 #[test]
 fn the_callers_hidden_rule_applies_to_the_folder_listing() {
     let d = lcc_testkit::TempDir::new("lcc-tether-hidden");
     for n in ["a.cr3", "b.cr3", ".c.cr3"] {
-        std::fs::write(d.join(n), b"x").unwrap();
+        std::fs::write(d.join(n), b"xy").unwrap();
     }
+    std::fs::create_dir(d.join("folder.cr3")).unwrap();
     let names = |hide: &str| -> Vec<String> {
         let hide = hide.to_string();
-        list_folder_with(&d, move |e| e.file_name().to_string_lossy() == hide)
-            .unwrap()
-            .into_iter()
-            .map(|(p, _)| p.rsplit('/').next().unwrap_or("").to_string())
-            .collect()
+        list_folder_with(&d, move |e, _| e.file_name().to_string_lossy() == hide).unwrap().into_iter().map(|(p, _)| name_of(&p)).collect()
     };
-    assert_eq!(names("none"), ["a.cr3", "b.cr3"]);
-    assert_eq!(names("b.cr3"), ["a.cr3"]);
-    let sig = list_folder(&d).unwrap()[0].1;
-    assert_eq!(sig.size, 1);
+    assert_eq!(names("none"), [".c.cr3", "a.cr3", "b.cr3"], "no rule of its own, and a folder is not a shot");
+    assert_eq!(names("b.cr3"), [".c.cr3", "a.cr3"]);
+    assert_eq!(names(".c.cr3"), ["a.cr3", "b.cr3"]);
+    // the rule is given the file's own metadata (no second look at the file system)
+    let by_size: Vec<String> = list_folder_with(&d, |_, m| m.len() == 2).unwrap().into_iter().map(|(p, _)| p).collect();
+    assert!(by_size.is_empty());
+    let sig = list_folder_with(&d, |_, _| false).unwrap()[0].1;
+    assert_eq!(sig.size, 2);
     assert!(sig.modified.is_some(), "the listing carries the modification time");
+}
+
+/// The listing is in path order, whatever order the file system returns the names in (many files,
+/// created backwards, so a listing that kept the directory's order would show it).
+#[test]
+fn the_folder_listing_is_sorted() {
+    let d = lcc_testkit::TempDir::new("lcc-tether-sorted");
+    let want: Vec<String> = (0..40).map(|i| format!("img{i:02}.cr3")).collect();
+    for n in want.iter().rev() {
+        std::fs::write(d.join(n), b"x").unwrap();
+    }
+    let got: Vec<String> = list_folder_with(&d, |_, _| false).unwrap().into_iter().map(|(p, _)| name_of(&p)).collect();
+    assert_eq!(got, want);
+}
+
+/// A shot whose import didn't run is offered again after the wait; one that keeps failing is given
+/// up on at `MAX_ATTEMPTS` (just below, at, above), stays taken and is said once; a shot the session
+/// never took is not its to retry.
+#[test]
+fn a_shot_that_keeps_failing_is_given_up_on() {
+    let mut s = StudioSession::new("Shoot", "/in");
+    let shot = l(&[("/in/a.cr3", 5)]);
+    let path = vec!["/in/a.cr3".to_string()];
+    assert!(s.retry_at(&["/in/never-seen".to_string()], clock(1)).is_empty(), "not taken: nothing to retry");
+    assert_eq!(s.attempts("/in/never-seen"), 0);
+    // each round is a long time after the last (every wait is over): seen afresh, settled, taken, failed
+    let mut now = clock(1_000_000);
+    for tries in 1..lcc_watch::MAX_ATTEMPTS {
+        s.fresh_at(&shot, now);
+        assert_eq!(s.fresh_at(&shot, now), path, "taken (try {tries})");
+        assert!(s.retry_at(&path, now).is_empty(), "failure {tries} is retried");
+        assert_eq!(s.taken(), 0);
+        now += std::time::Duration::from_secs(10_000);
+    }
+    assert_eq!(s.attempts("/in/a.cr3"), lcc_watch::MAX_ATTEMPTS - 1, "just below the bound");
+    s.fresh_at(&shot, now);
+    assert_eq!(s.fresh_at(&shot, now), path);
+    assert_eq!(s.retry_at(&path, now), path, "the last failure gives up and says so");
+    assert_eq!(s.taken(), 1, "and the shot stays taken");
+    let later = now + std::time::Duration::from_secs(10_000_000);
+    assert!(s.fresh_at(&shot, later).is_empty() && s.fresh_at(&shot, later).is_empty(), "never offered again");
+    assert_eq!(s.retry_at(&path, now), path, "above the bound: still given up");
+    // a shot that got in starts over
+    s.done(&path);
+    assert_eq!(s.attempts("/in/a.cr3"), 0);
+}
+
+/// A shot waiting for its next try is left out of the looks until the wait is over.
+#[test]
+fn a_retried_shot_waits_for_its_backoff() {
+    let mut s = StudioSession::new("Shoot", "/in");
+    let shot = l(&[("/in/a.cr3", 5)]);
+    let t0 = clock(5_000);
+    let path = vec!["/in/a.cr3".to_string()];
+    for _ in 0..2 {
+        s.fresh_at(&shot, t0);
+        assert_eq!(s.fresh_at(&shot, t0), path);
+        s.retry_at(&path, t0);
+    }
+    // the second failure waits 4 s
+    assert!(s.fresh_at(&shot, t0 + std::time::Duration::from_secs(3)).is_empty());
+    assert!(s.fresh_at(&shot, t0 + std::time::Duration::from_secs(3)).is_empty(), "two looks inside the wait: not offered");
+    assert!(s.fresh_at(&shot, t0 + std::time::Duration::from_secs(4)).is_empty(), "due: first sight again");
+    assert_eq!(s.fresh_at(&shot, t0 + std::time::Duration::from_secs(5)), path, "and settled");
 }
 
 /// A session file written before the settle rule was shared (it held a `seen` map) still loads.

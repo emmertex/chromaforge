@@ -41,6 +41,9 @@ pub struct StudioSession {
     vouched: BTreeSet<String>,
     /// Shots seen but not yet settled ([`lcc_watch`]); an older session file's `seen` is ignored.
     settle: lcc_watch::Settle<String>,
+    /// Shots whose import didn't run or didn't finish (see [`StudioSession::retry`]): how often they
+    /// were tried and when the next try is due, so a shot that never gets in is not tried for ever.
+    retries: lcc_watch::Retries<String>,
 }
 
 pub(crate) fn write_atomic(path: &Path, body: &[u8], write: &mut dyn FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<(), String> {
@@ -68,21 +71,18 @@ pub fn safe_session_name(s: &str) -> String {
 /// ([`lcc_watch`]) settles them by.
 pub type Listing = Vec<(String, lcc_watch::Sig)>;
 
-/// The regular files of `folder` (links followed) whose names don't start with `.`, sorted.
-pub fn list_folder(folder: &Path) -> Result<Listing, String> {
-    list_folder_with(folder, |_| false)
-}
-
-/// [`list_folder`] that also leaves out the entries `hidden` says are (the engine passes the
-/// operating system's own notion, so a hidden file is left out here as in Auto Import).
-pub fn list_folder_with(folder: &Path, hidden: impl Fn(&std::fs::DirEntry) -> bool) -> Result<Listing, String> {
+/// The regular files of `folder` (links followed), sorted, leaving out every entry `hidden` says
+/// is (given the entry and its link-followed metadata): the caller's one rule for what is hidden.
+/// The engine passes the one Auto Import's top-level listing uses (`walk::is_hidden_listed`, a dot
+/// name or the operating system's hidden attribute); this crate has no rule of its own, so the two
+/// listings can't disagree.
+pub fn list_folder_with(folder: &Path, hidden: impl Fn(&std::fs::DirEntry, &std::fs::Metadata) -> bool) -> Result<Listing, String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut out: Listing = rd
         .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && !hidden(e))
         .filter_map(|e| {
             let m = std::fs::metadata(e.path()).ok()?;
-            m.is_file().then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
+            (m.is_file() && !hidden(&e, &m)).then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
         .take(MAX_LISTING)
         .collect();
@@ -119,7 +119,8 @@ impl StudioSession {
 
     /// [`StudioSession::fresh`] as of `now` (the clock the shots' modification times are held against).
     pub fn fresh_at(&mut self, listing: &[(String, lcc_watch::Sig)], now: std::time::SystemTime) -> Vec<String> {
-        let candidates = listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p)).map(|(p, sig)| {
+        // (a shot waiting for its next try is not looked at: it is seen afresh once that is due)
+        let candidates = listing.iter().take(MAX_LISTING).filter(|(p, _)| !self.taken.contains(p) && self.retries.due(p, now)).map(|(p, sig)| {
             // a shot the link wrote is complete: its time is not waited for
             let sig = if self.vouched.contains(p) { lcc_watch::Sig::sized(sig.size) } else { *sig };
             (p.clone(), sig)
@@ -144,13 +145,46 @@ impl StudioSession {
         }
     }
 
-    /// Shots [`StudioSession::fresh`] handed out whose import didn't run (it failed as a whole):
-    /// they are offered again once they settle again, instead of being lost to the session.
-    pub fn retry(&mut self, paths: &[String]) {
+    /// Shots [`StudioSession::fresh`] handed out whose import didn't run or didn't finish (it failed
+    /// as a whole, or the shot was still being copied or its drive stopped responding): they are
+    /// offered again once they settle again and their wait is over (the first retry at once, then
+    /// 4 s, 8 s, ... up to 5 minutes), instead of being lost to the session. A shot that fails
+    /// [`lcc_watch::MAX_ATTEMPTS`] times is given up on: it stays taken, and is returned here for
+    /// the caller to say so once.
+    pub fn retry(&mut self, paths: &[String]) -> Vec<String> {
+        self.retry_at(paths, std::time::SystemTime::now())
+    }
+
+    /// [`StudioSession::retry`] as of `now`.
+    pub fn retry_at(&mut self, paths: &[String], now: std::time::SystemTime) -> Vec<String> {
+        let mut gave_up = Vec::new();
         for p in paths {
-            self.taken.remove(p);
-            self.settle.forget(p);
+            // a shot this session doesn't hold (never handed out) is not its to retry
+            if !self.taken.contains(p) {
+                continue;
+            }
+            match self.retries.failed_at(p, now) {
+                lcc_watch::Retry::After(_) => {
+                    self.taken.remove(p);
+                    self.settle.forget(p);
+                }
+                lcc_watch::Retry::GaveUp => gave_up.push(p.clone()),
+            }
         }
+        gave_up
+    }
+
+    /// Shots that got in (or are settled for good): their tries start over, should a file of that
+    /// name come again.
+    pub fn done(&mut self, paths: &[String]) {
+        for p in paths {
+            self.retries.clear(p);
+        }
+    }
+
+    /// How many tries of `path` have failed.
+    pub fn attempts(&self, path: &str) -> u32 {
+        self.retries.attempts(&path.to_string())
     }
 
     pub fn skip_existing(&mut self, listing: &[(String, lcc_watch::Sig)]) {

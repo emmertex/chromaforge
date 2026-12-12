@@ -24,7 +24,7 @@ fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
 }
 
 /// FS half of `library.autoImportScan` (called on worker thread).
-pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
+pub fn list_auto_import_folder(folder: &str) -> std::result::Result<AutoImportListing, String> {
     AutoImportScope { folder: folder.to_string(), subfolders: false, skip: None }.list()
 }
 
@@ -36,11 +36,29 @@ pub struct AutoImportScope {
     pub skip: Option<std::path::PathBuf>,
 }
 
+/// What an Auto Import listing found: each file with the size and modification time the watched-folder
+/// rule settles it by (read once, with the listing), and whether the listing stopped at a limit (there
+/// may be more files, which are not looked at until earlier entries leave the folder).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoImportListing {
+    pub files: Vec<(String, lcc_watch::Sig)>,
+    pub truncated: bool,
+}
+
+impl AutoImportListing {
+    /// The `library.autoImportScan` params that hand this listing to the command (`listing`,
+    /// `scanLimited`, and `start`: whether the command imports, or returns the import for the caller to run).
+    pub fn params(&self, start: bool) -> Value {
+        json!({"listing": crate::walk::listing_value(&self.files), "scanLimited": self.truncated, "start": start})
+    }
+}
+
 impl AutoImportScope {
     /// Bounded walk: skips hidden entries and library dir, follows folder links once, skips unreadable subfolders.
-    pub fn list(&self) -> std::result::Result<Vec<(String, u64)>, String> {
+    pub fn list(&self) -> std::result::Result<AutoImportListing, String> {
         if !self.subfolders {
-            return list_top_level(&self.folder);
+            let (files, truncated) = list_top_level_capped(&self.folder, crate::import::AUTO_IMPORT_ENTRIES)?;
+            return Ok(AutoImportListing { files, truncated });
         }
         let root = std::path::Path::new(&self.folder);
         // the watched folder itself must be readable, as without subfolders
@@ -48,54 +66,75 @@ impl AutoImportScope {
         let limits = crate::walk::Limits { max_depth: crate::import::AUTO_IMPORT_DEPTH, max_entries: crate::import::AUTO_IMPORT_ENTRIES };
         let keep = |f: &std::path::Path| f.parent() == Some(root) || crate::import::is_supported(f);
         let w = crate::walk::files_in(root, self.skip.as_deref(), limits, keep);
-        if w.truncated {
-            log::warn!(
-                "auto import: stopped looking in {} after {} entries (limits: {} entries, {} folder levels)",
-                self.folder,
-                w.entries,
-                limits.max_entries,
-                limits.max_depth
-            );
-        }
-        Ok(w.files
+        let files = w
+            .files
             .into_iter()
             .filter_map(|p| {
-                // through a link: its target's type and size
+                // through a link: its target's type, size and time
                 let m = std::fs::metadata(&p).ok()?;
-                m.is_file().then(|| (p.to_string_lossy().to_string(), m.len()))
+                m.is_file().then(|| (p.to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
             })
-            .collect())
+            .collect();
+        Ok(AutoImportListing { files, truncated: w.truncated })
     }
-}
-
-fn list_top_level(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
-    let (files, truncated) = list_top_level_capped(folder, crate::import::AUTO_IMPORT_ENTRIES)?;
-    if truncated {
-        log::warn!("auto import: stopped looking in {folder} after {} entries (the limit)", crate::import::AUTO_IMPORT_ENTRIES);
-    }
-    Ok(files)
 }
 
 /// The watched folder's own files, reading at most `max_entries` directory entries (as the walk does
 /// below the top: a folder of millions of entries can't grow the listing without bound); whether it
 /// stopped there. The entries past the limit are not looked at until earlier ones leave the folder.
-pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::result::Result<(Vec<(String, u64)>, bool), String> {
+/// Hidden entries are left out by [`crate::walk::is_hidden_listed`], the rule tethered capture's
+/// listing uses too.
+pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::result::Result<(Vec<(String, lcc_watch::Sig)>, bool), String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
     let mut entries = rd.flatten();
-    let files: Vec<(String, u64)> = entries
+    let files: Vec<(String, lcc_watch::Sig)> = entries
         .by_ref()
         .take(max_entries)
         .filter_map(|e| {
-            let path = e.path();
-            // through a link: its target's type and size
-            let m = std::fs::metadata(&path).ok()?;
-            // but a link's own hidden attribute, not its target's, as in a folder walk
-            let hidden =
-                if e.file_type().is_ok_and(|t| t.is_symlink()) { crate::walk::is_hidden_entry(&e) } else { crate::walk::is_hidden_with(&path, &m) };
-            (m.is_file() && !hidden).then(|| (path.to_string_lossy().to_string(), m.len()))
+            // through a link: its target's type, size and time
+            let m = std::fs::metadata(e.path()).ok()?;
+            (m.is_file() && !crate::walk::is_hidden_listed(&e, &m))
+                .then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
         .collect();
     Ok((files, entries.next().is_some()))
+}
+
+/// The library's photos by the path of the file they came from (a copy's source is not among them:
+/// the photo's file is the copy), as photo ids.
+pub(crate) fn known_paths(catalog: &lcc_catalog::Catalog) -> std::collections::HashMap<String, u64> {
+    catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            lcc_catalog::Source::File { path } => Some((path.clone(), p.id.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The parts of a `library.import` report besides what got in that both watched-folder hosts (Auto
+/// Import's scan, tethered capture's) pass on to their caller under the report's own names.
+pub(crate) const WATCHED_REPORT_KEYS: [&str; 6] = ["warnings", "failed", "duplicates", "interrupted", "still_copying", "skippedByPlugin"];
+
+/// The files of a `library.import` report that didn't get in for a reason outside the file, so a
+/// later look should offer them again (both watched-folder hosts, Auto Import and tethered capture,
+/// read the report with this one function): those still being copied in, and those a drive that
+/// stopped responding or the app's stopped file reader kept out (nothing was done to them). A file
+/// whose copy was left unfinished is not among them (it may have landed; importing it again could copy it
+/// twice), nor are the files that failed for their own reasons (they would fail again).
+pub fn retryable_files(report: &Value) -> Vec<String> {
+    use crate::import::Interruption;
+    let strings = |k: &str| -> Vec<String> {
+        report.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+    };
+    let mut out = strings("still_copying");
+    for i in report.get("interrupted").and_then(Value::as_array).into_iter().flatten() {
+        let why = i.get("why").and_then(|w| serde_json::from_value::<Interruption>(w.clone()).ok());
+        if let (Some(path), Some(Interruption::VolumeNotResponding | Interruption::SchedulerStopped)) = (i.get("path").and_then(Value::as_str), why) {
+            out.push(path.to_string());
+        }
+    }
+    out
 }
 
 pub struct ImportRequest {
@@ -2906,46 +2945,66 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait: a file is added once two scans find the same size and modification time and it has been left alone for 2 seconds) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], failed?, duplicates? (as library.import), import?}",
+            "{listing?: [[path, size, modified?]] (the folder as listed by the caller, e.g. on a worker thread: sizes, and modification times in nanoseconds since 1970, which a file without settles by size alone), scanLimited?: bool (the caller's listing stopped at a limit), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait: a file is added once two scans find the same size and modification time and it has been left alone for 2 seconds) → {imported, folder, scanLimited: bool (the listing stopped at its limit: files past it are not looked at until earlier ones leave the folder), warnings?: [{path, code, profile?, mode?, fields?}], failed?, duplicates?, interrupted?, still_copying?, skippedByPlugin? (as library.import), gaveUp?: [path] (files tried again and again whose import never ran: left alone until they change), import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_active_folder().cloned() else { return Ok(json!({"imported": [], "folder": null})) };
                 let scope = s.auto_import_scope();
                 // only files that stopped growing: a file still being written is left for later
-                let known: std::collections::HashSet<String> = s
-                    .catalog
-                    .photos()
-                    .filter_map(|p| match &p.source {
-                        lcc_catalog::Source::File { path } => Some(path.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                // the folder's files and sizes: listed here, or already listed on a worker thread (the app)
-                let listing: Vec<(String, u64)> = match p.get("listing").and_then(Value::as_array) {
-                    Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))).collect(),
-                    None => match &scope {
-                        Some(sc) => sc.list(),
-                        None => list_auto_import_folder(&folder),
+                let known = known_paths(&s.catalog);
+                // the folder's files, sizes and times: listed here, or already listed on a worker thread (the app)
+                let (listing, limited) = match crate::walk::parse_listing(p.get("listing")) {
+                    Some(l) => (l, bool_or(p, "scanLimited", false)),
+                    None => {
+                        let l = match &scope {
+                            Some(sc) => sc.list(),
+                            None => list_auto_import_folder(&folder),
+                        }
+                        .map_err(|e| bad("library.autoImportScan", e))?;
+                        (l.files, l.truncated)
                     }
-                    .map_err(|e| bad("library.autoImportScan", e))?,
                 };
+                // said once when it changes, not every scan
+                if limited != s.auto_import_limited {
+                    s.auto_import_limited = limited;
+                    if limited {
+                        log::warn!(
+                            "auto import: stopped looking in {folder} at the limit: photos past it wait until earlier entries leave the folder"
+                        );
+                    } else {
+                        log::info!("auto import: the watched folder is within the listing limit again: {folder}");
+                    }
+                }
                 // each file is tried once at a size and modification time (a non-photo isn't
                 // retried every scan); one that changed since (a partial copy that went on, #1302,
                 // or one preallocated at its final size and filled in later) is tried again. The
                 // watched-folder rule settles by that same size and time, and waits until the file
                 // has been left alone for `lcc_watch::QUIET`.
-                let candidates: Vec<(String, lcc_watch::Sig)> = listing
-                    .into_iter()
-                    .filter(|(ps, _)| !known.contains(ps))
-                    .filter_map(|(ps, size)| {
-                        let modified = std::fs::metadata(&ps).and_then(|m| m.modified()).ok();
-                        let sig = lcc_watch::Sig::new(size, modified);
-                        (s.auto_import_tried.get(&ps) != Some(&tried_stamp(&sig))).then_some((ps, sig))
-                    })
-                    .collect();
+                let now = std::time::SystemTime::now();
+                let mut candidates: Vec<(String, lcc_watch::Sig)> = Vec::new();
+                for (ps, sig) in listing {
+                    if known.contains_key(&ps) {
+                        // (it got in: its tries are over)
+                        s.auto_import_retries.clear(&ps);
+                        continue;
+                    }
+                    match s.auto_import_tried.get(&ps) {
+                        Some(t) if *t == tried_stamp(&sig) => {}
+                        tried => {
+                            // a file that changed since it was tried starts over, whatever its tries came to
+                            if tried.is_some() {
+                                s.auto_import_retries.clear(&ps);
+                            }
+                            // (one waiting for its next try is not looked at until it is due)
+                            if s.auto_import_retries.due(&ps, now) {
+                                candidates.push((ps, sig));
+                            }
+                        }
+                    }
+                }
                 let fresh = s.auto_import_settle.look(candidates);
                 if fresh.is_empty() {
-                    return Ok(json!({"imported": [], "folder": folder}));
+                    return Ok(json!({"imported": [], "folder": folder, "scanLimited": limited}));
                 }
                 for (f, sig) in &fresh {
                     s.auto_import_tried.insert(f.clone(), tried_stamp(sig));
@@ -2984,20 +3043,35 @@ pub fn specs() -> Vec<CommandSpec> {
                 let r = s.execute("library.import", &params);
                 // arriving photos don't take over the selection
                 s.selection = sel;
-                // an import that failed as a whole: its files are tried again by the next scans
+                // an import that failed as a whole: its files are tried again by the next scans, a
+                // few times (then given up on, and said)
                 let r = match r {
                     Ok(r) => r,
                     Err(e) => {
-                        s.auto_import_retry(&fresh);
-                        return Err(e);
+                        let gave_up = s.auto_import_retry(&fresh);
+                        return Err(if gave_up.is_empty() {
+                            e
+                        } else {
+                            crate::EngineError::Other(format!(
+                                "{e} (given up on {} files after {} tries: they are tried again when they change or the app restarts)",
+                                gave_up.len(),
+                                lcc_watch::MAX_ATTEMPTS
+                            ))
+                        });
                     }
                 };
-                let mut result = json!({"imported": r["imported"], "folder": folder});
-                // (the files that failed or were duplicates are not tried again until they change)
-                for key in ["warnings", "failed", "duplicates"] {
+                let mut result = json!({"imported": r["imported"], "folder": folder, "scanLimited": limited});
+                // (a file that failed for its own reasons or was a duplicate is not tried again until it
+                // changes; one that was still being copied, or that a drive that stopped responding kept
+                // out, is offered again)
+                for key in WATCHED_REPORT_KEYS {
                     if let Some(v) = r.get(key) {
                         result[key] = v.clone();
                     }
+                }
+                let gave_up = s.auto_import_retry(&retryable_files(&r));
+                if !gave_up.is_empty() {
+                    result["gaveUp"] = json!(gave_up);
                 }
                 Ok(result)
             }
