@@ -28,7 +28,7 @@
 use lcc_catalog::PhotoId;
 use lcc_layout::grid::Grid;
 use lcc_layout::{Cell, CellKind, Color, Fit, Insets, MAX_CELLS, MAX_PAGE_PT, MAX_PAGES, Page, PageLayout, Rect, Size, Stroke};
-use lcc_print::{Destination, LayoutStyle, PrintIntent, PrintMedia, PrintSettings, PrintSharpening};
+use lcc_print::{CutGuides, Destination, LayoutStyle, PrintIntent, PrintMedia, PrintSettings, PrintSharpening};
 
 use crate::preset_import::{Lua, parse_lua};
 
@@ -75,7 +75,10 @@ pub(crate) fn saved_print(content: &str, photo: &dyn Fn(i64) -> Option<PhotoId>,
             if flag(es, "photoBorder") {
                 notes.push("its photo border has no equivalent and is left out".into());
             }
-            s.options.crop_marks = flag(es, "cutLinesOn");
+            // a package's cut lines are its Cut Guides (a package has no page crop marks)
+            if flag(es, "cutLinesOn") {
+                s.options.cut_guides = CutGuides::Lines;
+            }
             let fit = if s.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
             let pages = package_pages(es, fit, custom.then_some(photo), &mut notes)?;
             if custom {
@@ -402,6 +405,38 @@ mod tests {
         assert_eq!((s.job.dpi, s.job.jpeg_quality, s.job.sharpening, s.job.media), (300.0, 100, PrintSharpening::Low, PrintMedia::Matte));
         assert_eq!(s.options.background, lcc_layout::WHITE, "an inactive background colour stays white");
         assert!(matches!(s.layout, LayoutStyle::CustomPackage { .. }));
+    }
+
+    /// A package's cut lines are its Cut Guides: the package has no page crop marks (the Page
+    /// panel offers none), so the flag must not be left behind where nothing can switch it off.
+    #[test]
+    fn a_packages_cut_lines_become_cut_guides() {
+        let cells = cell(0.0, 0.0, 100.0, 100.0, Some(100), 1);
+        let off = saved_print(&custom(&cells), &photos, &[]).unwrap();
+        let s = settings(&doc(&off));
+        assert_eq!((s.options.cut_guides, s.options.crop_marks), (CutGuides::Off, false));
+        assert!(custom(&cells).contains("autorotate = true,"));
+        let on = saved_print(&custom(&cells).replace("autorotate = true,", "autorotate = true,\n\t\t\tcutLinesOn = true,"), &photos, &[]).unwrap();
+        let s = settings(&doc(&on));
+        assert_eq!((s.options.cut_guides, s.options.crop_marks), (CutGuides::Lines, false));
+        assert!(!s.page_crop_marks());
+        // the Custom Package's guides reach its pages
+        let built = s.build(&[]).unwrap();
+        assert!(built.pages[0].cells.iter().any(|c| matches!(c.kind, CellKind::Graphic(_))));
+        // an explicit `cutLinesOn = false` is the same as none at all
+        let no = saved_print(&custom(&cells).replace("autorotate = true,", "autorotate = true,\n\t\t\tcutLinesOn = false,"), &photos, &[]).unwrap();
+        assert_eq!(settings(&doc(&no)).options.cut_guides, CutGuides::Off);
+        // a Picture Package shares the branch: its cut lines become Cut Guides too, and it repeats each photo
+        let picture = |lines: bool| {
+            let mut text = custom(&cells).replace(CUSTOM_PACKAGE, PICTURE_PACKAGE);
+            if lines {
+                text = text.replace("autorotate = true,", "autorotate = true,\n\t\t\tcutLinesOn = true,");
+            }
+            settings(&doc(&saved_print(&text, &photos, &[PhotoId(7)]).unwrap()))
+        };
+        let (with, without) = (picture(true), picture(false));
+        assert_eq!((with.options.cut_guides, without.options.cut_guides), (CutGuides::Lines, CutGuides::Off));
+        assert!(with.image.repeat_one && !with.page_crop_marks());
     }
 
     /// Print sharpening counts from 1 (Low) to 3 (High); off wins over the strength.

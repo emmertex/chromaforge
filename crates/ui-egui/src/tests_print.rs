@@ -151,6 +151,9 @@ fn packages_offer_cut_guides_and_single_image_crop_marks() {
     assert!(has(&h, "print:cropMarks") && !has(&h, "print:cutGuides:Lines"));
     click(&mut h, "print:style:1");
     assert!(!has(&h, "print:cropMarks"), "a package has no page crop marks");
+    // a Crop Marks setting saved with it (or left from Single Image) changes nothing the panel hides
+    cmd(&mut h, "printui.set", json!({"settings": {"options": {"cropMarks": true}}}));
+    assert!(!has(&h, "print:cropMarks") && h.app.print.settings.options.crop_marks && !h.app.print.settings.page_crop_marks());
     for (label, want) in [("Lines", lcc_print::CutGuides::Lines), ("Crop Marks", lcc_print::CutGuides::CropMarks), ("Off", lcc_print::CutGuides::Off)]
     {
         click_in_view(&mut h, &format!("print:cutGuides:{label}"));
