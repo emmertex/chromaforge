@@ -9,30 +9,55 @@
 //! - **missing** photos: library photos in the folder whose file is gone (the Missing Photos rule,
 //!   [`crate::cmd::missing::checked_path`]);
 //! - **metadata** updates: photos whose XMP sidecar file was saved after the photo came into the
-//!   library or was last edited here, and says something the library doesn't (rating, flag,
-//!   label, metadata, capture time or develop settings). Reading one makes the sidecar win, as
-//!   Read Metadata from File does. Embedded XMP in a raw is not a sidecar and is not looked at.
+//!   library or was last edited here (and, for a photo the library has read the sidecar of or
+//!   written it for, is no longer the file the library last had), and says something the library
+//!   doesn't: anything a read of it would change ([`crate::sidecar::carried`]: rating, flag,
+//!   label, metadata, capture time, develop settings, quality and culling scores, a clip's trim and
+//!   poster). Reading one makes the sidecar win, as Read Metadata from File does. Embedded XMP in
+//!   a raw is not a sidecar and is not looked at.
 //!
 //! [`synchronize`] then imports the new files (in place), relinks the moved photos, moves the
 //! missing photos to Recently Deleted and reads the metadata updates — each only when chosen — as
 //! one undo step. It runs in halves ([`SyncJob`]) so that, in the app, every file it reads is
-//! read on a worker thread and only the catalog changes happen on the UI thread — with what every
-//! command does after them there: the library's durable save and, with XMP auto-write on, the
-//! sidecars of the photos whose metadata was read.
+//! read on a worker thread (a sidecar's stat taken there too, before it is read) and only the
+//! catalog changes happen on the UI thread — with what every command does after them there: the
+//! library's durable save and, with XMP auto-write on, the sidecars of the photos the run
+//! imported (not of those it read a sidecar onto: that would add the library's `lc:settings` to
+//! another app's `crs:` settings, issue #934).
+//!
+//! Metadata updates are read in one of two ways ([`SyncChoice`]). `read_metadata` takes every one
+//! (the sidecar wins over what the library holds; the photos whose own unsynced changes it
+//! replaced are in [`SyncReport::replaced`]). `auto_read` is the library's automatic read
+//! (`photo.autoReadMetadata`, run by [`SyncCommit::finish`]): a sidecar another app changed while
+//! the photo stood still here is read, one changed in both places is a conflict, and what is left
+//! alone is named, typed, in [`SyncReport::skipped`]. The command (`folder.synchronize`) asks for
+//! the second when `readMetadata` is not given and `library.xmpPreferences autoRead` is on; the
+//! app's Synchronize dialog asks for the first only when its box is ticked, and never for the
+//! second (the dialog shows the person's own choices).
 //!
 //! The scan runs without the session ([`SyncInput`] + [`scan_with`]), so the app can run it on a
 //! worker thread: a folder on a sleeping network share must never stall a frame.
 //!
 //! Limits of telling an update from a sidecar that is merely older:
-//! - a sidecar the library itself wrote (auto-write on) agrees with it and is never an update;
+//! - a sidecar the library itself wrote or read (it holds a [`lcc_catalog::XmpStamp`] of it) is an
+//!   update only once another app saved it again, whatever the library has changed since (its
+//!   rating, its scores…); a photo with no stamp has only the dates to go by:
 //! - the library records when a photo came in and when its develop settings last changed, not
-//!   when its rating, flag, label or metadata did: a sidecar another app saved, followed by such
-//!   a change made here (with auto-write off), is listed as an update, and reading it puts the
-//!   older value back. Reading updates is therefore never the default;
+//!   when its rating, flag, label, metadata or scores did: a sidecar another app saved, followed
+//!   by such a change made here, on a photo the library holds no stamp for, is listed as an
+//!   update, and reading it puts the older value back. That is why the explicit read is never the
+//!   default, and why the automatic read leaves a photo with no stamp alone
+//!   ([`SyncSkipWhy::NoRecord`]);
+//! - plug-in custom fields in a sidecar are read with it but not compared (they live in the
+//!   plug-ins' own data): a sidecar whose only change is one is not listed;
+//! - a field another app emptied or removed is no update: a sidecar that says nothing of a field
+//!   (an absent property, which is also what an app that never knew it writes) leaves the
+//!   library's value, so it does not differ;
 //! - times are compared as the clock the session runs with; headless sessions (CLI, MCP) start
 //!   with a fixed clock, so their own times say little;
 //! - a sidecar is found as Read Metadata from File finds it, including the other naming
-//!   scheme's file (`IMG_1.xmp` for `IMG_1.JPG` beside `IMG_1.CR3`).
+//!   scheme's file (`IMG_1.xmp` for `IMG_1.JPG` beside `IMG_1.CR3`) but not one it would refuse
+//!   as another file's (the raw's `IMG_1.xmp` for its JPEG: [`crate::sidecar::StemClaim`]).
 //!
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
@@ -160,7 +185,10 @@ pub struct SyncChoice {
     pub import_duplicates: bool,
     pub relink_moved: bool,
     pub remove_missing: bool,
+    /// Read every metadata update (the sidecar wins).
     pub read_metadata: bool,
+    /// Without `read_metadata`: the library's automatic read of the updates ([`SyncCommit::finish`]).
+    pub auto_read: bool,
 }
 
 impl Default for SyncChoice {
@@ -168,7 +196,7 @@ impl Default for SyncChoice {
     /// library already has), leave the rest to be looked at; and photos whose file moved follow it
     /// (nothing is lost, and undo puts them back).
     fn default() -> Self {
-        SyncChoice { import_new: true, import_duplicates: false, relink_moved: true, remove_missing: false, read_metadata: false }
+        SyncChoice { import_new: true, import_duplicates: false, relink_moved: true, remove_missing: false, read_metadata: false, auto_read: false }
     }
 }
 
@@ -178,16 +206,68 @@ pub struct SyncReport {
     pub imported: usize,
     pub relinked: usize,
     pub removed: usize,
+    /// Sidecars read onto photos, by either way of reading ([`SyncChoice`]).
     pub read: usize,
-    /// (path or photo, why) for what couldn't be done.
+    /// (path or photo, why) for what couldn't be done: a file or a sidecar that could not be read, or the whole
+    /// automatic read failing (the rest of the run is kept). What was left alone on purpose is no failure: [`skipped`](Self::skipped).
     pub failed: Vec<(String, String)>,
     /// What the run could not carry over whole, typed as an import's are ([`crate::import::ImportWarning`], `path` the file
-    /// and `photo` its photo): for a new file the import's own warnings (its saved develop settings that could not be read
-    /// [`crate::import::ImportWarningCode::SettingsUnreadable`], foreign settings with no equivalent here, a Copy as DNG
-    /// that was not made), and for a sidecar read onto a photo its saved develop settings that could not be read (the rest
-    /// of it was applied).
+    /// and `photo` its photo, from whichever way a sidecar was read): for a new file the import's own warnings, and for a
+    /// sidecar read onto a photo everything [`crate::sidecar::SidecarData::read_warnings`] names: its saved develop settings
+    /// that could not be read ([`crate::import::ImportWarningCode::SettingsUnreadable`]), a camera profile or
+    /// foreign settings with no equivalent here, a Copy as DNG that was not made (the rest was applied).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::import::ImportWarning>,
+    /// Photos whose sidecar the automatic read left alone, each with the typed reason ([`SyncSkipWhy`]): the sidecar is
+    /// still there, nothing was lost, and none of it is a failure.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SyncSkipped>,
+    /// The photos the automatic read left as conflicts (changed here and in their sidecar), when it ran and got as far
+    /// as telling; empty if it ran and found none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflicts: Option<Vec<u64>>,
+    /// The photos whose own changes since they were last in step with their sidecar (changed in the library, or in both
+    /// places) the explicit read replaced with what the sidecar says.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<u64>,
+}
+
+/// A photo whose sidecar the automatic read left alone, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SyncSkipped {
+    pub id: u64,
+    pub path: String,
+    pub why: SyncSkipWhy,
+}
+
+/// Why the automatic read left a sidecar alone (a closed set: callers branch on it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncSkipWhy {
+    /// The library has no record of reading or writing this photo's sidecar ([`lcc_catalog::XmpStatus::Unknown`]), so it
+    /// can't tell which side changed. Read Metadata from File takes it (the sidecar then wins).
+    NoRecord,
+    /// The photo was changed here since the last sync and the file is as the library last had it
+    /// ([`lcc_catalog::XmpStatus::ChangedInCatalog`]): the sidecar is the older side. Save Metadata to File writes the library's.
+    ChangedHere,
+    /// The photo and the sidecar are as they were at the last sync ([`lcc_catalog::XmpStatus::InSync`]): nothing to read.
+    InStep,
+    /// The sidecar is empty or cut off (an app is still writing it); a later look reads it.
+    Incomplete,
+}
+
+impl SyncSkipWhy {
+    /// Why the automatic read leaves a photo in `status` alone; `None` for the two statuses it acts on (a change on disk is
+    /// read, a change on both sides is a conflict).
+    pub fn of(status: lcc_catalog::XmpStatus) -> Option<SyncSkipWhy> {
+        use lcc_catalog::XmpStatus::{ChangedInCatalog, ChangedOnDisk, Conflict, InSync, Unknown};
+        match status {
+            Unknown => Some(SyncSkipWhy::NoRecord),
+            ChangedInCatalog => Some(SyncSkipWhy::ChangedHere),
+            InSync => Some(SyncSkipWhy::InStep),
+            ChangedOnDisk | Conflict => None,
+        }
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -334,16 +414,16 @@ fn same_file(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
 }
 
 /// Whether a photo is the same as far as reading its sidecar goes: its file, its place in the
-/// library and what a sidecar is compared with. Face and pet regions found in the background
+/// library and everything a read of a sidecar can replace ([`crate::sidecar::carried`], the very list the
+/// news check compares), and when its develop settings were last edited. Face and pet regions found in the background
 /// meanwhile don't make a scan stale.
 fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
     }
-    let meta = |p: &Photo| lcc_catalog::Meta { regions: Vec::new(), ..p.meta.clone() };
-    (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)
-        == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, b.rating, b.flag, b.label, &b.captured, &b.edited, &b.develop)
-        && meta(a) == meta(b)
+    (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, &a.edited)
+        == (&b.source, b.deleted, b.local, b.copy_of, &b.content_hash, b.file_size, &b.edited)
+        && crate::sidecar::carried(a, false) == crate::sidecar::carried(b, false)
 }
 
 /// The content a hash stands for: a Duplicate's own hash is the original's plus `:dup<id>`.
@@ -670,19 +750,28 @@ impl Session {
 }
 
 /// Whether `p`'s XMP sidecar file was saved after the library last had its say about the photo
-/// (imported, or edited here) and says something the library doesn't.
+/// (imported, or edited here), is not the file the library last read or wrote (when it holds a stamp of that), and says
+/// something the library doesn't (what reading it would change: [`crate::sidecar::read_changes`]).
 fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing: &Listing) -> bool {
     let Source::File { path } = &p.source else { return false };
-    // ([`crate::sidecar::find_sidecar`], each name looked up in the listing before the disk)
+    // ([`crate::sidecar::find_sidecar`]: each name looked up in the listing before the disk, and only one that is this
+    // photo's own: the stem sidecar of the raw beside a JPEG is the raw's)
     // (a name the listing holds is read for its date next, and one that can't be read is passed
     // over for the next name, as a name that is no file was)
+    let mut claim = crate::sidecar::StemClaim::new(path, naming);
     let found = crate::sidecar::sidecar_candidates(path, naming).find_map(|c| {
         let there = listing.or_ask(listing.is_file(&c), || c.is_file());
         let meta = there.then(|| std::fs::metadata(&c).ok()).flatten().filter(std::fs::Metadata::is_file)?;
-        Some((c, meta))
+        claim.ours(&c).then_some((c, meta))
     });
     let Some((file, meta)) = found else { return false };
     if meta.len() > MAX_SIDECAR_BYTES {
+        return false;
+    }
+    // the file the library last read or wrote (no other app has saved it since) is its own: whatever it differs from the
+    // library by is the library's newer work (a rating changed here, scores found again), not news. Said by the stamp,
+    // since the library records when a photo's rating or scores changed nowhere
+    if p.xmp.is_some_and(|x| !x.disagrees && x.file == Some(crate::sidecar::stat_of(&meta))) {
         return false;
     }
     let saved = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
@@ -694,11 +783,9 @@ fn sidecar_has_news(labels: &Catalog, p: &Photo, naming: SidecarNaming, listing:
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
     let Ok(sc) = crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(p)) else { return false };
     // (no word about an unreadable settings block here: this only asks whether the file changed, on every check of the
-    // folder; the read that applies it, `read_sidecar`, says it)
-    let sc = sc.with_file_orientation(path).resolve_label(labels);
-    let mut q = p.clone();
-    crate::sidecar::merge_into(&mut q, &sc, "");
-    (q.rating, q.flag, q.label, &q.meta, &q.captured, &q.develop) != (p.rating, p.flag, p.label, &p.meta, &p.captured, &p.develop)
+    // folder; the read that applies it says it)
+    let sc = sc.for_photo(p, path).resolve_label(labels);
+    crate::sidecar::read_changes(p, &sc, labels)
 }
 
 /// Act on `changes` as `choice` says, as one undo step ("Synchronize Folder"). A missing photo
@@ -730,8 +817,8 @@ pub struct SyncWork {
     import: Option<(crate::import::ImportJob, Vec<String>)>,
     moved: Vec<FolderMoved>,
     missing: Vec<FolderPhoto>,
-    /// (photo, its file, how its sidecar is named)
-    sidecars: Vec<(PhotoId, String, SidecarNaming, crate::crs::Target)>,
+    /// (photo, its file, how its sidecar is named, the photo as the scan readied it)
+    sidecars: Vec<(PhotoId, String, SidecarNaming, Arc<Photo>)>,
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -752,6 +839,9 @@ pub struct SyncCommit {
     /// them (a big folder makes more steps than it holds). Let go once the steps can't be folded
     /// (another library, an edit in between) and at the end.
     hold: Option<Arc<()>>,
+    /// The photos the automatic read is to look at ([`SyncChoice::auto_read`]): run by [`SyncCommit::finish`], so it is
+    /// the same for every host. `None`: it was not asked for.
+    auto_read: Option<Vec<u64>>,
     report: SyncReport,
 }
 
@@ -764,7 +854,15 @@ pub enum SyncStep {
     /// Missing photos whose file is still gone.
     Remove(Vec<PhotoId>),
     /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
-    Sidecars(Vec<(PhotoId, String, std::result::Result<crate::sidecar::SidecarData, String>)>),
+    Sidecars(Vec<(PhotoId, String, std::result::Result<SidecarFile, String>)>),
+}
+
+/// A sidecar read on the worker thread: what it says, and the file as it was when it was read.
+pub struct SidecarFile {
+    pub data: crate::sidecar::SidecarData,
+    /// Its size and time, taken before the file was read, so that what is stamped "in step" never outruns what was read
+    /// (a file another app saves meanwhile shows as changed at the next sync). `None`: not a file.
+    pub stat: Option<lcc_catalog::SidecarStat>,
 }
 
 impl SyncJob {
@@ -783,6 +881,8 @@ impl SyncJob {
             Vec::new()
         };
         let FolderChanges { new, missing, metadata, moved, probes, .. } = changes;
+        // (the explicit read takes every update, so the automatic one has nothing left to do)
+        let auto_read = (choice.auto_read && !choice.read_metadata).then(|| metadata.iter().map(|m| m.id).collect::<Vec<u64>>());
         let opts = ImportOptions { mode: ImportMode::Add, import_duplicates: choice.import_duplicates, ..Default::default() };
         // (the new files first: of two copies of one new picture, the first found keeps the content's key)
         let files: Vec<String> = new.into_iter().map(|c| c.path).chain(importing).collect();
@@ -801,7 +901,7 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
-                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
+                    Some((p.id, m.path, naming, Arc::clone(p)))
                 })
                 .collect()
         } else {
@@ -821,6 +921,7 @@ impl SyncJob {
             after_last: None,
             interleaved: false,
             hold: Some(s.hold_undo()),
+            auto_read,
             report: SyncReport::default(),
         };
         Ok((work, commit))
@@ -890,11 +991,11 @@ impl SyncWork {
             return;
         }
         let mut read = Vec::with_capacity(sidecars.len());
-        for (id, path, naming, target) in sidecars {
+        for (id, path, naming, photo) in sidecars {
             if cancel.load(Relaxed) {
                 break;
             }
-            read.push((id, path.clone(), read_sidecar(&path, naming, target)));
+            read.push((id, path.clone(), read_sidecar(&path, naming, &photo)));
             step(1);
         }
         if !read.is_empty() {
@@ -903,25 +1004,35 @@ impl SyncWork {
     }
 }
 
-/// Read and parse photo file `path`'s XMP sidecar file.
-fn read_sidecar(path: &str, naming: SidecarNaming, target: crate::crs::Target) -> std::result::Result<crate::sidecar::SidecarData, String> {
+/// Read and parse photo file `path`'s XMP sidecar file, as the photo `photo` takes it ([`crate::sidecar::SidecarData::for_photo`]),
+/// with its stat from before it was read.
+fn read_sidecar(path: &str, naming: SidecarNaming, photo: &Photo) -> std::result::Result<SidecarFile, String> {
     let file = crate::sidecar::find_sidecar(path, naming).ok_or_else(|| "no XMP sidecar".to_string())?;
-    let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
-    if len > MAX_SIDECAR_BYTES {
+    let meta = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let stat = Some(crate::sidecar::stat_of(&meta));
+    if meta.len() > MAX_SIDECAR_BYTES {
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    crate::sidecar::parse_sidecar(&text, target).map(|sc| sc.with_file_orientation(path)).map_err(|e| format!("{}: {e}", file.display()))
+    crate::sidecar::parse_sidecar(&text, crate::crs::Target::for_photo(photo))
+        .map(|sc| SidecarFile { data: sc.for_photo(photo, path), stat })
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+        self.within(s, |c, s| c.apply_step(s, step));
+    }
+
+    /// Run `run` as a piece of this synchronize: its commits are steps of the run, which [`SyncCommit::finish`] folds into
+    /// one. `None` (and nothing run) when another catalog was opened meanwhile.
+    fn within<R>(&mut self, s: &mut Session, run: impl FnOnce(&mut Self, &mut Session) -> R) -> Option<R> {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.hold = None;
             self.report.failed.push((String::new(), "another catalog was opened: the rest of the synchronize was dropped".into()));
-            return;
+            return None;
         }
         let commits = s.commits();
         if self.after_last.is_none() {
@@ -936,11 +1047,43 @@ impl SyncCommit {
             // (a step that commits nothing, a failed batch, would leave the history uncut)
             s.trim_undo();
         }
-        s.run_step(|s| self.apply_step(s, step));
+        let out = s.run_step(|s| run(self, s));
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
             self.after_last = Some((s.undo.len(), s.commits()));
         }
+        Some(out)
+    }
+
+    /// The library's automatic read (`photo.autoReadMetadata`, [`crate::cmd::xmp::auto_read_sidecars`]) of `ids`, the photos a
+    /// scan found news in, as one more step of this run (one undo step in all): a sidecar another app changed while the
+    /// photo stood still here is read (counted in `read`), one changed in both places is left as a conflict, and the
+    /// rest is named, typed, in `skipped`, with the reason the library's record of the last sync gives; a sidecar that
+    /// could not be read is in `failed`, what was carried over only in part in `warnings`. A read that fails as a whole
+    /// is reported too and leaves the rest of the run as it was. `None`: it failed before it could tell conflicts.
+    fn read_changed(&mut self, s: &mut Session, ids: Vec<u64>) -> Option<Vec<u64>> {
+        // (one the earlier steps removed has nothing to read)
+        let ids: Vec<PhotoId> = ids.into_iter().map(PhotoId).filter(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library())).collect();
+        if ids.is_empty() {
+            return Some(Vec::new());
+        }
+        let file_of = |s: &Session, id: PhotoId| s.catalog.photo(id).and_then(|p| crate::sidecar::file_path(p)).unwrap_or_default().to_string();
+        let a = match crate::cmd::xmp::auto_read_sidecars(s, ids) {
+            Ok(a) => a,
+            Err(e) => {
+                self.report.failed.push((String::new(), format!("the sidecars other apps changed were not read: {e}")));
+                return None;
+            }
+        };
+        self.report.read = self.report.read.saturating_add(a.done.read.len());
+        for (id, why) in a.done.failed {
+            self.report.failed.push((file_of(s, id), why));
+        }
+        self.report.warnings.extend(a.done.warnings);
+        for (id, why) in a.skipped {
+            self.report.skipped.push(SyncSkipped { id: id.0, path: file_of(s, id), why });
+        }
+        Some(a.conflicts.into_iter().map(|id| id.0).collect())
     }
 
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
@@ -979,38 +1122,59 @@ impl SyncCommit {
                 }
             }
             SyncStep::Sidecars(read) => {
-                let mut ops = Vec::new();
-                let mut fields = Vec::new();
-                for (id, path, sc) in read {
-                    if let Ok(sc) = &sc {
-                        if !sc.plugin_fields.is_empty() {
-                            fields.push((id, sc.plugin_fields.clone()));
+                use crate::sidecar::ReadItem;
+                let mut items = Vec::new();
+                let mut warnings = Vec::new();
+                let mut replaced = Vec::new();
+                for (id, path, file) in read {
+                    let SidecarFile { data, stat } = match file {
+                        Ok(f) => f,
+                        Err(e) => {
+                            report.failed.push((path, e));
+                            continue;
                         }
-                        if let Some(mut w) = sc.settings_warning(|| format!("sync {path}")) {
-                            w.path = path.clone();
-                            w.photo = Some(id.0);
-                            report.warnings.push(w);
+                    };
+                    // whether the photo had changes of its own since it was last in step with its sidecar (as the sidecar was
+                    // when it was read): the sidecar wins over them
+                    let own_changes = s
+                        .catalog
+                        .photo(id)
+                        .is_some_and(|p| matches!(p.xmp_status(stat), lcc_catalog::XmpStatus::ChangedInCatalog | lcc_catalog::XmpStatus::Conflict));
+                    let w = data.read_warnings(id, &path, || format!("sync {path}"));
+                    let fields = data.plugin_fields.clone();
+                    match s.sidecar_applied(id, data) {
+                        Ok(a) => {
+                            warnings.extend(w);
+                            if own_changes && a.differs {
+                                replaced.push(id.0);
+                            }
+                            items.push(ReadItem { id, op: a.op, fields, stat });
                         }
-                    }
-                    match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
-                        Ok(op) => ops.push(op),
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
-                let n = ops.len();
-                if n > 0 {
-                    match s.commit("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => report.read += n,
-                        Err(e) => report.failed.push((String::new(), e.to_string())),
+                let n = items.len();
+                // (in step with the file as it was read, and not rewritten by the auto-write: see the shared tail)
+                match s.commit_sidecar_reads("Read Metadata from File", items) {
+                    Ok(_) => {
+                        report.read += n;
+                        report.warnings.extend(warnings);
+                        report.replaced.extend(replaced);
                     }
+                    Err(e) => report.failed.push((String::new(), e.to_string())),
                 }
-                crate::cmd::plugins::restore_fields(s, &fields);
             }
         }
     }
 
     /// What was done, as one undo step ("Synchronize Folder").
     pub fn finish(mut self, s: &mut Session) -> SyncReport {
+        if let Some(ids) = self.auto_read.take() {
+            // (the last step of the run, after the import: the same for the command and the app's own run)
+            if let Some(Some(conflicts)) = self.within(s, |c, s| c.read_changed(s, ids)) {
+                self.report.conflicts = Some(conflicts);
+            }
+        }
         // a report line once, however many steps came after a library switch
         self.report.failed.dedup();
         self.hold = None;
