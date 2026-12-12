@@ -605,14 +605,16 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
 pub(crate) fn switch_brush_preset(app: &mut LccApp, slot: u8) -> Value {
     let u = &mut app.ui;
     let cur = usize::from(u.brush_slot.min(1));
+    let in_use = u.brush_set(false);
     if let Some(p) = u.brush_presets.get_mut(cur) {
-        *p = crate::state::BrushPreset { size: u.brush_size, feather: u.brush_feather, flow: u.brush_flow, density: u.brush_density };
+        *p = in_use;
     }
     u.brush_slot = slot.min(1);
     if let Some(p) = u.brush_presets.get(usize::from(u.brush_slot)).copied() {
         (u.brush_size, u.brush_feather, u.brush_flow, u.brush_density) = (p.size, p.feather, p.flow, p.density);
+        u.brush_auto_mask = p.auto_mask;
     }
-    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density})
+    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density, "autoMask": u.brush_auto_mask})
 }
 
 /// Whether Lens Blur's Focus or Blur brush is on the photo: an Edit panel brush that paints with the
@@ -622,10 +624,11 @@ pub(crate) fn lens_blur_brush_in_hand(app: &LccApp) -> bool {
 }
 
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
-/// (and its selected spot's) or the Masking brush's.
+/// (or the spot picked on the photo) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
     if app.ui.right == RightPanel::Remove {
-        if let Some(i) = app.session.active_spot
+        // (a spot just painted keeps its size: the keys are for the next stroke)
+        if let Some(i) = app.session.picked_spot()
             && let Some(id) = app.session.active()
             && let Some(d) = app.session.develop_of(id)
             && let Some(sp) = d.spots.get(i)
@@ -2687,12 +2690,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             crate::export_task::start_contact_sheet(app, &params)
         }
-        // File ▸ Export…, ⇧E, the top bar's Export button: the Export module on the desktop, the
-        // dialog on touch layouts (no room there for the module's settings column)
-        "file.export" => {
-            let to = if crate::modern::on(app) { "dialog.export" } else { "module.export" };
-            app.run(to, json!({}))
-        }
+        // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
+        // exporting or cancelling leaves you where you were, with the same photos selected. The
+        // module bar still opens the Export module
+        "file.export" => app.run("dialog.export", json!({})),
         "dialog.export" => {
             let prev = app.session.last_export.clone().unwrap_or_default();
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);

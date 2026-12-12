@@ -515,12 +515,14 @@ fn zoomed_tiles(
         .filter(|_| shown_aspect.is_some_and(|a| crate::region::same_aspect(a, aspect)));
     let memory_id = egui::Id::new(("cull-region", pane));
     let c = WindowCtx {
+        spot_base: None,
         id,
         frame_edge,
         aspect,
         texture_side,
         crop_tool: false,
         interacting: app.session.interaction.is_some() && app.session.active() == Some(id),
+        still: false,
         look,
         holding,
         overlay: lcc_pipeline::Overlay::None,
