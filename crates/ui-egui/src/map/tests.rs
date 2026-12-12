@@ -448,7 +448,7 @@ fn info_and_key_boxes_follow_their_menu_toggles() {
     let mut h = map_on_fake_tiles();
     let cities = "1\tParis\tParis\t\t48.85\t2.35\tP\tPPLC\tFR\t\t11\n";
     let names = lcc_geo::geocode::GeoNames::parse(cities, Some("FR.11\tIle-de-France\n"), Some("FR\tFRA\t250\tFR\tFrance\n"));
-    h.app.map.names = Some(Some(std::sync::Arc::new(names)));
+    h.app.map.names = lcc_geo::geocode::GeoNamesCache::pinned(std::sync::Arc::new(names));
     h.app.map.centre_name = None;
     assert!(widget(&h, "map:info").is_none() && widget(&h, "map:key").is_none(), "both start hidden");
     assert_eq!(crate::menubar::checked(&h.app, "map.showInfo"), Some(false));
@@ -932,6 +932,12 @@ fn auto_hide_brings_the_maps_left_column_back_on_a_click_at_the_edge() {
 /// A Nominatim-like server on a local port: every request is counted and answered with one place. Returns the endpoint
 /// (`…/reverse`) and the request counter.
 fn fake_nominatim() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    fake_nominatim_replying(vec![200])
+}
+
+/// [`fake_nominatim`] where request `n` is answered with status `statuses[n]` (the last one repeats; anything but 200 is a
+/// failure with no place).
+fn fake_nominatim_replying(statuses: Vec<u16>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -947,10 +953,15 @@ fn fake_nominatim() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) 
                     break;
                 }
             }
-            count.fetch_add(1, Ordering::SeqCst);
-            let body = r#"{"address": {"suburb": "Sub", "city": "Looked Up", "state": "S", "country": "C", "country_code": "fr"}}"#;
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let status = statuses.get(n).or(statuses.last()).copied().unwrap_or(500);
+            let body = if status == 200 {
+                r#"{"address": {"suburb": "Sub", "city": "Looked Up", "state": "S", "country": "C", "country_code": "fr"}}"#
+            } else {
+                "{}"
+            };
             let _ = s.write_all(
-                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     .as_bytes(),
             );
         }
@@ -1003,6 +1014,153 @@ fn the_online_look_up_keeps_typed_text_and_only_asks_about_photos_with_something
     finish_map_jobs(&mut h);
     assert_eq!(m(&h, ids[1]).city, "Looked Up");
     assert_eq!(m(&h, ids[0]).city, "Looked Up");
+}
+
+/// A photo with a position `lat_of(id)` and these place fields (sublocation, city, state, country, country code).
+fn place_photo(h: &mut Headless, id: lcc_catalog::PhotoId, fields: [&str; 5]) {
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.gps = Some((46.0 + id.0 as f64, 7.0));
+    [meta.location, meta.city, meta.state, meta.country, meta.country_code] = fields.map(String::from);
+    h.app.session.commit("test", lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+}
+
+fn city(h: &Headless, id: lcc_catalog::PhotoId) -> String {
+    h.app.session.catalog.photo(id).unwrap().meta.city.clone()
+}
+
+/// The Look Up button and `map.reverseGeocode` online are one lookup (`online::lookup`): a server that fails after
+/// answering once leaves the place it gave in the photo and says why it stopped, instead of dropping the lot. This
+/// is the path users click.
+#[test]
+fn an_online_look_up_that_fails_part_way_keeps_the_places_it_found_and_says_so() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(3).collect();
+    for id in &ids {
+        place_photo(&mut h, *id, ["", "", "", "", ""]);
+    }
+    let (endpoint, hits) = fake_nominatim_replying(vec![200, 500]);
+    run(&mut h, "library.select", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    h.app.ui.toasts.clear();
+    assert_eq!(run(&mut h, "map.lookup", json!({}))["pending"], true);
+    finish_map_jobs(&mut h);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "the third photo is not asked about after the failure");
+    assert_eq!(city(&h, ids[0]), "Looked Up", "the place found before the failure is applied");
+    assert_eq!((city(&h, ids[1]), city(&h, ids[2])), (String::new(), String::new()));
+    let t = h.app.ui.toast().expect("it says it stopped");
+    assert!(t.text.contains("stopped early") && t.text.contains("500"), "the message says it stopped and why: {:?}", t.text);
+    assert_eq!(t.kind, crate::toast::ToastKind::Error);
+    // the one change is one undo step
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(city(&h, ids[0]), "");
+}
+
+/// A lookup whose very first request fails is an error and changes nothing, as in the engine.
+#[test]
+fn an_online_look_up_whose_first_request_fails_changes_nothing_and_says_why() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let id = h.app.session.visible_cloned()[0];
+    place_photo(&mut h, id, ["", "", "", "", ""]);
+    let (endpoint, _) = fake_nominatim_replying(vec![500]);
+    run(&mut h, "library.select", json!({"ids": [id.0]}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    h.app.ui.toasts.clear();
+    run(&mut h, "map.lookup", json!({}));
+    finish_map_jobs(&mut h);
+    assert_eq!(city(&h, id), "");
+    assert_eq!(h.app.ui.toast().map(|t| t.kind), Some(crate::toast::ToastKind::Error), "{:?}", h.app.ui.toasts);
+}
+
+/// The 500-photo cap of an online lookup is the engine's: 500 photos go, 501 are refused up front with a message that
+/// says the limit (nothing is sent, nothing is silently left out), and photos with nothing to fill don't count.
+#[test]
+fn an_online_look_up_refuses_more_than_500_photos_instead_of_dropping_the_rest() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    place_photo(&mut h, ids[0], ["", "", "", "", ""]);
+    place_photo(&mut h, ids[1], ["a", "b", "c", "d", "e"]);
+    let (endpoint, hits) = fake_nominatim();
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    let ask = |n_needy: usize, n_complete: usize| -> Vec<u64> {
+        let mut v = vec![ids[0].0; n_needy];
+        v.extend(vec![ids[1].0; n_complete]);
+        v
+    };
+    let try_lookup = |h: &mut Headless, ids: Vec<u64>| h.request("engine.execute", json!({"command": "map.lookup", "params": {"ids": ids}}), T);
+    let refused = try_lookup(&mut h, ask(501, 0));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].to_string().contains("500"), "{refused}");
+    assert!(h.app.map.jobs.is_empty(), "nothing started");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+    // 500 to fill (one request: the photos share a position) plus 300 that need nothing: allowed
+    let ok = try_lookup(&mut h, ask(500, 300));
+    assert_eq!(ok["ok"], true, "{ok}");
+    finish_map_jobs(&mut h);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(city(&h, ids[1]), "b", "the complete photo is untouched");
+}
+
+/// A reply that changed no photo is told the same way whether it came from the click (all photos complete: nothing
+/// sent) or from the background job (places that filled nothing); one that stopped early says so even if it filled some.
+#[test]
+fn a_look_up_that_changed_nothing_says_so_the_same_way_from_the_click_and_the_job() {
+    use crate::map::Job;
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let id = h.app.session.visible_cloned()[0];
+    place_photo(&mut h, id, ["a", "b", "c", "d", "e"]);
+    let none = crate::i18n::tr_format!("Filled the location of {n} photos", n = 0);
+    // the job: a place for a photo that has every field already
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(json!({"provider": "given", "places": [{"id": id.0, "city": "Elsewhere"}]}))).unwrap();
+    h.app.ui.toasts.clear();
+    h.app.map.jobs.push(Job::Geocode(rx));
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.toast().map(|t| t.text.clone()), Some(none.clone()));
+    assert_eq!(city(&h, id), "b");
+    // the click: every selected photo is complete, so nothing is sent and nothing changes
+    let (endpoint, hits) = fake_nominatim();
+    run(&mut h, "library.select", json!({"ids": [id.0]}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    let r = run(&mut h, "map.lookup", json!({}));
+    assert_eq!((r["changed"].as_u64(), r.get("pending")), (Some(0), None), "{r}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // a job that stopped early after filling a photo
+    place_photo(&mut h, id, ["", "", "", "", ""]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(json!({"provider": "given", "stopped": "the server went away", "places": [{"id": id.0, "city": "Found"}]}))).unwrap();
+    h.app.ui.toasts.clear();
+    h.app.map.jobs.push(Job::Geocode(rx));
+    h.step();
+    h.step();
+    let t = h.app.ui.toast().expect("a message");
+    assert!(t.text.contains("the server went away") && t.kind == crate::toast::ToastKind::Error, "{:?}", t.text);
+    assert_eq!(city(&h, id), "Found", "what it found is applied");
+}
+
+/// The applied background lookup does not wait for the selection: it is applied when the job finishes, whatever is
+/// selected then.
+#[test]
+fn a_finished_look_up_is_applied_even_if_the_selection_was_cleared_meanwhile() {
+    use crate::map::Job;
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let id = h.app.session.visible_cloned()[0];
+    place_photo(&mut h, id, ["", "", "", "", ""]);
+    run(&mut h, "library.select", json!({"ids": []}));
+    h.app.session.selection.active = None;
+    assert!(h.app.session.selected().is_empty());
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(json!({"provider": "given", "places": [{"id": id.0, "city": "Found"}]}))).unwrap();
+    h.app.ui.toasts.clear();
+    h.app.map.jobs.push(Job::Geocode(rx));
+    h.step();
+    h.step();
+    assert_eq!(city(&h, id), "Found", "{:?}", h.app.ui.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
 }
 
 /// A search the geocoding crate refuses before sending (here a server address that isn't a `…/reverse` one) is an error in

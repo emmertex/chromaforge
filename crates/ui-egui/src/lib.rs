@@ -2282,7 +2282,14 @@ impl LccApp {
     fn place_names_outcome(&mut self, ctx: &egui::Context) {
         use lcc_engine::cmd::geocode::DownloadOutcome;
         match self.session.place_names.take_outcome() {
-            Some(DownloadOutcome::Done(_)) => self.toast(ctx, crate::i18n::tr("Place names downloaded")),
+            Some(DownloadOutcome::Done(_)) => {
+                // a download that finished with something to say (a file missing, a list cut short) is not plain
+                // success, whichever button started it
+                match crate::map::download_done(&self.session.place_names.notes()) {
+                    (true, text) => self.toast_error(ctx, text),
+                    (false, text) => self.toast(ctx, text),
+                }
+            }
             Some(DownloadOutcome::Cancelled) => self.toast(ctx, crate::i18n::tr("Place names download cancelled")),
             Some(DownloadOutcome::Failed(e)) => self.toast_error(ctx, e),
             None if self.session.place_names.downloading() => ctx.request_repaint_after(std::time::Duration::from_millis(500)),

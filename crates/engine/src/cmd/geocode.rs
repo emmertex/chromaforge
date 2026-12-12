@@ -7,13 +7,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
 use lcc_catalog::{Meta, Op, PhotoId};
 use lcc_geo::LatLon;
-use lcc_geo::geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames, Place};
+use lcc_geo::geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames, GeoNamesCache, Place};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_selection, str_param};
 use crate::activity::Cancel;
@@ -48,11 +47,22 @@ pub enum DownloadNote {
 }
 
 impl DownloadNote {
-    fn json(&self) -> Value {
+    /// The note's `kind` in the status reply (`metadata.placeNamesStatus`, `map.geocodeStatus`): the one
+    /// spelling of each, so the reply and the tests that pin it cannot drift apart. The app reads the typed
+    /// notes ([`PlaceNames::notes`]), never this text.
+    pub fn kind(&self) -> &'static str {
         match self {
-            DownloadNote::OptionalFileFailed { file, why } => json!({"kind": "optionalFileFailed", "file": file, "why": why}),
-            DownloadNote::Truncated => json!({"kind": "truncated"}),
-            DownloadNote::SkippedLines(n) => json!({"kind": "skippedLines", "count": n}),
+            DownloadNote::OptionalFileFailed { .. } => "optionalFileFailed",
+            DownloadNote::Truncated => "truncated",
+            DownloadNote::SkippedLines(_) => "skippedLines",
+        }
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        match self {
+            DownloadNote::OptionalFileFailed { file, why } => json!({"kind": self.kind(), "file": file, "why": why}),
+            DownloadNote::Truncated => json!({"kind": self.kind()}),
+            DownloadNote::SkippedLines(n) => json!({"kind": self.kind(), "count": n}),
         }
     }
 }
@@ -71,8 +81,8 @@ struct DownloadShared {
 #[derive(Default)]
 pub struct PlaceNames {
     shared: Arc<Mutex<DownloadShared>>,
-    /// (cities file, its size, its modification time, the parsed names).
-    cache: Option<(PathBuf, u64, Option<SystemTime>, Arc<GeoNames>)>,
+    /// The parsed names of the last folder asked for, kept while its files are unchanged.
+    cache: GeoNamesCache,
     /// (folder, server) a download goes to instead of `<settings>/geonames` and GeoNames. Only
     /// tests set it: no command can, so a client never chooses where the files land (#2575).
     #[cfg(not(target_arch = "wasm32"))]
@@ -93,6 +103,11 @@ impl PlaceNames {
         self.lock().running
     }
 
+    /// What the last download that finished had to say (empty after a failure or before any download).
+    pub fn notes(&self) -> Vec<DownloadNote> {
+        self.lock().notes.clone()
+    }
+
     /// Whether a place names download has been started in this session (running, or ended).
     #[cfg(test)]
     pub(crate) fn download_started(&self) -> bool {
@@ -100,22 +115,9 @@ impl PlaceNames {
         sh.running || sh.last.is_some()
     }
 
-    /// The gazetteer in `dir`, parsed once and re-read only when the cities file's size or time changes.
+    /// The gazetteer in `dir`, parsed once and re-read only when one of its files changes.
     pub(crate) fn load(&mut self, dir: &Path) -> std::result::Result<Arc<GeoNames>, lcc_geo::GeoError> {
-        let file = dir.join(GEONAMES_FILES[0]);
-        let meta = std::fs::metadata(&file).ok();
-        let (len, mtime) = (meta.as_ref().map_or(0, |m| m.len()), meta.as_ref().and_then(|m| m.modified().ok()));
-        if let Some((f, l, t, g)) = &self.cache
-            && meta.is_some()
-            && *f == file
-            && *l == len
-            && *t == mtime
-        {
-            return Ok(g.clone());
-        }
-        let g = Arc::new(GeoNames::load(dir)?);
-        self.cache = Some((file, len, mtime, g.clone()));
-        Ok(g)
+        self.cache.load(dir)
     }
 }
 
@@ -141,27 +143,41 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(status_json(s, p))
 }
 
+/// One place field of a photo, seen three ways: how to read it, how to write it, and which part of a
+/// looked-up [`Place`] fills it. [`PLACE_FIELDS`] lists them once; [`fill`], [`wants_place`] and Delete All
+/// Location Metadata all walk that list, so a field added to it is handled by all of them.
+pub(crate) struct PlaceField {
+    pub get: fn(&Meta) -> &String,
+    pub get_mut: fn(&mut Meta) -> &mut String,
+    pub value: fn(&Place) -> &String,
+}
+
+/// Sublocation, City, State, Country and Country Code, the place fields a lookup fills.
+pub(crate) const PLACE_FIELDS: [PlaceField; 5] = [
+    PlaceField { get: |m| &m.location, get_mut: |m| &mut m.location, value: |p| &p.sublocation },
+    PlaceField { get: |m| &m.city, get_mut: |m| &mut m.city, value: |p| &p.city },
+    PlaceField { get: |m| &m.state, get_mut: |m| &mut m.state, value: |p| &p.state },
+    PlaceField { get: |m| &m.country, get_mut: |m| &mut m.country, value: |p| &p.country },
+    PlaceField { get: |m| &m.country_code, get_mut: |m| &mut m.country_code, value: |p| &p.iso },
+];
+
 /// Which place fields to write: a field is filled when it is empty, or always with `overwrite`; a
 /// value the place lacks never blanks a field. The one rule for every place lookup (offline, online,
 /// given), so `metadata.reverseGeocode` and `map.reverseGeocode` cannot disagree.
 fn fill(meta: &mut Meta, place: &Place, overwrite: bool) {
-    for (field, value) in [
-        (&mut meta.location, &place.sublocation),
-        (&mut meta.city, &place.city),
-        (&mut meta.state, &place.state),
-        (&mut meta.country, &place.country),
-        (&mut meta.country_code, &place.iso),
-    ] {
+    for f in &PLACE_FIELDS {
+        let value = (f.value)(place);
+        let field = (f.get_mut)(meta);
         if !value.is_empty() && (overwrite || field.trim().is_empty()) {
             *field = value.clone();
         }
     }
 }
 
-/// Whether a lookup could change this photo's place fields: any of them is empty, or `overwrite`.
-/// A network lookup skips the photos that fail it (nothing to fill, so no position is sent).
+/// Whether a lookup could change this photo's place fields: any of them is empty (the test [`fill`] uses),
+/// or `overwrite`. A network lookup skips the photos that fail it (nothing to fill, so no position is sent).
 pub fn wants_place(meta: &Meta, overwrite: bool) -> bool {
-    overwrite || [&meta.location, &meta.city, &meta.state, &meta.country, &meta.country_code].iter().any(|f| f.trim().is_empty())
+    overwrite || PLACE_FIELDS.iter().any(|f| (f.get)(meta).trim().is_empty())
 }
 
 /// `maxDistance` (metres, positive and finite) or `None` when absent.
@@ -198,10 +214,175 @@ pub(crate) struct Apply<'a> {
     pub attribution: &'a str,
 }
 
-/// Look every photo of `todo` up with `find`, then apply the places (see [`apply_places`]). A large
-/// list shows in the activity stack and can be stopped (nothing is applied then). A lookup that
-/// fails after others succeeded stops there: the places found so far are still applied and the
-/// reply says why it stopped (`stopped`), instead of discarding them.
+/// What looking a list of photos up found: the places, how many photos were tried, and why it ended early.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub places: Vec<(PhotoId, Place)>,
+    /// How many photos were asked about (the one whose lookup failed included).
+    pub tried: usize,
+    /// A lookup failed after others had worked: the error, in words. The photos past it were not asked.
+    pub stopped: Option<String>,
+    /// `keep_going` said stop: the places are not to be applied.
+    pub cancelled: bool,
+}
+
+/// Look the photos of `todo` up one at a time with `find`. `keep_going(n)` is asked before photo `n` (it
+/// says whether to go on, and is where a caller shows progress). A lookup that fails after others worked
+/// ends the run there with what was found and the reason ([`Collected::stopped`]); one that fails before
+/// anything was found is the error. The one loop behind every lookup that asks something per photo:
+/// the offline names, the `map.reverseGeocode` online provider, and the Map panel's background Look Up.
+pub fn collect_places<E: std::fmt::Display>(
+    todo: &[(PhotoId, LatLon)],
+    keep_going: &mut dyn FnMut(usize) -> bool,
+    find: &mut dyn FnMut(LatLon) -> std::result::Result<Option<Place>, E>,
+) -> std::result::Result<Collected, E> {
+    let mut c = Collected::default();
+    for (n, (id, at)) in todo.iter().enumerate() {
+        if !keep_going(n) {
+            c.cancelled = true;
+            return Ok(c);
+        }
+        c.tried = n + 1;
+        match find(*at) {
+            Ok(Some(place)) => c.places.push((*id, place)),
+            Ok(None) => {}
+            Err(e) if c.places.is_empty() => return Err(e),
+            Err(e) => {
+                c.stopped = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    Ok(c)
+}
+
+/// A place as `map.reverseGeocode` `provider: "given"` takes it (the inverse of [`parse_given`]).
+fn given_entry(id: PhotoId, p: &Place) -> Value {
+    json!({"id": id.0, "sublocation": p.sublocation, "city": p.city, "state": p.state, "country": p.country, "countryCode": p.iso})
+}
+
+/// One entry of `provider: "given"`'s `places`: the photo and its place, each text cut to 256 characters.
+/// `None` for an entry with no photo id, or with nothing in its place (no place at all).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn parse_given(e: &Value) -> Option<(PhotoId, Place)> {
+    let id = e.get("id").and_then(Value::as_u64).map(PhotoId)?;
+    let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").chars().take(256).collect::<String>();
+    let place = Place {
+        sublocation: text("sublocation"),
+        city: text("city"),
+        state: text("state"),
+        country: text("country"),
+        iso: text("countryCode"),
+        distance: 0.0,
+    };
+    (place != Place::default()).then_some((id, place))
+}
+
+impl Collected {
+    /// The places as the parameters of `map.reverseGeocode` `provider: "given"`, which applies them as
+    /// one undo step on the session's own thread; `stopped` rides along and is echoed in its reply.
+    pub fn given_params(&self, overwrite: bool) -> Value {
+        let places: Vec<Value> = self.places.iter().map(|(id, p)| given_entry(*id, p)).collect();
+        let mut p = json!({"provider": "given", "places": places, "overwrite": overwrite});
+        if let (Some(why), Some(m)) = (&self.stopped, p.as_object_mut()) {
+            m.insert("stopped".into(), json!(why));
+        }
+        p
+    }
+}
+
+/// The online lookup, shared by the `map.reverseGeocode` command and the Map panel's Look Up button
+/// (which runs it on a worker thread): which photos are sent, the cap, and the server loop.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod online {
+    use lcc_geo::geocode::{Consent, Nominatim};
+    use lcc_geo::{GeoError, distance_m};
+
+    use super::*;
+
+    /// Photos per online lookup (the server takes one request a second, so this is about eight minutes).
+    pub const LIMIT: usize = 500;
+    /// Photos closer together than this (metres) share one request.
+    pub const SHARE_WITHIN_M: f64 = 50.0;
+
+    /// Why an online lookup was not started.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Refusal {
+        /// None of the photos has a usable GPS position.
+        NoPosition,
+        /// More than [`LIMIT`] photos have something to fill.
+        TooMany,
+    }
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Refusal::NoPosition => write!(f, "none of these photos has a GPS position"),
+                Refusal::TooMany => write!(f, "online lookups are limited to {LIMIT} photos per call (one per second)"),
+            }
+        }
+    }
+
+    /// The photos an online lookup sends.
+    #[derive(Debug)]
+    pub struct Batch {
+        /// Photos with a position and something left to fill, in `ids` order.
+        pub todo: Vec<(PhotoId, LatLon)>,
+        /// The photos of `ids` that are not in `todo` (no position, nothing to fill, or gone).
+        pub not_looked: usize,
+    }
+
+    /// Which of `ids` an online lookup sends: those with a usable position ([`geotagged`]) that still have a
+    /// field to fill ([`wants_place`]: a photo with nothing to fill sends no position to the server). The
+    /// cap counts what is sent, so photos that are complete don't count towards it.
+    pub fn batch(s: &Session, ids: &[PhotoId], overwrite: bool) -> std::result::Result<Batch, Refusal> {
+        let mut todo = geotagged(s, ids);
+        if todo.is_empty() {
+            return Err(Refusal::NoPosition);
+        }
+        todo.retain(|(id, _)| s.catalog.photo(*id).is_some_and(|ph| wants_place(&ph.meta, overwrite)));
+        if todo.len() > LIMIT {
+            return Err(Refusal::TooMany);
+        }
+        let not_looked = ids.len().saturating_sub(todo.len());
+        Ok(Batch { todo, not_looked })
+    }
+
+    /// A Nominatim-compatible server and the answers it has given: photos [`SHARE_WITHIN_M`] apart share one.
+    pub struct Finder {
+        server: Nominatim,
+        consent: Consent,
+        seen: Vec<(LatLon, Option<Place>)>,
+    }
+
+    impl Finder {
+        pub fn new(endpoint: &str, consent: Consent) -> std::result::Result<Finder, GeoError> {
+            Ok(Finder { server: Nominatim::new(endpoint)?, consent, seen: Vec::new() })
+        }
+
+        pub fn find(&mut self, at: LatLon) -> std::result::Result<Option<Place>, GeoError> {
+            if let Some((_, place)) = self.seen.iter().find(|(q, _)| distance_m(*q, at) < SHARE_WITHIN_M) {
+                return Ok(place.clone());
+            }
+            let place = self.server.reverse(self.consent, at)?;
+            self.seen.push((at, place.clone()));
+            Ok(place)
+        }
+    }
+
+    /// [`collect_places`] against the server at `endpoint` with the user's consent given, for a caller with no
+    /// session (a worker thread): apply the result with [`Collected::given_params`].
+    pub fn lookup(endpoint: &str, todo: &[(PhotoId, LatLon)]) -> std::result::Result<Collected, GeoError> {
+        let mut finder = Finder::new(endpoint, Consent::Granted)?;
+        collect_places(todo, &mut |_| true, &mut |at| finder.find(at))
+    }
+}
+
+/// Look every photo of `todo` up with `find` ([`collect_places`]), then apply the places (see
+/// [`apply_places`]). A list of more than one shows in the activity stack and can be stopped (nothing is
+/// applied then). A lookup that fails after others succeeded stops there: the places found so far are
+/// still applied and the reply says why it stopped (`stopped`), instead of discarding them. `not_looked`
+/// is the photos the caller left out before `todo`.
 pub(crate) fn lookup_and_apply(
     s: &mut Session,
     c: &str,
@@ -211,30 +392,26 @@ pub(crate) fn lookup_and_apply(
     find: &mut dyn FnMut(LatLon) -> Result<Option<Place>>,
 ) -> Result<Value> {
     let task = (todo.len() > 1).then(|| s.activity.start("geocode", "Looking up places", Cancel::Yes));
-    let mut places = Vec::new();
-    let mut tried = 0;
-    let mut stopped = None;
-    for (n, (id, at)) in todo.iter().enumerate() {
-        if let Some(t) = &task {
-            if t.cancel_flag().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(bad(c, "cancelled"));
+    let collected = collect_places(
+        todo,
+        &mut |n| match &task {
+            Some(t) if t.cancel_flag().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) => false,
+            Some(t) => {
+                t.progress(n as u64, todo.len() as u64);
+                true
             }
-            t.progress(n as u64, todo.len() as u64);
-        }
-        tried = n + 1;
-        match find(*at) {
-            Ok(Some(place)) => places.push((*id, place)),
-            Ok(None) => {}
-            Err(e) if places.is_empty() => return Err(e),
-            Err(e) => {
-                stopped = Some(e.to_string());
-                break;
-            }
-        }
-    }
+            None => true,
+        },
+        find,
+    );
     drop(task);
-    let mut r = apply_places(s, o, tried, not_looked.saturating_add(todo.len().saturating_sub(tried)), places)?;
-    if let (Some(why), Some(m)) = (stopped, r.as_object_mut()) {
+    let found = collected?;
+    if found.cancelled {
+        return Err(bad(c, "cancelled"));
+    }
+    let skipped = not_looked.saturating_add(todo.len().saturating_sub(found.tried));
+    let mut r = apply_places(s, o, found.tried, skipped, found.places)?;
+    if let (Some(why), Some(m)) = (found.stopped, r.as_object_mut()) {
         m.insert("stopped".into(), json!(why));
     }
     Ok(r)
@@ -242,12 +419,16 @@ pub(crate) fn lookup_and_apply(
 
 /// Apply looked-up places to their photos in one undo step: past `max_distance` State and Country
 /// still hold, City (and below) doesn't; fields are filled by [`fill`]. Returns `{looked, found,
-/// changed, skipped, photos: [{id, place, nearestCity?}], attribution}`; `skipped` counts the
-/// photos that were not looked up (`not_looked`, no position) or are gone from the catalog.
+/// changed, skipped, photos: [{id, place, nearestCity?}], attribution}`. `looked` photos were asked
+/// about and `skipped` were not (`not_looked`: no position, nothing to fill, a place with nothing in
+/// it, not reached; and photos gone from the catalog, which also leave `looked`), so `looked + skipped`
+/// is every photo the call was about; `found` of the looked photos had a place, `changed` of those
+/// changed.
 pub(crate) fn apply_places(s: &mut Session, o: &Apply, looked: usize, not_looked: usize, places: Vec<(PhotoId, Place)>) -> Result<Value> {
     let mut ops = Vec::new();
     let mut found = Vec::new();
     let mut skipped = not_looked;
+    let mut looked = looked;
     for (id, mut place) in places {
         // too far from the town found: State and Country still hold, City (and below) doesn't
         let too_far = o.distance_known && o.max_distance.is_some_and(|m| place.distance > m);
@@ -257,6 +438,7 @@ pub(crate) fn apply_places(s: &mut Session, o: &Apply, looked: usize, not_looked
         }
         let Some(ph) = s.catalog.photo(id) else {
             skipped += 1;
+            looked = looked.saturating_sub(1);
             continue;
         };
         let mut meta = ph.meta.clone();
@@ -492,15 +674,18 @@ mod download {
 pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
-        cmd!(
-            "metadata.reverseGeocode",
-            "Fill Location from GPS",
-            ["Metadata"],
-            None,
-            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, skipped (photos with no position, or gone), photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution}: fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
-            has_selection,
-            reverse
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "metadata.reverseGeocode",
+                "Fill Location from GPS",
+                ["Metadata"],
+                None,
+                "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, skipped, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution}: fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. `looked` photos had a position and were looked up, `found` of them had a place, `changed` of those had a field filled; `skipped` is the photos without a position (looked + skipped = the photos asked about). The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
+                has_selection,
+                reverse
+            )
+        },
         cmd!(query "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, downloading, lastDownload, lastError, notes: [{kind: optionalFileFailed (file, why) | truncated | skippedLines (count)}], attribution, source}: `notes` is what the last finished download had to say", always, status),
     ];
     #[cfg(not(target_arch = "wasm32"))]
@@ -644,7 +829,8 @@ mod tests {
     }
 
     /// [`serve`], where a request for the state names also raises `on_admin1` (a user cancelling during the optional files).
-    /// `junk` is the dump with a line that is not a place; `utf8` a dump that is not text.
+    /// `junk` is the dump with a line that is not a place; `utf8` a dump that is not text; `badadmin` a good dump whose
+    /// state names are not text.
     #[cfg(not(target_arch = "wasm32"))]
     fn serve_with(on_admin1: Option<Arc<std::sync::atomic::AtomicBool>>) -> String {
         use std::io::{BufRead, BufReader, Write};
@@ -670,7 +856,9 @@ mod tests {
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let (status, body, len): (&str, Vec<u8>, Option<usize>) = match (path.split('/').nth(1).unwrap_or(""), path.ends_with(".zip")) {
-                    ("good", true) => ("200 OK", zip.clone(), None),
+                    ("good" | "badadmin", true) => ("200 OK", zip.clone(), None),
+                    ("badadmin", false) if path.contains("admin1") => ("200 OK", b"FR.11\t\xff\xfe not text\n".to_vec(), None),
+                    ("badadmin", false) if path.contains("countryInfo") => ("200 OK", b"FR\tFRA\t250\tFR\tFrance\n".to_vec(), None),
                     ("junk", true) => ("200 OK", junk.clone(), None),
                     ("utf8", true) => ("200 OK", utf8.clone(), None),
                     ("good" | "junk", false) if path.contains("countryInfo") => ("200 OK", b"FR\tFRA\t250\tFR\tFrance\n".to_vec(), None),
@@ -793,6 +981,251 @@ mod tests {
         assert!(e.contains("not valid text"), "{e}");
         assert!(!dir.join(GEONAMES_FILES[0]).exists(), "nothing saved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two optional files are held to the same rule as the cities list: one that is not text is not saved (the loader
+    /// refuses it, which would switch every offline lookup off until the next download), and the download says so in a
+    /// note, typed ([`PlaceNames::notes`], what the app reads) and in the status reply (what agents read).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_optional_file_that_is_not_text_is_not_saved_and_is_reported() {
+        let mut s = Session::with_demo();
+        let base = serve();
+        let dir = std::env::temp_dir().join(format!("app-geocode-dl-badadmin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(download(&mut s, &format!("{base}/badadmin/"), &dir), DownloadOutcome::Done(2), "the download itself finishes");
+        assert!(!dir.join(GEONAMES_FILES[1]).exists(), "the state names that are not text are not saved");
+        assert!(dir.join(GEONAMES_FILES[2]).exists(), "the country names are");
+        let notes = s.place_names.notes();
+        assert!(
+            matches!(notes.as_slice(), [DownloadNote::OptionalFileFailed { file, why }] if file == GEONAMES_FILES[1] && why.contains("not valid text")),
+            "{notes:?}"
+        );
+        let st = s.execute("metadata.placeNamesStatus", &json!({"dataset": dir})).unwrap();
+        assert_eq!(st["notes"], json!([notes[0].json()]), "the reply is the typed notes");
+        // the folder it wrote loads, and a lookup uses it
+        let ids = s.visible_cloned();
+        set_gps(&mut s, ids[0], Some((48.86, 2.34)), "");
+        s.execute("metadata.reverseGeocode", &json!({"ids": [ids[0].0], "dataset": dir})).unwrap();
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.city, "Paris");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The note vocabulary of the status reply: each kind's spelling is pinned here (the app reads the typed notes, so
+    /// no other crate repeats these strings), and a new kind has to be added to this list to compile.
+    #[test]
+    fn download_notes_are_spelled_once_in_the_status_reply() {
+        let notes = [
+            DownloadNote::OptionalFileFailed { file: "admin1CodesASCII.txt".into(), why: "404".into() },
+            DownloadNote::Truncated,
+            DownloadNote::SkippedLines(3),
+        ];
+        let expected = [
+            json!({"kind": "optionalFileFailed", "file": "admin1CodesASCII.txt", "why": "404"}),
+            json!({"kind": "truncated"}),
+            json!({"kind": "skippedLines", "count": 3}),
+        ];
+        for (n, want) in notes.iter().zip(expected.clone()) {
+            assert_eq!(n.json(), want);
+            assert_eq!(n.json()["kind"], n.kind());
+            // compile-time list of every kind: adding one makes this match non-exhaustive
+            match n {
+                DownloadNote::OptionalFileFailed { .. } | DownloadNote::Truncated | DownloadNote::SkippedLines(_) => {}
+            }
+        }
+        // what a finished download had to say is what the status reply says
+        let s = Session::with_demo();
+        s.place_names.lock().notes = notes.to_vec();
+        assert_eq!(s.place_names.notes(), notes);
+        assert_eq!(status_json(&s, &json!({}))["notes"], json!(expected));
+    }
+
+    /// Delete All Location Metadata, Fill Location (`wants_place`) and the fill itself walk one list of place fields. A
+    /// field that a lookup fills must be one that `wants_place` looks at (so a photo missing only that one is sent), and
+    /// every text of a `Place` is on the list.
+    #[test]
+    fn the_place_fields_are_one_list_for_fill_and_wants_place() {
+        let full = Place { sublocation: "S".into(), city: "C".into(), state: "T".into(), country: "N".into(), iso: "ISO".into(), distance: 0.0 };
+        assert_eq!(
+            json!(full).as_object().map(|o| o.len().saturating_sub(1)),
+            Some(PLACE_FIELDS.len()),
+            "every text field of a Place (all but `distance`) has an entry in PLACE_FIELDS"
+        );
+        let mut complete = Meta::default();
+        for f in &PLACE_FIELDS {
+            *(f.get_mut)(&mut complete) = "typed".into();
+        }
+        assert!(!wants_place(&complete, false));
+        let mut untouched = complete.clone();
+        fill(&mut untouched, &full, false);
+        assert_eq!(untouched, complete, "a complete photo is not changed by fill");
+        for (i, f) in PLACE_FIELDS.iter().enumerate() {
+            for blank in ["", "   "] {
+                let mut m = complete.clone();
+                *(f.get_mut)(&mut m) = blank.into();
+                assert!(wants_place(&m, false), "field {i} is {blank:?}: the photo is sent");
+                let mut filled = m.clone();
+                fill(&mut filled, &full, false);
+                for (j, g) in PLACE_FIELDS.iter().enumerate() {
+                    let want = if i == j { (f.value)(&full) } else { "typed" };
+                    assert_eq!((g.get)(&filled), want, "field {i} empty: field {j}");
+                }
+            }
+        }
+        // overwrite replaces all of them, and a place that lacks a value blanks nothing
+        let mut all = complete.clone();
+        fill(&mut all, &full, true);
+        assert!(PLACE_FIELDS.iter().all(|f| (f.get)(&all) == (f.value)(&full)));
+        let mut kept = complete.clone();
+        fill(&mut kept, &Place::default(), true);
+        assert_eq!(kept, complete);
+    }
+
+    /// `collect_places`: the loop behind every lookup. It asks `keep_going` before each photo (cancel stops it with nothing
+    /// kept), counts the photos tried, and a failure after a success ends the run with what was found.
+    #[test]
+    fn collect_places_stops_on_cancel_and_keeps_what_was_found_before_a_failure() {
+        let todo: Vec<(PhotoId, LatLon)> = (0..4).map(|i| (PhotoId(i + 1), LatLon::new(10.0 + i as f64, 10.0))).collect();
+        let town = |name: &str| Place { city: name.into(), ..Place::default() };
+        // no photos: nothing asked, nothing found
+        let c = collect_places::<String>(&[], &mut |_| panic!("no photo to ask about"), &mut |_| panic!("nothing to find")).unwrap();
+        assert_eq!((c.tried, c.places.len(), c.cancelled, c.stopped), (0, 0, false, None));
+        // a "no place here" answer is not a failure
+        let mut calls = 0;
+        let c = collect_places::<String>(&todo, &mut |_| true, &mut |_| {
+            calls += 1;
+            Ok((calls % 2 == 0).then(|| town("T")))
+        })
+        .unwrap();
+        assert_eq!((c.tried, c.places.len(), c.stopped), (4, 2, None));
+        // `keep_going` is asked with the index of the photo about to be looked up, and `false` ends it before that photo
+        let mut asked = Vec::new();
+        let mut found = 0;
+        let c = collect_places::<String>(
+            &todo,
+            &mut |n| {
+                asked.push(n);
+                n < 2
+            },
+            &mut |_| {
+                found += 1;
+                Ok(Some(town("T")))
+            },
+        )
+        .unwrap();
+        assert_eq!((asked, found, c.tried, c.cancelled), (vec![0, 1, 2], 2, 2, true));
+        // the first lookup failing is the error; a later one is a stop that keeps what was found (and tries nothing further)
+        let e = collect_places(&todo, &mut |_| true, &mut |_| Err::<Option<Place>, _>("down".to_string())).unwrap_err();
+        assert_eq!(e, "down");
+        let mut calls = 0;
+        let c = collect_places(&todo, &mut |_| true, &mut |_| {
+            calls += 1;
+            if calls == 3 { Err("went away".to_string()) } else { Ok(Some(town("T"))) }
+        })
+        .unwrap();
+        assert_eq!((c.tried, c.places.len(), c.stopped.as_deref(), calls), (3, 2, Some("went away"), 3));
+    }
+
+    /// `lookup_and_apply`'s Stop: a cancel asked while the photos are being looked up ends the call with an error and applies
+    /// nothing; a cancel that arrives during the very last lookup has nothing left to stop, so that lookup's places are
+    /// applied (stated so it can't change unseen). A single photo shows no activity row, two or more do.
+    #[test]
+    fn a_stop_during_a_lookup_applies_nothing_but_a_stop_during_the_last_one_is_too_late() {
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        for (i, id) in ids.iter().take(3).enumerate() {
+            photo_at(&mut s, *id, (10.0 + i as f64, 10.0), ["", "", "", "", ""]);
+        }
+        let todo = |n: usize| -> Vec<(PhotoId, LatLon)> { (0..n).map(|i| (ids[i], LatLon::new(10.0 + i as f64, 10.0))).collect() };
+        let apply = Apply { overwrite: false, max_distance: None, distance_known: false, dry_run: false, attribution: "" };
+        let town = Place { city: "Town".into(), ..Place::default() };
+        let activity = s.activity.clone();
+        // the activity row: none for one photo (a lookup of a moment), one for two (the boundary is `> 1`)
+        for (n, rows) in [(1usize, 0usize), (2, 1), (3, 1)] {
+            let seen = std::cell::Cell::new(usize::MAX);
+            let mut find = |_: LatLon| -> Result<Option<Place>> {
+                seen.set(activity.list().len());
+                Ok(Some(town.clone()))
+            };
+            lookup_and_apply(&mut s, "test", &Apply { dry_run: true, ..apply_copy(&apply) }, &todo(n), 0, &mut find).unwrap();
+            assert_eq!(seen.get(), rows, "{n} photos");
+            assert!(s.activity.list().is_empty(), "the row ends with the call");
+        }
+        // Stop after the first of three: an error, nothing applied, the row gone
+        let mut calls = 0;
+        let mut find = |_: LatLon| -> Result<Option<Place>> {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(activity.cancel_all(), 1, "the lookup is cancellable");
+            }
+            Ok(Some(town.clone()))
+        };
+        let e = lookup_and_apply(&mut s, "test", &apply, &todo(3), 0, &mut find).unwrap_err().to_string();
+        assert!(e.contains("cancelled"), "{e}");
+        assert_eq!(calls, 1, "no photo is looked up after the Stop");
+        assert!(ids.iter().take(3).all(|id| s.catalog.photo(*id).unwrap().meta.city.is_empty()), "nothing applied");
+        assert!(s.activity.list().is_empty());
+        // Stop during the last lookup: it is too late, the places are applied
+        let mut calls = 0;
+        let mut find = |_: LatLon| -> Result<Option<Place>> {
+            calls += 1;
+            if calls == 2 {
+                activity.cancel_all();
+            }
+            Ok(Some(town.clone()))
+        };
+        let r = lookup_and_apply(&mut s, "test", &apply, &todo(2), 0, &mut find).unwrap();
+        assert_eq!(r["changed"], 2, "{r}");
+        assert_eq!(s.catalog.photo(ids[1]).unwrap().meta.city, "Town");
+    }
+
+    fn apply_copy<'a>(a: &Apply<'a>) -> Apply<'a> {
+        Apply {
+            overwrite: a.overwrite,
+            max_distance: a.max_distance,
+            distance_known: a.distance_known,
+            dry_run: a.dry_run,
+            attribution: a.attribution,
+        }
+    }
+
+    /// The given-places text: what the Map panel's worker thread sends (`Collected::given_params`) is read back as the same
+    /// places by `parse_given`, `stopped` rides along, and entries with no photo or no place are not places.
+    #[test]
+    fn given_places_round_trip_and_hostile_entries_are_no_place() {
+        let places = vec![
+            (
+                PhotoId(7),
+                Place {
+                    sublocation: "Louvre".into(),
+                    city: "Paris".into(),
+                    state: "IDF".into(),
+                    country: "France".into(),
+                    iso: "FR".into(),
+                    distance: 0.0,
+                },
+            ),
+            (PhotoId(8), Place { city: "Rome".into(), ..Place::default() }),
+        ];
+        let c = Collected { places: places.clone(), tried: 3, stopped: Some("down".into()), cancelled: false };
+        let p = c.given_params(true);
+        assert_eq!((p["provider"].as_str(), p["overwrite"].as_bool(), p["stopped"].as_str()), (Some("given"), Some(true), Some("down")));
+        let back: Vec<_> = p["places"].as_array().unwrap().iter().filter_map(parse_given).collect();
+        assert_eq!(back, places);
+        assert!(Collected::default().given_params(false).get("stopped").is_none());
+        for hostile in [
+            json!({}),
+            json!({"id": 1}),
+            json!({"id": "1", "city": "x"}),
+            json!({"id": -1, "city": "x"}),
+            json!({"city": "x"}),
+            json!(5),
+            Value::Null,
+        ] {
+            assert!(parse_given(&hostile).is_none(), "{hostile}");
+        }
+        let long = parse_given(&json!({"id": 1, "city": "é".repeat(1000)})).unwrap().1;
+        assert_eq!(long.city.chars().count(), 256, "cut on a character boundary");
     }
 
     /// `map.geonamesDownload` is the same download under the Map module's name: with the opt-in it starts it (into the

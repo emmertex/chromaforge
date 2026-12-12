@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use lcc_catalog::{Op, PhotoId};
 use lcc_geo::{LatLon, SavedLocation};
 
+use super::geocode::PLACE_FIELDS;
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_selection, str_param};
 use crate::Result;
 
@@ -168,13 +169,13 @@ fn clear_location_metadata(s: &mut crate::Session, p: &Value) -> Result<Value> {
     for id in &ids {
         let Some(ph) = s.catalog.photo(*id) else { continue };
         let m = &ph.meta;
-        if m.gps.is_none() && [&m.location, &m.city, &m.state, &m.country, &m.country_code].iter().all(|f| f.is_empty()) {
+        if m.gps.is_none() && PLACE_FIELDS.iter().all(|f| (f.get)(m).is_empty()) {
             continue;
         }
         let mut meta = m.clone();
         meta.gps = None;
-        for f in [&mut meta.location, &mut meta.city, &mut meta.state, &mut meta.country, &mut meta.country_code] {
-            f.clear();
+        for f in &PLACE_FIELDS {
+            (f.get_mut)(&mut meta).clear();
         }
         ops.push(Op::SetMeta { id: *id, meta: Box::new(meta) });
     }
@@ -318,8 +319,9 @@ fn track_offset(s: &mut crate::Session, p: &Value) -> Result<Value> {
 #[cfg(not(target_arch = "wasm32"))]
 mod geocoding {
     use super::*;
-    use crate::cmd::geocode::{Apply, apply_places, geotagged, lookup_and_apply, max_distance_param, offline_names, status_json, wants_place};
-    use lcc_geo::geocode::{Consent, GEONAMES_ATTRIBUTION, NOMINATIM_ATTRIBUTION, NOMINATIM_DEFAULT, Nominatim, Place};
+    use crate::cmd::geocode::online::{self, Finder};
+    use crate::cmd::geocode::{Apply, apply_places, geotagged, lookup_and_apply, max_distance_param, offline_names, parse_given, status_json};
+    use lcc_geo::geocode::{Consent, GEONAMES_ATTRIBUTION, NOMINATIM_ATTRIBUTION, NOMINATIM_DEFAULT};
 
     /// The Map module's view of `metadata.placeNamesStatus` (the same answer, so the two cannot
     /// disagree) plus the online server's details.
@@ -357,42 +359,32 @@ mod geocoding {
         let max_distance = max_distance_param(p, C)?;
         let dry_run = bool_or(p, "dryRun", false);
         let ids = s.targets(p)?;
-        let mut todo = geotagged(s, &ids);
-        if todo.is_empty() {
-            return Err(bad(C, "none of these photos has a GPS position"));
+        // `given` names its photos itself, so this command doesn't wait for a selection (`always`); the others do
+        if ids.is_empty() {
+            return Err(bad(C, "no photos selected: select some or pass `ids`"));
         }
-        let not_looked = ids.len().saturating_sub(todo.len());
         match provider {
             "offline" => {
+                let todo = geotagged(s, &ids);
+                if todo.is_empty() {
+                    return Err(bad(C, "none of these photos has a GPS position"));
+                }
                 // the session's parsed place names, shared with metadata.reverseGeocode
                 let g = offline_names(s, p, C)?;
                 let apply = Apply { overwrite, max_distance, distance_known: true, dry_run, attribution: GEONAMES_ATTRIBUTION };
-                lookup_and_apply(s, C, &apply, &todo, not_looked, &mut |at| Ok(g.reverse(at)))
+                lookup_and_apply(s, C, &apply, &todo, ids.len().saturating_sub(todo.len()), &mut |at| Ok(g.reverse(at)))
             }
             "online" => {
-                let consent = if bool_or(p, "consent", false) { Consent::Granted } else { Consent::Denied };
-                if consent != Consent::Granted {
+                if !bool_or(p, "consent", false) {
                     return Err(bad(C, "online reverse geocoding sends photo positions to a server: pass `consent: true` (the user's opt-in)"));
                 }
-                // a photo with nothing left to fill sends no position
-                todo.retain(|(id, _)| s.catalog.photo(*id).is_some_and(|ph| wants_place(&ph.meta, overwrite)));
-                if todo.len() > 500 {
-                    return Err(bad(C, "online lookups are limited to 500 photos per call (one per second)"));
-                }
-                let n = Nominatim::new(str_param(p, "endpoint").unwrap_or(NOMINATIM_DEFAULT)).map_err(|e| bad(C, e.to_string()))?;
-                let mut cache: Vec<(LatLon, Option<Place>)> = Vec::new();
-                // photos a few metres apart share one lookup
-                let mut find = |at: LatLon| -> Result<Option<Place>> {
-                    if let Some((_, pl)) = cache.iter().find(|(q, _)| lcc_geo::distance_m(*q, at) < 50.0) {
-                        return Ok(pl.clone());
-                    }
-                    let pl = n.reverse(consent, at).map_err(|e| bad(C, e.to_string()))?;
-                    cache.push((at, pl.clone()));
-                    Ok(pl)
-                };
+                // the Map panel's Look Up sends the same photos by the same rule ([`online::batch`])
+                let batch = online::batch(s, &ids, overwrite).map_err(|r| bad(C, r.to_string()))?;
+                let mut finder =
+                    Finder::new(str_param(p, "endpoint").unwrap_or(NOMINATIM_DEFAULT), Consent::Granted).map_err(|e| bad(C, e.to_string()))?;
                 // an online place has no distance: `maxDistance` does not apply to it
                 let apply = Apply { overwrite, max_distance: None, distance_known: false, dry_run, attribution: NOMINATIM_ATTRIBUTION };
-                lookup_and_apply(s, C, &apply, &todo, not_looked, &mut find)
+                lookup_and_apply(s, C, &apply, &batch.todo, batch.not_looked, &mut |at| finder.find(at).map_err(|e| bad(C, e.to_string())))
             }
             other => Err(bad(C, format!("provider is offline|online|given, not `{other}`"))),
         }
@@ -401,34 +393,16 @@ mod geocoding {
     /// `provider: "given"`: places looked up elsewhere (the UI's background lookups), applied as one
     /// step by the same fill as every other lookup: with `overwrite` a typed field is replaced by a
     /// given value, without it only empty fields are filled, and a key that is absent or empty never
-    /// blanks a field.
+    /// blanks a field. `stopped` (why the lookup that found them ended early) is echoed in the reply.
     fn apply_given(s: &mut crate::Session, p: &Value) -> Result<Value> {
         const C: &str = "map.reverseGeocode";
         let list = p
             .get("places")
             .and_then(Value::as_array)
             .ok_or_else(|| bad(C, "provider `given` needs `places: [{id, sublocation, city, state, country, countryCode}]`"))?;
-        let text = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").chars().take(256).collect::<String>();
-        let mut places = Vec::new();
-        let mut unusable = 0usize;
-        for e in list {
-            let Some(id) = e.get("id").and_then(Value::as_u64).map(PhotoId) else {
-                unusable += 1;
-                continue;
-            };
-            let place = Place {
-                sublocation: text(e, "sublocation"),
-                city: text(e, "city"),
-                state: text(e, "state"),
-                country: text(e, "country"),
-                iso: text(e, "countryCode"),
-                distance: 0.0,
-            };
-            // a place with nothing in it is no place
-            if place != Place::default() {
-                places.push((id, place));
-            }
-        }
+        // an entry with no photo id, or a place with nothing in it, is not applied
+        let places: Vec<_> = list.iter().filter_map(parse_given).collect();
+        let unusable = list.len() - places.len();
         let apply = Apply {
             overwrite: bool_or(p, "overwrite", false),
             max_distance: None,
@@ -436,7 +410,11 @@ mod geocoding {
             dry_run: bool_or(p, "dryRun", false),
             attribution: "",
         };
-        apply_places(s, &apply, list.len(), unusable, places)
+        let mut r = apply_places(s, &apply, places.len(), unusable, places)?;
+        if let (Some(why), Some(m)) = (p.get("stopped").and_then(Value::as_str), r.as_object_mut()) {
+            m.insert("stopped".into(), json!(why.chars().take(256).collect::<String>()));
+        }
+        Ok(r)
     }
 }
 
@@ -485,8 +463,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reverse Geocode",
             [],
             None,
-            "{ids?, provider?: offline (default; needs map.geonamesDownload) | online (Nominatim-compatible, needs consent: true) | given (with places: [{id, sublocation, city, state, country, countryCode}]), endpoint?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), maxDistance?: metres (offline only: past this distance from the town found, City is left empty and the town is given as nearestCity), dataset?: folder (offline place names), dryRun?} → {looked, found, changed, skipped, photos: [{id, place: {sublocation, city, state, country, iso, distance? (whole metres, offline only)}, nearestCity?}], attribution?, stopped?}: fills Sublocation/City/State/Country from GPS with the same rules as metadata.reverseGeocode (a value the place lacks never blanks a field); `skipped` counts photos that had no position or are gone, `stopped` says why an online run ended early (the places found before it are still applied); one undo step",
-            has_selection,
+            "{ids?, provider?: offline (default; needs map.geonamesDownload) | online (Nominatim-compatible, needs consent: true; at most 500 photos with something to fill per call, else refused) | given (with places: [{id, sublocation, city, state, country, countryCode}], stopped?: text echoed back; needs no selection), endpoint?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), maxDistance?: metres (offline only: past this distance from the town found, City is left empty and the town is given as nearestCity), dataset?: folder (offline place names), dryRun?} → {looked, found, changed, skipped, photos: [{id, place: {sublocation, city, state, country, iso, distance? (whole metres, offline only)}, nearestCity?}], attribution?, stopped?}: fills Sublocation/City/State/Country from GPS with the same rules as metadata.reverseGeocode (a value the place lacks never blanks a field); one undo step. `looked` photos were looked up, `found` of them had a place, `changed` of those had a field filled; `skipped` is every other photo the call was about (looked + skipped = the photos asked about): photos with no position, gone, or (online) with nothing left to fill (sent nowhere), places with nothing in them, and the photos not reached after `stopped`. `stopped` says why an online run ended early (the places found before it are still applied); an online run where every photo is already complete asks nobody and returns looked 0",
+            always,
             geocoding::reverse
         ),
     ]);
@@ -695,9 +673,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             (r["changed"].as_u64(), r["found"].as_u64(), r["skipped"].as_u64()),
-            (Some(0), Some(0), Some(5)),
-            "ids that are missing or not photos are counted: {r}"
+            (Some(0), Some(0), Some(7)),
+            "every entry that was not applied is counted: no id (4), nothing in the place (2), a photo that is gone (1): {r}"
         );
+        assert_eq!(r["looked"], 0, "the gone photo was not looked up either: {r}");
         assert_eq!(fields(&s, ids[0]), ["Louvre", "Paris", "Île-de-France", "France", "FR"].map(String::from));
         // a huge value is cut, not stored whole
         let long = "x".repeat(100_000);
@@ -764,8 +743,8 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the photo with something to fill was sent: {r}");
         assert_eq!(
             (r["looked"].as_u64(), r["found"].as_u64(), r["changed"].as_u64(), r["skipped"].as_u64()),
-            (Some(1), Some(1), Some(1), Some(1)),
-            "{r}"
+            (Some(1), Some(1), Some(1), Some(2)),
+            "the complete photo (sent nowhere) and the one without a position are both skipped: {r}"
         );
         assert_eq!(fields(&s, ids[0]), ["a", "b", "c", "d", "e"].map(String::from), "a complete photo is untouched");
         assert_eq!(fields(&s, ids[1]), ["Sub", "Typed", "S", "C", "FR"].map(String::from), "typed text stays, the rest fills");
@@ -787,6 +766,129 @@ mod tests {
         assert!(r["stopped"].is_string(), "{r}");
         assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.city, "Other");
         assert_eq!(s.catalog.photo(ids[1]).unwrap().meta.city, "");
+    }
+
+    /// `online::batch` is the one rule for which photos an online lookup sends, for the command and the Map panel's Look Up:
+    /// the cap is on the photos sent (500 is allowed, 501 is refused) and photos with nothing left to fill don't count
+    /// towards it; a photo repeated in `ids` is a photo asked about again.
+    #[test]
+    fn the_online_batch_caps_what_is_sent_not_what_is_asked_about() {
+        use crate::cmd::geocode::online::{LIMIT, Refusal, batch};
+        let (mut s, ids) = session_with(3);
+        set_place(&mut s, ids[0], Some((10.0, 10.0)), ["", "", "", "", ""]);
+        set_place(&mut s, ids[1], Some((20.0, 20.0)), ["a", "b", "c", "d", "e"]);
+        set_place(&mut s, ids[2], None, ["", "", "", "", ""]);
+        assert_eq!(LIMIT, 500, "the documented cap");
+        let ask = |n_needy: usize, n_complete: usize, n_untagged: usize| {
+            let mut v = vec![ids[0]; n_needy];
+            v.extend(vec![ids[1]; n_complete]);
+            v.extend(vec![ids[2]; n_untagged]);
+            v
+        };
+        for (needy, outcome) in [(499, true), (500, true), (501, false)] {
+            let r = batch(&s, &ask(needy, 0, 0), false);
+            assert_eq!(r.is_ok(), outcome, "{needy} photos to fill");
+            if !outcome {
+                assert_eq!(r.unwrap_err(), Refusal::TooMany);
+            }
+        }
+        // photos that are complete (or have no position) are not sent, so they don't count: 500 + 700 other photos is fine
+        let b = batch(&s, &ask(500, 600, 100), false).unwrap();
+        assert_eq!((b.todo.len(), b.not_looked), (500, 700), "the other photos are counted as not looked up");
+        // with overwrite a complete photo is sent, so it counts
+        assert_eq!(batch(&s, &ask(500, 1, 0), true).unwrap_err(), Refusal::TooMany);
+        assert_eq!(batch(&s, &ask(499, 1, 0), true).unwrap().todo.len(), 500);
+        // nothing with a position at all is its own refusal; positions that are all complete is not
+        assert_eq!(batch(&s, &ask(0, 0, 3), false).unwrap_err(), Refusal::NoPosition);
+        assert_eq!(batch(&s, &[], false).unwrap_err(), Refusal::NoPosition);
+        let b = batch(&s, &ask(0, 2, 1), false).unwrap();
+        assert_eq!((b.todo.len(), b.not_looked), (0, 3));
+        // the same limit holds through the command, before anything is sent
+        let (endpoint, hits) = nominatim(vec![(200, NOMINATIM_PLACE.into())]);
+        let many: Vec<u64> = ask(501, 0, 0).iter().map(|i| i.0).collect();
+        let e = s.execute("map.reverseGeocode", &json!({"ids": many, "provider": "online", "consent": true, "endpoint": endpoint})).unwrap_err();
+        assert!(e.to_string().contains("500"), "{e}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
+    }
+
+    /// An online lookup of photos that are all complete sends nothing and is an answer, not an error: looked 0, every photo
+    /// skipped (offline gives an error only for photos with no position at all).
+    #[test]
+    fn an_online_lookup_of_complete_photos_asks_nobody_and_counts_them_skipped() {
+        let (mut s, ids) = session_with(2);
+        set_place(&mut s, ids[0], Some((10.0, 10.0)), ["a", "b", "c", "d", "e"]);
+        set_place(&mut s, ids[1], Some((11.0, 10.0)), ["a", "b", "c", "d", "e"]);
+        let (endpoint, hits) = nominatim(vec![(200, NOMINATIM_PLACE.into())]);
+        let r = s
+            .execute("map.reverseGeocode", &json!({"ids": [ids[0].0, ids[1].0], "provider": "online", "consent": true, "endpoint": endpoint}))
+            .unwrap();
+        assert_eq!(
+            (r["looked"].as_u64(), r["found"].as_u64(), r["changed"].as_u64(), r["skipped"].as_u64()),
+            (Some(0), Some(0), Some(0), Some(2)),
+            "{r}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// `looked + skipped` is every photo the call was about, whichever provider: the counts are a partition, so a caller that
+    /// reads the spec can reconcile them with what it asked for.
+    #[test]
+    fn looked_and_skipped_add_up_to_the_photos_asked_about_for_every_provider() {
+        let (mut s, ids) = session_with(4);
+        set_place(&mut s, ids[0], Some((10.0, 10.0)), ["", "", "", "", ""]);
+        set_place(&mut s, ids[1], Some((20.0, 20.0)), ["a", "b", "c", "d", "e"]);
+        set_place(&mut s, ids[2], None, ["", "", "", "", ""]);
+        let asked = json!([ids[0].0, ids[1].0, ids[2].0, 999_999]);
+        let total = 4;
+        let sum = |r: &Value| r["looked"].as_u64().unwrap() + r["skipped"].as_u64().unwrap();
+        // online: the complete photo, the one without a position and the one that is gone are skipped
+        let (endpoint, _) = nominatim(vec![(200, NOMINATIM_PLACE.into())]);
+        let r = s.execute("map.reverseGeocode", &json!({"ids": asked, "provider": "online", "consent": true, "endpoint": endpoint})).unwrap();
+        assert_eq!((r["looked"].as_u64(), sum(&r)), (Some(1), total), "online: {r}");
+        // offline: the complete photo is looked up (the names are local, nothing is sent), the other two are skipped
+        let dir = lcc_testkit::TempDir::new("lcc-engine-geonames-sum");
+        std::fs::write(dir.join("cities15000.txt"), "1\tTown\tTown\t\t10.0\t10.0\tP\tPPL\tFR\t\t11\n").unwrap();
+        let r = s.execute("map.reverseGeocode", &json!({"ids": asked, "dataset": dir.to_string_lossy(), "dryRun": true})).unwrap();
+        assert_eq!((r["looked"].as_u64(), sum(&r)), (Some(2), total), "offline: {r}");
+        // given: an entry with no id, an empty place and a gone photo are skipped, never looked
+        let places = json!([{"id": ids[0].0, "city": "A"}, {"city": "no id"}, {"id": ids[1].0}, {"id": 999_999, "city": "Gone"}]);
+        let r = s.execute("map.reverseGeocode", &json!({"provider": "given", "places": places, "dryRun": true})).unwrap();
+        assert_eq!((r["looked"].as_u64(), r["found"].as_u64(), sum(&r)), (Some(1), Some(1), 4), "given: {r}");
+        // after a stop, the photos not reached are skipped too
+        let (endpoint, _) = nominatim(vec![(200, NOMINATIM_PLACE.into()), (500, "{}".into())]);
+        set_place(&mut s, ids[1], Some((30.0, 30.0)), ["", "", "", "", ""]);
+        set_place(&mut s, ids[3], Some((40.0, 40.0)), ["", "", "", "", ""]);
+        let ask = json!([ids[0].0, ids[1].0, ids[3].0]);
+        let r = s.execute("map.reverseGeocode", &json!({"ids": ask, "provider": "online", "consent": true, "endpoint": endpoint})).unwrap();
+        assert!(r["stopped"].is_string(), "{r}");
+        assert_eq!((r["looked"].as_u64(), r["skipped"].as_u64(), sum(&r)), (Some(2), Some(1), 3), "stopped: {r}");
+    }
+
+    /// `provider: "given"` names its photos in `places`, so an empty selection does not stop it (the Map panel applies its
+    /// background lookup after the selection may have changed); the providers that look photos up still need some, with the
+    /// reason said. `stopped` comes back in the reply.
+    #[test]
+    fn given_places_need_no_selection_and_the_other_providers_say_what_is_missing() {
+        let (mut s, ids) = session_with(1);
+        set_place(&mut s, ids[0], Some((10.0, 10.0)), ["", "", "", "", ""]);
+        s.selection.ids.clear();
+        s.selection.active = None;
+        let r = s
+            .execute(
+                "map.reverseGeocode",
+                &json!({"provider": "given", "stopped": "the server said no", "places": [{"id": ids[0].0, "city": "Town"}]}),
+            )
+            .unwrap();
+        assert_eq!((r["changed"].as_u64(), r["stopped"].as_str()), (Some(1), Some("the server said no")), "{r}");
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.city, "Town");
+        for p in [json!({}), json!({"provider": "online", "consent": true})] {
+            let e = s.execute("map.reverseGeocode", &p).unwrap_err().to_string();
+            assert!(e.contains("no photos selected"), "{p}: {e}");
+        }
+        // metadata.reverseGeocode (a menu command) still waits for a selection, unless the call names its photos
+        assert!(s.execute("metadata.reverseGeocode", &json!({})).is_err());
+        let e = s.execute("metadata.reverseGeocode", &json!({"ids": [ids[0].0], "dataset": "/nonexistent-geonames-folder"})).unwrap_err().to_string();
+        assert!(e.contains("download"), "named photos reach the command: {e}");
     }
 
     /// Issue #2575: the Map module's name for the download refuses a chosen folder or server too (the refusal was untested:

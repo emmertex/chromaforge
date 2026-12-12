@@ -106,49 +106,25 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
+                use lcc_engine::cmd::geocode::online::{self, Refusal};
                 let ids: Vec<lcc_catalog::PhotoId> = app.session.targets(&params).map_err(|e| e.to_string())?;
-                // the engine's rule: a photo with nothing left to fill sends no position to the server
-                let mut tagged = false;
-                let todo: Vec<(u64, LatLon)> = ids
-                    .iter()
-                    .filter_map(|id| {
-                        let ph = app.session.catalog.photo(*id)?;
-                        let (a, b) = ph.meta.gps?;
-                        tagged = true;
-                        lcc_engine::cmd::geocode::wants_place(&ph.meta, overwrite).then(|| (id.0, LatLon::new(a, b)))
-                    })
-                    .take(500)
-                    .collect();
-                if !tagged {
-                    return Err(tr("None of the selected photos has a location").to_string());
-                }
-                if todo.is_empty() {
-                    return Ok(json!({"found": 0, "changed": 0}));
+                // the engine's rule, the engine's function: which photos are sent, and the cap
+                let batch = online::batch(&app.session, &ids, overwrite).map_err(|r| match r {
+                    Refusal::NoPosition => tr("None of the selected photos has a location").to_string(),
+                    Refusal::TooMany => crate::i18n::tr_format!(
+                        "Online lookups are limited to {n} photos at a time (one per second): select fewer photos",
+                        n = online::LIMIT
+                    ),
+                })?;
+                if batch.todo.is_empty() {
+                    return Ok(json!({"looked": 0, "found": 0, "changed": 0}));
                 }
                 let endpoint = app.map.prefs.endpoint.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let spawned = std::thread::Builder::new().name("map-geocode".into()).spawn(move || {
-                    let r = (|| -> Result<Value, String> {
-                        let n = lcc_geo::geocode::Nominatim::new(&endpoint).map_err(|e| e.to_string())?;
-                        let mut places = Vec::new();
-                        let mut seen: Vec<(LatLon, Option<lcc_geo::geocode::Place>)> = Vec::new();
-                        for (id, at) in todo {
-                            let pl = match seen.iter().find(|(q, _)| lcc_geo::distance_m(*q, at) < 50.0) {
-                                Some((_, pl)) => pl.clone(),
-                                None => {
-                                    let pl = n.reverse(lcc_geo::geocode::Consent::Granted, at).map_err(|e| e.to_string())?;
-                                    seen.push((at, pl.clone()));
-                                    pl
-                                }
-                            };
-                            if let Some(pl) = pl {
-                                places.push(
-                                    json!({"id": id, "sublocation": pl.sublocation, "city": pl.city, "state": pl.state, "country": pl.country, "countryCode": pl.iso}),
-                                );
-                            }
-                        }
-                        Ok(json!({"provider": "given", "places": places, "overwrite": overwrite}))
-                    })();
+                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup`]), then the places are
+                    // applied on the UI thread by that command's `given` provider, `stopped` included
+                    let r = online::lookup(&endpoint, &batch.todo).map(|found| found.given_params(overwrite)).map_err(|e| e.to_string());
                     let _ = tx.send(r);
                 });
                 spawned.map_err(|e| e.to_string())?;
@@ -168,6 +144,16 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 fn start_download(app: &mut LccApp, ctx: &egui::Context) {
     if let Err(e) = app.run("map.geonamesDownload", json!({"consent": true})) {
         app.toast_error(ctx, e);
+    }
+}
+
+/// Say how a finished lookup went (the reply of `map.reverseGeocode`, whichever provider made it), when it
+/// has something to say: it stopped early (what it found so far was applied), or it changed no photo.
+fn report_lookup(app: &mut LccApp, ctx: &egui::Context, reply: &Value) {
+    if let Some(why) = reply.get("stopped").and_then(Value::as_str) {
+        app.toast_error(ctx, crate::i18n::tr_format!("The lookup stopped early ({why}); the places found so far were filled in", why = why));
+    } else if reply.field("changed").as_u64().unwrap_or(0) == 0 {
+        app.toast(ctx, crate::i18n::tr_format!("Filled the location of {n} photos", n = 0));
     }
 }
 
@@ -197,10 +183,7 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
             },
             Job::Geocode(rx) => match rx.try_recv() {
                 Ok(Ok(params)) => match app.run("map.reverseGeocode", params) {
-                    Ok(v) if v.field("changed").as_u64().unwrap_or(0) == 0 => {
-                        app.toast(ctx, crate::i18n::tr_format!("Filled the location of {n} photos", n = 0))
-                    }
-                    Ok(_) => {}
+                    Ok(v) => report_lookup(app, ctx, &v),
                     Err(e) => app.toast_error(ctx, e),
                 },
                 Ok(Err(e)) => app.toast_error(ctx, e),
@@ -611,7 +594,7 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
                     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                         start_download(app, ui.ctx());
                     }
-                    for note in place_notes(st.field("offline")) {
+                    for note in place_notes(&app.session.place_names.notes()) {
                         ui.label(RichText::new(note).color(ui.visuals().warn_fg_color).size(11.0));
                     }
                 }
@@ -642,37 +625,40 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
         if look_up.clicked() {
             match app.run("map.lookup", json!({})) {
                 Ok(v) if v.get("pending").is_some() => app.toast(ui.ctx(), tr("Looking up locations…")),
-                Ok(v) if v.field("found").as_u64().unwrap_or(0) == 0 => {
-                    app.toast(ui.ctx(), crate::i18n::tr_format!("Filled the location of {n} photos", n = 0))
-                }
-                Ok(_) => {}
+                Ok(v) => report_lookup(app, ui.ctx(), &v),
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
     });
 }
 
-/// What the last place-names download had to say (the status's `notes`), worded for the panel: files
-/// that could not be fetched, a list cut at its cap, lines that could not be read.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn place_notes(offline_status: &Value) -> Vec<String> {
-    offline_status
-        .field("notes")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| {
-            Some(match n.field("kind").as_str()? {
-                "optionalFileFailed" => tr(
+/// What a finished place-names download had to say ([`PlaceNames::notes`]), worded for the user: files that
+/// could not be fetched, a list cut at its cap, lines that could not be read. The typed notes, not their JSON
+/// spelling, so a new kind does not compile until it has words here.
+pub(crate) fn place_notes(notes: &[lcc_engine::cmd::geocode::DownloadNote]) -> Vec<String> {
+    use lcc_engine::cmd::geocode::DownloadNote;
+    notes
+        .iter()
+        .map(|n| {
+            match n {
+                DownloadNote::OptionalFileFailed { .. } => tr(
                     "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.",
                 ),
-                "truncated" => tr("The place name files were too long and were cut short."),
-                "skippedLines" => tr("Some lines of the place name files could not be read and were left out."),
-                _ => return None,
-            })
+                DownloadNote::Truncated => tr("The place name files were too long and were cut short."),
+                DownloadNote::SkippedLines(_) => tr("Some lines of the place name files could not be read and were left out."),
+            }
+            .to_string()
         })
-        .map(str::to_string)
         .collect()
+}
+
+/// How a finished place-names download is told, whichever button started it: `(false, text)` for plain
+/// success, `(true, text)` when it finished with something to say ([`place_notes`]), which is a warning
+/// that carries the notes rather than a plain "downloaded".
+pub(crate) fn download_done(notes: &[lcc_engine::cmd::geocode::DownloadNote]) -> (bool, String) {
+    let done = tr("Place names downloaded");
+    let notes = place_notes(notes);
+    if notes.is_empty() { (false, done.to_string()) } else { (true, format!("{done}. {}", notes.join(" "))) }
 }
 
 #[cfg(test)]
@@ -688,24 +674,30 @@ mod tests {
         assert_eq!(parse_coords("1, 2, 3"), None);
     }
 
-    /// What a finished download says is worded for the panel from the status's typed notes; one the panel doesn't know is
-    /// left out, and a status without notes (or hostile ones) says nothing.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// What a finished download says is worded for the panel from the engine's typed notes, one line each, in order.
     #[test]
     fn download_notes_are_worded_for_the_panel() {
-        let st = json!({"notes": [
-            {"kind": "optionalFileFailed", "file": "admin1CodesASCII.txt", "why": "404"},
-            {"kind": "truncated"},
-            {"kind": "skippedLines", "count": 3},
-            {"kind": "somethingNew"},
-            {"no": "kind"},
-            7,
-        ]});
-        let got = place_notes(&st);
+        use lcc_engine::cmd::geocode::DownloadNote;
+        let got = place_notes(&[
+            DownloadNote::OptionalFileFailed { file: "admin1CodesASCII.txt".into(), why: "404".into() },
+            DownloadNote::Truncated,
+            DownloadNote::SkippedLines(3),
+        ]);
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(got[0].contains("could not be downloaded") && got[1].contains("cut short") && got[2].contains("could not be read"), "{got:?}");
-        for hostile in [json!({}), json!({"notes": null}), json!({"notes": "x"}), Value::Null] {
-            assert!(place_notes(&hostile).is_empty(), "{hostile}");
-        }
+        assert!(place_notes(&[]).is_empty(), "no notes, nothing said");
+    }
+
+    /// A download that finished with notes is a warning that says so, for the Library menu's button as much as the
+    /// panel's; one without is the plain success.
+    #[test]
+    fn a_download_with_notes_is_not_told_as_plain_success() {
+        use lcc_engine::cmd::geocode::DownloadNote;
+        assert_eq!(download_done(&[]), (false, tr("Place names downloaded").to_string()));
+        let (warn, text) = download_done(&[DownloadNote::Truncated, DownloadNote::SkippedLines(2)]);
+        assert!(
+            warn && text.starts_with(&tr("Place names downloaded").to_string()) && text.contains("cut short") && text.contains("could not be read"),
+            "{text}"
+        );
     }
 }

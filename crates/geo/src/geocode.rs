@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -257,6 +258,58 @@ impl GeoNames {
             iso: c.country.clone(),
             distance: d.round(),
         })
+    }
+}
+
+/// What a place-names folder looked like when it was read: the size and time of each of
+/// [`GEONAMES_FILES`] (`None` for a file that isn't there).
+type Stamp = [Option<(u64, Option<std::time::SystemTime>)>; 3];
+
+fn stamp(dir: &Path) -> Stamp {
+    GEONAMES_FILES.map(|n| std::fs::metadata(dir.join(n)).ok().map(|m| (m.len(), m.modified().ok())))
+}
+
+/// The one loader every reader of the place names shares (the engine's lookups and the Map module's
+/// overlay): the parsed [`GeoNames`] of a folder, kept while none of its three files changes in size or
+/// time, so a new download is picked up and a damaged folder is not re-parsed on every call. A failure
+/// is kept the same way (and handed back as the same error) until the folder changes.
+#[derive(Default)]
+pub struct GeoNamesCache {
+    held: Option<(std::path::PathBuf, Stamp, Result<Arc<GeoNames>, GeoError>)>,
+    /// Names that stand in for a folder (a caller that parsed them itself): [`GeoNamesCache::pinned`].
+    pinned: Option<Arc<GeoNames>>,
+}
+
+impl GeoNamesCache {
+    /// A cache that answers `names` for every folder and reads nothing.
+    pub fn pinned(names: Arc<GeoNames>) -> GeoNamesCache {
+        GeoNamesCache { held: None, pinned: Some(names) }
+    }
+
+    /// The names this cache was given with [`GeoNamesCache::pinned`], if any (what a caller with no folder shows).
+    pub fn pinned_names(&self) -> Option<Arc<GeoNames>> {
+        self.pinned.clone()
+    }
+
+    /// The names a folder holds ([`GeoNames::load`]), re-read only when it changed since the last call.
+    pub fn load(&mut self, dir: &Path) -> Result<Arc<GeoNames>, GeoError> {
+        self.load_with(dir, GeoNames::load)
+    }
+
+    fn load_with(&mut self, dir: &Path, read: impl FnOnce(&Path) -> Result<GeoNames, GeoError>) -> Result<Arc<GeoNames>, GeoError> {
+        if let Some(n) = &self.pinned {
+            return Ok(n.clone());
+        }
+        let now = stamp(dir);
+        if let Some((d, s, r)) = &self.held
+            && d == dir
+            && *s == now
+        {
+            return r.clone();
+        }
+        let r = read(dir).map(Arc::new);
+        self.held = Some((dir.to_path_buf(), now, r.clone()));
+        r
     }
 }
 
@@ -665,10 +718,59 @@ mod tests {
         std::fs::remove_dir(dir.join(GEONAMES_FILES[1])).unwrap();
         std::fs::write(dir.join(GEONAMES_FILES[2]), "x".repeat(2000)).unwrap();
         assert!(GeoNames::load_capped(&dir, 1000).unwrap_err().to_string().contains(GEONAMES_FILES[2]), "an oversize country list is reported");
+        // text that is not UTF-8 in an optional file is an error naming it, not a lossy read or a silent skip (the
+        // download refuses the same files, so a folder it wrote always loads)
+        for optional in [GEONAMES_FILES[1], GEONAMES_FILES[2]] {
+            std::fs::write(dir.join(GEONAMES_FILES[2]), "FR\tFRA\t250\tFR\tFrance\n").unwrap();
+            std::fs::write(dir.join(GEONAMES_FILES[1]), "FR.11\tIle\n").unwrap();
+            assert!(GeoNames::load_capped(&dir, 1000).is_ok(), "{optional}: both optional files are fine first");
+            std::fs::write(dir.join(optional), b"FR\xFF\xFE\n").unwrap();
+            let e = GeoNames::load_capped(&dir, 1000).unwrap_err().to_string();
+            assert!(e.contains(optional) && e.contains("UTF-8"), "{optional}: {e}");
+        }
         // the missing cities file keeps its plain message
         std::fs::remove_file(dir.join(GEONAMES_FILES[0])).unwrap();
         assert!(GeoNames::load(&dir).unwrap_err().to_string().contains("aren't downloaded"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shared loader reads a folder once while it is unchanged, hands back a failure as the same error without
+    /// re-reading, and reads again as soon as any of the three files changes (a new download, a repaired file).
+    #[test]
+    fn the_cache_reads_again_only_when_the_folder_changes() {
+        let dir = std::env::temp_dir().join(format!("lcc-geo-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = GeoNamesCache::default();
+        let reads = std::cell::Cell::new(0);
+        let load = |cache: &mut GeoNamesCache| {
+            cache.load_with(&dir, |d| {
+                reads.set(reads.get() + 1);
+                GeoNames::load(d)
+            })
+        };
+        // nothing there: an error, and the same error again without a second read
+        let first = load(&mut cache).unwrap_err();
+        assert_eq!(load(&mut cache).unwrap_err(), first);
+        assert_eq!(reads.get(), 1, "a failure is kept until the folder changes");
+        // the cities arrive: read again, then kept
+        std::fs::write(dir.join(GEONAMES_FILES[0]), "1\tParis\tx\t\t48.85\t2.35\tP\tP\tFR\t\t11\n").unwrap();
+        let a = load(&mut cache).unwrap();
+        assert!(Arc::ptr_eq(&a, &load(&mut cache).unwrap()));
+        assert_eq!(reads.get(), 2);
+        // an optional file appearing or changing is a change too (one byte more)
+        std::fs::write(dir.join(GEONAMES_FILES[2]), "FR\tFRA\t250\tFR\tFrance\n").unwrap();
+        let b = load(&mut cache).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b) && reads.get() == 3);
+        std::fs::write(dir.join(GEONAMES_FILES[2]), "FR\tFRA\t250\tFR\tFrance!\n").unwrap();
+        assert!(!Arc::ptr_eq(&b, &load(&mut cache).unwrap()) && reads.get() == 4);
+        // another folder is not served from this one's entry
+        let other = std::env::temp_dir().join(format!("lcc-geo-cache-other-{}", std::process::id()));
+        assert!(cache.load_with(&other, |_| Err(GeoError::Io("elsewhere".into()))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // pinned names answer for any folder and read nothing
+        let mut pinned = GeoNamesCache::pinned(a.clone());
+        assert!(Arc::ptr_eq(&a, &pinned.load(&other).unwrap()));
     }
 
     /// Hostile dumps: a line of tabs, endless names, huge or missing files, a folder in place of
