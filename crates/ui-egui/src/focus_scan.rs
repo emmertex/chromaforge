@@ -8,6 +8,8 @@ const BUSY_SECS: f64 = 0.25;
 
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
+    // (each pump lapped: a slow frame's log names the one that cost it)
+    let mut lap = crate::now_ms();
     let pace = crate::panels::faces::background_pace(app, ctx, now);
     if now >= app.caches.focus_next_pump
         && let Ok(v) = app.session.execute("focus.pump", &json!({"pace": pace}))
@@ -16,6 +18,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         app.caches.focus_next_pump = now + BUSY_SECS;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     }
+    app.lap(&mut lap, "logic.focusPoints");
     if now >= app.caches.colour_next_pump
         && let Ok(v) = app.session.execute("sourceColour.pump", &json!({"pace": pace}))
         && v.field("active") == true
@@ -23,6 +26,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         app.caches.colour_next_pump = now + BUSY_SECS;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     }
+    app.lap(&mut lap, "logic.sourceColours");
     if now >= app.caches.ml_next_pump
         && let Ok(v) = app.session.execute("ml.pump", &json!({"pace": pace}))
     {
@@ -58,6 +62,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
+    app.lap(&mut lap, "logic.searchIndex");
 }
 
 /// What a finished `photo.aiKeywords` run tells the user (`Err`: it failed).
