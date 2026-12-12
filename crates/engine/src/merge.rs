@@ -27,6 +27,13 @@ use crate::{EngineError, Result, Session};
 pub const NO_BRACKET_SETS: &str =
     "no bracket sets among these photos: select stacks, or photos taken less than a second apart at different exposures";
 
+/// Why an HDR panorama merge with `bracket = 0` (auto) could not start: the photos' EXIF does not show how many
+/// exposures were shot at each position. The app's Photo Merge dialog recognises this text and tells the user where
+/// its "Photos per bracket" option is.
+pub const BRACKET_NOT_DETECTED: &str = "could not tell from the photos' EXIF how many exposures were shot at each position: \
+     set the photos per bracket (the `bracket` option; in the Photo Merge dialog, \"Photos per bracket\") to the number of \
+     exposures in each bracket, for example 3";
+
 /// Long edge of the frames of a preview merge.
 pub const PREVIEW_EDGE: usize = 1024;
 /// Photos a preview decodes at once.
@@ -281,6 +288,9 @@ pub struct MergeJob {
     pub pixel_shift: Option<PixelShiftPlan>,
     /// `Some(edge)`: preview at that frame size; `None`: the full-resolution merge.
     pub preview: Option<usize>,
+    /// A full-size panorama whose photos would not fit in memory at their own size: the size they are read at
+    /// instead ([`Session::plan_merge`] fits it; `None`: their own size).
+    pub work_scale: Option<WorkScale>,
     /// The regular album the library showed when the merge was planned: the result joins it, as
     /// Lightroom Classic adds a merge to the collection it was started from (upstream #3745).
     pub album: Option<AlbumId>,
@@ -291,6 +301,15 @@ pub struct MergeJob {
     /// and decoder, by path), as its plain development does ([`crate::files::MosaicRepair`]). A source not listed gets
     /// [`MergeJob::default_repair`].
     pub repair: Arc<std::collections::HashMap<String, MosaicRepair>>,
+}
+
+/// How much smaller a full-size merge reads its photos so it fits in memory ([`MergeJob::work_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorkScale {
+    /// The longest edge each photo is read at.
+    pub edge: usize,
+    /// How many times fewer pixels the photos have so (at least 1).
+    pub area: f64,
 }
 
 /// What a merge produced.
@@ -358,7 +377,7 @@ impl MergeJob {
         // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
         let f = lcc_merge::load_frame_prepared(
             &bytes,
-            self.preview,
+            self.preview.or(self.work_scale.map(|w| w.edge)),
             orient,
             &crate::camera_preview::starting_colour_tags,
             &self.decode(path),
@@ -469,7 +488,7 @@ impl MergeJob {
                 let fit = fit_in_memory(pano, input_pixels as f64, crate::memory::total_ram());
                 let output_limit = panorama_output_pixel_limit(available, input_pixels)?;
                 let r = lcc_merge::pano::stitch_with_output_pixel_limit(frames, &fit, output_limit, &p).map_err(err)?;
-                let info = pano_info(&r, &self.sources, pano, &fit);
+                let info = pano_info(&r, &self.sources, pano, &fit, self.work_scale);
                 (r.image, r.color, lcc_geom::Orientation::Normal, r.metadata, r.baseline_exposure, lcc_merge::DngSamples::U16, r.crop, info, None)
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
@@ -478,12 +497,12 @@ impl MergeJob {
                     *bracket
                 } else {
                     // the bracket size from the photos' EXIF exposures (read without decoding them)
-                    let ev: Option<Vec<f64>> = self
+                    let shots: Vec<BracketExposure> = self
                         .sources
                         .iter()
-                        .map(|(_, path)| (self.read)(path).ok().and_then(|bytes| lcc_merge::frame::exif_exposure(&lcc_meta::extract(&bytes))))
+                        .map(|(_, path)| (self.read)(path).map(|bytes| BracketExposure::of(&lcc_meta::extract(&bytes))).unwrap_or_default())
                         .collect();
-                    ev.as_deref().and_then(detect_bracket).ok_or("could not detect the bracket size from EXIF; set it")?
+                    detect_bracket(&shots).ok_or(BRACKET_NOT_DETECTED)?
                 };
                 if !n.is_multiple_of(b) || n / b < 2 {
                     return Err(format!("{n} photos don't form brackets of {b} for at least two positions"));
@@ -519,7 +538,7 @@ impl MergeJob {
                 let fit = fit_in_memory(pano, input_pixels as f64, crate::memory::total_ram());
                 let output_limit = panorama_output_pixel_limit(available, input_pixels)?;
                 let r = lcc_merge::pano::stitch_with_output_pixel_limit(merged, &fit, output_limit, &p).map_err(err)?;
-                let mut info = pano_info(&r, &self.sources, pano, &fit);
+                let mut info = pano_info(&r, &self.sources, pano, &fit, self.work_scale);
                 info["bracket"] = json!(b);
                 (r.image, r.color, lcc_geom::Orientation::Normal, r.metadata, r.baseline_exposure, lcc_merge::DngSamples::Half, r.crop, info, None)
             }
@@ -606,11 +625,12 @@ impl MergeJob {
 
 /// `asked` is what the command asked for, `fit` what ran (held to memory): when the panorama came
 /// out smaller than the photos' own resolution, `limit` says why (`memory`, `size`: Lightroom's
-/// 512 MP / 65,000 px, or `asked`).
-fn pano_info(r: &lcc_merge::PanoResult, sources: &[(PhotoId, String)], asked: &PanoOptions, fit: &PanoOptions) -> Value {
+/// 512 MP / 65,000 px, or `asked`). Photos read smaller to fit in memory (`work`) make a panorama of fewer pixels than
+/// their own: its native size is theirs, and the limit is memory.
+fn pano_info(r: &lcc_merge::PanoResult, sources: &[(PhotoId, String)], asked: &PanoOptions, fit: &PanoOptions, work: Option<WorkScale>) -> Value {
     let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
-    let native = r.native_megapixels;
-    let why = if fit.max_megapixels < asked.max_megapixels && fit.max_megapixels < native {
+    let native = r.native_megapixels * work.map_or(1.0, |w| w.area);
+    let why = if work.is_some() || (fit.max_megapixels < asked.max_megapixels && fit.max_megapixels < native) {
         "memory"
     } else if asked.max_megapixels < MAX_MEGAPIXELS && asked.max_megapixels < native {
         "asked"
@@ -682,6 +702,12 @@ struct MergeDimensions {
     largest_source: usize,
     frame_pixels: usize,
     largest_frame: usize,
+    /// The longest edge of the largest photo as it is read (after any size limit).
+    longest_edge: usize,
+    /// Each photo as [`Self::add`] was given it, so the set can be measured again at another size ([`Self::at_edge`]).
+    photos: Vec<(u32, u32, u32, u32)>,
+    /// An HDR panorama's bracket size, when the photos' exposures (or the command) say it before anything is read.
+    bracket: Option<usize>,
 }
 
 impl MergeDimensions {
@@ -716,96 +742,123 @@ impl MergeDimensions {
             .checked_add(frame_pixels)
             .ok_or_else(|| "Photo Merge cannot safely estimate memory: input dimensions overflow".to_string())?;
         self.largest_frame = self.largest_frame.max(frame_pixels);
+        self.longest_edge = self.longest_edge.max(frame_width.max(frame_height) as usize);
+        self.photos.push((width, height, decoder_width, decoder_height));
         Ok(())
     }
 
-    fn working_bytes(&self, kind: &MergeKind, preview: bool, available: usize) -> std::result::Result<usize, String> {
-        let input_bytes = self
-            .frame_pixels
-            .checked_mul(std::mem::size_of::<[f32; 3]>())
-            .ok_or_else(|| "Photo Merge cannot safely estimate memory: input dimensions overflow".to_string())?;
-        // Current previews use Rayon workers; this also conservatively covers PR #2010's four-photo chunks.
-        let decoder_slots = if preview { self.count.min(rayon::current_num_threads()) } else { 1 };
-        let decoder_pixels = self
-            .largest_source
-            .checked_mul(decoder_slots)
-            .ok_or_else(|| "Photo Merge cannot safely estimate memory: decoder dimensions overflow".to_string())?;
-        let decoder_bytes = decoder_pixels
-            .checked_mul(DECODE_WORKING_BYTES_PER_PIXEL)
-            .ok_or_else(|| "Photo Merge cannot safely estimate memory: decoder working set overflow".to_string())?;
+    /// The same photos read with their longest edge held to `edge` (a preview's frames, or a full-size merge read
+    /// smaller to fit in memory).
+    fn at_edge(&self, edge: Option<usize>) -> std::result::Result<MergeDimensions, String> {
+        let mut d = MergeDimensions { bracket: self.bracket, ..MergeDimensions::default() };
+        for &(width, height, decoder_width, decoder_height) in &self.photos {
+            d.add(width, height, decoder_width, decoder_height, edge)?;
+        }
+        Ok(d)
+    }
+
+    /// An HDR panorama's bracket size and number of positions: from the command (`bracket` of 2 or more), else from the
+    /// photos' exposures, else the worst case for each (half the photos in one bracket, half as many positions as photos).
+    fn hdr_pano_layout(&self, bracket: usize) -> (usize, usize) {
+        let n = self.count.max(1);
+        match Some(bracket).filter(|b| *b >= 2).or(self.bracket).map(|b| b.min(n)) {
+            Some(b) => (b, (n / b).max(1)),
+            None => ((n / 2).max(1), (n / 2).max(1)),
+        }
+    }
+
+    /// Whether a panorama of these photos gets the canvas memory allows: the room the photos leave for it while they
+    /// are projected ([`panorama_output_pixel_limit`], what the stitch holds its canvas to at run time) is at least the
+    /// smaller of its native size (taken as the photos' own area, or the size asked when smaller) and the largest canvas
+    /// any read size could give (the blend's limit). Photos read so large that they crowd out their own panorama make a
+    /// smaller one than the same photos read smaller (issue #2238 review). `None` for a merge that is not a panorama.
+    fn canvas_fits(&self, kind: &MergeKind, available: usize) -> std::result::Result<Option<bool>, String> {
+        let (pano, input_pixels) = match kind {
+            MergeKind::Panorama { pano } => (pano, self.frame_pixels),
+            MergeKind::HdrPanorama { pano, bracket, .. } => {
+                let positions = self.hdr_pano_layout(*bracket).1;
+                let merged =
+                    self.largest_frame.checked_mul(positions).ok_or("Photo Merge cannot safely estimate memory: HDR panorama dimensions overflow")?;
+                (pano, merged)
+            }
+            _ => return Ok(None),
+        };
+        if !(pano.max_megapixels.is_finite() && pano.max_megapixels > 0.0) {
+            return Err("Photo Merge cannot safely estimate memory for an invalid panorama size".into());
+        }
+        // (finite, at least 1 and at most 512 million: the cast is exact)
+        let asked = (pano.max_megapixels.min(MAX_MEGAPIXELS) * 1_000_000.0).floor().max(1.0) as usize;
+        let wanted = input_pixels.min(asked).min(available / PANO_BLEND_BYTES);
+        Ok(Some(panorama_output_pixel_limit(available, input_pixels)? >= wanted))
+    }
+
+    fn working_bytes(&self, kind: &MergeKind, preview: bool) -> std::result::Result<usize, String> {
+        let overflow = |what: &str| format!("Photo Merge cannot safely estimate memory: {what} overflow");
+        let rgb_bytes = |pixels: usize, what: &str| pixels.checked_mul(std::mem::size_of::<[f32; 3]>()).ok_or_else(|| overflow(what));
+        let input_bytes = rgb_bytes(self.frame_pixels, "input dimensions")?;
+        // a preview decodes PREVIEW_LOADS photos at a time ([`MergeJob::load_sources_as`]), a full-size merge one
+        let decoder_slots = if preview { self.count.min(PREVIEW_LOADS).min(rayon::current_num_threads().max(1)) } else { 1 };
+        let decoder_pixels = self.largest_source.checked_mul(decoder_slots.max(1)).ok_or_else(|| overflow("decoder dimensions"))?;
+        let decoder_bytes = decoder_pixels.checked_mul(DECODE_WORKING_BYTES_PER_PIXEL).ok_or_else(|| overflow("decoder working set"))?;
         let cache_bytes = if preview { PREVIEW_CACHE_RESERVE_BYTES } else { 0 };
-        let hdr_peak = || -> std::result::Result<usize, String> {
-            let hdr_work = self
-                .frame_pixels
-                .checked_mul(HDR_WORKING_BYTES_PER_PIXEL)
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: HDR working set overflow".to_string())?;
-            let hdr_output_bytes = self
-                .largest_frame
-                .checked_mul(std::mem::size_of::<[f32; 3]>() + 4)
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: HDR output dimensions overflow".to_string())?;
-            input_bytes
+        // an HDR merge of `frame_pixels` held at once: the frames, their saturation maps and masks, the result, a decoder
+        let hdr_peak = |frame_pixels: usize| -> std::result::Result<usize, String> {
+            let hdr_work = frame_pixels.checked_mul(HDR_WORKING_BYTES_PER_PIXEL).ok_or_else(|| overflow("HDR working set"))?;
+            let hdr_output_bytes =
+                self.largest_frame.checked_mul(std::mem::size_of::<[f32; 3]>() + 4).ok_or_else(|| overflow("HDR output dimensions"))?;
+            rgb_bytes(frame_pixels, "HDR input dimensions")?
                 .checked_add(hdr_work)
                 .and_then(|bytes| bytes.checked_add(hdr_output_bytes))
                 .and_then(|bytes| bytes.checked_add(decoder_bytes))
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: HDR working set overflow".to_string())
+                .ok_or_else(|| overflow("HDR working set"))
         };
 
-        let panorama_peak = |pano: &PanoOptions, input_pixels_for_fit: usize| -> std::result::Result<usize, String> {
-            let output_mp = if pano.max_megapixels.is_finite() && pano.max_megapixels > 0.0 {
-                pano.max_megapixels.min(MAX_MEGAPIXELS)
-            } else {
+        // A panorama of photos of `input_pixels` (held while they are projected), after a stage that peaked at `before`.
+        // The stitch holds its canvas to the memory the photos leave ([`lcc_merge::pano::stitch_with_output_pixel_limit`]
+        // with [`panorama_output_pixel_limit`]), so the full-size canvas is never what decides whether a merge can run
+        // (issue #2238: a canvas of up to 512 MP was counted beside every photo, and a 15-photo HDR panorama was refused).
+        // What has to fit is the photos and the smallest panorama worth making: one photo's size (or the size asked,
+        // when smaller).
+        let panorama_peak = |pano: &PanoOptions, input_pixels: usize, before: usize| -> std::result::Result<usize, String> {
+            if !(pano.max_megapixels.is_finite() && pano.max_megapixels > 0.0) {
                 return Err("Photo Merge cannot safely estimate memory for an invalid panorama size".into());
-            };
-            // Match fit_in_memory's cap using the same memory budget. Do not cap output at total input
-            // area: perspective stitching can produce a larger canvas than the sum of its sources.
-            let room = available as f64;
-            let input_bytes_for_fit = input_pixels_for_fit as f64 * std::mem::size_of::<[f32; 3]>() as f64;
-            let fitting_megapixels = ((room - input_bytes_for_fit) / PANO_TILE_BYTES as f64).min(room / PANO_BLEND_BYTES as f64) / 1_000_000.0;
-            let fitted_mp = output_mp.min(fitting_megapixels.max(MIN_FITTED_MEGAPIXELS));
-            let output_pixel_count = (fitted_mp * 1_000_000.0).floor();
-            if !output_pixel_count.is_finite() || output_pixel_count < 1.0 || output_pixel_count > usize::MAX as f64 {
-                return Err("Photo Merge cannot safely estimate memory: panorama output dimensions overflow".into());
             }
-            let requested_output_pixels = output_pixel_count as usize;
-            // stitch() rejects perspective bounds above twelve times the area of all inputs. Auto
-            // can select perspective, so use that explicit geometric limit as its conservative cap;
-            // spherical/cylindrical projections use their requested and memory-fitted limit alone.
-            let output_pixels = if matches!(pano.projection, Projection::Auto | Projection::Perspective) {
-                requested_output_pixels.min(
-                    self.frame_pixels
-                        .checked_mul(12)
-                        .ok_or_else(|| "Photo Merge cannot safely estimate memory: projected panorama dimensions overflow".to_string())?,
-                )
-            } else {
-                requested_output_pixels
-            };
+            // (finite, at least 1 and at most 512 million: the cast is exact)
+            let asked = (pano.max_megapixels.min(MAX_MEGAPIXELS) * 1_000_000.0).floor().max(1.0) as usize;
+            let output_pixels = asked.min(self.largest_frame.max(1));
             let tile_bytes = output_pixels
                 .checked_mul(PANO_TILE_BYTES)
-                .and_then(|bytes| bytes.checked_add(input_bytes))
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: panorama working set overflow".to_string())?;
-            let blend_bytes = output_pixels
-                .checked_mul(PANO_BLEND_BYTES)
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: panorama working set overflow".to_string())?;
-            let load_bytes = input_bytes
-                .checked_add(decoder_bytes)
-                .ok_or_else(|| "Photo Merge cannot safely estimate memory: panorama loading working set overflow".to_string())?;
-            Ok(tile_bytes.max(blend_bytes).max(load_bytes))
+                .zip(rgb_bytes(input_pixels, "panorama input dimensions").ok())
+                .and_then(|(tiles, photos)| tiles.checked_add(photos))
+                .ok_or_else(|| overflow("panorama working set"))?;
+            let blend_bytes = output_pixels.checked_mul(PANO_BLEND_BYTES).ok_or_else(|| overflow("panorama working set"))?;
+            Ok(tile_bytes.max(blend_bytes).max(before))
         };
 
         let operation_peak = match kind {
-            MergeKind::Hdr { .. } => hdr_peak()?,
+            MergeKind::Hdr { .. } => hdr_peak(self.frame_pixels)?,
             // frames stream through the stack one at a time: the running result, its weights and one frame
             MergeKind::FocusStack { .. } => self
                 .largest_frame
                 .checked_mul(4 * std::mem::size_of::<[f32; 3]>())
                 .and_then(|bytes| bytes.checked_add(decoder_bytes))
                 .ok_or_else(|| "Photo Merge cannot safely estimate memory: focus stack working set overflow".to_string())?,
-            MergeKind::Panorama { pano } => panorama_peak(pano, self.frame_pixels)?,
-            // Until the HDR panorama work frees each input bracket, allow for every source to remain resident. This
-            // remains safe with the one-bracket-at-a-time loader in PR #2010, though it can be conservative there.
-            // The stitched HDR frames are smaller than the source bracket set. Do not subtract
-            // source pixels when bounding their fitted canvas; zero input gives an upper bound.
-            MergeKind::HdrPanorama { pano, .. } => hdr_peak()?.max(panorama_peak(pano, 0)?),
+            MergeKind::Panorama { pano } => {
+                let load_bytes = input_bytes.checked_add(decoder_bytes).ok_or_else(|| overflow("panorama loading working set"))?;
+                panorama_peak(pano, self.frame_pixels, load_bytes)?
+            }
+            // One bracket is read and merged at a time ([`MergeJob::run`]), beside the brackets merged already (one
+            // full-precision frame each); the panorama then stitches the merged frames. A bracket size neither the command
+            // nor the photos' exposures give is taken at its worst for each stage: half the photos in one bracket, and
+            // half as many positions as photos.
+            MergeKind::HdrPanorama { pano, bracket, .. } => {
+                let (bracket_size, positions) = self.hdr_pano_layout(*bracket);
+                let bracket_pixels = self.largest_frame.checked_mul(bracket_size).ok_or_else(|| overflow("HDR bracket dimensions"))?;
+                let merged_pixels = self.largest_frame.checked_mul(positions).ok_or_else(|| overflow("HDR panorama dimensions"))?;
+                let held_before = rgb_bytes(merged_pixels.saturating_sub(self.largest_frame), "HDR panorama dimensions")?;
+                let hdr_stage = hdr_peak(bracket_pixels)?.checked_add(held_before).ok_or_else(|| overflow("HDR working set"))?;
+                panorama_peak(pano, merged_pixels, hdr_stage)?
+            }
             // frames stream in one at a time: the merged image (6 bytes a node, 4 nodes per sensor pixel), its
             // bookkeeping byte and, while the DNG is written, about as much again
             // the registered merge keeps all frames' mosaics (2 bytes a sample) and, while it measures, their green
@@ -847,21 +900,7 @@ fn preview_dimensions(width: u32, height: u32, edge: usize) -> std::result::Resu
 }
 
 #[cfg(test)]
-pub(crate) fn estimate_merge_working_bytes(
-    kind: &MergeKind,
-    dimensions: &[(u32, u32)],
-    preview_edge: Option<usize>,
-) -> std::result::Result<usize, String> {
-    estimate_merge_working_bytes_with_budget(kind, dimensions, preview_edge, usize::MAX)
-}
-
-#[cfg(test)]
-pub(crate) fn estimate_merge_working_bytes_with_budget(
-    kind: &MergeKind,
-    dimensions: &[(u32, u32)],
-    preview_edge: Option<usize>,
-    available: usize,
-) -> std::result::Result<usize, String> {
+fn test_dimensions(dimensions: &[(u32, u32)], preview_edge: Option<usize>) -> std::result::Result<MergeDimensions, String> {
     let mut estimate = MergeDimensions::default();
     for &(width, height) in dimensions {
         estimate.add(width, height, width, height, preview_edge)?;
@@ -869,7 +908,87 @@ pub(crate) fn estimate_merge_working_bytes_with_budget(
     if estimate.count == 0 {
         return Err("Photo Merge needs at least one photo to estimate memory".into());
     }
-    estimate.working_bytes(kind, preview_edge.is_some(), available)
+    Ok(estimate)
+}
+
+#[cfg(test)]
+pub(crate) fn estimate_merge_working_bytes(
+    kind: &MergeKind,
+    dimensions: &[(u32, u32)],
+    preview_edge: Option<usize>,
+) -> std::result::Result<usize, String> {
+    test_dimensions(dimensions, preview_edge)?.working_bytes(kind, preview_edge.is_some())
+}
+
+/// What a full-size merge of photos of `dimensions` plans with `available` bytes: the size its photos are read at
+/// (`None`: their own) and its estimated working set; an error when it cannot run even with its photos read small.
+#[cfg(test)]
+pub(crate) fn plan_merge_memory(
+    kind: &MergeKind,
+    dimensions: &[(u32, u32)],
+    available: usize,
+) -> std::result::Result<(Option<WorkScale>, usize), String> {
+    let estimate = test_dimensions(dimensions, None)?;
+    fit_merge_memory(&estimate, kind, available)
+}
+
+/// The smallest long edge a full-size panorama's photos are read at to fit in memory: below it a merge is no better
+/// than its preview, and it is refused instead. Up to 1200 px a raw is read with the quick decode
+/// ([`lcc_merge::load_frame_prepared`]: whole blocks of photosites averaged, as a preview reads them), which at a
+/// reduction of five times or more (a 1024–1200 px read of a raw of 6000 px or more) is a downscale of its own and
+/// loses no detail the reduced frame could hold.
+pub(crate) const MIN_WORK_EDGE: usize = PREVIEW_EDGE;
+
+/// A full-size merge of `dimensions` held to `available` bytes. Photos at their own size when they fit and leave the
+/// panorama the canvas memory allows ([`MergeDimensions::canvas_fits`]). Otherwise a panorama's (and an HDR panorama's)
+/// photos are read with their longest edge held to the largest size that both fits and leaves that canvas (no smaller
+/// than [`MIN_WORK_EDGE`]), as Lightroom merges dozens of photos on any computer (issue #2238): reading the photos as
+/// large as memory holds would leave the panorama a canvas of about one of them. Returns how the photos are read and
+/// the estimated working set, or the refusal when even the smallest read size does not fit.
+fn fit_merge_memory(dimensions: &MergeDimensions, kind: &MergeKind, available: usize) -> std::result::Result<(Option<WorkScale>, usize), String> {
+    let estimated = dimensions.working_bytes(kind, false)?;
+    let scalable = matches!(kind, MergeKind::Panorama { .. } | MergeKind::HdrPanorama { .. });
+    let good = |d: &MergeDimensions, bytes: usize| -> std::result::Result<bool, String> {
+        Ok(bytes <= available && d.canvas_fits(kind, available)?.unwrap_or(true))
+    };
+    if !scalable || dimensions.longest_edge <= MIN_WORK_EDGE || good(dimensions, estimated)? {
+        check_merge_memory_budget(estimated, available)?;
+        return Ok((None, estimated));
+    }
+    let at = |edge: usize| -> std::result::Result<(MergeDimensions, usize), String> {
+        let d = dimensions.at_edge(Some(edge))?;
+        let bytes = d.working_bytes(kind, false)?;
+        Ok((d, bytes))
+    };
+    let (smallest, smallest_bytes) = at(MIN_WORK_EDGE)?;
+    check_merge_memory_budget(smallest_bytes, available)?;
+    // The largest edge that fits and leaves the canvas: the working set grows with the edge and the room left for the
+    // canvas shrinks, so past it neither comes back (bisection, at most ~32 steps). When even the smallest edge leaves
+    // less than that canvas, the smallest gives the largest one.
+    let (mut low, mut high) = (MIN_WORK_EDGE, dimensions.longest_edge);
+    let mut best = (smallest, smallest_bytes);
+    while high.saturating_sub(low) > 1 {
+        let mid = low + (high - low) / 2;
+        let (d, bytes) = at(mid)?;
+        if good(&d, bytes)? {
+            low = mid;
+            best = (d, bytes);
+        } else {
+            high = mid;
+        }
+    }
+    let (d, bytes) = best;
+    // how many times fewer pixels the photos are read with (at least 1)
+    let area = if d.frame_pixels > 0 { (dimensions.frame_pixels as f64 / d.frame_pixels as f64).max(1.0) } else { 1.0 };
+    Ok((Some(WorkScale { edge: low, area }), bytes))
+}
+
+/// The canvas (pixels) a panorama of `dimensions` read as `work` plans gets at run time: the smaller of its native size
+/// (the photos' own area) and what the stitch holds it to beside them ([`panorama_output_pixel_limit`]).
+#[cfg(test)]
+pub(crate) fn planned_canvas_pixels(dimensions: &[(u32, u32)], work: Option<WorkScale>, available: usize) -> std::result::Result<usize, String> {
+    let d = test_dimensions(dimensions, work.map(|w| w.edge))?;
+    Ok(d.frame_pixels.min(panorama_output_pixel_limit(available, d.frame_pixels)?))
 }
 
 pub(crate) fn check_merge_memory_budget(needed: usize, available: usize) -> std::result::Result<(), String> {
@@ -908,10 +1027,56 @@ fn panorama_output_pixel_limit(available: usize, frame_pixels: usize) -> std::re
 /// The smallest size [`fit_in_memory`] holds a panorama to (megapixels).
 pub(crate) const MIN_FITTED_MEGAPIXELS: f64 = 40.0;
 
-/// Bracket size from EXIF: the smallest period of the exposure sequence (≥ 2).
-pub fn detect_bracket(ev: &[f64]) -> Option<usize> {
-    let n = ev.len();
-    (2..=n / 2).find(|&b| n.is_multiple_of(b) && (0..n).all(|k| (ev[k] - ev[k % b]).abs() < 0.2) && (1..b).any(|k| (ev[k] - ev[0]).abs() > 0.5))
+/// One photo's exposure as its EXIF records it, for [`detect_bracket`]. Unknown or non-finite values are `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BracketExposure {
+    /// log2(exposure time × ISO / f-number²) ([`lcc_merge::frame::exif_exposure`]).
+    pub ev: Option<f64>,
+    /// Exif `ExposureBiasValue` (EV): the camera's exposure compensation, which auto-exposure bracketing offsets.
+    pub bias: Option<f64>,
+}
+
+impl BracketExposure {
+    pub fn of(m: &lcc_meta::Metadata) -> Self {
+        BracketExposure { ev: lcc_merge::frame::exif_exposure(m).filter(|v| v.is_finite()), bias: m.exposure_bias.filter(|v| v.is_finite()) }
+    }
+}
+
+/// How far two exposures may differ and still count as the same bracket step (EV): nominal shutter speeds and
+/// f-numbers are rounded (1/125 s is 1.06 EV from 1/60 s), and a step is ⅓ EV at least.
+const SAME_STEP_EV: f64 = 0.25;
+/// The spread a bracket needs (EV) to be one: a burst at one exposure is not.
+const MIN_BRACKET_SPREAD_EV: f64 = 0.5;
+
+/// Bracket size of an HDR panorama from its photos' EXIF, in shooting order: the smallest `b ≥ 2` that splits the
+/// photos into at least two runs of `b` that each step through the same exposures. A run's steps are read from the
+/// exposure compensation the camera wrote (auto-exposure bracketing offsets it), else from the exposures themselves,
+/// either absolute (manual exposure) or relative to the run's first photo: the camera meters each position of the
+/// panorama again in aperture priority, shutter priority, program or auto ISO, so the bracket's exposures shift from
+/// one position to the next while their steps stay put. `None` when no size fits.
+pub fn detect_bracket(shots: &[BracketExposure]) -> Option<usize> {
+    let n = shots.len();
+    let bias: Option<Vec<f64>> = shots.iter().map(|s| s.bias).collect();
+    let ev: Option<Vec<f64>> = shots.iter().map(|s| s.ev).collect();
+    (2..=n / 2).filter(|b| n.is_multiple_of(*b)).find(|&b| {
+        bias.as_deref().is_some_and(|v| repeats_steps(v, b, false))
+            || ev.as_deref().is_some_and(|v| repeats_steps(v, b, false) || repeats_steps(v, b, true))
+    })
+}
+
+/// Whether every run of `b` in `v` steps through the values of the first run (each taken relative to its run's first
+/// value when `relative`), and the first run spans a bracket's spread.
+fn repeats_steps(v: &[f64], b: usize, relative: bool) -> bool {
+    if b < 2 {
+        return false;
+    }
+    let at = |k: usize| -> Option<f64> {
+        let x = *v.get(k)?;
+        if relative { Some(x - *v.get(k - k % b)?) } else { Some(x) }
+    };
+    let Some(first) = at(0) else { return false };
+    let spread = (1..b).any(|k| at(k).is_some_and(|x| (x - first).abs() > MIN_BRACKET_SPREAD_EV));
+    spread && (0..v.len()).all(|k| matches!((at(k), at(k % b)), (Some(x), Some(y)) if (x - y).abs() < SAME_STEP_EV))
 }
 
 /// Render a merged DNG like the library will show it (default raw settings, optionally Auto
@@ -1111,8 +1276,9 @@ impl Session {
         if sources.len() < kind.min_photos() {
             return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos())));
         }
-        if matches!(kind, MergeKind::FocusStack { .. }) {
-            // each frame is aligned to its neighbour: shooting order, whatever order they were picked in
+        if matches!(kind, MergeKind::FocusStack { .. } | MergeKind::HdrPanorama { .. }) {
+            // each frame is aligned to its neighbour, or an HDR panorama's brackets are runs of consecutive shots:
+            // shooting order, whatever order they were picked in
             let key = |id: &PhotoId| self.catalog.photo(*id).map(|p| (p.captured.clone(), p.file_name.clone()));
             sources.sort_by_cached_key(|(id, _)| key(id));
         }
@@ -1127,13 +1293,26 @@ impl Session {
             sources = ordered;
             pixel_shift = Some(plan);
         }
-        let mut estimated = dimensions.working_bytes(&kind, preview, available).map_err(EngineError::Other)?;
-        // a registered pixel-shift merge that would not fit is merged plainly, and says so; the plain merge still has to fit
-        if matches!(kind, MergeKind::PixelShift { registered: true }) && check_merge_memory_budget(estimated, available).is_err() {
-            memory_limited = true;
-            estimated = dimensions.working_bytes(&MergeKind::PixelShift { registered: false }, preview, available).map_err(EngineError::Other)?;
+        if let MergeKind::HdrPanorama { bracket, .. } = &kind
+            && *bracket < 2
+        {
+            dimensions.bracket = self.bracket_from_catalog(&sources);
         }
-        check_merge_memory_budget(estimated, available).map_err(EngineError::Other)?;
+        let mut work_scale = None;
+        if preview {
+            let estimated = dimensions.working_bytes(&kind, preview).map_err(EngineError::Other)?;
+            check_merge_memory_budget(estimated, available).map_err(EngineError::Other)?;
+        } else if matches!(kind, MergeKind::PixelShift { registered: true })
+            && dimensions.working_bytes(&kind, preview).map_err(EngineError::Other)? > available
+        {
+            // a registered pixel-shift merge that would not fit is merged plainly, and says so; the plain merge still has to fit
+            memory_limited = true;
+            let estimated = dimensions.working_bytes(&MergeKind::PixelShift { registered: false }, preview).map_err(EngineError::Other)?;
+            check_merge_memory_budget(estimated, available).map_err(EngineError::Other)?;
+        } else {
+            // a panorama too large for memory reads its photos smaller instead of being refused
+            work_scale = fit_merge_memory(&dimensions, &kind, available).map_err(EngineError::Other)?.0;
+        }
         if let Some(plan) = pixel_shift.as_mut() {
             plan.memory_limited = memory_limited;
         }
@@ -1157,7 +1336,26 @@ impl Session {
                 Some((path.clone(), MosaicRepair::of(&LoadOptions::for_photo(photo), photo)))
             })
             .collect();
-        Ok(MergeJob { kind, finish, sources, pixel_shift, preview: preview_edge, album, read, frames, repair: Arc::new(repair) })
+        Ok(MergeJob { kind, finish, sources, pixel_shift, preview: preview_edge, work_scale, album, read, frames, repair: Arc::new(repair) })
+    }
+
+    /// The bracket size of an HDR panorama of `sources` from the exposures the catalog keeps (shutter, ISO, aperture,
+    /// as [`lcc_merge::frame::exif_exposure`] reads them from the files, and the exposure compensation): `None` when a photo has neither.
+    fn bracket_from_catalog(&self, sources: &[(PhotoId, String)]) -> Option<usize> {
+        let shots: Option<Vec<BracketExposure>> = sources
+            .iter()
+            .map(|(id, _)| {
+                let m = &self.catalog.photo(*id)?.meta;
+                let ev = m.shutter_seconds().filter(|t| *t > 0.0 && t.is_finite()).and_then(|t| {
+                    let iso = m.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
+                    let n = m.aperture.map(f64::from).filter(|n| *n > 0.0 && n.is_finite()).unwrap_or(1.0);
+                    Some((t * iso / (n * n)).log2()).filter(|ev| ev.is_finite())
+                });
+                let bias = m.exposure_bias.map(f64::from).filter(|b| b.is_finite());
+                (ev.is_some() || bias.is_some()).then_some(BracketExposure { ev, bias })
+            })
+            .collect();
+        shots.as_deref().and_then(detect_bracket)
     }
 
     /// Whether `ids` can be merged as one pixel-shift series: their headers are read (not their pixels), so a front end
