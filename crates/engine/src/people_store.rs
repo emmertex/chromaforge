@@ -214,7 +214,7 @@ impl PeopleStore {
     /// The roles that apply to this photo: `(role, person)`, one per role.
     pub fn roles_for(&self, p: &PhotoContext) -> Vec<(String, String)> {
         let mut roles: Vec<String> = self.roles.iter().map(|b| b.role.clone()).collect();
-        roles.sort_by_key(|r| r.to_lowercase());
+        roles.sort_by_cached_key(|r| lcc_catalog::names::name_key(r));
         roles.dedup_by(|a, b| same(a, b));
         roles.into_iter().filter_map(|r| self.role_for(&r, p).map(|n| (r.clone(), n.to_string()))).collect()
     }

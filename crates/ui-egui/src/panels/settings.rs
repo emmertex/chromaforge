@@ -781,7 +781,7 @@ fn cameras(app: &LccApp) -> Vec<String> {
         .map(|p| p.meta.camera.clone())
         .chain(app.session.import_defaults.cameras.iter().map(|c| c.camera.clone()))
         .collect();
-    v.sort_by_key(|c| c.to_lowercase());
+    v.sort_by_cached_key(|c| lcc_catalog::names::name_key(c));
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
 }

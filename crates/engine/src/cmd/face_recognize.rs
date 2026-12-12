@@ -1817,7 +1817,7 @@ mod imp {
             };
             built.push(proto);
         }
-        built.sort_by_key(|a| a.name.to_lowercase());
+        built.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
         if replace {
             s.faces.prototypes.clear();
         }
@@ -1933,7 +1933,7 @@ mod imp {
         } else {
             s.faces.prototypes.iter().map(|(_, p)| p).collect()
         };
-        rows.sort_by_key(|a| a.name.to_lowercase());
+        rows.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
         let stale = crate::face_gallery::stale(s);
         let list: Vec<Value> = rows
             .iter()
