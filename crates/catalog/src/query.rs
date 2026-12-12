@@ -1861,7 +1861,7 @@ impl Catalog {
             }
         }
         let mut v: Vec<Person> = m.into_values().map(|(p, _)| p).collect();
-        v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| crate::names::name_order(&a.name, &b.name)));
         v
     }
 }

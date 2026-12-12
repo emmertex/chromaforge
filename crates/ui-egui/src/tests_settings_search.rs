@@ -9,8 +9,12 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 
 fn open(tab: &str) -> Headless {
+    open_sized(tab, [1600.0, 1400.0])
+}
+
+fn open_sized(tab: &str, size: [f32; 2]) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new(), services), [1600.0, 1400.0], 1.0);
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new(), services), size, 1.0);
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": tab}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.request("ui.widgets", json!({}), T);
@@ -181,4 +185,40 @@ fn a_word_without_a_dot_never_finds_a_command_id() {
     assert!(!listed(&h, "performance"), "a word of an id alone finds nothing");
     search(&mut h, "settings.hdrDisplay");
     assert!(listed(&h, "performance"), "the id as a whole finds it");
+}
+
+#[test]
+fn opening_each_page_in_turn_keeps_every_section_that_matched_listed() {
+    // (a short window: what is scrolled out of view is not drawn, so the open page says less than all of it)
+    let mut h = open_sized("general", [1600.0, 500.0]);
+    search(&mut h, "eye");
+    let all: Vec<&str> = [
+        "general",
+        "external",
+        "import",
+        "folders",
+        "performance",
+        "display",
+        "interface",
+        "notifications",
+        "faces",
+        "profiles",
+        "develop",
+        "denoise",
+        "ai",
+        "genfill",
+        "shortcuts",
+    ]
+    .into_iter()
+    .filter(|k| listed(&h, k))
+    .collect();
+    assert!(all.len() > 2, "\"eye\" is on several pages: {all:?}");
+    for tab in all.iter().rev() {
+        let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": tab}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        steps(&mut h, 12);
+        for section in &all {
+            assert!(listed(&h, section), "opening {tab} dropped {section}, which still matches");
+        }
+    }
 }
