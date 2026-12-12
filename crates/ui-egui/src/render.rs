@@ -543,6 +543,8 @@ pub struct Renderer {
     /// ([`Self::retry_found_original`]): once per generation, so a file that keeps failing is not
     /// read on every frame.
     found_back: HashMap<PhotoId, u64>,
+    /// The arrival ([`lcc_engine::media::MediaCache::arrival`]) of a synced file each photo's failure was last lifted for.
+    arrived_seen: HashMap<PhotoId, u64>,
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
@@ -747,6 +749,7 @@ impl Renderer {
             thumb_failures: HashMap::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
+            arrived_seen: HashMap::new(),
             catalog_rev: 0,
             prefetched: HashMap::new(),
             ready_views: HashMap::new(),
@@ -885,6 +888,32 @@ impl Renderer {
         self.missing_originals.insert(id);
     }
 
+    /// Forget photo `id`'s remembered thumbnail failures, so its cell asks again.
+    fn lift_thumb_failures(&mut self, id: PhotoId) {
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
+        }
+        self.thumb_inputs.remove(&id);
+        self.embedded_thumbs.remove(&id);
+    }
+
+    /// A file of photo `id` (its smart preview or original) arrived from another device (`arrival`: the
+    /// number [`lcc_engine::media::MediaCache::arrival`] gives): a cell that shows a failure from before it asks
+    /// again, once per arrival, so a file that is truly unreadable is not decoded again and again.
+    pub fn retry_arrived(&mut self, id: PhotoId, arrival: u64) {
+        if arrival == 0 || self.arrived_seen.get(&id) == Some(&arrival) {
+            return;
+        }
+        if self.arrived_seen.len() >= THUMB_FAILURES_MAX && !self.arrived_seen.contains_key(&id) {
+            self.arrived_seen.clear();
+        }
+        self.arrived_seen.insert(id, arrival);
+        self.missing_originals.remove(&id);
+        self.lift_thumb_failures(id);
+    }
+
     /// The original of photo `id` is there (`generation`: the availability's gone generation): if its grid cell
     /// shows the photo's kept thumbnail (`kept`), or a failure from while the original was missing, it asks again,
     /// once per generation. Both stand for the thumbnail's key, so nothing else would until a restart, a relink or
@@ -898,13 +927,7 @@ impl Renderer {
             self.found_back.clear();
         }
         self.found_back.insert(id, generation);
-        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
-            self.failed.remove(&slot);
-            self.quick_tried.remove(&slot);
-            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
-        }
-        self.thumb_inputs.remove(&id);
-        self.embedded_thumbs.remove(&id);
+        self.lift_thumb_failures(id);
         // (a kept picture shown as the thumbnail itself becomes its stand-in: the grid then asks for the real one)
         if self.textures.get(&Slot::Thumb(id)).is_some_and(|t| t.quick == Some(QuickSource::Kept)) {
             self.release(Slot::ThumbQuick(id));
@@ -4021,6 +4044,29 @@ mod thumbnail_tests {
         assert_eq!(r.thumb_failure(id), None, "a pending thumbnail may still arrive");
         r.failed.insert(Slot::Thumb(id), (2, "decode failed".into(), 0, id));
         assert_eq!(r.thumb_failure(id), Some("decode failed"));
+    }
+
+    /// A smart preview (or original) that arrives through peer sync lifts the failure its photo's cell remembered, once
+    /// per arrival: a file that stays unreadable is not decoded again and again.
+    #[test]
+    fn a_thumbnail_failure_is_lifted_once_per_arrival_of_a_synced_file() {
+        let id = PhotoId(9);
+        let mut r = Renderer::default();
+        let fail = |r: &mut Renderer| {
+            r.failed.insert(Slot::Thumb(id), (4, "no such file".into(), 0, id));
+            r.thumb_failures.insert((id, false), (4, "no such file".into()));
+        };
+        fail(&mut r);
+        r.retry_arrived(id, 0);
+        assert!(r.thumb_failure(id).is_some(), "nothing arrived: the failure stands");
+        r.retry_arrived(id, 1);
+        assert_eq!(r.thumb_failure(id), None, "the file arrived: the cell asks again");
+        assert!(!r.thumb_failures.contains_key(&(id, false)));
+        fail(&mut r);
+        r.retry_arrived(id, 1);
+        assert!(r.thumb_failure(id).is_some(), "the same arrival: a file that fails again is not retried again");
+        r.retry_arrived(id, 2);
+        assert_eq!(r.thumb_failure(id), None, "another arrival: once more");
     }
 
     #[test]

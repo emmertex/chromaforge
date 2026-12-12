@@ -1360,6 +1360,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let before_img = in_pane(before_area, img_rect);
     let before_target = in_pane(before_area, target_rect);
     app.image_rect = Some(img_rect);
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_view(app, ui, id, (canvas, main_area, areas.len() > 1), display_aspect, native);
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let brush_released = if right == RightPanel::Masking && !navigating && resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         let early_map = crop_view.as_ref().map_or_else(|| CanvasMap::new(&frame, img_rect), |v| v.map.clone());
@@ -2319,6 +2321,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
         preview_only_pill(ui, canvas, why, top);
     }
+    // (device sync isn't in the web build)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = app.session.sync_preview_state(id).filter(|_| !fullscreen) {
+        // (below the preview-only pill when both show)
+        let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
+        thumbnail_pill(ui, canvas, state, top + if photo.preview_only.is_some() { 32.0 } else { 0.0 });
+    }
     crate::widgets::context_menu(&resp, |ui| {
         // Masking: a pin right-clicked opens its mask's menu; elsewhere the selected AI mask can be
         // updated from here too
@@ -2923,6 +2932,32 @@ fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str, top: f32) {
     p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
     register(ui.ctx(), "notice:previewOnly:loupe", r);
     ui.interact(r, egui::Id::new("preview-only-pill"), Sense::hover()).on_hover_text(crate::widgets::preview_only_explanation(reason));
+}
+
+/// The words of the badge on a photo that is only a thumbnail on this device ([`thumbnail_pill`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn thumbnail_text(state: lcc_engine::device_sync::PreviewFetch) -> &'static str {
+    use lcc_engine::device_sync::PreviewFetch;
+    match state {
+        PreviewFetch::Thumbnail => crate::i18n::tr("Thumbnail"),
+        PreviewFetch::Fetching => crate::i18n::tr("Fetching preview…"),
+        PreviewFetch::Offline => crate::i18n::tr("Offline: editing thumbnail"),
+    }
+}
+
+/// A small pill at the canvas' top centre while the photo on screen is only a thumbnail on this device (device
+/// sync): says so, and whether its smart preview is on the way. Edits made meanwhile are kept and sync back as
+/// usual, and it goes once the preview is here (registered as `notice:syncThumbnail:loupe`).
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbnail_pill(ui: &egui::Ui, canvas: Rect, state: lcc_engine::device_sync::PreviewFetch, top: f32) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let g = p.layout_no_wrap(thumbnail_text(state).to_string(), t.font(12.0), Color32::from_gray(225));
+    let size = vec2(g.size().x + 20.0, 20.0);
+    let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top().max(ui.ctx().content_rect().top()) + top), size);
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(150));
+    p.galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    register(ui.ctx(), "notice:syncThumbnail:loupe", r);
 }
 
 /// One line of the info overlay for `photo`; `None` when the field is None or the photo has
@@ -4004,6 +4039,29 @@ fn wb_loupe(app: &LccApp, ui: &egui::Ui, q: Pos2, img: Rect, canvas: Rect) {
         p.rect_filled(band, 3.0, Color32::from_black_alpha(200));
         p.text(band.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), Color32::from_gray(230));
         register(ui.ctx(), "canvas:wbLoupeReadout", band);
+    }
+}
+
+/// Device sync: photo `id`, on screen, asks for its smart preview when this device holds only its thumbnail, once it
+/// has been on screen for Settings ▸ Sync's delay, or at once when it is zoomed in: shown bigger than its view, part
+/// of it cut off (what also keeps a one-finger swipe from moving on, `modern_swipe`). One swiped past is never
+/// downloaded. `views` is the photo's pane, the area it is laid out in and whether that is one of two (Before and
+/// After side by side or stacked, where the area is the view).
+///
+/// The zoom level alone doesn't say zoomed in: Lock Zoom Position carries it to every photo, and a percentage a
+/// little over the fit size (a pinch let go of just short of Fit) still shows the whole photo inside the pane's
+/// margin, so a swipe moves on and every photo flicked past counted as zoomed in and was downloaded at once. Map
+/// lookups; a frame is drawn when the delay ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_view(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, views: (Rect, Rect, bool), aspect: f32, native: [usize; 2]) {
+    let (pane, area, split) = views;
+    let ppp = ui.ctx().pixels_per_point();
+    let shown = fit_rect(area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
+    let zoomed_in = zoomed(shown, if split { area } else { pane });
+    let after = std::time::Duration::from_secs(u64::from(app.ui.settings.sync_preview_after_s));
+    let now = ui.input(|i| i.time);
+    if let Some(wait) = app.session.sync_view(id, zoomed_in, after, now) {
+        ui.ctx().request_repaint_after(wait);
     }
 }
 
@@ -8703,5 +8761,18 @@ mod mask_guide_tests {
             let guide: Vec<Pos2> = linear_guide(&m, start, end, at).concat();
             assert!(guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).count() > 2, "{at:?}: the guide crosses the canvas");
         }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_badge_tests {
+    use lcc_engine::device_sync::PreviewFetch;
+
+    /// Each state of a thumbnail-only photo has its own words, none empty (the editor's badge).
+    #[test]
+    fn each_preview_state_has_its_own_badge_text() {
+        let texts = [PreviewFetch::Thumbnail, PreviewFetch::Fetching, PreviewFetch::Offline].map(super::thumbnail_text);
+        assert!(texts.iter().all(|t| !t.is_empty()));
+        assert_eq!(texts.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{texts:?}");
     }
 }

@@ -865,6 +865,7 @@ impl Session {
         self.settle_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
+        self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
         // a damaged catalog-settings.json is set aside here, before anything else reads it, so
         // the user is told (the defaults of a new library, backups on, stand in)
         #[cfg(not(target_arch = "wasm32"))]

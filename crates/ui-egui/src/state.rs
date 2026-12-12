@@ -733,6 +733,12 @@ pub struct AppSettings {
     pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
+    /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
+    pub sync_preview_after_s: u32,
+    /// MB the previews downloaded for opened photos may take on this device (0 = automatic, a share of
+    /// the storage): one of [`SYNC_PREVIEW_KEEP`].
+    pub sync_preview_keep_mb: u32,
     /// Photos an export renders side by side (0 = automatic; `app.exportTuning`, "Test my machine").
     #[serde(deserialize_with = "lenient")]
     pub export_lanes: u32,
@@ -1003,6 +1009,8 @@ impl Default for AppSettings {
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             default_file: EditFile::default(),
             memory_mb: 0,
+            sync_preview_after_s: 2,
+            sync_preview_keep_mb: 0,
             export_lanes: 0,
             export_cpu_only: false,
             gpu_export_mb: 0,
@@ -1119,6 +1127,12 @@ impl EditFile {
 
 /// Preview size limits offered in Settings → Performance (0 = Automatic).
 pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
+
+/// Delays offered for Settings ▸ Sync ▸ "Download full preview after" (seconds; 0 = at once).
+pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
+
+/// Sizes offered for Settings ▸ Sync ▸ "Previews kept on this device" (MB; 0 = Automatic).
+pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
 pub const LOUPE_EDGE_CEILING: u32 = 8192;
@@ -3882,6 +3896,12 @@ impl UiState {
         self.erase_brush = self.erase_brush.sanitized();
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
+        }
+        if !SYNC_PREVIEW_AFTER.contains(&self.settings.sync_preview_after_s) {
+            self.settings.sync_preview_after_s = AppSettings::default().sync_preview_after_s;
+        }
+        if !SYNC_PREVIEW_KEEP.contains(&self.settings.sync_preview_keep_mb) {
+            self.settings.sync_preview_keep_mb = AppSettings::default().sync_preview_keep_mb;
         }
     }
 }
