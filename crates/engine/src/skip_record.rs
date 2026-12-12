@@ -7,40 +7,47 @@
 //! failed for their own reasons (never a model or device fault), and the jobs leave them out of their automatic runs:
 //!
 //! - **until the photo changes:** each entry holds a fingerprint of the photo's content key
-//!   ([`crate::media::content_key`]); a photo reloaded, relinked, or read for the first time has another one, and the
-//!   entry no longer applies;
+//!   ([`crate::media::content_key`]) and of where its original is; a photo whose file changed, that was relinked, or
+//!   that is read for the first time has another one, and the entry no longer applies;
 //! - **or its original comes back:** an entry made because the original wasn't there keeps its path. When the record
-//!   is loaded (the library opens) those paths are looked at on a worker thread, a folder at a time (an unmounted drive
-//!   answers for all its files at once), and entries whose file is there again are dropped. Until that look is done
-//!   such photos still count as skipped, so nothing is tried in vain while the drive is away.
+//!   is loaded (the library opens) those paths are looked at, a folder at a time (an unmounted drive answers for all
+//!   its files at once), and entries whose file is there again are dropped.
+//!
+//! Reading the record, looking at those paths and writing it all happen on worker threads, never on the UI thread.
+//! Until the record is loaded it leaves nothing out, so the jobs' automatic runs wait for [`SkipRecord::ready`] before
+//! they list their photos (nothing is tried in vain while a drive is away).
 //!
 //! What a user asks for by name (a scan of a folder, `photo.readSourceColour {ids}`, the index of chosen photos) is
 //! never held back by the record. The record lives beside the catalog (`background-skipped.json`); in a library that
 //! isn't on disk it is kept in memory only. A damaged or unreadable file is an empty record (everything is tried once
-//! more), never an error.
+//! more), never an error. The file written always fits what is read back ([`MAX_FILE`]): a record that would be larger
+//! keeps fewer entries (the rest are tried at the next launch).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 // (std's clock is not there in the browser build)
 use web_time::Instant;
 
-use lcc_catalog::{Photo, PhotoId};
+use lcc_catalog::{Photo, PhotoId, Source};
 use serde::{Deserialize, Serialize};
 
 /// The record's file, in the library folder.
 pub(crate) const FILE_NAME: &str = "background-skipped.json";
 /// Format of the file; another one is an empty record.
 const VERSION: u32 = 1;
-/// The largest record file read (a few hundred thousand entries).
-const MAX_FILE: u64 = 64 << 20;
+/// The largest record file read, and so the largest written (several hundred thousand entries with paths).
+const MAX_FILE: u64 = 128 << 20;
 /// The most entries kept: a record that would grow past it keeps what it has (the rest are tried at each launch, as
 /// before the record).
 const MAX_ENTRIES: usize = 1_000_000;
 /// The record is written at most this often while jobs run (and when the library closes).
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How long closing the library waits for the record to finish loading before writing what it learned.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// The background jobs that keep entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,64 +67,98 @@ pub(crate) enum Work {
 struct Stored {
     work: Work,
     photo: u64,
-    /// Fingerprint of the photo's content key when it failed.
+    /// Fingerprint of the photo's content key and original's path when it failed.
     content: u64,
     /// The original's path, when it wasn't there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offline: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct FileBody {
     version: u32,
     entries: Vec<Stored>,
 }
 
+/// [`FileBody`] as written (borrowing the entries, so it can be cut down to fit without copying).
+#[derive(Serialize)]
+struct FileOut<'a> {
+    version: u32,
+    entries: &'a [Stored],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     content: u64,
-    offline: Option<String>,
+    /// (shared, so a snapshot for the writing thread costs no string copies)
+    offline: Option<Arc<str>>,
 }
 
-/// The fingerprint an entry is kept under for `photo`.
+type Key = (Work, u64);
+
+/// The fingerprint an entry is kept under for `photo`: its content and where its original is, so a photo relinked to
+/// another file (whose content hash is kept) is tried again.
 fn content_of(photo: &Photo) -> u64 {
-    lcc_ml::fingerprint(&crate::media::content_key(photo))
+    let place = match &photo.source {
+        Source::File { path } => path.as_str(),
+        _ => "",
+    };
+    lcc_ml::fingerprint(&format!("{}\n{place}", crate::media::content_key(photo)))
 }
 
-/// The look at the originals that were away: the paths found there again.
-type Check = Receiver<HashSet<String>>;
-
-/// The record ([`self`]).
+/// What loading found: the entries, and how many were dropped because their original is back.
 #[derive(Default)]
-pub(crate) struct SkipRecord {
-    /// Loaded for the open library ([`SkipRecord::library_changed`] unbinds it).
-    bound: bool,
-    path: Option<PathBuf>,
-    entries: HashMap<(Work, u64), Entry>,
-    dirty: bool,
-    saved_at: Option<Instant>,
-    /// The look at the originals that were away, while it runs.
-    check: Option<Check>,
-    /// Bumped when entries are dropped because their original came back (jobs that list once look again).
-    generation: u64,
+struct Loaded {
+    entries: HashMap<Key, Entry>,
+    back: usize,
 }
 
-impl std::fmt::Debug for SkipRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SkipRecord").field("path", &self.path).field("entries", &self.entries.len()).finish_non_exhaustive()
+/// Read the record at `path` and drop the entries whose original is there again. Runs on the loading thread.
+fn load_and_check(path: &Path) -> Loaded {
+    let mut entries = read_file(path);
+    let paths: Vec<String> = entries.values().filter_map(|e| e.offline.as_deref().map(str::to_string)).collect();
+    if paths.is_empty() {
+        return Loaded { entries, back: 0 };
     }
+    let there = present(paths);
+    let before = entries.len();
+    entries.retain(|_, e| e.offline.as_deref().is_none_or(|p| !there.contains(p)));
+    let back = before.saturating_sub(entries.len());
+    Loaded { entries, back }
 }
 
-impl Drop for SkipRecord {
-    fn drop(&mut self) {
-        self.save();
+fn read_file(path: &Path) -> HashMap<Key, Entry> {
+    let mut out = HashMap::new();
+    let bytes = match crate::bounded_read::read_bounded(path, MAX_FILE) {
+        Ok(b) => b,
+        Err(e) => {
+            if path.exists() {
+                log::warn!("background skips: cannot read {}: {e}; everything is tried again", path.display());
+            }
+            return out;
+        }
+    };
+    let body: FileBody = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("background skips: {} is damaged ({e}); everything is tried again", path.display());
+            return out;
+        }
+    };
+    if body.version != VERSION {
+        return out;
     }
+    for s in body.entries.into_iter().take(MAX_ENTRIES) {
+        out.insert((s.work, s.photo), Entry { content: s.content, offline: s.offline.map(Arc::from) });
+    }
+    out
 }
 
 /// Which of `paths` are there: a folder that isn't is not looked into (all of an unmounted drive's files answer at
-/// once). Runs on the checking thread.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn present(paths: Vec<String>) -> HashSet<String> {
+/// once). Runs on the loading thread.
+fn present(mut paths: Vec<String>) -> HashSet<String> {
+    paths.sort();
+    paths.dedup();
     let mut folders: HashMap<PathBuf, bool> = HashMap::new();
     let mut out = HashSet::new();
     for path in paths {
@@ -133,6 +174,93 @@ fn present(paths: Vec<String>) -> HashSet<String> {
     out
 }
 
+/// A copy of the entries to write.
+type Snapshot = Vec<(Key, Entry)>;
+
+/// The file's bytes for `snapshot`, cut down so they fit [`MAX_FILE`] (what doesn't fit is tried again at the next
+/// launch). `None`: it can't be written.
+fn encode(snapshot: Snapshot) -> Option<Vec<u8>> {
+    encode_within(snapshot, MAX_FILE)
+}
+
+/// [`encode`] within `max` bytes.
+fn encode_within(snapshot: Snapshot, max: u64) -> Option<Vec<u8>> {
+    let mut entries: Vec<Stored> = snapshot
+        .into_iter()
+        .map(|((work, photo), e)| Stored { work, photo, content: e.content, offline: e.offline.as_deref().map(str::to_string) })
+        .collect();
+    // (entries without a path are the smallest: kept first when the record must be cut down)
+    entries.sort_by_key(|s| (s.offline.is_some(), s.photo, s.work as u8));
+    let total = entries.len();
+    for _ in 0..8 {
+        let bytes = match serde_json::to_vec(&FileOut { version: VERSION, entries: &entries }) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("background skips: cannot write the record: {e}");
+                return None;
+            }
+        };
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len <= max {
+            if entries.len() < total {
+                log::warn!("background skips: the record keeps {} of {total} photos; the rest are tried again", entries.len());
+            }
+            return Some(bytes);
+        }
+        // keep the share that fits, with a margin
+        let keep = u128::try_from(entries.len()).unwrap_or(u128::MAX).saturating_mul(u128::from(max)).saturating_mul(9)
+            / u128::from(len).saturating_mul(10).max(1);
+        entries.truncate(usize::try_from(keep).unwrap_or(0).min(entries.len().saturating_sub(1)));
+    }
+    None
+}
+
+/// Write `snapshot` to `path`; whether it was written.
+fn write(path: &Path, snapshot: Snapshot) -> bool {
+    let Some(bytes) = encode(snapshot) else { return false };
+    match lcc_catalog::safe_file::write_atomic_nosync(path, &bytes) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("background skips: cannot write {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// The record ([`self`]).
+#[derive(Default)]
+pub(crate) struct SkipRecord {
+    /// Loaded for the open library ([`SkipRecord::library_changed`] unbinds it).
+    bound: bool,
+    path: Option<PathBuf>,
+    entries: HashMap<Key, Entry>,
+    /// The record being read (and its originals that were away looked at) on a worker thread.
+    loading: Option<Receiver<Loaded>>,
+    /// While loading: the entries let go meanwhile, and the jobs cleared meanwhile (what is read doesn't bring them
+    /// back).
+    forgotten: HashSet<Key>,
+    cleared: HashSet<Work>,
+    dirty: bool,
+    saved_at: Option<Instant>,
+    /// The record being written on a worker thread: whether it was.
+    #[cfg(not(target_arch = "wasm32"))]
+    writer: Option<std::thread::JoinHandle<bool>>,
+    /// Bumped when what was read is taken in (jobs that list once look again).
+    generation: u64,
+}
+
+impl std::fmt::Debug for SkipRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkipRecord").field("path", &self.path).field("entries", &self.entries.len()).finish_non_exhaustive()
+    }
+}
+
+impl Drop for SkipRecord {
+    fn drop(&mut self) {
+        self.save();
+    }
+}
+
 impl SkipRecord {
     /// Another library is opening (or the open one closes): what was learned is written, and the record is loaded
     /// again for the next library at its first use.
@@ -141,9 +269,11 @@ impl SkipRecord {
         self.bound = false;
         self.path = None;
         self.entries.clear();
+        self.loading = None;
+        self.forgotten.clear();
+        self.cleared.clear();
         self.dirty = false;
         self.saved_at = None;
-        self.check = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -155,95 +285,77 @@ impl SkipRecord {
         self.library_changed();
         self.bound = true;
         self.path = path;
-        if let Some(p) = self.path.clone() {
-            self.load(&p);
-        }
-        self.start_check();
-    }
-
-    fn load(&mut self, path: &Path) {
-        let bytes = match crate::bounded_read::read_bounded(path, MAX_FILE) {
-            Ok(b) => b,
-            Err(e) => {
-                if path.exists() {
-                    log::warn!("background skips: cannot read {}: {e}; everything is tried again", path.display());
-                }
-                return;
-            }
-        };
-        let body: FileBody = match serde_json::from_slice(&bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("background skips: {} is damaged ({e}); everything is tried again", path.display());
-                return;
-            }
-        };
-        if body.version != VERSION {
+        let Some(path) = self.path.clone() else { return };
+        // (no record yet, as in a new library: nothing to read, ready at once)
+        if !path.exists() {
             return;
         }
-        for s in body.entries.into_iter().take(MAX_ENTRIES) {
-            self.entries.insert((s.work, s.photo), Entry { content: s.content, offline: s.offline });
-        }
-    }
-
-    /// Look at the originals that were away, on a worker thread.
-    fn start_check(&mut self) {
-        let mut paths: Vec<String> = self.entries.values().filter_map(|e| e.offline.clone()).collect();
-        if paths.is_empty() {
-            return;
-        }
-        paths.sort();
-        paths.dedup();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();
+            let file = path.clone();
             let spawned = std::thread::Builder::new().name("background-skips".into()).spawn(move || {
-                let back = crate::guard::catch("checking originals that were away", || present(paths)).unwrap_or_default();
-                let _ = tx.send(back);
+                // (a failure is an empty record: everything is tried again)
+                let loaded = crate::guard::catch("reading the background skips", || load_and_check(&file)).unwrap_or_default();
+                let _ = tx.send(loaded);
             });
             match spawned {
-                Ok(_) => self.check = Some(rx),
+                Ok(_) => self.loading = Some(rx),
                 Err(e) => {
-                    // nothing can say which came back: try them all, as before the record
-                    log::warn!("background skips: could not start checking originals ({e}); they are tried again");
-                    self.entries.retain(|_, e| e.offline.is_none());
-                    self.dirty = true;
+                    log::warn!("background skips: could not start reading the record ({e}); reading it here");
+                    let loaded = load_and_check(&path);
+                    self.take_in(loaded);
                 }
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            // no file system: nothing is ever away
-            let _ = paths;
-            self.entries.retain(|_, e| e.offline.is_none());
+            // no threads: read here (a browser library is kept in memory, so there is nothing to read)
+            let loaded = load_and_check(&path);
+            self.take_in(loaded);
         }
     }
 
-    /// Take in the look at the originals that were away, when it is done. Cheap: call it before using the record.
-    pub(crate) fn poll(&mut self) {
-        let Some(rx) = &self.check else { return };
-        let back = match rx.try_recv() {
-            Ok(back) => back,
-            Err(TryRecvError::Empty) => return,
-            // the thread ended without an answer: nothing can say which came back, so all are tried again
-            Err(TryRecvError::Disconnected) => self.entries.values().filter_map(|e| e.offline.clone()).collect(),
-        };
-        self.check = None;
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.offline.as_ref().is_none_or(|p| !back.contains(p)));
-        if self.entries.len() != before {
-            log::info!("background skips: {} photo(s) whose original is back are tried again", before - self.entries.len());
+    /// Take in what loading found, under what was learned meanwhile.
+    fn take_in(&mut self, loaded: Loaded) {
+        for (key, entry) in loaded.entries {
+            if self.cleared.contains(&key.0) || self.forgotten.contains(&key) || self.entries.contains_key(&key) {
+                continue;
+            }
+            if self.entries.len() >= MAX_ENTRIES {
+                break;
+            }
+            self.entries.insert(key, entry);
+        }
+        self.forgotten.clear();
+        self.cleared.clear();
+        if loaded.back > 0 {
+            log::info!("background skips: {} photo(s) whose original is back are tried again", loaded.back);
             self.dirty = true;
-            self.generation = self.generation.wrapping_add(1);
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Whether the look at the originals that were away is done (a job that lists its photos once waits for it).
+    /// Take in the loaded record, when it is. Cheap: call it before using the record.
+    pub(crate) fn poll(&mut self) {
+        let Some(rx) = &self.loading else { return };
+        let loaded = match rx.try_recv() {
+            Ok(loaded) => loaded,
+            Err(TryRecvError::Empty) => return,
+            // the thread ended without an answer: an empty record, everything is tried again
+            Err(TryRecvError::Disconnected) => Loaded::default(),
+        };
+        self.loading = None;
+        self.take_in(loaded);
+    }
+
+    /// Whether the record is loaded (with the originals that were away looked at): the jobs' automatic runs wait for
+    /// it before they list their photos.
     pub(crate) fn ready(&self) -> bool {
-        self.bound && self.check.is_none()
+        self.bound && self.loading.is_none()
     }
 
-    /// Changes when photos are let go because their originals came back.
+    /// Changes when the record is loaded (and so when photos whose originals came back are let go).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
@@ -264,27 +376,39 @@ impl SkipRecord {
 
     /// `work` failed for `photo` for the photo's own reasons; `offline`: because its original wasn't there.
     pub(crate) fn remember(&mut self, work: Work, photo: &Photo, offline: bool) {
-        let offline = if offline { crate::cmd::missing::checked_path(photo).map(str::to_string) } else { None };
+        let offline = if offline { crate::cmd::missing::checked_path(photo).map(Arc::from) } else { None };
         let entry = Entry { content: content_of(photo), offline };
-        if self.entries.get(&(work, photo.id.0)) == Some(&entry) {
+        let key = (work, photo.id.0);
+        if self.entries.get(&key) == Some(&entry) {
             return;
         }
-        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&(work, photo.id.0)) {
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
             return;
         }
-        self.entries.insert((work, photo.id.0), entry);
+        self.forgotten.remove(&key);
+        self.entries.insert(key, entry);
         self.dirty = true;
     }
 
     /// `work` succeeded for photo `id` (or is asked to try it again).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn forget(&mut self, work: Work, id: PhotoId) {
-        if self.entries.remove(&(work, id.0)).is_some() {
+        let key = (work, id.0);
+        if self.loading.is_some() {
+            self.forgotten.insert(key);
+            self.dirty = true;
+        }
+        if self.entries.remove(&key).is_some() {
             self.dirty = true;
         }
     }
 
     /// Every photo is tried again by `work` (its index or scan was cleared).
     pub(crate) fn clear(&mut self, work: Work) {
+        if self.loading.is_some() {
+            self.cleared.insert(work);
+            self.dirty = true;
+        }
         let before = self.entries.len();
         self.entries.retain(|(w, _), _| *w != work);
         self.dirty |= self.entries.len() != before;
@@ -296,15 +420,90 @@ impl SkipRecord {
         self.entries.keys().filter(|(w, _)| *w == work).count()
     }
 
-    /// Write the record when it changed and [`SAVE_EVERY`] has passed.
+    fn snapshot(&self) -> Snapshot {
+        self.entries.iter().map(|(k, e)| (*k, e.clone())).collect()
+    }
+
+    /// Take in the last write when it is done (a failed one is tried again); whether none is running.
+    fn writer_done(&mut self, wait: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(h) = &self.writer else { return true };
+            if !wait && !h.is_finished() {
+                return false;
+            }
+            let Some(h) = self.writer.take() else { return true };
+            if !h.join().unwrap_or(false) {
+                self.dirty = true;
+            }
+        }
+        let _ = wait;
+        true
+    }
+
+    /// Write the record when it changed and [`SAVE_EVERY`] has passed, on a worker thread. Cheap to call often.
     pub(crate) fn save_if_due(&mut self) {
-        if self.dirty && self.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
-            self.save();
+        // (never over the file before it is read: what it holds would be lost)
+        if self.loading.is_some() || !self.writer_done(false) {
+            return;
+        }
+        if !self.dirty || self.saved_at.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+            return;
+        }
+        self.saved_at = Some(Instant::now());
+        self.dirty = false;
+        let Some(path) = self.path.clone() else { return };
+        let snapshot = self.snapshot();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // the copy is shared and the entries are small; encoding and writing are left to the thread
+            let (tx, rx) = std::sync::mpsc::channel::<Snapshot>();
+            let spawned = std::thread::Builder::new().name("background-skips-save".into()).spawn(move || {
+                let Ok(snapshot) = rx.recv() else { return false };
+                crate::guard::catch("writing the background skips", || write(&path, snapshot)).unwrap_or(false)
+            });
+            match spawned {
+                Ok(h) => {
+                    if tx.send(snapshot).is_err() {
+                        self.dirty = true;
+                    }
+                    self.writer = Some(h);
+                }
+                Err(e) => {
+                    log::warn!("background skips: could not start writing the record ({e}); tried again later");
+                    self.dirty = true;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if !write(&path, snapshot) {
+                self.dirty = true;
+            }
         }
     }
 
-    /// Write the record now if it changed (atomically; a failure is logged and tried again later).
+    /// Write the record now if it changed (the library closes): waits for a write already running, and briefly for the
+    /// record to finish loading. A failure is logged.
     pub(crate) fn save(&mut self) {
+        if let Some(rx) = &self.loading {
+            match rx.recv_timeout(CLOSE_WAIT) {
+                Ok(loaded) => {
+                    self.loading = None;
+                    self.take_in(loaded);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.loading = None;
+                    self.take_in(Loaded::default());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // still reading (a slow drive): the file keeps what it had rather than only what was learned now
+                    log::warn!("background skips: the record is still being read; what was learned since is not kept");
+                    return;
+                }
+            }
+        }
+        self.writer_done(true);
         if !self.dirty {
             return;
         }
@@ -313,30 +512,15 @@ impl SkipRecord {
             self.dirty = false;
             return;
         };
-        let mut entries: Vec<Stored> = self
-            .entries
-            .iter()
-            .map(|((work, photo), e)| Stored { work: *work, photo: *photo, content: e.content, offline: e.offline.clone() })
-            .collect();
-        entries.sort_by_key(|s| (s.photo, s.work as u8));
-        let body = FileBody { version: VERSION, entries };
-        let bytes = match serde_json::to_vec(&body) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("background skips: cannot write the record: {e}");
-                return;
-            }
-        };
-        match lcc_catalog::safe_file::write_atomic_nosync(&path, &bytes) {
-            Ok(()) => self.dirty = false,
-            Err(e) => log::warn!("background skips: cannot write {}: {e}", path.display()),
+        if write(&path, self.snapshot()) {
+            self.dirty = false;
         }
     }
 }
 
 impl crate::Session {
     /// The record of photos the background jobs leave out, loaded for the open library ([`SkipRecord::bind`]) with
-    /// what the look at originals that were away found taken in.
+    /// what was read taken in when it is.
     pub(crate) fn skip_record(&mut self) -> &mut SkipRecord {
         let path = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(FILE_NAME));
         self.skips.bind(path);
@@ -401,6 +585,98 @@ mod tests {
     }
 
     #[test]
+    fn a_relinked_photo_is_tried_again_though_its_content_hash_is_kept() {
+        let dir = scratch("relink");
+        let file = dir.join(FILE_NAME);
+        let mut a = photo(1, "/Volumes/Photos/a.raw");
+        a.content_hash = Some("hash of a".into());
+        {
+            let mut r = SkipRecord::default();
+            r.bind(Some(file.clone()));
+            for work in [Work::Index, Work::Faces, Work::SourceColour] {
+                r.remember(work, &a, true);
+            }
+        }
+        let mut r = SkipRecord::default();
+        r.bind(Some(file));
+        wait_ready(&mut r);
+        assert!(r.skips(Work::Faces, &a), "the drive is still away");
+        // the drive comes back under another name, and the photo is relinked there: same content hash, another path
+        a.source = Source::File { path: "/Volumes/Photos 1/a.raw".into() };
+        for work in [Work::Index, Work::Faces, Work::SourceColour] {
+            assert!(!r.skips(work, &a), "{work:?}: a relinked photo is tried again");
+        }
+    }
+
+    #[test]
+    fn what_is_let_go_while_the_record_loads_stays_let_go() {
+        let dir = scratch("while-loading");
+        let file = dir.join(FILE_NAME);
+        let (a, b, c) = (photo(1, "/nowhere/a.jpg"), photo(2, "/nowhere/b.jpg"), photo(3, "/nowhere/c.jpg"));
+        {
+            let mut r = SkipRecord::default();
+            r.bind(Some(file.clone()));
+            r.remember(Work::Index, &a, false);
+            r.remember(Work::Index, &b, false);
+            r.remember(Work::Faces, &c, false);
+        }
+        let mut r = SkipRecord::default();
+        r.bind(Some(file.clone()));
+        // (whether or not the reading is done yet)
+        r.forget(Work::Index, a.id);
+        r.clear(Work::Faces);
+        wait_ready(&mut r);
+        assert!(!r.skips(Work::Index, &a), "forgotten");
+        assert!(r.skips(Work::Index, &b), "kept");
+        assert!(!r.skips(Work::Faces, &c), "cleared");
+        drop(r);
+        let mut r = SkipRecord::default();
+        r.bind(Some(file));
+        wait_ready(&mut r);
+        assert!(!r.skips(Work::Index, &a) && r.skips(Work::Index, &b) && !r.skips(Work::Faces, &c), "and so is the file");
+    }
+
+    #[test]
+    fn a_save_while_jobs_run_is_written_off_the_calling_thread_and_read_back() {
+        let dir = scratch("async-save");
+        let file = dir.join(FILE_NAME);
+        let a = photo(1, "/nowhere/a.jpg");
+        let mut r = SkipRecord::default();
+        r.bind(Some(file.clone()));
+        wait_ready(&mut r);
+        r.remember(Work::SourceColour, &a, true);
+        r.save_if_due();
+        for _ in 0..500 {
+            if r.writer.as_ref().is_none_or(|h| h.is_finished()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut again = SkipRecord::default();
+        again.bind(Some(file));
+        wait_ready(&mut again);
+        assert!(again.skips(Work::SourceColour, &a));
+        assert!(!again.dirty, "the original is still away: nothing to write");
+    }
+
+    #[test]
+    fn the_file_written_always_fits_what_is_read_back() {
+        let snapshot: Snapshot = (0..5000u64)
+            .map(|i| ((Work::Index, i), Entry { content: i, offline: Some(Arc::from(format!("/Volumes/Photos/{i:0>200}.raw"))) }))
+            .collect();
+        let max = 64 * 1024;
+        let bytes = encode_within(snapshot, max).expect("cut down to fit");
+        assert!(u64::try_from(bytes.len()).unwrap() <= max);
+        let body: FileBody = serde_json::from_slice(&bytes).unwrap();
+        assert!(!body.entries.is_empty() && body.entries.len() < 5000, "{}", body.entries.len());
+        // nothing fits at all: written empty, never a panic
+        let tiny: Snapshot = vec![((Work::Faces, 1), Entry { content: 1, offline: None })];
+        let bytes = encode_within(tiny, 30).expect("an empty record fits");
+        assert!(serde_json::from_slice::<FileBody>(&bytes).unwrap().entries.is_empty());
+        assert!(encode_within(Vec::new(), 1).is_none(), "not even an empty record fits: nothing is written");
+    }
+
+    #[test]
     fn a_photo_whose_original_comes_back_is_tried_again_at_the_next_opening() {
         let dir = scratch("back");
         let file = dir.join(FILE_NAME);
@@ -417,7 +693,6 @@ mod tests {
         // still away: both stay out, before and after the look
         let mut r = SkipRecord::default();
         r.bind(Some(file.clone()));
-        assert!(r.skips(Work::Faces, &b) && r.skips(Work::Faces, &c), "held back while the look runs");
         wait_ready(&mut r);
         assert!(r.skips(Work::Faces, &b) && r.skips(Work::Faces, &c));
         drop(r);
@@ -457,6 +732,7 @@ mod tests {
             r.save();
             let mut again = SkipRecord::default();
             again.bind(Some(file.clone()));
+            wait_ready(&mut again);
             assert!(again.skips(Work::Index, &p));
         }
     }

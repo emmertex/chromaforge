@@ -1920,8 +1920,11 @@ impl Session {
 
     /// Submit unindexed photos to `ml_queue`.
     fn queue_ml_photos(&mut self, encoder: &Arc<dyn Encoder>, targets: Option<&[PhotoId]>, priority: Priority) -> usize {
-        // (loaded for this library, with what the look at originals that were away found)
-        self.skip_record();
+        // (loaded for this library, with what the look at originals that were away found); the automatic run waits for
+        // it, so the photos it can't do aren't tried while it is read (issue #2236)
+        if !self.skip_record().ready() && targets.is_none() && priority == Priority::Background {
+            return 0;
+        }
         let Some(store) = &self.ml.store else {
             return 0;
         };

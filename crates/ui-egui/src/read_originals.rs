@@ -33,6 +33,18 @@ pub struct OriginalsState {
     batch: Option<usize>,
 }
 
+#[cfg(test)]
+impl OriginalsState {
+    /// Whether the photos left out across launches were taken in, and the photos left to read are listed.
+    pub(crate) fn settled(&self) -> bool {
+        self.seeded && self.idle
+    }
+
+    pub(crate) fn tried(&self, id: PhotoId) -> bool {
+        self.tried.contains(&id)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReaderRun {
     reader: Arc<Mutex<read_originals::OriginalsReader>>,

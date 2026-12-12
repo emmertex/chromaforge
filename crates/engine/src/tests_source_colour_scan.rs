@@ -158,6 +158,7 @@ fn a_file_that_is_away_is_not_read_again_at_every_launch() {
             assert_eq!(v["last"], Value::Null, "{v}");
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(s.skip_record().ready(), "the record was read back, and still nothing was read");
         // asked for by name (or all of them), it is tried all the same
         assert_eq!(s.execute("photo.readSourceColour", &json!({"wait": true})).unwrap()["queued"], 1);
         s.close_library().unwrap();

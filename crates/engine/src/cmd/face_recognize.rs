@@ -2865,13 +2865,15 @@ mod imp {
         }
         // the photos it can't do (originals away, pictures that can't be read) are left out, across launches; when
         // some of their originals are found back, the queue is made again (issue #2236)
-        let skips = s.skip_record().generation();
+        let skips_ready = s.skip_record().ready();
+        let skips = s.skips.generation();
         if s.faces.skips_seen != Some(skips) {
             s.faces.skips_seen = Some(skips);
             s.faces.queue_stamp = None;
         }
         s.skips.save_if_due();
-        if s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
+        // (the queue waits for the record to be read, so the photos it can't do aren't queued meanwhile)
+        if skips_ready && s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
             // the queue is taken from the end, so it is made last first
             let mut queue = pending(s, &[], true);
             queue.retain(|id| s.catalog.photo(*id).is_some_and(|p| !s.skips.skips(crate::skip_record::Work::Faces, p)));

@@ -812,6 +812,7 @@ fn photos_that_cant_be_indexed_are_not_tried_again_at_every_launch() {
             assert_eq!((v["indexedPhotos"].as_u64(), v["unindexedPhotos"].as_u64()), (Some(good as u64), Some(0)), "{v}");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(s.skip_record().ready(), "the record was read back, and still nothing was tried");
     }
     // the drive is back: its photos are indexed at the next launch; the undecodable ones are still left alone
     std::fs::rename(d.join("drive-unplugged"), d.join("drive")).unwrap();
