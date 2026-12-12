@@ -185,6 +185,10 @@ pub enum CutGuides {
     CropMarks,
 }
 
+/// The print resolutions (ppi) a job accepts; `to_pdf` clamps what it is given to them.
+pub const MIN_DPI: f32 = 36.0;
+pub const MAX_DPI: f32 = 1200.0;
+
 /// Cut guide hairline width, crop mark length and the gap between a photo corner and its mark
 /// (points).
 const CUT_LINE_PT: f32 = 0.5;
@@ -386,7 +390,7 @@ impl PrintSettings {
     pub fn validate(&self) -> Result<()> {
         self.page.validate()?;
         let j = &self.job;
-        if !(j.dpi.is_finite() && (36.0..=1200.0).contains(&j.dpi)) {
+        if !(j.dpi.is_finite() && (MIN_DPI..=MAX_DPI).contains(&j.dpi)) {
             return Err(PrintError::Invalid("print resolution must be 36–1200 ppi".into()));
         }
         if !(1..=999).contains(&j.copies) {
