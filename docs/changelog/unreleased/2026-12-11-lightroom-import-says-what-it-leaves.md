@@ -1,0 +1,3 @@
+## Fixes
+
+- **Lightroom import keeps your marks and says what it leaves out (#1590, #1591):** a re-import without `updateExisting` keeps the rating, flag, label, keywords and caption a photo already has in the library. Lightroom's IPTC copyright and creator come across. The report names non-empty tables the import doesn't read (faces, keyword synonyms, publish services, plug-in metadata, publish comments), a catalog version outside Lightroom 3 – Lightroom Classic 14, columns a Lightroom-written catalog lacks, and a table the reader can't parse (a develop table so defined now fails the import instead of importing every photo unedited). A looping or too-deep keyword tree is cut with a warning; keyword levels are trimmed and deduplicated as elsewhere in the app.
