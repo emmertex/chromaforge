@@ -144,6 +144,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast_error::<e>",
    "class": "failure"
   },
@@ -1067,13 +1071,13 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
    "class": "failure",
    "note": "Delete from Disk: some files could not go to the trash"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#2",
@@ -1237,6 +1241,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<why>",
    "class": "failure"
   },
   {
@@ -2359,6 +2367,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/print_ui.rs::cmd::report::<result>",
    "class": "failure"
   },
@@ -2429,11 +2441,23 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<msg.clone()>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<shown>",
    "class": "result"
   },
   {
    "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<why>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_show.rs::migrate_legacy::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::migrate_saved_with::Toast::new::<text>",
    "class": "failure"
   },
   {
@@ -2497,7 +2521,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/tasks.rs::poll::toast_error::{} failed",
+   "key": "crates/ui-egui/src/tasks.rs::died::toast_error::<message>",
    "class": "failure"
   },
   {

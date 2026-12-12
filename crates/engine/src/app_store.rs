@@ -79,20 +79,10 @@ pub struct Habits {
     pub label_sets: Vec<crate::cmd::manage::LabelSet>,
     pub keyword_sets: Vec<crate::cmd::keywords::KeywordSet>,
     pub keyword_set: Option<String>,
-    /// The retired slideshow settings, kept as read ([`crate::slideshow_legacy`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slideshow: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slide_layout: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slide_overlays: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slide_titles: Option<Value>,
-    /// The retired print dialog's templates and folders, kept as read (`Session::legacy_print`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub print_templates: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub print_template_folders: Option<Value>,
+    /// The retired slideshow settings and the retired print dialog's templates and folders, kept as read
+    /// ([`crate::slideshow_legacy`]; `Session::legacy_stored`).
+    #[serde(flatten)]
+    pub legacy: crate::slideshow_legacy::LegacyStored,
     pub hold_view: bool,
     /// The grid's sort (while the store is in use; a library keeping its own has it in view.json).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,6 +352,15 @@ pub struct MergeReport {
     /// Camera bodies that start with one of those camera profiles now.
     #[serde(skip_serializing_if = "is_zero")]
     pub camera_bodies: usize,
+    /// Retired print dialog templates and folders that were new but not added: the shared list is at its limit
+    /// ([`MAX_LEGACY_PRINT_ENTRIES`]). The library keeps its own in its file (also said in `problems`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub print_entries_left_out: usize,
+    /// The retired slideshow sections (file keys: `slideshow`, `slideLayout`, `slideOverlays`, `slideTitles`) the
+    /// library holds that differ from the ones the store kept from an earlier library: they stay in the library's
+    /// file, and the Slideshow brings them over from there ([`Session::legacy_slideshow_sources`]). Not a problem.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slideshow_kept_apart: Vec<String>,
     /// Problems (a profile file that couldn't be read…); nothing is lost: the library keeps its copy.
     pub problems: Vec<String>,
     /// Merged before: nothing done.
@@ -716,79 +715,239 @@ fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// Add `theirs` to `mine` by `name`: the same item twice is kept once; the same name with other content is kept as
-/// "name 2" (nothing lost). Items compared as JSON, so no type needs `PartialEq`. → how many were added.
-fn merge_named<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T>) -> usize {
-    let mut have: Vec<Value> = mine.iter().filter_map(|t| serde_json::to_value(t).ok()).collect();
-    let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let base_of = |n: &str| -> String {
-        // "name 2" was kept for a clash before: the same preset again is still a duplicate
-        match n.rsplit_once(' ') {
-            Some((b, d)) if !b.is_empty() && d.chars().all(|c| c.is_ascii_digit()) && !d.is_empty() => b.to_string(),
-            _ => n.to_string(),
-        }
-    };
-    let mut added = 0;
-    for t in theirs {
-        let Ok(mut v) = serde_json::to_value(&t) else { continue };
-        let without_name = |v: &Value| {
-            let mut v = v.clone();
-            if let Some(o) = v.as_object_mut() {
+/// What one merge of a list by name did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NamedMerge {
+    /// Items added (a clash under a new name counts).
+    added: usize,
+    /// Items that were new but not added: the list was at its limit, or the item could not be turned to or from JSON.
+    left_out: usize,
+}
+
+/// A name without the " 2", " 3"… a clash got: "Wedding 2" is "Wedding" (the same preset again is still a duplicate).
+fn base_name(n: &str) -> &str {
+    match n.rsplit_once(' ') {
+        Some((b, d)) if !b.is_empty() && !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) => b,
+        _ => n,
+    }
+}
+
+/// What a list of named items holds, for the merge by name ([`merge_named`]): looked up in constant time, so a merge
+/// costs the size of what is merged, not of both lists multiplied.
+///
+/// An item is *named* when it is a JSON object with a string `name`, else *nameless*. The rules, all pinned by tests:
+/// - a named item is a duplicate of one held when their names have the same [`base_name`] (compared as written: the
+///   case matters here) and the rest of the object (every key but `name`, compared as JSON) is equal: it is skipped;
+/// - else, when a held item's name equals its name ignoring ASCII case, it is added as "name 2", "name 3"… (the first
+///   not taken, ignoring ASCII case; up to 10 000 tries, then as it is);
+/// - a nameless item is a duplicate of an equal one and never renamed.
+#[derive(Default)]
+struct NameIndex {
+    /// (base name, the rest of the object as JSON text) of the named items.
+    named: HashSet<(String, String)>,
+    /// The names, ASCII-lowercased.
+    names: HashSet<String>,
+    /// The nameless items as JSON text.
+    nameless: HashSet<String>,
+}
+
+impl NameIndex {
+    /// An item's name, when it has one.
+    fn name_of(v: &Value) -> Option<&str> {
+        v.get("name").and_then(Value::as_str)
+    }
+
+    /// The rest of a named item: the object without its `name`, as JSON text (`serde_json` writes the keys in order, so
+    /// the same object is the same text whatever order a file listed them in).
+    fn rest_of(v: &Value) -> String {
+        match v {
+            Value::Object(o) => {
+                let mut o = o.clone();
                 o.remove("name");
+                Value::Object(o).to_string()
             }
-            v
-        };
-        let base = base_of(&name_of(&v));
-        if have.iter().any(|h| *h == v || (base_of(&name_of(h)) == base && without_name(h) == without_name(&v))) {
-            continue;
+            other => other.to_string(),
         }
-        let name = name_of(&v);
-        if have.iter().any(|h| name_of(h).eq_ignore_ascii_case(&name)) {
-            let fresh = free_name(&name, |c| have.iter().any(|h| name_of(h).eq_ignore_ascii_case(c)));
+    }
+
+    fn insert(&mut self, v: &Value) {
+        match Self::name_of(v) {
+            Some(n) => {
+                self.names.insert(n.to_ascii_lowercase());
+                self.named.insert((base_name(n).to_string(), Self::rest_of(v)));
+            }
+            None => {
+                self.nameless.insert(v.to_string());
+            }
+        }
+    }
+
+    /// `v` as it would be added (renamed when its name is taken), or `None` when it is a duplicate.
+    fn admit(&self, v: &Value) -> Option<Value> {
+        let Some(name) = Self::name_of(v) else {
+            return (!self.nameless.contains(&v.to_string())).then(|| v.clone());
+        };
+        if self.named.contains(&(base_name(name).to_string(), Self::rest_of(v))) {
+            return None;
+        }
+        let mut v = v.clone();
+        if self.names.contains(&name.to_ascii_lowercase()) {
+            let fresh = free_name(name, |c| self.names.contains(&c.to_ascii_lowercase()));
             if let Some(o) = v.as_object_mut() {
                 o.insert("name".into(), Value::String(fresh));
             }
         }
-        let Ok(t) = serde_json::from_value::<T>(v.clone()) else { continue };
-        mine.push(t);
-        have.push(v);
-        added += 1;
+        Some(v)
     }
-    added
+}
+
+/// Add `theirs` to `mine` by `name` ([`NameIndex`]): the same item twice is kept once; the same name with other content
+/// is kept as "name 2" (nothing lost). Items compared as JSON, so no type needs `PartialEq`. In `theirs`' order, after
+/// `mine`'s. `mine` is never cut: at `max` items nothing more is added, and the new ones are counted in `left_out`.
+fn merge_named_capped<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T>, max: usize) -> NamedMerge {
+    let mut index = NameIndex::default();
+    for t in mine.iter() {
+        if let Ok(v) = serde_json::to_value(t) {
+            index.insert(&v);
+        }
+    }
+    let mut out = NamedMerge::default();
+    for t in theirs {
+        let Ok(v) = serde_json::to_value(&t) else {
+            out.left_out += 1;
+            continue;
+        };
+        let Some(v) = index.admit(&v) else { continue };
+        if mine.len() >= max {
+            out.left_out += 1;
+            continue;
+        }
+        // (a clash's new name has to fit the type too: a value its own checks refuse is counted, not lost silently)
+        let Ok(t) = serde_json::from_value::<T>(v.clone()) else {
+            out.left_out += 1;
+            continue;
+        };
+        index.insert(&v);
+        mine.push(t);
+        out.added += 1;
+    }
+    out
+}
+
+/// [`merge_named_capped`] with no limit on the list → how many were added.
+fn merge_named<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T>) -> usize {
+    merge_named_capped(mine, theirs, usize::MAX).added
+}
+
+/// Most entries kept in the retired print dialog's list of templates (and, apart, of folders) in the shared store. A
+/// merge adds nothing past it and says how many it left out ([`MergeReport::print_entries_left_out`]); a list already
+/// longer is never cut.
+pub const MAX_LEGACY_PRINT_ENTRIES: usize = 2000;
+
+/// The retired print dialog's templates (a JSON list kept as read): `theirs` added to `mine` by name like the other
+/// presets ([`merge_named_capped`]; the rules are [`NameIndex`]'s), each one kept as it was but for a clash's new
+/// name, in `theirs`' order after `mine`'s, up to [`MAX_LEGACY_PRINT_ENTRIES`] in all. A value that isn't a list is
+/// nobody's template and is left out. → how many were added, and how many new ones the limit left out.
+fn merge_legacy_templates(mine: &mut Option<Value>, theirs: Option<Value>) -> NamedMerge {
+    let Some(Value::Array(theirs)) = theirs else { return NamedMerge::default() };
+    let mut list = match mine.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let out = merge_named_capped(&mut list, theirs, MAX_LEGACY_PRINT_ENTRIES);
+    *mine = (!list.is_empty()).then_some(Value::Array(list));
+    out
+}
+
+/// The retired print dialog's template folders (a JSON list of names kept as read): the ones of `theirs` that `mine`
+/// lacks (names compared ignoring case; anything else, as JSON) added after it, up to [`MAX_LEGACY_PRINT_ENTRIES`]
+/// → how many the limit left out.
+fn merge_legacy_folders(mine: &mut Option<Value>, theirs: Option<Value>) -> usize {
+    let Some(Value::Array(theirs)) = theirs else { return 0 };
+    let mut list = match mine.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let key = |v: &Value| match v.as_str() {
+        Some(s) => format!("s{}", s.to_lowercase()),
+        None => format!("v{v}"),
+    };
+    let mut have: HashSet<String> = list.iter().map(key).collect();
+    let mut left_out = 0;
+    for v in theirs {
+        if have.contains(&key(&v)) {
+            continue;
+        }
+        if list.len() >= MAX_LEGACY_PRINT_ENTRIES {
+            left_out += 1;
+            continue;
+        }
+        have.insert(key(&v));
+        list.push(v);
+    }
+    *mine = (!list.is_empty()).then_some(Value::Array(list));
+    left_out
+}
+
+/// The said-once text of print dialog entries the limit left out (what a merge's `problems` and `store.gatherPresets` carry).
+fn print_left_out_text(n: usize) -> String {
+    format!(
+        "{n} template(s) or folder(s) of the old Print dialog were not added to the shared ones: it holds {MAX_LEGACY_PRINT_ENTRIES} already; the library keeps its own"
+    )
+}
+
+/// What merging one library's habits into the store's did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HabitsMerge {
+    /// Presets added (the retired print dialog's templates among them, its folders not).
+    presets: usize,
+    /// Retired print dialog templates and folders the limit left out.
+    print_left_out: usize,
+    /// The retired slideshow sections ([`crate::slideshow_legacy::LegacyStored`]'s file keys) the library holds that
+    /// differ from the store's, which keeps its own: they stay in the library's file, and
+    /// [`Session::legacy_slideshow_sources`] offers them.
+    slideshow_kept_apart: Vec<&'static str>,
 }
 
 impl Habits {
-    /// Add `other`'s named presets ([`merge_named`]) → how many were added.
-    fn merge_named_presets(&mut self, other: Habits) -> usize {
+    /// Add `other`'s named presets ([`merge_named`]), the retired print dialog's templates among them → how many were
+    /// added, and how many print dialog entries the limit left out.
+    fn merge_named_presets(&mut self, other: Habits) -> (usize, usize) {
         let mut n = merge_named(&mut self.export_presets, other.export_presets);
+        let templates = merge_legacy_templates(&mut self.legacy.print_templates, other.legacy.print_templates);
+        n += templates.added;
+        let folders_left_out = merge_legacy_folders(&mut self.legacy.print_template_folders, other.legacy.print_template_folders);
         n += merge_named(&mut self.metadata_presets, other.metadata_presets);
         n += merge_named(&mut self.filter_presets, other.filter_presets);
         n += merge_named(&mut self.curve_presets, other.curve_presets);
         n += merge_named(&mut self.label_sets, other.label_sets);
         n += merge_named(&mut self.keyword_sets, other.keyword_sets);
-        n
+        (n, templates.left_out + folders_left_out)
     }
 
     /// Add what a library's `other` has: named presets by name; a single setting (last export, slideshow's…) only where
-    /// this has none of its own → presets added.
-    fn merge(&mut self, other: Habits) -> usize {
+    /// this has none of its own. A retired slideshow section the store has and the library has differently stays
+    /// the store's (and is named in the result: the library keeps its own in its file).
+    fn merge(&mut self, other: Habits) -> HabitsMerge {
         if self.last_export.is_none() {
             self.last_export = other.last_export.clone();
         }
         for (k, v) in &other.last_merge {
             self.last_merge.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        // the retired slideshow settings: a library's only where the store has none
-        for (mine, theirs) in [
-            (&mut self.slideshow, &other.slideshow),
-            (&mut self.slide_layout, &other.slide_layout),
-            (&mut self.slide_overlays, &other.slide_overlays),
-            (&mut self.slide_titles, &other.slide_titles),
-            (&mut self.print_templates, &other.print_templates),
-            (&mut self.print_template_folders, &other.print_template_folders),
+        // the retired slideshow settings: a library's only where the store has none (the print dialog's templates are
+        // named presets: merged by name in `merge_named_presets`)
+        let mut kept_apart = Vec::new();
+        for (key, mine, theirs) in [
+            ("slideshow", &mut self.legacy.playback, &other.legacy.playback),
+            ("slideLayout", &mut self.legacy.layout, &other.legacy.layout),
+            ("slideOverlays", &mut self.legacy.overlays, &other.legacy.overlays),
+            ("slideTitles", &mut self.legacy.titles, &other.legacy.titles),
         ] {
             if mine.is_none() {
                 mine.clone_from(theirs);
+            } else if theirs.as_ref().is_some_and(|t| mine.as_ref() != Some(t)) {
+                kept_apart.push(key);
             }
         }
         self.hold_view |= other.hold_view;
@@ -797,11 +956,11 @@ impl Habits {
         }
         self.dialogs.merge(other.dialogs.clone());
         let keyword_set = other.keyword_set.clone();
-        let n = self.merge_named_presets(other);
+        let (presets, print_left_out) = self.merge_named_presets(other);
         if self.keyword_set.is_none() {
             self.keyword_set = keyword_set.filter(|k| self.keyword_sets.iter().any(|s| &s.name == k));
         }
-        n
+        HabitsMerge { presets, print_left_out, slideshow_kept_apart: kept_apart }
     }
 }
 
@@ -908,7 +1067,13 @@ pub(crate) fn merge_content(
     if plain(&mine.import) == ImportDefaults::default() {
         mine.import = plain(&theirs.import);
     }
-    report.presets += mine.habits.merge(theirs.habits);
+    let habits = mine.habits.merge(theirs.habits);
+    report.presets += habits.presets;
+    report.print_entries_left_out += habits.print_left_out;
+    if habits.print_left_out > 0 {
+        report.problems.push(print_left_out_text(habits.print_left_out));
+    }
+    report.slideshow_kept_apart = habits.slideshow_kept_apart.iter().map(|k| k.to_string()).collect();
     // develop presets: the same (name, group, settings) once; a taken id gets a new one
     let mut preset_remap: BTreeMap<String, String> = BTreeMap::new();
     let builtin: HashSet<String> = crate::presets::builtin().into_iter().map(|p| p.id).collect();
@@ -1121,12 +1286,7 @@ impl Session {
             label_sets: self.label_sets.clone(),
             keyword_sets: self.keyword_sets.clone(),
             keyword_set: self.keyword_set.clone(),
-            slideshow: self.legacy_slideshow.playback.clone(),
-            slide_layout: self.legacy_slideshow.layout.clone(),
-            slide_overlays: self.legacy_slideshow.overlays.clone(),
-            slide_titles: self.legacy_slideshow.titles.clone(),
-            print_templates: self.legacy_print[0].clone(),
-            print_template_folders: self.legacy_print[1].clone(),
+            legacy: self.legacy_stored(),
             hold_view: self.hold_view,
             grid_sort: self.uses_app_store().then_some(self.sort),
             dialogs: self.dialogs.clone(),
@@ -1160,15 +1320,7 @@ impl Session {
         self.label_sets = h.label_sets;
         self.keyword_sets = h.keyword_sets;
         self.keyword_set = h.keyword_set;
-        {
-            use crate::slideshow_legacy::section;
-            let l = &mut self.legacy_slideshow;
-            l.playback = section(h.slideshow);
-            l.layout = section(h.slide_layout);
-            l.overlays = section(h.slide_overlays);
-            l.titles = section(h.slide_titles);
-        }
-        self.legacy_print = [crate::slideshow_legacy::list(h.print_templates), crate::slideshow_legacy::list(h.print_template_folders)];
+        self.set_legacy_stored(h.legacy);
         self.hold_view = h.hold_view;
         if let Some(sort) = h.grid_sort {
             self.sort = sort;
@@ -1496,7 +1648,7 @@ impl Session {
         }
         let mut seen: Vec<PathBuf> = Vec::new();
         let mut habits = self.habits();
-        let (mut libraries, mut files, mut count, mut skipped) = (0usize, 0usize, 0usize, 0usize);
+        let (mut libraries, mut files, mut count, mut skipped, mut print_left_out) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut problems: Vec<String> = Vec::new();
         let mut gathered: Vec<String> = Vec::new();
         for dir in all {
@@ -1554,7 +1706,9 @@ impl Session {
                 match parse_capped::<LibraryPrefs>(&f, MAX_PREFS_FILE) {
                     Ok(Some(p)) => {
                         files += 1;
-                        count += habits.merge_named_presets(p.habits);
+                        let (added, left_out) = habits.merge_named_presets(p.habits);
+                        count += added;
+                        print_left_out += left_out;
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -1567,6 +1721,9 @@ impl Session {
                 gathered.push(dir.display().to_string());
             }
         }
+        if print_left_out > 0 {
+            problems.push(print_left_out_text(print_left_out));
+        }
         let mut c = self.content();
         c.habits = habits;
         self.set_content(c);
@@ -1578,7 +1735,9 @@ impl Session {
             }
         }
         self.save_app_store()?;
-        Ok(serde_json::json!({"libraries": libraries, "files": files, "count": count, "skipped": skipped, "problems": problems}))
+        Ok(
+            serde_json::json!({"libraries": libraries, "files": files, "count": count, "skipped": skipped, "printEntriesLeftOut": print_left_out, "problems": problems}),
+        )
     }
 
     /// The open library's photos that name a profile id the store changed when it was merged move to
@@ -1725,6 +1884,7 @@ pub(crate) fn content_copies() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slideshow_legacy::LegacyStored;
 
     /// Keys shared.json holds that are not `prefs.json` keys the store freezes (merge record, marks that live in
     /// presets.json too, format version, prep settings kept per app): the one list to extend when shared.json grows a
@@ -1740,12 +1900,14 @@ mod tests {
             grid_sort: Some(lcc_catalog::Sort::default()),
             dialogs: DialogMemory { preset_group: "x".into(), ..DialogMemory::default() },
             // the retired slideshow sections are only written when a store holds them
-            slideshow: Some(serde_json::json!({})),
-            slide_layout: Some(serde_json::json!({})),
-            slide_overlays: Some(serde_json::json!({})),
-            slide_titles: Some(serde_json::json!({})),
-            print_templates: Some(serde_json::json!([])),
-            print_template_folders: Some(serde_json::json!([])),
+            legacy: LegacyStored {
+                playback: Some(serde_json::json!({})),
+                layout: Some(serde_json::json!({})),
+                overlays: Some(serde_json::json!({})),
+                titles: Some(serde_json::json!({})),
+                print_templates: Some(serde_json::json!([])),
+                print_template_folders: Some(serde_json::json!([])),
+            },
             ..Habits::default()
         };
         let f = SharedFile { habits, ..SharedFile::default() };
@@ -1762,6 +1924,230 @@ mod tests {
         for k in NOT_FROZEN {
             assert!(map.contains_key(k), "{k} is named as excluded but shared.json has no such key");
         }
+    }
+
+    fn habits_with(templates: Option<Value>, folders: Option<Value>) -> Habits {
+        Habits {
+            legacy: LegacyStored { print_templates: templates, print_template_folders: folders, ..LegacyStored::default() },
+            ..Habits::default()
+        }
+    }
+
+    /// The retired print dialog's lists merge by name and folder, and empty, missing and damaged sides lose nothing.
+    #[test]
+    fn merging_retired_print_lists_keeps_both_sides_and_loses_nothing_on_empty_or_damaged_ones() {
+        use serde_json::json;
+        let (a, b) = (json!({"name": "A", "p": 1}), json!({"name": "B", "p": 2}));
+        // both sides: by name, the same one once, a clash as "A 2", counted in the presets added
+        let mut mine = habits_with(Some(json!([a])), Some(json!(["X"])));
+        let n = mine.merge(habits_with(Some(json!([a, b, {"name": "A", "p": 3}])), Some(json!(["x", "Y"])))).presets;
+        assert_eq!(mine.legacy.print_templates, Some(json!([a, b, {"name": "A 2", "p": 3}])));
+        assert_eq!(n, 2);
+        assert_eq!(mine.legacy.print_template_folders, Some(json!(["X", "Y"])), "a folder once, whatever its case");
+        // an empty or missing side on either end
+        for (m, t, want) in [
+            (None, Some(json!([a])), Some(json!([a]))),
+            (Some(json!([a])), None, Some(json!([a]))),
+            (Some(json!([a])), Some(json!([])), Some(json!([a]))),
+            (Some(json!([])), Some(json!([a])), Some(json!([a]))),
+            (None, None, None),
+            (Some(json!([a])), Some(json!({"name": "B"})), Some(json!([a]))),
+            (Some(json!([a])), Some(json!([{"p": 9}, {"p": 9}, 5])), Some(json!([a, {"p": 9}, 5]))),
+        ] {
+            let mut mine = habits_with(m.clone(), m.clone());
+            mine.merge(habits_with(t.clone(), t.clone()));
+            assert_eq!(mine.legacy.print_templates, want, "{m:?} + {t:?}");
+        }
+        // gathering from a library's backups merges them too (as `store.gatherPresets` says)
+        let mut mine = habits_with(Some(json!([a])), None);
+        assert_eq!(mine.merge_named_presets(habits_with(Some(json!([b])), Some(json!(["F"])))), (1, 0));
+        assert_eq!(mine.legacy.print_template_folders, Some(json!(["F"])));
+    }
+
+    /// A single retired setting a library has comes over only where the store has none (and a store's own is never
+    /// replaced); an object that is empty is still a value.
+    #[test]
+    fn merging_retired_slideshow_sections_takes_the_librarys_only_where_the_store_has_none() {
+        use serde_json::json;
+        let mut mine = Habits {
+            legacy: LegacyStored { layout: Some(json!({"m": 1})), titles: Some(json!({})), ..LegacyStored::default() },
+            ..Habits::default()
+        };
+        let theirs = Habits {
+            legacy: LegacyStored {
+                playback: Some(json!({"d": 6})),
+                layout: Some(json!({"m": 2})),
+                overlays: Some(json!({"o": 1})),
+                titles: Some(json!({"t": 1})),
+                ..LegacyStored::default()
+            },
+            ..Habits::default()
+        };
+        let r = mine.merge(theirs);
+        assert_eq!(mine.legacy.playback, Some(json!({"d": 6})));
+        assert_eq!(mine.legacy.layout, Some(json!({"m": 1})), "the store's is kept");
+        assert_eq!(mine.legacy.overlays, Some(json!({"o": 1})));
+        assert_eq!(mine.legacy.titles, Some(json!({})), "an empty object is the store's value");
+        assert_eq!(r.slideshow_kept_apart, ["slideLayout", "slideTitles"], "the two the library has differently are named, the one taken is not");
+    }
+
+    /// What the session keeps of the retired settings goes to shared.json and comes back whole; an empty list or a
+    /// value of another shape is not kept, an empty object is.
+    #[test]
+    fn the_stores_retired_settings_round_trip_through_the_session_and_drop_only_what_is_damaged() {
+        use serde_json::json;
+        let mut s = Session::new();
+        let h = Habits {
+            legacy: LegacyStored {
+                playback: Some(json!({"d": 6})),
+                layout: Some(json!({})),
+                overlays: Some(json!(7)),
+                titles: Some(json!({"t": 1})),
+                print_templates: Some(json!([{"name": "A"}])),
+                print_template_folders: Some(json!([])),
+            },
+            ..Habits::default()
+        };
+        s.set_content(Content { habits: h, ..Content::default() });
+        let back = s.habits();
+        assert_eq!(back.legacy.playback, Some(json!({"d": 6})));
+        assert_eq!(back.legacy.layout, Some(json!({})), "an empty object is kept");
+        assert_eq!(back.legacy.overlays, None, "not an object");
+        assert_eq!(back.legacy.titles, Some(json!({"t": 1})));
+        assert_eq!(back.legacy.print_templates, Some(json!([{"name": "A"}])));
+        assert_eq!(back.legacy.print_template_folders, None, "an empty list holds nothing");
+    }
+
+    fn names_of(v: &Option<Value>) -> Vec<String> {
+        v.as_ref().and_then(Value::as_array).unwrap().iter().map(|t| t["name"].as_str().unwrap_or("?").to_string()).collect()
+    }
+
+    fn merged(mine: Vec<Value>, theirs: Vec<Value>) -> (Option<Value>, NamedMerge) {
+        let mut m = Some(Value::Array(mine));
+        let r = merge_legacy_templates(&mut m, Some(Value::Array(theirs)));
+        (m, r)
+    }
+
+    /// What merging by name does, rule by rule (the sentence in docs/whats-new/2026-12-12-old-print-templates-merge-by-name.md).
+    #[test]
+    fn print_templates_merge_by_name_rules_are_pinned() {
+        use serde_json::json;
+        // the same template (equal but for its name's " 2") once; a clash is renamed, whatever the ASCII case
+        let (m, r) = merged(
+            vec![json!({"name": "Proof", "p": 1})],
+            vec![
+                json!({"name": "Proof", "p": 1}),
+                json!({"name": "Proof 2", "p": 1}),
+                json!({"name": "Proof", "p": 2}),
+                json!({"name": "proof", "p": 3}),
+                json!({"name": "PROOF", "p": 4}),
+            ],
+        );
+        assert_eq!(names_of(&m), ["Proof", "Proof 2", "proof 3", "PROOF 4"]);
+        assert_eq!(r, NamedMerge { added: 3, left_out: 0 });
+        // the digit suffix is not looked at when it is the only difference ("Print 4" and "Print 5" with the same
+        // content are one template: a pinned consequence of treating "name 2" as the clash's rename)
+        let (m, r) = merged(vec![json!({"name": "Print 4", "p": 1})], vec![json!({"name": "Print 5", "p": 1})]);
+        assert_eq!((names_of(&m), r.added), (vec!["Print 4".to_string()], 0));
+        // the case of the name matters to "the same template" (a different case is a clash, kept under a new name)...
+        let (m, _) = merged(vec![json!({"name": "A", "p": 1})], vec![json!({"name": "a", "p": 1})]);
+        assert_eq!(names_of(&m), ["A", "a 2"]);
+        // ...and only ASCII case folds for a clash: "É" and "é" are two names
+        let (m, _) = merged(vec![json!({"name": "É", "p": 1})], vec![json!({"name": "é", "p": 2})]);
+        assert_eq!(names_of(&m), ["É", "é"]);
+        // a name that is not a string, or no name, is nameless: kept once as read, never renamed, in the file's order
+        let (m, r) = merged(
+            vec![json!({"name": "A"}), json!(5)],
+            vec![json!({"p": 9}), json!({"name": "B"}), json!(5), json!({"name": 7}), json!({"p": 9}), json!({"name": 7})],
+        );
+        assert_eq!(m, Some(json!([{"name": "A"}, 5, {"p": 9}, {"name": "B"}, {"name": 7}])), "{m:?}");
+        assert_eq!(r.added, 3);
+        // the same object with its keys in another order is the same template
+        let a: Value = serde_json::from_str(r#"{"name":"K","x":1,"y":{"b":2,"a":1}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"y":{"a":1,"b":2},"x":1,"name":"K 2"}"#).unwrap();
+        assert_eq!(merged(vec![a], vec![b]).1.added, 0);
+        // a clash takes the first free "name N" (the ones already held skipped)
+        let (m, _) = merged(
+            vec![json!({"name": "T", "p": 1}), json!({"name": "T 2", "p": 2}), json!({"name": "t 3", "p": 3})],
+            vec![json!({"name": "T", "p": 4})],
+        );
+        assert_eq!(names_of(&m), ["T", "T 2", "t 3", "T 4"]);
+        // an empty result is no list at all, and a value that is not a list adds nothing
+        let mut m = None;
+        assert_eq!(merge_legacy_templates(&mut m, Some(json!({"name": "A"}))), NamedMerge::default());
+        assert_eq!(m, None);
+    }
+
+    fn distinct(from: usize, n: usize) -> Vec<Value> {
+        (from..from + n).map(|i| serde_json::json!({"name": format!("T{i}"), "i": i})).collect()
+    }
+
+    /// The shared list holds at most `MAX_LEGACY_PRINT_ENTRIES`: at, just under and just over the limit, a merge adds
+    /// what fits, counts the rest as left out (a duplicate is not "left out"), and never cuts a list that is longer.
+    #[test]
+    fn print_templates_merge_stops_at_the_limit_and_counts_what_it_left_out() {
+        use serde_json::json;
+        let max = MAX_LEGACY_PRINT_ENTRIES;
+        for (held, room) in [(max - 2, 2), (max - 1, 1), (max, 0), (max + 1, 0)] {
+            let mine = distinct(0, held);
+            let mut theirs = distinct(1_000_000, 3);
+            theirs.push(mine[0].clone()); // a duplicate of one held: neither added nor left out
+            let (m, r) = merged(mine, theirs);
+            let len = m.as_ref().and_then(Value::as_array).map_or(0, Vec::len);
+            assert_eq!((r.added, r.left_out), (room.min(3), 3 - room.min(3)), "held {held}");
+            assert_eq!(len, held + room.min(3), "held {held}: a list is never cut, only not grown past the limit");
+        }
+        // the folders: same limit, same counting, a name once whatever its case
+        let mut m = Some(Value::Array((0..max - 1).map(|i| json!(format!("F{i}"))).collect()));
+        let left = merge_legacy_folders(&mut m, Some(json!(["f0", "NEW1", "NEW2", "new1"])));
+        assert_eq!(left, 1, "NEW1 fits, NEW2 does not, f0 and new1 are held");
+        assert_eq!(m.as_ref().and_then(Value::as_array).map(Vec::len), Some(max));
+        // a merge into the store reports it, once, with the counts (a library keeps its own in its file)
+        let mut mine = Content {
+            habits: Habits {
+                legacy: LegacyStored { print_templates: Some(Value::Array(distinct(0, max))), ..Default::default() },
+                ..Habits::default()
+            },
+            ..Content::default()
+        };
+        let theirs = Content {
+            habits: Habits {
+                legacy: LegacyStored {
+                    print_templates: Some(Value::Array(distinct(max, 5))),
+                    print_template_folders: Some(json!(["F"])),
+                    ..Default::default()
+                },
+                ..Habits::default()
+            },
+            ..Content::default()
+        };
+        let (report, _) = merge_content(&mut mine, theirs, None, None);
+        assert_eq!(report.print_entries_left_out, 5);
+        assert_eq!(report.presets, 0, "nothing was added");
+        assert!(report.problems.iter().any(|p| p.contains("5 template(s)")), "{:?}", report.problems);
+        assert_eq!(names_of(&mine.habits.legacy.print_templates).len(), max);
+    }
+
+    /// A hostile prefs.json (a huge list of templates) costs time in proportion to its size, not its square: 200 000
+    /// nameless entries and 200 000 named ones against a full list finish at once (they were O(n*m) with a clone per pair).
+    #[test]
+    fn a_huge_list_of_print_templates_is_merged_in_linear_time() {
+        use serde_json::json;
+        let started = std::time::Instant::now();
+        let mut mine = Some(Value::Array(distinct(0, MAX_LEGACY_PRINT_ENTRIES)));
+        let mut theirs: Vec<Value> = (0..200_000).map(|i| json!({"i": i})).collect();
+        theirs.extend(distinct(5_000_000, 200_000));
+        let r = merge_legacy_templates(&mut mine, Some(Value::Array(theirs)));
+        // (nameless ones are kept as read until the list is full, then counted)
+        assert_eq!(r.added, 0, "the list was full");
+        assert_eq!(r.left_out, 400_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        // the other presets take the same index: 5 000 against 5 000
+        let mut export: Vec<crate::export::ExportPreset> =
+            (0..5_000).map(|i| serde_json::from_value(json!({"name": format!("E{i}"), "params": {"quality": i}})).unwrap()).collect();
+        let more: Vec<crate::export::ExportPreset> =
+            (2_500..7_500).map(|i| serde_json::from_value(json!({"name": format!("E{i}"), "params": {"quality": i}})).unwrap()).collect();
+        assert_eq!(merge_named(&mut export, more), 2_500);
     }
 
     fn temp(tag: &str) -> lcc_testkit::TempDir {

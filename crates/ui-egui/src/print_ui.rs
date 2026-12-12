@@ -1152,25 +1152,38 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    crate::tasks::spawn_tracked(app, "Printing", "export", cancel, work, |app, ctx, r: Result<Value, String>| {
-        app.print.busy = false;
-        sync_trust(&mut app.print);
-        match r {
-            Ok(v) => {
-                let msg = if let Some(j) = v.get("job") {
-                    crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
-                } else {
-                    crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
-                };
-                app.print.last = Some(v);
-                app.toast(ctx, msg);
+    crate::tasks::spawn_tracked_died(
+        app,
+        "Printing",
+        "export",
+        cancel,
+        work,
+        |app, ctx, r: Result<Value, String>| {
+            app.print.busy = false;
+            sync_trust(&mut app.print);
+            match r {
+                Ok(v) => {
+                    let msg = if let Some(j) = v.get("job") {
+                        crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
+                    } else {
+                        crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
+                    };
+                    app.print.last = Some(v);
+                    app.toast(ctx, msg);
+                }
+                Err(e) => {
+                    app.print.last = Some(json!({"error": e}));
+                    app.toast_error(ctx, e);
+                }
             }
-            Err(e) => {
-                app.print.last = Some(json!({"error": e}));
-                app.toast_error(ctx, e);
-            }
-        }
-    })
+        },
+        // a worker that died never reaches the step above, which is the one that frees the next print
+        |app, ctx, why| {
+            app.print.busy = false;
+            app.print.last = Some(json!({"error": why}));
+            app.toast_error(ctx, why);
+        },
+    )
     .inspect_err(|_| app.print.busy = false)?;
     Ok(json!({"background": true, "pages": pages, "photos": ids.len()}))
 }

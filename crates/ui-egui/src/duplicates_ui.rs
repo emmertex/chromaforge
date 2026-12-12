@@ -202,7 +202,15 @@ fn start_similar(app: &mut LccApp, ctx: &egui::Context) {
             app.toast(ctx, summary_text(&report));
         }
     };
-    if let Err(e) = crate::tasks::spawn_tracked(app, &label, "findDuplicates", cancel, work, done) {
+    // (a worker that died never reaches `done`: the search would say "running" for good)
+    let died = |app: &mut LccApp, ctx: &egui::Context, why: String| {
+        if let Some(f) = app.duplicates.as_mut() {
+            f.progress = None;
+            f.cancel = None;
+        }
+        app.toast_error(ctx, why);
+    };
+    if let Err(e) = crate::tasks::spawn_tracked_died(app, &label, "findDuplicates", cancel, work, done, died) {
         if let Some(f) = app.duplicates.as_mut() {
             f.progress = None;
             f.cancel = None;
