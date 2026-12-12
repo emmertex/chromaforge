@@ -490,8 +490,9 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
                     }
                     Err(e) => {
-                        app.ui.status = e.to_string();
-                        app.toast_error(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = error_text(&e.to_string()), what = what));
+                        let msg = error_text(&e.to_string());
+                        app.ui.status = msg.clone();
+                        app.toast_error(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = msg, what = what));
                     }
                 }
 
