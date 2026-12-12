@@ -62,3 +62,24 @@ fn min_filter_matches_brute_force() {
         }
     }
 }
+
+/// Process V13 keeps negative values through the white balance (#1718): the smallest Dehaze (a mask's soft edge) must
+/// not jump a negative channel to 0, so the result is continuous from no Dehaze, and a non-negative channel still never
+/// goes below 0.
+#[test]
+fn dehaze_is_continuous_for_negative_channels() {
+    let air = 0.8;
+    let c = [0.02, 0.01, -0.004];
+    for d in [0.0, 0.3, 0.9] {
+        let tiny = dehaze_v3_pixel(c, 1e-6, d, air);
+        for (a, b) in tiny.iter().zip(c) {
+            assert!((a - b).abs() < 1e-5, "dz 1e-6, d {d}: {c:?} -> {tiny:?}");
+        }
+        let full = dehaze_v3_pixel(c, 1.0, d, air);
+        assert!(full[2] >= c[2] && full[2] <= 0.0, "a negative channel stays where it was or above, never past 0 the wrong way: {full:?}");
+        assert!(full[0] >= 0.0 && full[1] >= 0.0, "{full:?}");
+    }
+    assert_eq!(crate::finish::dehaze_floor(-0.5, 0.2), 0.0);
+    assert_eq!(crate::finish::dehaze_floor(-0.5, -0.1), -0.1);
+    assert_eq!(crate::finish::dehaze_floor(0.3, -0.1), 0.3);
+}
