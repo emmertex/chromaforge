@@ -740,7 +740,7 @@ fn entries(list: &Value) -> Vec<Entry> {
         Some(Entry { name, version: String::new(), filter: f["kind"] == "filter", mark: Mark::Failed, info: f.clone(), id })
     }));
     // plug-ins first; failures after the ones that loaded, each section by name
-    out.sort_by_key(|e| (e.filter, e.mark == Mark::Failed, e.name.to_lowercase()));
+    out.sort_by_cached_key(|e| (e.filter, e.mark == Mark::Failed, lcc_catalog::names::name_key(&e.name)));
     out
 }
 

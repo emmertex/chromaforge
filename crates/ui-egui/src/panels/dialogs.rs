@@ -1679,7 +1679,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !known_groups.iter().any(|g| g == lcc_engine::app_store::DEFAULT_PRESET_GROUP) {
                         known_groups.push(lcc_engine::app_store::DEFAULT_PRESET_GROUP.to_string());
                     }
-                    known_groups.sort_by_key(|g| g.to_lowercase());
+                    known_groups.sort_by_cached_key(|g| lcc_catalog::names::name_key(g));
                     known_groups.dedup();
                     // (an empty or new name is typed; one of the list's is picked from it)
                     let typing = !known_groups.iter().any(|g| g == group.trim());
