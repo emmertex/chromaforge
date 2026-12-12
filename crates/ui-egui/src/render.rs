@@ -229,9 +229,29 @@ pub struct WindowGeom {
     pub full: (usize, usize),
     pub window: lcc_engine::pipeline::PixelWindow,
     pub look: u64,
+    /// The key of the view's tiles when it was asked for: `look` and what is rendered with it
+    /// (overlay, soft proof, hidden grading). A window stands for tiles of its own key only.
+    pub key: u64,
     /// Rendered at full quality (a high quality drag's update, or the window after a drag), not
     /// a draft: at rest it stands for the tiles it covers.
     pub full_quality: bool,
+    /// The window of a view at rest, which is also kept as tiles (their look and side), so that a pan
+    /// away and back, or an undo, has them. `None`: a slider drag's window.
+    pub tiles: Option<(u64, usize)>,
+}
+
+/// The window requests whose geometry is remembered. A window's result is only shown with its
+/// geometry, and while one renders every step of a drag is another request: with 32 remembered, a
+/// render that took longer than a few dozen steps was thrown away, so the picture stood still
+/// until the slider was let go.
+const WINDOW_REQS_KEPT: usize = 1024;
+
+/// A tile render asked for: the job's key, the window of the frame rendered, and the tiles cut from
+/// it.
+struct TileBatch {
+    job: u64,
+    window: lcc_engine::pipeline::PixelWindow,
+    tiles: Vec<(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)>,
 }
 
 /// Full-quality whole-frame loupe renders ([`Slot::Main`]) kept after the view moved on, newest
@@ -543,6 +563,8 @@ pub struct Renderer {
     /// ([`Self::retry_found_original`]): once per generation, so a file that keeps failing is not
     /// read on every frame.
     found_back: HashMap<PhotoId, u64>,
+    /// The arrival ([`lcc_engine::media::MediaCache::arrival`]) of a synced file each photo's failure was last lifted for.
+    arrived_seen: HashMap<PhotoId, u64>,
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
@@ -577,7 +599,7 @@ pub struct Renderer {
     /// Tiles of zoomed views, by what they show (see [`crate::region`]).
     pub tiles: crate::region::TileCache<Tex>,
     /// Tile slot → (job key, what it shows, window rendered, tile within it) of its request.
-    tile_meta: HashMap<Slot, (u64, crate::region::TileKey, lcc_engine::pipeline::PixelWindow, lcc_engine::pipeline::PixelWindow)>,
+    tile_meta: HashMap<Slot, TileBatch>,
     /// Request id → where a [`Slot::Window`] request's pixels go (a late draft is still shown, so
     /// each request keeps its own; bounded).
     window_req: HashMap<u64, WindowGeom>,
@@ -747,6 +769,7 @@ impl Renderer {
             thumb_failures: HashMap::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
+            arrived_seen: HashMap::new(),
             catalog_rev: 0,
             prefetched: HashMap::new(),
             ready_views: HashMap::new(),
@@ -885,6 +908,32 @@ impl Renderer {
         self.missing_originals.insert(id);
     }
 
+    /// Forget photo `id`'s remembered thumbnail failures, so its cell asks again.
+    fn lift_thumb_failures(&mut self, id: PhotoId) {
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
+        }
+        self.thumb_inputs.remove(&id);
+        self.embedded_thumbs.remove(&id);
+    }
+
+    /// A file of photo `id` (its smart preview or original) arrived from another device (`arrival`: the
+    /// number [`lcc_engine::media::MediaCache::arrival`] gives): a cell that shows a failure from before it asks
+    /// again, once per arrival, so a file that is truly unreadable is not decoded again and again.
+    pub fn retry_arrived(&mut self, id: PhotoId, arrival: u64) {
+        if arrival == 0 || self.arrived_seen.get(&id) == Some(&arrival) {
+            return;
+        }
+        if self.arrived_seen.len() >= THUMB_FAILURES_MAX && !self.arrived_seen.contains_key(&id) {
+            self.arrived_seen.clear();
+        }
+        self.arrived_seen.insert(id, arrival);
+        self.missing_originals.remove(&id);
+        self.lift_thumb_failures(id);
+    }
+
     /// The original of photo `id` is there (`generation`: the availability's gone generation): if its grid cell
     /// shows the photo's kept thumbnail (`kept`), or a failure from while the original was missing, it asks again,
     /// once per generation. Both stand for the thumbnail's key, so nothing else would until a restart, a relink or
@@ -898,13 +947,7 @@ impl Renderer {
             self.found_back.clear();
         }
         self.found_back.insert(id, generation);
-        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
-            self.failed.remove(&slot);
-            self.quick_tried.remove(&slot);
-            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
-        }
-        self.thumb_inputs.remove(&id);
-        self.embedded_thumbs.remove(&id);
+        self.lift_thumb_failures(id);
         // (a kept picture shown as the thumbnail itself becomes its stand-in: the grid then asks for the real one)
         if self.textures.get(&Slot::Thumb(id)).is_some_and(|t| t.quick == Some(QuickSource::Kept)) {
             self.release(Slot::ThumbQuick(id));
@@ -1648,11 +1691,11 @@ impl Renderer {
         let slot = Slot::Window(pane);
         self.request(slot, job, priority);
         if let Some(id) = self.requests.get(&slot).map(|r| r.id) {
-            if self.window_req.len() >= 32 {
-                // the oldest requests go: their results are superseded by now
+            if self.window_req.len() >= WINDOW_REQS_KEPT {
+                // the oldest requests go: their renders have long ended
                 let mut ids: Vec<u64> = self.window_req.keys().copied().collect();
                 ids.sort_unstable();
-                for old in ids.into_iter().take(16) {
+                for old in ids.into_iter().take(WINDOW_REQS_KEPT / 2) {
                     self.window_req.remove(&old);
                 }
             }
@@ -1666,22 +1709,54 @@ impl Renderer {
         Some((self.textures.get(&slot)?, *self.window_shown.get(&slot)?))
     }
 
-    /// Ask for tile `key`: `job` renders `window` of the frame, of which `tile` is kept. Nothing
-    /// happens when the tile is held or already asked for.
-    pub fn request_tile(
+    /// Where the window render `pane` is waiting for will sit (`None`: it waits for none).
+    pub fn pending_window(&self, pane: u8) -> Option<WindowGeom> {
+        let slot = Slot::Window(pane);
+        if !self.pending.contains_key(&slot) {
+            return None;
+        }
+        self.window_req.get(&self.requests.get(&slot)?.id).copied()
+    }
+
+    /// Ask for `tiles` (a rectangle of them, each with its pixels): `job` renders `window` of the
+    /// frame, which they are cut from. The render is asked for in the first tile's slot, which is
+    /// returned (`None`: no tiles).
+    pub fn request_tiles(
         &mut self,
-        key: crate::region::TileKey,
         job: RenderJob,
         window: lcc_engine::pipeline::PixelWindow,
-        tile: lcc_engine::pipeline::PixelWindow,
+        tiles: Vec<(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)>,
         priority: u32,
-    ) {
-        if self.tiles.has_render(&key) {
-            return;
-        }
+    ) -> Option<Slot> {
+        let (key, _) = tiles.first()?;
         let slot = Slot::Tile { pane: key.pane, col: key.tile.col, row: key.tile.row };
-        self.tile_meta.insert(slot, (job.key, key, window, tile));
+        self.tile_meta.insert(slot, TileBatch { job: job.key, window, tiles });
         self.request(slot, job, priority);
+        Some(slot)
+    }
+
+    /// The slot of the tile render under way that holds tile `key`.
+    pub fn tile_slot(&self, key: &crate::region::TileKey) -> Option<Slot> {
+        self.tile_meta.iter().find(|(s, b)| self.pending.contains_key(s) && b.tiles.iter().any(|(k, _)| k == key)).map(|(s, _)| *s)
+    }
+
+    /// Cut `tiles` out of `img`, a render of `window`, and keep them.
+    fn keep_tiles(
+        &mut self,
+        ctx: &egui::Context,
+        img: &lcc_raster::Rgba8,
+        window: lcc_engine::pipeline::PixelWindow,
+        tiles: &[(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)],
+        ms: f64,
+    ) {
+        for (key, rect) in tiles {
+            if self.tiles.has_render(key) {
+                continue;
+            }
+            let Some(part) = crate::region::crop_tile(img, window, *rect) else { continue };
+            let tex = self.tile_tex(ctx, *key, &part, ms);
+            self.tiles.insert(*key, tex, part.width.saturating_mul(part.height).saturating_mul(4), false);
+        }
     }
 
     /// Show `img` for tile `key` until its render arrives (a part of a 1:1 preview).
@@ -2163,21 +2238,27 @@ impl Renderer {
                 }
                 continue;
             }
-            if let Slot::Window(_) = slot {
-                match self.window_req.get(&r.request_id) {
+            if let Slot::Window(pane) = slot {
+                match self.window_req.get(&r.request_id).copied() {
                     Some(g) => {
-                        self.window_shown.insert(slot, *g);
+                        self.window_shown.insert(slot, g);
+                        if let Some((look, side)) = g.tiles.filter(|_| g.full_quality) {
+                            let tiles: Vec<_> = crate::region::accurate_part(g.full, g.window)
+                                .map(|a| crate::region::tiles_within(g.full, side, a))
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(tile, rect)| (crate::region::TileKey { photo: g.photo, pane, full: g.full, tile, look }, rect))
+                                .collect();
+                            self.keep_tiles(ctx, &rendered.image, g.window, &tiles, ms);
+                        }
                     }
                     None => continue,
                 }
             }
             if let Slot::Tile { .. } = slot {
-                if let Some(&(key, tile_key, window, tile)) = self.tile_meta.get(&slot)
-                    && key == r.key
-                    && let Some(img) = crate::region::crop_tile(&rendered.image, window, tile)
-                {
-                    let tex = self.tile_tex(ctx, tile_key, &img, ms);
-                    self.tiles.insert(tile_key, tex, img.width.saturating_mul(img.height).saturating_mul(4), false);
+                if let Some(b) = self.tile_meta.get(&slot).filter(|b| b.job == r.key) {
+                    let (window, tiles) = (b.window, b.tiles.clone());
+                    self.keep_tiles(ctx, &rendered.image, window, &tiles, ms);
                     changed = true;
                 }
                 continue;
@@ -3620,12 +3701,14 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),
             aspect: 1.0,
             texture_side: 4096,
             crop_tool: false,
             interacting: false,
+            still: false,
             look: 0,
             holding: false,
             overlay: lcc_pipeline::Overlay::None,
@@ -4020,6 +4103,29 @@ mod thumbnail_tests {
         assert_eq!(r.thumb_failure(id), None, "a pending thumbnail may still arrive");
         r.failed.insert(Slot::Thumb(id), (2, "decode failed".into(), 0, id));
         assert_eq!(r.thumb_failure(id), Some("decode failed"));
+    }
+
+    /// A smart preview (or original) that arrives through peer sync lifts the failure its photo's cell remembered, once
+    /// per arrival: a file that stays unreadable is not decoded again and again.
+    #[test]
+    fn a_thumbnail_failure_is_lifted_once_per_arrival_of_a_synced_file() {
+        let id = PhotoId(9);
+        let mut r = Renderer::default();
+        let fail = |r: &mut Renderer| {
+            r.failed.insert(Slot::Thumb(id), (4, "no such file".into(), 0, id));
+            r.thumb_failures.insert((id, false), (4, "no such file".into()));
+        };
+        fail(&mut r);
+        r.retry_arrived(id, 0);
+        assert!(r.thumb_failure(id).is_some(), "nothing arrived: the failure stands");
+        r.retry_arrived(id, 1);
+        assert_eq!(r.thumb_failure(id), None, "the file arrived: the cell asks again");
+        assert!(!r.thumb_failures.contains_key(&(id, false)));
+        fail(&mut r);
+        r.retry_arrived(id, 1);
+        assert!(r.thumb_failure(id).is_some(), "the same arrival: a file that fails again is not retried again");
+        r.retry_arrived(id, 2);
+        assert_eq!(r.thumb_failure(id), None, "another arrival: once more");
     }
 
     #[test]

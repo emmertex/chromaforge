@@ -20,7 +20,7 @@ pub mod vignetting_calibration;
 pub use controls::{CONTROLS, ControlSpec, Section, Shade, Track};
 pub use path_mask::PathNode;
 pub use presets::{Preset, SettingItem, SettingsGroup, SettingsPick, apply_partial, extract_groups, try_apply_partial};
-pub use remove_selection::{RemoveSelection, SelOp, SelPart};
+pub use remove_selection::{RemoveSelection, SelOp, SelPart, SelStroke};
 pub use retouch::{MAX_RETOUCH_MASKS, PartRequest, Retouch, RetouchAnalysis, RetouchMask, RetouchPart, RetouchTeeth};
 pub use segmask::SegMask;
 pub use settings::*;
