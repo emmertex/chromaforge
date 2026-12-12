@@ -10,8 +10,10 @@
 //!
 //! The marker is the absence of a content hash, so the work resumes by itself: a photo whose file
 //! was read has a hash and is not listed again; a cancelled, interrupted or crashed run leaves the
-//! rest listed for the next one. A file that can't be read (an offline drive) changes nothing and
-//! is tried again when the library next opens.
+//! rest listed for the next one. A file that can't be read changes nothing. One that is there is
+//! tried again when the library next opens; one that isn't (an offline drive) is left out of the
+//! automatic reading from then on ([`crate::skip_record`], issue #2236), until it is back (looked
+//! at when the library opens) or the photo changes.
 //!
 //! The work is split like [`crate::cmd::recheck`]: [`unread`] lists photos (no file-system calls),
 //! [`probe_cancellable_with_progress`] reads files without the session, and [`apply`] applies the
@@ -369,6 +371,56 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
     Ok(out)
 }
 
+/// The photos of `results` that could not be read because their file isn't there (an offline drive, a file moved
+/// away). Asks the file system: call it where the files were read, off the UI thread.
+pub fn away(results: &[(Unread, std::result::Result<ProbeInfo, String>)]) -> Vec<Unread> {
+    if cfg!(target_arch = "wasm32") {
+        return Vec::new();
+    }
+    let mut folders: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    results
+        .iter()
+        .filter(|(_, r)| r.is_err())
+        .filter(|(u, _)| {
+            let path = std::path::Path::new(&u.path);
+            // (one look at a folder that isn't there answers for all its files: an unmounted drive)
+            let folder_there = match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => *folders.entry(dir.to_path_buf()).or_insert_with(|| dir.is_dir()),
+                _ => true,
+            };
+            !folder_there || !path.exists()
+        })
+        .map(|(u, _)| u.clone())
+        .collect()
+}
+
+/// Remember the photos whose originals were [`away`]: the automatic reading leaves them out at the next launches,
+/// until they are back or the photo changes (issue #2236). A photo relinked meanwhile is left alone.
+pub fn remember_away(s: &mut Session, away: &[Unread]) {
+    if away.is_empty() {
+        return;
+    }
+    s.skip_record();
+    for u in away {
+        if let Some(p) = s.catalog.photo(u.id)
+            && u.current(p)
+        {
+            s.skips.remember(crate::skip_record::Work::Originals, p, true);
+        }
+    }
+    s.skips.save_if_due();
+}
+
+/// The photos the automatic reading leaves out because their originals were away when last tried (to add to its
+/// `skip` list); `None` while the look at whether they are back is still running (wait for it: those that are back
+/// are read).
+pub fn left_out(s: &mut Session) -> Option<HashSet<PhotoId>> {
+    if !s.skip_record().ready() {
+        return None;
+    }
+    Some(s.skips.skipped(crate::skip_record::Work::Originals, s.catalog.photos().map(|p| &**p).filter(|p| is_unread(p))))
+}
+
 /// Batch size of `library.readOriginals`: one journaled batch per this many files, so an interrupted
 /// run keeps what it read.
 const BATCH: usize = 256;
@@ -398,7 +450,10 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
         }
         checked = checked.saturating_add(batch.len());
         tried.extend(batch.iter().map(|u| u.id));
-        let r = apply(s, reader.read(batch, &next, &cancel, &|_| {}))?;
+        let results = reader.read(batch, &next, &cancel, &|_| {});
+        let gone = away(&results);
+        remember_away(s, &gone);
+        let r = apply(s, results)?;
         updated.extend(r.updated);
         unreadable = unreadable.saturating_add(r.unreadable);
         duplicates.extend(r.duplicates);
@@ -817,5 +872,43 @@ mod tests {
             .unwrap();
         assert!(apply(&mut s, results).unwrap().updated.is_empty(), "the relinked photo is not given another file's facts");
         assert!(s.catalog.photo(PhotoId(1)).unwrap().content_hash.is_none());
+    }
+
+    /// Issue #2236: an original that isn't there (an unplugged drive) is left out of the automatic reading from then on;
+    /// one that is there but couldn't be read, or one relinked meanwhile, is not; hostile paths never panic.
+    #[test]
+    fn originals_that_are_away_are_left_out_of_the_automatic_reading() {
+        let dir = lcc_testkit::TempDir::new("lc-originals-away");
+        let here = dir.join("here.NEF");
+        std::fs::write(&here, b"not a raw").unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let gone = dir.join("unplugged").join("gone.NEF").to_string_lossy().into_owned();
+        let relinked = dir.join("unplugged").join("relinked.NEF").to_string_lossy().into_owned();
+        let photos = vec![unread_photo(1, &here), unread_photo(2, &gone), unread_photo(3, &relinked), unread_photo(4, "")];
+        let mut s = session_with(photos, probe_hashing(Arc::new(AtomicUsize::new(0))));
+        let unread_of = |id: u64, path: &str| Unread { id: PhotoId(id), path: path.to_string() };
+        let results = vec![
+            (unread_of(1, &here), Err("cannot decode".to_string())),
+            (unread_of(2, &gone), Err("not found".to_string())),
+            (unread_of(3, &relinked), Err("not found".to_string())),
+            (unread_of(4, ""), Err("no path".to_string())),
+            (unread_of(5, "\0/\u{202e}weird"), Err("not found".to_string())),
+        ];
+        let away = away(&results);
+        let ids: Vec<u64> = away.iter().map(|u| u.id.0).collect();
+        assert!(ids.contains(&2) && ids.contains(&3) && !ids.contains(&1), "{ids:?}");
+        s.catalog
+            .apply(Op::Relink { id: PhotoId(3), file_name: "r.NEF".into(), source: Source::File { path: "/elsewhere/r.NEF".into() }, format: None })
+            .unwrap();
+        remember_away(&mut s, &away);
+        let left_out = left_out(&mut s).expect("nothing to look at in a library in memory");
+        assert!(left_out.contains(&PhotoId(2)), "{left_out:?}");
+        assert!(!left_out.contains(&PhotoId(1)), "a file that is there is tried again at the next opening");
+        assert!(!left_out.contains(&PhotoId(3)), "a photo relinked meanwhile is read at its new place");
+        // the automatic reading lists the rest; the command still reads them all
+        let listed: Vec<u64> = unread(&s.catalog, &left_out, usize::MAX).iter().map(|u| u.id.0).collect();
+        assert!(!listed.contains(&2) && listed.contains(&1), "{listed:?}");
+        let r = s.execute("library.readOriginals", &json!({})).unwrap();
+        assert_eq!(r["checked"].as_u64(), Some(4), "{r}");
     }
 }

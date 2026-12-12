@@ -464,6 +464,22 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
     });
 }
 
+/// `publish.now`: publish the published collection on screen (the left panel's Publish button and the grid's, where
+/// Lightroom Classic has them; the Publish Services panel's own buttons publish the collection they belong to).
+pub(crate) fn now(app: &mut LccApp) -> Result<Value, String> {
+    let on = lcc_engine::cmd::publish::on_screen(&app.session).ok_or_else(|| "not in a published collection".to_string())?;
+    // the app's own context: a fresh one's repaints reach no window
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    publish(app, &ctx, on.album.0);
+    Ok(json!({"collection": on.album.0}))
+}
+
+/// Whether `publish.now` can run: a published collection on screen with photos waiting, and no publish running
+/// (asked every frame: [`lcc_engine::cmd::publish::on_screen`] neither reads the disk nor counts again).
+pub(crate) fn now_enabled(app: &LccApp) -> bool {
+    !app.tasks.is_running(TASK) && lcc_engine::cmd::publish::on_screen(&app.session).is_some_and(|o| o.pending > 0)
+}
+
 pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if app.tasks.is_running(TASK) {
         app.toast(ctx, crate::i18n::tr("A publish is already running"));
@@ -476,10 +492,14 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }
+    // the photos sent are recorded while the run goes on (`pump`), so the grid's sections follow photo by photo
+    let live = plan.live.clone();
     // two tasks: the photos are sent and then recorded here, and only then is the service told the run is over, so
     // a `finish` that Quit Anyway cuts off loses no link
     let work = move |task: lcc_engine::activity::TaskHandle| plan.send_tracked(&task);
     let sent = |app: &mut LccApp, ctx: &egui::Context, sent: lcc_engine::cmd::publish::Sent| {
+        // what the pump hasn't recorded yet is recorded below, with the sidecars and Immich links
+        app.publish_live = None;
         // links that can't be saved are told in the report; the service still hears the run is over
         let warnings = match lcc_engine::cmd::publish::record(&mut app.session, &sent.out) {
             Ok(w) => w,
@@ -501,9 +521,37 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
             app.toast_error(ctx, e);
         }
     };
-    if let Err(e) = crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
-        app.toast_error(ctx, e);
+    match crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
+        Ok(_) => app.publish_live = Some((live, ctx.input(|i| i.time))),
+        Err(e) => app.toast_error(ctx, e),
     }
+}
+
+/// How often a running publish's sent photos are recorded: each record changes the catalog, and the counts of the
+/// collections on screen follow it, so not every frame.
+const LIVE_EVERY_S: f64 = 1.0;
+
+/// While a publish runs: record the photos it has sent, at most once a second, so the published collection's sections
+/// (New, Modified, Published, Deleted to Remove) and the Publish Services counts follow the run photo by photo, as in
+/// Lightroom Classic. The rest is recorded when the run's photos are all sent.
+pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
+    let Some((live, at)) = app.publish_live.clone() else { return };
+    let now = ctx.input(|i| i.time);
+    if now - at < LIVE_EVERY_S {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_EVERY_S - (now - at)));
+        return;
+    }
+    if live.waiting() == 0 {
+        app.publish_live = Some((live, now));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_EVERY_S));
+        return;
+    }
+    match lcc_engine::cmd::publish::record_live(&mut app.session, &live) {
+        Ok(_) => ctx.request_repaint(),
+        // left waiting: the run's end records them
+        Err(e) => log::warn!("publish: recording the photos sent so far: {e}"),
+    }
+    app.publish_live = Some((live, now));
 }
 
 /// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.
@@ -537,6 +585,62 @@ fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a published collection, Export… at the bottom of the left panel gives way to Publish, and the grid's title row
+    /// names the service and has a Publish button, as Lightroom Classic has them; both publish the collection on screen
+    /// and are greyed out when nothing waits. Elsewhere the bar is Import… and Export….
+    #[test]
+    fn a_published_collection_on_screen_has_publish_buttons() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-publish-button");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..2u8 {
+            let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120 + i * 40, 150, 255]; 64] };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let p = src.join(format!("p{i}.png"));
+            std::fs::write(&p, png).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let app = LccApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let ids = h.app.run("library.import", json!({"paths": paths})).unwrap()["imported"].clone();
+        let out = dir.join("out");
+        h.app.run("publish.createService", json!({"name": "Web Disk", "dir": out.to_string_lossy()})).unwrap();
+        h.app.run("library.select", json!({"ids": ids})).unwrap();
+        let coll =
+            h.app.run("publish.createCollection", json!({"service": "Web Disk", "name": "Portfolio", "addSelected": true})).unwrap()["collection"]
+                .as_u64()
+                .unwrap();
+        let plain = h.app.run("album.create", json!({"name": "Plain"})).unwrap()["id"].as_u64().unwrap();
+
+        let t = std::time::Duration::from_secs(20);
+        h.settle(std::time::Duration::from_secs(120));
+        h.request("engine.execute", json!({"command": "module.library", "params": {}}), t);
+        h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none"}), t);
+        let shown = |h: &mut crate::headless::Headless, source: u64| {
+            h.app.run("library.source", json!({"kind": "album", "id": source})).unwrap();
+            for _ in 0..4 {
+                h.step();
+            }
+            let has = |id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+            (has("button:leftBar-publish"), has("button:leftBar-export"), has("button:gridPublish"), has("grid:service"))
+        };
+        assert_eq!(shown(&mut h, plain), (false, true, false, false), "a plain collection: Import… and Export…, no Publish");
+        assert_eq!(shown(&mut h, coll), (true, false, true, true), "a published collection: Publish in both places, and the service");
+        assert!(crate::menus::ui_enabled(&h.app, "publish.now"), "two new photos wait");
+        assert_eq!(lcc_engine::cmd::publish::on_screen(&h.app.session).map(|o| o.service_name), Some("Web Disk".into()));
+
+        h.app.run("publish.now", json!({})).unwrap();
+        let ctx = h.view.ctx.clone();
+        assert!(crate::tasks::wait(&mut h.app, &ctx, std::time::Duration::from_secs(120)), "the publish finishes");
+        let st = h.app.run("publish.status", json!({"collection": coll})).unwrap();
+        assert_eq!(st["published"].as_array().map(Vec::len), Some(2), "{st}");
+        assert!(!crate::menus::ui_enabled(&h.app, "publish.now"), "nothing waits: greyed out");
+        assert_eq!(shown(&mut h, coll), (true, false, true, true), "still shown, greyed out");
+    }
 
     #[test]
     fn form_settings_per_kind() {

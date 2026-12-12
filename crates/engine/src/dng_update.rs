@@ -49,7 +49,40 @@ struct Item {
     jpeg: ExportOptions,
     /// The photo's XMP as the app writes it (merged with the packet in the file when it runs); `None` when skipped.
     xmp: Option<crate::sidecar::SavePacket>,
+    /// The capture time and position the photo has in the catalog, for the camera's Exif ([`exif_edits`]).
+    wants: Wants,
     skipped: Option<String>,
+}
+
+/// What the camera's Exif should say after an update: the photo's stated capture time and its position.
+#[derive(Clone, Debug, Default)]
+struct Wants {
+    captured: Option<String>,
+    gps: Option<(f64, f64)>,
+}
+
+/// The changes the camera's Exif in `file` needs to agree with `wants` (issue #1638 entry 9): a reader that takes Exif
+/// before XMP (this app's, and most others) would otherwise bring back a cleared location or an old date. Only a full
+/// date can be written there (Exif can't say a year alone); a position that differs by less than about a centimetre
+/// is the same one.
+fn exif_edits(file: &[u8], wants: &Wants) -> lcc_raw::dngupdate::ExifEdits {
+    use lcc_raw::dngupdate::{ExifEdits, GpsEdit};
+    let meta = lcc_meta::extract(file);
+    let date_time_original = wants
+        .captured
+        .as_deref()
+        .and_then(lcc_meta::DateTime::parse_iso)
+        .filter(|d| d.is_full())
+        .map(|d| d.to_exif())
+        .filter(|want| meta.capture_time.as_ref().map(|c| c.to_exif()).as_ref() != Some(want));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-7;
+    let gps = match (wants.gps, meta.gps.as_ref()) {
+        (None, Some(_)) => GpsEdit::Remove,
+        (Some((lat, lon)), Some(g)) if near(lat, g.latitude) && near(lon, g.longitude) => GpsEdit::Keep,
+        (Some((latitude, longitude)), _) => GpsEdit::Set { latitude, longitude },
+        (None, None) => GpsEdit::Keep,
+    };
+    ExifEdits { date_time_original, gps }
 }
 
 /// The updates of one command, set up from the session ([`prepare`]).
@@ -75,6 +108,8 @@ pub struct Done {
     pub replaced: usize,
     /// The content hash of the file now on disk ([`lcc_preview::hash_bytes`], as import computes it).
     pub content_hash: String,
+    /// What was changed in the camera's Exif: its capture date, its GPS directory.
+    pub exif: lcc_raw::dngupdate::ExifWritten,
 }
 
 /// Why a file was left as it was: not a DNG (`skipped`), or refused / failed (`error`).
@@ -132,8 +167,16 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(format!("no photo {}", id.0)))?;
         let name = ph.file_name.clone();
-        let skip =
-            |why: String| Item { id, name: name.clone(), path: String::new(), export: None, jpeg: jpeg.clone(), xmp: None, skipped: Some(why) };
+        let skip = |why: String| Item {
+            id,
+            name: name.clone(),
+            path: String::new(),
+            export: None,
+            jpeg: jpeg.clone(),
+            xmp: None,
+            wants: Wants::default(),
+            skipped: Some(why),
+        };
         // a virtual copy's edits live only in the catalog: its file is the master's, which must not get the copy's
         // metadata and render (every other writer of files refuses copies too)
         if ph.copy_of.is_some() {
@@ -153,8 +196,9 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<UpdateJob> {
         }
         seen.insert(path.clone(), id);
         let xmp = Some(crate::sidecar::SavePacket::of(ph, &s.catalog));
+        let wants = Wants { captured: ph.captured_stated().map(str::to_string), gps: ph.meta.gps };
         let export = crate::export::prepare_export(s, id, &opts, 1).map_err(bad)?;
-        items.push(Item { id, name, path, export: Some(export), jpeg: jpeg.clone(), xmp, skipped: None });
+        items.push(Item { id, name, path, export: Some(export), jpeg: jpeg.clone(), xmp, wants, skipped: None });
     }
     if items.iter().all(|i| i.skipped.is_some()) {
         if items.iter().all(|i| s.catalog.photo(i.id).is_some_and(|p| p.copy_of.is_some())) {
@@ -226,14 +270,17 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     let upright = lcc_codecs::decode(&upright.bytes, lcc_codecs::DecodeOptions::default())
         .map_err(|e| format!("the preview could not be read back: {e}"))?
         .to_srgb8();
-    let mut made =
-        lcc_raw::dngupdate::update(&file, &preview_jpeg(&upright, Orientation::Normal, &item.jpeg)?, xmp.as_bytes()).map_err(|e| e.to_string())?;
+    let exif = exif_edits(&file, &item.wants);
+    let (mut made, mut exif_written) =
+        lcc_raw::dngupdate::update_with_exif(&file, &preview_jpeg(&upright, Orientation::Normal, &item.jpeg)?, xmp.as_bytes(), &exif)
+            .map_err(|e| e.to_string())?;
     // A reader turns a DNG's preview by the file's orientation (IFD0's, or the XMP's `tiff:Orientation`), as it does
     // the raw: the preview is stored turned back by it, so it shows upright. The orientation is read from the
     // rewritten file, so the new XMP counts, exactly as the app's own preview reader reads it.
     let turn = file_orientation(&made.bytes);
     if turn != Orientation::Normal {
-        made = lcc_raw::dngupdate::update(&file, &preview_jpeg(&upright, turn, &item.jpeg)?, xmp.as_bytes()).map_err(|e| e.to_string())?;
+        (made, exif_written) = lcc_raw::dngupdate::update_with_exif(&file, &preview_jpeg(&upright, turn, &item.jpeg)?, xmp.as_bytes(), &exif)
+            .map_err(|e| e.to_string())?;
     }
     // The original is replaced only by a file that reads back as written (a raw may have no other copy), and only
     // while it is still the file that was read, checked right before the rename: its length and time first, then
@@ -255,6 +302,7 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
         preview: made.preview_size,
         replaced: made.replaced_previews,
         content_hash: lcc_preview::hash_bytes(&made.bytes).to_string(),
+        exif: exif_written,
     })
 }
 
@@ -287,7 +335,8 @@ pub fn finish(s: &mut Session, done: Vec<Updated>, cancelled: bool) -> Result<Va
                     s.media.forget(id);
                 }
                 updated.push(
-                    json!({"id": u.id.0, "path": u.path, "bytes": d.bytes, "preview": [d.preview.0, d.preview.1], "replacedPreviews": d.replaced}),
+                    json!({"id": u.id.0, "path": u.path, "bytes": d.bytes, "preview": [d.preview.0, d.preview.1], "replacedPreviews": d.replaced,
+                        "exifDate": d.exif.date, "exifGps": d.exif.gps}),
                 );
             }
             Err(r @ Refusal::Error(_)) if single => return Err(bad(format!("{}: {}", u.name, r.message()))),

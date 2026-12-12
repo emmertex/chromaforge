@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,9 +17,40 @@ const WAIT: Duration = Duration::from_secs(120);
 
 enum Msg {
     Append(Vec<u8>),
-    Truncate(u64, Sender<io::Result<()>>),
-    Replace(Vec<u8>, Sender<io::Result<()>>),
+    Truncate(u64, Claim, Sender<io::Result<()>>),
+    Replace(Vec<u8>, Claim, Sender<io::Result<()>>),
     Flush(Sender<()>),
+}
+
+/// Who a cut or a rewrite belongs to once its caller stopped waiting (issue #1638 entry 4a): the thread claims it
+/// before it starts, and a caller whose wait ran out abandons it if the thread hasn't. An abandoned one never runs (the
+/// journal kept its own count of the log, which a late cut would contradict); one already running is waited for.
+#[derive(Clone, Default)]
+struct Claim(Arc<AtomicU8>);
+
+const WAITING: u8 = 0;
+const RUNNING: u8 = 1;
+const ABANDONED: u8 = 2;
+
+impl Claim {
+    fn start(&self) -> bool {
+        self.0.compare_exchange(WAITING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn abandon(&self) -> bool {
+        self.0.compare_exchange(WAITING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+/// Wait for the reply to a cut or rewrite: up to [`WAIT`], then abandoned if the thread hasn't started it, else waited
+/// for to the end (it is writing: what it does must be known).
+fn await_reply(rx: &Receiver<io::Result<()>>, claim: &Claim, wait: Duration) -> io::Result<()> {
+    match rx.recv_timeout(wait) {
+        Ok(r) => r,
+        Err(_) if claim.abandon() => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "the catalog log writer did not get to it in time; nothing was changed"))
+        }
+        Err(_) => rx.recv().map_err(|_| stopped())?,
+    }
 }
 
 pub(crate) struct LogWriter {
@@ -27,6 +58,20 @@ pub(crate) struct LogWriter {
     tx: Option<Sender<Msg>>,
     progress: Arc<Mutex<Progress>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// [`WAIT`], shortened by a test ([`WAIT_FOR_TEST`]).
+fn wait() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = WAIT_FOR_TEST.with(std::cell::Cell::get) {
+        return Duration::from_millis(ms);
+    }
+    WAIT
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAIT_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 fn stopped() -> io::Error {
@@ -56,14 +101,16 @@ impl LogWriter {
 
     pub(crate) fn truncate(&self, len: u64) -> io::Result<()> {
         let (tx, rx) = channel();
-        self.send(Msg::Truncate(len, tx))?;
-        rx.recv_timeout(WAIT).map_err(|_| stopped())?
+        let claim = Claim::default();
+        self.send(Msg::Truncate(len, claim.clone(), tx))?;
+        await_reply(&rx, &claim, wait())
     }
 
     pub(crate) fn replace(&self, data: &[u8]) -> io::Result<()> {
         let (tx, rx) = channel();
-        self.send(Msg::Replace(data.to_vec(), tx))?;
-        rx.recv_timeout(WAIT).map_err(|_| stopped())?
+        let claim = Claim::default();
+        self.send(Msg::Replace(data.to_vec(), claim.clone(), tx))?;
+        await_reply(&rx, &claim, wait())
     }
 
     pub(crate) fn flush(&self) -> io::Result<()> {
@@ -74,6 +121,15 @@ impl LogWriter {
 
     pub(crate) fn progress(&self) -> Progress {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// (tests) The thread goes away, as when it panicked: it finishes what it was handed and ends.
+    #[cfg(test)]
+    pub(crate) fn close_for_test(&mut self) {
+        drop(self.tx.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -236,17 +292,22 @@ impl Log {
     fn truncate(&mut self, p: &Paths, len: u64) -> io::Result<()> {
         self.file = None;
         let cut = (|| {
-            let Some(f) = crate::safe_file::open_regular(&p.path, std::fs::OpenOptions::new().write(true))? else { return Ok(0) };
+            let Some(f) = crate::safe_file::open_regular(&p.path, std::fs::OpenOptions::new().write(true))? else { return Ok((0, 0)) };
             let now = f.metadata()?.len();
             let keep = len.min(now);
             f.set_len(keep)?;
             sync_file(&f, false)?;
-            Ok(keep)
+            Ok((keep, now))
         })();
-        cut.map(|keep| {
+        cut.map(|(keep, now)| {
             self.written = keep;
             self.synced = keep;
             self.failed = None;
+            // never padded, and never quietly short (issue #1638 entry 4c)
+            if len > now {
+                let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                log::warn!("catalog: {}", crate::store::short_log(&name, len, now));
+            }
         })
     }
 
@@ -295,13 +356,21 @@ fn run(rx: &Receiver<Msg>, progress: &Mutex<Progress>, p: Paths, len: u64) {
         for m in batch {
             match m {
                 Msg::Append(data) => log.append(&p, &data),
-                Msg::Truncate(len, reply) => {
+                Msg::Truncate(len, claim, reply) => {
                     log.sync(&p);
+                    if !claim.start() {
+                        let _ = reply.send(Err(stopped()));
+                        continue;
+                    }
                     let r = log.truncate(&p, len);
                     publish(&log);
                     let _ = reply.send(r);
                 }
-                Msg::Replace(data, reply) => {
+                Msg::Replace(data, claim, reply) => {
+                    if !claim.start() {
+                        let _ = reply.send(Err(stopped()));
+                        continue;
+                    }
                     let r = log.replace(&p, &data);
                     publish(&log);
                     let _ = reply.send(r);
@@ -315,5 +384,47 @@ fn run(rx: &Receiver<Msg>, progress: &Mutex<Progress>, p: Paths, len: u64) {
         }
         log.sync(&p);
         publish(&log);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #1638 entry 4a: a cut its caller stopped waiting for, before the thread got to it, never runs: the
+    /// journal kept its own count of the log, which a late cut would contradict.
+    #[test]
+    fn a_cut_abandoned_after_the_wait_never_runs() {
+        let dir = std::env::temp_dir().join(format!("lcc-log-abandon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = LogWriter::start(&dir, "a.log", 0).unwrap();
+        w.append(b"one\n").unwrap();
+        w.flush().unwrap();
+        let hold = hold_log_writes_under(&dir);
+        w.append(b"two\n").unwrap(); // the thread waits on this one
+        WAIT_FOR_TEST.with(|c| c.set(Some(50)));
+        let e = w.truncate(0).unwrap_err();
+        WAIT_FOR_TEST.with(|c| c.set(None));
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        drop(hold);
+        w.flush().unwrap();
+        assert_eq!(std::fs::read(dir.join("a.log")).unwrap(), b"one\ntwo\n", "the abandoned cut did not run");
+        // one the thread gets to in time runs as before
+        w.truncate(4).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.log")).unwrap(), b"one\n");
+        drop(w);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A claim is taken once: by the thread starting it, or by the caller abandoning it, never both.
+    #[test]
+    fn a_claim_is_started_or_abandoned_never_both() {
+        let c = Claim::default();
+        assert!(c.start());
+        assert!(!c.abandon(), "running: waited for, not abandoned");
+        let c = Claim::default();
+        assert!(c.abandon());
+        assert!(!c.start(), "abandoned: never run");
     }
 }

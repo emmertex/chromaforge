@@ -1,0 +1,2 @@
+## Library
+- **A running publish moves photos as it sends them:** a published collection's sections (New, Modified, Published, Deleted to Remove) and the Publish Services counts follow the run photo by photo, about once a second, as in Lightroom Classic, instead of all changing at the end. The links of the photos sent are recorded while the run goes on, so a publish stopped partway keeps them; the end of the run records the rest (and the files written beside the photos, and Immich's original links) as before.

@@ -11,7 +11,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use lcc_catalog::PhotoId;
 use serde::{Deserialize, Serialize};
 
 use crate::Session;
@@ -37,6 +36,8 @@ pub struct FinishPlan {
 pub struct Finishing {
     pub plan: FinishPlan,
     build: Option<Arc<PreviewBuild>>,
+    /// The plan's photos, looked up by every frame's [`Session::finishing_tick`] (a plan can name 300,000).
+    ids: std::collections::HashSet<u64>,
 }
 
 impl Session {
@@ -50,7 +51,8 @@ impl Session {
         }
         self.finish_pending = None;
         self.save_finishing(Some(&plan));
-        self.finishing = Some(Finishing { plan, build });
+        let ids = plan.ids.iter().copied().collect();
+        self.finishing = Some(Finishing { plan, build, ids });
     }
 
     /// Advance the finish (cheap; call every frame): take up a plan the library kept, and forget
@@ -79,7 +81,7 @@ impl Session {
         // stopped from any of its rows (the previews', the AI masks', the skin queue's ✕, or Stop all)
         let stopped = f.build.as_ref().is_some_and(|b| b.cancel.load(Ordering::Relaxed)) | self.segmenter.stopped_by_user();
         let built = f.build.as_ref().is_none_or(|b| b.finished.load(Ordering::Relaxed));
-        if !stopped && !(built && !self.finishing_analyses(&f.plan.ids)) {
+        if !stopped && !(built && !self.finishing_analyses(&f.ids)) {
             return true;
         }
         if stopped {
@@ -127,8 +129,9 @@ impl Session {
     }
 
     /// Whether the AI masks or the Smooth Skin analysis of photos `ids` are still being worked out.
-    fn finishing_analyses(&self, ids: &[u64]) -> bool {
-        self.segmenter.recomputing() || ids.iter().any(|id| self.skin_pending(PhotoId(*id)))
+    /// (by the skin requests waiting, a few: not by the plan's photos, which every frame would walk)
+    fn finishing_analyses(&self, ids: &std::collections::HashSet<u64>) -> bool {
+        self.segmenter.recomputing() || self.segmenter.skin.pending.iter().any(|k| ids.contains(&k.photo.0))
     }
 
     /// Keep (`Some`) or clear the plan in the library, for a restart. (Cleared by an empty plan: the
