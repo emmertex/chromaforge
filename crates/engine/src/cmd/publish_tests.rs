@@ -1141,3 +1141,65 @@ fn a_smart_collection_on_todays_date_is_counted_again_when_the_minute_changes() 
     assert_eq!(kept, fresh);
     assert_eq!(kept[3], vec![ids[0]], "a minute later the photo is older than a day: to remove: {kept:?}");
 }
+
+/// A run's sent photos can be recorded while it goes on (the app does it about once a second, so the grid's sections
+/// follow photo by photo): they count as published at once, and the run's end records only the rest.
+#[test]
+fn photos_sent_are_recorded_while_the_run_goes_on() {
+    let (root, mut s) = library("live");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    let live = plan.live.clone();
+    let mut waiting = Vec::new();
+    let sent = plan.send_photos(&mut |_, _| {
+        waiting.push(live.waiting());
+        true
+    });
+    assert_eq!(waiting.first(), Some(&0));
+    assert_eq!(waiting.last(), Some(&3), "each photo is handed over as it is sent: {waiting:?}");
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 3);
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["published"].as_array().map(Vec::len), Some(3), "published before the run's end: {st}");
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 0, "nothing twice");
+
+    let revision = s.catalog.revision;
+    let outcome = sent.finish();
+    super::record(&mut s, &outcome).unwrap();
+    assert_eq!(s.catalog.revision, revision, "the run's end has no link left to write");
+    assert_eq!(files(&out.join("Web")).len(), 3);
+}
+
+/// A run cut short keeps the links of the photos it sent, recorded while it went on; the others stay new.
+#[test]
+fn a_run_cut_short_keeps_what_it_recorded() {
+    let (root, mut s) = library("live-cut");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    let live = plan.live.clone();
+    let sent = plan.send_photos(&mut |done, _| done < 1);
+    assert!(sent.out.cancelled);
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 1);
+    super::record(&mut s, &sent.finish()).unwrap();
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!((st["published"].as_array().map(Vec::len), st["new"].as_array().map(Vec::len)), (Some(1), Some(2)), "{st}");
+}
