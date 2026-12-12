@@ -70,6 +70,14 @@ fn unread_originals_are_read_in_the_background_and_an_offline_one_is_not_retried
     crate::read_originals::wake(&mut app);
     crate::read_originals::tick(&mut app);
     assert!(app.tasks.is_empty(), "an import's wake-up doesn't retry it either");
+
+    // issue #2236: nor does the next launch (its reader starts afresh; the library remembers the original is away)
+    app.ui.originals = Default::default();
+    for _ in 0..20 {
+        crate::read_originals::tick(&mut app);
+        assert!(app.tasks.is_empty(), "the original that is away is not read again at every launch");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

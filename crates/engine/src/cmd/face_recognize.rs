@@ -1203,6 +1203,17 @@ mod imp {
         if s.catalog.photo(d.id).is_none_or(|p| crate::media::content_key(p) != d.content) {
             return (0, 0);
         }
+        // a photo whose picture can't be read is left out of the background scan across launches, until it changes or
+        // its original is back; one that could be read is not (issue #2236)
+        s.skip_record();
+        match d.unreadable {
+            Some(offline) => {
+                if let Some(photo) = s.catalog.photo(d.id) {
+                    s.skips.remember(crate::skip_record::Work::Faces, photo, offline);
+                }
+            }
+            None => s.skips.forget(crate::skip_record::Work::Faces, d.id),
+        }
         if d.detect_wanted {
             // A user or another import may have added regions while this background scan was in flight.
             // Never apply its stale detections to a photo that no longer qualifies for the initial search.
@@ -2633,6 +2644,7 @@ mod imp {
         s.faces.prototypes.clear();
         s.faces.scanned.clear();
         s.faces.scan_failed.clear();
+        s.skip_record().clear(crate::skip_record::Work::Faces);
         s.faces.queue.clear();
         s.faces.queue_stamp = None;
         s.faces.in_flight.clear();
@@ -2851,9 +2863,18 @@ mod imp {
                 "maintenance": maintenance,
             }));
         }
+        // the photos it can't do (originals away, pictures that can't be read) are left out, across launches; when
+        // some of their originals are found back, the queue is made again (issue #2236)
+        let skips = s.skip_record().generation();
+        if s.faces.skips_seen != Some(skips) {
+            s.faces.skips_seen = Some(skips);
+            s.faces.queue_stamp = None;
+        }
+        s.skips.save_if_due();
         if s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
             // the queue is taken from the end, so it is made last first
             let mut queue = pending(s, &[], true);
+            queue.retain(|id| s.catalog.photo(*id).is_some_and(|p| !s.skips.skips(crate::skip_record::Work::Faces, p)));
             queue.reverse();
             s.faces.queue = queue;
             s.faces.queue_stamp = Some(s.catalog.revision);
@@ -3420,6 +3441,7 @@ mod imp {
                 found,
                 unlikely: false,
                 unaligned: Vec::new(),
+                unreadable: None,
             }
         }
 
@@ -3460,6 +3482,28 @@ mod imp {
                 assert!(!s.faces.scanned.contains(a.0), "not remembered as searched: the file may come back");
                 assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "but not retried on every pass");
                 assert!(!pending(&s, &[], true).contains(&a));
+                let _ = std::fs::remove_dir_all(&d);
+            }
+            // issue #2236: one whose picture couldn't be read is remembered for the next launches too (the background
+            // queue leaves it out), until it is read after all
+            {
+                let (mut s, d) = loaded("scanfail-kept");
+                let (a, b) = two_photos(&s);
+                let work = crate::skip_record::Work::Faces;
+                s.skip_record();
+                let mut done = finished(&s, a, None, vec![]);
+                done.unreadable = Some(true);
+                ingest(&mut s, done);
+                let mut done = finished(&s, b, None, vec![]);
+                done.unreadable = Some(false);
+                ingest(&mut s, done);
+                assert!(s.skips.skips(work, s.catalog.photo(a).unwrap()) && s.skips.skips(work, s.catalog.photo(b).unwrap()));
+                // a later run that reads it takes it off the record
+                let found = region(0.3, None).rect;
+                let done = finished(&s, b, Some(vec![found]), vec![(found, Some(unit(&[(0, 1.0)])), found)]);
+                ingest(&mut s, done);
+                assert!(!s.skips.skips(work, s.catalog.photo(b).unwrap()));
+                assert!(s.skips.skips(work, s.catalog.photo(a).unwrap()));
                 let _ = std::fs::remove_dir_all(&d);
             }
             // only the background scan looks for faces and only in photos without any

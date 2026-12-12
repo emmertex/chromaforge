@@ -128,6 +128,56 @@ fn the_pump_starts_the_read_by_itself_once() {
     assert_eq!(s.execute("sourceColour.pump", &json!({})).unwrap()["active"], false);
 }
 
+/// Issue #2236: a photo whose file is away (a drive that isn't connected) is not read again at every launch: the next
+/// launch starts no read for it (no "Reading source colours" row for the same photos), and it is read at the launch
+/// after its file is back.
+#[test]
+fn a_file_that_is_away_is_not_read_again_at_every_launch() {
+    let dir = temp_dir("away");
+    let lib = dir.join("lib");
+    let good = dir.join("good.jpg");
+    std::fs::write(&good, jpeg()).unwrap();
+    let away = dir.join("drive").join("away.jpg");
+    let launch = || {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s
+    };
+    {
+        let mut s = launch();
+        add(&mut s, vec![photo(1, &good), photo(2, &away)]);
+        let done = pump_until_idle(&mut s);
+        assert_eq!((done["last"]["done"].as_u64(), done["last"]["unavailable"].as_u64()), (Some(2), Some(1)), "{done}");
+        s.close_library().unwrap();
+    }
+    {
+        let mut s = launch();
+        for _ in 0..50 {
+            let v = s.execute("sourceColour.pump", &json!({"pace": "normal"})).unwrap();
+            assert_eq!(v["active"], false, "nothing is read for the photo whose file is still away: {v}");
+            assert_eq!(v["last"], Value::Null, "{v}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // asked for by name (or all of them), it is tried all the same
+        assert_eq!(s.execute("photo.readSourceColour", &json!({"wait": true})).unwrap()["queued"], 1);
+        s.close_library().unwrap();
+    }
+    std::fs::create_dir_all(dir.join("drive")).unwrap();
+    std::fs::write(&away, jpeg()).unwrap();
+    {
+        let mut s = launch();
+        let done = pump_until_idle(&mut s);
+        let started = Instant::now();
+        let mut done = done;
+        while done["last"].is_null() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+            done = pump_until_idle(&mut s);
+        }
+        assert_eq!((done["last"]["done"].as_u64(), done["last"]["unavailable"].as_u64()), (Some(1), Some(0)), "{done}");
+        assert_eq!(colour(&s, 2).unwrap().bits, 8, "read once its file is back");
+    }
+}
+
 /// The stored value survives the catalog's own save and load (it is part of the photo, not a side file).
 #[test]
 fn the_value_is_part_of_the_catalog() {

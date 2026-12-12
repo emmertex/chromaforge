@@ -884,6 +884,8 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
         self.ml.library_changed();
+        // (written for the old library; the new one's is loaded at its first use)
+        self.skips.library_changed();
         let mut stages = OpenStages::start();
         let (mut journal, mut catalog, report) = match loaded {
             Some(l) => l,
@@ -1480,6 +1482,8 @@ impl Session {
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();
+        // and what the background jobs learned they can't do (issue #2236)
+        self.skips.save();
         // the device-sync replica of this catalogue is written now, not on the next tick
         #[cfg(not(target_arch = "wasm32"))]
         crate::device_sync::flush(self);

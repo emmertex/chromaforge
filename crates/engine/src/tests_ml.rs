@@ -754,6 +754,77 @@ fn photos_that_cant_be_read_are_skipped_and_indexing_goes_on() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Issue #2236: photos that can't be indexed (a picture that can't be decoded, an original on a drive that isn't
+/// there) are remembered across launches. The next launch queues none of them (no "Indexing photos" for the same
+/// photos at every start), they never count as photos left, and one whose original comes back is indexed then.
+#[test]
+fn photos_that_cant_be_indexed_are_not_tried_again_at_every_launch() {
+    let d = temp_dir("skips-across-launches");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let (good, corrupt, away) = (3usize, 4usize, 5usize);
+    let paths: Vec<PathBuf> = (0..good).map(|i| d.join("photos").join(format!("g{i:03}.png"))).collect();
+    let corrupt_paths: Vec<PathBuf> = (0..corrupt).map(|i| d.join("photos").join(format!("c{i:03}.png"))).collect();
+    let away_paths: Vec<PathBuf> = (0..away).map(|i| d.join("drive").join(format!("a{i:03}.png"))).collect();
+    for (i, p) in paths.iter().chain(&corrupt_paths).chain(&away_paths).enumerate() {
+        write_solid_png(p, [(i * 7) as u8, 100, 50, 255]);
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib_dir, false).unwrap();
+        let list: Vec<String> = paths.iter().chain(&corrupt_paths).chain(&away_paths).map(|p| p.to_string_lossy().into_owned()).collect();
+        s.execute("library.import", &json!({"paths": list})).unwrap();
+    }
+    for p in &corrupt_paths {
+        std::fs::write(p, b"not an image").unwrap();
+    }
+    // the drive with the other originals is unplugged
+    std::fs::rename(d.join("drive"), d.join("drive-unplugged")).unwrap();
+    let launch = || {
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models_dir.clone());
+        s.open_library(&lib_dir, false).unwrap();
+        s
+    };
+
+    // first launch: the good photos are indexed, the others fail once each and are left out
+    {
+        let mut s = launch();
+        s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+        let v = pump_ml_until(&mut s, |v| v["indexedPhotos"] == good && v["inFlight"] == 0 && v["failed"] == corrupt + away);
+        assert_eq!(
+            (v["indexedPhotos"].as_u64(), v["failed"].as_u64(), v["paused"].as_bool()),
+            (Some(good as u64), Some((corrupt + away) as u64), Some(false)),
+            "{v}"
+        );
+        assert_eq!(v["unindexedPhotos"], 0, "photos that can't be indexed are not photos left: {v}");
+    }
+    // the next launch tries none of them again, before or after it has looked for the drive
+    {
+        let mut s = launch();
+        for _ in 0..40 {
+            let v = s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
+            // (the one job a launch runs is the model's warm-up, never a photo)
+            assert_eq!((v["inFlight"].as_u64(), v["failed"].as_u64()), (Some(0), Some(0)), "{v}");
+            assert!(v["done"].as_u64().unwrap_or(0) <= 1, "{v}");
+            assert_eq!((v["indexedPhotos"].as_u64(), v["unindexedPhotos"].as_u64()), (Some(good as u64), Some(0)), "{v}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // the drive is back: its photos are indexed at the next launch; the undecodable ones are still left alone
+    std::fs::rename(d.join("drive-unplugged"), d.join("drive")).unwrap();
+    {
+        let mut s = launch();
+        let v = pump_ml_until(&mut s, |v| v["indexedPhotos"] == good + away && v["inFlight"] == 0);
+        assert_eq!(v["indexedPhotos"], good + away, "{v}");
+        assert_eq!(v["failed"], 0, "{v}");
+        assert_eq!(v["unindexedPhotos"], 0, "{v}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A model reinstall (`ml.models.download` or `ml.models.install` over a model already there) that can't move the new
 /// copy into place keeps the installed model whole, rather than deleting it first and leaving none; one that can
 /// replaces it and leaves nothing aside.

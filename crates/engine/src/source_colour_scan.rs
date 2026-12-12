@@ -10,8 +10,10 @@
 //!   in full, which is why the job is paced and can be stopped).
 //! - **What is kept:** in the photo's own metadata ([`lcc_catalog::Meta::source_colour`]). A file that was read and
 //!   says nothing holds a value with empty parts, so no side file records what was looked at; a file that can't be
-//!   read (offline drive, file gone or replaced mid-read) stays unread and is tried again the next time the library
-//!   opens. A reader that learns more ([`lcc_meta::READER_VERSION`]) looks again at what an older one read.
+//!   read (offline drive, file gone or replaced mid-read) stays unread. One that is away is left out of the automatic
+//!   runs from then on ([`crate::skip_record`], issue #2236) until it is back (looked at when the library opens) or the
+//!   photo changes; one that is there but couldn't be read is tried again the next time the library opens. A reader
+//!   that learns more ([`lcc_meta::READER_VERSION`]) looks again at what an older one read.
 //! - **Commits** go in batches of [`COMMIT_EVERY`] photos (or every [`COMMIT_AFTER`]), as the app's own bookkeeping
 //!   ([`Session::apply_system`]): no undo step, no sidecar write (the source colour is never written to XMP).
 //! - **Starts** by itself once per library opening when photos are left to read, and on demand with
@@ -30,6 +32,7 @@ use serde_json::{Value, json};
 
 use crate::activity::{Cancel, TaskGuard};
 use crate::focus_scan::Pace;
+use crate::skip_record::Work;
 use crate::{Result, Session};
 
 /// Photos committed at once.
@@ -71,8 +74,9 @@ pub(crate) fn read_file(path: &str) -> std::result::Result<(SourceColour, u64), 
 enum Outcome {
     /// The file was read (or is a video, which has none).
     Read { id: PhotoId, colour: SourceColour, bytes: u64 },
-    /// The file couldn't be read (offline, gone, changed under the read): tried again another time.
-    Unavailable,
+    /// The file couldn't be read (offline, gone, changed under the read): tried again another time. `away`: it isn't
+    /// there at all (looked at on the worker), so the automatic runs leave it out until it is back.
+    Unavailable { id: PhotoId, away: bool },
 }
 
 /// What a run did (the last one is kept for `sourceColour.pump` and `photo.readSourceColour {wait}`).
@@ -113,6 +117,8 @@ struct Job {
     /// The path each photo was read at: a photo moved or relinked since is left for another run.
     paths: HashMap<PhotoId, String>,
     pending: Vec<(PhotoId, SourceColour)>,
+    /// Photos whose file wasn't there, still to be remembered ([`crate::skip_record`]).
+    away: Vec<PhotoId>,
     committed_at: Instant,
     started: Instant,
     summary: Summary,
@@ -168,15 +174,21 @@ fn wants_reading(ph: &lcc_catalog::Photo) -> bool {
 }
 
 /// The photos to read: with `ids`, those of them that are in the library (read again whatever they hold); without,
-/// every one not read yet. In path order (neighbours on disk together).
-fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String, bool)> {
+/// every one not read yet, and for an automatic run (`automatic`) not those whose file was away when last tried
+/// ([`crate::skip_record`], issue #2236). In path order (neighbours on disk together).
+fn candidates(s: &Session, ids: Option<&[PhotoId]>, automatic: bool) -> Vec<(PhotoId, String, bool)> {
     let entry = |ph: &lcc_catalog::Photo| -> Option<(PhotoId, String, bool)> {
         let Source::File { path } = &ph.source else { return None };
         Some((ph.id, path.clone(), ph.kind == MediaKind::Video))
     };
     let mut out: Vec<_> = match ids {
         Some(ids) => ids.iter().filter_map(|id| s.catalog.photo(*id)).filter(|ph| ph.in_library()).filter_map(|ph| entry(ph)).collect(),
-        None => s.catalog.photos().filter(|ph| wants_reading(ph)).filter_map(|ph| entry(ph)).collect(),
+        None => s
+            .catalog
+            .photos()
+            .filter(|ph| wants_reading(ph) && !(automatic && s.skips.skips(Work::SourceColour, ph)))
+            .filter_map(|ph| entry(ph))
+            .collect(),
     };
     out.sort_by(|a, b| a.1.cmp(&b.1));
     out.dedup_by_key(|c| c.0);
@@ -215,7 +227,7 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String, bool)>, pace: Pace) -> std
                         Ok(Ok((colour, bytes))) => Outcome::Read { id, colour, bytes },
                         Ok(Err(e)) => {
                             log::debug!("source colour: {e}");
-                            Outcome::Unavailable
+                            Outcome::Unavailable { id, away: !std::path::Path::new(&path).exists() }
                         }
                         // a reader bug in one file is that file's problem: it says nothing, and isn't asked again
                         Err(_) => Outcome::Read { id, colour: SourceColour::nothing_found(), bytes: 0 },
@@ -239,6 +251,7 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String, bool)>, pace: Pace) -> std
         guard,
         paths,
         pending: Vec::new(),
+        away: Vec::new(),
         committed_at: now,
         started: now,
         summary: Summary { total, ..Default::default() },
@@ -251,14 +264,26 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String, bool)>, pace: Pace) -> std
 fn commit(s: &mut Session) {
     let Some(job) = s.colour_scan.job.as_mut() else { return };
     let pending = std::mem::take(&mut job.pending);
+    let away = std::mem::take(&mut job.away);
     job.committed_at = Instant::now();
     if !Arc::ptr_eq(&job.identity, &s.library_identity) {
         return;
     }
+    let same_file = |ph: &lcc_catalog::Photo, paths: &HashMap<PhotoId, String>| matches!((&ph.source, paths.get(&ph.id)), (Source::File { path }, Some(read)) if path == read);
+    // the files that weren't there: left out of the automatic runs until they are back (issue #2236)
+    for id in away {
+        if let Some(ph) = s.catalog.photo(id)
+            && ph.in_library()
+            && same_file(ph, &job.paths)
+        {
+            s.skips.remember(Work::SourceColour, ph, true);
+        }
+    }
     let mut ops = Vec::new();
     for (id, colour) in pending {
         let Some(ph) = s.catalog.photo(id) else { continue };
-        let same_file = matches!((&ph.source, job.paths.get(&id)), (Source::File { path }, Some(read)) if path == read);
+        s.skips.forget(Work::SourceColour, id);
+        let same_file = same_file(ph, &job.paths);
         if !same_file || !ph.in_library() || ph.meta.source_colour.as_ref() == Some(&colour) {
             continue;
         }
@@ -298,7 +323,12 @@ fn step(s: &mut Session, pace: Pace) -> bool {
                         }
                         job.pending.push((id, colour));
                     }
-                    Outcome::Unavailable => job.summary.unavailable += 1,
+                    Outcome::Unavailable { id, away } => {
+                        job.summary.unavailable += 1;
+                        if away {
+                            job.away.push(id);
+                        }
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -353,10 +383,13 @@ pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     // (rank 3: paused while an export, an import or the photo on screen needs the machine, `crate::sched`)
     let pace = Pace::parse(s.spare_pace(p));
     s.colour_scan.pace = pace;
-    if !step(s, pace) && !s.colour_scan.auto_checked {
+    // (the photos whose files were away are looked at first: those that are back are read too)
+    let skips_ready = s.skip_record().ready();
+    s.skips.save_if_due();
+    if !step(s, pace) && !s.colour_scan.auto_checked && skips_ready {
         // once per library opening: start by itself when photos are left to read
         s.colour_scan.auto_checked = true;
-        let list = candidates(s, None);
+        let list = candidates(s, None, true);
         if !list.is_empty()
             && let Err(e) = start(s, list, pace)
         {
@@ -383,7 +416,9 @@ pub(crate) fn read_colours(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?,
         ),
     };
-    let list = candidates(s, ids.as_deref());
+    // (asked for: what was away last time is tried too)
+    s.skip_record();
+    let list = candidates(s, ids.as_deref(), false);
     let queued = list.len();
     if queued == 0 {
         return Ok(json!({"queued": 0, "running": false}));
