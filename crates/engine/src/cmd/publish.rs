@@ -66,12 +66,95 @@ fn collection(cfg: &PublishConfig, p: &Value, c: &str) -> Result<(ServiceConfig,
     Ok((svc.clone(), coll))
 }
 
-fn service_json(cat: &Catalog, svc: &ServiceConfig) -> Value {
+/// Publish counts kept between asks: the Publish Services panel asks every two seconds, its status line every
+/// frame, and the grid, Comments and a run ask too, while a count of a large library takes most of a second
+/// (each photo's fingerprint hashes its whole develop settings, and a smart collection's rules go over every
+/// photo). A collection's status is kept until the catalog changes, or, for a smart collection whose rules
+/// use today's date, until the minute changes; a photo's fingerprint until an edit touches the photo.
+#[derive(Default)]
+pub(crate) struct PublishCounts(std::sync::Mutex<Counts>);
+
+#[derive(Default)]
+struct Counts {
+    /// The library and catalog revision the kept counts are of.
+    library: u64,
+    revision: u64,
+    fingerprints: std::collections::HashMap<PhotoId, String>,
+    /// Per service id and collection: the status, and the minute it holds for (`Some` for a smart collection
+    /// whose rules use today's date).
+    statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, std::sync::Arc<lcc_publish::Status>)>,
+    /// Kept across libraries: [`CountWork`].
+    collections_counted: u64,
+    fingerprints_worked: u64,
+}
+
+/// How many published collections a session counted afresh, and how many photo fingerprints it worked out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CountWork {
+    pub collections: u64,
+    pub fingerprints: u64,
+}
+
+impl Session {
+    /// The work the publish counts took so far ([`PublishCounts`]): what tells a slow count from a kept one.
+    pub fn publish_count_work(&self) -> CountWork {
+        let g = self.publish_counts.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        CountWork { collections: g.collections_counted, fingerprints: g.fingerprints_worked }
+    }
+}
+
+/// A published collection's status, kept between asks ([`PublishCounts`]).
+pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::Arc<lcc_publish::Status> {
+    let cat = &s.catalog;
+    let mut g = s.publish_counts.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = &mut *g;
+    let library = s.library_generation();
+    if c.library != library {
+        let (collections_counted, fingerprints_worked) = (c.collections_counted, c.fingerprints_worked);
+        *c = Counts { library, revision: cat.revision, collections_counted, fingerprints_worked, ..Default::default() };
+    } else if c.revision != cat.revision {
+        // what an edit touched is fingerprinted again; every other photo keeps its fingerprint
+        match cat.touched_since(c.revision) {
+            Some(ids) => {
+                for id in &ids {
+                    c.fingerprints.remove(id);
+                }
+            }
+            None => c.fingerprints.clear(),
+        }
+        c.statuses.clear();
+        c.revision = cat.revision;
+    }
+    // the clock smart rules count back from (`rules::now`), to the minute, as the grid's relative-date views
+    let minute = crate::albums_depend_on_clock(cat, vec![album]).then(|| crate::clock_minute(&lcc_catalog::rules::now()).to_owned());
+    let key = (service.to_owned(), album);
+    if let Some((m, st)) = c.statuses.get(&key)
+        && *m == minute
+    {
+        return st.clone();
+    }
+    let (fingerprints, worked) = (&mut c.fingerprints, &mut c.fingerprints_worked);
+    let st = std::sync::Arc::new(lcc_publish::status_with(cat, service, album, &mut |p| {
+        fingerprints
+            .entry(p.id)
+            .or_insert_with(|| {
+                *worked += 1;
+                lcc_publish::fingerprint(p)
+            })
+            .clone()
+    }));
+    c.collections_counted += 1;
+    c.statuses.insert(key, (minute, st.clone()));
+    st
+}
+
+fn service_json(s: &Session, svc: &ServiceConfig) -> Value {
+    let cat = &s.catalog;
     let colls: Vec<Value> = svc
         .collections
         .iter()
         .map(|c| {
-            let st = lcc_publish::status(cat, &svc.id, c.album);
+            let st = counted(s, &svc.id, c.album);
             json!({
                 "album": c.album.0,
                 "name": cat.album(c.album).map(|a| a.name.clone()).unwrap_or_else(|| c.folder.clone()),
@@ -101,7 +184,7 @@ fn service_json(cat: &Catalog, svc: &ServiceConfig) -> Value {
 
 fn services(s: &Session) -> Result<Value> {
     let (_, cfg) = load(s, "publish.services")?;
-    Ok(json!({"services": cfg.services.iter().map(|x| service_json(&s.catalog, x)).collect::<Vec<_>>(), "kinds": lcc_publish::KINDS}))
+    Ok(json!({"services": cfg.services.iter().map(|x| service_json(s, x)).collect::<Vec<_>>(), "kinds": lcc_publish::KINDS}))
 }
 
 /// Check a service's settings and export params.
@@ -169,7 +252,7 @@ pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     let id = cfg.alloc_id();
     cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new() });
     save(s, &dir, &cfg, C)?;
-    Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
+    Ok(cfg.service(&id).map(|x| service_json(s, x)).unwrap_or(Value::Null))
 }
 
 fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
@@ -215,7 +298,7 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
         *x = next;
     }
     save(s, &dir, &cfg, C)?;
-    let mut out = cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null);
+    let mut out = cfg.service(&id).map(|x| service_json(s, x)).unwrap_or(Value::Null);
     if let Some(o) = out.as_object_mut() {
         o.insert("linksCleared".into(), json!(cleared));
     }
@@ -367,7 +450,7 @@ pub fn sections(s: &Session, album: AlbumId) -> Option<std::collections::HashMap
     let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())?;
     let cfg = PublishConfig::load(&dir).ok()?;
     let svc = cfg.service_of(album)?;
-    let st = lcc_publish::status(&s.catalog, &svc.id, album);
+    let st = counted(s, &svc.id, album);
     let mut m = std::collections::HashMap::new();
     for (rank, list) in [(0u8, &st.new), (1, &st.modified), (2, &st.published), (3, &st.to_remove)] {
         m.extend(list.iter().map(|id| (*id, rank)));
@@ -377,7 +460,7 @@ pub fn sections(s: &Session, album: AlbumId) -> Option<std::collections::HashMap
 
 fn status_json(s: &Session, cfg: &PublishConfig, album: AlbumId) -> Result<Value> {
     let svc = cfg.service_of(album).ok_or_else(|| bad("publish.status", "not a published collection"))?;
-    let st = lcc_publish::status(&s.catalog, &svc.id, album);
+    let st = counted(s, &svc.id, album);
     let ids = |v: &[PhotoId]| v.iter().map(|i| i.0).collect::<Vec<_>>();
     Ok(json!({
         "service": svc.id, "collection": album.0,
@@ -391,7 +474,7 @@ fn mark_up_to_date(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.markUpToDate";
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, p, C)?;
-    let st = lcc_publish::status(&s.catalog, &svc.id, coll.album);
+    let st = counted(s, &svc.id, coll.album);
     let want: Option<Vec<PhotoId>> = p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect());
     let acct = lcc_publish::account_id(&svc.id, coll.album);
     let mut ops = Vec::new();
@@ -492,7 +575,7 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, &json!({"collection": album.0}), C)?;
     let opts = ExportOptions::from_params(&svc.export)?;
-    let st = lcc_publish::status(&s.catalog, &svc.id, album);
+    let st = counted(s, &svc.id, album);
     let acct = lcc_publish::account_id(&svc.id, album);
     let link = |cat: &Catalog, id: PhotoId| cat.remote_links().get(&(id, lcc_publish::SERVICE.to_string(), acct.clone())).cloned();
     let mut jobs = Vec::new();

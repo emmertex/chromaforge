@@ -476,7 +476,7 @@ pub(super) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
 /// Help text: small and muted; in a dialog form, under the control column.
 /// "8 GB", "1.5 GB", "512 MB"; within a few per cent of whole gigabytes it reads as whole ones (a computer's "64 GB"
 /// is a little less, so its automatic quarter is "16 GB", not "15.9 GB").
-fn memory_size(mb: u64) -> String {
+pub(super) fn memory_size(mb: u64) -> String {
     if mb < 1024 {
         return format!("{mb} MB");
     }

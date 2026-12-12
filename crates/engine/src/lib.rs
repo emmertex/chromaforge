@@ -380,10 +380,12 @@ fn clock_minute(now: &str) -> &str {
 
 /// Whether a query can change membership without a catalog edit, including the smart albums it tests.
 fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
-    if filter.depends_on_now() {
-        return true;
-    }
-    let mut pending = filter.albums_tested();
+    filter.depends_on_now() || albums_depend_on_clock(catalog, filter.albums_tested())
+}
+
+/// Whether any of `albums` is a smart album whose rules use today's date, or test a smart album whose rules do.
+fn albums_depend_on_clock(catalog: &Catalog, albums: Vec<lcc_catalog::AlbumId>) -> bool {
+    let mut pending = albums;
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
@@ -456,6 +458,9 @@ pub struct Session {
     /// every photo (`ui.inspect` → `perf`): what tells a slow library from a slow edit.
     pub view_followed: u64,
     pub view_worked_out: u64,
+    /// Publish counts kept between asks ([`cmd::publish::counted`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_counts: cmd::publish::PublishCounts,
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
@@ -671,6 +676,9 @@ pub struct Session {
     pub segmenter: segment::Segmenter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// The spot last picked with `spot.select`; a spot just made is selected without being picked
+    /// ([`Session::picked_spot`]).
+    pub spot_picked: Option<usize>,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -880,6 +888,12 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The selected spot when the user picked it, to change it on purpose. A spot just painted stays
+    /// selected (Add grows it, Delete removes it), but the brush's settings are for the next stroke.
+    pub fn picked_spot(&self) -> Option<usize> {
+        self.active_spot.filter(|i| self.spot_picked == Some(*i))
+    }
+
     /// What the next Auto Import listing looks at (`None`: no active watched folder).
     pub fn auto_import_scope(&self) -> Option<cmd::library::AutoImportScope> {
         let folder = self.import_defaults.auto_active_folder()?.clone();
@@ -950,6 +964,8 @@ impl Session {
             alternatives: None,
             view_followed: 0,
             view_worked_out: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_counts: Default::default(),
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
@@ -1054,6 +1070,7 @@ impl Session {
             module_request: None,
             segmenter: segment::Segmenter::default(),
             active_spot: None,
+            spot_picked: None,
             library: None,
             library_identity: Arc::new(()),
             plugin_library: String::new(),

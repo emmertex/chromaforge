@@ -1027,6 +1027,121 @@ fn smart_collections_match_publish_services_and_collections() {
     assert_eq!(held(&s, via_archive), vec![ids[0]]);
 }
 
+/// What `publish.status` lists, as photo ids, beside a count made afresh from the catalog.
+fn kept_and_fresh(s: &mut Session, service: &str, coll: u64) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    let kept = ["new", "modified", "published", "toRemove"]
+        .iter()
+        .map(|k| st[*k].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect())
+        .collect();
+    let f = lcc_publish::status(&s.catalog, service, lcc_catalog::AlbumId(coll));
+    let ids = |v: &[lcc_catalog::PhotoId]| v.iter().map(|i| i.0).collect::<Vec<u64>>();
+    (kept, vec![ids(&f.new), ids(&f.modified), ids(&f.published), ids(&f.to_remove)])
+}
+
+/// The Publish Services panel asks for every collection's counts every two seconds and its status line every frame:
+/// asking again with nothing changed counts nothing, an edit fingerprints again only the photos it touched, and
+/// what is kept always equals a count made afresh.
+#[test]
+fn publish_counts_are_kept_until_the_catalog_changes() {
+    let (root, mut s) = library("counts");
+    let ids = import(&mut s, &root, 4);
+    let out = root.join("published");
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1], ids[2]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    let before = s.publish_count_work();
+    for _ in 0..3 {
+        s.execute("publish.status", &json!({"collection": coll})).unwrap();
+        s.execute("publish.services", &json!({})).unwrap();
+    }
+    lcc_catalog::rules::set_now(Some("2031-01-01T00:00:00".to_string()));
+    s.execute("publish.services", &json!({})).unwrap();
+    lcc_catalog::rules::set_now(None);
+    assert_eq!(s.publish_count_work(), before, "nothing changed (a regular collection doesn't follow the clock): nothing is counted");
+
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[1], vec![ids[0]], "the rated photo is modified");
+    let after = s.publish_count_work();
+    assert_eq!(after.collections, before.collections + 1, "the edit counts the collection again");
+    assert_eq!(after.fingerprints, before.fingerprints + 1, "only the photo the edit touched is fingerprinted again");
+
+    // edits that change membership, links and history: what is kept still equals a fresh count
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": [ids[3]]})).unwrap();
+    assert_eq!(kept_and_fresh(&mut s, &svc, coll).0, kept_and_fresh(&mut s, &svc, coll).1);
+    s.execute("publish.markUpToDate", &json!({"collection": coll})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert!(kept[1].is_empty(), "marked up to date: {kept:?}");
+    s.execute("album.removePhotos", &json!({"id": coll, "ids": [ids[1]]})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[3], vec![ids[1]], "taken out of the collection: to remove");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert!(kept[3].is_empty(), "undone: {kept:?}");
+
+    // another library: nothing kept from this one is used
+    let other = temp_dir("counts-other");
+    s.open_library(other.join("lib"), false).unwrap();
+    assert!(s.execute("publish.status", &json!({"collection": coll})).is_err(), "the other library has no such collection");
+}
+
+/// A smart collection whose rules use today's date ("captured in the last day") changes without an edit: its count
+/// is made again when the minute changes.
+#[test]
+fn a_smart_collection_on_todays_date_is_counted_again_when_the_minute_changes() {
+    let (root, mut s) = library("counts-clock");
+    let ids = import(&mut s, &root, 2);
+    // the clock smart rules count back from (this test's thread only)
+    lcc_catalog::rules::set_now(Some("2026-10-24T12:00:00".to_string()));
+    s.execute("photo.setCaptureTime", &json!({"ids": [ids[0]], "time": "2026-10-23T12:00:30"})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"ids": [ids[1]], "time": "2020-01-01T00:00:00"})).unwrap();
+    let out = root.join("published");
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rules = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    let coll =
+        s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Recent", "rules": rules})).unwrap()["collection"].as_u64().unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[2], vec![ids[0]], "the photo from the last day is published: {kept:?}");
+
+    let revision = s.catalog.revision;
+    lcc_catalog::rules::set_now(Some("2026-10-24T12:01:00".to_string()));
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    lcc_catalog::rules::set_now(None);
+    assert_eq!(s.catalog.revision, revision, "no edit");
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[3], vec![ids[0]], "a minute later the photo is older than a day: to remove: {kept:?}");
+}
+
 /// Mark to Republish: a published photo counts as modified again and the next run sends it; new photos and photos
 /// outside the collection are left alone, and the collection defaults to the one on screen.
 #[test]

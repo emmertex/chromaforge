@@ -258,7 +258,7 @@ pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
         }
         "ui.removeSize" => {
             app.ui.remove_size = (v / 1000.0).clamp(0.001, 0.25);
-            if app.session.active_spot.is_some() {
+            if app.session.picked_spot().is_some() {
                 let _ = app.run("spot.update", json!({"size": app.ui.remove_size}));
             }
         }
