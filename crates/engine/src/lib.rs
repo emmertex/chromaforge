@@ -461,6 +461,9 @@ pub struct Session {
     /// Publish counts kept between asks ([`cmd::publish::counted`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) publish_counts: cmd::publish::PublishCounts,
+    /// Each published collection's album and its service id, from `publish.json` ([`cmd::publish::is_published_collection`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_albums: std::collections::HashMap<lcc_catalog::AlbumId, String>,
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
@@ -966,6 +969,8 @@ impl Session {
             view_worked_out: 0,
             #[cfg(not(target_arch = "wasm32"))]
             publish_counts: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_albums: Default::default(),
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,

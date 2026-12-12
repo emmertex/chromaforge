@@ -1141,3 +1141,116 @@ fn a_smart_collection_on_todays_date_is_counted_again_when_the_minute_changes() 
     assert_eq!(kept, fresh);
     assert_eq!(kept[3], vec![ids[0]], "a minute later the photo is older than a day: to remove: {kept:?}");
 }
+
+/// Mark to Republish: a published photo counts as modified again and the next run sends it; new photos and photos
+/// outside the collection are left alone, and the collection defaults to the one on screen.
+#[test]
+fn mark_to_republish_sends_a_published_photo_again() {
+    let (root, mut s) = library("republish");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    std::fs::remove_file(out.join("Web").join("p0.jpg")).unwrap(); // gone on the service
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": [ids[2]]})).unwrap(); // a new photo
+
+    // explicit collection and ids: only the published one counts; the new photo and an outsider are skipped
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0], ids[2], 999_999]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    assert_eq!((st["modified"].clone(), st["new"].clone(), st["published"].clone()), (json!([ids[0]]), json!([ids[2]]), json!([ids[1]])));
+    // marking it again changes nothing: it is already modified
+    assert_eq!(s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0]]})).unwrap()["marked"], 0);
+
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p1.jpg", "p2.jpg"]);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+
+    // without parameters: the collection on screen and the selection
+    s.execute("library.source", &json!({"kind": "album", "id": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({})).unwrap();
+    assert_eq!((st["marked"].clone(), st["modified"].clone()), (json!(1), json!([ids[1]])));
+
+    // not a published collection: an error, not a panic
+    assert!(s.execute("publish.markToRepublish", &json!({"collection": 999_999, "ids": [ids[0]]})).is_err());
+}
+
+/// The menus ask on every frame whether the album on screen is a published collection and whether the photos under
+/// the menu are published: a lookup kept in memory, right after creating and deleting collections and after the
+/// library is opened again, and no count when nothing changed.
+#[test]
+fn published_collection_lookups_follow_the_publish_settings() {
+    let (root, mut s) = library("lookup");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plain = s.execute("album.create", &json!({"name": "Plain"})).unwrap()["id"].as_u64().unwrap();
+    let (coll_id, plain_id) = (lcc_catalog::AlbumId(coll), lcc_catalog::AlbumId(plain));
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(!super::is_published_collection(&s, plain_id), "a plain collection isn't published");
+
+    let p = |i: u64| lcc_catalog::PhotoId(i);
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]), "new photos aren't published yet");
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert!(super::any_published(&s, coll_id, &[p(ids[0])]));
+    assert!(!super::any_published(&s, coll_id, &[p(ids[2])]), "a photo outside the collection");
+    assert!(!super::any_published(&s, plain_id, &[p(ids[0])]));
+    let before = s.publish_count_work();
+    for _ in 0..5 {
+        assert!(super::is_published_collection(&s, coll_id));
+        assert!(super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]));
+    }
+    assert_eq!(s.publish_count_work(), before, "asking again with nothing changed counts nothing");
+
+    // opened again: read from publish.json
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(super::any_published(&s, coll_id, &[p(ids[1])]));
+
+    s.execute("publish.deleteCollection", &json!({"collection": coll})).unwrap();
+    assert!(!super::is_published_collection(&s, coll_id), "deleted");
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0])]));
+}
+
+/// Called with `ids`, Mark to Republish works with nothing selected (an agent or the CLI); with no `ids` and nothing
+/// selected there is nothing to mark, and it says so.
+#[test]
+fn mark_to_republish_takes_ids_without_a_selection() {
+    let (root, mut s) = library("republish-ids");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[1]]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    let err = s.execute("publish.markToRepublish", &json!({"collection": coll})).unwrap_err().to_string();
+    assert!(err.contains("no photos"), "{err}");
+}
