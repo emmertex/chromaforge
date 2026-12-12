@@ -15,7 +15,7 @@ use lcc_raster::Rgba8;
 use serde_json::{Value, json};
 
 use crate::compose::{MAX_EDGE, compose_slide, compose_title};
-use crate::export::{Prepared, VideoFormat, backdrop, checked_name, render_box, safe_name};
+use crate::export::{Prepared, VideoFormat, backdrop, checked_name, default_name, render_box};
 use crate::settings::{Settings, resolve_settings};
 use crate::tokens::SlideInfo;
 
@@ -67,8 +67,8 @@ pub struct ExportRequest {
     /// The folder the files go into.
     pub dir: PathBuf,
     /// File name without extension (PDF / movie) or prefix (`<name>-001.jpg`), exactly as written
-    /// ([`checked_name`] refused anything that would have had to change); `None`: the caller's
-    /// default.
+    /// ([`checked_name`] refused anything that would have had to change, `path`'s too); `None`: the
+    /// caller's default, which [`default_name`] makes safe (a JPEG `path` folder's name too).
     pub name: Option<String>,
     pub size: Size,
     pub quality: u8,
@@ -81,7 +81,34 @@ pub struct ExportRequest {
     pub settings: Option<Value>,
 }
 
-fn whole(p: &Value, k: &str, lo: u64, hi: u64) -> Result<Option<u64>, String> {
+/// A request's parameters, read by name. In tests it records the names read, so a test can compare
+/// them with the list of names the parser accepts ([`EXPORT_KEYS`], [`SLIDE_KEYS`]).
+struct Args<'a> {
+    v: &'a Value,
+    #[cfg(test)]
+    read: std::cell::RefCell<std::collections::BTreeSet<&'static str>>,
+}
+
+impl<'a> Args<'a> {
+    fn new(v: &'a Value) -> Self {
+        Args {
+            v,
+            #[cfg(test)]
+            read: Default::default(),
+        }
+    }
+
+    /// The parameter `k`: every read of a parameter goes through here.
+    fn get(&self, k: &'static str) -> Option<&'a Value> {
+        #[cfg(test)]
+        if let Ok(mut r) = self.read.try_borrow_mut() {
+            r.insert(k);
+        }
+        self.v.get(k)
+    }
+}
+
+fn whole(p: &Args, k: &'static str, lo: u64, hi: u64) -> Result<Option<u64>, String> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
@@ -91,7 +118,7 @@ fn whole(p: &Value, k: &str, lo: u64, hi: u64) -> Result<Option<u64>, String> {
     }
 }
 
-fn string<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+fn string<'a>(p: &Args<'a>, k: &'static str) -> Result<Option<&'a str>, String> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
@@ -101,6 +128,10 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
 
 /// The photo ids a request names (`None`: the caller's photos).
 pub fn ids_param(p: &Value) -> Result<Option<Vec<PhotoId>>, String> {
+    ids_of(&Args::new(p))
+}
+
+fn ids_of(p: &Args) -> Result<Option<Vec<PhotoId>>, String> {
     match p.get("ids") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(a)) => {
@@ -117,7 +148,7 @@ pub fn ids_param(p: &Value) -> Result<Option<Vec<PhotoId>>, String> {
 }
 
 /// The size keys: `width` + `height`, or `size` (the long side), not both.
-fn size_param(p: &Value) -> Result<Size, String> {
+fn size_param(p: &Args) -> Result<Size, String> {
     let max = MAX_EDGE as u64;
     let (w, h, side) = (whole(p, "width", 16, max)?, whole(p, "height", 16, max)?, whole(p, "size", 16, max)?);
     Ok(match (w, h, side) {
@@ -129,10 +160,11 @@ fn size_param(p: &Value) -> Result<Size, String> {
     })
 }
 
-/// The parameters `slideshow.export` takes.
+/// The parameters `slideshow.export` takes: exactly the ones [`parse_export`] reads (a test sends a
+/// request through the parser and compares the names it read with this list).
 const EXPORT_KEYS: &[&str] =
     &["format", "path", "dir", "name", "size", "width", "height", "quality", "fps", "codec", "container", "ids", "wait", "template", "settings"];
-/// The parameters `slideshow.renderSlide` takes.
+/// The parameters `slideshow.renderSlide` takes: exactly the ones [`parse_slide`] reads (tested like [`EXPORT_KEYS`]).
 const SLIDE_KEYS: &[&str] = &["id", "title", "size", "width", "height", "path", "template", "settings"];
 
 /// `Err` for a parameter of `p` that isn't in `known`: a misspelled `quailty` or `Wait` would
@@ -166,10 +198,14 @@ fn extension(path: &Path) -> String {
 /// `size` is the long side in pixels (the other from the slide's aspect), for a movie too; a
 /// parameter that isn't one of these is an error.
 pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
-    if !p.is_object() {
+    parse_export_args(&Args::new(p))
+}
+
+fn parse_export_args(p: &Args) -> Result<ExportRequest, String> {
+    if !p.v.is_object() {
         return Err("parameters must be an object".into());
     }
-    known_keys(p, EXPORT_KEYS)?;
+    known_keys(p.v, EXPORT_KEYS)?;
     let format = string(p, "format")?.ok_or("missing `format` (\"pdf\", \"jpeg\" or \"video\")")?;
     let codec = match (string(p, "codec")?.map(VideoFormat::parse).transpose()?, string(p, "container")?.map(container_format).transpose()?) {
         (Some(a), Some(b)) if a != b => return Err("`codec` and `container` name different movies: give one".into()),
@@ -213,7 +249,7 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
             }
             if name.is_none() {
                 // only a default prefix: a folder's own name may hold characters a prefix can't
-                name = folder.file_name().map(|n| safe_name(&n.to_string_lossy()));
+                name = folder.file_name().map(|n| default_name(&n.to_string_lossy()));
             }
             folder
         }
@@ -223,14 +259,27 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
                 Kind::Video(v) => v.extension(),
                 Kind::Jpeg => "jpg",
             };
-            if extension(&file) != want {
-                return Err(format!("`path` must end in .{want} for this export"));
+            // exactly: a `.PDF` would be written as `.pdf`, another file on a case-sensitive volume
+            if file.extension().is_none_or(|e| e != want) {
+                return Err(format!("`path` must end in .{want} (in lower case) for this export"));
             }
             if name.is_some() {
                 return Err("`path` already names the file: give `dir` with `name`, or `path` alone".into());
             }
-            // the file is written exactly where `path` says, or the export is refused
-            name = file.file_stem().map(|n| checked_name(&n.to_string_lossy())).transpose().map_err(|e| format!("`path`: {e}"))?;
+            // the file is written exactly where `path` says, or the export is refused: a stem that
+            // [`checked_name`] would trim (blanks around it) is a different file than the one asked for
+            name = match file.file_stem().map(|n| n.to_string_lossy().to_string()) {
+                None => None,
+                Some(stem) => {
+                    let n = checked_name(&stem).map_err(|e| format!("`path`: {e}"))?;
+                    if n != stem {
+                        return Err(format!(
+                            "`path`: the file name “{stem}” has blanks around it, so it would be written as “{n}”: give it without them"
+                        ));
+                    }
+                    Some(n)
+                }
+            };
             file.parent().map(Path::to_path_buf).filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."))
         }
     };
@@ -250,7 +299,7 @@ pub fn parse_export(p: &Value) -> Result<ExportRequest, String> {
         size: size_param(p)?,
         quality: whole(p, "quality", 1, 100)?.unwrap_or(90) as u8,
         fps: whole(p, "fps", 1, 60)?.unwrap_or(30) as u32,
-        ids: ids_param(p)?,
+        ids: ids_of(p)?,
         wait,
         template: string(p, "template")?.map(str::to_string),
         settings,
@@ -265,11 +314,12 @@ impl ExportRequest {
     }
 
     /// Prepare the export of `ids` (on the calling thread: renders are set up, nothing drawn yet).
-    pub fn prepare(&self, session: &mut Session, ids: &[PhotoId], settings: &Settings, plate: &str, default_name: &str) -> Result<Prepared, String> {
+    pub fn prepare(&self, session: &mut Session, ids: &[PhotoId], settings: &Settings, plate: &str, default: &str) -> Result<Prepared, String> {
         let (w, h) = self.size.pixels(settings);
-        // a name the request gave is used as it is; a default (a saved slideshow's name) is made safe
-        let default_name = safe_name(default_name);
-        let name = self.name.as_deref().unwrap_or(&default_name);
+        // a name the request gave is used as it is (refused if it can't be); a default (a saved
+        // slideshow's name) is made into one that can be, never refused
+        let default = default_name(default);
+        let name = self.name.as_deref().unwrap_or(&default);
         match self.kind {
             Kind::Jpeg => crate::export::prepare(session, ids, settings, w, h, self.quality, &self.dir, name, plate),
             Kind::Pdf => crate::export::prepare_pdf(session, ids, settings, w, h, self.quality, &self.dir, name, plate),
@@ -343,6 +393,8 @@ impl ExportRun {
     pub fn run(&self, job: Prepared, progress: &dyn Fn(usize, usize, &str)) -> Result<Value, String> {
         let frames = job.len();
         let warning = job.warning().map(str::to_string);
+        // what this run replaces, and the frames of an earlier longer sequence it leaves beside its own
+        let (replaced, stale) = (job.replaced(), job.stale_frames());
         let total = self.total;
         let r = job
             .run(&mut |k, label| {
@@ -350,7 +402,7 @@ impl ExportRun {
                 progress(k, total, label);
                 !self.cancel.load(Ordering::Relaxed)
             })
-            .map(|files| json!({"format": self.format, "dir": self.dir, "frames": frames, "files": files, "warning": warning}));
+            .map(|files| json!({"format": self.format, "dir": self.dir, "frames": frames, "files": files, "replaced": replaced, "stale": stale, "warning": warning}));
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.clone());
         r
     }
@@ -379,10 +431,14 @@ impl SlideRequest {
 
 /// `{id? | title?: "intro"|"ending", size? | width? + height? (default 1280 long), path?, template?, settings?}`.
 pub fn parse_slide(p: &Value) -> Result<SlideRequest, String> {
-    if !p.is_object() {
+    parse_slide_args(&Args::new(p))
+}
+
+fn parse_slide_args(p: &Args) -> Result<SlideRequest, String> {
+    if !p.v.is_object() {
         return Err("parameters must be an object".into());
     }
-    known_keys(p, SLIDE_KEYS)?;
+    known_keys(p.v, SLIDE_KEYS)?;
     let id = match p.get("id") {
         None | Some(Value::Null) => None,
         Some(v) => Some(PhotoId(v.as_u64().ok_or_else(|| format!("`id` must be a photo id, not {v}"))?)),
@@ -568,11 +624,117 @@ mod tests {
         assert_eq!(r.name.as_deref(), Some("Trip (2024)"));
         assert!(err(json!({"format": "pdf", "path": "/x/CON.pdf"})).contains("`path`: "), "a reserved stem");
         assert!(err(json!({"format": "pdf", "dir": "/x", "name": "a/b"})).contains("can't hold"));
-        assert!(err(json!({"format": "pdf", "dir": "/x", "name": "x".repeat(121)})).contains("too long"));
+        let max = crate::export::MAX_NAME_BYTES;
+        assert!(parse_export(&json!({"format": "pdf", "dir": "/x", "name": "x".repeat(max)})).is_ok());
+        assert!(err(json!({"format": "pdf", "dir": "/x", "name": "x".repeat(max + 1)})).contains("too long"));
         assert!(err(json!({"format": "pdf", "path": "/x/a.pdf", "name": "b"})).contains("already names the file"));
         // a JPEG folder's own name is only a default prefix: made safe, not refused
         let r = parse_export(&json!({"format": "jpeg", "path": "/x/Trip: 2024"})).unwrap();
         assert_eq!(r.name.as_deref(), Some("Trip_ 2024"));
+        // … by the same rule an asked-for name is checked with: what that rule takes is kept
+        let r = parse_export(&json!({"format": "jpeg", "path": "/x/Trip (2024).v2"})).unwrap();
+        assert_eq!(r.name.as_deref(), Some("Trip (2024).v2"));
+        assert_eq!(parse_export(&json!({"format": "jpeg", "path": "/x/Con"})).unwrap().name.as_deref(), Some("Con_"), "a device name gets a `_`");
+    }
+
+    /// `path` names the file exactly: what the name check would trim (blanks around the stem) or
+    /// the writer would lowercase (the extension) would be another file than the one asked for, on a
+    /// case-sensitive volume, so it is refused with the reason; surrounding blanks of the whole
+    /// parameter are not part of the path (the parameter is trimmed, as every text one is).
+    #[test]
+    fn a_path_is_written_exactly_or_refused() {
+        for (path, kind, ok) in [
+            ("/d/Show.pdf", "pdf", true),
+            ("/d/Show.PDF", "pdf", false),
+            ("/d/Show.Pdf", "pdf", false),
+            ("/d/Show .pdf", "pdf", false),
+            ("/d/ Show.pdf", "pdf", false),
+            ("/d/Show.pdf ", "pdf", true),
+            (" /d/Show.pdf", "pdf", true),
+            ("/d/X.MP4", "video", false),
+            ("/d/X.mp4", "video", true),
+            ("/d/X.mov", "video", true),
+            ("/d/X.MOV", "video", false),
+            ("/d/a.b.pdf", "pdf", true),
+            ("Show.pdf", "pdf", true),
+        ] {
+            let r = parse_export(&json!({"format": kind, "path": path}));
+            assert_eq!(r.is_ok(), ok, "{path:?}: {r:?}");
+            if let Ok(r) = r {
+                let stem = Path::new(path.trim()).file_stem().map(|s| s.to_string_lossy().to_string());
+                assert_eq!(r.name, stem, "{path:?}");
+            }
+        }
+        let e = err(json!({"format": "pdf", "path": "/d/Show .pdf"}));
+        assert!(e.contains("`path`") && e.contains("blanks around") && e.contains("“Show ”"), "{e}");
+        assert!(err(json!({"format": "pdf", "path": "/d/Show.PDF"})).contains("in lower case"));
+        assert!(err(json!({"format": "video", "path": "/d/X.MP4"})).contains("in lower case"));
+    }
+
+    /// A default name (a saved slideshow's name, a JPEG folder's) is made safe, never refused: names
+    /// the check would refuse (a device name, a slash, a long non-ASCII name, a leading dot) export
+    /// under a safe name. Without the default being made safe, each of these is an error naming a
+    /// limit the caller never passed.
+    #[test]
+    fn an_unsafe_default_name_exports_under_a_safe_one() {
+        let mut session = Session::with_demo();
+        let ids: Vec<PhotoId> = session.catalog.photos().take(1).map(|p| p.id).collect();
+        let dir = std::env::temp_dir().join(format!("lcc-slideshow-defaults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let req = parse_export(&json!({"format": "pdf", "dir": dir.display().to_string(), "size": 64})).unwrap();
+        assert_eq!(req.name, None);
+        for (default, file) in [
+            ("Con", "Con_.pdf"),
+            ("nul", "nul_.pdf"),
+            ("a/b:c", "a_b_c.pdf"),
+            (".hidden", "hidden.pdf"),
+            ("  ", "Slideshow.pdf"),
+            ("Trip (2024)", "Trip (2024).pdf"),
+        ] {
+            let job = req.prepare(&mut session, &ids, &Settings::default(), "", default).unwrap_or_else(|e| panic!("{default:?}: {e}"));
+            let files = job.run(&mut |_, _| true).unwrap();
+            assert_eq!(files, vec![dir.join(file).display().to_string()], "{default:?}");
+            assert!(dir.join(file).is_file());
+        }
+        // 100 CJK characters are 300 bytes: cut to the limit, at a character, and exported
+        let job = req.prepare(&mut session, &ids, &Settings::default(), "", &"日".repeat(100)).unwrap();
+        let files = job.run(&mut |_, _| true).unwrap();
+        let name = Path::new(&files[0]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        assert_eq!(name.chars().count(), crate::export::MAX_NAME_BYTES / 3);
+        // a name the request asked for is not a default: it is refused when it can't be used
+        let asked = parse_export(&json!({"format": "pdf", "dir": dir.display().to_string(), "name": "Con"}));
+        assert!(asked.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The names a parser accepts are the names it reads: a valid request goes through the parser and
+    /// the names it asked for are compared with [`EXPORT_KEYS`] / [`SLIDE_KEYS`], both ways (a key
+    /// read but not listed would be refused as unknown; one listed but never read would be ignored).
+    #[test]
+    fn the_listed_parameters_are_the_ones_the_parsers_read() {
+        let keys = |a: &Args| a.read.borrow().iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let mut listed: Vec<String> = EXPORT_KEYS.iter().map(|k| k.to_string()).collect();
+        listed.sort();
+        for body in
+            [json!({"format": "video", "dir": "/x"}), json!({"format": "video", "path": "/x/a.mp4", "codec": "h264", "ids": [1], "wait": true})]
+        {
+            let a = Args::new(&body);
+            parse_export_args(&a).unwrap();
+            assert_eq!(keys(&a), listed, "{body}");
+        }
+        let mut listed: Vec<String> = SLIDE_KEYS.iter().map(|k| k.to_string()).collect();
+        listed.sort();
+        for body in [json!({"id": 1}), json!({"title": "intro", "width": 64, "height": 64, "path": "/x.png", "template": "t", "settings": {}})] {
+            let a = Args::new(&body);
+            parse_slide_args(&a).unwrap();
+            assert_eq!(keys(&a), listed, "{body}");
+        }
+        // every listed key is accepted by the public parsers, and a name next to them is not
+        assert!(parse_export(&json!({"format": "pdf", "dir": "/x", "wait": false, "quality": 50, "fps": 30, "settings": {}})).is_ok());
+        for k in EXPORT_KEYS {
+            assert!(known_keys(&json!({ *k: 1 }), EXPORT_KEYS).is_ok(), "{k}");
+        }
+        assert!(known_keys(&json!({"exportKeyNobodyReads": 1}), EXPORT_KEYS).is_err());
     }
 
     /// Ambiguous requests, pinned: what each one means now (or that it is refused).
@@ -581,7 +743,7 @@ mod tests {
         // JPEG `path` is a folder: a file name there is refused, not made a folder named show.jpg
         assert!(err(json!({"format": "jpeg", "path": "/x/show.jpg"})).contains("is the folder"));
         assert!(err(json!({"format": "jpeg", "path": "/x/show.PDF"})).contains("is the folder"));
-        assert_eq!(parse_export(&json!({"format": "jpeg", "path": "/x/show.2024"})).unwrap().name.as_deref(), Some("show_2024"));
+        assert_eq!(parse_export(&json!({"format": "jpeg", "path": "/x/show.2024"})).unwrap().name.as_deref(), Some("show.2024"));
         // size with width + height: refused, not the pair silently winning
         assert!(err(json!({"format": "pdf", "path": "/x/a.pdf", "size": 800, "width": 100, "height": 100})).contains("not both"));
         // codec / container
@@ -702,6 +864,17 @@ mod tests {
         let v = run.run(job, &|_, _, _| {}).unwrap();
         assert_eq!(v["frames"], 3);
         assert_eq!(v["files"].as_array().map(Vec::len), Some(3));
+        assert_eq!((v["replaced"].as_array().map(Vec::len), v["stale"].as_array().map(Vec::len)), (Some(0), Some(0)), "nothing was there");
+        // again, over the files it made, from a shorter show: they are replaced, the longer set's tail is reported
+        let job = req.prepare(&mut session, &ids[..2], &s, "", "x").unwrap();
+        let run2 = ExportRun::new(9, Kind::Jpeg, &dir, job.len(), Arc::new(AtomicBool::new(false)));
+        let again = run2.run(job, &|_, _, _| {}).unwrap();
+        let names = |k: &str| -> Vec<String> {
+            let files = again[k].as_array().cloned().unwrap_or_default();
+            files.iter().filter_map(|f| f.as_str().and_then(|f| Path::new(f).file_name())).map(|n| n.to_string_lossy().to_string()).collect()
+        };
+        assert_eq!(names("replaced"), ["Show-001.jpg", "Show-002.jpg"]);
+        assert_eq!(names("stale"), ["Show-003.jpg"]);
         let j = run.json();
         assert_eq!((j["running"].as_bool(), j["cancelled"].as_bool(), j["done"].as_u64()), (Some(false), Some(false), Some(3)), "{j}");
         assert_eq!(j["result"], v);

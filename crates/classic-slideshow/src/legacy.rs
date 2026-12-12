@@ -23,8 +23,8 @@ use std::path::Path;
 use lcc_engine::bounded_read::{ReadError, read_bounded};
 use serde_json::Value;
 
-use crate::settings::{Anchor, Aspect, Settings, Template, TextOverlay, TitleScreen};
-use crate::tokens::TOKENS;
+use crate::settings::{Anchor, Aspect, MAX_OVERLAY_CHARS, MAX_TEXT_OVERLAYS, Settings, Template, TextOverlay, TitleScreen, normalized_template_name};
+use crate::tokens::canonical_token;
 
 /// The format tag the old template files carry.
 pub const TEMPLATE_FORMAT: &str = lcc_engine::legacy::SLIDESHOW_TEMPLATE_FORMAT;
@@ -34,10 +34,6 @@ pub const MAX_FILE: u64 = 256 * 1024;
 pub const MAX_FILES: usize = 1000;
 /// Directory entries looked at before giving up on a huge folder.
 const MAX_SCAN: usize = 20_000;
-/// Longest template name kept (characters).
-const NAME_MAX: usize = 80;
-/// Longest text (overlay, plate, watermark) kept (characters).
-const TEXT_MAX: usize = 2000;
 
 /// Where in the old settings a token (or a text) sat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +145,7 @@ fn flag(o: &Value, k: &str) -> Option<bool> {
 }
 
 fn clip(s: &str) -> String {
-    s.chars().take(TEXT_MAX).collect()
+    s.chars().take(MAX_OVERLAY_CHARS).collect()
 }
 
 fn text(o: &Value, k: &str) -> Option<String> {
@@ -160,13 +156,8 @@ fn text(o: &Value, k: &str) -> Option<String> {
 fn color(o: &Value, k: &str) -> Option<[u8; 3]> {
     match o.get(k)? {
         Value::String(s) => {
-            let h = s.trim().strip_prefix('#').unwrap_or(s.trim());
-            // (`from_str_radix` takes a leading `+`: `#+f+f+f` is not a colour)
-            if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let byte = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
-            Some([byte(0)?, byte(2)?, byte(4)?])
+            // the app's one hex-colour reader (it refuses what `from_str_radix` would take, a leading `+`)
+            lcc_color::Rgb8::from_hex(s.trim()).map(|c| [c.0, c.1, c.2])
         }
         Value::Array(a) if a.len() == 3 => {
             let mut c = [0u8; 3];
@@ -211,7 +202,7 @@ pub fn convert_tokens(template: &str, place: Place, notes: &mut Vec<Note>) -> St
             Some((b, a)) => (b.trim().to_ascii_lowercase(), Some(a)),
             None => (name.trim().to_ascii_lowercase(), None),
         };
-        let module_token = TOKENS.iter().find(|t| t.eq_ignore_ascii_case(&base));
+        let module_token = canonical_token(&base);
         match (base.as_str(), arg) {
             // `{date:%d.%m.%Y}` had a format; the module's {Date} has none
             ("date", arg) => {
@@ -229,7 +220,7 @@ pub fn convert_tokens(template: &str, place: Place, notes: &mut Vec<Note>) -> St
             }
             (_, None) if module_token.is_some() => {
                 out.push('{');
-                out.push_str(module_token.copied().unwrap_or_default());
+                out.push_str(module_token.unwrap_or_default());
                 out.push('}');
             }
             _ => {
@@ -435,7 +426,7 @@ fn overlays(s: &mut Settings, o: &Value, notes: &mut Vec<Note>) {
         v.texts = list
             .iter()
             .filter(|t| t.is_object())
-            .take(32)
+            .take(MAX_TEXT_OVERLAYS)
             .enumerate()
             .map(|(i, t)| {
                 let d = TextOverlay::default();
@@ -536,12 +527,6 @@ pub fn settings_from(old: &OldSections<'_>, photo_file: &dyn Fn(u64) -> Option<S
     settings_from_noted(old, photo_file).0
 }
 
-fn clean_name(name: &str) -> Option<String> {
-    let n: String = name.trim().chars().filter(|c| !c.is_control()).take(NAME_MAX).collect();
-    let n = n.trim().to_string();
-    (!n.is_empty()).then_some(n)
-}
-
 /// A template read from a document or a file, and what did not carry over.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Imported {
@@ -558,8 +543,8 @@ pub fn template_from_doc_noted(doc: &Value, photo_file: &dyn Fn(u64) -> Option<S
     let name = o
         .get("name")
         .and_then(Value::as_str)
-        .and_then(clean_name)
-        .or_else(|| fallback_name.and_then(clean_name))
+        .and_then(normalized_template_name)
+        .or_else(|| fallback_name.and_then(normalized_template_name))
         .ok_or("the template has no name")?;
     if let Some(f) = o.get("format") {
         if f.as_str() != Some(TEMPLATE_FORMAT) {
@@ -580,7 +565,7 @@ pub fn template_from_doc_noted(doc: &Value, photo_file: &dyn Fn(u64) -> Option<S
     }
     let settings = o.get("settings").ok_or("not a slideshow template (no settings)")?;
     let settings = Settings::from_json(settings)?;
-    let folder = o.get("folder").and_then(Value::as_str).and_then(clean_name);
+    let folder = o.get("folder").and_then(Value::as_str).and_then(normalized_template_name);
     Ok(Imported { template: Template { name, folder, settings }, notes: Vec::new() })
 }
 
@@ -703,6 +688,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::settings::MAX_NAME_CHARS;
 
     /// A scratch folder of this test (removed first, so a crashed earlier run leaves nothing behind).
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -934,8 +920,8 @@ mod tests {
         // a document read from memory has no file to take a name from
         assert!(template_from_doc(&json!({"format": TEMPLATE_FORMAT, "version": 1})).is_err());
         // a name is cut at 80 characters and loses its control characters (the retired reader refused such a name, so no old file has one)
-        let long = json!({"format": TEMPLATE_FORMAT, "version": 1, "name": format!("{}\n{}", "n".repeat(NAME_MAX), "m")});
-        assert_eq!(template_from_doc(&long).unwrap().name, "n".repeat(NAME_MAX));
+        let long = json!({"format": TEMPLATE_FORMAT, "version": 1, "name": format!("{}\n{}", "n".repeat(MAX_NAME_CHARS), "m")});
+        assert_eq!(template_from_doc(&long).unwrap().name, "n".repeat(MAX_NAME_CHARS));
         let _ = std::fs::remove_dir_all(&dir);
 
         let with = |v: Value| json!({"format": TEMPLATE_FORMAT, "name": "x", "version": v});
@@ -1016,10 +1002,10 @@ mod tests {
         assert_eq!(sections(&json!({"showWatermark": true, "watermark": "© me"})).overlays.watermark, "© me");
         assert_eq!(sections(&json!({"showWatermark": true, "watermark": "  "})).overlays.watermark, "");
         // text is cut where every other legacy text is
-        let long = "w".repeat(TEXT_MAX + 50);
-        assert_eq!(sections(&json!({"showWatermark": true, "watermark": long})).overlays.watermark.chars().count(), TEXT_MAX);
-        assert_eq!(sections(&json!({"showWatermark": true, "watermark": {"text": long}})).overlays.watermark.chars().count(), TEXT_MAX);
-        assert_eq!(sections(&json!({"identityPlate": {"text": long}})).overlays.plate_text.chars().count(), TEXT_MAX);
+        let long = "w".repeat(MAX_OVERLAY_CHARS + 50);
+        assert_eq!(sections(&json!({"showWatermark": true, "watermark": long})).overlays.watermark.chars().count(), MAX_OVERLAY_CHARS);
+        assert_eq!(sections(&json!({"showWatermark": true, "watermark": {"text": long}})).overlays.watermark.chars().count(), MAX_OVERLAY_CHARS);
+        assert_eq!(sections(&json!({"identityPlate": {"text": long}})).overlays.plate_text.chars().count(), MAX_OVERLAY_CHARS);
         // title screens: no `content` is the identity plate; a plate screen carries no text
         let (s, _) = noted(None, None, None, Some(&json!({"intro": {"enabled": true, "text": "ignored"}, "ending": {"content": "none"}})));
         assert!(s.titles.intro.plate && s.titles.intro.text.is_empty());
@@ -1090,6 +1076,43 @@ mod tests {
         assert_eq!(tokens("{").0, "{");
         assert_eq!(tokens("{}"), ("{}".to_string(), vec![]));
         assert_eq!(tokens("{{file}").0, "{{file}", "the inner brace belongs to the name");
+    }
+
+    /// The migration decides what a token becomes by the module's own token table
+    /// ([`crate::tokens`]): whatever it writes is a token that expands, for every name the module
+    /// has and every renamed old one, and a name the module lacks is kept as typed and reported.
+    #[test]
+    fn the_migration_reads_the_modules_token_table() {
+        let mut old: Vec<String> =
+            crate::tokens::TOKENS.iter().flat_map(|n| [n.to_ascii_lowercase(), n.to_ascii_uppercase(), n.to_string()]).collect();
+        old.extend(["file", "name", "filename", "shutter", "exposure", "date:%d.%m.%Y"].map(String::from));
+        for name in &old {
+            let (out, notes) = tokens(&format!("{{{name}}}"));
+            assert!(!out.contains("{{"), "{name}: {out}");
+            // every `{X}` written is a token of the module, spelled as the module spells it
+            for piece in out.split('{').skip(1) {
+                let written = piece.split('}').next().unwrap_or_default();
+                assert_eq!(crate::tokens::canonical_token(written), Some(written), "{name} became {out}");
+            }
+            assert!(notes.iter().all(|n| !matches!(n, Note::NoCounterpart { .. })), "{name}: {notes:?}");
+        }
+        // what the module lacks stays as typed, with a note
+        for lacking in ["folder", "city", "seq", "Filenames"] {
+            let (out, notes) = tokens(&format!("{{{lacking}}}"));
+            assert_eq!(out, format!("{{{lacking}}}"));
+            assert_eq!(notes.len(), 1, "{lacking}");
+        }
+    }
+
+    /// An old list of text lines is cut at the same limit settings hold (at, below, above it).
+    #[test]
+    fn old_text_lines_are_cut_at_the_settings_limit() {
+        for (n, kept) in
+            [(MAX_TEXT_OVERLAYS - 1, MAX_TEXT_OVERLAYS - 1), (MAX_TEXT_OVERLAYS, MAX_TEXT_OVERLAYS), (MAX_TEXT_OVERLAYS + 1, MAX_TEXT_OVERLAYS)]
+        {
+            let texts: Vec<Value> = (0..n).map(|i| json!({"text": format!("t{i}")})).collect();
+            assert_eq!(sections(&json!({"texts": texts})).overlays.texts.len(), kept, "{n}");
+        }
     }
 
     #[test]

@@ -53,48 +53,62 @@ impl SlideInfo {
         }
     }
 
+    /// The value of the token `token` (any case), `None` when the module has no such token.
     fn value(&self, token: &str) -> Option<String> {
-        Some(match token.to_ascii_lowercase().as_str() {
-            "filename" => self.filename.clone(),
-            "title" => self.title.clone(),
-            "caption" => self.caption.clone(),
-            "rating" => "★".repeat(usize::from(self.rating.min(5))),
-            "date" => self.date.clone(),
-            "camera" => self.camera.clone(),
-            "lens" => self.lens.clone(),
-            "iso" => self.iso.clone(),
-            "exposure" => self.exposure.clone(),
-            "aperture" => self.aperture.clone(),
-            "focal" => self.focal.clone(),
-            "creator" => self.creator.clone(),
-            "copyright" => self.copyright.clone(),
-            "location" => self.location.clone(),
-            "sequence" => self.sequence.to_string(),
-            "total" => self.total.to_string(),
-            _ => return None,
-        })
+        lookup(token).map(|t| (t.value)(self))
     }
 }
 
-/// Token names, for the UI's token menu.
-pub const TOKENS: &[&str] = &[
-    "Filename",
-    "Title",
-    "Caption",
-    "Rating",
-    "Date",
-    "Camera",
-    "Lens",
-    "ISO",
-    "Exposure",
-    "Aperture",
-    "Focal",
-    "Creator",
-    "Copyright",
-    "Location",
-    "Sequence",
-    "Total",
+/// One token: its name as the token menu shows it, and what it expands to for a photo.
+struct Token {
+    name: &'static str,
+    value: fn(&SlideInfo) -> String,
+}
+
+/// Every token the module has: the one list [`TOKENS`] (the UI's menu), [`canonical_token`] (what the
+/// retired settings' migration looks tokens up in) and [`expand`] all read, so a token added here is
+/// in all of them and a name can't be in one and not expand.
+const TABLE: &[Token] = &[
+    Token { name: "Filename", value: |i| i.filename.clone() },
+    Token { name: "Title", value: |i| i.title.clone() },
+    Token { name: "Caption", value: |i| i.caption.clone() },
+    Token { name: "Rating", value: |i| "★".repeat(usize::from(i.rating.min(5))) },
+    Token { name: "Date", value: |i| i.date.clone() },
+    Token { name: "Camera", value: |i| i.camera.clone() },
+    Token { name: "Lens", value: |i| i.lens.clone() },
+    Token { name: "ISO", value: |i| i.iso.clone() },
+    Token { name: "Exposure", value: |i| i.exposure.clone() },
+    Token { name: "Aperture", value: |i| i.aperture.clone() },
+    Token { name: "Focal", value: |i| i.focal.clone() },
+    Token { name: "Creator", value: |i| i.creator.clone() },
+    Token { name: "Copyright", value: |i| i.copyright.clone() },
+    Token { name: "Location", value: |i| i.location.clone() },
+    Token { name: "Sequence", value: |i| i.sequence.to_string() },
+    Token { name: "Total", value: |i| i.total.to_string() },
 ];
+
+fn lookup(name: &str) -> Option<&'static Token> {
+    TABLE.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+}
+
+/// The module's spelling of the token `name` (any case, no braces: `iso` → `ISO`), `None` when the
+/// module has no such token.
+pub fn canonical_token(name: &str) -> Option<&'static str> {
+    lookup(name).map(|t| t.name)
+}
+
+const fn names() -> [&'static str; TABLE.len()] {
+    let mut out = [""; TABLE.len()];
+    let mut i = 0;
+    while i < TABLE.len() {
+        out[i] = TABLE[i].name;
+        i += 1;
+    }
+    out
+}
+
+/// Token names, for the UI's token menu (the names of the table [`expand`] reads).
+pub const TOKENS: &[&str] = &names();
 
 /// Fill the `{Token}`s of `template` from `info`; unknown tokens pass through, and text around
 /// empty values is left as written.
@@ -138,5 +152,24 @@ mod tests {
         assert_eq!(expand("open { brace", &info), "open { brace");
         assert_eq!(expand("ünï{Filename}çødé", &info), "ünïa.jpgçødé");
         assert_eq!(expand("{", &info), "{");
+    }
+
+    /// The menu's list, the lookup and the expansion are one table: every name in [`TOKENS`] is
+    /// found in any case and expands (never left as typed), and a name that isn't in it isn't found.
+    #[test]
+    fn the_token_menu_the_lookup_and_the_expansion_are_one_table() {
+        let info = SlideInfo { rating: 1, sequence: 1, total: 1, filename: "f".into(), ..Default::default() };
+        assert_eq!(TOKENS.len(), TABLE.len());
+        assert_eq!(TOKENS.len(), 16);
+        for name in TOKENS {
+            for spelled in [name.to_string(), name.to_ascii_lowercase(), name.to_ascii_uppercase()] {
+                assert_eq!(canonical_token(&spelled), Some(*name), "{spelled}");
+                assert_ne!(expand(&format!("{{{spelled}}}"), &info), format!("{{{spelled}}}"), "{spelled} must expand, even when its value is empty");
+            }
+        }
+        for not in ["", "Nope", "Filenames", "File", " Filename", "Filename "] {
+            assert_eq!(canonical_token(not), None, "{not:?}");
+            assert_eq!(expand(&format!("{{{not}}}"), &info), format!("{{{not}}}"), "{not:?}");
+        }
     }
 }

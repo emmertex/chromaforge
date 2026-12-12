@@ -4757,6 +4757,7 @@ dependencies = [
  "lcc-brand",
  "lcc-catalog",
  "lcc-codecs",
+ "lcc-color",
  "lcc-engine",
  "lcc-fuzzkit",
  "lcc-pdf",
