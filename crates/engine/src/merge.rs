@@ -1340,19 +1340,22 @@ impl Session {
     }
 
     /// The bracket size of an HDR panorama of `sources` from the exposures the catalog keeps (shutter, ISO, aperture,
-    /// as [`lcc_merge::frame::exif_exposure`] reads them from the files): `None` when a photo has none.
+    /// as [`lcc_merge::frame::exif_exposure`] reads them from the files, and the exposure compensation): `None` when a photo has neither.
     fn bracket_from_catalog(&self, sources: &[(PhotoId, String)]) -> Option<usize> {
-        let ev: Option<Vec<f64>> = sources
+        let shots: Option<Vec<BracketExposure>> = sources
             .iter()
             .map(|(id, _)| {
                 let m = &self.catalog.photo(*id)?.meta;
-                let t = m.shutter_seconds().filter(|t| *t > 0.0 && t.is_finite())?;
-                let iso = m.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
-                let n = m.aperture.map(f64::from).filter(|n| *n > 0.0 && n.is_finite()).unwrap_or(1.0);
-                Some((t * iso / (n * n)).log2()).filter(|ev| ev.is_finite())
+                let ev = m.shutter_seconds().filter(|t| *t > 0.0 && t.is_finite()).and_then(|t| {
+                    let iso = m.iso.filter(|i| *i > 0).unwrap_or(100) as f64;
+                    let n = m.aperture.map(f64::from).filter(|n| *n > 0.0 && n.is_finite()).unwrap_or(1.0);
+                    Some((t * iso / (n * n)).log2()).filter(|ev| ev.is_finite())
+                });
+                let bias = m.exposure_bias.map(f64::from).filter(|b| b.is_finite());
+                (ev.is_some() || bias.is_some()).then_some(BracketExposure { ev, bias })
             })
             .collect();
-        ev.as_deref().and_then(detect_bracket)
+        shots.as_deref().and_then(detect_bracket)
     }
 
     /// Whether `ids` can be merged as one pixel-shift series: their headers are read (not their pixels), so a front end
