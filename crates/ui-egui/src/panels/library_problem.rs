@@ -953,7 +953,8 @@ fn with_open_progress<T>(task: &lcc_engine::activity::TaskHandle, open: impl FnO
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let fraction = match (lcc_engine::library::migration_progress(), lcc_engine::library::open_progress()) {
                         (Some(m), _) => Some(m.fraction()),
-                        (None, Some(o)) => Some(o.fraction()),
+                        // (nothing measured: the row keeps what it last showed)
+                        (None, Some(o)) => o.measured().then(|| o.fraction()),
                         (None, None) => None,
                     };
                     if let Some(f) = fraction.filter(|f| f.is_finite()) {
@@ -1113,7 +1114,8 @@ fn opening_window(ctx: &egui::Context, path: &str) {
 }
 
 /// The opening window's bar (fraction, text): an upgrade's own progress, else how far the read of the catalog has come
-/// (its bytes, then its photo records, counted), else (nothing measured yet, `time` in seconds) a sweep.
+/// (its bytes, then its photo records, counted), else (nothing measured yet, `time` in seconds) a sweep: with what is read
+/// while the read has nothing to count (a store read in pieces before its photos, its tables after them).
 pub(crate) fn opening_bar(
     migration: &Option<lcc_engine::catalog::progress::MigrationProgress>,
     open: Option<&lcc_engine::catalog::progress::OpenProgress>,
@@ -1121,6 +1123,11 @@ pub(crate) fn opening_bar(
 ) -> (f32, String) {
     use lcc_engine::catalog::progress::{MigrationPhase, OpenPhase};
     let count = |n: u64| crate::panels::grid::group_digits(usize::try_from(n).unwrap_or(usize::MAX));
+    let sweep = || {
+        // the bar sweeps back and forth so it is alive (the window repaints while it is up)
+        let x = if time.is_finite() { (time * 0.4).rem_euclid(1.0) as f32 } else { 0.0 };
+        if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }
+    };
     match (migration, open) {
         (Some(p), _) => {
             let label = crate::i18n::tr(p.phase.label());
@@ -1128,6 +1135,7 @@ pub(crate) fn opening_bar(
                 if p.phase == MigrationPhase::Writing { format!("{label}… {} / {}", count(p.done), count(p.total)) } else { format!("{label}…") };
             (p.fraction(), text)
         }
+        (None, Some(o)) if !o.measured() => (sweep(), format!("{}…", crate::i18n::tr(o.phase.label()))),
         (None, Some(o)) => {
             let label = crate::i18n::tr(o.phase.label());
             let text = match o.phase {
@@ -1139,11 +1147,7 @@ pub(crate) fn opening_bar(
             };
             (o.fraction(), text)
         }
-        (None, None) => {
-            // nothing to measure yet: the bar sweeps back and forth so it is alive (the window repaints while it is up)
-            let x = if time.is_finite() { (time * 0.4).rem_euclid(1.0) as f32 } else { 0.0 };
-            (if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }, crate::i18n::tr("Starting…").to_string())
-        }
+        (None, None) => (sweep(), crate::i18n::tr("Starting…").to_string()),
     }
 }
 

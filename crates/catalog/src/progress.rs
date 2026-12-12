@@ -141,6 +141,8 @@ pub enum OpenPhase {
     Reading,
     /// The photo records read and decoded: `done` of `total` photos.
     Photos,
+    /// What follows the photos (albums, stacks, previews and the rest): not counted.
+    Rest,
 }
 
 impl OpenPhase {
@@ -148,6 +150,7 @@ impl OpenPhase {
         match self {
             OpenPhase::Reading => "Reading the catalog",
             OpenPhase::Photos => "Reading photo records",
+            OpenPhase::Rest => "Reading albums and the rest of the catalog",
         }
     }
 }
@@ -165,6 +168,17 @@ pub struct OpenProgress {
 }
 
 impl OpenProgress {
+    /// Whether [`OpenProgress::fraction`] measures anything now. Not while a store read in pieces is opened and its
+    /// first tables read (nothing to count until the photos: `Reading` with no total), nor after the photos: a bar
+    /// that stood still at the start or the end there looked like a stopped open (issue #2244).
+    pub fn measured(&self) -> bool {
+        match self.phase {
+            OpenPhase::Reading => self.total > 0,
+            OpenPhase::Photos => true,
+            OpenPhase::Rest => false,
+        }
+    }
+
     /// 0..=1 over the whole load: the bytes read into memory take the first half when the store was read that way, the
     /// photo records the rest (or all of it, for a store read from the file a piece at a time).
     pub fn fraction(&self) -> f32 {
@@ -173,6 +187,7 @@ impl OpenProgress {
             (OpenPhase::Reading, _) => 0.5 * within,
             (OpenPhase::Photos, true) => 0.5 + 0.5 * within,
             (OpenPhase::Photos, false) => within,
+            (OpenPhase::Rest, _) => 1.0,
         }
     }
 }
@@ -238,11 +253,14 @@ mod open_tests {
         ];
         assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
         assert_eq!(steps[4], 1.0);
-        // read a piece at a time: the photos are the whole bar
+        // read a piece at a time: nothing measured until the photos, which are the whole bar, nor after them
+        assert!(!OpenProgress { library: String::new(), phase: OpenPhase::Reading, done: 0, total: 0, read_first: false }.measured());
+        assert!(!OpenProgress { library: String::new(), phase: OpenPhase::Rest, done: 0, total: 0, read_first: true }.measured());
+        assert!(OpenProgress { library: String::new(), phase: OpenPhase::Photos, done: 0, total: 0, read_first: false }.measured());
         assert_eq!(at(OpenPhase::Photos, 5, 10, false), 0.5);
         // hostile counts: nothing past the ends, no NaN
         for (d, t) in [(0, 0), (u64::MAX, 1), (1, u64::MAX), (u64::MAX, u64::MAX)] {
-            for p in [OpenPhase::Reading, OpenPhase::Photos] {
+            for p in [OpenPhase::Reading, OpenPhase::Photos, OpenPhase::Rest] {
                 for r in [true, false] {
                     let f = at(p, d, t, r);
                     assert!((0.0..=1.0).contains(&f), "{p:?} {d}/{t}: {f}");

@@ -1756,5 +1756,16 @@ fn an_edit_looks_again_only_at_the_photos_it_changed_and_finds_what_a_whole_look
     x.s.denoise_reindex();
     assert!(x.s.denoise.looked_at - before > 10, "a whole look goes through every photo");
     assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "and finds the same");
+
+    // a change to more photos than are looked at one by one (each a look at a file, slow on an external disk or a
+    // share): the one listing of the whole look instead, which finds the same
+    x.s.denoise_reindex();
+    x.s.denoise.reindex_max = 3;
+    let all: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    x.s.execute("photo.rate", &json!({"ids": all, "rating": 2})).unwrap();
+    assert!(x.s.catalog.touched_since(x.s.denoise.reindexed.unwrap().0).is_some_and(|t| t.len() > 3));
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert!(x.s.denoise.looked_at - before > 10, "a change to many photos is one whole look");
     let _ = std::fs::remove_dir_all(&x.dir);
 }

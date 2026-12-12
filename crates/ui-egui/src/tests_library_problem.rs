@@ -301,6 +301,14 @@ fn the_opening_bar_counts_the_read_and_names_an_update_only_while_one_runs() {
         let (f, _) = opening_bar(&None, None, t);
         assert!((0.0..=1.0).contains(&f), "{t}: {f}");
     }
+    // a store read in pieces, before its photos and after them: nothing to count, so the bar sweeps (a bar standing
+    // at 0 % or at the last photo looked stopped) and says what is read
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.9);
+    assert!(a != b && !text.contains('%'), "{a} {b} {text}");
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.9);
+    assert!(a != b && !text.contains('/'), "{a} {b} {text}");
     // hostile counts
     for (d, t) in [(u64::MAX, 1), (0, 0), (1, u64::MAX)] {
         let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, d, t, true)), 0.0);

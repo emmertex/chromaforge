@@ -219,8 +219,8 @@ pub struct CatalogDb {
     head_behind: bool,
     /// The `seq` the store holds (`meta.seq`) as of the last open, load or checkpoint.
     stored_seq: u64,
-    /// The largest store a load reads into memory first ([`MEMORY_LOAD_MAX`]; tests make it smaller).
-    memory_max: u64,
+    /// The largest store a load reads into memory first, set by tests (otherwise [`load_memory_max`]).
+    memory_max: Option<u64>,
 }
 
 /// What a checkpoint wrote.
@@ -318,9 +318,29 @@ impl redb::StorageBackend for SyncedFile {
     }
 }
 
-/// The largest store [`CatalogDb::load`] reads into memory first; a larger one is read from the
-/// file page by page, as before.
+/// The largest store [`CatalogDb::load`] reads into memory first when the computer's memory isn't known (and always on a
+/// 32-bit system); a larger one is read in pieces ([`ChunkedFile`]).
 const MEMORY_LOAD_MAX: u64 = if cfg!(target_pointer_width = "64") { 4 << 30 } else { 256 << 20 };
+
+/// The least [`load_memory_for`] gives a load, however little memory the computer has.
+const MEMORY_LOAD_MIN: u64 = 256 << 20;
+
+/// The largest store a load reads into memory first on this computer ([`load_memory_for`]).
+fn load_memory_max() -> u64 {
+    load_memory_for(lcc_sysmem::total_memory())
+}
+
+/// The largest store a load reads into memory first (and the most a larger one keeps of its pieces), for a computer with
+/// `total` bytes of memory: half of it. A library of 386,000 photos has a 5 GB store (issue #2244): on a computer of 16
+/// GB or more it is read front to back in one pass, the quickest read there is on a hard disk or a share, where a fixed
+/// 4 GiB left it to pieces, part of them read a page at a time. The memory is the load's only, let go when it ends.
+/// Unknown memory, or a 32-bit system: [`MEMORY_LOAD_MAX`].
+pub(crate) fn load_memory_for(total: Option<u64>) -> u64 {
+    match total {
+        Some(total) if cfg!(target_pointer_width = "64") => (total / 2).max(MEMORY_LOAD_MIN),
+        _ => MEMORY_LOAD_MAX,
+    }
+}
 
 /// The store file's bytes in memory, as redb's storage for one load.
 ///
@@ -398,9 +418,11 @@ impl redb::StorageBackend for MemFile {
     }
 
     fn set_len(&self, len: u64) -> std::io::Result<()> {
-        let len = usize::try_from(len).ok().filter(|l| *l as u64 <= MEMORY_LOAD_MAX.saturating_mul(2));
-        let len = len.ok_or_else(|| std::io::Error::other("the store's copy in memory can't grow that far"))?;
         let mut bytes = self.bytes_mut();
+        // (twice what it holds, or of the fixed limit: a copy read on a computer with much memory may be larger than that)
+        let most = MEMORY_LOAD_MAX.max(bytes.len() as u64).saturating_mul(2);
+        let len = usize::try_from(len).ok().filter(|l| *l as u64 <= most);
+        let len = len.ok_or_else(|| std::io::Error::other("the store's copy in memory can't grow that far"))?;
         let more = len.saturating_sub(bytes.len());
         bytes.try_reserve(more).map_err(std::io::Error::other)?;
         bytes.resize(len, 0);
@@ -430,9 +452,11 @@ const CHUNK: u64 = 4 << 20;
 /// redb walks a table in key order, and the pages of a large store's tables lie all over its file: asked one page at a
 /// time, every page is a seek on a hard disk and a round trip on a network share. A library of 386,000 photos in a
 /// 5 GB store on an external hard disk took 38 minutes to open that way (issue #2244). In pieces, each part of the file
-/// that the load needs is read once, in one go: a few hundred seeks instead of a million. Only the parts the load
-/// touches are read (not the secondary indexes, nor the free space of a store that has shrunk), and what doesn't fit in
-/// `budget` is read as asked, as before. Writes go to the file (redb marks a store open), and the pieces they touch are
+/// that the load needs is read once, in one go, while the pieces fit in `budget`: only the parts the load touches are
+/// read (not the secondary indexes, nor the free space of a store that has shrunk). A store is read this way only when
+/// it is larger than the budget ([`load_memory_for`]: half the computer's memory), so the pieces can run out: from then
+/// on a page in a piece not held is read as asked, a page at a time, as before. How much of the load that is depends on
+/// how much larger than the budget the store is; the log line at the end of the load says what was read. Writes go to the file (redb marks a store open), and the pieces they touch are
 /// let go, so a read never sees old bytes.
 pub(crate) struct ChunkedFile<B: redb::StorageBackend> {
     inner: B,
@@ -644,7 +668,7 @@ impl CatalogDb {
             counters_lifted: false,
             head_behind: false,
             stored_seq: 0,
-            memory_max: MEMORY_LOAD_MAX,
+            memory_max: None,
         }
     }
 
@@ -665,15 +689,15 @@ impl CatalogDb {
     /// into memory to `report`.
     fn load_handle(&self, report: &crate::progress::Opening) -> Result<(Database, Option<Arc<FileReads>>)> {
         let t = web_time::Instant::now();
-        let opened =
-            MemFile::read_reporting(&self.path, self.memory_max, &|done, total| report.set(crate::progress::OpenPhase::Reading, done, total))
-                .map_err(dberr)
-                .and_then(|mem| {
-                    let bytes = mem.bytes().len();
-                    let mut b = Database::builder();
-                    b.set_cache_size(64 << 20);
-                    b.create_with_backend(mem).map(|db| (db, bytes)).map_err(dberr)
-                });
+        let memory_max = self.memory_max.unwrap_or_else(load_memory_max);
+        let opened = MemFile::read_reporting(&self.path, memory_max, &|done, total| report.set(crate::progress::OpenPhase::Reading, done, total))
+            .map_err(dberr)
+            .and_then(|mem| {
+                let bytes = mem.bytes().len();
+                let mut b = Database::builder();
+                b.set_cache_size(64 << 20);
+                b.create_with_backend(mem).map(|db| (db, bytes)).map_err(dberr)
+            });
         match opened {
             Ok((db, bytes)) => {
                 log::info!("catalog: read {} ({bytes} bytes) in {:.0} ms", self.path.display(), t.elapsed().as_secs_f64() * 1e3);
@@ -681,8 +705,13 @@ impl CatalogDb {
             }
             Err(e) => {
                 // (whatever the reason, the file is opened as itself next: what is wrong with it is said by that open)
-                log::info!("catalog: reading {} in pieces of {} MiB ({e})", self.path.display(), CHUNK >> 20);
-                let (db, reads) = open_database_chunked(&self.path, self.memory_max)?;
+                log::info!(
+                    "catalog: reading {} in pieces of {} MiB, up to {} MiB of them kept ({e})",
+                    self.path.display(),
+                    CHUNK >> 20,
+                    memory_max >> 20
+                );
+                let (db, reads) = open_database_chunked(&self.path, memory_max)?;
                 Ok((db, Some(reads)))
             }
         }
@@ -691,7 +720,7 @@ impl CatalogDb {
     /// Make the largest store a load reads into memory first `max` bytes (tests: a small store is then read in pieces).
     #[cfg(test)]
     pub(crate) fn set_memory_max(&mut self, max: u64) {
-        self.memory_max = max;
+        self.memory_max = Some(max);
     }
 
     pub fn path(&self) -> &Path {
@@ -895,6 +924,8 @@ impl CatalogDb {
         }
         flush(&mut batch, &mut cat, &mut bad, &mut misfiled)?;
         report.set(crate::progress::OpenPhase::Photos, seen, photo_count.max(seen));
+        // (the tables after the photos aren't counted: the window says what is read and keeps moving)
+        report.set(crate::progress::OpenPhase::Rest, 0, 0);
 
         /// Read the records of `t`; `put` gets each one with its key and says whether it is filed under the id it holds
         /// (a record that isn't is left alone in the store and counted, never put over the record of the real key).

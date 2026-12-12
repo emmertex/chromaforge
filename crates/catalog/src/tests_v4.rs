@@ -467,6 +467,25 @@ fn a_store_too_large_for_memory_loads_the_same_catalog_read_in_pieces() {
     assert_eq!((r.failed, again.to_snapshot()), (0, want));
 }
 
+/// Issue #2244: the reporter's 5.1 GB store, on a computer of 16 GB or more (theirs has 64), is read into memory front to
+/// back in one pass rather than in pieces some of which run out; a computer that doesn't say keeps the fixed limit, and
+/// no figure for the memory panics or gives a load nothing.
+#[test]
+fn a_store_of_five_gigabytes_is_read_whole_on_a_computer_with_the_memory_for_it() {
+    use crate::db::load_memory_for;
+    let store = 5_111_705_600u64;
+    if cfg!(target_pointer_width = "64") {
+        assert!(load_memory_for(Some(64 << 30)) >= store);
+        assert!(load_memory_for(Some(16 << 30)) >= store);
+        assert!(load_memory_for(Some(8 << 30)) <= 4 << 30, "half an 8 GB computer at most");
+        assert_eq!(load_memory_for(None), 4 << 30);
+    }
+    for total in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let max = load_memory_for(total);
+        assert!(max >= 256 << 20, "{total:?}: {max}");
+    }
+}
+
 /// [`crate::db::ChunkedFile`] as redb's storage: every read gives the file's bytes whichever pieces it spans, each
 /// piece is read from the file once, a write is seen by the next read, what doesn't fit the budget is read as asked,
 /// and no offset or length redb could ask for panics.
