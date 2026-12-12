@@ -79,7 +79,7 @@ fn merge_memory_fallback_is_representable_on_32_bit_targets() {
 
 #[test]
 fn panorama_memory_estimate_allows_projected_canvas_larger_than_source_area() {
-    use crate::merge::{MergeKind, estimate_merge_working_bytes_with_budget};
+    use crate::merge::{MergeKind, estimate_merge_working_bytes};
     use lcc_merge::{Frame, PanoOptions, Projection};
 
     let frames: Vec<Frame> = lcc_merge::synth::pano_views(240, 180, 210.0, &[-35.0, 0.0, 35.0])
@@ -103,11 +103,65 @@ fn panorama_memory_estimate_allows_projected_canvas_larger_than_source_area() {
     assert!(bounded_pixels <= source_pixels, "bounded canvas uses {bounded_pixels} pixels above its {source_pixels}-pixel limit");
     assert!(bounded_pixels < output_pixels, "the native canvas should be scaled down to fit the pixel limit");
 
-    let estimated = estimate_merge_working_bytes_with_budget(&MergeKind::Panorama { pano: options }, &[(240, 180); 3], None, usize::MAX).unwrap();
+    // the plan leaves room for the photos and a panorama of at least one photo's size: the canvas itself is held at run
+    // time to what memory leaves (above), so the native canvas does not decide whether the merge may run (#2238)
+    let estimated = estimate_merge_working_bytes(&MergeKind::Panorama { pano: options }, &[(240, 180); 3], None).unwrap();
+    let one_photo = 240 * 180;
     assert!(
-        estimated >= output_pixels.checked_mul(68).unwrap(),
-        "estimated panorama working set {estimated} must cover at least the output blend buffer for {output_pixels} pixels"
+        estimated >= source_pixels * 12 + one_photo * 36 && estimated >= one_photo * 68,
+        "estimated panorama working set {estimated} must cover the photos and a one-photo canvas"
     );
+}
+
+/// Issue #2238: a 15-photo HDR panorama (five brackets of three 45 MP raws) was refused as soon as a projection was
+/// picked. Its preview reads four photos at a time, its full merge one bracket at a time, and the stitch holds its
+/// canvas to the memory left: on a 16 GB computer both run, and photos too many for memory are read smaller instead of
+/// the merge being refused.
+#[test]
+fn a_large_hdr_panorama_fits_in_memory_instead_of_being_refused() {
+    use crate::merge::{MIN_WORK_EDGE, MergeKind, estimate_merge_working_bytes, plan_merge_memory};
+    use lcc_merge::{PanoOptions, Projection};
+    let gib = 1usize << 30;
+    // 16 GB: three quarters, less the app's 4 GB cache budget
+    let available = 8 * gib;
+    let photo = (8256u32, 5504u32);
+    for projection in [Projection::Auto, Projection::Spherical, Projection::Cylindrical, Projection::Perspective] {
+        let pano = PanoOptions { projection, ..Default::default() };
+        for bracket in [3, 0] {
+            let kind = MergeKind::HdrPanorama { hdr: Default::default(), pano: pano.clone(), bracket };
+            let preview = estimate_merge_working_bytes(&kind, &[photo; 15], Some(crate::merge::PREVIEW_EDGE)).unwrap();
+            assert!(preview <= available, "{projection:?} bracket {bracket}: the preview needs {preview} bytes");
+            let (work, full) = plan_merge_memory(&kind, &[photo; 15], available).unwrap();
+            assert!(full <= available, "{projection:?} bracket {bracket}: {full} bytes planned");
+            if bracket == 3 {
+                assert_eq!(work, None, "{projection:?}: five brackets of three fit at full size");
+            }
+        }
+        let plain = MergeKind::Panorama { pano: pano.clone() };
+        let preview = estimate_merge_working_bytes(&plain, &[photo; 15], Some(crate::merge::PREVIEW_EDGE)).unwrap();
+        assert!(preview <= available, "{projection:?}: the panorama preview needs {preview} bytes");
+        // 60 photos of 45 MP (33 GB as frames) are read smaller, the largest size that fits, never below the floor
+        let (work, full) = plan_merge_memory(&plain, &[photo; 60], available).unwrap();
+        let work = work.expect("60 photos of 45 MP do not fit at full size in 8 GiB");
+        assert!(full <= available && work.edge >= MIN_WORK_EDGE && work.edge < 8256 && work.area > 1.0, "{work:?} {full}");
+        let hdr60 = MergeKind::HdrPanorama { hdr: Default::default(), pano: pano.clone(), bracket: 3 };
+        let (work, full) = plan_merge_memory(&hdr60, &[photo; 60], available).unwrap();
+        assert!(work.is_some() && full <= available, "{work:?} {full}");
+    }
+    // refused only when even the smallest working size can't fit, with the way out in the message
+    let kind = MergeKind::Panorama { pano: Default::default() };
+    let e = plan_merge_memory(&kind, &[photo; 15], 256 << 20).unwrap_err();
+    assert!(e.contains("fewer photos"), "{e}");
+    // hostile sizes: no panic, an error or a plan
+    assert!(plan_merge_memory(&kind, &[(u32::MAX, u32::MAX); 3], usize::MAX).is_err());
+    assert!(plan_merge_memory(&kind, &[(0, 10); 3], available).is_err());
+    assert!(plan_merge_memory(&kind, &[], available).is_err());
+    let _ = plan_merge_memory(&kind, &[(u32::MAX, 1); 4], available);
+    let _ = plan_merge_memory(&kind, &[(1, 1); 4], 0);
+    let odd = MergeKind::HdrPanorama { hdr: Default::default(), pano: Default::default(), bracket: usize::MAX };
+    let _ = plan_merge_memory(&odd, &[photo; 5], available);
+    let nan = MergeKind::Panorama { pano: PanoOptions { max_megapixels: f64::NAN, ..Default::default() } };
+    assert!(plan_merge_memory(&nan, &[photo; 3], available).is_err());
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1841,6 +1895,7 @@ fn merge_series_files(paths: &[String]) -> lcc_raw::RawImage {
             memory_limited: false,
         }),
         preview: None,
+        work_scale: None,
         album: None,
         read: std::sync::Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
         frames: None,
@@ -1899,6 +1954,7 @@ fn run_series_files(paths: &[String]) -> (std::result::Result<crate::merge::Merg
             memory_limited: false,
         }),
         preview: None,
+        work_scale: None,
         album: None,
         read: {
             let reads = reads.clone();
