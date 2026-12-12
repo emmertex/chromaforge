@@ -1316,3 +1316,58 @@ fn a_run_cut_short_keeps_what_it_recorded() {
     let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
     assert_eq!((st["published"].as_array().map(Vec::len), st["new"].as_array().map(Vec::len)), (Some(1), Some(2)), "{st}");
 }
+
+/// Where a photo is published: each publish link with what shows it, a Hard Drive service's published file and an
+/// Immich service's page for the rendered copy (the grid's published badge and the Metadata panel open these).
+#[test]
+fn a_photos_destinations_name_the_published_file_and_the_immich_page() {
+    let (root, mut s) = library("destinations");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    for name in ["Web", "Best"] {
+        s.execute("publish.createCollection", &json!({"service": "Disk", "name": name, "addSelected": true})).unwrap();
+    }
+    s.execute("publish.run", &json!({"service": "Disk"})).unwrap();
+
+    // an Immich service whose collection holds the photo's rendered copy
+    let account = "https://photos.example#u1";
+    s.immich_accounts().unwrap().upsert(lcc_immich::accounts::Account {
+        id: account.into(),
+        url: "https://photos.example".into(),
+        ..Default::default()
+    });
+    s.execute("publish.createService", &json!({"kind": "immich", "name": "Family", "settings": {"account": account}})).unwrap();
+    let album = s.execute("publish.createCollection", &json!({"service": "Family", "name": "Album", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let link = lcc_catalog::RemoteIdentity {
+        photo_id: lcc_catalog::PhotoId(ids[0]),
+        service: lcc_publish::SERVICE.into(),
+        account_id: lcc_publish::account_id("svc-2", lcc_catalog::AlbumId(album)),
+        remote_id: "r:asset-1+o:asset-0".into(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: None,
+        sync_state: lcc_catalog::SyncState::Synced,
+    };
+    s.commit("link", lcc_catalog::Catalog::link_remote_op(link)).unwrap();
+
+    let d = s.execute("publish.destinations", &json!({"id": ids[0]})).unwrap();
+    let names: Vec<&str> = d.as_array().unwrap().iter().map(|x| x["collectionName"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Web", "Best", "Album"], "{d}");
+    assert_eq!(d[0]["file"], json!(out.join("Web").join("p0.jpg").to_string_lossy()));
+    assert!(std::path::Path::new(d[1]["file"].as_str().unwrap()).is_file(), "{d}");
+    assert_eq!(
+        (d[2]["url"].clone(), d[2]["file"].clone()),
+        (json!("https://photos.example/photos/asset-1"), json!(null)),
+        "the rendered copy's page"
+    );
+    // a photo published nowhere
+    assert_eq!(s.execute("publish.destinations", &json!({"id": ids[1]})).unwrap(), json!([]));
+}

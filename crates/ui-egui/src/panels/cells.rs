@@ -107,7 +107,12 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
     if let Some(why) = xmp_badge(app, ui, &p) {
         badges.push(("metadataConflict", Icon::Info, crate::i18n::tr(why).to_string(), t.caution));
     }
-    let remote: Vec<String> = app.session.catalog.remote_of(id).map(|l| l.service.clone()).collect();
+    // published (a publish service sent a copy) and linked (Immich sync, other services) are told apart
+    if let Some(tip) = published_tip(&app.session.catalog, id) {
+        badges.push(("published", Icon::Share, tip, Color32::WHITE));
+    }
+    let remote: Vec<String> =
+        app.session.catalog.remote_of(id).filter(|l| l.service != lcc_catalog::remote::PUBLISH_SERVICE).map(|l| l.service.clone()).collect();
     if !remote.is_empty() {
         let immich = remote.iter().any(|s| s.eq_ignore_ascii_case("immich"));
         let tip =
@@ -148,8 +153,104 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
                 let _ = app.run("module.map", json!({}));
                 crate::map::reveal_selection(app, true);
             }
+            // one place it's published: open it (the Immich page, the published file); several: the menu below
+            #[cfg(not(target_arch = "wasm32"))]
+            if key == "published"
+                && let [only] = destinations(app, ui.ctx(), id).as_slice()
+            {
+                open_destination(app, only);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if key == "published" && published_count(&app.session.catalog, id) > 1 {
+            egui::Popup::menu(&resp).show(|ui| {
+                for (i, d) in destinations(app, ui.ctx(), id).iter().enumerate() {
+                    let item = ui.add_enabled(d.url.is_some() || d.file.is_some(), egui::Button::new(destination_label(d)));
+                    register(ui.ctx(), format!("published:{}:{i}", id.0), item.rect);
+                    if item.clicked() {
+                        open_destination(app, d);
+                        ui.close();
+                    }
+                }
+            });
         }
         x -= size + 4.0;
+    }
+}
+
+/// How many publish links `id` has (a grid cell asks every frame: a count of the catalog's links).
+fn published_count(cat: &lcc_catalog::Catalog, id: PhotoId) -> usize {
+    cat.remote_of(id).filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE).count()
+}
+
+/// The published badge's tooltip, "Published to Immich: Óscar, Australia", from the catalog alone (asked every
+/// frame): each link's account is `<service id>/<album id>`, named by the catalog's publish services and albums.
+fn published_tip(cat: &lcc_catalog::Catalog, id: PhotoId) -> Option<String> {
+    let mut by_service: Vec<(String, Vec<String>)> = Vec::new();
+    for l in cat.remote_of(id).filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE) {
+        let (svc, album) = l.account_id.split_once('/').unwrap_or((l.account_id.as_str(), ""));
+        let service = cat.publish_service_name(svc).unwrap_or(svc).to_string();
+        let collection = album.parse().ok().and_then(|a| cat.album(lcc_catalog::AlbumId(a))).map(|a| a.name.clone()).unwrap_or_default();
+        match by_service.iter_mut().find(|(s, _)| *s == service) {
+            Some((_, c)) => c.push(collection),
+            None => by_service.push((service, vec![collection])),
+        }
+    }
+    if by_service.is_empty() {
+        return None;
+    }
+    let places: Vec<String> = by_service
+        .into_iter()
+        .map(|(s, c)| {
+            let c: Vec<String> = c.into_iter().filter(|c| !c.is_empty()).collect();
+            if c.is_empty() { s } else { format!("{s}: {}", c.join(", ")) }
+        })
+        .collect();
+    Some(crate::i18n::tr_format!("Published to {places}", places = places.join("; ")))
+}
+
+/// Where `id` is published, for the badge's click and the Metadata panel: kept for two seconds per photo and
+/// catalog revision (it reads `publish.json`, and the Metadata panel asks every frame).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn destinations(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) -> Vec<lcc_engine::cmd::publish::Destination> {
+    type Kept = (u64, u64, f64, Vec<lcc_engine::cmd::publish::Destination>);
+    let key = egui::Id::new("published-destinations");
+    let (rev, now) = (app.session.catalog.revision, ctx.input(|i| i.time));
+    if let Some((p, r, t, v)) = ctx.data(|d| d.get_temp::<Kept>(key))
+        && p == id.0
+        && r == rev
+        && now - t < 2.0
+    {
+        return v;
+    }
+    let v = lcc_engine::cmd::publish::destinations(&mut app.session, id);
+    ctx.data_mut(|d| d.insert_temp(key, (id.0, rev, now, v.clone())));
+    v
+}
+
+/// "Open in Immich: Óscar" / "Show in Finder: Portfolio" / "Hard Drive: Portfolio" (nothing to open).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn destination_label(d: &lcc_engine::cmd::publish::Destination) -> String {
+    let (service, collection) = (d.service_name.as_str(), d.collection_name.as_str());
+    if d.url.is_some() {
+        crate::i18n::tr_format!("Open in {service}: {collection}", service = service, collection = collection)
+    } else if d.file.is_some() {
+        crate::i18n::tr_format!("{reveal}: {collection}", reveal = crate::i18n::tr(crate::menus::reveal_label()), collection = collection)
+    } else {
+        format!("{service}: {collection}")
+    }
+}
+
+/// Open a published copy: its page in the browser, or its file in the system file manager.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_destination(app: &mut LccApp, d: &lcc_engine::cmd::publish::Destination) {
+    let r = match (&d.url, &d.file) {
+        (Some(url), _) => app.services.open_url.as_mut().map(|f| f(url)),
+        (None, Some(file)) => app.services.reveal.as_mut().map(|f| f(&file.to_string_lossy())),
+        _ => None,
+    };
+    if let Some(Err(e)) = r {
+        log::warn!("open the published copy: {e}");
     }
 }
 
@@ -364,5 +465,80 @@ mod tests {
         let (_, stat) = got.expect("the look came back");
         assert_eq!(stat.map(|s| s.size), Some(12));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A published photo's badge says where it's published and opens it: its one place straight away, a menu when
+    /// it's in several. A published photo isn't shown as linked (the cloud is for sync links).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_published_badge_says_where_and_opens_the_published_copy() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-published-badge");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..2u8 {
+            let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120 + i * 40, 150, 255]; 64] };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let p = src.join(format!("p{i}.png"));
+            std::fs::write(&p, png).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let revealed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = revealed.clone();
+        let services = crate::Services {
+            png: None,
+            reveal: Some(Box::new(move |p: &str| {
+                seen.lock().unwrap().push(p.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let app = LccApp::new(session, services);
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let ids: Vec<u64> =
+            h.app.run("library.import", json!({"paths": paths})).unwrap()["imported"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+        let out = dir.join("out");
+        h.app
+            .run(
+                "publish.createService",
+                json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+            )
+            .unwrap();
+        h.app.run("library.select", json!({"ids": ids})).unwrap();
+        let web = h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+            .as_u64()
+            .unwrap();
+        h.app.run("library.select", json!({"ids": [ids[0]]})).unwrap();
+        h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Best", "addSelected": true})).unwrap();
+        h.app.run("publish.run", json!({"service": "Disk"})).unwrap();
+
+        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[0])).as_deref(), Some("Published to Disk: Web, Best"));
+        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[1])).as_deref(), Some("Published to Disk: Web"));
+
+        let t = std::time::Duration::from_secs(20);
+        h.settle(std::time::Duration::from_secs(120));
+        h.request("engine.execute", json!({"command": "module.library", "params": {}}), t);
+        h.request("ui.set", json!({"view": "photoGrid"}), t);
+        h.app.run("library.source", json!({"kind": "album", "id": web})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        let has = |h: &crate::headless::Headless, w: &str| h.app.widgets.iter().any(|(id, _)| id == w);
+        assert!(has(&h, &format!("badge:published:{}", ids[0])) && !has(&h, &format!("badge:remote:{}", ids[0])), "published, not linked");
+
+        // one place: straight there
+        h.request("ui.clickWidget", json!({"id": format!("badge:published:{}", ids[1])}), t);
+        h.step();
+        assert_eq!(revealed.lock().unwrap().clone(), vec![out.join("Web").join("p1.jpg").to_string_lossy().to_string()]);
+        // two places: the menu, then the one picked
+        h.request("ui.clickWidget", json!({"id": format!("badge:published:{}", ids[0])}), t);
+        for _ in 0..3 {
+            h.step();
+        }
+        h.request("ui.clickWidget", json!({"id": format!("published:{}:1", ids[0])}), t);
+        h.step();
+        assert_eq!(revealed.lock().unwrap().last().cloned(), Some(out.join("Best").join("p0.jpg").to_string_lossy().to_string()));
     }
 }
