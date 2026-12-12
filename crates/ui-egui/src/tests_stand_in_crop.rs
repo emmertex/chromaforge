@@ -326,3 +326,109 @@ fn a_crop_made_while_renders_are_held_back_shows_in_its_own_shape() {
     assert!(bad.is_empty(), "frames with empty background, the old crop or another shape: {bad:?}");
     delay.store(0, Ordering::Relaxed);
 }
+
+/// The crop the sync tests give a photo.
+const SYNCED: lcc_geom::Rect = lcc_geom::Rect { x0: 0.2, y0: 0.1, x1: 0.8, y1: 0.7 };
+
+fn edit(h: &mut Headless, id: PhotoId, change: impl FnOnce(&mut lcc_develop::DevelopSettings)) {
+    let mut d = (*h.app.session.catalog.photo(id).expect("the photo").develop).clone();
+    change(&mut d);
+    h.app.session.set_develop(id, d, "Sync").expect("the edit is stored");
+}
+
+/// The loupe's own render of the photo's current settings is up, cropped.
+fn rendered_now(h: &mut Headless, id: PhotoId) -> bool {
+    let want = h.app.session.placement_of(id, true).expect("a placement");
+    rendered(h, id) && h.app.renderer.textures.get(&Slot::Main).and_then(|t| t.placement) == Some(want)
+}
+
+/// Opens the Crop tool and checks its first frame: the loupe's render stays, on the crop box inside
+/// the whole photo.
+fn crop_opens_with_the_render_on_the_crop_box(h: &mut Headless, id: PhotoId) {
+    h.app.run("panel.crop", json!({})).expect("the Crop tool opens");
+    h.step();
+    assert_eq!(h.app.loupe_shown, Some((id, "render")), "the picture on screen stays");
+    let (_, d) = drawn(h, id).expect("drawn where it lies, inside the whole photo (not stretched over it)");
+    let whole = h.app.image_rect.expect("the whole photo's place");
+    let at = |x: f64, y: f64| whole.min + egui::vec2(x as f32 * whole.width(), y as f32 * whole.height());
+    let crop_box = [at(SYNCED.x0, SYNCED.y0), at(SYNCED.x1, SYNCED.y0), at(SYNCED.x1, SYNCED.y1), at(SYNCED.x0, SYNCED.y1)];
+    for (got, want) in d.quad.iter().zip(crop_box) {
+        assert!(got.distance(want) < 1.0, "on the crop box: {:?}, the box {crop_box:?}", d.quad);
+    }
+}
+
+/// Opening Crop on a photo just synced, its thumbnail still the one from before: the loupe's render
+/// stays, on the crop box. The old thumbnail fills the whole frame, and taking the view it turned the
+/// photo back to its old look until the next render (the user, 11 Dec).
+#[test]
+fn opening_crop_after_a_sync_keeps_the_new_render_over_the_old_thumbnail() {
+    let delay = Arc::new(AtomicU64::new(0));
+    let mut h = raws(1, delay.clone());
+    let id = PhotoId(1);
+    edit(&mut h, id, |d| d.light.exposure = 0.2);
+    show(&mut h, 1);
+    let before = h.app.session.placement_of(id, true).expect("a placement").look;
+    let thumb_look = move |h: &Headless| h.app.renderer.thumb(id).and_then(|t| t.placement).map(|p| p.look);
+    assert!(frames(&mut h, T, |_| {}, |h| thumb_look(h) == Some(before)), "the thumbnail from before the sync");
+    // (with the filmstrip away nothing asks for the thumbnail again: it stays as it was before the sync)
+    h.app.run("view.filmstrip", json!({})).expect("the filmstrip hides");
+    edit(&mut h, id, |d| {
+        d.light.exposure = 0.7;
+        d.crop.geometry.rect = SYNCED;
+    });
+    let t0 = Instant::now();
+    while !rendered_now(&mut h, id) {
+        assert!(t0.elapsed() < T, "the synced photo renders: {:?}", h.app.loupe_shown);
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(thumb_look(&h), Some(before), "the thumbnail is still the old one");
+    crop_opens_with_the_render_on_the_crop_box(&mut h, id);
+}
+
+/// The same when the sync moved a Transform slider too, and Crop opens before the next render: the
+/// loupe's cropped render goes on the crop box. Another warp can't be mapped exactly, and drawn as it
+/// is it filled the whole photo, then shrank when the render landed.
+#[test]
+fn opening_crop_never_stretches_the_cropped_render_when_the_warp_changed() {
+    let delay = Arc::new(AtomicU64::new(0));
+    let mut h = raws(1, delay.clone());
+    let id = PhotoId(1);
+    edit(&mut h, id, |d| d.crop.geometry.rect = SYNCED);
+    show(&mut h, 1);
+    edit(&mut h, id, |d| d.geometry.vertical = 5.0);
+    crop_opens_with_the_render_on_the_crop_box(&mut h, id);
+}
+
+/// A crop that came from Auto Sync is the hand-made one field for field. What differs is that nobody
+/// has opened the Crop tool on that photo, so however fully it has rendered it has no picture of the
+/// whole photo: Crop opens with its render on the crop box, and a quick picture of the whole photo
+/// fills in around it.
+#[test]
+fn opening_crop_on_an_auto_synced_crop_keeps_the_picture_and_fills_in_around_it() {
+    let delay = Arc::new(AtomicU64::new(0));
+    let mut h = raws(2, delay.clone());
+    // the quick picture of a raw comes from a reduced decode
+    h.app.session.media.draft_loader = Some(Arc::new(|_: &str, _: usize, _| {
+        let mut img = lcc_raster::Rgb32f::new(300, 200);
+        img.data.fill([0.18, 0.18, 0.18]);
+        Ok((img, Default::default(), true))
+    }));
+    exec(&mut h, "library.select", json!({"ids": [1, 2], "active": 1}));
+    exec(&mut h, "develop.autoSync", json!({"on": true}));
+    exec(&mut h, "crop.set", json!({"rect": [SYNCED.x0, SYNCED.y0, SYNCED.x1, SYNCED.y1]}));
+    let crop = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).expect("the photo").develop.crop;
+    assert_eq!(crop(&h, 2), crop(&h, 1), "synced: the very crop made by hand");
+    exec(&mut h, "develop.autoSync", json!({"on": false}));
+    let id = PhotoId(2);
+    show(&mut h, 2);
+    crop_opens_with_the_render_on_the_crop_box(&mut h, id);
+    let whole = h.app.session.placement_of(id, false).expect("a placement").uv_to_norm;
+    let filled = frames(
+        &mut h,
+        Duration::from_secs(30),
+        |_| {},
+        |h| h.app.renderer.textures.get(&Slot::Preview).is_some_and(|t| t.photo == id && t.placement.is_some_and(|p| p.uv_to_norm == whole)),
+    );
+    assert!(filled, "a quick picture of the whole photo, to go around the crop");
+}

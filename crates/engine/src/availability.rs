@@ -246,6 +246,32 @@ impl Availability {
         cached.map(|kept| kept.there)
     }
 
+    /// `path` was just written here (a file another device sent): it is there now, whatever was kept
+    /// for it a moment ago, instead of when its answer is next checked. No effect in synchronous mode,
+    /// which checks at every question.
+    pub fn found(&self, path: &str) {
+        if self.background.is_none() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        if st.gone.remove(path) {
+            st.gone_generation += 1;
+        }
+        // (only where an answer is kept: an unknown file counts as there)
+        if st.known.contains_key(path) {
+            st.remember(path.to_string(), true);
+        }
+    }
+
+    /// `path` was just deleted here (device sync evicted a smart preview): it is not there now, instead of
+    /// when its answer is next checked. No effect in synchronous mode, which checks at every question.
+    pub fn removed(&self, path: &str) {
+        if self.background.is_none() {
+            return;
+        }
+        lock(&self.state).remember(path.to_string(), false);
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)
@@ -1090,5 +1116,28 @@ mod tests {
         assert!(joined.is_err());
         let st = lock(&state);
         assert!(!st.worker && st.queue.is_empty() && st.queued.is_empty(), "the next question can start another worker");
+    }
+
+    #[test]
+    fn a_file_written_here_is_there_at_once_not_at_its_next_check() {
+        let mut a = Availability::default();
+        let there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = there.clone();
+        a.set_probe(Arc::new(move |p| p != "arrived" || t.load(Ordering::SeqCst)));
+        a.run_in_background(Arc::new(|| {}));
+        assert_eq!(a.exists("arrived"), None);
+        wait_until("found gone", || a.is_offline("arrived"));
+        // another device's file lands: the answer, only a moment old, is not used for 15 s more
+        there.store(true, Ordering::SeqCst);
+        let generation = a.gone_generation();
+        a.found("arrived");
+        assert_eq!(a.exists("arrived"), Some(true));
+        assert!(!a.is_gone("arrived") && a.gone_generation() != generation);
+        // a path nobody asked about stays unknown (counts as there), and a synchronous one is checked as always
+        a.found("never asked");
+        assert_eq!(lock(&a.state).known.get("never asked").map(|k| k.there), None);
+        let sync = Availability::default();
+        sync.found("whatever");
+        assert!(lock(&sync.state).known.is_empty());
     }
 }
