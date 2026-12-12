@@ -1067,13 +1067,13 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
    "class": "failure",
    "note": "Delete from Disk: some files could not go to the trash"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#2",
@@ -1085,6 +1085,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
    "class": "failure"
   },
   {
@@ -1108,11 +1112,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
    "class": "failure"
   },
   {
@@ -1124,7 +1128,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1997,10 +2001,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/publish.rs::setup_form::toast_error::<e>",
    "class": "failure"
   },
   {
