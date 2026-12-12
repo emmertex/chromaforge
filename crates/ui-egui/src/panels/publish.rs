@@ -122,10 +122,14 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 ui.close();
             }
         });
-        for c in svc["collections"].as_array().into_iter().flatten() {
+        // by name, as Lightroom Classic lists them (accents and case don't count first: "Óscar" with the O's)
+        let mut colls: Vec<&Value> = svc["collections"].as_array().into_iter().flatten().collect();
+        colls.sort_by(|a, b| lcc_catalog::names::name_order(a["name"].as_str().unwrap_or_default(), b["name"].as_str().unwrap_or_default()));
+        for c in colls {
             let Some(album) = c["album"].as_u64() else { continue };
             let pending = ["new", "modified", "toRemove"].iter().filter_map(|k| c[*k].as_u64()).sum::<u64>();
             let cname = c["name"].as_str().unwrap_or_default();
+            let smart = app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|a| a.is_smart());
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
             register(ui.ctx(), format!("publishCollection:{album}"), rect);
             let selected = shown == Some(album);
@@ -135,14 +139,18 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, 3.0, t.hover);
             }
-            ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, cname, t.font(12.0), t.text);
+            // the Collections panel's icons: a smart published collection is told from a plain one at a glance
+            let icon = if smart { crate::icons::Icon::SmartAlbum } else { crate::icons::Icon::Album };
+            let icon_rect = egui::Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 7.0), vec2(14.0, 14.0));
+            crate::icons::paint(ui.painter(), icon_rect, icon, if selected { t.text } else { t.icon });
+            register(ui.ctx(), format!("publishCollectionIcon:{album}:{}", if smart { "smart" } else { "plain" }), icon_rect);
+            ui.painter().text(pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, cname, t.font(12.0), t.text);
             let count = if pending > 0 { format!("{pending}") } else { c["published"].as_u64().unwrap_or(0).to_string() };
             let col = if pending > 0 { t.accent } else { t.text_dim };
             ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, count, t.font(11.5), col);
             if resp.clicked() {
                 let _ = app.run("library.source", json!({"kind": "album", "id": album}));
             }
-            let smart = app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|a| a.is_smart());
             resp.context_menu(|ui| {
                 if ui.button(crate::i18n::tr("Publish Now")).clicked() {
                     publish(app, ui.ctx(), album);
@@ -552,6 +560,49 @@ mod tests {
         assert!(f.settings().is_err());
         f.plugin_settings = r#"{"a": 1}"#.into();
         assert_eq!(f.settings().unwrap()["a"], 1);
+    }
+
+    /// The Publish Services panel lists a service's collections by name, accents not counting first, each with the
+    /// Collections panel's icon: smart or plain.
+    #[test]
+    fn published_collections_are_listed_by_name_with_their_kind() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-publish-order");
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let app = LccApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let out = dir.join("out");
+        h.app.run("publish.createService", json!({"name": "Web", "dir": out.to_string_lossy()})).unwrap();
+        let mut made = Vec::new();
+        for (name, smart) in [("Zaragoza", false), ("Óscar", false), ("Pablo", true)] {
+            let mut p = json!({"service": "Web", "name": name});
+            if smart {
+                p["rules"] = json!({"rating": 3, "ratingOp": "atLeast"});
+            }
+            made.push((name, smart, h.app.run("publish.createCollection", p).unwrap()["collection"].as_u64().unwrap()));
+        }
+        let t = std::time::Duration::from_secs(20);
+        h.settle(std::time::Duration::from_secs(120));
+        h.request("engine.execute", json!({"command": "module.library", "params": {}}), t);
+        h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none"}), t);
+        // solo: the other panels on that side fold, so Publish Services is on screen
+        h.request("engine.execute", json!({"command": "panel.solo", "params": {"on": true}}), t);
+        crate::panels::classic::set_open(&mut h.app, PanelId::Publish, false);
+        crate::panels::classic::set_open(&mut h.app, PanelId::Publish, true);
+        for _ in 0..4 {
+            h.step();
+        }
+        let rect = |id: String| h.app.widgets.iter().find(|(w, _)| *w == id).map(|(_, r)| *r);
+        let mut rows: Vec<(f32, &str)> = made
+            .iter()
+            .map(|(name, _, album)| (rect(format!("publishCollection:{album}")).unwrap_or_else(|| panic!("no row for {name}")).top(), *name))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), ["Óscar", "Pablo", "Zaragoza"], "by name, Ó with the O's");
+        for (name, smart, album) in &made {
+            let kind = if *smart { "smart" } else { "plain" };
+            assert!(rect(format!("publishCollectionIcon:{album}:{kind}")).is_some(), "{name} shows the {kind} collection icon");
+        }
     }
 
     /// Create Smart Published Collection… opens the rule editor for the service; Create makes a smart collection in the
