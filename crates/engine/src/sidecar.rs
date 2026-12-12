@@ -1879,6 +1879,15 @@ pub(crate) fn jpeg_header_xmp(bytes: &[u8]) -> Option<String> {
     read_jpeg_xmp(&mut std::io::Cursor::new(bytes), JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS)
 }
 
+/// Read only the standard XMP packet embedded in a JPEG, ignoring adjacent sidecars.
+/// This is deliberately bounded and does not fall back to another file or format.
+pub(crate) fn read_embedded_jpeg_xmp(original: &str) -> std::io::Result<Option<String>> {
+    let Some(mut file) = lcc_catalog::safe_file::open_regular(Path::new(original), std::fs::OpenOptions::new().read(true))? else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "original image not found"));
+    };
+    Ok(read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS))
+}
+
 /// Most bytes of a sidecar read whole (it must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
 

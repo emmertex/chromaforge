@@ -9,6 +9,14 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 ← {"id": 1, "ok": true, "result": {"changed": 1}}
 ```
 
+## Embedded JPEG XMP import (partial)
+
+`engine.execute` can run `photo.readEmbeddedJpegMetadata` with `{"ids": [<photo id>], "confirm": true}`.
+It imports stated XMP fields from the JPEG header into the catalog in one undo step, ignoring any
+sidecar and leaving unstated values and develop settings alone. It does not read Exif/IPTC-only
+fields, write the original, establish an embedded sync baseline, or implement lazy sync. Review
+catalog metadata before confirming: stated fields can overwrite catalog values.
+
 ## Transport, auth & timeouts
 
 - **Auth**: 32-byte (64-hex) token via `--control-token HEX` / `CHROMAFORGE_CONTROL_TOKEN`, or generated into `<config>/control-token-<port>` (0600 on Unix; printed to stderr if `CHROMAFORGE_CONFIG_DIR=""`). Non-`auth` first line or bad token replies error and closes socket. Clients: `lcc-cli run --connect`, `lcc-cli mcp --connect`, `docs/showcase/run.py`.

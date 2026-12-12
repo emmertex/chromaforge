@@ -1,0 +1,55 @@
+# Embedded metadata synchronization: design notes (issue #2258)
+
+This describes work still required; it does **not** describe a shipped feature. The behavior reference is the
+[digiKam metadata settings manual](https://docs.digikam.org/en/setup_application/metadata_settings.html), not its
+implementation. Its lazy mode defers metadata writes until the user applies pending changes or exits. It separately
+configures which fields to write, and whether to use the image, a sidecar, or both. DNG and other raw writes are
+separately opt-in in that product. Issue #2258 additionally asks for explicit embedded-file comparison and two-way
+reconciliation; a sidecar sync status alone does not satisfy that requirement.
+
+## Current boundaries
+
+* The existing `XmpStamp`, `XmpStatus`, auto-write and conflict handling track **sidecars**, not embedded file
+  metadata. Read Metadata from File gives a sidecar precedence when one exists. Neither should be relabeled as an
+  embedded-file sync state.
+* `lcc_meta::merge_jpeg_xmp` prepares an in-memory JPEG with merged XMP; it does not write files, reconcile Exif/IPTC,
+  inspect metadata in trailing images, or guarantee that a JPEG is decodable. It refuses extended/duplicate packets
+  and packets after the first scan. It is not wired to a command or UI and is not sufficient for syncing originals.
+* The control command `photo.readEmbeddedJpegMetadata` explicitly imports stated JPEG XMP fields into the catalog,
+  bypassing sidecars, after `confirm: true`. It is undoable and does not write the file, but does not provide an app UI,
+  import Exif/IPTC-only fields, clear unstated fields, or establish a sync baseline.
+* Catalog photo fingerprints alone do not include all separately stored relationships, including keyword and face
+  records. An embedded-sync fingerprint must reflect the actual selected serialized fields and face regions.
+* File size and modification time alone cannot establish which metadata is newer, and can miss modifications. A
+  first encounter without a common baseline is unknown, not automatically a catalog- or file-wins operation.
+
+## Required implementation
+
+1. Define selected field categories and canonical snapshots of the catalog and the **embedded** metadata. Include
+   empty values/deletions, hierarchical and flat keywords, named face regions, title, caption, rating, label, pick,
+   creator, copyright and GPS. Record per-item baselines and an original-file identity/content fingerprint separately
+   from sidecar stamps. Treat missing, unsupported or unreadable originals as explicit states, not as empty metadata.
+2. Compare each side with its last successful baseline: neither changed is in sync, one changed identifies the
+   changed side, both changed is a conflict. With no trustworthy baseline use unknown/unsynced. Present differences and
+   user-selected fields before a destructive transfer; newer-wins must skip unknown and conflicting items, not guess
+   from filesystem timestamps. Index/cache comparisons and allow filtering without blocking the UI.
+3. Provide separate explicit catalog-to-embedded and embedded-to-catalog commands for selections, collections,
+   folders and filtered results. Embedded reads must bypass sidecar precedence and catalog changes must be undoable.
+   Write selected fields without erasing unselected or foreign metadata. Account for conflicting XMP, Exif and IPTC
+   values on read and write. Do not claim a format is supported merely because its metadata can be read.
+4. Implement safe writers per format, with preservation tests for original pixels and unrelated metadata. Refuse
+   ambiguous/malformed packets, unsupported extended XMP, symlinks/hard links or other cases where safe replacement
+   cannot be guaranteed. Preserve required permissions and filesystem metadata; use same-directory temporary files,
+   durable writes and atomic replacement, revalidate source immediately before replacement, and report failures.
+   TIFF/DNG offsets and proprietary raw structures need their own proven writer; never treat them as JPEGs.
+5. Persist a deduplicated pending queue in the catalog/journal, with enough baseline information to detect external
+   changes after a crash or restart. Queue all relevant metadata and relationship edits, including undo/redo and bulk
+   actions, only when the option is enabled. A successful write removes only the generation actually written; failures,
+   offline files and conflicts stay pending and visible. Avoid writing unchanged files.
+6. Add a manual background flush with progress and cancellation using the activity stack, and an orderly close flow
+   that waits for the flush or offers a clear retry/cancel/exit decision while retaining pending work. Handle catalog
+   switching, application shutdown, crashes, simultaneous edits, background completion and preferences independently
+   of sidecar auto-write. Expose pending count and per-item errors; do not silently replace external changes.
+7. Cover real round trips, all categories, deletion, multiple edit coalescing, external modifications, conflicts,
+   failures, recovery, cancellation, concurrent changes, shutdown, sidecar precedence and format safety with tests.
+   Run the applicable Rust, command and UI tests before enabling the feature.

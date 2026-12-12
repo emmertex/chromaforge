@@ -81,6 +81,54 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// Explicitly import JPEG-embedded XMP, never a sidecar. This is a partial metadata import:
+/// absent fields stay in the catalog and develop/plugin settings are intentionally left alone.
+fn read_embedded_jpeg(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(bad("photo.readEmbeddedJpegMetadata", "set confirm to true to overwrite stated catalog fields from embedded JPEG XMP"));
+    }
+    // Earlier automatic sidecar writes must finish first; none should be triggered by this read.
+    s.settle_sidecar_writes()?;
+    let mut ops = Vec::new();
+    let mut read = Vec::new();
+    let mut failed = Vec::new();
+    for id in s.targets(p)? {
+        let result = (|| -> std::result::Result<_, String> {
+            let photo = s.catalog.photo(id).ok_or_else(|| "photo not found".to_string())?;
+            if photo.copy_of.is_some() {
+                return Err("virtual copies have no embedded metadata of their own".into());
+            }
+            let original = crate::sidecar::file_path(photo).ok_or_else(|| "photo is not a file".to_string())?;
+            let packet = crate::sidecar::read_embedded_jpeg_xmp(original).map_err(|e| e.to_string())?
+                .ok_or_else(|| "no readable standard XMP packet in the JPEG header".to_string())?;
+            let mut sc = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::for_photo(photo))?
+                .with_file_orientation(original);
+            // A metadata-only operation must not replace develop edits or plug-in data.
+            sc.develop = None;
+            sc.plugin_filters = None;
+            sc.vignetting_maps.clear();
+            sc.analysis = None;
+            sc.video_trim = None;
+            sc.video_poster = None;
+            let op = s.sidecar_op(id, sc).map_err(|e| e.to_string())?;
+            Ok((op, original.to_owned()))
+        })();
+        match result {
+            Ok((op, from)) => {
+                ops.push(op);
+                read.push(json!({"id": id.0, "from": from}));
+            }
+            Err(error) => failed.push(json!({"id": id.0, "error": error})),
+        }
+    }
+    if !ops.is_empty() {
+        s.commit("Read Embedded JPEG Metadata", Op::Batch { ops })?;
+        // Importing from the image must not write or falsely stamp an existing sidecar.
+        s.skip_auto_write = true;
+    }
+    Ok(json!({"read": read, "failed": failed}))
+}
+
 /// `photo.autoReadMetadata`: read the sidecars that changed on disk (another app edited them)
 /// while the photo is unchanged in the catalog since the last sync, through Read Metadata from
 /// File (one undo step, journaled). Photos changed on both sides keep their conflict.
@@ -163,6 +211,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?}: writes each photo's XMP sidecar (metadata + develop settings) next to the original, merged into an existing one (other apps' data kept; an unreadable one is backed up first) → {written: [path], merged: [path], backups: [{path, backup}], failed}",
             has_selection,
             save
+        ),
+        cmd!(
+            "photo.readEmbeddedJpegMetadata",
+            "Read Embedded JPEG Metadata",
+            [],
+            None,
+            "{ids?, confirm: true}: explicitly imports stated metadata from each JPEG's first standard embedded XMP packet, ignoring sidecars; unstated fields and develop settings are kept, one undo step; no file is written → {read, failed}. This does not import Exif/IPTC-only fields or establish a sync baseline",
+            has_selection,
+            read_embedded_jpeg
         ),
         cmd!(
             "photo.readMetadataFromFile",
