@@ -1849,6 +1849,12 @@ impl LccApp {
         // an edit of the crop on an untouched photo keeps the lock the tool shows
         let commits = self.session.commits();
         let stored_lock = touches_crop(id, &params, self.session.active()) && self.store_shown_crop_lock();
+        let mut params = params;
+        if id == "library.findSimilar"
+            && let Some(args) = params.as_object_mut()
+        {
+            args.entry("wait").or_insert(Value::Bool(false));
+        }
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         if stored_lock && self.session.interaction.is_none() {
             let steps = usize::try_from(self.session.commits().wrapping_sub(commits)).unwrap_or(0);

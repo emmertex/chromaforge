@@ -104,7 +104,15 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/cull_scan.rs::pump::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/cull_scan.rs::similar_summary::toast::{n} similar photo{} · View ▸ Clear Filters to see all",
    "class": "result"
   },
   {

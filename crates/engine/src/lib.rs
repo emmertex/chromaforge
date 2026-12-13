@@ -821,6 +821,8 @@ pub struct Session {
     pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
     /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
     pub cull_stack: Option<cmd::cull::CullStackRun>,
+    /// Pending Find Similar Photos results, consumed by the next UI pump.
+    pub similar: Option<cmd::cull::SimilarRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -1170,6 +1172,7 @@ impl Session {
             quality_scan: None,
             cull_analyze: None,
             cull_stack: None,
+            similar: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
