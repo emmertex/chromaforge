@@ -278,16 +278,19 @@ impl GenfillState {
         std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// Whether the user accepted `provider`'s terms (the consent dialog). Generating on this computer sends nothing,
-    /// so it needs no consent.
+    /// Whether the user accepted the service terms or explicitly enabled local generation.
     pub fn consented(&self, provider: &str) -> bool {
-        provider == "local" || self.consent_file().accepted.contains_key(provider)
+        self.consent_file().accepted.contains_key(provider)
     }
 
     /// Whether `provider` is ready to use: a service with the user's key, or this computer with its model installed.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn configured(&self, provider: lcc_genfill::cloud::Provider) -> bool {
-        if provider.is_local() { lcc_genfill::local::available() } else { self.keys.status(provider) != lcc_genfill::cloud::keys::KeySource::None }
+        if provider.is_local() {
+            self.consented(provider.info().id) && lcc_genfill::local::available()
+        } else {
+            self.keys.status(provider) != lcc_genfill::cloud::keys::KeySource::None
+        }
     }
 
     /// What generating with `provider` needs before anything runs: the key (a service whose terms the user accepted), or
@@ -300,6 +303,9 @@ impl GenfillState {
             }
             if !lcc_genfill::local::available() {
                 return Err("FLUX.2 klein is not installed: download it in Settings ▸ AI Models (about 6.7 GB)".into());
+            }
+            if !self.consented(provider.info().id) {
+                return Err("Enable This computer in Settings ▸ Generative Fill first".into());
             }
             return Ok(String::new());
         }

@@ -54,6 +54,8 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "name": i.name,
         "default": pr == lcc_genfill::cloud::DEFAULT,
         // this computer: ready once its model is installed (Settings ▸ AI Models); needs no key or consent
+        "installed":pr.is_local() && lcc_genfill::local::model_dir().is_some_and(|dir|lcc_genfill::local::installed_in(&dir)),
+        "supported":!pr.is_local() || lcc_onnxrt::compiled_in(),
         "local": pr.is_local(),
         "model": if pr.is_local() { json!("flux2-klein") } else { Value::Null },
         "configured": s.genfill.configured(pr),
@@ -124,7 +126,7 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key, consent or cost; configured once model flux2-klein is installed), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key, consent or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();
@@ -160,12 +162,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 Err(bad(c, "generative fill is not available in the web version"))
             }
         }),
-        cmd!(query "genfill.consent", "Generative Fill Consent", [], None, "{provider, accept: bool}: record that you read the provider's data policy and agree to send crops of your photos to it (the consent dialog); `accept: false` withdraws it → {provider, consented}", |_| Ok(()), |s, p| {
+        cmd!(query "genfill.consent", "Generative Fill Consent", [], None, "{provider, accept: bool}: for local, enable or disable the downloaded model. For online services, record that you read the provider's data policy and agree to send crops of your photos to it (the consent dialog); `accept: false` withdraws it → {provider, consented}", |_| Ok(()), |s, p| {
             let c = "genfill.consent";
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let pr = provider(p, c)?;
                 let accept = p.get("accept").and_then(Value::as_bool).ok_or_else(|| bad(c, "missing bool `accept`"))?;
+                if pr.is_local() && accept && !lcc_genfill::local::available(){return Err(bad(c,"Download FLUX.2 klein first in a build with ONNX Runtime"))}
                 s.genfill_consent(pr.info().id, accept).map_err(|e| bad(c, e))?;
                 Ok(json!({"provider": pr.info().id, "consented": s.genfill.consented(pr.info().id)}))
             }

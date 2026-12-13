@@ -182,6 +182,8 @@ fn without_the_model_a_fill_says_how_to_get_it() {
     };
     let e = generate(&r, &AtomicBool::new(false), &|_, _| {}).unwrap_err();
     assert!(e.to_string().contains("Settings ▸ AI Models"), "{e}");
+    assert!(generate(&Request { width: usize::MAX, ..r.clone() }, &AtomicBool::new(false), &|_, _| {}).is_err());
+    assert!(sampler::pack(&[], usize::MAX, 2).is_none());
     // a Generate with no words, a mask that doesn't fit: refused before anything loads
     let e = generate(&Request { intent: Intent::Fill, ..r.clone() }, &AtomicBool::new(false), &|_, _| {}).unwrap_err();
     assert!(e.to_string().contains("write what"), "{e}");

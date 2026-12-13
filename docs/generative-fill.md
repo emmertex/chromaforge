@@ -55,8 +55,8 @@ else the interpreter; both give ORT's pixels on the test picture (`cargo test -p
 
 ### This computer: FLUX.2 [klein] 4B (`crates/genfill/src/local`, issue #1865)
 
-Provider `local` ("This computer (FLUX.2 klein)", listed first): no key, consent, cost or upload. Configured once model
-`flux2-klein` is installed (Settings ▸ AI Models, `ai.models.download {id: "flux2-klein"}`; ~6.7 GB, files pinned by
+Provider `local` ("This computer (FLUX.2 klein)", listed first): no key, cost or upload. Off by default. After downloading, enable it in Settings ▸ Generative Fill ▸ This computer (`genfill.consent {provider: "local", accept: true}`). Model
+`flux2-klein` is installed (Settings ▸ AI Models, `ai.models.download {id: "flux2-klein", acknowledged: true}`; ~6.7 GB, files pinned by
 size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime` build feature and the library.
 
 - **Model:** ONNX export `cgb/flux2-klein-4b-onnx-webgpu` (Apache-2.0, like BFL's weights): Qwen3-4B text encoder

@@ -58,7 +58,7 @@ pub fn text_ids(len: usize) -> Vec<i64> {
 
 /// `[c, h, w]` → `[c × 4, h / 2, w / 2]`: channel `c·4 + dy·2 + dx` holds pixel `(2y + dy, 2x + dx)` of channel `c`.
 pub fn patchify(lat: &[f32], c: usize, h: usize, w: usize) -> Option<Vec<f32>> {
-    if lat.len() != c * h * w || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+    if lat.len() != c.checked_mul(h)?.checked_mul(w)? || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
         return None;
     }
     let (h2, w2) = (h / 2, w / 2);
@@ -81,7 +81,7 @@ pub fn patchify(lat: &[f32], c: usize, h: usize, w: usize) -> Option<Vec<f32>> {
 
 /// The inverse of [`patchify`]: `[c × 4, h, w]` → `[c, 2h, 2w]`.
 pub fn unpatchify(lat: &[f32], c4: usize, h: usize, w: usize) -> Option<Vec<f32>> {
-    if lat.len() != c4 * h * w || !c4.is_multiple_of(4) {
+    if lat.len() != c4.checked_mul(h)?.checked_mul(w)? || !c4.is_multiple_of(4) {
         return None;
     }
     let (c, h2, w2) = (c4 / 4, h * 2, w * 2);
@@ -104,7 +104,7 @@ pub fn unpatchify(lat: &[f32], c4: usize, h: usize, w: usize) -> Option<Vec<f32>
 
 /// `[c, h, w]` → `[h × w, c]` (one row per token).
 pub fn pack(lat: &[f32], c: usize, n: usize) -> Option<Vec<f32>> {
-    if lat.len() != c * n {
+    if lat.len() != c.checked_mul(n)? {
         return None;
     }
     let mut out = vec![0.0; lat.len()];
@@ -118,7 +118,7 @@ pub fn pack(lat: &[f32], c: usize, n: usize) -> Option<Vec<f32>> {
 
 /// `[n, c]` → `[c, n]`, the inverse of [`pack`].
 pub fn unpack(tokens: &[f32], c: usize, n: usize) -> Option<Vec<f32>> {
-    if tokens.len() != c * n {
+    if tokens.len() != c.checked_mul(n)? {
         return None;
     }
     let mut out = vec![0.0; tokens.len()];

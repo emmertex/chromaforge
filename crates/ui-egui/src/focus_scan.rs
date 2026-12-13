@@ -32,6 +32,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     {
         let busy = v.field("orientBusy") == true
             || v.field("keywordsBusy") == true
+            || v.field("captionsBusy") == true
             || v.field("aestheticBusy") == true
             || (v.field("active") == true && (v.field("pendingPhotos").as_u64().unwrap_or(0) > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0));
         app.caches.ml_next_pump = now + if busy { 0.05 } else { 1.0 };
@@ -58,6 +59,13 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             }
             ctx.request_repaint();
         }
+        if let Some(done) = v.get("captionsDone").filter(|d| !d.is_null()) {
+            match captions_summary(done) {
+                Ok(text) => app.toast(ctx, text),
+                Err(text) => app.toast_error(ctx, text),
+            }
+            ctx.request_repaint();
+        }
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -76,6 +84,20 @@ fn keywords_summary(done: &Value) -> Result<String, String> {
     Ok(match done.field("taggedCount").as_u64().unwrap_or(0) {
         0 => tr("No new AI keywords").to_string(),
         n => tr_format!("Added AI keywords to {n} photos", n = n),
+    })
+}
+
+/// What a finished `photo.aiCaption` run tells the user (`Err`: it failed).
+fn captions_summary(done: &Value) -> Result<String, String> {
+    if done.field("cancelled").as_bool() == Some(true) {
+        return Ok(tr("AI captions stopped").to_string());
+    }
+    if let Some(why) = done.field("error").as_str().filter(|s| !s.is_empty()) {
+        return Err(tr_format!("Could not write AI captions: {why}", why = why));
+    }
+    Ok(match done.field("captionedCount").as_u64().unwrap_or(0) {
+        0 => tr("No new AI captions").to_string(),
+        n => tr_format!("Added AI captions to {n} photos", n = n),
     })
 }
 

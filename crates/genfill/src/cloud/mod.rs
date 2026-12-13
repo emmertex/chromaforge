@@ -694,7 +694,7 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     if key.is_empty() {
         return Err(GenError::NoKey);
     }
-    if r.width == 0 || r.height == 0 || r.rgb.len() != r.width * r.height * 3 || r.mask.len() != r.width * r.height {
+    if r.width == 0 || r.height == 0 || r.width.checked_mul(r.height) != Some(r.mask.len()) || r.mask.len().checked_mul(3) != Some(r.rgb.len()) {
         return Err(GenError::Provider("the crop and its mask differ in size".into()));
     }
     let text = r.prompt.trim();

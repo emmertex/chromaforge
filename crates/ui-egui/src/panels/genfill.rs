@@ -668,7 +668,16 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 ),
             );
             crate::dialog_frame::control_row(ui, |ui| {
-                let installed = p.field("configured") == true;
+                let installed = p.field("installed") == true;
+                let mut enabled = p.field("consented") == true;
+                if ui.add_enabled(installed && p.field("supported") == true, egui::Checkbox::new(&mut enabled, crate::i18n::tr("Enable"))).changed() {
+                    app.ui.genfill.providers = None;
+                    if let Err(e) = app.run("genfill.consent", json!({"provider":"local","accept":enabled})) {
+                        app.ui.status = e;
+                    } else if enabled {
+                        app.ui.genfill_provider = "local".into();
+                    }
+                }
                 ui.label(RichText::new(crate::i18n::tr(if installed { "Installed" } else { "Not installed" })).color(t.text_label));
                 if text_button(ui, "genfillLocalModels", crate::i18n::tr("Open AI Models"), false).clicked() {
                     let _ = app.run("app.settings", json!({"tab": "ai"}));
@@ -742,6 +751,11 @@ pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
         app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "genfill".into() });
         return;
     };
+    // Never send a crop to a paid provider when a previously selected local model goes offline.
+    if app.ui.genfill_provider == "local" && provider.field("local") != true {
+        app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "genfill".into() });
+        return;
+    }
     let pid = provider.field("id").as_str().unwrap_or("openai").to_string();
     if provider.field("consented") != true {
         app.toast(

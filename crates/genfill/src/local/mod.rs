@@ -13,7 +13,7 @@
 //!    step the tokens outside the selection are put back on the photo's own path, so only the selection is invented.
 //! 4. The VAE decodes the result; the caller keeps only the selection's pixels (and matches colour and grain).
 
-pub mod sampler;
+mod sampler;
 pub mod tokenizer;
 
 use std::path::{Path, PathBuf};
@@ -217,7 +217,7 @@ pub fn work_size(w: usize, h: usize) -> Result<(usize, usize), GenError> {
 
 /// `rgb` (`w × h`, 8-bit) resized to `ww × wh` as a `[1, 3, wh, ww]` tensor in −1..1.
 fn image_tensor(rgb: &[u8], w: usize, h: usize, ww: usize, wh: usize) -> Result<Tensor, GenError> {
-    if rgb.len() != w * h * 3 {
+    if w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
         return Err(local("the crop's pixels do not fill it"));
     }
     let img = lcc_raster::Rgb32f::from_fn(w, h, |x, y| {
@@ -343,7 +343,8 @@ pub fn generate(r: &Request, cancel: &AtomicBool, progress: &dyn Fn(u32, u32)) -
     if r.intent != Intent::Erase && r.prompt.trim().is_empty() {
         return Err(local("write what to generate"));
     }
-    if r.mask.len() != r.width * r.height {
+    let pixels = r.width.checked_mul(r.height).filter(|&n| n <= 16_777_216).ok_or_else(|| local("the crop is too large"))?;
+    if r.rgb.len() != pixels * 3 || r.mask.len() != pixels {
         return Err(local("the selection does not fit the crop"));
     }
     let (ww, wh) = work_size(r.width, r.height)?;
@@ -353,6 +354,7 @@ pub fn generate(r: &Request, cancel: &AtomicBool, progress: &dyn Fn(u32, u32)) -
     let total = (2 + STEPS * variations) as u32;
     let stop = || if cancel.load(Ordering::Relaxed) { Err(GenError::Cancelled) } else { Ok(()) };
     progress(0, total);
+    stop()?;
     let m = model()?;
     stop()?;
     let text = m.embed(&prompt(r.intent, &r.prompt))?;

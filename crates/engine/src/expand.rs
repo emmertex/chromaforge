@@ -359,7 +359,7 @@ impl crate::Session {
                 let (pid, prompt) = g.unwrap_or_default();
                 let pid = if pid.is_empty() { lcc_genfill::cloud::DEFAULT.info().id } else { pid };
                 let provider = lcc_genfill::cloud::Provider::from_id(pid).ok_or_else(|| format!("unknown provider `{pid}`"))?;
-                if !self.genfill.consented(provider.info().id) {
+                if !provider.is_local() && !self.genfill.consented(provider.info().id) {
                     return Err(format!("accept {}'s terms first (Settings ▸ Generative Fill)", provider.info().name));
                 }
                 if prompt.chars().count() > 1000 {
