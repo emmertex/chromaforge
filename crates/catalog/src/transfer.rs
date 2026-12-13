@@ -65,6 +65,8 @@ pub fn subset(cat: &Catalog, opts: &ExportOptions) -> Catalog {
             if p.copy_of.is_some_and(|m| !keep.contains(&m)) {
                 p.copy_of = None;
             }
+            // the embedded-metadata baseline is about this library's files: the exported catalog starts without one
+            p.embedded = None;
             out.photos.insert(*id, Arc::new(p));
         }
     }
@@ -706,6 +708,8 @@ impl ImportPlan {
                     f.photo = f.photo.and_then(|ph| map.get(&ph).copied());
                 }
             }
+            // the other catalog's embedded-metadata baseline is not this library's
+            q.embedded = None;
             ops.push(Op::AddPhoto { photo: Box::new(q) });
             for r in other.remote_of(p.id) {
                 if cat.photo_of_remote(&r.service, &r.account_id, &r.remote_id).is_none() {

@@ -7,6 +7,7 @@ pub mod advanced_search;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
+pub mod embedded_state;
 pub mod facets;
 mod finite;
 pub mod folders;
@@ -52,6 +53,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use dates::{DateRun, GroupBy};
+pub use embedded_state::{EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState};
 pub use facets::FacetPick;
 pub use folders::{FolderNode, FolderRecord};
 use index::file_path;
@@ -333,6 +335,11 @@ pub enum Op {
     SetXmpStamp {
         id: PhotoId,
         stamp: Option<xmp_state::XmpStamp>,
+    },
+    /// The embedded-metadata sync baseline (issue #2258); bookkeeping, not an undo step of its own. Format v30.
+    SetEmbeddedStamp {
+        id: PhotoId,
+        stamp: Option<embedded_state::EmbeddedStamp>,
     },
     /// Link/unlink remote asset (`record: Some` replaces account link). Format v4.
     SetRemote {
@@ -1170,7 +1177,7 @@ impl Catalog {
             Op::SetRating { .. } => self.changes.now = Aspects::RATING,
             Op::SetFlag { .. } => self.changes.now = Aspects::FLAG,
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
-            Op::SetMeta { .. } | Op::SetXmpStamp { .. } => self.changes.now = Aspects::META,
+            Op::SetMeta { .. } | Op::SetXmpStamp { .. } | Op::SetEmbeddedStamp { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::SetFile { .. }
             | Op::Relink { .. }
@@ -1648,6 +1655,10 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetXmpStamp { id, stamp: std::mem::replace(&mut p.xmp, stamp) }
             }
+            Op::SetEmbeddedStamp { id, stamp } => {
+                let p = self.photo_mut(id)?;
+                Op::SetEmbeddedStamp { id, stamp: std::mem::replace(&mut p.embedded, stamp) }
+            }
             Op::SetRemote { photo, service, account_id, record } => {
                 let key = (photo, service, account_id);
                 let old = match record {
@@ -2017,6 +2028,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetVideoPoster { .. }
         | Op::SetVideoTrim { .. }
         | Op::SetXmpStamp { .. }
+        | Op::SetEmbeddedStamp { .. }
         | Op::SetSha1 { .. }
         | Op::AddVignettingMap { .. }
         | Op::SetVignettingMapState { .. } => false,
@@ -2189,6 +2201,8 @@ mod tests_custom_order;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_damaged_format;
+#[cfg(test)]
+mod tests_embedded_state;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]

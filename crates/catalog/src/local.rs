@@ -297,6 +297,7 @@ impl Op {
             | Op::SetSha1 { id, .. }
             | Op::SetKind { id, .. }
             | Op::SetXmpStamp { id, .. }
+            | Op::SetEmbeddedStamp { id, .. }
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
