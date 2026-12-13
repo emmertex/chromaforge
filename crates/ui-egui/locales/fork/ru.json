@@ -4124,6 +4124,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Колесо: масштаб · правая кнопка или пробел + перетаскивание: сдвиг · двойной щелчок: вписать",
   "When importing a Lightroom catalog": "При импорте каталога Lightroom",
   "When importing a Lightroom or Capture One catalog": "При импорте каталога Lightroom или Capture One",
+  "Where a Photo Is Published": "Где опубликовано фото",
   "Where the camera software saves shots": "Куда программа камеры сохраняет снимки",
   "Which catalog is kept?": "Какой каталог сохраняется?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Какой декодер читает RAW-файлы каждой камеры. «Авто» использует собственный декодер {app}, а для файлов, которые он не может прочитать, LibRaw или dnglab. В любом случае изображение проявляет {app}.",

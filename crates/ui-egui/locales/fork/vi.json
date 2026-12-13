@@ -4487,6 +4487,7 @@
   "When importing a Lightroom catalog": "Khi nhập catalog Lightroom",
   "When importing a Lightroom or Capture One catalog": "Khi nhập catalog Lightroom hoặc Capture One",
   "When pins show on the photo (Shift+H cycles)": "Khi ghim hiện trên ảnh (Shift+H để chuyển)",
+  "Where a Photo Is Published": "Nơi ảnh được xuất bản",
   "Where the camera software saves shots": "Nơi phần mềm máy ảnh lưu ảnh chụp",
   "Which catalog is kept?": "Giữ catalog nào?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Bộ giải mã nào đọc tệp raw của từng máy ảnh. Tự động dùng bộ giải mã riêng của {app}, và LibRaw hoặc dnglab cho các tệp nó không đọc được. Dù sao thì {app} vẫn xử lý ảnh.",

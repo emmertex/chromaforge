@@ -4305,6 +4305,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Hjul: zooma · högerdra eller dra med mellanslag: flytta · dubbelklicka: anpassa",
   "When importing a Lightroom catalog": "Vid import av en Lightroom-katalog",
   "When importing a Lightroom or Capture One catalog": "När en Lightroom- eller Capture One-katalog importeras",
+  "Where a Photo Is Published": "Var ett foto är publicerat",
   "Where the camera software saves shots": "Där kameraprogrammet sparar bilder",
   "Which catalog is kept?": "Vilken katalog behålls?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Vilken avkodare som läser varje kameras raw-filer. Auto använder {app}s egen avkodare och LibRaw eller dnglab för filer den inte kan läsa. I båda fallen framkallar {app} bilden.",

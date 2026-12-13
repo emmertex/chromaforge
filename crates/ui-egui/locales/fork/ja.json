@@ -4155,6 +4155,7 @@
   "When importing a Lightroom catalog": "Lightroom カタログを読み込むとき",
   "When importing a Lightroom or Capture One catalog": "Lightroom または Capture One のカタログを読み込むとき",
   "When pins show on the photo (Shift+H cycles)": "写真上にピンを表示するタイミング（Shift+H で切り替え）",
+  "Where a Photo Is Published": "写真の公開先",
   "Where the camera software saves shots": "カメラソフトウェアが撮影データを保存する場所",
   "Which catalog is kept?": "どちらのカタログを残しますか？",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "各カメラの RAW ファイルを読み込むデコーダー。自動は {app} 独自のデコーダーを使い、読み込めないファイルには LibRaw または dnglab を使います。どちらの場合も現像は {app} が行います。",

@@ -4021,6 +4021,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Kolečko: přiblížení · tažení pravým tlačítkem nebo s mezerníkem: posun · dvojklik: přizpůsobit",
   "When importing a Lightroom catalog": "Při importu katalogu Lightroom",
   "When importing a Lightroom or Capture One catalog": "Při importu katalogu Lightroom nebo Capture One",
+  "Where a Photo Is Published": "Kde je fotografie publikována",
   "Where the camera software saves shots": "Kam software fotoaparátu ukládá snímky",
   "Which catalog is kept?": "Který katalog se ponechá?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Který dekodér čte raw soubory každého fotoaparátu. Auto používá vlastní dekodér {app} a pro soubory, které neumí přečíst, LibRaw nebo dnglab. V obou případech snímek vyvolá {app}.",

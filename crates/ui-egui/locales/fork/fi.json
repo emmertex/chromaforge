@@ -4228,6 +4228,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Rulla: zoomaa · oikea veto tai välilyönti+veto: siirrä · kaksoisnapsautus: sovita",
   "When importing a Lightroom catalog": "Lightroom-katalogia tuotaessa",
   "When importing a Lightroom or Capture One catalog": "Kun tuodaan Lightroom- tai Capture One -katalogia",
+  "Where a Photo Is Published": "Missä kuva on julkaistu",
   "Where the camera software saves shots": "Mihin kameraohjelmisto tallentaa otokset",
   "Which catalog is kept?": "Mikä katalogi säilytetään?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Mikä dekooderi lukee kunkin kameran raw-tiedostot. Auto käyttää {app}n omaa dekooderia ja LibRaw'ta tai dnglabia tiedostoihin, joita se ei osaa lukea. Kummassakin tapauksessa {app} kehittää kuvan.",

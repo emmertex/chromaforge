@@ -4025,6 +4025,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Rotellina: ingrandimento · trascinamento col tasto destro o con Spazio: sposta · doppio clic: adatta",
   "When importing a Lightroom or Capture One catalog": "Quando importi un catalogo Lightroom o Capture One",
   "When pins show on the photo (Shift+H cycles)": "Quando i punti compaiono sulla foto (Maiusc+H per cambiare)",
+  "Where a Photo Is Published": "Dove è pubblicata una foto",
   "Where the camera software saves shots": "Dove il software della fotocamera salva gli scatti",
   "Which catalog is kept?": "Quale catalogo viene mantenuto?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Quale decoder legge i file raw di ciascuna fotocamera. Auto usa il decoder di {app} e LibRaw o dnglab per i file che non riesce a leggere. In ogni caso è {app} a sviluppare l'immagine.",
