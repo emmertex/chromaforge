@@ -2540,6 +2540,29 @@ pub(crate) fn photo_corrections(p: &Photo) -> u64 {
     if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
 }
 
+/// What the cache keys of a DNG that uses a base curve carry besides [`RENDER_CACHE_VERSION`]: bump it when only those
+/// render differently, so every other cached picture stays.
+///
+/// 1: linear data scaled down for the white-balanced white meets a base curve at the camera's scale
+/// (`lcc_raw::color::data_scale_ev`).
+const LINEAR_DNG_VERSION: u64 = 1;
+
+/// The part of photo `p`'s cache keys, rendered with `settings`, for [`LINEAR_DNG_VERSION`]: 0 for a photo it does not
+/// concern, whose keys are then what they were without it. The catalog does not know a DNG's tags, so every DNG with a
+/// base curve counts; a pixel-shift merge of the app's own is read as the camera's raw ([`Photo::colour_format`]).
+pub(crate) fn linear_dng_term(p: &Photo, settings: &DevelopSettings) -> u64 {
+    let concerned = p.develops_raw() && p.colour_format().eq_ignore_ascii_case("DNG") && !settings.profile.base_curve.is_empty();
+    if concerned { LINEAR_DNG_VERSION.wrapping_mul(0x94d0_49bb_1331_11eb) } else { 0 }
+}
+
+/// `k`'s key with `term` in it when it is not 0.
+fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
+    if term != 0 {
+        k.u64(term);
+    }
+    k.finish()
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -2871,6 +2894,7 @@ impl crate::Session {
         // (a thumbnail read from the preview source is cached apart from one read from the thumbnail
         // source: blurry thumbnails cached for tight crops before issue #1197 render again)
         let thumb_salt = if level == SourceLevel::Thumb { salt } else { salt ^ (level as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) };
+        let thumb_salt = thumb_salt ^ linear_dng_term(&p, &settings);
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(&content_key, settings_hash, b, version, sensor, thumb_salt)));
         // a thumbnail of the photo's own settings is its latest grid picture too, and the one its cell
         // keeps showing while the original is missing
@@ -2965,15 +2989,15 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("variant")
             .u64(settings.hash64())
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, linear_dng_term(p, settings))
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3104,15 +3128,15 @@ impl crate::Session {
 
     /// Size-independent cache key of a photo's view render (loupe) for its current settings.
     fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("view")
             .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
             .u64(apply_crop as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, linear_dng_term(p, &p.develop))
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view

@@ -109,6 +109,30 @@ pub fn is_rendered_rgb(color: &ColorData) -> bool {
     })
 }
 
+/// How closely `BaselineExposure` must state the largest white-balance multiplier for [`data_scale_ev`] (EV): the
+/// rounding of the two tags, far below any difference one can see.
+const DATA_SCALE_TOLERANCE_EV: f64 = 1e-3;
+
+/// By how many EV the samples of a linear (demosaiced) DNG are stored below the camera's own scale, 0 when they are not.
+///
+/// Linear camera RGB can be scaled down before it is stored, so that the white-balanced white (and highlights rebuilt
+/// above it) still fits the integer range: divided by the largest white-balance multiplier, with a `BaselineExposure`
+/// that takes it back. Sensor white then sits that far below the file's white level, and that part of the baseline
+/// exposure is the data's scale, not a rendering of the photo brighter than the sensor recorded it.
+///
+/// Told by the tags alone: three samples per pixel without a mosaic, and a `BaselineExposure` that is log2 of the
+/// largest multiplier (relative to green, from `AsShotNeutral`). Any other baseline exposure keeps its usual meaning.
+pub fn data_scale_ev(raw: &RawImage) -> f64 {
+    if raw.format != crate::RawFormat::Dng || raw.cfa.is_some() || raw.cpp != 3 {
+        return 0.0;
+    }
+    let Some(neutral) = raw.color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) else { return 0.0 };
+    let largest = (neutral[1] / neutral.iter().copied().fold(f64::MAX, f64::min)).log2();
+    let baseline = raw.color.baseline_exposure;
+    // (written so that a NaN is no match; a largest multiplier of 1 scales nothing)
+    if largest > 0.0 && (baseline - largest).abs() <= DATA_SCALE_TOLERANCE_EV { baseline } else { 0.0 }
+}
+
 /// `XYZtoCamera` for white `xy` (fallback: XYZ → linear sRGB).
 pub fn xyz_to_camera(color: &ColorData, white: Xy) -> Mat3 {
     let g = illuminant_weight(color, white);
@@ -325,6 +349,47 @@ mod tests {
 
     fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
         (0..3).all(|i| (a[i] - b[i]).abs() < tol)
+    }
+
+    /// Data scaled down by the largest white-balance multiplier are told by the tags; near misses, mosaics, other
+    /// sample counts and damaged tags keep the baseline exposure's usual meaning.
+    #[test]
+    fn data_scaled_down_for_the_balanced_white_is_told_by_its_tags() {
+        let linear = |neutral: Option<[f64; 3]>, baseline: f64| {
+            let mut raw = raw_with(ColorData { as_shot_neutral: neutral, baseline_exposure: baseline, ..color_single(cam_a(), 21) });
+            raw.cpp = 3;
+            raw
+        };
+        let n = [0.5, 1.0, 0.7];
+        assert_eq!(data_scale_ev(&linear(Some(n), 1.0)), 1.0);
+        // blue the largest, and a neutral stated on another scale (only the ratios to green count)
+        let blue = (1.0f64 / 0.4).log2();
+        assert_eq!(data_scale_ev(&linear(Some([0.8, 1.0, 0.4]), blue)), blue);
+        assert_eq!(data_scale_ev(&linear(Some([1.6, 2.0, 0.8]), blue)), blue);
+        // the tags' rounding is let through, a real difference is not
+        assert_eq!(data_scale_ev(&linear(Some(n), 1.0005)), 1.0005);
+        for other in [0.0, 0.25, 0.998, 1.002, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(data_scale_ev(&linear(Some(n), other)), 0.0, "baseline {other}");
+        }
+        // nothing to scale by: a balanced neutral, or green the smallest
+        assert_eq!(data_scale_ev(&linear(Some([1.0; 3]), 0.0)), 0.0);
+        assert_eq!(data_scale_ev(&linear(Some([1.2, 1.0, 1.1]), 0.0)), 0.0);
+        for bad in [None, Some([0.0, 1.0, 0.7]), Some([f64::NAN, 1.0, 0.7]), Some([0.5, f64::INFINITY, 0.7]), Some([-0.5, 1.0, 0.7])] {
+            assert_eq!(data_scale_ev(&linear(bad, 1.0)), 0.0, "{bad:?}");
+        }
+        // the same tags on anything but linear RGB in a DNG
+        let mut mosaic = linear(Some(n), 1.0);
+        mosaic.cpp = 1;
+        mosaic.cfa = crate::Cfa::bayer("RGGB");
+        assert_eq!(data_scale_ev(&mosaic), 0.0);
+        for cpp in [1, 4] {
+            let mut raw = linear(Some(n), 1.0);
+            raw.cpp = cpp;
+            assert_eq!(data_scale_ev(&raw), 0.0, "{cpp} samples");
+        }
+        let mut other = linear(Some(n), 1.0);
+        other.format = crate::RawFormat::Nef;
+        assert_eq!(data_scale_ev(&other), 0.0);
     }
 
     /// Only a linear RGB space's tags count as rendered: a sensor's neutral, or a second matrix pair, keeps the profile.
