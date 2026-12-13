@@ -158,15 +158,33 @@ fn the_marketplace_lists_installs_and_updates() {
     assert!(granted.is_empty(), "installing grants nothing: {granted:?}");
     assert!(has(&h, &format!("pluginEnabled:{TOOLS}")), "the new plug-in shows on the Installed tab");
 
+    // an update of an installed plug-in is the Installed tab's. The Marketplace tab draws no
+    // update control for it, no Refresh, and no automatic-update box
+    let installed_page = |h: &mut Headless| {
+        let r = h.request("engine.execute", json!({"command": "plugins.page", "params": {"id": TOOLS, "tab": "about", "open": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        finish(h);
+    };
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     open(&mut h, false, None);
     open(&mut h, true, Some(TOOLS));
     assert_eq!(version().as_deref(), Some("1.0.0"));
-    assert!(has(&h, "button:marketplaceUpdateAll") && has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "{:?}", h.painted_text());
-    assert!(h.click_as_user(&format!("button:marketplaceUpdate:{TOOLS}")));
+    for gone in ["button:marketplaceUpdateAll", "button:marketplaceRefresh", "marketplaceAutoUpdate"] {
+        assert!(!has(&h, gone), "{gone} isn't drawn: {:?}", h.painted_text());
+    }
+    for gone in [format!("button:marketplaceUpdate:{TOOLS}"), format!("marketplaceAuto:{TOOLS}"), format!("button:marketplaceInstall:{TOOLS}")] {
+        assert!(!has(&h, &gone), "{gone} isn't drawn on an installed plug-in's entry");
+    }
+    assert!(!shown(&h, "Update"), "no update label on the Marketplace tab: {:?}", h.painted_text());
+    // the Installed tab has them: Update, Update All, and the automatic-update box
+    installed_page(&mut h);
+    assert!(has(&h, "button:pluginUpdateAll") && has(&h, &format!("button:pluginUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(shown(&h, "Version 1.1.0 is available") && has(&h, &format!("pluginAutoUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(h.click_as_user(&format!("button:pluginUpdate:{TOOLS}")));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")));
+    assert!(!has(&h, &format!("button:pluginUpdate:{TOOLS}")) && !has(&h, "button:pluginUpdateAll"));
 
     market.list(TOOLS, "1.2.0", "vetted", &plugin(TOOLS, "1.2.0"), json!({}));
     open(&mut h, false, None);
@@ -174,13 +192,23 @@ fn the_marketplace_lists_installs_and_updates() {
     h.settle(T);
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"), "off by default");
+    // Update All, from the Installed tab
     open(&mut h, true, Some(TOOLS));
-    assert!(h.click_as_user("marketplaceAutoUpdate"));
+    installed_page(&mut h);
+    assert!(h.click_as_user("button:pluginUpdateAll"));
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    market.list(TOOLS, "1.3.0", "vetted", &plugin(TOOLS, "1.3.0"), json!({}));
+    open(&mut h, false, None);
+    open(&mut h, true, Some(TOOLS));
+    installed_page(&mut h);
+    assert!(h.click_as_user(&format!("pluginAutoUpdate:{TOOLS}")));
+    h.settle(T);
     open(&mut h, false, None);
     window::look_again();
     h.settle(T);
     finish(&mut h);
-    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    assert_eq!(version().as_deref(), Some("1.3.0"), "{:?}", h.painted_text());
 
     // Remove lives on the Installed tab
     open(&mut h, true, Some(TOOLS));
@@ -262,8 +290,12 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
     assert_eq!(tab(&h), "marketplace");
-    for w in ["button:marketplaceRefresh", "marketplaceCommunity", "marketplaceAutoUpdate", &format!("marketplaceEntry:{TOOLS}")] {
+    for w in ["marketplaceCommunity", &format!("marketplaceEntry:{TOOLS}")] {
         assert!(has(&h, w), "the Marketplace tab has {w}");
+    }
+    // the list is fetched when the window opens; neither tab draws a refresh control
+    for w in ["button:marketplaceRefresh", "marketplaceAutoUpdate", "button:marketplaceUpdateAll"] {
+        assert!(!has(&h, w), "the Marketplace tab has no {w}");
     }
     click(&mut h, "pluginsTab:installed");
     assert_eq!(tab(&h), "installed");
@@ -290,31 +322,26 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
 }
 
 #[test]
-fn the_marketplace_fetches_when_its_tab_is_first_shown_in_each_opening() {
+fn the_index_is_fetched_once_when_the_plug_in_manager_opens_whichever_tab_shows() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _restore = Restore;
     let (mut h, _market, counting) = served_app();
 
+    // the Installed tab shows updates from the index too, so opening fetches it
     exec(&mut h, "plugins.manager", json!({"open": true}));
-    for _ in 0..5 {
-        h.step();
-    }
-    assert_eq!(counting.fetches(), 0, "the Installed tab doesn't touch the network");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "opening fetches the list");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "the first look at the Marketplace fetches its list");
     click(&mut h, "pluginsTab:installed");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "once per opening");
+    assert_eq!(counting.fetches(), 1, "once per opening, with no refresh control on either tab");
 
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.manager", json!({"open": true}));
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "reopened on Installed: no fetch yet");
-    click(&mut h, "pluginsTab:marketplace");
-    finish(&mut h);
-    assert_eq!(counting.fetches(), 2, "the next opening fetches again on its first Marketplace view");
+    assert_eq!(counting.fetches(), 2, "the next opening fetches again");
 }
 
 #[test]
@@ -355,15 +382,41 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     assert_eq!(tab(&h), "installed");
     assert!(has(&h, &format!("pluginEnabled:{LOOK}")));
 
-    // an update stays on the Marketplace
+    // an update is made on the Installed tab
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
     finish(&mut h);
-    click(&mut h, &format!("button:marketplaceUpdate:{TOOLS}"));
+    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "no update button on the Marketplace tab");
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    assert!(!has(&h, "button:pluginRefresh") && !has(&h, "button:marketplaceRefresh"), "the Installed tab has no refresh control either");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert_eq!(tab(&h), "marketplace", "an update leaves the tab where it is");
+    assert_eq!(tab(&h), "installed", "an update leaves the tab where it is");
+}
+
+/// An update from the index that can't be installed says why on the Installed tab, where it was asked for: the
+/// Marketplace tab's own message line isn't up to show it.
+#[test]
+fn an_index_update_that_fails_says_why_on_the_installed_tab() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, _) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    // the index names a file whose hash isn't the one served
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({"sha256": "0".repeat(64)}));
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
+    finish(&mut h);
+    h.settle(T);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "nothing was installed");
+    assert!(shown(&h, "the downloaded file isn't the one the marketplace lists"), "it says why: {:?}", h.painted_text());
 }
 
 fn window_rect(h: &Headless) -> egui::Rect {

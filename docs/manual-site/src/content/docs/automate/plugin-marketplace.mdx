@@ -12,10 +12,10 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="plugin-marketplace" alt="The Plug-in Manager's Marketplace tab with an entry's page" menu="File ▸ Plug-ins ▸ Plug-in Marketplace…" />
 
 - **Open it**: **File ▸ Plug-ins ▸ Plug-in Marketplace…** opens the [Plug-in Manager](../plugins/) on its **Marketplace** tab. In the Plug-in Manager, click **Marketplace** at the top; **Installed** goes back.
-- **Always the newest**: the list is fetched the first time you show the Marketplace tab each time the Plug-in Manager opens, and on **Refresh**. It shows each plug-in's newest release; a new plug-in or version appears without updating Chromaforge.
+- **Always the newest**: the list is fetched each time the Plug-in Manager opens. It shows each plug-in's newest release; a new plug-in or version appears without updating Chromaforge.
 - **Search**: type in **Search plug-ins**. It looks in names, authors, descriptions and tags.
 - **Install**: select an entry, then **Install**. Installing allows nothing: a plug-in asks the first time it needs a permission ([Plug-ins](../plugins/)). Once it is installed, the Plug-in Manager shows it on the **Installed** tab, its page open.
-- **Update**: an entry with a newer version says **Update** in the list. **Update** on its page installs it; **Update All** installs every one.
+- **Update**: updates of what you have installed are on the Installed tab: **Update** on a plug-in's page installs one, **Update All** installs every one. This tab only installs what you don't have yet.
 - **Installed plug-ins**: an installed entry's page has **Open installed plug-in**, which shows it on the **Installed** tab. Its version, **Remove** and its settings are there.
 
 ## Vetted and community
@@ -42,11 +42,11 @@ Everything here is shown before anything is downloaded.
 
 ## Automatic updates
 
-- **Update installed plug-ins automatically**: off until you tick it. **Update this one automatically** on an entry's page sets one plug-in apart.
-- With it on, Chromaforge looks for updates when it starts and once a day.
+- **Update automatically** on an installed plug-in's page (Installed tab) is off until you tick it, and is that plug-in's own setting.
+- With it on for any plug-in, Chromaforge looks for updates when it starts and once a day.
 - An update installs by itself only when it asks for nothing new (no new permission, host, folder or program) and is signed as the version you have.
-- Anything else waits: the entry's page says **Not updated automatically** and why, and **Update** installs it when you choose.
-- With it off, the marketplace is contacted only after you show the Marketplace tab.
+- Anything else waits: the plug-in's page says **Not updated automatically** and why, and **Update** installs it when you choose.
+- With it off for every plug-in, the marketplace is contacted only after you open the Plug-in Manager.
 
 ## Safety checks
 
@@ -70,7 +70,8 @@ Everything here is shown before anything is downloaded.
 | `marketplace.install` | Installs an entry, or updates it |
 | `marketplace.updateAll` | Installs every update |
 | `marketplace.setCommunity` | Shows or hides community entries |
-| `marketplace.setAutoUpdate` | Turns automatic updates on or off, for all or one |
+| `marketplace.autoUpdate` | Runs the automatic updates now |
+| `plugin.setAutoUpdate` | Turns automatic updates on or off for one plug-in |
 | `plugins.marketplace` | Opens the Plug-in Manager on its Marketplace tab |
 
 ```sh

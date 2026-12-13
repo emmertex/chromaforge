@@ -18,12 +18,15 @@
 //!   and permission: **Allow** grants and reruns the command, **Deny** remembers ([`ask_ui`]).
 //! - After an export, enabled export hooks and the chosen destination run on the written files, on a worker with an
 //!   activity row ([`after_export`], [`poll`]).
-//! - Updates: a plug-in with update checks (manifest names a feed; file stamped and signed by its pinned key) has a
-//!   *Check for updates* box on its page, off by default. Opening the window checks feeds of those enabled whose last
-//!   check is a day old (`plugin.checkUpdates {due: true}`), on a worker with an activity row; nothing checks while
-//!   closed. A found update shows on the page with versions, notes, changelog and permission groups its feed says it
-//!   adds; **Update** downloads and installs on a worker, asking first when the file wants groups the feed didn't
-//!   declare ([`update_ask_ui`]).
+//! - Updates: every update of an installed plug-in or filter is handled here, from its own feed (`updateUrl`: a
+//!   stamped file signed by its pinned key) when it has one, else from the marketplace index
+//!   (`lcc_engine::cmd::marketplace::update_candidates`). Opening the window checks every feed whose last check is a
+//!   day old, on a worker with an activity row; nothing checks while closed. A found update shows on the page with
+//!   its version, note, changelog and the permission groups its feed says it adds; **Update** downloads and installs
+//!   it on a worker (the marketplace's guards: signer, permissions, platform, file and version), asking first when a
+//!   feed file wants groups the feed didn't declare ([`update_ask_ui`]); **Update All** does every one. *Update
+//!   automatically* (one box per plug-in, off by default) lets the automatic pass ([`super::marketplace::poll`])
+//!   install the ones that ask for nothing new; one left for the user says why on its page.
 //!
 //! - Permissions are granted only here, by the user: Allow goes through [`lcc_engine::cmd::plugins::allow_by_user`]
 //!   (no command reaches it) and ignores a click in a frame carrying the control channel's synthetic input (agent or
@@ -199,7 +202,7 @@ struct State {
     choosing: Option<(String, String, String)>,
 }
 
-/// An update `plugin.update` didn't install because its file asks for permission groups its feed
+/// An update the Installed tab didn't install because its file asks for permission groups its feed
 /// didn't declare ([`update_ask_ui`]).
 #[derive(Clone)]
 struct UpdateAsk {
@@ -859,6 +862,12 @@ pub fn export_hooks_running() -> bool {
 /// date and, when they finish, report how they went.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     poll_updates(app, ctx);
+    // an index update that failed or waits, said while the Marketplace tab isn't there to show it
+    if !market_showing()
+        && let Some(text) = super::marketplace::take_message()
+    {
+        app.ui.show_toast(crate::Toast::sticky(format!("plugins:{text}"), text));
+    }
     // a plug-in's program.end hook, a job or a background hook asks for the catalog from its own
     // thread; it wakes the window to have it answered (a background hook fires while it is idle)
     if !lcc_engine::cmd::plugin_programs::has_waker() {
@@ -1159,9 +1168,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         s.outer = Outer::Installed;
         super::marketplace::closed();
     } else if !s.checked_open {
-        // opening the window checks the feeds the user turned on, a day after the last check
+        // opening the window checks every plug-in's update feed, a day after its last check
         s.checked_open = true;
-        if let Err(e) = start_check(app, ctx, None, true) {
+        if let Err(e) = start_check(app, ctx) {
             log::info!("plug-in update check not started: {e}");
         }
     }
@@ -1220,9 +1229,21 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     super::marketplace::body_ui(ui, &mut market);
                     return;
                 }
+                let updates = entries.iter().filter(|e| has_update(e)).count();
                 button_row(ui, |ui| {
-                    if Button::new("Install from File…").kind(Kind::Primary).widget("button:pluginInstallFile").show(ui).clicked() {
+                    if Button::new("Install from File…")
+                        .kind(if updates == 0 { Kind::Primary } else { Kind::Secondary })
+                        .widget("button:pluginInstallFile")
+                        .show(ui)
+                        .clicked()
+                    {
                         actions.push(("plugins.pick", Value::Null));
+                    }
+                    let busy = super::marketplace::running();
+                    if updates > 0
+                        && Button::new("Update All").kind(Kind::Primary).enabled(!busy).busy(busy).widget("button:pluginUpdateAll").show(ui).clicked()
+                    {
+                        actions.push(("plugins.updateAll", Value::Null));
                     }
                 });
                 // modules past the most the folder loads: not looked at, so they have no rows
@@ -1440,15 +1461,21 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e.to_string();
                 }
             }
-            "plugins.checkUpdates" => {
-                if let Err(e) = start_check(app, ctx, p.field("id").as_str().map(str::to_string), false) {
+            // from the plug-in's own feed when it has one, else the marketplace's index; as the user's own
+            // install, unless the control channel clicked
+            "plugins.userUpdate" => {
+                let (id, accept) = (p.field("id").as_str().unwrap_or("").to_string(), p.field("acceptUndeclared").as_bool() == Some(true));
+                let started = match lcc_engine::cmd::marketplace::update_source_of(&id) {
+                    Some(lcc_engine::cmd::marketplace::Source::Feed) => start_update(app, ctx, id, accept, !app.synthetic_frame),
+                    Some(lcc_engine::cmd::marketplace::Source::Index) => super::marketplace::update_one(app, ctx, &id),
+                    None => Err(tr("There is no update to install for it").to_string()),
+                };
+                if let Err(e) = started {
                     s.message = e;
                 }
             }
-            // as the user's own install, unless the control channel clicked (then as plugin.update)
-            "plugins.userUpdate" => {
-                let (id, accept) = (p.field("id").as_str().unwrap_or("").to_string(), p.field("acceptUndeclared").as_bool() == Some(true));
-                if let Err(e) = start_update(app, ctx, id, accept, !app.synthetic_frame) {
+            "plugins.updateAll" => {
+                if let Err(e) = super::marketplace::update_all(app, ctx) {
                     s.message = e;
                 }
             }
@@ -2594,27 +2621,33 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     crate::links::open(app, url)
 }
 
-/// A plug-in's update check on its page: the *Check for updates* box and **Check Now** for a
-/// plug-in that can have one (none for any other: its first stamped, signed version is a hand
-/// install), why the last check failed, and the update it found ([`update_row`]).
+/// Whether the entry has an update on offer that this version can install (what **Update All** installs).
+fn has_update(e: &Entry) -> bool {
+    let offer = &e.info.field("updates")["offer"];
+    offer.is_object() && offer["supported"].as_bool() != Some(false) && offer["missing"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// A plug-in's updates on its page: the *Update automatically* box (none for a pixel filter), why the last feed
+/// check failed, why an automatic update is waiting, and the update on offer ([`update_row`]): from the plug-in's
+/// own feed when it has one, else the marketplace's index.
 fn updates_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Value)>) {
-    use crate::button::Button;
     let u = &e.info.field("updates");
-    if u["available"].as_bool() != Some(true) {
+    let id = &e.id;
+    if !e.filter {
+        let mut on = u["auto"].as_bool().unwrap_or(false);
+        let r = ui.checkbox(&mut on, tr("Update automatically"));
+        crate::widgets::register(ui.ctx(), format!("pluginAutoUpdate:{id}"), r.rect);
+        if r.changed() {
+            actions.push(("plugin.setAutoUpdate", json!({"id": id, "on": on})));
+        }
+    }
+    if let Some(w) = u["waiting"].as_object() {
+        let why = w.get("why").and_then(Value::as_str).unwrap_or("");
+        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Not updated automatically: {reason}", reason = why));
+    }
+    if u["available"].as_bool() != Some(true) && !u["offer"].is_object() {
         return;
     }
-    let id = &e.id;
-    ui.horizontal(|ui| {
-        let mut on = u["check"].as_bool().unwrap_or(false);
-        let r = ui.checkbox(&mut on, tr("Check for updates"));
-        crate::widgets::register(ui.ctx(), format!("pluginUpdateCheck:{id}"), r.rect);
-        if r.changed() {
-            actions.push(("plugin.setUpdateCheck", json!({"id": id, "on": on})));
-        }
-        if Button::new("Check Now").small().widget(format!("button:pluginCheckUpdates:{id}")).show(ui).clicked() {
-            actions.push(("plugins.checkUpdates", json!({"id": id})));
-        }
-    });
     // from `checkedAt` and the clock, not `plugin.list`'s `checkedAgo`, which is as old as the listing
     if let Some(at) = u["checkedAt"].as_i64() {
         let ago = chrono::Utc::now().timestamp().saturating_sub(at);
@@ -2628,9 +2661,9 @@ fn updates_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Val
     }
 }
 
-/// The update a plug-in's last check found, all from its feed (nothing is downloaded to show
-/// it): the version, the author's note as plain text, the changelog link, the permission groups
-/// the feed says it adds, and **Update**, or the host features this version lacks.
+/// The update on offer, all from its feed or the index (nothing is downloaded to show it): the version, the note as
+/// plain text, the changelog link, the permission groups its feed says it adds, and **Update**, or the host
+/// features this version lacks.
 fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::{Button, Kind};
     let id = &e.id;
@@ -2658,7 +2691,9 @@ fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'
             ui.weak(format!("{} {}", tr("Its update feed says it also asks to:"), adds.join(" · ")));
         }
         let missing: Vec<&str> = offer["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if missing.is_empty() {
+        if offer["supported"].as_bool() == Some(false) {
+            ui.colored_label(ui.visuals().warn_fg_color, tr("It isn't available for this system."));
+        } else if missing.is_empty() {
             if Button::new("Update").kind(Kind::Primary).widget(format!("button:pluginUpdate:{id}")).show(ui).clicked() {
                 actions.push(("plugins.userUpdate", json!({"id": id})));
             }
@@ -2702,7 +2737,7 @@ fn folder_access(write: bool) -> &'static str {
     if write { tr("Gives read and write access to the folder you choose") } else { tr("Gives read access to the folder you choose") }
 }
 
-/// One request an update asks for (`plugin.update` → requests: `{group, value?}`), as the
+/// One request an update asks for (the update row → requests: `{group, value?}`), as the
 /// Permissions tab words it.
 fn request_label(r: &Value) -> String {
     let group = r["group"].as_str().unwrap_or("");
@@ -2849,23 +2884,25 @@ fn start_update_work(
     Ok(())
 }
 
-/// Checks update feeds on a worker: plug-in `id` now, or (no `id`) those whose check is on, only
-/// the ones due when `due` (the window opening). Nothing to check starts nothing.
-fn start_check(app: &mut LccApp, ctx: &egui::Context, id: Option<String>, due: bool) -> Result<(), String> {
-    if id.is_none() {
-        let now = chrono::Utc::now().timestamp();
-        let g = lcc_engine::cmd::plugins::manager();
-        let any = g.as_ref().and_then(|m| m.update_checks(None, due.then_some(now)).ok()).is_some_and(|c| !c.is_empty());
-        if !any {
-            return Ok(());
-        }
+/// Checks update feeds on a worker, the ones due (a day after the last check), when the window opens. Nothing
+/// to check starts nothing.
+fn start_check(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    let now = chrono::Utc::now().timestamp();
+    let any = lcc_engine::cmd::plugins::manager().as_ref().and_then(|m| m.update_checks(None, Some(now)).ok()).is_some_and(|c| !c.is_empty());
+    if !any {
+        return Ok(());
     }
+    start_check_worker(app, ctx)
+}
+
+/// The check itself, on a worker under a row the user can stop.
+fn start_check_worker(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
     // stops between feeds: the ones not fetched are due again
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     start_update_work(app, ctx, "Checking plug-ins for updates", Cancel::Flag(cancel), move || {
         let stopped = || stop.load(Ordering::Relaxed);
-        UpdateDone::Checked(lcc_engine::cmd::plugins::check_updates_until(id.as_deref(), due, &stopped).map_err(|e| e.to_string()))
+        UpdateDone::Checked(lcc_engine::cmd::plugins::check_updates_until(None, true, &stopped).map_err(|e| e.to_string()))
     })
 }
 
@@ -2879,7 +2916,7 @@ fn start_update(app: &mut LccApp, ctx: &egui::Context, id: String, accept: bool,
 }
 
 /// Per frame: when an update check ends, says why it failed; when a download ends, installs it
-/// (`plugin.update`'s path), or asks the user about permission groups its feed didn't declare.
+/// (the update row's path), or asks the user about permission groups its feed didn't declare.
 fn poll_updates(app: &mut LccApp, ctx: &egui::Context) {
     let mut g = update_lock();
     let Some(task) = g.as_ref() else { return };
@@ -2900,7 +2937,7 @@ fn poll_updates(app: &mut LccApp, ctx: &egui::Context) {
             s.message_plugin = Some(id);
         }
         UpdateDone::Downloaded { id, accept, by_user, bytes: Ok(bytes) } => {
-            match lcc_engine::cmd::plugins::install_update(&mut app.session, &id, &bytes, accept, by_user) {
+            match lcc_engine::cmd::plugins::install_update(&mut app.session, &id, &bytes, accept, by_user, false) {
                 Ok(v) if *v.field("updated") == json!(true) => {
                     let p = &v.field("plugin");
                     let (name, version) = (p["name"].as_str().unwrap_or(&id), p["version"].as_str().unwrap_or(""));
@@ -2968,6 +3005,7 @@ fn filter_page(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Va
     if Button::new("Remove").widget(format!("button:pluginRemove:{}", e.id)).show(ui).clicked() {
         actions.push(("plugins.askRemove", json!({"entry": e.id})));
     }
+    updates_ui(ui, e, actions);
     ui.add_space(6.0);
     if let Some(d) = p["description"].as_str().filter(|d| !d.is_empty()) {
         ui.label(d);
@@ -3158,7 +3196,7 @@ mod tests {
     fn the_update_check_runs_under_a_row_that_can_be_stopped() {
         let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
         let ctx = egui::Context::default();
-        start_check(&mut app, &ctx, Some("test.panel.no-such-plugin".into()), false).unwrap();
+        start_check_worker(&mut app, &ctx).unwrap();
         let rows = app.session.activity.list();
         let row = rows.iter().find(|t| t.kind == "plugins").unwrap_or_else(|| panic!("the check has a row: {rows:?}"));
         assert!(row.cancellable, "its row has a ✕");
