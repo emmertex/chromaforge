@@ -86,13 +86,16 @@ pub fn merge_jpeg_xmp(jpeg: &[u8], fresh: &str, rules: MergeRules<'_>) -> Result
         if marker == 0x01 {
             continue;
         }
-        let length = jpeg.get(pos..pos.checked_add(2).ok_or(InvalidJpeg)?).ok_or(InvalidJpeg)?;
-        let len = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        let body = pos.checked_add(2).ok_or(InvalidJpeg)?;
+        let &[hi, lo] = jpeg.get(pos..body).ok_or(InvalidJpeg)? else {
+            return Err(InvalidJpeg);
+        };
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
         if len < 2 {
             return Err(InvalidJpeg);
         }
         let end = pos.checked_add(len).ok_or(InvalidJpeg)?;
-        let payload = jpeg.get(pos + 2..end).ok_or(InvalidJpeg)?;
+        let payload = jpeg.get(body..end).ok_or(InvalidJpeg)?;
         if marker == 0xe1 && payload.starts_with(EXTENDED) {
             return Err(AmbiguousXmp);
         }
