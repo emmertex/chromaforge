@@ -1144,6 +1144,44 @@ fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
 }
 
 #[test]
+fn explicit_embedded_jpeg_read_ignores_sidecar_and_is_undoable() {
+    let src = temp_dir("embedded-jpeg-explicit");
+    let file = src.join("photo.jpg");
+    let original = write_jpeg_xmp(&file, &jpeg_xmp_packet(1, "Embedded title"));
+    let sidecar = src.join("photo.xmp");
+    let sidecar_bytes = jpeg_xmp_packet(5, "Sidecar title");
+    std::fs::write(&sidecar, &sidecar_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    s.execute("photo.setMeta", &json!({"title": "Catalog title"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let preview = s.execute("photo.previewEmbeddedJpegMetadata", &json!({"ids": [id.0], "onlyChanged": true})).unwrap();
+    assert_eq!(preview["failed"], json!([]), "{preview}");
+    assert_eq!(preview["photos"][0]["newer"], "unknown");
+    let changes = preview["photos"][0]["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c["field"] == "rating" && c["catalog"] == 3 && c["imported"] == 1), "{preview}");
+    assert!(changes.iter().any(|c| c["field"] == "title" && c["catalog"] == "Catalog title" && c["imported"] == "Embedded title"), "{preview}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "preview is read-only");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), sidecar_bytes);
+    assert!(s.execute("photo.readEmbeddedJpegMetadata", &json!({"ids": [id.0]})).is_err());
+    let out = s.execute("photo.readEmbeddedJpegMetadata", &json!({"ids": [id.0], "confirm": true})).unwrap();
+    assert_eq!(out["failed"], json!([]), "{out}");
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().meta.title.as_str()), (1, "Embedded title"));
+    let no_changes = s.execute("photo.previewEmbeddedJpegMetadata", &json!({"ids": [id.0], "onlyChanged": true})).unwrap();
+    assert_eq!(no_changes["photos"], json!([]), "{no_changes}");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), sidecar_bytes);
+    // Disable automatic sidecar writing before undo; this test is about the explicit read.
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().meta.title.as_str()), (3, "Catalog title"));
+}
+
+#[test]
 fn embedded_jpeg_xmp_reread_refreshes_metadata_and_undoes_once() {
     let src = temp_dir("jpeg-xmp-refresh");
     let file = src.join("photo.jpg");
