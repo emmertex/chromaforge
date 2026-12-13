@@ -465,6 +465,9 @@ pub struct Session {
     /// Each published collection's album and its service id, from `publish.json` ([`cmd::publish::is_published_collection`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) publish_albums: std::collections::HashMap<lcc_catalog::AlbumId, String>,
+    /// The publish services that send only the top photo of each stack (`ServiceConfig::stack_tops_only`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_stack_tops: std::collections::HashSet<String>,
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
@@ -975,6 +978,8 @@ impl Session {
             publish_counts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             publish_albums: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_stack_tops: Default::default(),
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
