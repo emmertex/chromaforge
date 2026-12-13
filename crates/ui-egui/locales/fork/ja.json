@@ -2828,6 +2828,7 @@
   "Publish Services": "公開サービス",
   "Publish Status": "公開の状態",
   "Publish collections to a folder kept in sync.": "コレクションを同期されたフォルダーに公開します。",
+  "Publish only the top photo of each stack": "各スタックの先頭の写真だけを公開",
   "Publish services need a catalog on disk.": "公開サービスにはディスク上のカタログが必要です。",
   "Published": "公開済み",
   "Published Photo Comments": "公開した写真のコメント",

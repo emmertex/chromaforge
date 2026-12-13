@@ -2785,6 +2785,7 @@
   "Publish Services": "发布服务",
   "Publish Status": "发布状态",
   "Publish collections to a folder kept in sync.": "将收藏集发布到保持同步的文件夹。",
+  "Publish only the top photo of each stack": "只发布每个堆叠的顶部照片",
   "Publish services need a catalog on disk.": "发布服务需要磁盘上的目录。",
   "Published": "已发布",
   "Published Photo Comments": "已发布照片的评论",
