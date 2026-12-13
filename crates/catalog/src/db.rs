@@ -411,11 +411,19 @@ fn unwritten_backend(path: &Path) -> Result<Unwritten<redb::backends::FileBacken
     if file.metadata().map_err(dberr)?.len() == 0 {
         return Err(empty_store());
     }
-    Unwritten::new(redb::backends::FileBackend::new(file).map_err(dberr)?).map_err(dberr)
+    Unwritten::new(redb::backends::FileBackend::new(file).map_err(dberr)?, unwritten_cap_for(lcc_sysmem::total_memory())).map_err(dberr)
 }
 
 /// The block [`Unwritten`] keeps writes in.
 const UNWRITTEN_BLOCK: u64 = 4096;
+
+/// The most memory [`Unwritten`] keeps of what redb writes, for a computer with `total` bytes of memory: a quarter of what
+/// a load may use ([`load_memory_for`], half the computer's memory), so an eighth of it. It follows the machine, not a
+/// fixed size: a repair of a sound-but-unclean store writes a few pages, and a store so damaged that redb would rewrite
+/// far more than that is stopped with an error, not allowed to take the memory the load's own read of the file needs.
+pub(crate) fn unwritten_cap_for(total: Option<u64>) -> u64 {
+    load_memory_for(total) / 4
+}
 
 /// redb's storage over a file that is only read: what redb writes while it has the store open stays in memory (in blocks
 /// of [`UNWRITTEN_BLOCK`]) and is read back from there, and the file is never written to. Like [`MemFile`] for a store too
@@ -423,6 +431,8 @@ const UNWRITTEN_BLOCK: u64 = 4096;
 /// [`crate::LibraryLock`]), because a lock for writing can't be had on a file opened for reading.
 pub(crate) struct Unwritten<B: redb::StorageBackend> {
     inner: B,
+    /// The most bytes of blocks kept (see [`unwritten_cap_for`]): a write that would keep more fails, changing nothing.
+    cap: u64,
     state: std::sync::Mutex<UnwrittenState>,
 }
 
@@ -443,9 +453,9 @@ impl<B: redb::StorageBackend> std::fmt::Debug for Unwritten<B> {
 }
 
 impl<B: redb::StorageBackend> Unwritten<B> {
-    pub(crate) fn new(inner: B) -> std::io::Result<Unwritten<B>> {
+    pub(crate) fn new(inner: B, cap: u64) -> std::io::Result<Unwritten<B>> {
         let len = inner.len()?;
-        Ok(Unwritten { inner, state: std::sync::Mutex::new(UnwrittenState { len, visible: len, blocks: HashMap::new() }) })
+        Ok(Unwritten { inner, cap, state: std::sync::Mutex::new(UnwrittenState { len, visible: len, blocks: HashMap::new() }) })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, UnwrittenState> {
@@ -519,6 +529,18 @@ impl<B: redb::StorageBackend> redb::StorageBackend for Unwritten<B> {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "write past the end of the store"))?;
         if data.is_empty() {
             return Ok(());
+        }
+        // the blocks this write adds to the kept ones, counted before any is made: a write over the cap changes nothing
+        let added = ((offset / UNWRITTEN_BLOCK)..=((end - 1) / UNWRITTEN_BLOCK)).filter(|n| !st.blocks.contains_key(n)).count() as u64;
+        let kept = (st.blocks.len() as u64).saturating_add(added).saturating_mul(UNWRITTEN_BLOCK);
+        if kept > self.cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!(
+                    "reading the store needs more than {} MiB of memory for the repair redb makes of it in memory: free memory and open the library again, or restore it from a backup",
+                    self.cap >> 20
+                ),
+            ));
         }
         for n in (offset / UNWRITTEN_BLOCK)..=((end - 1) / UNWRITTEN_BLOCK) {
             let block_start = n * UNWRITTEN_BLOCK;
@@ -2533,7 +2555,7 @@ mod tests_store {
         let base: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         mem.set_len(base.len() as u64).unwrap();
         mem.write(0, &base).unwrap();
-        let over = Unwritten::new(mem).unwrap();
+        let over = Unwritten::new(mem, 1 << 20).unwrap();
         assert_eq!(over.len().unwrap(), 10_000);
         // a write across two blocks, unaligned
         over.write(4090, &[7; 20]).unwrap();
@@ -2563,5 +2585,59 @@ mod tests_store {
         let mut file = vec![0u8; 10_000];
         over.inner.read(0, &mut file).unwrap();
         assert_eq!(file, base);
+    }
+    /// What [`Unwritten`] keeps is capped, and the cap follows the computer's memory: at the cap a write goes through, one
+    /// block over it fails and changes nothing, and a write over blocks already kept adds none.
+    #[test]
+    fn what_an_unwritten_file_keeps_is_capped_and_a_refused_write_changes_nothing() {
+        use redb::StorageBackend;
+        const B: usize = UNWRITTEN_BLOCK as usize;
+        let mem = MemFile::default();
+        let base: Vec<u8> = (0..(8 * B) as u32).map(|i| (i % 251) as u8).collect();
+        mem.set_len(base.len() as u64).unwrap();
+        mem.write(0, &base).unwrap();
+        let over = Unwritten::new(mem, 3 * UNWRITTEN_BLOCK).unwrap();
+        // two blocks kept: below the cap
+        over.write(0, &vec![1u8; 2 * B]).unwrap();
+        // a third, exactly at the cap
+        over.write(2 * UNWRITTEN_BLOCK, &[2u8; 10]).unwrap();
+        // a write over blocks already kept adds none, even across all three
+        over.write(B as u64 - 5, &vec![3u8; B + 10]).unwrap();
+        // one more block is over the cap (a write of one byte into a fourth), and so is one that straddles into it
+        let before = over.len().unwrap();
+        assert_eq!(over.write(3 * UNWRITTEN_BLOCK, &[9u8]).unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(over.write(3 * UNWRITTEN_BLOCK - 1, &[9u8; 2]).unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+        // refused: the length and every byte are as they were (nothing of a straddling write got into its first block)
+        assert_eq!(over.len().unwrap(), before);
+        let mut got = vec![0u8; 5 * B];
+        over.read(0, &mut got).unwrap();
+        let mut want = base[..5 * B].to_vec();
+        want[..2 * B].fill(1);
+        want[2 * B..2 * B + 10].fill(2);
+        want[B - 5..2 * B + 5].fill(3);
+        assert_eq!(got, want);
+        // the message says what to do, and a cap of the largest number is not an overflow
+        let msg = over.write(4 * UNWRITTEN_BLOCK, &[0u8]).unwrap_err().to_string();
+        assert!(msg.contains("free memory") && msg.contains("backup"), "{msg}");
+        let wide = Unwritten::new(MemFile::default(), u64::MAX).unwrap();
+        wide.set_len(8 * UNWRITTEN_BLOCK).unwrap();
+        wide.write(0, &[1u8; 16]).unwrap();
+    }
+
+    /// The cap is an eighth of the computer's memory (a quarter of what a load may use), at least a quarter of the least a
+    /// load gets, and a computer whose memory isn't known gets a quarter of the load's fallback.
+    #[test]
+    fn the_unwritten_cap_follows_the_computers_memory() {
+        let gib = 1u64 << 30;
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(unwritten_cap_for(Some(64 * gib)), 8 * gib);
+            assert_eq!(unwritten_cap_for(Some(16 * gib)), 2 * gib);
+            // the load's floor (256 MiB) applies below 512 MiB of memory: the cap is a quarter of it
+            assert_eq!(unwritten_cap_for(Some(512 << 20)), 64 << 20);
+            assert_eq!(unwritten_cap_for(Some((512 << 20) - 1)), 64 << 20);
+            assert_eq!(unwritten_cap_for(Some((512 << 20) + 8)), (64 << 20) + 1);
+            assert_eq!(unwritten_cap_for(Some(0)), 64 << 20);
+        }
+        assert_eq!(unwritten_cap_for(None), MEMORY_LOAD_MAX / 4);
     }
 }
