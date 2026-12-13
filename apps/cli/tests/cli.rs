@@ -481,10 +481,23 @@ fn contact_sheet_exports_pdf_and_protects_originals() {
     let media = text.split("/MediaBox [").nth(1).unwrap_or_default();
     assert!(media.starts_with("0 0 792 612"), "{}", media.get(..40).unwrap_or(media));
     let before = std::fs::read(&input).unwrap();
+    // A contact sheet is always a `.pdf`, so what the originals guard has to catch is a `.pdf` path that
+    // leads to an original (a link to it): the extension rule passes it, only the guard refuses it.
+    // (The guard is by file identity through links; a hard link is not caught, but the writer replaces
+    // the link itself, never the original's data.)
+    std::fs::write(input.with_extension("xmp"), b"existing sidecar").unwrap();
+    #[cfg(unix)]
+    for (what, original) in [("original", input.to_path_buf()), ("sidecar", input.with_extension("xmp"))] {
+        let target = input.with_file_name(format!("contact-sheet-{what}-link.pdf"));
+        std::os::unix::fs::symlink(&original, &target).unwrap();
+        let (ok, lines, err) = run_cli(&["--import", input.to_str().unwrap(), "export.contactSheet", &format!("path={}", target.display())], None);
+        let said = format!("{lines:?} {err}");
+        assert!(!ok, "wrote through a link to the {what}: {said}");
+        assert!(said.contains("never writes over an original"), "the guard refused it, not another check: {said}");
+        assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink(), "{what} link left alone");
+    }
+    // the originals' own paths are refused too (by the guard, or by the .pdf rule behind it)
     for target in [input.to_path_buf(), input.with_extension("xmp")] {
-        if target != *input {
-            std::fs::write(&target, b"existing sidecar").unwrap();
-        }
         let (ok, _, _) = run_cli(&["--import", input.to_str().unwrap(), "export.contactSheet", &format!("path={}", target.display())], None);
         assert!(!ok, "overwrote protected file");
     }
