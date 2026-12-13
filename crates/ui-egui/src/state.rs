@@ -646,6 +646,12 @@ pub struct AppSettings {
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
+    /// Settings ▸ Connections ▸ External Control: other programs on this machine may control the app through the
+    /// control port (a token in the settings folder lets them find and use it). Off by default; `--control` and
+    /// `<PREFIX>_CONTROL_PORT` take precedence ([`crate::control_channel`]).
+    pub external_control: bool,
+    /// The port External Control asks for (a free one is used when it is taken).
+    pub external_control_port: u16,
     /// Settings ▸ Import ▸ "Import dropped photos without review": photos and folders dropped on the
     /// window are added at once with the library's import settings (Settings ▸ Import) instead of
     /// opening the import review. Off by default: a drop opens the review, as Lightroom does.
@@ -982,6 +988,8 @@ impl Default for AppSettings {
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
+            external_control: false,
+            external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
             import_as_tab: true,
             import_tab: Default::default(),

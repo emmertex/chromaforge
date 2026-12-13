@@ -70,42 +70,91 @@ struct TimedReader<'a> {
     auth_by: Instant,
     idle: Duration,
     authed: &'a Cell<bool>,
+    /// Set when the channel is switched off: the next read ends the connection.
+    stop: Option<&'a AtomicBool>,
 }
+
+/// How often a listener looks for a new connection or a stop.
+const ACCEPT_POLL: Duration = Duration::from_millis(25);
+/// How often a blocked read looks at the stop flag.
+const STOP_POLL: Duration = Duration::from_millis(250);
+/// The error of the notice sent to a connection open when the channel is switched off.
+const STOPPED_ERROR: &str = "the control channel was switched off in the app; closing the connection";
 
 impl Read for TimedReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let (wait, why) = if self.authed.get() {
-            (self.idle, IDLE_CLOSE_ERROR)
+        let (deadline, why) = if self.authed.get() {
+            (Instant::now() + self.idle, IDLE_CLOSE_ERROR)
         } else {
-            (self.auth_by.saturating_duration_since(Instant::now()), "no `auth` request in time; closing the connection")
+            (self.auth_by, "no `auth` request in time; closing the connection")
         };
         let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, why);
-        if wait.is_zero() {
-            return Err(timed_out());
-        }
-        self.stream.set_read_timeout(Some(wait))?;
         let mut s = self.stream;
-        s.read(buf).map_err(|e| if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) { timed_out() } else { e })
+        loop {
+            if self.stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, STOPPED_ERROR));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            // a stoppable connection reads in slices, so a stop is seen within STOP_POLL
+            let slice = if self.stop.is_some() { left.min(STOP_POLL) } else { left };
+            self.stream.set_read_timeout(Some(slice))?;
+            match s.read(buf) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                other => return other,
+            }
+        }
     }
 }
 
-/// Serve the control channel on `127.0.0.1:port`, requests going to `tx`; every connection must
-/// authenticate with `token`. `publish` (which stores the token for clients) runs only once the
-/// port is ours: a second instance started with the same port must not replace the running
-/// instance's token and then fail to bind, which would lock every client out of the first one.
-/// `false` when the bind fails.
-pub fn start(port: u16, token: String, tx: Sender<ControlRequest>, ctx: egui::Context, publish: impl FnOnce(&str)) -> bool {
+/// A running token-guarded control channel.
+pub struct Control {
+    /// The port the channel is bound to (the one asked for, or the free one chosen for port 0).
+    pub port: u16,
+    stop: Arc<AtomicBool>,
+    /// The accept thread, which owns the listener: [`Self::stop`] waits for it, so the port is free when it returns.
+    accept: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Control {
+    /// Close the listener and every connection already open (each gets one error line saying why). The port is free
+    /// again when this returns (within [`ACCEPT_POLL`]), so a restart on the same port binds it.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let handle = self.accept.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Serve the control channel on `127.0.0.1:port` (0: any free port), requests going to `tx`; every
+/// connection must authenticate with `token`. `publish` (which stores the token for clients, given
+/// the bound port) runs only once the port is ours: a second instance started with the same port
+/// must not replace the running instance's token and then fail to bind, which would lock every
+/// client out of the first one. `None` when the bind fails. The channel runs until the returned
+/// [`Control`] is stopped (dropping it leaves it running, as `--control` does for the whole run).
+pub fn start(port: u16, token: String, tx: Sender<ControlRequest>, ctx: egui::Context, publish: impl FnOnce(u16, &str)) -> Option<Control> {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
             log::error!("control server failed to bind 127.0.0.1:{port}: {e}");
-            return false;
+            return None;
         }
     };
-    publish(&token);
+    if let Err(e) = listener.set_nonblocking(true) {
+        log::error!("control server can't poll 127.0.0.1:{port}: {e}");
+        return None;
+    }
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    publish(port, &token);
     log::info!("control server listening on 127.0.0.1:{port}");
-    std::thread::spawn(move || accept_loop(listener, tx, ctx, Some(Arc::new(token)), None));
-    true
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let accept = std::thread::spawn(move || accept_loop(listener, tx, ctx, Some(Arc::new(token)), Some(flag)));
+    Some(Control { port, stop, accept: Mutex::new(Some(accept)) })
 }
 
 /// Start the surfaces-only listener on `port` (0: any free port); set the returned flag to stop
@@ -133,18 +182,19 @@ fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Con
         }
         let stream = match listener.accept() {
             Ok((s, _)) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
+            // nothing waiting, or an error that may last (out of file handles): look again shortly, never in a tight loop
+            Err(_) => {
+                std::thread::sleep(ACCEPT_POLL);
                 continue;
             }
-            Err(_) => continue,
         };
         // a non-blocking listener hands out non-blocking sockets on some systems
         let _ = stream.set_nonblocking(false);
         let tx = tx.clone();
         let ctx = ctx.clone();
         let token = token.clone();
-        accept_one(stream, &slots, AUTH_DEADLINE, idle, move |stream, timeouts| {
+        let conn_stop = token.is_some().then(|| stop.clone()).flatten();
+        accept_one(stream, &slots, AUTH_DEADLINE, idle, conn_stop, move |stream, timeouts| {
             serve(stream, &tx, &ctx, token.as_deref().map(String::as_str), timeouts)
         });
     }
@@ -155,6 +205,8 @@ struct Timeouts {
     slots: Arc<Slots>,
     auth_by: Instant,
     idle: Duration,
+    /// The channel's stop flag (`None`: the connection can't be ended from the app).
+    stop: Option<Arc<AtomicBool>>,
 }
 
 /// Admit `stream` as a pending connection (or refuse it when [`MAX_PENDING`] are pending) and
@@ -164,6 +216,7 @@ fn accept_one(
     slots: &Arc<Slots>,
     auth_deadline: Duration,
     idle: Duration,
+    stop: Option<Arc<AtomicBool>>,
     serve: impl FnOnce(TcpStream, &Timeouts) + Send + 'static,
 ) {
     if !Slots::take(&slots.pending, MAX_PENDING) {
@@ -171,7 +224,7 @@ fn accept_one(
         close_gracefully(&stream);
         return;
     }
-    let t = Timeouts { slots: Arc::clone(slots), auth_by: Instant::now() + auth_deadline, idle };
+    let t = Timeouts { slots: Arc::clone(slots), auth_by: Instant::now() + auth_deadline, idle, stop };
     std::thread::spawn(move || serve(stream, &t));
 }
 
@@ -365,7 +418,7 @@ fn parse_line(bytes: &[u8]) -> Line {
 /// With no `token` (the surfaces-only port) the connection takes an authenticated slot at once.
 fn serve_stream(stream: &TcpStream, out: impl Write + Send, token: Option<&str>, t: &Timeouts, handle: impl FnMut(String, Value) -> Option<Reply>) {
     let authed = Cell::new(false);
-    let reader = TimedReader { stream, auth_by: t.auth_by, idle: t.idle, authed: &authed };
+    let reader = TimedReader { stream, auth_by: t.auth_by, idle: t.idle, authed: &authed, stop: t.stop.as_deref() };
     // The pending slot is given back on authenticating; an authenticated one is taken then.
     let admit = || {
         let ok = Slots::take(&t.slots.authed, MAX_CONNECTIONS);
@@ -639,7 +692,7 @@ mod tests {
     }
 
     fn timeouts() -> Timeouts {
-        Timeouts { slots: Arc::new(Slots::default()), auth_by: Instant::now() + AUTH_DEADLINE, idle: IDLE_TIMEOUT }
+        Timeouts { slots: Arc::new(Slots::default()), auth_by: Instant::now() + AUTH_DEADLINE, idle: IDLE_TIMEOUT, stop: None }
     }
 
     /// Accept connections on a loopback port with the given deadlines; returns the address and slots.
@@ -650,7 +703,7 @@ mod tests {
         let s2 = Arc::clone(&slots);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                accept_one(stream, &s2, auth_deadline, idle, |s, t| {
+                accept_one(stream, &s2, auth_deadline, idle, None, |s, t| {
                     serve_stream(&s, &s, Some(TOKEN), t, |_, _| Some(Reply::Ready(json!({"ok": true}))))
                 });
             }
@@ -668,6 +721,49 @@ mod tests {
         r.read_line(&mut a).unwrap();
         r.read_line(&mut b).unwrap();
         a + &b
+    }
+
+    /// Switching the channel off ends a connection that authenticated earlier (AC-8): the client
+    /// is told why and then reads end-of-file, within a moment, though it was idle.
+    #[test]
+    fn stopping_the_channel_ends_connections_already_open() {
+        let control = start(0, TOKEN.into(), channel().0, egui::Context::default(), |_, _| {}).expect("a free port binds");
+        let mut c = TcpStream::connect(("127.0.0.1", control.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(c, "{}", control_auth::auth_request(json!(1), TOKEN)).unwrap();
+        let mut r = BufReader::new(c);
+        let mut first = String::new();
+        r.read_line(&mut first).unwrap();
+        assert!(first.contains("\"authenticated\":true"), "{first}");
+        let t0 = Instant::now();
+        control.stop();
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains("switched off"), "the client is told why: {rest:?}");
+        assert!(t0.elapsed() < Duration::from_secs(5), "it ended at once, not at the idle timeout: {:?}", t0.elapsed());
+    }
+
+    /// A stop returns with the port free, so turning the setting off and on at once gets the same port back (not a
+    /// random one).
+    #[test]
+    fn a_restart_on_the_same_port_right_after_a_stop_gets_it() {
+        for _ in 0..5 {
+            let first = start(0, TOKEN.into(), channel().0, egui::Context::default(), |_, _| {}).expect("binds");
+            let port = first.port;
+            first.stop();
+            let again = start(port, TOKEN.into(), channel().0, egui::Context::default(), |_, _| {});
+            assert_eq!(again.as_ref().map(|c| c.port), Some(port), "the port was still held after stop");
+            again.expect("bound").stop();
+        }
+    }
+
+    /// Port 0 takes a free port and the token is stored with the port actually bound.
+    #[test]
+    fn port_zero_publishes_the_bound_port() {
+        let mut published = None;
+        let control = start(0, TOKEN.into(), channel().0, egui::Context::default(), |p, _| published = Some(p)).expect("binds");
+        assert_ne!(control.port, 0);
+        assert_eq!(published, Some(control.port));
     }
 
     /// Silent connections filling every unauthenticated slot don't lock a real client out for
@@ -914,8 +1010,8 @@ mod tests {
         let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
         let mut published = None;
-        let rx = start(port, TOKEN.into(), channel().0, egui::Context::default(), |t| published = Some(t.to_string()));
-        assert!(!rx);
+        let rx = start(port, TOKEN.into(), channel().0, egui::Context::default(), |_, t| published = Some(t.to_string()));
+        assert!(rx.is_none());
         assert_eq!(published, None, "the token must not be published when the bind failed");
     }
 
@@ -923,12 +1019,12 @@ mod tests {
     fn a_free_port_publishes_the_token_once_bound() {
         let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
         let mut published = None;
-        let rx = start(port, TOKEN.into(), channel().0, egui::Context::default(), |t| {
+        let rx = start(port, TOKEN.into(), channel().0, egui::Context::default(), |_, t| {
             // the port is already ours when the token is stored
             assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
             published = Some(t.to_string());
         });
-        assert!(rx);
+        assert!(rx.is_some());
         assert_eq!(published.as_deref(), Some(TOKEN));
     }
 

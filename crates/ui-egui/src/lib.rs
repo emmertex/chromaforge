@@ -50,6 +50,7 @@ pub mod comments_ui {
     pub fn show(_: &mut crate::LccApp, _: &egui::Context) {}
 }
 pub mod control;
+pub mod control_channel;
 pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
@@ -685,6 +686,11 @@ pub type HostAction = Box<dyn FnMut(&mut Session) -> Result<Value, String>>;
 /// Start or stop the control-surface listener (see [`Services::surface_listener`]).
 pub type SurfaceListenerFn = Box<dyn FnMut(Option<u16>) -> Result<(), String>>;
 
+/// Start (`Some(port)`) or stop (`None`) the token-guarded control channel Settings ▸ Connections ▸ External Control
+/// switches (see [`Services::control_listener`]). Starting answers with the port it is on (the one asked for, or a free
+/// one when that is taken) and stores the token where clients look; stopping closes the connections too and removes it.
+pub type ControlListenerFn = Box<dyn FnMut(Option<u16>) -> Result<u16, String>>;
+
 /// The system's dark/light appearance where egui doesn't report one (Linux desktops whose
 /// windowing layer says nothing, e.g. many Wayland compositors). The host answers from what it
 /// last heard and wakes the UI itself when that changes; it is never polled for changes.
@@ -865,6 +871,9 @@ pub struct Services {
     /// Start (`Some(port)`) or stop (`None`) the loopback listener control surfaces connect to
     /// (desktop only); it serves `surface.*` methods only.
     pub surface_listener: Option<SurfaceListenerFn>,
+    /// Start or stop the control channel of Settings ▸ Connections ▸ External Control (desktop only; none: the setting
+    /// is not offered).
+    pub control_listener: Option<ControlListenerFn>,
     /// Installs a surface's plugin into its maker's app (the the app plugin for Logi
     /// Options+; desktop only): Settings ▸ Controls, `surface.installPlugin`.
     pub surface_plugin: Option<std::sync::Arc<dyn surface_plugin::PluginInstaller>>,
@@ -1429,6 +1438,8 @@ pub struct LccApp {
     pub close_dialog: bool,
     /// Control surfaces: their engine, pairing and subscribers (`surface`).
     pub surface: surface::SurfaceHost,
+    /// The control channel External Control switches: its port and status.
+    pub control: control_channel::ControlChannel,
 }
 
 impl LccApp {
@@ -1718,6 +1729,7 @@ impl LccApp {
             activity_plate_drawn: None,
             activity_plate: None,
             surface: Default::default(),
+            control: Default::default(),
         }
     }
 
@@ -2929,6 +2941,7 @@ impl LccApp {
             self.lap(&mut lap, "logic.midi");
             surface::tick(self, ctx);
             self.lap(&mut lap, "logic.controlSurface");
+            control_channel::tick(self, ctx.input(|i| i.time));
             view_state::track(self);
         }
         self.apply_settings(ctx);
@@ -4858,6 +4871,8 @@ mod cache_tests {
 mod tests_display_truth;
 #[cfg(test)]
 mod tests_docking_acceptance;
+#[cfg(test)]
+mod tests_external_control;
 #[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]
