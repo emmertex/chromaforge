@@ -261,6 +261,7 @@
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Katalog przeszedł test integralności, ale {n} elementów w nim jest niespójnych. Zostają bez zmian.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Zaznaczone ustawienia aktywnego zdjęcia zostaną skopiowane do innych zaznaczonych zdjęć (liczba: {n})",
   "The collection is at {url}": "Kolekcja jest pod adresem {url}",
+  "The export settings of “{name}” changed. Send its {photos} published photo{} again with them?": "Ustawienia eksportu usługi „{name}” zmieniły się. Wysłać z nimi ponownie opublikowane zdjęcia ({photos})?{:.0}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Zainstalowana wersja była podpisana kluczem {old}, a ten plik jest podpisany kluczem {new}. Instaluj go tylko wtedy, gdy ufasz jego źródłu.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Zainstalowana wersja była podpisana kluczem {old}, a ten plik nie jest podpisany. Instaluj go tylko wtedy, gdy ufasz jego źródłu.",
   "The lookup stopped early ({why}); the places found so far were filled in": "Wyszukiwanie zatrzymało się przedwcześnie ({why}); dotąd znalezione miejsca zostały uzupełnione",

@@ -255,6 +255,7 @@
   "The catalog passed the integrity test, but {n} things in it are inconsistent. They are left as they are.": "Каталог прошёл проверку целостности, но {n} элементов в нём несогласованы. Они оставлены как есть.",
   "The checked settings of the active photo are copied to {n} other selected photo(s)": "Отмеченные настройки активного фото копируются на другие выбранные фото: {n}",
   "The collection is at {url}": "Коллекция находится по адресу {url}",
+  "The export settings of “{name}” changed. Send its {photos} published photo{} again with them?": "Настройки экспорта «{name}» изменились. Отправить с ними заново опубликованные фото ({photos})?{:.0}",
   "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.": "Установленная версия была подписана ключом {old}, а этот файл подписан ключом {new}. Устанавливайте его, только если доверяете его источнику.",
   "The installed version was signed by {old}, but this file isn't signed. Install it only if you trust where it came from.": "Установленная версия была подписана ключом {old}, а этот файл не подписан. Устанавливайте его, только если доверяете его источнику.",
   "The lookup stopped early ({why}); the places found so far were filled in": "Поиск остановился раньше времени ({why}); найденные до этого места заполнены",

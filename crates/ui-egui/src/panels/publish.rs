@@ -10,9 +10,10 @@ use crate::widgets::register;
 
 const TASK: &str = "Publish";
 
-#[derive(Clone, Default)]
-struct Form {
-    setup: bool,
+/// A publish service's own settings as the Publish Service dialog edits them (and, in the panel, the name of a
+/// collection being made).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Form {
     editing: Option<String>,
     kind: String,
     name: String,
@@ -72,6 +73,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
 
 fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    // the Publish Service dialog (and its Republish Photos? question) may have changed a service: when it
+    // closes, read the services again rather than show the cached list
+    let dialog_open = matches!(app.ui.dialog, Some(crate::state::Dialog::PublishService { .. } | crate::state::Dialog::PublishRepublish { .. }));
+    let open_id = egui::Id::new("publish-service-dialog-open");
+    if ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && !dialog_open {
+        refresh(ui);
+    }
+    ui.data_mut(|d| d.insert_temp(open_id, dialog_open));
     let v = services(app, ui);
     let mut form: Form = ui.data(|d| d.get_temp(form_id())).unwrap_or_default();
     let list = v.field("services").as_array().cloned().unwrap_or_default();
@@ -79,7 +88,7 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(crate::i18n::tr("Publish services need a catalog on disk.")).color(t.text_dim).size(11.5));
         return;
     }
-    if list.is_empty() && !form.setup {
+    if list.is_empty() {
         ui.label(egui::RichText::new(crate::i18n::tr("Publish collections to a folder kept in sync.")).color(t.text_dim).size(11.5));
     }
     let shown = match app.session.source {
@@ -94,7 +103,10 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         register(ui.ctx(), format!("publishService:{sid}"), resp.rect);
         resp.context_menu(|ui| {
             if ui.button(crate::i18n::tr("Edit Settings…")).clicked() {
-                form.open(app, Some(svc));
+                // read the service again: the panel's list can be up to 2 s old, from before a Save
+                if let Err(e) = open_dialog_for(app, &json!({"service": sid})) {
+                    app.toast_error(ui.ctx(), e);
+                }
                 ui.close();
             }
             if ui.button(crate::i18n::tr("Create Published Collection…")).clicked() {
@@ -199,14 +211,10 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         status_line(app, ui, a);
     }
     ui.add_space(2.0);
-    if form.setup {
-        setup_form(app, ui, &mut form);
-    } else {
-        let r = ui.button(crate::i18n::tr("Set Up Publish Service…"));
-        register(ui.ctx(), "publishSetUp", r.rect);
-        if r.clicked() {
-            form.open(app, None);
-        }
+    let r = ui.button(crate::i18n::tr("Set Up Publish Service…"));
+    register(ui.ctx(), "publishSetUp", r.rect);
+    if r.clicked() {
+        open_dialog(app, None);
     }
     ui.data_mut(|d| d.insert_temp(form_id(), form));
 }
@@ -260,8 +268,7 @@ fn kind_label(kind: &str, plugins: &[(String, String)]) -> String {
 
 impl Form {
     fn open(&mut self, app: &mut LccApp, svc: Option<&Value>) {
-        let (coll_for, coll_name) = (self.coll_for.take(), std::mem::take(&mut self.coll_name));
-        *self = Form { coll_for, coll_name, setup: true, ..Form::default() };
+        *self = Form::default();
         let servers = app.session.execute("web.servers", &json!({})).unwrap_or(Value::Null);
         self.servers = servers.as_array().into_iter().flatten().filter_map(|s| s["name"].as_str().map(str::to_string)).collect();
         let st = app.session.execute("immich.status", &json!({})).unwrap_or(Value::Null);
@@ -353,9 +360,9 @@ impl Form {
     }
 }
 
-fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
-    let title = if form.editing.is_some() { "Edit Publish Service" } else { "New Publish Service" };
-    ui.label(egui::RichText::new(crate::i18n::tr(title)).strong().size(12.0));
+/// The service's own fields at the top of the Publish Service dialog: kind (fixed once made), name, where it
+/// publishes to and how, and whether only the top photo of each stack goes.
+fn service_fields(ui: &mut egui::Ui, form: &mut Form) {
     let mut kinds: Vec<String> =
         [lcc_publish::KIND_HARD_DRIVE, lcc_publish::KIND_SFTP, lcc_publish::KIND_IMMICH].iter().map(|k| k.to_string()).collect();
     kinds.extend(form.plugins.iter().map(|(k, _)| k.clone()));
@@ -453,33 +460,105 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
     }
     let r = ui.checkbox(&mut form.stack_tops_only, crate::i18n::tr("Publish only the top photo of each stack"));
     register(ui.ctx(), "publishSetUpStackTops", r.rect);
-    ui.horizontal(|ui| {
-        let r = ui.button(crate::i18n::tr(if form.editing.is_some() { "Save" } else { "Create" }));
-        register(ui.ctx(), "publishSetUpCreate", r.rect);
-        if r.clicked() {
-            let res = form.settings().and_then(|settings| match &form.editing {
-                Some(id) => app.run(
-                    "publish.updateService",
-                    json!({"service": id, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only}),
-                ),
-                None => app.run(
-                    "publish.createService",
-                    json!({"kind": form.kind, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only}),
-                ),
-            });
-            match res {
-                Ok(_) => {
-                    let (coll_for, coll_name) = (form.coll_for.take(), std::mem::take(&mut form.coll_name));
-                    *form = Form { coll_for, coll_name, plugins: std::mem::take(&mut form.plugins), ..Form::default() };
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
+}
+
+/// Edit Settings… (`svc` the service, from `publish.services`) or Set Up Publish Service… (`None`): the Publish
+/// Service dialog, Lightroom Classic's Publishing Manager. The service's own settings, and under them the Export
+/// dialog's sections for the copies it sends (a new service starts at JPEG, quality 90, 2048 px, as
+/// `publish.createService` does without `export`).
+pub(crate) fn open_dialog(app: &mut LccApp, svc: Option<&Value>) {
+    let mut form = Form::default();
+    form.open(app, svc);
+    let export =
+        svc.map(|v| v.field("export").clone()).filter(Value::is_object).unwrap_or_else(|| json!({"format": "jpeg", "quality": 90, "longEdge": 2048}));
+    let opts = lcc_engine::export::ExportOptions::from_json(&lcc_engine::export::ExportOptions::known_keys_only(&export));
+    let full_size = opts.resize.is_none();
+    let resize = opts.resize.unwrap_or_default();
+    let limit_kb = opts.limit_kb.unwrap_or(0);
+    let was = crate::panels::dialogs::export_dialog_params(&opts, full_size, &resize, limit_kb);
+    app.ui.dialog = Some(crate::state::Dialog::PublishService { form: Box::new(form), opts, full_size, resize, limit_kb, was });
+}
+
+/// `dialog.publishService {service?}`: the dialog for the service with that id or name, or for a new one.
+pub(crate) fn open_dialog_for(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let Some(want) = p.field("service").as_str() else {
+        open_dialog(app, None);
+        return Ok(Value::Null);
+    };
+    let list = app.session.execute("publish.services", &json!({})).map_err(|e| e.to_string())?;
+    let svc = list
+        .field("services")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s.field("id").as_str() == Some(want) || s.field("name").as_str().is_some_and(|n| n.eq_ignore_ascii_case(want)))
+        .cloned()
+        .ok_or_else(|| format!("no publish service `{want}`"))?;
+    open_dialog(app, Some(&svc));
+    Ok(json!({"service": svc.field("id")}))
+}
+
+/// The Publish Service dialog's body: the service's fields, then the export settings (not where to: the service
+/// decides that, nor what to do after: a publish has no post-processing).
+pub(crate) fn dialog_body(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form, export: crate::panels::dialogs::ExportForm<'_>) {
+    service_fields(ui, form);
+    ui.add_space(6.0);
+    crate::dialog_frame::form(ui, 150.0, |ui| crate::panels::dialogs::export_settings(app, ui, export, false, true));
+}
+
+/// Save (or Create): `publish.updateService` / `publish.createService` with the service's settings and the export
+/// settings. When Save changed the export settings (`was`: as the dialog opened) of a service with published
+/// photos, the Republish Photos? question follows, as in Lightroom Classic.
+pub(crate) fn dialog_confirm(app: &mut LccApp, form: &Form, export: Value, was: &Value) -> Result<Value, String> {
+    let settings = form.settings()?;
+    match &form.editing {
+        Some(id) => {
+            let svc = app.run(
+                "publish.updateService",
+                json!({"service": id, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only, "export": export}),
+            )?;
+            let photos: usize =
+                svc.field("collections").as_array().into_iter().flatten().filter_map(|c| c.field("published").as_u64()).sum::<u64>() as usize;
+            // a moved service has forgotten its links: nothing published is left to send again
+            if export != *was && photos > 0 {
+                let name = svc.field("name").as_str().unwrap_or_default().to_string();
+                app.ui.dialog = Some(crate::state::Dialog::PublishRepublish { service: id.clone(), name, photos });
             }
-            refresh(ui);
+            Ok(svc)
         }
-        if ui.button(crate::i18n::tr("Cancel")).clicked() {
-            form.setup = false;
+        None => app.run(
+            "publish.createService",
+            json!({"kind": form.kind, "name": form.name.trim(), "settings": settings, "stackTopsOnly": form.stack_tops_only, "export": export}),
+        ),
+    }
+}
+
+/// Republish All: every published photo of the service's collections counts as modified, so the next publish
+/// sends it again with the new settings (`publish.markToRepublish`).
+pub(crate) fn republish_all(app: &mut LccApp, service: &str) -> Result<Value, String> {
+    let list = app.session.execute("publish.services", &json!({})).map_err(|e| e.to_string())?;
+    let svc = list.field("services").as_array().into_iter().flatten().find(|s| s.field("id").as_str() == Some(service)).cloned();
+    let albums: Vec<u64> =
+        svc.iter().flat_map(|s| s.field("collections").as_array().cloned().unwrap_or_default()).filter_map(|c| c.field("album").as_u64()).collect();
+    let mut marked = 0;
+    for album in albums {
+        let st = app.run("publish.status", json!({"collection": album}))?;
+        let ids = st.field("published").clone();
+        if ids.as_array().is_some_and(|a| !a.is_empty()) {
+            marked += app.run("publish.markToRepublish", json!({"collection": album, "ids": ids}))?.field("marked").as_u64().unwrap_or(0);
         }
-    });
+    }
+    Ok(json!({"marked": marked}))
+}
+
+/// The dialog's title.
+pub(crate) fn dialog_title(form: &Form) -> &'static str {
+    if form.editing.is_some() { "Edit Publish Service" } else { "New Publish Service" }
+}
+
+/// The dialog's confirm button.
+pub(crate) fn dialog_ok(form: &Form) -> &'static str {
+    if form.editing.is_some() { "Save" } else { "Create" }
 }
 
 /// `publish.now`: publish the published collection on screen (the left panel's Publish button and the grid's, where
@@ -749,5 +828,96 @@ mod tests {
         // Edit Smart Collection… on it opens its rules
         app.run("dialog.smartAlbum", json!({"id": album})).unwrap();
         assert!(matches!(&app.ui.dialog, Some(crate::state::Dialog::SmartRules { id: Some(id), name, .. }) if *id == album && name == "Best"));
+    }
+
+    /// Edit Settings… and Set Up Publish Service… open the Publish Service dialog (Lightroom Classic's Publishing
+    /// Manager): the service's own settings and, under them, the export settings of what it sends, which Save keeps.
+    #[test]
+    fn the_publish_service_dialog_edits_the_service_and_its_export_settings() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-publish-dialog");
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let app = LccApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let out = dir.join("out");
+        let export = json!({"format": "jpeg", "quality": 80, "longEdge": 1000});
+        h.app.run("publish.createService", json!({"name": "Web Disk", "dir": out.to_string_lossy(), "export": export})).unwrap();
+        let t = std::time::Duration::from_secs(20);
+        h.settle(std::time::Duration::from_secs(120));
+
+        // the service's settings and its export settings, as saved
+        h.request("engine.execute", json!({"command": "dialog.publishService", "params": {"service": "Web Disk"}}), t);
+        for _ in 0..3 {
+            h.step();
+        }
+        let Some(crate::state::Dialog::PublishService { form, opts, full_size, resize, .. }) = h.app.ui.dialog.clone() else {
+            panic!("the dialog opens: {:?}", h.app.ui.dialog)
+        };
+        assert_eq!((form.editing.is_some(), form.name.as_str(), form.dir.as_str()), (true, "Web Disk", &*out.to_string_lossy()));
+        assert_eq!((opts.quality, full_size), (80, false));
+        assert_eq!((resize.mode, resize.value), (lcc_engine::export::ResizeMode::LongEdge, 1000.0));
+        let has = |h: &crate::headless::Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+        assert!(has(&h, "publishSetUpStackTops") && has(&h, "section:exportFileSettings"), "the service's fields and the export sections");
+        assert!(!has(&h, "section:exportLocation"), "no Export Location: the service decides where");
+
+        // change both halves and Save
+        if let Some(crate::state::Dialog::PublishService { form, opts, full_size, .. }) = h.app.ui.dialog.as_mut() {
+            form.stack_tops_only = true;
+            opts.quality = 60;
+            *full_size = true;
+        }
+        h.request("ui.dialog.confirm", json!({}), t);
+        assert!(h.app.ui.dialog.is_none(), "Save closes it: nothing published, so nothing to ask");
+        let svc = h.app.run("publish.services", json!({})).unwrap()["services"][0].clone();
+        assert_eq!((svc["stackTopsOnly"].clone(), svc["export"]["quality"].clone()), (json!(true), json!(60)), "{svc}");
+        assert_eq!(svc["export"]["longEdge"], json!(0), "full size: {svc}");
+        assert_eq!(svc["settings"]["dir"], json!(out.to_string_lossy()));
+
+        // an error keeps the dialog and its choices
+        h.request("engine.execute", json!({"command": "dialog.publishService", "params": {"service": "Web Disk"}}), t);
+        if let Some(crate::state::Dialog::PublishService { form, .. }) = h.app.ui.dialog.as_mut() {
+            form.dir = "relative/folder".into();
+        }
+        h.request("ui.dialog.confirm", json!({}), t);
+        assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::PublishService { form, .. }) if form.dir == "relative/folder"));
+        h.request("ui.dialog.cancel", json!({}), t);
+
+        // with a photo published, changed export settings ask to send it again (Lightroom Classic's question)
+        let src = dir.join("p0.png");
+        let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120, 150, 255]; 64] };
+        std::fs::write(&src, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap()).unwrap();
+        let ids = h.app.run("library.import", json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"].clone();
+        h.app.run("library.select", json!({"ids": ids})).unwrap();
+        let coll = h.app.run("publish.createCollection", json!({"service": "Web Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+            .as_u64()
+            .unwrap();
+        h.app.run("publish.run", json!({"collection": coll})).unwrap();
+        let status = |h: &mut crate::headless::Headless| h.app.run("publish.status", json!({"collection": coll})).unwrap();
+        assert_eq!(status(&mut h)["published"], ids);
+        let change_quality = |h: &mut crate::headless::Headless, q: u8| {
+            h.request("engine.execute", json!({"command": "dialog.publishService", "params": {"service": "Web Disk"}}), t);
+            if let Some(crate::state::Dialog::PublishService { opts, .. }) = h.app.ui.dialog.as_mut() {
+                opts.quality = q;
+            }
+            h.request("ui.dialog.confirm", json!({}), t);
+        };
+        // Save without a change: no question
+        change_quality(&mut h, 60);
+        assert!(h.app.ui.dialog.is_none(), "unchanged: {:?}", h.app.ui.dialog);
+        // Leave As-Is: what was published stays published
+        change_quality(&mut h, 70);
+        assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::PublishRepublish { photos: 1, .. })), "{:?}", h.app.ui.dialog);
+        h.request("ui.dialog.cancel", json!({}), t);
+        assert_eq!(status(&mut h)["published"], ids);
+        // Republish All: it is modified, for the next publish
+        change_quality(&mut h, 75);
+        h.request("ui.dialog.confirm", json!({}), t);
+        assert!(h.app.ui.dialog.is_none());
+        assert_eq!(status(&mut h)["modified"], ids);
+
+        // Set Up Publish Service… opens it for a new service, at JPEG, 2048 px
+        h.request("engine.execute", json!({"command": "dialog.publishService", "params": {}}), t);
+        let Some(crate::state::Dialog::PublishService { form, full_size, resize, .. }) = h.app.ui.dialog.clone() else { panic!("a new one") };
+        assert_eq!((form.editing, full_size, resize.mode, resize.value), (None, false, lcc_engine::export::ResizeMode::LongEdge, 2048.0));
     }
 }

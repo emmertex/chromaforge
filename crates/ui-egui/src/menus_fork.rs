@@ -36,7 +36,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
 }
 
 /// The Publish button of a published collection on screen (`panels::publish::now`).
-const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, "")];
+const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), ("dialog.publishService", "Publish Service Settings…", None, "")];
 
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
@@ -75,6 +75,13 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     }
     if let Some(r) = crate::module::run(app, id, p) {
         return Some(r);
+    }
+    // `{service?}` (an id or name): Edit Settings… for that service; none: Set Up Publish Service…
+    if id == "dialog.publishService" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::open_dialog_for(app, p));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
     }
     if id == "publish.now" {
         #[cfg(not(target_arch = "wasm32"))]
