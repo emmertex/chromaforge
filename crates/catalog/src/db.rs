@@ -61,22 +61,44 @@ const PREVIEWS: TableDefinition<u64, &[u8]> = TableDefinition::new(T_PREVIEWS);
 /// Flat-field maps by id (format 18; absent from older stores until their first checkpoint).
 const VIGNETTING_CALIBRATION: TableDefinition<&str, &[u8]> = TableDefinition::new(T_VIGNETTING);
 const REMOTE: TableDefinition<(u64, &str, &str), &[u8]> = TableDefinition::new(T_REMOTE);
-const REMOTE_BY_REMOTE: TableDefinition<(&str, &str, &str), u64> = TableDefinition::new("remote_identity_by_remote");
-const FOLDERS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("folders");
-const KEYWORDS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("keywords");
-const IDX_CAMERA: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("idx_camera");
-const IDX_DAY: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new("idx_captured_day");
+const T_REMOTE_BY_REMOTE: &str = "remote_identity_by_remote";
+const REMOTE_BY_REMOTE: TableDefinition<(&str, &str, &str), u64> = TableDefinition::new(T_REMOTE_BY_REMOTE);
+const T_FOLDERS: &str = "folders";
+const T_KEYWORDS: &str = "keywords";
+const T_IDX_CAMERA: &str = "idx_camera";
+const T_IDX_DAY: &str = "idx_captured_day";
+const FOLDERS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new(T_FOLDERS);
+const KEYWORDS: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new(T_KEYWORDS);
+const IDX_CAMERA: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new(T_IDX_CAMERA);
+const IDX_DAY: MultimapTableDefinition<&str, u64> = MultimapTableDefinition::new(T_IDX_DAY);
 const STR_INDEXES: [MultimapTableDefinition<&str, u64>; 4] = [FOLDERS, KEYWORDS, IDX_CAMERA, IDX_DAY];
+/// The tables whose values are sealed records ([`seal_unsealed`] seals each of them), by name. With [`INDEX_TABLES`] and
+/// `meta`, every table of the store: the full rewrite ([`CatalogDb::write_tables`]) empties each of them, and
+/// `every_table_of_the_store_is_sealed_and_rewritten` holds the three lists to the tables a store really has.
+#[cfg(test)]
+const RECORD_TABLES: [&str; 7] = [T_PHOTOS, T_SETTINGS, T_COLLECTIONS, T_STACKS, T_PREVIEWS, T_VIGNETTING, T_REMOTE];
+/// The tables of keys to photo ids: [`REMOTE_BY_REMOTE`] and [`STR_INDEXES`] (rebuilt from the records, never sealed).
+#[cfg(test)]
+const INDEX_TABLES: [&str; 5] = [T_REMOTE_BY_REMOTE, T_FOLDERS, T_KEYWORDS, T_IDX_CAMERA, T_IDX_DAY];
 
-pub(crate) fn dberr(e: impl std::fmt::Display) -> CatalogError {
+/// A failed call into redb as the catalog's error. Damage is told by redb's own typed error, never by its message:
+/// [`redb::Error::Corrupted`] (a page that fails its checks, through every wrapping error type), and the
+/// `InvalidData` I/O error redb raises for a file without its magic number ("Not a redb database"), which redb gives no
+/// variant of its own. That is damage the user restores from a backup, not an I/O failure. (An error of this module's
+/// own, such as an empty file, is not made with that kind: see [`empty_store`].)
+pub(crate) fn dberr<E: Into<redb::Error> + std::fmt::Display>(e: E) -> CatalogError {
     let msg = format!("{DB_FILE}: {e}");
-    // redb reports a damaged file (`StorageError::Corrupted`, through every wrapping error type)
-    // as "DB corrupted: …", a garbled header as "Not a redb database": that is damage the user restores from a backup, not an I/O failure
-    if msg.contains("DB corrupted") || msg.contains("Not a redb database") {
-        CatalogError::Corrupt(format!("{msg} (restore it from a backup)"))
-    } else {
-        CatalogError::Io(msg)
-    }
+    let damaged = match e.into() {
+        redb::Error::Corrupted(_) => true,
+        redb::Error::Io(io) => io.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    };
+    if damaged { CatalogError::Corrupt(format!("{msg} (restore it from a backup)")) } else { CatalogError::Io(msg) }
+}
+
+/// The error for a file with nothing in it: not a store (and not damage: nothing was ever written to it).
+fn empty_store() -> CatalogError {
+    CatalogError::Io(format!("{DB_FILE}: the file is empty, not a store"))
 }
 
 fn corrupt(what: impl std::fmt::Display) -> CatalogError {
@@ -106,6 +128,8 @@ struct Head {
 }
 
 impl Head {
+    /// The head of `c`. Every field of [`Head`] is named, so a field added to it is a compile error here and in
+    /// [`Head::apply_to`] until it is written and read back.
     fn of(c: &Catalog) -> Head {
         Head {
             next_photo: c.next_photo,
@@ -118,6 +142,79 @@ impl Head {
             saved_locations: c.saved_locations.clone(),
         }
     }
+
+    /// Put this head's values into `c` (what a load reads back, and the shadow of the close proof).
+    fn apply_to(self, c: &mut Catalog) {
+        let Head { next_photo, next_album, next_stack, label_names, browsed, keyword_list, folder_records, saved_locations } = self;
+        c.next_photo = next_photo;
+        c.next_album = next_album;
+        c.next_stack = next_stack;
+        c.label_names = label_names;
+        c.browsed = browsed;
+        c.keyword_list = keyword_list;
+        c.folder_records = folder_records;
+        c.saved_locations = saved_locations;
+    }
+}
+
+/// The part of a catalog the store holds, borrowed: the one list of what a checkpoint writes (the tables and the
+/// head), which [`same_stored`] compares and [`Baseline`] keeps. [`Stored::of`] names every field of [`Catalog`], so
+/// a field added to it is a compile error there until it is stored here (or said not to be).
+struct Stored<'a> {
+    photos: &'a BTreeMap<PhotoId, Arc<Photo>>,
+    albums: &'a BTreeMap<AlbumId, Album>,
+    stacks: &'a BTreeMap<StackId, Stack>,
+    previews: &'a BTreeMap<PhotoId, PreviewEntry>,
+    remote: &'a RemoteTable,
+    vignetting_maps: &'a BTreeMap<lcc_develop::VignettingMapId, Arc<crate::VignettingMapRecord>>,
+    head: Head,
+}
+
+impl<'a> Stored<'a> {
+    fn of(c: &'a Catalog) -> Stored<'a> {
+        let Catalog {
+            photos,
+            albums,
+            stacks,
+            previews,
+            remote,
+            vignetting_maps,
+            // (in the head: see `Head::of`)
+            next_photo: _,
+            next_album: _,
+            next_stack: _,
+            label_names: _,
+            browsed: _,
+            keyword_list: _,
+            folder_records: _,
+            saved_locations: _,
+            // (derived or kept for the session, never saved)
+            revision: _,
+            sort_cache: _,
+            prepared: _,
+            changes: _,
+            index: _,
+            smart_previews: _,
+            publish_services: _,
+        } = c;
+        Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: Head::of(c) }
+    }
+}
+
+/// Whether two catalogs are the same as far as the store holds them: every photo is the very `Arc` or serialises as the
+/// same record, and the collections, stacks, previews, remote links, flat-field maps and the head record are equal.
+/// The one comparison behind both [`CatalogDb::matches_baseline`] and the close proof ([`CatalogDb::log_carries_every_change`]).
+fn same_stored(a: &Stored<'_>, b: &Stored<'_>) -> bool {
+    let Stored { photos, albums, stacks, previews, remote, vignetting_maps, head } = a;
+    photos.len() == b.photos.len()
+        && photos.iter().all(|(id, p)| b.photos.get(id).is_some_and(|q| photo_same(p, q)))
+        && *albums == b.albums
+        && *stacks == b.stacks
+        && *previews == b.previews
+        && *remote == b.remote
+        && vignetting_maps.len() == b.vignetting_maps.len()
+        && vignetting_maps.iter().all(|(id, r)| b.vignetting_maps.get(id).is_some_and(|q| Arc::ptr_eq(q, r) || **q == **r))
+        && *head == b.head
 }
 
 /// Whether two photo records are the same as far as the store holds them: the very `Arc`, or the same serialised record
@@ -157,9 +254,14 @@ fn str_keys(p: &Photo) -> Vec<(usize, String)> {
     v
 }
 
+/// How many worker threads a parallel pass over the catalog uses: the computer's cores, at most 16 (4 when not known).
+pub(crate) fn worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16)
+}
+
 /// Run `f` over `items` on up to 16 worker threads, in order (on this thread below `min` items).
 pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) -> R + Sync) -> Result<Vec<R>> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let threads = worker_threads();
     if items.len() < min.max(2) || threads == 1 {
         return Ok(items.iter().map(&f).collect());
     }
@@ -178,7 +280,7 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], min: usize, f: impl Fn(&T) 
 /// What the store holds as of the last checkpoint (to find what changed since).
 #[derive(Default)]
 struct Baseline {
-    photos: HashMap<PhotoId, Arc<Photo>>,
+    photos: BTreeMap<PhotoId, Arc<Photo>>,
     albums: BTreeMap<AlbumId, Album>,
     stacks: BTreeMap<StackId, Stack>,
     previews: BTreeMap<PhotoId, PreviewEntry>,
@@ -187,6 +289,41 @@ struct Baseline {
     /// which [`Arc::ptr_eq`] tells: an op replaces the record it changes).
     vignetting_maps: BTreeMap<lcc_develop::VignettingMapId, Arc<crate::VignettingMapRecord>>,
     head: Head,
+}
+
+impl Baseline {
+    /// What `cat` holds as far as the store keeps it.
+    fn of(cat: &Catalog) -> Baseline {
+        let Stored { photos, albums, stacks, previews, remote, vignetting_maps, head } = Stored::of(cat);
+        Baseline {
+            photos: photos.clone(),
+            albums: albums.clone(),
+            stacks: stacks.clone(),
+            previews: previews.clone(),
+            remote: remote.clone(),
+            vignetting_maps: vignetting_maps.clone(),
+            head,
+        }
+    }
+
+    fn view(&self) -> Stored<'_> {
+        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, head } = self;
+        Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: head.clone() }
+    }
+
+    /// A catalog holding what this baseline holds (nothing else): the start of the close proof's replay.
+    fn to_catalog(&self) -> Catalog {
+        let Baseline { photos, albums, stacks, previews, remote, vignetting_maps, head } = self;
+        let mut c = Catalog::new();
+        c.photos = photos.clone();
+        c.albums = albums.clone();
+        c.stacks = stacks.clone();
+        c.previews = previews.clone();
+        c.remote = remote.clone();
+        c.vignetting_maps = vignetting_maps.clone();
+        head.clone().apply_to(&mut c);
+        c
+    }
 }
 
 /// The v4 store of a library. The file is opened for each load, checkpoint or read and closed
@@ -239,25 +376,197 @@ fn open_database(path: &Path, create: bool) -> Result<Database> {
     let mut b = Database::builder();
     // redb's own page cache (default 1 GiB): the catalog lives in RAM already
     b.set_cache_size(64 << 20);
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path).map_err(dberr)?;
+    // (`create_new`: a creator that lost a race to another one gets `AlreadyExists`, and never opens, and then rewrites,
+    // the other's file)
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(create).open(path).map_err(dberr)?;
     // (as redb's own `open`: an empty file is not a store, and only a create makes one in it)
     if !create && file.metadata().map_err(dberr)?.len() == 0 {
-        return Err(dberr(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is empty, not a store")));
+        return Err(empty_store());
     }
     b.create_with_backend(SyncedFile::new(file).map_err(dberr)?).map_err(dberr)
 }
 
-/// The store for a load, read through [`ChunkedFile`] (up to `budget` bytes of it kept), and what is read of it.
+/// The store for a load, read through [`ChunkedFile`] (up to `budget` bytes of it kept), and what is read of it. The file
+/// is opened for reading only, under an [`Unwritten`] layer: redb marks a store open (and a store that wasn't closed
+/// cleanly is repaired) by writing, and those writes stay in memory and go with the handle, so a load of the largest
+/// libraries leaves the file as it was (nothing for a backup to copy again, and a store on read-only media loads).
 fn open_database_chunked(path: &Path, budget: u64) -> Result<(Database, Arc<FileReads>)> {
     let mut b = Database::builder();
     b.set_cache_size(64 << 20);
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(dberr)?;
-    if file.metadata().map_err(dberr)?.len() == 0 {
-        return Err(dberr(std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is empty, not a store")));
-    }
-    let chunked = ChunkedFile::new(SyncedFile::new(file).map_err(dberr)?, budget).map_err(dberr)?;
+    let chunked = ChunkedFile::new(unwritten_backend(path)?, budget).map_err(dberr)?;
     let reads = chunked.file_reads();
     Ok((b.create_with_backend(chunked).map_err(dberr)?, reads))
+}
+
+/// The store opened for reading with redb's full machinery (a store that wasn't closed cleanly is repaired in memory)
+/// without writing to the file: see [`Unwritten`].
+fn open_database_unwritten(path: &Path) -> Result<Database> {
+    let mut b = Database::builder();
+    b.set_cache_size(64 << 20);
+    b.create_with_backend(unwritten_backend(path)?).map_err(dberr)
+}
+
+fn unwritten_backend(path: &Path) -> Result<Unwritten<redb::backends::FileBackend>> {
+    let file = std::fs::OpenOptions::new().read(true).open(path).map_err(dberr)?;
+    if file.metadata().map_err(dberr)?.len() == 0 {
+        return Err(empty_store());
+    }
+    Unwritten::new(redb::backends::FileBackend::new(file).map_err(dberr)?).map_err(dberr)
+}
+
+/// The block [`Unwritten`] keeps writes in.
+const UNWRITTEN_BLOCK: u64 = 4096;
+
+/// redb's storage over a file that is only read: what redb writes while it has the store open stays in memory (in blocks
+/// of [`UNWRITTEN_BLOCK`]) and is read back from there, and the file is never written to. Like [`MemFile`] for a store too
+/// large to copy. It takes no file locks (a `MemFile` copy takes none either: one session per library is the job of
+/// [`crate::LibraryLock`]), because a lock for writing can't be had on a file opened for reading.
+pub(crate) struct Unwritten<B: redb::StorageBackend> {
+    inner: B,
+    state: std::sync::Mutex<UnwrittenState>,
+}
+
+#[derive(Debug, Default)]
+struct UnwrittenState {
+    /// The length redb sees (it grows and shrinks the file).
+    len: u64,
+    /// Of the file's own bytes, how many are still visible (a shrink hides the rest, even when the length grows again).
+    visible: u64,
+    blocks: HashMap<u64, Vec<u8>>,
+}
+
+impl<B: redb::StorageBackend> std::fmt::Debug for Unwritten<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.state();
+        f.debug_struct("Unwritten").field("len", &st.len).field("blocks", &st.blocks.len()).finish()
+    }
+}
+
+impl<B: redb::StorageBackend> Unwritten<B> {
+    pub(crate) fn new(inner: B) -> std::io::Result<Unwritten<B>> {
+        let len = inner.len()?;
+        Ok(Unwritten { inner, state: std::sync::Mutex::new(UnwrittenState { len, visible: len, blocks: HashMap::new() }) })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, UnwrittenState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `offset..offset + len` as a range of a buffer of `total` bytes, if it lies inside it.
+    fn end_of(offset: u64, len: usize, total: u64) -> Option<u64> {
+        offset.checked_add(len as u64).filter(|end| *end <= total)
+    }
+}
+
+impl<B: redb::StorageBackend> redb::StorageBackend for Unwritten<B> {
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.state().len)
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let st = self.state();
+        let end = Self::end_of(offset, out.len(), st.len)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read past the end of the store"))?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        // the file's own bytes where they are still visible, zeros past them
+        let from_file = end.min(st.visible).saturating_sub(offset);
+        let (file_part, rest) = out.split_at_mut(usize::try_from(from_file).unwrap_or(0).min(out.len()));
+        if !file_part.is_empty() {
+            self.inner.read(offset, file_part)?;
+        }
+        rest.fill(0);
+        // then what redb wrote over them
+        for n in (offset / UNWRITTEN_BLOCK)..=((end - 1) / UNWRITTEN_BLOCK) {
+            let Some(block) = st.blocks.get(&n) else { continue };
+            let block_start = n * UNWRITTEN_BLOCK;
+            let (from, to) = (offset.max(block_start), end.min(block_start + UNWRITTEN_BLOCK));
+            let (Some(src), Some(dst)) = (
+                block.get(usize::try_from(from - block_start).unwrap_or(0)..usize::try_from(to - block_start).unwrap_or(0)),
+                out.get_mut(usize::try_from(from - offset).unwrap_or(0)..usize::try_from(to - offset).unwrap_or(0)),
+            ) else {
+                continue;
+            };
+            dst.copy_from_slice(src);
+        }
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        let mut st = self.state();
+        if len < st.len {
+            st.visible = st.visible.min(len);
+            st.blocks.retain(|n, _| n * UNWRITTEN_BLOCK < len);
+            // (the part of the last block past the new end is zeros if the length grows again)
+            let (n, within) = (len / UNWRITTEN_BLOCK, usize::try_from(len % UNWRITTEN_BLOCK).unwrap_or(0));
+            if let Some(tail) = st.blocks.get_mut(&n).and_then(|b| b.get_mut(within..)) {
+                tail.fill(0);
+            }
+        }
+        st.len = len;
+        Ok(())
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        let mut st = self.state();
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "write past the end of the store"))?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        for n in (offset / UNWRITTEN_BLOCK)..=((end - 1) / UNWRITTEN_BLOCK) {
+            let block_start = n * UNWRITTEN_BLOCK;
+            if !st.blocks.contains_key(&n) {
+                // a block is first made as the file has it (a write may cover only part of it)
+                let mut block = vec![0u8; UNWRITTEN_BLOCK as usize];
+                let have = st.visible.saturating_sub(block_start).min(UNWRITTEN_BLOCK);
+                if let Some(head) = block.get_mut(..usize::try_from(have).unwrap_or(0)).filter(|h| !h.is_empty()) {
+                    self.inner.read(block_start, head)?;
+                }
+                st.blocks.insert(n, block);
+            }
+            let (from, to) = (offset.max(block_start), end.min(block_start + UNWRITTEN_BLOCK));
+            let (Some(dst), Some(src)) = (
+                st.blocks
+                    .get_mut(&n)
+                    .and_then(|b| b.get_mut(usize::try_from(from - block_start).unwrap_or(0)..usize::try_from(to - block_start).unwrap_or(0))),
+                data.get(usize::try_from(from - offset).unwrap_or(0)..usize::try_from(to - offset).unwrap_or(0)),
+            ) else {
+                return Err(std::io::Error::other("a write is out of its block"));
+            };
+            dst.copy_from_slice(src);
+        }
+        st.len = st.len.max(end);
+        Ok(())
+    }
+
+    fn close(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn try_lock_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        Ok(true)
+    }
+    fn try_lock_shared_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        Ok(true)
+    }
+    fn lock_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        Ok(())
+    }
+    fn lock_shared_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        Ok(())
+    }
+    fn unlock_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<(), redb::BackendError> {
+        Ok(())
+    }
+    fn query_lock_range(&self, _: Bound<u64>, _: Bound<u64>) -> std::result::Result<bool, redb::BackendError> {
+        Ok(false)
+    }
 }
 
 /// The store file as redb's storage: redb's own file backend (its reads, writes and locks), with
@@ -456,8 +765,8 @@ const CHUNK: u64 = 4 << 20;
 /// read (not the secondary indexes, nor the free space of a store that has shrunk). A store is read this way only when
 /// it is larger than the budget ([`load_memory_for`]: half the computer's memory), so the pieces can run out: from then
 /// on a page in a piece not held is read as asked, a page at a time, as before. How much of the load that is depends on
-/// how much larger than the budget the store is; the log line at the end of the load says what was read. Writes go to the file (redb marks a store open), and the pieces they touch are
-/// let go, so a read never sees old bytes.
+/// how much larger than the budget the store is; the log line at the end of the load says what was read. Writes (redb marks a store open) go to
+/// the layer below and the pieces they touch are let go, so a read never sees old bytes.
 pub(crate) struct ChunkedFile<B: redb::StorageBackend> {
     inner: B,
     budget: u64,
@@ -733,10 +1042,10 @@ impl CatalogDb {
         // Read without writing: a writable open makes redb flush (and so change the file's modification time, which the
         // backup media copy again) even when nothing is written to it. The store is opened writable only when it can't be
         // read as it is (it wasn't closed cleanly and needs redb's own repair, or it is damaged: what is wrong with it is
-        // then reported by that open).
+        // then reported by that open). The second open repairs in memory ([`Unwritten`]): opening a library writes nothing.
         let read = match redb::ReadOnlyDatabase::open(&self.path) {
             Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::format_of(&r)),
-            Err(_) => self.handle().and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
+            Err(_) => open_database_unwritten(&self.path).and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
         };
         match read {
             // a store that says it is another app's, or a newer format, may be a damaged one: a flipped bit in the
@@ -754,20 +1063,18 @@ impl CatalogDb {
         if format != FORMAT.as_bytes() {
             return Err(CatalogError::Foreign(format!("{DB_FILE}: format {:?}", String::from_utf8_lossy(&format))));
         }
-        let version: u32 =
-            t.get("version").map_err(dberr)?.and_then(|v| std::str::from_utf8(v.value()).ok().and_then(|s| s.parse().ok())).unwrap_or(0);
+        let version: u32 = meta_number(&t, "version")?;
         if version > crate::journal::VERSION {
             return Err(CatalogError::Newer(format!("{DB_FILE} is catalog format v{version}")));
         }
-        let seq = t.get("seq").map_err(dberr)?.and_then(|v| std::str::from_utf8(v.value()).ok().and_then(|s| s.parse().ok())).unwrap_or(0);
-        let generation =
-            t.get("generation").map_err(dberr)?.and_then(|v| std::str::from_utf8(v.value()).ok().and_then(|s| s.parse().ok())).unwrap_or(0);
+        let seq = meta_number(&t, "seq")?;
+        let generation = meta_number(&t, "generation")?;
         Ok((seq, generation, version))
     }
 
     /// The `seq` of the last op the store holds.
     pub fn seq(&self) -> Result<u64> {
-        self.check_format().map(|(seq, ..)| seq)
+        guarded("check format", || self.check_format()).map(|(seq, ..)| seq)
     }
 
     /// The catalog format the store says it holds, as of the last open or load: below
@@ -776,9 +1083,10 @@ impl CatalogDb {
         self.version
     }
 
-    /// Mark the store as holding this build's format (`meta.version`), in one small transaction
-    /// that changes nothing else but the generation: its records were written by an older build,
-    /// which this one reads as they are. Done on opening an older store, before anything is
+    /// Mark the store as holding this build's format (`meta.version`), in one transaction that changes
+    /// nothing else but the generation, and (for a store from before format 28) the checksums of its records, which are
+    /// sealed in the same transaction ([`seal_unsealed`]: every record is rewritten). Its records were written by an
+    /// older build, which this one reads as they are. Done on opening an older store, before anything is
     /// appended to the log, so the older build refuses the library from then on.
     fn mark_version_inner(&mut self) -> Result<()> {
         let version = crate::journal::VERSION.to_string();
@@ -827,14 +1135,7 @@ impl CatalogDb {
         if let Some(h) = meta.get("head").map_err(dberr)? {
             let json = sealed::open_at::<&str>(T_META, &"head", h.value(), strict).map_err(|b| corrupt(format!("head: {b}")))?;
             let head: Head = serde_json::from_slice(json).map_err(|e| corrupt(format!("head: {e}")))?;
-            cat.next_photo = head.next_photo;
-            cat.next_album = head.next_album;
-            cat.next_stack = head.next_stack;
-            cat.label_names = head.label_names;
-            cat.browsed = head.browsed;
-            cat.keyword_list = head.keyword_list;
-            cat.folder_records = head.folder_records;
-            cat.saved_locations = head.saved_locations;
+            head.apply_to(&mut cat);
         }
 
         // settings first: photos refer to them
@@ -1067,15 +1368,7 @@ impl CatalogDb {
         self.misfiled = misfiled;
         self.damaged = damaged;
         self.stored_seq = seq;
-        self.base = Baseline {
-            photos: cat.photos.iter().map(|(k, v)| (*k, v.clone())).collect(),
-            albums: cat.albums.clone(),
-            stacks: cat.stacks.clone(),
-            previews: cat.previews.clone(),
-            remote: cat.remote.clone(),
-            vignetting_maps: cat.vignetting_maps.clone(),
-            head: Head::of(&cat),
-        };
+        self.base = Baseline::of(&cat);
         if let Some(reads) = file_reads {
             let (n, bytes) = reads.get();
             log::info!("catalog: read {} MiB of {} in {n} reads", bytes >> 20, self.path.display());
@@ -1094,7 +1387,7 @@ impl CatalogDb {
         let known = self.known.clone();
         let is_known: Arc<dyn Fn(u128) -> bool + Send + Sync> = Arc::new(move |h| known.read().map(|k| k.contains(&h)).unwrap_or(false));
         // each worker encodes a chunk in its own scope
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+        let threads = worker_threads();
         let chunk = photos.len().div_ceil(threads).max(1024);
         let chunks: Vec<&[&Arc<Photo>]> = photos.chunks(chunk).collect();
         let parts = par_map(&chunks, 2, |c| {
@@ -1131,21 +1424,13 @@ impl CatalogDb {
     /// photo is the very `Arc` that was read or written (or serialises as the same record), and the collections, stacks,
     /// previews, remote links, flat-field maps and the head record are equal.
     fn matches_baseline(&self, cat: &Catalog) -> bool {
-        cat.photos.len() == self.base.photos.len()
-            && cat.photos.iter().all(|(id, p)| self.base.photos.get(id).is_some_and(|b| photo_same(b, p)))
-            && self.base.albums == cat.albums
-            && self.base.stacks == cat.stacks
-            && self.base.previews == cat.previews
-            && self.base.remote == cat.remote
-            && self.base.vignetting_maps.len() == cat.vignetting_maps.len()
-            && cat.vignetting_maps.iter().all(|(id, r)| self.base.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
-            && self.base.head == Head::of(cat)
+        same_stored(&self.base.view(), &Stored::of(cat))
     }
 
     /// Whether the store file is still the one this session read or last wrote: its generation is the one held. A store that
     /// something else replaced or changed (a restore, a sync tool) is not what the baseline describes.
     pub(crate) fn is_as_left(&self) -> bool {
-        self.check_format().is_ok_and(|(_, generation, _)| generation == self.generation)
+        guarded("check format", || self.check_format()).is_ok_and(|(_, generation, _)| generation == self.generation)
     }
 
     /// Whether `live` holds no change that the records of `log` (as appended after the store's `seq`) do not carry: the
@@ -1154,20 +1439,7 @@ impl CatalogDb {
     /// included (an id handed out and never used is a change the log does not hold, so it is not skipped). `false` when
     /// the log can't be followed (a record out of order, one that doesn't apply, one that stops short of `last_seq`).
     pub(crate) fn log_carries_every_change(&self, log: &[u8], last_seq: u64, live: &Catalog) -> bool {
-        let mut shadow = Catalog::new();
-        shadow.photos = self.base.photos.iter().map(|(k, v)| (*k, v.clone())).collect();
-        shadow.albums = self.base.albums.clone();
-        shadow.stacks = self.base.stacks.clone();
-        shadow.previews = self.base.previews.clone();
-        shadow.remote = self.base.remote.clone();
-        shadow.vignetting_maps = self.base.vignetting_maps.clone();
-        let h = self.base.head.clone();
-        (shadow.next_photo, shadow.next_album, shadow.next_stack) = (h.next_photo, h.next_album, h.next_stack);
-        shadow.label_names = h.label_names;
-        shadow.browsed = h.browsed;
-        shadow.keyword_list = h.keyword_list;
-        shadow.folder_records = h.folder_records;
-        shadow.saved_locations = h.saved_locations;
+        let mut shadow = self.base.to_catalog();
         let mut next = self.stored_seq.saturating_add(1);
         for line in log.split(|b| *b == b'\n') {
             let Ok(line) = std::str::from_utf8(line) else { return false };
@@ -1188,15 +1460,7 @@ impl CatalogDb {
         if next.saturating_sub(1) != last_seq {
             return false;
         }
-        shadow.photos.len() == live.photos.len()
-            && shadow.photos.iter().all(|(id, p)| live.photos.get(id).is_some_and(|q| photo_same(p, q)))
-            && shadow.albums == live.albums
-            && shadow.stacks == live.stacks
-            && shadow.previews == live.previews
-            && shadow.remote == live.remote
-            && shadow.vignetting_maps.len() == live.vignetting_maps.len()
-            && live.vignetting_maps.iter().all(|(id, r)| shadow.vignetting_maps.get(id).is_some_and(|b| Arc::ptr_eq(b, r) || **b == **r))
-            && Head::of(&shadow) == Head::of(live)
+        same_stored(&Stored::of(&shadow), &Stored::of(live))
     }
 
     fn write_tables(&mut self, cat: &Catalog, seq: u64, mut full: bool) -> Result<CheckpointStats> {
@@ -1224,8 +1488,9 @@ impl CatalogDb {
         }
         // Nothing changed since the store was read or last written, and it already holds this `seq`: there is nothing to
         // write. (A commit would still rewrite `meta.seq` and `meta.generation` and so change the file, which every backup
-        // of it copies again; this is what makes a close with no edit, a backup or an integrity test of an unchanged catalog
-        // leave the file alone.)
+        // of it copies again; this is what makes a close with no edit, or a backup of an unchanged catalog, leave the
+        // file alone. An integrity test does not: redb's check opens the store writable and rewrites it, see
+        // `damage_behind`.)
         if !full && seq == self.stored_seq && self.matches_baseline(cat) {
             stats.bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
             self.last = stats;
@@ -1463,8 +1728,12 @@ impl CatalogDb {
                 refs.push(s);
             }
         };
-        take(value.get("develop"));
-        take(value.get("import_look"));
+        // (the `Photo` fields that are settings references: `develop`, `import_look`, `import_state` and `before`, and in
+        // `history` and `versions` each step's `settings`; `a_photo_with_every_settings_reference_reads_back` holds the
+        // list to the struct)
+        for key in ["develop", "import_look", "import_state", "before"] {
+            take(value.get(key));
+        }
         for key in ["history", "versions"] {
             for step in value.get(key).and_then(|v| v.as_array()).into_iter().flatten() {
                 take(step.get("settings"));
@@ -1555,6 +1824,19 @@ impl CatalogDb {
         }
         Ok(out)
     }
+}
+
+/// A number of the `meta` table (`version`, `seq`, `generation`): 0 when the store has none (a store from before the
+/// value was kept), an error when it has one that doesn't read. These small values carry no checksum of their own
+/// ([`crate::sealed`] seals the head only), so a damaged one must not pass for "missing": a `seq` read as 0 would make
+/// every log record a gap, and a `version` read as 0 would take the store for one from before checksums and seal it
+/// as it is, damaged records included.
+fn meta_number<T: std::str::FromStr + Default>(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<T> {
+    let Some(v) = t.get(key).map_err(dberr)? else { return Ok(T::default()) };
+    std::str::from_utf8(v.value())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| corrupt(format!("`{key}` of its meta table doesn't read as a number (restore it from a backup)")))
 }
 
 /// What a store that claims to be another app's, or a newer format, really is. redb checks page checksums only on a
@@ -1697,13 +1979,18 @@ impl CatalogDb {
 /// transaction that moves the store to format 28 or later. Records are rewritten as they are (an undecodable one too: it
 /// stays in the store, now with a checksum of what it holds). Returns how many were sealed.
 fn seal_unsealed(txn: &redb::WriteTransaction) -> Result<usize> {
-    let mut n = seal_table(txn, PHOTOS, T_PHOTOS)?;
-    n += seal_table(txn, SETTINGS, T_SETTINGS)?;
-    n += seal_table(txn, COLLECTIONS, T_COLLECTIONS)?;
-    n += seal_table(txn, STACKS, T_STACKS)?;
-    n += seal_table(txn, PREVIEWS, T_PREVIEWS)?;
-    n += seal_table(txn, VIGNETTING_CALIBRATION, T_VIGNETTING)?;
-    n += seal_table(txn, REMOTE, T_REMOTE)?;
+    seal_unsealed_in_passes(txn, SEAL_PASS_BYTES)
+}
+
+/// [`seal_unsealed`] in passes of about `pass_bytes` per table.
+fn seal_unsealed_in_passes(txn: &redb::WriteTransaction, pass_bytes: usize) -> Result<usize> {
+    let mut n = seal_table(txn, PHOTOS, T_PHOTOS, pass_bytes)?;
+    n += seal_table(txn, SETTINGS, T_SETTINGS, pass_bytes)?;
+    n += seal_table(txn, COLLECTIONS, T_COLLECTIONS, pass_bytes)?;
+    n += seal_table(txn, STACKS, T_STACKS, pass_bytes)?;
+    n += seal_table(txn, PREVIEWS, T_PREVIEWS, pass_bytes)?;
+    n += seal_table(txn, VIGNETTING_CALIBRATION, T_VIGNETTING, pass_bytes)?;
+    n += seal_table(txn, REMOTE, T_REMOTE, pass_bytes)?;
     let mut meta = txn.open_table(META).map_err(dberr)?;
     let head = meta.get("head").map_err(dberr)?.map(|v| v.value().to_vec());
     if let Some(head) = head.filter(|h| !sealed::is_sealed(h)) {
@@ -1714,9 +2001,16 @@ fn seal_unsealed(txn: &redb::WriteTransaction) -> Result<usize> {
     Ok(n)
 }
 
-/// [`seal_unsealed`] for one table, in passes of about 32 MiB (so a large store isn't held in memory twice).
-fn seal_table<K: redb::Key + 'static>(txn: &redb::WriteTransaction, def: TableDefinition<K, &'static [u8]>, name: &str) -> Result<usize> {
-    const PASS_BYTES: usize = 32 << 20;
+/// The bytes of a pass of [`seal_table`] (so a large store isn't held in memory twice).
+const SEAL_PASS_BYTES: usize = 32 << 20;
+
+/// [`seal_unsealed`] for one table, in passes of about `pass_bytes` (32 MiB: [`SEAL_PASS_BYTES`]).
+fn seal_table<K: redb::Key + 'static>(
+    txn: &redb::WriteTransaction,
+    def: TableDefinition<K, &'static [u8]>,
+    name: &str,
+    pass_bytes: usize,
+) -> Result<usize> {
     let mut t = txn.open_table(def).map_err(dberr)?;
     let report = crate::progress::active();
     let total = if report { t.len().map_err(dberr)? } else { 0 };
@@ -1740,7 +2034,7 @@ fn seal_table<K: redb::Key + 'static>(txn: &redb::WriteTransaction, def: TableDe
                     pass.push((key.clone(), sealed::seal(name, &key, v.value())));
                 }
                 after = Some(key);
-                if bytes >= PASS_BYTES {
+                if bytes >= pass_bytes {
                     more = true;
                     break;
                 }
@@ -1781,4 +2075,493 @@ fn sync_map<K: Ord + Copy, V: PartialEq + serde::Serialize>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests_store {
+    use std::collections::BTreeSet;
+
+    use lcc_develop::{EmbeddedVignettingMap, VignettingMapId, VignettingMapOrigin};
+    use redb::{MultimapTableHandle, ReadableDatabase, ReadableTableMetadata, TableHandle};
+
+    use super::*;
+    use crate::tests_open_writes_nothing::state;
+    use crate::tests_v4::{Scratch, fill, mark_older, photo};
+    use crate::{FsStore, HistoryStep, Journal, Op, Version};
+
+    fn open(dir: &Path) -> (Journal, Catalog, crate::LoadReport) {
+        Journal::open(Box::new(FsStore::open(dir).unwrap())).unwrap()
+    }
+
+    fn vignetting_op() -> Op {
+        let source = VignettingMapOrigin {
+            sha1: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+            file_name: Some("REF.NEF".into()),
+            ..Default::default()
+        };
+        let map = EmbeddedVignettingMap::from_ev([40, 30], [4, 3], None, source, &(0..12).map(|i| f64::from(i) / 11.0).collect::<Vec<_>>()).unwrap();
+        let record = crate::VignettingMapRecord { map: map.clone(), photo: None, added: "2026-11-11T00:00:00".into(), withdrawn: false };
+        Op::AddVignettingMap { id: VignettingMapId::of(&map), record: Box::new(record) }
+    }
+
+    /// A closed library whose store holds a record in every table (and the head), checkpointed.
+    fn library(tag: &str) -> (Scratch, Catalog) {
+        let s = Scratch::new(tag);
+        let (mut j, mut c, _) = open(s.path());
+        fill(&mut j, &mut c, 12);
+        let op = vignetting_op();
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+        j.snapshot(&c).unwrap();
+        (s, c)
+    }
+
+    fn rewrite_in(path: &Path, f: impl FnOnce(&redb::WriteTransaction)) {
+        let db = redb::Database::open(path).unwrap();
+        let w = db.begin_write().unwrap();
+        f(&w);
+        w.commit().unwrap();
+    }
+
+    /// Make every record of the store plain JSON again, as a build before format 28 wrote it (the head record too when `head`).
+    /// Returns the records of the record tables.
+    fn unseal_all(path: &Path, head: bool) -> usize {
+        fn unseal<K: redb::Key + 'static>(w: &redb::WriteTransaction, def: TableDefinition<K, &'static [u8]>) -> usize {
+            let mut t = w.open_table(def).unwrap();
+            let all: Vec<(Vec<u8>, Vec<u8>)> =
+                t.iter().unwrap().map(|e| e.unwrap()).map(|(k, v)| (K::as_bytes(&k.value()).as_ref().to_vec(), v.value().to_vec())).collect();
+            for (k, v) in &all {
+                t.insert(K::from_bytes(k), sealed::json_of(v)).unwrap();
+            }
+            all.len()
+        }
+        let mut n = 0;
+        rewrite_in(path, |w| {
+            n += unseal(w, PHOTOS) + unseal(w, SETTINGS) + unseal(w, COLLECTIONS) + unseal(w, STACKS) + unseal(w, PREVIEWS);
+            n += unseal(w, VIGNETTING_CALIBRATION) + unseal(w, REMOTE);
+            if head {
+                unseal(w, META);
+            }
+        });
+        n
+    }
+
+    /// (records, records that are sealed) of a table, by its name in [`RECORD_TABLES`] (a table the store has and this
+    /// doesn't know panics, so a new one can't pass unnoticed).
+    fn sealed_rows(path: &Path, name: &str) -> (usize, usize) {
+        fn rows<K: redb::Key + 'static>(r: &redb::ReadTransaction, def: TableDefinition<K, &'static [u8]>) -> (usize, usize) {
+            let t = r.open_table(def).unwrap();
+            let all: Vec<bool> = t.iter().unwrap().map(|e| sealed::is_sealed(e.unwrap().1.value())).collect();
+            (all.len(), all.iter().filter(|s| **s).count())
+        }
+        let db = redb::Database::open(path).unwrap();
+        let r = db.begin_read().unwrap();
+        match name {
+            T_PHOTOS => rows(&r, PHOTOS),
+            T_SETTINGS => rows(&r, SETTINGS),
+            T_COLLECTIONS => rows(&r, COLLECTIONS),
+            T_STACKS => rows(&r, STACKS),
+            T_PREVIEWS => rows(&r, PREVIEWS),
+            T_VIGNETTING => rows(&r, VIGNETTING_CALIBRATION),
+            T_REMOTE => rows(&r, REMOTE),
+            other => panic!("table {other}: tell this test how to read it"),
+        }
+    }
+
+    // ---- the tables
+
+    /// The tables of a store are listed in three places that must agree (the full rewrite's deletes, the sealing, and the
+    /// load/checkpoint code): this holds them to the tables a store really has, and each of them to its job.
+    #[test]
+    fn every_table_of_the_store_is_sealed_and_rewritten() {
+        let (s, _) = library("tables");
+        let path = s.path().join(DB_FILE);
+        let names = |r: &redb::ReadTransaction| -> BTreeSet<String> {
+            let mut all: BTreeSet<String> = r.list_tables().unwrap().map(|h| h.name().to_string()).collect();
+            all.extend(r.list_multimap_tables().unwrap().map(|h| h.name().to_string()));
+            all
+        };
+        let want: BTreeSet<String> = RECORD_TABLES.iter().chain(INDEX_TABLES.iter()).chain([&T_META]).map(|n| n.to_string()).collect();
+        {
+            let db = redb::Database::open(&path).unwrap();
+            assert_eq!(names(&db.begin_read().unwrap()), want, "the store has a table that RECORD_TABLES / INDEX_TABLES don't list, or the reverse");
+        }
+        // sealing: every record table holds records, and the upgrade of a store from before format 28 seals all of them
+        for name in RECORD_TABLES {
+            let (n, sealed_n) = sealed_rows(&path, name);
+            assert!(n > 0, "{name}: the test library should hold a record in every table");
+            assert_eq!(n, sealed_n, "{name}: a build writes sealed records");
+        }
+        assert!(unseal_all(&path, true) > 0);
+        mark_older(s.path(), Some("27"));
+        for name in RECORD_TABLES {
+            assert_eq!(sealed_rows(&path, name).1, 0, "{name}: unsealed for the test");
+        }
+        let (j, c, r) = open(s.path());
+        assert_eq!((r.upgraded_from, r.unreadable), (Some(27), 0), "{r:?}");
+        drop(j);
+        for name in RECORD_TABLES {
+            let (n, sealed_n) = sealed_rows(&path, name);
+            assert_eq!(n, sealed_n, "{name}: the upgrade must seal every record of every table");
+        }
+        // and the next open, which checks every record, finds nothing damaged
+        let (_j, again, r) = open(s.path());
+        assert_eq!((r.unreadable, r.checksum_failed), (0, 0), "{r:?}");
+        assert_eq!(again.to_snapshot(), c.to_snapshot());
+        // the full rewrite (a store another writer changed) empties every table before it fills them
+        let mut db = CatalogDb::open(&path).unwrap();
+        db.load().unwrap();
+        db.write_tables(&Catalog::new(), 1, true).unwrap();
+        let raw = redb::Database::open(&path).unwrap();
+        let r = raw.begin_read().unwrap();
+        for h in r.list_tables().unwrap() {
+            let name = h.name().to_string();
+            assert_eq!(
+                r.open_untyped_table(h).unwrap().len().unwrap(),
+                if name == T_META { 5 } else { 0 },
+                "{name} after the full rewrite (meta keeps format, version, seq, generation and head)"
+            );
+        }
+        for h in r.list_multimap_tables().unwrap() {
+            let name = h.name().to_string();
+            assert_eq!(r.open_untyped_multimap_table(h).unwrap().len().unwrap(), 0, "{name} still holds entries after the full rewrite");
+        }
+    }
+
+    /// A store marked 27 holds plain records that read as they are and are sealed by the upgrade; one marked 28, the first
+    /// format that checks, takes a plain record for damage, and nothing seals it (a seal would give damage a valid
+    /// checksum): the boundary of `SEALED_SINCE` is 28, at, below and above.
+    #[test]
+    fn records_are_checked_from_format_28_and_sealed_below_it() {
+        assert_eq!(sealed::SEALED_SINCE, 28, "the cases below name the versions at and around the boundary");
+        for (version, damaged) in [("27", false), ("28", true), ("29", true)] {
+            let (s, c) = library("boundary");
+            let path = s.path().join(DB_FILE);
+            unseal_all(&path, !damaged);
+            mark_older(s.path(), Some(version));
+            let (j, loaded, r) = open(s.path());
+            drop(j);
+            if damaged {
+                assert!(r.checksum_failed > 0 && r.unreadable == r.checksum_failed, "format {version}: plain records are damage: {r:?}");
+                assert!(loaded.len() < c.len());
+                // not laundered: the next open still finds them, with no checksum sealed over what is there
+                let (_j, _, again) = open(s.path());
+                assert_eq!(again.checksum_failed, r.checksum_failed, "format {version}: {again:?}");
+                assert_eq!(sealed_rows(&path, T_PHOTOS).1, 0, "format {version}: nothing was sealed");
+            } else {
+                assert_eq!((r.unreadable, r.upgraded_from), (0, Some(27)), "format {version}: {r:?}");
+                assert_eq!(loaded.to_snapshot(), c.to_snapshot());
+                let (_j, _, again) = open(s.path());
+                assert_eq!(again.checksum_failed, 0, "{again:?}");
+            }
+        }
+    }
+
+    /// The sealing runs in passes (resuming after the last key), and every pass seals what it saw.
+    #[test]
+    fn sealing_in_many_passes_seals_every_record_once() {
+        let (s, _) = library("passes");
+        let path = s.path().join(DB_FILE);
+        let total = unseal_all(&path, false);
+        assert!(total > 0);
+        let (photos, _) = sealed_rows(&path, T_PHOTOS);
+        let mut sealed_n = 0;
+        // a pass of one byte: each record is a pass of its own
+        rewrite_in(&path, |w| sealed_n = seal_unsealed_in_passes(w, 1).unwrap());
+        assert_eq!(sealed_n, total, "every record sealed once, none twice");
+        assert_eq!(sealed_rows(&path, T_PHOTOS), (photos, photos));
+        for name in RECORD_TABLES {
+            let (n, s) = sealed_rows(&path, name);
+            assert_eq!(n, s, "{name}");
+        }
+    }
+
+    // ---- the head, and what a checkpoint compares
+
+    fn every_field_set(c: &mut Catalog) {
+        c.label_names.insert(ColorLabel::Blue, "Blue".into());
+        c.browsed.insert("/x".into(), "2026-01-01T00:00:00".into());
+        c.keyword_list.insert("a".into(), crate::keywords::ListedKeyword { path: "a".into(), info: Default::default() });
+        c.folder_records.insert("/f".into(), crate::FolderRecord { kept: Some("/F".into()), ..Default::default() });
+        c.saved_locations.insert("home".into(), lcc_geo::SavedLocation::new("Home", 1.0, 2.0, 3.0, false).unwrap());
+    }
+
+    /// Every part of a catalog the store keeps is read back and is compared by the close proof and the no-op checkpoint:
+    /// changing any one of them is a difference, and a checkpoint and load return all of them.
+    #[test]
+    fn every_stored_part_of_a_catalog_is_compared_and_read_back() {
+        let (s, mut c) = library("stored");
+        every_field_set(&mut c);
+        let path = s.path().join(DB_FILE);
+        let mut db = CatalogDb::open(&path).unwrap();
+        db.load().unwrap();
+        db.checkpoint(&c, 99).unwrap();
+        // read back whole
+        let mut db2 = CatalogDb::open(&path).unwrap();
+        let (back, seq, bad) = db2.load().unwrap();
+        assert_eq!((seq, bad), (99, 0));
+        assert!(same_stored(&Stored::of(&c), &Stored::of(&back)), "a part of the catalog was not stored, or not read back");
+        assert_eq!(back.to_snapshot(), c.to_snapshot());
+        // the baseline (what the next checkpoint compares to) holds the same, and a checkpoint of it writes nothing
+        assert!(db2.matches_baseline(&c));
+        // each part, changed alone, is a difference
+        type Change = (&'static str, Box<dyn Fn(&mut Catalog)>);
+        let changes: Vec<Change> = vec![
+            (
+                "a photo",
+                Box::new(|c: &mut Catalog| {
+                    let id = *c.photos.keys().next().unwrap();
+                    let mut p = (**c.photos.get(&id).unwrap()).clone();
+                    p.rating = (p.rating + 1) % 6;
+                    c.photos.insert(id, Arc::new(p));
+                }),
+            ),
+            (
+                "a photo removed",
+                Box::new(|c: &mut Catalog| {
+                    c.photos.pop_first();
+                }),
+            ),
+            (
+                "an album",
+                Box::new(|c: &mut Catalog| {
+                    c.albums.pop_first();
+                }),
+            ),
+            (
+                "a stack",
+                Box::new(|c: &mut Catalog| {
+                    c.stacks.pop_first();
+                }),
+            ),
+            (
+                "a preview",
+                Box::new(|c: &mut Catalog| {
+                    c.previews.pop_first();
+                }),
+            ),
+            (
+                "a remote link",
+                Box::new(|c: &mut Catalog| {
+                    let l = c.remote.iter().next().unwrap().clone();
+                    c.remote.remove(&l.key());
+                }),
+            ),
+            (
+                "a vignetting map",
+                Box::new(|c: &mut Catalog| {
+                    c.vignetting_maps.pop_first();
+                }),
+            ),
+            ("next_photo", Box::new(|c: &mut Catalog| c.next_photo += 1)),
+            ("next_album", Box::new(|c: &mut Catalog| c.next_album += 1)),
+            ("next_stack", Box::new(|c: &mut Catalog| c.next_stack += 1)),
+            (
+                "label_names",
+                Box::new(|c: &mut Catalog| {
+                    c.label_names.clear();
+                }),
+            ),
+            (
+                "browsed",
+                Box::new(|c: &mut Catalog| {
+                    c.browsed.clear();
+                }),
+            ),
+            (
+                "keyword_list",
+                Box::new(|c: &mut Catalog| {
+                    c.keyword_list.clear();
+                }),
+            ),
+            (
+                "folder_records",
+                Box::new(|c: &mut Catalog| {
+                    c.folder_records.clear();
+                }),
+            ),
+            (
+                "saved_locations",
+                Box::new(|c: &mut Catalog| {
+                    c.saved_locations.clear();
+                }),
+            ),
+        ];
+        for (what, change) in &changes {
+            let mut other = c.clone();
+            change(&mut other);
+            assert!(!same_stored(&Stored::of(&c), &Stored::of(&other)), "{what}: a change goes unnoticed by the comparison");
+            assert!(!db2.matches_baseline(&other), "{what}: a checkpoint would skip the change");
+        }
+        // and the baseline rebuilt as the close proof's shadow is the catalog it was made from
+        assert!(same_stored(&Stored::of(&db2.base.to_catalog()), &Stored::of(&c)));
+    }
+
+    // ---- reading
+
+    /// Every `Photo` field that holds develop settings is a reference into `develop_settings`: a photo read straight from the
+    /// file needs each of them resolved (a list that missed one made the read fail as "unknown settings reference").
+    #[test]
+    fn a_photo_with_every_settings_reference_reads_back() {
+        let s = Scratch::new("refs");
+        let mut c = Catalog::new();
+        let s_at = |x: f64| {
+            let mut d = DevelopSettings::default();
+            d.light.exposure = x;
+            Arc::new(d)
+        };
+        let mut p = photo(&mut c, 1);
+        p.develop = s_at(0.1);
+        p.import_look = Some(s_at(0.2));
+        p.import_state = Some(s_at(0.3));
+        p.before = Some(s_at(0.4));
+        p.history = vec![HistoryStep { label: "h".into(), settings: s_at(0.5), batch: None }];
+        p.versions = vec![Version { name: "v".into(), created: "2026-01-02T00:00:00".into(), settings: s_at(0.6), auto: false }];
+        let id = p.id;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let path = s.path().join(DB_FILE);
+        let mut db = CatalogDb::create(&path).unwrap();
+        db.checkpoint(&c, 1).unwrap();
+        let read = db.read_photo(id).unwrap().expect("the photo is there");
+        assert_eq!(&read, c.photo(id).unwrap().as_ref());
+    }
+
+    // ---- the meta values
+
+    fn set_meta(path: &Path, key: &str, value: Option<&[u8]>) {
+        rewrite_in(path, |w| {
+            let mut meta = w.open_table(META).unwrap();
+            match value {
+                Some(v) => meta.insert(key, v).unwrap(),
+                None => meta.remove(key).unwrap(),
+            };
+        });
+    }
+
+    /// `meta.version`, `seq` and `generation` carry no checksum: one that doesn't read as a number is damage, said so,
+    /// never taken for "none" (0): a `seq` of 0 makes every log record a gap, a `version` of 0 takes the store for one from
+    /// before checksums. One that is absent (a store from before it was kept) is still 0.
+    #[test]
+    fn a_damaged_meta_value_is_refused_not_read_as_zero() {
+        for key in ["version", "seq", "generation"] {
+            for bad in [&b"x7"[..], b"\xff\xfe", b"", b"-1", b"1.5", b" 7"] {
+                let (s, _) = library("meta");
+                let path = s.path().join(DB_FILE);
+                set_meta(&path, key, Some(bad));
+                let before = state(s.path());
+                assert!(matches!(CatalogDb::open(&path), Err(CatalogError::Corrupt(_))), "{key} = {bad:?} was accepted");
+                let journal = Journal::open(Box::new(FsStore::open(s.path()).unwrap()));
+                assert!(matches!(journal, Err(CatalogError::Corrupt(_))), "{key} = {bad:?}: the library opened");
+                assert_eq!(state(s.path()), before, "{key} = {bad:?}: a refused open changed the library");
+            }
+        }
+        // absent: 0
+        let (s, _) = library("meta-absent");
+        let path = s.path().join(DB_FILE);
+        set_meta(&path, "seq", None);
+        assert_eq!(CatalogDb::open(&path).unwrap().seq().unwrap(), 0);
+    }
+
+    // ---- redb's errors
+
+    #[test]
+    fn damage_is_told_by_redb_s_error_kind_not_its_wording() {
+        let damaged = |e: CatalogError| matches!(e, CatalogError::Corrupt(_));
+        assert!(damaged(dberr(redb::StorageError::Corrupted("any words at all".into()))));
+        assert!(damaged(dberr(redb::DatabaseError::Storage(redb::StorageError::Corrupted("other words".into())))));
+        assert!(damaged(dberr(redb::TableError::Storage(redb::StorageError::Corrupted(String::new())))));
+        assert!(!damaged(dberr(redb::StorageError::Io(std::io::Error::other("the disk went away")))));
+        assert!(!damaged(dberr(std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
+        // a file that is not a store (redb's magic number check: an invalid-data I/O error)
+        let s = Scratch::new("garbled");
+        let path = s.path().join(DB_FILE);
+        std::fs::write(&path, vec![0x5a; 16 << 10]).unwrap();
+        assert!(matches!(open_database(&path, false), Err(CatalogError::Corrupt(_))));
+        assert!(matches!(CatalogDb::open(&path), Err(CatalogError::Corrupt(_))));
+        // an empty file is nothing written, not damage
+        std::fs::write(&path, b"").unwrap();
+        assert!(matches!(open_database(&path, false), Err(CatalogError::Io(_))));
+    }
+
+    #[test]
+    fn creating_a_store_never_opens_one_that_is_there() {
+        let s = Scratch::new("create-race");
+        let path = s.path().join(DB_FILE);
+        drop(CatalogDb::create(&path).unwrap());
+        let before = state(s.path());
+        // the check in `create` can be passed by a creator that lost a race: the open itself refuses a file that exists
+        let raced = open_database(&path, true);
+        assert!(matches!(raced, Err(CatalogError::Io(_))), "an existing store was opened for creation");
+        assert!(matches!(CatalogDb::create(&path), Err(CatalogError::Invalid(_))));
+        assert_eq!(state(s.path()), before);
+    }
+
+    // ---- loading a large store without writing to it
+
+    /// A store too large to read into memory is read in pieces from the file opened for reading: its bytes and modification
+    /// time are as they were, and a file that can't be written (read-only media) loads.
+    #[test]
+    fn a_load_in_pieces_writes_nothing_to_the_store() {
+        let (s, c) = library("pieces-readonly");
+        let path = s.path().join(DB_FILE);
+        let before = state(s.path());
+        let mut db = CatalogDb::open(&path).unwrap();
+        db.set_memory_max(0);
+        let (got, _, bad) = db.load().unwrap();
+        assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()));
+        drop(db);
+        assert_eq!(state(s.path()), before, "the load changed the store");
+        // read-only media
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        let mut db = CatalogDb::open(&path).unwrap();
+        db.set_memory_max(0);
+        let loaded = db.load();
+        std::fs::set_permissions(&path, original).unwrap();
+        let (got, _, bad) = loaded.expect("a store that can't be written loads");
+        assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()));
+    }
+
+    /// What redb writes while it has a store open stays in memory: read back as written, over the file's own bytes, with the
+    /// file untouched; a store that shrinks and grows reads zeros past the cut.
+    #[test]
+    fn writes_over_an_unwritten_file_are_read_back_and_never_reach_it() {
+        use redb::StorageBackend;
+        let mem = MemFile::default();
+        let base: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        mem.set_len(base.len() as u64).unwrap();
+        mem.write(0, &base).unwrap();
+        let over = Unwritten::new(mem).unwrap();
+        assert_eq!(over.len().unwrap(), 10_000);
+        // a write across two blocks, unaligned
+        over.write(4090, &[7; 20]).unwrap();
+        let mut got = vec![0u8; 40];
+        over.read(4080, &mut got).unwrap();
+        let mut want = base[4080..4120].to_vec();
+        want[10..30].fill(7);
+        assert_eq!(got, want);
+        // growing: new bytes are zeros; shrinking then growing hides what was cut
+        over.set_len(12_000).unwrap();
+        let mut tail = vec![1u8; 100];
+        over.read(11_900, &mut tail).unwrap();
+        assert!(tail.iter().all(|b| *b == 0));
+        over.set_len(5000).unwrap();
+        over.set_len(9000).unwrap();
+        let mut again = vec![1u8; 100];
+        over.read(8900, &mut again).unwrap();
+        assert!(again.iter().all(|b| *b == 0), "bytes cut off came back");
+        let mut kept = vec![0u8; 10];
+        over.read(100, &mut kept).unwrap();
+        assert_eq!(kept, base[100..110]);
+        // past the end is an error, not a panic
+        assert!(over.read(8995, &mut [0u8; 10]).is_err());
+        assert!(over.read(u64::MAX - 2, &mut [0u8; 10]).is_err());
+        assert!(over.write(u64::MAX - 2, &[0u8; 10]).is_err());
+        // the file itself was not written to
+        let mut file = vec![0u8; 10_000];
+        over.inner.read(0, &mut file).unwrap();
+        assert_eq!(file, base);
+    }
 }
