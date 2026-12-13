@@ -876,8 +876,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Ok(json!({"applied": false, "refused": why, "message": message}));
                     }
                 };
-                let patch = lcc_raster::Rgb32f::filled(4, 4, acc);
-                let (t, tint) = lcc_pipeline::auto::auto_wb(&patch, &info);
+                // the spot as sampled: auto white balance's weighting is for a whole photo, and it left out a dark
+                // or strongly coloured spot that `wb_sample` accepts, returning As Shot as if applied
+                let (t, tint) = lcc_pipeline::auto::neutral_wb(acc.map(f64::from), &info);
                 edit(s, "develop.wbPick", "White Balance", |d| {
                     lcc_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = WbMode::Custom;
