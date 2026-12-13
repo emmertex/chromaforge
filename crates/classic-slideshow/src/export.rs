@@ -632,7 +632,7 @@ impl Stage {
         let mut placed = 0usize;
         let r = checked.and_then(|()| {
             self.staged.iter().try_for_each(|(part, target)| {
-                replace(part, target)?;
+                replace(&self.guard, part, target)?;
                 placed += 1;
                 Ok(())
             })
@@ -667,14 +667,34 @@ impl Stage {
 }
 
 /// Move the staged `part` onto `target`, replacing what is there; a target that is a symbolic link
-/// is replaced through the link, as an export has always written through one.
-fn replace(part: &Path, target: &Path) -> Result<(), String> {
+/// is replaced through the link, as an export has always written through one, also when the link
+/// leads to another disk or share (where a rename can't go: [`move_across`]).
+fn replace(guard: &OriginalGuard, part: &Path, target: &Path) -> Result<(), String> {
     let through = match std::fs::symlink_metadata(target) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(target).ok(),
         _ => None,
     };
-    let dest = through.as_deref().unwrap_or(target);
-    std::fs::rename(part, dest).map_err(|e| format!("{}: {e}", target.display()))
+    let Some(dest) = through.as_deref() else {
+        return std::fs::rename(part, target).map_err(|e| format!("{}: {e}", target.display()));
+    };
+    if std::fs::rename(part, dest).is_ok() {
+        return Ok(());
+    }
+    move_across(guard, part, dest).map_err(|e| format!("{}: {e}", target.display()))
+}
+
+/// Put the staged `part` in place of `dest` when a rename can't (another file system): copied to a
+/// hidden `.<file>.part` beside `dest` (never one of the library's originals), which then takes
+/// `dest`'s place in one step, so `dest` is whole or as it was; `part` is removed.
+fn move_across(guard: &OriginalGuard, part: &Path, dest: &Path) -> Result<(), String> {
+    let file = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let near = dest.with_file_name(format!(".{file}.part"));
+    guard.check(&near)?;
+    if let Err(e) = std::fs::copy(part, &near).and_then(|_| std::fs::rename(&near, dest)) {
+        let _ = std::fs::remove_file(&near);
+        return Err(e.to_string());
+    }
+    std::fs::remove_file(part).map_err(|e| format!("the file is in place, but {} could not be removed: {e}", part.display()))
 }
 
 #[cfg(test)]
@@ -1210,6 +1230,48 @@ mod tests {
         assert_eq!(std::fs::read(&orig).unwrap(), b"ORIGINAL");
         assert_eq!(listing(&dir), ["Movie.mp4", "Show-001.jpg", "Show-002.jpg", "elsewhere.jpg"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A target that is a link to a file elsewhere (not an original) is written through the link:
+    /// the link stays a link and the file it leads to gets the export.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_target_is_replaced_through_the_link() {
+        let mut session = Session::with_demo();
+        let ids = one_photo(&mut session);
+        let (dir, away) = (temp("linked"), temp("linked-away"));
+        let real = away.join("real.jpg");
+        std::fs::write(&real, b"EARLIER").unwrap();
+        let link = dir.join("Show-001.jpg");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, "Show", "").unwrap();
+        p.run(&mut |_, _| true).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_ne!(std::fs::read(&real).unwrap(), b"EARLIER", "the file it leads to was replaced");
+        assert_eq!((listing(&dir), listing(&away)), (vec!["Show-001.jpg".to_string()], vec!["real.jpg".to_string()]));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(away);
+    }
+
+    /// Where a rename can't reach the link's file (another disk or share), the staged file is
+    /// copied beside it and put in place there: the file is replaced whole, nothing staged is left
+    /// in either folder, and a missing staged file leaves what was there as it was.
+    #[test]
+    fn a_staged_file_is_moved_across_to_a_file_a_rename_cannot_reach() {
+        let (dir, away) = (temp("across"), temp("across-away"));
+        let (part, dest) = (dir.join(".Show-001.jpg.part"), away.join("real.jpg"));
+        std::fs::write(&part, b"NEW").unwrap();
+        std::fs::write(&dest, b"EARLIER").unwrap();
+        let guard = OriginalGuard::default();
+        move_across(&guard, &part, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"NEW");
+        assert_eq!((listing(&dir), listing(&away)), (Vec::<String>::new(), vec!["real.jpg".to_string()]));
+        // nothing staged to copy: an error, and the file is as it was
+        assert!(move_across(&guard, &part, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"NEW");
+        assert_eq!(listing(&away), ["real.jpg"]);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(away);
     }
 
     /// A staged file that can't be removed after a failure is said, not dropped.

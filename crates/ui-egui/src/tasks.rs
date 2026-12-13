@@ -243,11 +243,16 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// A task whose worker died: its owner's [`Died`] step, else an error message.
+/// A task whose worker died: its owner's [`Died`] step, else an error message in the user's
+/// language, with what `message` ([`lcc_engine::guard::catch`]'s, or [`poll`]'s) says went wrong as
+/// its detail.
 fn died(app: &mut LccApp, ctx: &egui::Context, mut task: Task, message: String) {
     match task.died.take() {
         Some(step) => step(app, ctx, message),
-        None => app.toast_error(ctx, message),
+        None => {
+            let detail = message.strip_prefix(&format!("{} failed unexpectedly: ", task.label)).unwrap_or(&message);
+            app.toast_error(ctx, format!("{}: {detail}", crate::i18n::tr_format!("{} failed", task.label)));
+        }
     }
 }
 

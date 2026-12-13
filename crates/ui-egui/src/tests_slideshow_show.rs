@@ -1047,23 +1047,31 @@ fn on_the_app_store_the_earlier_settings_come_over_once_not_once_per_library() {
     assert_eq!(template_names(&h), ["Earlier Slideshow Settings"]);
 }
 
-/// The marks are kept to a bound, the oldest library's forgotten first and the app store's never.
+/// The libraries remembered are kept to a bound: the oldest library is forgotten whole (every section
+/// mark of it, so it is never brought over again in part), and the app store's marks never are.
 #[test]
 fn only_a_libraries_mark_is_forgotten_past_the_bound_and_never_the_stores() {
     let dir = lcc_testkit::TempDir::new("lc-slideshow-marks-bound");
     let mut h = empty();
     let store = lcc_engine::slideshow_legacy::STORE_SOURCE_KEY.to_string();
-    h.app.ui.slides.legacy_migrated_libraries = std::iter::once(store.clone()).chain((0..255).map(|i| format!("/lib/{i}"))).collect();
-    assert_eq!(h.app.ui.slides.legacy_migrated_libraries.len(), 256, "at the bound");
+    // the store (two sections: not counted), the oldest library by two of its sections, 255 more by an earlier build's mark
+    let section = |key: &str, name: &str| format!("{key}\u{1f}{name}");
+    h.app.ui.slides.legacy_migrated_libraries =
+        [store.clone(), section(&store, "titles"), section("/lib/0", "playback"), section("/lib/0", "titles")]
+            .into_iter()
+            .chain((1..256).map(|i| format!("/lib/{i}")))
+            .collect();
+    assert_eq!(h.app.ui.slides.legacy_migrated_libraries.len(), 259, "256 libraries: at the bound");
     let a = dir.join("a");
     write_prefs(&a, json!({"slideTitles": {"intro": {"enabled": true, "content": "text", "text": "x"}}}));
     h.app.session.open_library(&a, false).unwrap();
     h.app.ui.slides.legacy_sources_keyed = true;
     ok(&mut h, "slideshow.get", json!({}));
     let marks = &h.app.ui.slides.legacy_migrated_libraries;
-    assert_eq!(marks.len(), 256, "one past the bound drops one");
-    assert!(marks.contains(&store), "the store is never forgotten");
-    assert!(!marks.contains(&"/lib/0".to_string()) && marks.contains(&"/lib/1".to_string()), "the oldest library's goes first");
+    assert_eq!(marks.len(), 258, "one library past the bound drops the oldest library, both of its marks");
+    assert!(marks.contains(&store) && marks.contains(&section(&store, "titles")), "the store is never forgotten");
+    assert!(!marks.iter().any(|m| m.starts_with("/lib/0\u{1f}")), "the oldest library goes whole: {marks:?}");
+    assert!(marks.contains(&"/lib/1".to_string()), "the next oldest stays");
     assert!(marks.contains(&format!("{}\u{1f}titles", a.display())));
 }
 

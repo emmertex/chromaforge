@@ -395,8 +395,10 @@ pub(crate) fn library_key(app: &LccApp) -> Option<String> {
     library_ready(app).then(|| app.session.library.as_ref().map(|l| l.dir.display().to_string()).unwrap_or_default())
 }
 
-/// How many sources are remembered as brought over (the oldest library's are forgotten past this; the
-/// app store's never is).
+/// How many libraries are remembered as brought over, each with all of its marks (one a section, or
+/// an earlier build's one for the whole library). Past this the oldest library is forgotten whole,
+/// never one section of it (a library opened again with one section unmarked would bring just that
+/// one over, as a second, partly default template). The app store's marks are not counted and never forgotten.
 const MAX_REMEMBERED_LIBRARIES: usize = 256;
 /// Most issues of "not brought over" kept for the user (the rest are counted: [`LegacyIssue::More`]).
 const MAX_REPORT_LINES: usize = 200;
@@ -573,18 +575,24 @@ fn is_marked(app: &LccApp, key: &str, section: &str) -> bool {
     marks.iter().any(|k| k == key) || marks.contains(&section_mark(key, section))
 }
 
-/// Remember `mark`. The oldest library's marks are forgotten past [`MAX_REMEMBERED_LIBRARIES`] (the
-/// app store's never are: its sections are every library's).
+/// The source a mark is of: the key before a section's name, or all of an earlier build's mark.
+fn mark_key(mark: &str) -> &str {
+    mark.rsplit_once('\u{1f}').map_or(mark, |(key, _)| key)
+}
+
+/// Remember `mark`. Past [`MAX_REMEMBERED_LIBRARIES`] libraries the oldest one's marks are forgotten,
+/// all of them together (the app store's never are: its sections are every library's).
 fn remember(app: &mut LccApp, mark: String) {
     let list = &mut app.ui.slides.legacy_migrated_libraries;
     if list.contains(&mark) {
         return;
     }
     list.push(mark);
-    if list.len() > MAX_REMEMBERED_LIBRARIES
-        && let Some(oldest) = list.iter().position(|k| !k.starts_with(STORE_SOURCE_KEY))
+    let libraries: std::collections::HashSet<&str> = list.iter().map(|m| mark_key(m)).filter(|k| *k != STORE_SOURCE_KEY).collect();
+    if libraries.len() > MAX_REMEMBERED_LIBRARIES
+        && let Some(oldest) = list.iter().map(|m| mark_key(m)).find(|k| *k != STORE_SOURCE_KEY).map(str::to_string)
     {
-        list.remove(oldest);
+        list.retain(|m| mark_key(m) != oldest);
     }
 }
 
