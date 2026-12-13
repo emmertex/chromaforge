@@ -10,7 +10,7 @@ The Print module is the only print implementation; the File ▸ Print dialog tha
 |---|---|
 | `dialog.print` (File ▸ Print… / Printer…, Print ▸ Print…, ⌘P) | Outside the module: `module.print`. In it: `printui.print` (the Print button: printer or file per Print Job). |
 | `app.print` (Print to PDF) | `printui.print {destination: "pdf", path?}`; the module's own destination is left alone. |
-| `print.render` (headless, `crates/engine/src/creations.rs`) | Built-in layout template or layout JSON → JPEG/PNG pages or vector PDF. |
+| `print.render` (headless, `crates/engine/src/creations.rs`) | Built-in layout template or layout JSON → JPEG/PNG pages or vector PDF. `dpi` is a positive number: JPEG/PNG refuse more than 2400 before rendering anything, a PDF clamps it to 36–1200. A multi-page JPEG/PNG gets `-001`, `-002`… before the extension (`creations::numbered_page_path`, the one numbering rule; the Print module's JPEG destination uses it with `-1` and a default `.jpg`) and every page file is checked against the originals before the first is written. `cropMarks` (PDF only) always applies: the call has no print settings, so the page is a Single Image. Reply `{pages: [...], warnings}`. |
 | `export.contactSheet` (headless; File ▸ More Exports ▸ Contact Sheet PDF…) | `ContactSheetOptions` (`paper` = any `lcc_print::job::PAPERS` key or customary name, `landscape`, `columns` 1–8, `rows` 1–10, `captions`) → Single Image / Contact Sheet `PrintSettings` (9 pt gutters, `{Filename}` photo info, 150 ppi) → `lcc_print::output::to_pdf`. Any other parameter is refused with a pointer to the module. |
 | `print.template.import` | Always fails: `.lcprint` files (the old dialog's templates) are unsupported; dropping one on the window says the same and imports nothing. |
 

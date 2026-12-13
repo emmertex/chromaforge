@@ -15,6 +15,8 @@ use crate::{Align, Cell, CellKind, Color, Fit, GraphicCell, LayoutError, Page, P
 
 /// Largest rendered page (pixels): 600 MP, a 40×50 in print at 300 dpi.
 pub const MAX_PIXELS: usize = 600_000_000;
+/// Highest resolution (ppi) a page is rendered at.
+pub const MAX_DPI: f32 = 2_400.0;
 
 /// Supplies developed photos and their metadata.
 pub trait PhotoSource {
@@ -142,8 +144,8 @@ const EMPTY_SLOT: Color = [200, 200, 200, 255];
 pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, text: &dyn TextRenderer, opt: &RenderOptions) -> Result<Rendered> {
     page.validate()?;
     layout.validate()?;
-    if !(opt.dpi.is_finite() && opt.dpi > 0.0 && opt.dpi <= 2400.0) {
-        return Err(LayoutError::Invalid("dpi must be between 0 and 2400".into()));
+    if !(opt.dpi.is_finite() && opt.dpi > 0.0 && opt.dpi <= MAX_DPI) {
+        return Err(LayoutError::Invalid(format!("dpi must be between 0 and {MAX_DPI}")));
     }
     let k = opt.dpi / crate::PT_PER_INCH;
     let area = if opt.include_bleed { page.bleed_box() } else { page.trim() };
