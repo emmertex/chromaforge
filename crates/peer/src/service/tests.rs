@@ -1041,3 +1041,59 @@ fn an_unreachable_address_leaves_the_peer_offline() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_slow_hostname_lookup_times_out_without_waiting_for_it() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let t = Instant::now();
+    let r = resolve_within("slow.example:1234", Duration::from_millis(100), &OUT, |_| {
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(vec![])
+    });
+    assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+    assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn an_ip_literal_is_not_looked_up() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let never = |_: &str| -> std::io::Result<Vec<SocketAddr>> { panic!("looked up an IP literal") };
+    let v4 = resolve_within("192.168.1.5:7000", Duration::from_secs(1), &OUT, never);
+    assert_eq!(v4.ok(), Some(SocketAddr::from(([192, 168, 1, 5], 7000))));
+    let v6 = resolve_within("[::1]:7000", Duration::from_secs(1), &OUT, never);
+    assert_eq!(v6.ok(), Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7000))));
+    assert_eq!(OUT.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_hostname_resolves_ipv4_first() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9));
+    let v4 = SocketAddr::from(([10, 0, 0, 2], 9));
+    let r = resolve_within("host:9", Duration::from_secs(2), &OUT, move |_| Ok(vec![v6, v4]));
+    assert_eq!(r.ok(), Some(v4));
+}
+
+#[test]
+fn hostname_lookups_left_running_are_capped() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let (release, hold) = channel::<()>();
+    let hold = Arc::new(Mutex::new(hold));
+    for _ in 0..MAX_LOOKUPS {
+        let hold = hold.clone();
+        let r = resolve_within("stuck:1", Duration::from_millis(20), &OUT, move |_| {
+            let _ = hold.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(vec![])
+        });
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+    }
+    // all slots are taken: the next one fails at once, without running its lookup
+    let t = Instant::now();
+    let r = resolve_within("another:1", Duration::from_secs(5), &OUT, |_| panic!("started a lookup over the cap"));
+    assert!(r.is_err() && t.elapsed() < Duration::from_secs(1));
+    // once the stuck ones finish, lookups work again
+    drop(release);
+    wait("the stuck lookups to end", || OUT.load(Ordering::Acquire) == 0);
+    let ok = SocketAddr::from(([10, 0, 0, 3], 1));
+    assert_eq!(resolve_within("fine:1", Duration::from_secs(2), &OUT, move |_| Ok(vec![ok])).ok(), Some(ok));
+}
