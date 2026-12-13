@@ -2004,6 +2004,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::A publish is already running",
    "class": "refusal"
   },

@@ -73,6 +73,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
 
 fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    // the Publish Service dialog (and its Republish Photos? question) may have changed a service: when it
+    // closes, read the services again rather than show the cached list
+    let dialog_open = matches!(app.ui.dialog, Some(crate::state::Dialog::PublishService { .. } | crate::state::Dialog::PublishRepublish { .. }));
+    let open_id = egui::Id::new("publish-service-dialog-open");
+    if ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) && !dialog_open {
+        refresh(ui);
+    }
+    ui.data_mut(|d| d.insert_temp(open_id, dialog_open));
     let v = services(app, ui);
     let mut form: Form = ui.data(|d| d.get_temp(form_id())).unwrap_or_default();
     let list = v.field("services").as_array().cloned().unwrap_or_default();
@@ -95,7 +103,10 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
         register(ui.ctx(), format!("publishService:{sid}"), resp.rect);
         resp.context_menu(|ui| {
             if ui.button(crate::i18n::tr("Edit Settings…")).clicked() {
-                open_dialog(app, Some(svc));
+                // read the service again: the panel's list can be up to 2 s old, from before a Save
+                if let Err(e) = open_dialog_for(app, &json!({"service": sid})) {
+                    app.toast_error(ui.ctx(), e);
+                }
                 ui.close();
             }
             if ui.button(crate::i18n::tr("Create Published Collection…")).clicked() {
