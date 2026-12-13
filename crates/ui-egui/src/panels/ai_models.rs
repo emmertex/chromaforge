@@ -17,9 +17,9 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "AI Models", "aiModels");
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     if let Ok(state) = app.session.execute("ml.captions.enabled", &json!({}))
-        && state["installed"] == true
+        && state.get("installed").and_then(serde_json::Value::as_bool) == Some(true)
     {
-        let mut enabled = state["enabled"] == true;
+        let mut enabled = state.get("enabled").and_then(serde_json::Value::as_bool) == Some(true);
         if ui.checkbox(&mut enabled, crate::i18n::tr("Write Captions with AI")).changed() {
             error = app.run("ml.captions.enabled", json!({"enabled":enabled})).err();
         }
