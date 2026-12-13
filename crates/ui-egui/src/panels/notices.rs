@@ -2,7 +2,7 @@
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
-use egui::{Align2, RichText, vec2};
+use egui::{Align2, vec2};
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -342,6 +342,10 @@ fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
     window(ctx, "quit-draining", "Quit while tasks are running?", &text, None, &[], busy);
 }
 
+/// The card's content width, and what its frame takes either side of that (`card_frame`'s side margins).
+const CARD_WIDTH: f32 = 420.0;
+const CARD_MARGINS: f32 = 36.0;
+
 fn plain_window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
     window(ctx, id, title, text, hint, buttons, false)
 }
@@ -367,15 +371,24 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(440.0)
         .show(ctx, |ui| {
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width(420.0);
+            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame; on a
+            // narrow screen (a phone) the card's width less its margins, so it isn't wider than the screen
+            ui.set_width(CARD_WIDTH.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN - CARD_MARGINS));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
+                // (a long path has no spaces: it breaks anywhere)
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let wrapped = |text: &str, color| {
+                    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font.clone(), color));
+                    job.wrap.break_anywhere = true;
+                    egui::Label::new(job).wrap()
+                };
+                let r = ui.add(wrapped(text, t.text_label));
+                crate::widgets::register(ui.ctx(), "dialog:body", r.rect);
                 if let Some(hint) = hint {
-                    ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+                    ui.add(wrapped(hint, t.text_dim));
                 }
             });
             layout.footer(ui, |ui| {

@@ -311,6 +311,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::RunPresets { .. } => "Export with Several Presets",
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
         Dialog::BookPrefs { .. } => "Book Preferences",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishService { form, .. } => crate::panels::publish::dialog_title(form),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishRepublish { .. } => "Republish Photos?",
         Dialog::EmailPhoto { .. } => "Email Photo",
         Dialog::Merge { opts } => opts.title(),
         Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
@@ -456,6 +460,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             // (a wider column than most: the weight sliders sit beside their labels)
             Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
             Dialog::FaceMaintenance { .. } => 580.0,
+            // (the Export dialog's sections, in a column of their own)
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::PublishService { .. } => 620.0,
             _ => DIALOG_W,
         } })
         .show(ctx, |ui| {
@@ -1679,7 +1686,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !known_groups.iter().any(|g| g == lcc_engine::app_store::DEFAULT_PRESET_GROUP) {
                         known_groups.push(lcc_engine::app_store::DEFAULT_PRESET_GROUP.to_string());
                     }
-                    known_groups.sort_by_key(|g| g.to_lowercase());
+                    known_groups.sort_by_cached_key(|g| lcc_catalog::names::name_key(g));
                     known_groups.dedup();
                     // (an empty or new name is typed; one of the list's is picked from it)
                     let typing = !known_groups.iter().any(|g| g == group.trim());
@@ -1764,6 +1771,27 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::CropOverlays { picked } => crop_overlays_body(ui, picked),
                 Dialog::BookPrefs { prefs } => book_prefs_body(ui, prefs),
+                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_arch = "wasm32"))]
+                Dialog::PublishRepublish { name, photos, .. } => {
+                    ui.label(crate::i18n::tr_format!(
+                        "The export settings of “{name}” changed. Send its {photos} published photo{} again with them?",
+                        if *photos == 1 { "" } else { "s" },
+                        name = name,
+                        photos = photos
+                    ));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Leave As-Is keeps what was published; new and modified photos use the new settings."))
+                            .color(t.text_dim),
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Dialog::PublishService { form, opts, full_size, resize, limit_kb, .. } => {
+                    let (mut preset_name, mut dir) = (String::new(), String::new());
+                    let export = ExportForm { opts, full_size, resize, preset_name: &mut preset_name, limit_kb, dir: &mut dir };
+                    crate::panels::publish::dialog_body(app, ui, form, export)
+                }
                 Dialog::ContactSheet { options } => {
                     options.columns = options.columns.clamp(1, 8);
                     options.rows = options.rows.clamp(1, 10);
@@ -2335,6 +2363,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::LightroomResult { .. } => "Close",
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishRepublish { .. } => "Leave As-Is",
                     _ => "Cancel",
                 };
                 if let Dialog::ConfirmDelete { disk_files, ids, .. } = &dlg
@@ -2439,6 +2469,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     Dialog::NewAlbum { .. } | Dialog::NewSmartAlbum { .. } | Dialog::SmartRules { id: None, .. } | Dialog::CreatePreset { .. } => "Create",
                     Dialog::SmartRules { .. } | Dialog::LabelNames { .. } => "Save",
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishService { form, .. } => crate::panels::publish::dialog_ok(form),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishRepublish { .. } => "Republish All",
                     Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lcc_catalog::keywords::same(from, to) => "Merge Keywords",
                     Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
                     Dialog::MergeKeywords { .. } => "Merge Keywords",
@@ -2593,6 +2627,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             {
                 app.toast_error(ctx, e)
             }
+            // the Publish Service dialog stays open on an error (a folder that isn't absolute, an SFTP port that
+            // isn't a number) so the choices aren't lost
+            Err(e) if keeps_open_on_error(&dlg) => app.toast_error(ctx, e),
             // the SAM 3 dialog stays open to show the download (or why it can't start)
             Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
@@ -3704,6 +3741,12 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::EmailPhoto { .. } => app.run("app.emailPhoto", crate::email_photo::dialog_params(dlg).unwrap_or_default()),
         Dialog::CropOverlays { picked } => app.run("view.cropOverlays", json!({"overlays": picked})),
         Dialog::BookPrefs { prefs } => app.run("book.preferences", json!(prefs)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishService { form, opts, full_size, resize, limit_kb, was } => {
+            crate::panels::publish::dialog_confirm(app, form, export_dialog_params(opts, *full_size, resize, *limit_kb), was)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishRepublish { service, .. } => crate::panels::publish::republish_all(app, service),
         Dialog::CopySettings { groups, masks_off } => {
             let params = copy_params(&app.session, groups, masks_off);
             app.run("develop.copy", params)
@@ -3937,6 +3980,17 @@ pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> R
     }
 }
 
+/// Dialogs (desktop only) that stay open when their confirm fails.
+pub(crate) fn keeps_open_on_error(dlg: &Dialog) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return matches!(dlg, Dialog::PublishService { .. });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dlg;
+        false
+    }
+}
+
 /// The Export dialog's choices as `app.export` params (without the folder).
 pub(crate) fn export_dialog_params(
     opts: &lcc_engine::export::ExportOptions,
@@ -4006,7 +4060,7 @@ fn export_body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: egui:
     }
     cols.right(ui, |ui| {
         crate::dialog_frame::form(ui, if two_columns { EXPORT_LABEL_W } else { FORM_LABEL_W + 28.0 }, |ui| {
-            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns);
+            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns, false);
         });
     });
 }
@@ -4373,7 +4427,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
                 limit_kb: &mut limit_kb,
                 dir: &mut dir,
             };
-            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy);
+            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, false);
             if stacked {
                 crate::dialog_frame::stacked_form(ui, 120.0, body);
             } else {
@@ -4454,7 +4508,9 @@ fn label_of<V: PartialEq + Copy>(options: &[(V, &str)], value: V) -> String {
 
 /// The Export dialog's settings, in Lightroom Classic's order (see [`export_body`]). `presets_here`:
 /// no preset column beside them (a narrow window), so the Preset menu and the save row are here.
-pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool) {
+/// `for_publish`: a publish service's settings (the Publish Service dialog), without Export Location (the service
+/// decides where) and Post-Processing (a publish has none).
+pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool, for_publish: bool) {
     use lcc_engine::export::{
         Conflict as K, DestinationMode as D, ExportFormat as F, MetadataPolicy as M, OutputSpace as C, ResizeMode as R, SharpenAmount as A,
         SharpenFor as S,
@@ -4513,7 +4569,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     };
     let sub = opts.subfolder.trim();
     let summary = if sub.is_empty() { place } else { format!("{place} / {sub}") };
-    if export_section(app, ui, "Location", "Export Location", &summary) {
+    if !for_publish && export_section(app, ui, "Location", "Export Location", &summary) {
         if !cfg!(target_arch = "wasm32") || opts.destination_mode != D::SpecificFolder {
             field(ui, "Export to", |ui| {
                 let c = crate::widgets::combo_box("exportDestinationMode")
@@ -5094,7 +5150,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (false, true) => crate::i18n::tr("Then send to").to_string(),
             (false, false) => crate::i18n::tr("Do nothing").to_string(),
         };
-        if export_section(app, ui, "PostProcessing", "Post-Processing", &summary) {
+        if !for_publish && export_section(app, ui, "PostProcessing", "Post-Processing", &summary) {
             // G19: a plug-in export destination the written files are handed to
             #[cfg(not(target_arch = "wasm32"))]
             crate::panels::plugins::export_destination_ui(ui);

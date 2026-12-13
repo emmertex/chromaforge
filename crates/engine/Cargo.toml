@@ -84,7 +84,8 @@ chrono = { workspace = true }
 notify = { workspace = true }
 lcc-fetch = { workspace = true }
 lcc-net = { workspace = true }
-lcc-genfill = { workspace = true, features = ["cloud"] }
+# `local`: FLUX.2 klein on this computer (runs only with the `onnxruntime` feature and the library)
+lcc-genfill = { workspace = true, features = ["cloud", "local"] }
 # auto updates: the release feed, the download, and starting the install
 lcc-updater = { workspace = true }
 lcc-immich = { workspace = true }

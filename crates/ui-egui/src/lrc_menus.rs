@@ -203,6 +203,7 @@ const PHOTO: &[&str] = &[
     "@Set Rating",
     "@Set Color Label",
     "photo.resetExportStatus",
+    "publish.markToRepublish",
     "view.autoAdvance",
     "---",
     "@Set Keyword",
@@ -247,6 +248,7 @@ const METADATA: &[&str] = &[
     "keyword.purgeUnused",
     "---",
     "photo.aiKeywords",
+    "photo.aiCaption",
 ];
 
 const VIEW: &[&str] = &[

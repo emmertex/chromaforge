@@ -698,9 +698,19 @@ impl SourceRef {
         // An offline original renders from its smart preview (no decoder facts: header ones).
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
+            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
+                let sp = crate::smart::resolve(sp);
+                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way
+                let sp = if crate::smart::is_valid(&sp) {
+                    sp
+                } else {
+                    match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
+                        Some(t) => t,
+                        None => return Err(e),
+                    }
+                };
                 // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
-                crate::smart::load_fit(sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                crate::smart::load_fit(&sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -836,6 +846,14 @@ pub struct MediaCache {
     /// [`SourceRef::File`]'s `fallback_fit`), and a cell is served from a thumbnail of the same look stored at a
     /// larger size ([`KeptThumb`]'s `serve_larger`). A computer decodes the proxy whole and renders each size.
     pub phone_thumbs: bool,
+    /// The library's thumbnails folder ([`crate::smart::thumb_dir`]): small smart previews device sync
+    /// brings; a photo with no smart preview renders from its thumbnail the same way.
+    pub thumb_dir: Option<std::path::PathBuf>,
+    /// Photos whose file (smart preview or original) arrived from another device (peer sync) while the app ran: the
+    /// number of the arrival, from [`Self::arrivals`]. A grid cell that failed before it asks again
+    /// ([`Self::arrival`]). Bounded: a cleared one reads as "not seen yet", which costs one more try.
+    arrived: HashMap<PhotoId, u64>,
+    arrivals: u64,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
@@ -941,6 +959,9 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             phone_thumbs: crate::memory::COMPACT,
+            thumb_dir: None,
+            arrived: HashMap::new(),
+            arrivals: 0,
             availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
@@ -1202,6 +1223,20 @@ impl MediaCache {
         }
     }
 
+    /// Photo `id`'s file came from another device (peer sync).
+    pub fn note_arrived(&mut self, id: PhotoId) {
+        if self.arrived.len() >= 65_536 && !self.arrived.contains_key(&id) {
+            self.arrived.clear();
+        }
+        self.arrivals += 1;
+        self.arrived.insert(id, self.arrivals);
+    }
+
+    /// The number of the last arrival of a file of photo `id` from another device; 0 for none (or one forgotten).
+    pub fn arrival(&self, id: PhotoId) -> u64 {
+        self.arrived.get(&id).copied().unwrap_or(0)
+    }
+
     /// Decoded sources held: (thumbnail level, preview level, full size).
     pub fn usage(&self) -> (crate::memory::Usage, crate::memory::Usage, crate::memory::Usage) {
         use crate::memory::Usage;
@@ -1279,7 +1314,25 @@ impl MediaCache {
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
             let sharded = crate::smart::sharded_file_path(dir, p);
             let legacy = dir.join(crate::smart::file_name(p));
-            let sp = if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { legacy };
+            // (an answer not known yet is no "not there": the sharded place is where a proxy is made, and the worker
+            // looks for an older flat one beside it when it is not there: `smart::resolve`)
+            let sp = if self.availability.exists(&legacy.to_string_lossy()) == Some(true)
+                && self.availability.exists(&sharded.to_string_lossy()) != Some(true)
+            {
+                legacy
+            } else {
+                sharded
+            };
+            // no smart preview, and an original not known to be here: a thumbnail device sync brought
+            // stands in the same way (a smart preview, when there is one, wins). Looked for only
+            // then, so a desktop with its originals never asks after thumbnails.
+            let sp = match &self.thumb_dir {
+                Some(td) if self.availability.exists(path) != Some(true) && self.availability.exists(&sp.to_string_lossy()) == Some(false) => {
+                    let thumb = crate::smart::sharded_file_path(td, p);
+                    if self.availability.exists(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
+                }
+                _ => sp,
+            };
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
@@ -2808,7 +2861,11 @@ impl crate::Session {
             ^ (level as u64) << 60
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17)
-            ^ salt;
+            ^ salt
+            // a file another device sent (a smart preview where a thumbnail stood in) renders afresh: what is
+            // shown from the old one is not this key's picture any more. Not for grid thumbnails (cached by
+            // their own key, and the better file changes little of them)
+            ^ if level == SourceLevel::Thumb { 0 } else { self.media.arrival(id).wrapping_mul(0x2545_f491_4f6c_dd1d) };
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
         // (a thumbnail read from the preview source is cached apart from one read from the thumbnail
@@ -4349,6 +4406,82 @@ mod tests {
         };
         s.media.insert(p.id, SourceLevel::Full, Arc::new(Rgb32f::from_fn(w, h, px)));
         (s, p.id, w, h)
+    }
+
+    /// A photo with no original (a synced one) but a smart preview in the sharded place gets its grid thumbnail
+    /// from that preview even while the app has not yet learned (the availability cache answers `None`) that the
+    /// original is gone or the preview is there: the render worker finds the proxy itself.
+    #[test]
+    fn a_thumbnail_of_a_photo_without_original_is_built_from_its_smart_preview_before_availability_is_known() {
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::Session::new();
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 3000, 2000, "");
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        let smart_dir = dir.join("smart");
+        let path = crate::smart::sharded_file_path(&smart_dir, &p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
+        s.media.smart_dir = Some(smart_dir);
+        // the app's availability: answers from its cache, `None` for what it has not checked yet (never, here)
+        s.media.availability.set_probe(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            false
+        }));
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let r = s.thumb_job(p.id, THUMB_SIZES[0]).unwrap().run();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    }
+
+    /// A synced photo that holds only a thumbnail (device sync's Thumbnails) renders from it like
+    /// from a smart preview: before the app knows what is on disk (the render worker finds it beside
+    /// where the smart preview would be), and once it knows (the thumbnail is the source); a smart
+    /// preview, when there is one too, wins.
+    #[test]
+    fn a_photo_with_only_a_thumbnail_renders_from_it_and_a_smart_preview_wins() {
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::Session::new();
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 3000, 2000, "");
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        s.media.smart_dir = Some(crate::smart::dir(&dir));
+        s.media.thumb_dir = Some(crate::smart::thumb_dir(&dir));
+        let thumb = crate::smart::sharded_file_path(&crate::smart::thumb_dir(&dir), &p);
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&thumb, crate::smart::encode_as(&lcc_scenes::demo_library()[0].render(1500, 1000), None, &crate::smart::THUMB).unwrap())
+            .unwrap();
+        // known: the original and the smart preview are missing, the thumbnail is there (synchronous checks)
+        match s.media.source_ref(&p, SourceLevel::Preview) {
+            SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
+            _ => panic!("the thumbnail is the source"),
+        }
+        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 512);
+        // a smart preview too: it wins
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
+        s.media.availability = Default::default();
+        match s.media.source_ref(&p, SourceLevel::Preview) {
+            SourceRef::Smart { path, .. } => assert_eq!(path, smart),
+            _ => panic!("the smart preview is the source"),
+        }
+        std::fs::remove_file(&smart).unwrap();
+        // not known yet (the availability cache answers `None`): the worker's fallback finds the thumbnail
+        let mut s2 = crate::Session::new();
+        s2.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+        s2.media.smart_dir = Some(crate::smart::dir(&dir));
+        s2.media.thumb_dir = Some(crate::smart::thumb_dir(&dir));
+        s2.media.availability.set_probe(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            false
+        }));
+        s2.media.availability.run_in_background(Arc::new(|| {}));
+        let r = s2.thumb_job(p.id, THUMB_SIZES[0]).unwrap().run();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
     }
 
     /// A grid thumbnail of a photo whose original is not here renders from its 2560 px smart preview decoded at the

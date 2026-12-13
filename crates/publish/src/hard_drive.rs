@@ -49,6 +49,13 @@ pub struct HardDrive {
     claimed: std::collections::BTreeSet<String>,
 }
 
+/// The file a Hard Drive service published a photo as (`remote_id`: its file name in the collection's folder).
+/// `None` when the name isn't a plain file name or the service has no usable folder.
+pub fn published_file(svc: &ServiceConfig, coll: &CollectionConfig, remote_id: &str) -> Option<PathBuf> {
+    let name = safe_name(remote_id).filter(|n| n == remote_id)?;
+    Some(service_dir(svc).ok()?.join(safe_name(&coll.folder)?).join(name))
+}
+
 impl HardDrive {
     pub fn open(svc: &ServiceConfig, coll: &CollectionConfig) -> Result<HardDrive, PublishError> {
         let folder = safe_name(&coll.folder).ok_or_else(|| PublishError::Config(format!("`{}` can't be a folder name", coll.folder)))?;

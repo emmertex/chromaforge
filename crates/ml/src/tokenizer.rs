@@ -205,7 +205,7 @@ impl Tokenizer {
     }
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, TokenizerError> {
+pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, TokenizerError> {
     let file = std::fs::File::open(path).map_err(|e| TokenizerError::Io { path: path.display().to_string(), message: e.to_string() })?;
     let mut bytes = Vec::new();
     file.take(MAX_TOKENIZER_FILE_BYTES.saturating_add(1))
@@ -217,7 +217,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, TokenizerError> {
     Ok(bytes)
 }
 
-fn clamp_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn clamp_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -341,7 +341,7 @@ fn pre_tokenize(text: &str) -> Vec<&str> {
 }
 
 /// Standard 256-entry printable byte-to-Unicode lookup table used by GPT-2 / CLIP BPE.
-fn build_byte_encoder() -> [char; 256] {
+pub(crate) fn build_byte_encoder() -> [char; 256] {
     let mut table = ['\0'; 256];
     let mut extra = 0u32;
     for b in 0u16..256 {

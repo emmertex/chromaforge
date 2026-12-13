@@ -4960,6 +4960,31 @@ mod tests {
         assert!(ctx.has_requested_repaint(), "the waker asked for a frame from another thread");
     }
 
+    /// The Sync screen shows how much of what this device takes it holds, for the catalog and for a
+    /// collection; a collection taking nothing shows no such line.
+    #[test]
+    fn the_sync_screen_shows_progress_for_the_catalog_and_each_collection() {
+        let mut h = demo([1300.0, 1000.0]);
+        let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "sync"}}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+        let group = json!({"id": "g", "mode": "collections", "keeper": null, "invited": [],
+            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false}]});
+        let progress = json!([{"depth": "preview", "have": 10, "want": 20}, {"depth": "full", "have": 0, "want": 2}]);
+        let c = |id: &str, progress: Value| {
+            json!({"id": id, "album": null, "name": id, "kind": "album", "owner": "o", "ownerName": "Phone", "mine": false,
+            "immich": false, "grant": "sync", "take": "previews", "most": "fullSync", "takes": {}, "photos": 20, "letters": "RP", "pill": null, "progress": progress})
+        };
+        h.app.peer_sync.set_status_for_test(json!({"running": true, "paired": [], "links": {"d": {"running": true}},
+            "catalogue": {"name": "Main", "photos": 5, "unkeyed": 0, "group": group, "undecided": [], "progress": progress,
+                "collections": [c("withprogress", progress.clone()), c("without", json!([]))]}}));
+        h.settle(SETTLE);
+        assert!(has(&h, "text:syncProgress"), "the catalog's line");
+        assert!(has(&h, "text:syncProgress-withprogress"), "a collection taken in part");
+        assert!(!has(&h, "text:syncProgress-without"), "nothing taken, nothing counted");
+    }
+
     /// The question about a new collection appears only while one waits for an answer, and the
     /// top bar's cloud counts it.
     #[test]

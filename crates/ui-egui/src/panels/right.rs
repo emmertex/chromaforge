@@ -837,10 +837,12 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.ui.film_dust_view = 0;
     }
 
-    // One tool row: it shows the selected spot's tool and changes it; with no spot selected it arms the next one.
+    // One tool row: it shows the picked spot's tool and changes it; otherwise it arms the next one. A spot just
+    // painted is selected but not picked: the tool row and the sliders are for the next stroke, and leave it as it is.
     use lcc_develop::SpotMode;
     let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
-    let spot_tool = sel.as_ref().map(|(_, sp)| match sp.mode {
+    let picked = sel.as_ref().filter(|(i, _)| app.session.picked_spot() == Some(*i));
+    let spot_tool = picked.map(|(_, sp)| match sp.mode {
         SpotMode::Remove => "remove",
         SpotMode::Fill => "fill",
         SpotMode::Heal => "heal",
@@ -851,7 +853,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     // picking a spot (its pin, its area, the keyboard) arms its tool, so the next stroke is made with it
     let seen = egui::Id::new("removeSeenSpot");
-    let now = app.session.active_spot;
+    let now = app.session.picked_spot();
     if ui.data(|m| m.get_temp::<Option<usize>>(seen)) != Some(now) {
         ui.data_mut(|m| m.insert_temp(seen, now));
         if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
@@ -862,13 +864,14 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     padded(ui, |ui| {
         if let Some(tool) = mode_segmented_bar(ui, "removeMode", &armed) {
             arm_remove_tool(app, tool);
-            if let Some((i, _)) = sel.as_ref().filter(|_| spot_tool != Some(tool)) {
+            if let Some((i, _)) = picked.filter(|_| spot_tool != Some(tool)) {
                 let _ = app.run("spot.update", json!({"index": i, "mode": tool}));
             }
         }
     });
     // The selection row (Heal and Clone have none: every stroke is a spot with its own source)
-    let selectable = match sel.as_ref() {
+    // (Add and Subtract work on the selected spot, picked or just painted)
+    let selectable = match picked.or(sel.as_ref().filter(|_| app.ui.remove_sel_refine)) {
         Some((_, sp)) => matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate),
         None => app.ui.tool != "cable" && matches!(app.ui.remove_tool.as_str(), "remove" | "fill" | "generate"),
     };
@@ -879,8 +882,12 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = text_button(ui, "removeNew", crate::i18n::tr("+ New"), false).on_hover_text(crate::i18n::tr("Start another Remove"));
+                // latched like Add: while it is, every click or stroke starts a Remove of its own (Heal and Clone
+                // always do)
+                let latched = !app.ui.remove_sel_refine || !selectable;
+                let r = text_button(ui, "removeNew", crate::i18n::tr("+ New"), latched).on_hover_text(crate::i18n::tr("Start another Remove"));
                 if r.clicked() {
+                    app.ui.remove_sel_refine = false;
                     app.ui.remove_sel_subtract = false;
                     if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
                         arm_remove_tool(app, tool);
@@ -904,7 +911,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 
     let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
-    let bound = sel.as_ref().is_some_and(|(_, sp)| sp.shown_gen().is_none());
+    let bound = sel.as_ref().is_some_and(|(i, sp)| app.session.picked_spot() == Some(*i) && sp.shown_gen().is_none());
 
     let plain = |id: &'static str, label: &'static str, min: f64, max: f64, default: f64| lcc_develop::ControlSpec {
         id,
@@ -1757,15 +1764,17 @@ pub(crate) fn cmd_icon(app: &LccApp, ui: &mut egui::Ui, id: &str, icon: Icon, la
     r
 }
 
-/// The selection tools of the Remove panel. They write into the selected spot's own selection (a new spot when none is
-/// selected) and never touch the mask list.
+/// The selection tools of the Remove panel. With Add or Subtract they write into the selected spot's own selection;
+/// with + New (and when no spot is selected) each makes a new spot. They never touch the mask list.
 fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(usize, &lcc_develop::Spot)>) {
-    let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
     ui.horizontal_wrapped(|ui| {
-        if text_button(ui, "removeSelAdd", crate::i18n::tr("Add"), !app.ui.remove_sel_subtract).clicked() {
+        let (refine, subtract) = (app.ui.remove_sel_refine, app.ui.remove_sel_subtract);
+        if text_button(ui, "removeSelAdd", crate::i18n::tr("Add"), refine && !subtract).clicked() {
+            app.ui.remove_sel_refine = true;
             app.ui.remove_sel_subtract = false;
         }
-        if text_button(ui, "removeSelSubtract", crate::i18n::tr("Subtract"), app.ui.remove_sel_subtract).clicked() {
+        if text_button(ui, "removeSelSubtract", crate::i18n::tr("Subtract"), refine && subtract).clicked() {
+            app.ui.remove_sel_refine = true;
             app.ui.remove_sel_subtract = true;
         }
     });
@@ -1793,10 +1802,28 @@ fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(us
             ("people", "removeSelPeople", "People"),
             ("background", "removeSelBackground", "Background"),
         ] {
-            if text_button(ui, id, crate::i18n::tr(label), false).clicked()
-                && let Err(e) = app.run_typed("spot.selection", json!({"kind": kind, "op": op}))
-            {
-                app.ai_error(ui.ctx(), e, None);
+            if text_button(ui, id, crate::i18n::tr(label), false).clicked() {
+                // + New: a selection of its own, in the selected spot's mode
+                let mut params = json!({"kind": kind, "op": if app.ui.remove_sel_subtract { "subtract" } else { "add" }});
+                if !app.ui.remove_sel_refine && sel.is_some() {
+                    let mode = match sel.map(|(_, sp)| sp.mode) {
+                        Some(lcc_develop::SpotMode::Fill) => "fill",
+                        Some(lcc_develop::SpotMode::Generate) => "generate",
+                        _ => "remove",
+                    };
+                    let _ = app.run("spot.select", json!({"index": null}));
+                    if let Some(o) = params.as_object_mut() {
+                        o.insert("mode".into(), json!(mode));
+                    }
+                } else if let Some(o) = params.as_object_mut().filter(|_| sel.is_none()) {
+                    let mode = app.ui.remove_tool.as_str();
+                    if matches!(mode, "remove" | "fill" | "generate") {
+                        o.insert("mode".into(), json!(mode));
+                    }
+                }
+                if let Err(e) = app.run_typed("spot.selection", params) {
+                    app.ai_error(ui.ctx(), e, None);
+                }
             }
         }
     });

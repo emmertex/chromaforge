@@ -21,7 +21,15 @@ Paired devices on the same network sync directly. No account, no cloud.
 - **Pair**: click **Pair** beside the other device. Both screens show a six-digit code; click **Codes Match** on both. **Cancel** ends a pairing at any stage.
 - A paired device shows *Online* or *Offline*. *Not paired on the other device* means it was removed there: pair again.
 - **Remove…** forgets a device (you are asked first). It also stops syncing the open catalog with it.
-- Nothing found after ten seconds? The tab lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN.
+- Nothing found after ten seconds? The tab lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN (a device that has an address is tried every minute, VPN or not).
+
+## Devices on another network (VPN)
+Devices find each other by announcing themselves on the local network, which does not cross a VPN such as Tailscale. For one of those, give the app its address by hand.
+
+1. On the device to be reached, look under *This Device*, at **Address for other devices**: one line for each address of that machine, with its port, and a **Copy** button. The port is picked the first time and kept from then on (a new one only if another program has taken it).
+2. On the other device, type under *Devices*, in the **Address** field of that device, one of those lines, or a name in place of the IP address: `100.64.0.7:4711`, `desk.tailnet.ts.net:4711` or, for IPv6, `[fd7a:115c::1]:4711`. Press Return (or leave the field) to save it. An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field; clear the field to remove the address.
+
+The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Pairing and every connection are the same as on a local network: only a device you paired is accepted. A device only starts connections to devices it finds, so set the address on each of the two devices (each with the other's address and port).
 
 ## Sync a catalog
 Under *This Catalog*, click **Sync with ‹device›…** and choose:
@@ -43,7 +51,9 @@ While syncing, the tab shows the mode, each device with its last exchange (and i
 | Allow Serve | Others may also fetch the originals; only the owner adds photos. |
 | Allow Sync | Every device keeps the originals and can add photos. |
 
-Every other device picks what it takes, up to what the owner allows: **None**, **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too).
+Every other device picks what it takes, up to what the owner allows: **None**, **Thumbnails** (small previews, quick to sync, to browse and develop; edits go back), **Previews** (edits go back), **Full Quality** (originals; edits go back) or **Full Sync** (photos added here go to the others too). The device that holds the originals makes the thumbnails and previews in the background before they are asked for.
+
+A photo that is only a thumbnail on this device shows a small note while it is open ("Thumbnail", "Fetching preview…" or "Offline: editing thumbnail"). Once it has been on screen for a moment (**Settings ▸ Sync ▸ Download full preview after**, 2 seconds unless you choose otherwise), or at once when you zoom in, a device that has it is asked for its preview, ahead of the other thumbnails, and the picture sharpens when the preview arrives, with your edits as they were. Photos you swipe past are not downloaded. If no device is reachable you can go on editing the thumbnail: edits are saved and sync back as usual, and the preview is asked for again when a device is. Previews fetched this way are kept up to **Previews kept on this device** (Automatic scales with this device's storage); beyond that, those you viewed longest ago are removed and the photo is a thumbnail again until you open it again. The photo on screen, photos with edits still to sync and previews a collection takes are never removed.
 
 A collection created while the whole catalog syncs is asked about at once: share it with one of the choices above, **Keep on This Device**, or **Decide Later** (also Esc, or Back on Android).
 
@@ -71,7 +81,7 @@ Turn on **Sync this device's camera roll** under *This Device* (while the catalo
 Grid cells (with the other badges) and collection rows show a small pill: two letters and an arrow.
 
 - First letter, where the original is: **L** this device, **R** another device, **I** an Immich server, **E** every device.
-- Second letter, how much is here: **F** full quality, **P** a preview, **N** nothing.
+- Second letter, how much is here: **F** full quality, **P** a preview, **T** a thumbnail, **N** nothing.
 - **↑** this device has changes still to send; **↓** another device has changes still to fetch; no arrow: in step. The arrow pulses while it syncs.
 
 Hover a pill for the same in words.
@@ -79,7 +89,7 @@ Hover a pill for the same in words.
 ## Not built yet
 - Virtual copies, versions and history, and the keyword tree don't travel.
 - Both devices need the same release of the app (the first two numbers of its version: 26.47.1 and 26.47.3 sync, 26.46 and 26.47 don't; the message names both versions), and their clocks within five minutes of each other. A change stamped more than five minutes ahead of this device's clock is held back until it is due, and a notice names the device it came from: set that device's clock right. Only the fields dated in the future wait (the rest of the photo's changes arrive at once), and held changes are kept, so nothing is lost, while a device whose clock ran far ahead can't make its edits win over everyone's later ones.
-- Local network only. Importing identical bytes a second time doesn't sync as a new photo.
+- Devices on the same network find each other by themselves; across networks (a VPN) each needs the other's address typed in. Importing identical bytes a second time doesn't sync as a new photo.
 
 ## Privacy
 - Only your paired devices are contacted. Remove every device in **Settings ▸ Sync** to stop. See [Privacy](../../platforms/settings-and-privacy/).

@@ -278,3 +278,40 @@ fn a_stopped_open_ends_as_the_problem_window() {
     assert!(has(&h, "button:libraryRetry"), "the usual problem window, with a way out");
     drop(h);
 }
+
+/// Issue #2244: the opening window's bar says what the open is doing (an update's copy only while one is made, else
+/// the catalog's bytes and then its photo records, counted) and never leaves its range.
+#[test]
+fn the_opening_bar_counts_the_read_and_names_an_update_only_while_one_runs() {
+    use crate::panels::library_problem::opening_bar;
+    use lcc_engine::catalog::progress::{MigrationKind, MigrationPhase, MigrationProgress, OpenPhase, OpenProgress};
+    let open = |phase, done, total, read_first| OpenProgress { library: "lib".into(), phase, done, total, read_first };
+    let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Photos, 1500, 386_186, true)), 0.0);
+    let digits = text.replace([',', '\u{a0}'], "");
+    assert!(digits.contains("1500") && digits.contains("386186"), "the photos read are counted: {text}");
+    assert!((0.5..0.51).contains(&f), "{f}");
+    let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, 50, 200, true)), 0.0);
+    assert!(text.contains("25 %"), "{text}");
+    assert_eq!(f, 0.125);
+    let update = Some(MigrationProgress { library: "lib".into(), kind: MigrationKind::FormatBump, phase: MigrationPhase::Backup, done: 1, total: 2 });
+    let (_, text) = opening_bar(&update, Some(&open(OpenPhase::Photos, 1, 2, false)), 0.0);
+    assert!(!text.contains('/'), "an update's own progress goes first, not the read's count: {text}");
+    // nothing measured yet: a sweep, whatever the clock says
+    for t in [0.0, 1.3, 1e12, f64::NAN, f64::INFINITY, -5.0] {
+        let (f, _) = opening_bar(&None, None, t);
+        assert!((0.0..=1.0).contains(&f), "{t}: {f}");
+    }
+    // a store read in pieces, before its photos and after them: nothing to count, so the bar sweeps (a bar standing
+    // at 0 % or at the last photo looked stopped) and says what is read
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.9);
+    assert!(a != b && !text.contains('%'), "{a} {b} {text}");
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.9);
+    assert!(a != b && !text.contains('/'), "{a} {b} {text}");
+    // hostile counts
+    for (d, t) in [(u64::MAX, 1), (0, 0), (1, u64::MAX)] {
+        let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, d, t, true)), 0.0);
+        assert!((0.0..=1.0).contains(&f) && !text.contains("NaN"), "{d}/{t}: {f} {text}");
+    }
+}

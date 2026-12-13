@@ -191,7 +191,7 @@ pub fn category_faces(
     let unknown = unknown_faces(list, rejected, confirmed);
     // the most suggested faces first, then by name, as the engine orders the groups (a listing cached before a decision
     // must not move about)
-    suggested.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    suggested.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| lcc_catalog::names::name_order(&a.name, &b.name)));
     CategoryFaces { unknown, suggested, list: Arc::new(list.clone()) }
 }
 

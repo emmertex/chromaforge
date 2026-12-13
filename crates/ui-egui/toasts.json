@@ -144,6 +144,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/duplicates_ui.rs::start_similar::toast_error::<e>",
    "class": "failure"
   },
@@ -239,6 +243,14 @@
   },
   {
    "key": "crates/ui-egui/src/focus_scan.rs::pump::toast_error::<text>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast::<text>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast_error::<text>#2",
    "class": "failure"
   },
   {
@@ -434,16 +446,24 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/map/side.rs::report_lookup::toast_error::The lookup stopped early ({why}); the places found so far were filled in",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::report_lookup::toast::Filled the location of {n} photos",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::No place found",
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>",
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::The place search can't be sent: check the search text (not empty, not very long) and the geocoding server address (https://…/reverse)",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Filled the location of {n} photos",
-   "class": "result"
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#2",
@@ -493,10 +513,6 @@
   {
    "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Looking up locations…",
    "class": "progress"
-  },
-  {
-   "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Filled the location of {n} photos",
-   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast_error::<e>",
@@ -1067,13 +1083,13 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
    "class": "failure",
    "note": "Delete from Disk: some files could not go to the trash"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#2",
@@ -1085,6 +1101,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
    "class": "failure"
   },
   {
@@ -1108,11 +1128,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
    "class": "failure"
   },
   {
@@ -1124,7 +1144,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1237,6 +1257,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<why>",
    "class": "failure"
   },
   {
@@ -2000,7 +2024,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/publish.rs::setup_form::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/publish.rs::body::toast_error::<e>#4",
    "class": "failure"
   },
   {
@@ -2359,6 +2383,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/print_ui.rs::cmd::report::<result>",
    "class": "failure"
   },
@@ -2429,11 +2457,23 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<msg.clone()>",
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast::<shown>",
    "class": "result"
   },
   {
    "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_show.rs::start_export::toast_error::<why>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_show.rs::migrate_legacy::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::migrate_saved_with::Toast::new::<text>",
    "class": "failure"
   },
   {
@@ -2497,7 +2537,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/tasks.rs::poll::toast_error::{} failed",
+   "key": "crates/ui-egui/src/tasks.rs::died::toast_error::<message>",
    "class": "failure"
   },
   {
