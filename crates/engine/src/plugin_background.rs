@@ -261,8 +261,11 @@ struct Settle {
     known: HashMap<PathBuf, Sig>,
     /// Files new or changed since: reported once they settle.
     settle: lcc_watch::Settle<PathBuf>,
-    /// Places no look has read yet (the first look's gaps): a file first seen at or below one of
-    /// them was there when the watch began, so it is taken as known, not reported.
+    /// Places no look has read all of yet (the first look's gaps, then what still refuses below
+    /// them): a file first seen at or below one of them was there when the watch began, so it is
+    /// taken as known, not reported; unless it shows up in a folder that already holds known files
+    /// (that folder was listed before, so the file is new: a place that never reads whole, or more
+    /// unreadable places than a look names, does not silence the folders that do read).
     unread: Vec<PathBuf>,
     /// No look has listed the whole folder yet (every look so far stopped at the caps): a file
     /// first seen by the first whole look may have been there all along, so it is taken as known.
@@ -294,17 +297,42 @@ impl Settle {
     /// and time as the last look saw them): `(path, size)`. Files that went are forgotten, so one
     /// written there again is news again; but not those below a folder of `gaps` (a place the look
     /// couldn't read, whose files only seem to have gone: they are not news when it can be read).
-    /// A file first seen below a place no look has read yet ([`Settle::unread`]), or by the first
-    /// whole look after truncated ones ([`Settle::partial`]), is taken as known, not reported.
+    /// A file first seen below a place no look has read yet ([`Settle::unread`]) and in a folder
+    /// none of whose files is known, or by the first whole look after truncated ones
+    /// ([`Settle::partial`]), is taken as known, not reported.
     fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>, gaps: &[PathBuf]) -> Vec<(PathBuf, u64)> {
-        for (p, sig) in &listing {
-            if !self.known.contains_key(p) && (self.partial || self.unread.iter().any(|g| p.starts_with(g))) {
-                self.known.insert(p.clone(), *sig);
+        if self.partial || !self.unread.is_empty() {
+            // folders a look has listed before (they hold known files): a file new in one is news
+            let listed: HashSet<PathBuf> =
+                if self.partial { HashSet::new() } else { self.known.keys().filter_map(|p| p.parent().map(Path::to_path_buf)).collect() };
+            let mut old = Vec::new();
+            for (p, sig) in &listing {
+                if self.known.contains_key(p) {
+                    continue;
+                }
+                let seen_before = p.parent().is_some_and(|d| listed.contains(d));
+                if self.partial || (!seen_before && self.unread.iter().any(|g| p.starts_with(g))) {
+                    old.push((p.clone(), *sig));
+                }
+            }
+            self.known.extend(old);
+        }
+        // all of the folder listed, or a place read now, is read for good: a place stays unread
+        // only while it (or a folder above it) still refuses; once it reads, what still refuses
+        // below it is what no look has read
+        self.partial = false;
+        let unread = std::mem::take(&mut self.unread);
+        for g in unread {
+            if gaps.iter().any(|c| g.starts_with(c)) {
+                self.unread.push(g);
+            } else {
+                for c in gaps.iter().filter(|c| c.starts_with(&g)) {
+                    if !self.unread.contains(c) {
+                        self.unread.push(c.clone());
+                    }
+                }
             }
         }
-        // a place read now, or all of the folder listed, is read for good
-        self.partial = false;
-        self.unread.retain(|g| gaps.iter().any(|c| c.starts_with(g) || g.starts_with(c)));
         let present: HashSet<PathBuf> = listing.iter().map(|(p, _)| p.clone()).collect();
         let changed: Vec<(PathBuf, Sig)> = listing.into_iter().filter(|(p, sig)| self.known.get(p) != Some(sig)).collect();
         let out = self.settle.look(changed);
@@ -1110,6 +1138,53 @@ mod tests {
             w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&a2, 1), (&new, 5), (&y, 1), (&later, 7)], &[], false), t0 + SETTLE_GAP * k);
         }
         assert_eq!(w.held, vec![(later, 7)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A subfolder that refused at the first look and reads later, but for a place inside it that
+    /// goes on refusing: once it has been read, a file written into it is news; only the place
+    /// that still refuses stays quiet.
+    #[test]
+    fn a_place_that_goes_on_refusing_does_not_silence_the_folder_above_it() {
+        let (mut w, d, t0) = unbaselined("gapstays", true);
+        let (sub, private) = (d.join("sub"), d.join("sub").join("private"));
+        let (b, a, later, p) = (d.join("b.jpg"), sub.join("a.jpg"), sub.join("later.jpg"), private.join("p.jpg"));
+        w.scanned("test.bg", look(&[(&b, 1)], &[&sub], false), t0);
+        // sub reads, private never does: a was there
+        for k in 1..4u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1)], &[&private], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        // a file written into sub while private still refuses is news
+        for k in 4..8u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&later, 7)], &[&private], false), t0 + SETTLE_GAP * k);
+        }
+        assert_eq!(w.held, vec![(later.clone(), 7)]);
+        w.held.clear();
+        // private reads at last: what it holds was there all along
+        for k in 8..12u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&later, 7), (&p, 1)], &[], false), t0 + SETTLE_GAP * k);
+        }
+        assert!(w.held.is_empty(), "{:?}", w.held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The whole folder named as a gap at the first look and at every look after (an entry of it
+    /// that never lists, or more unreadable places than a look names): the watch still reports a
+    /// file written into a folder it has listed before; a file first seen in a folder it knows
+    /// nothing of may have been there all along and stays quiet.
+    #[test]
+    fn a_gap_at_the_top_that_never_clears_does_not_silence_the_watch() {
+        let (mut w, d, t0) = unbaselined("gaptop", true);
+        let (sub, other) = (d.join("sub"), d.join("other"));
+        let (b, a, new, new_below, unknown) = (d.join("b.jpg"), sub.join("a.jpg"), d.join("new.jpg"), sub.join("new.jpg"), other.join("x.jpg"));
+        w.scanned("test.bg", look(&[(&b, 1), (&a, 1)], &[&d], false), t0);
+        for k in 1..5u32 {
+            w.scanned("test.bg", look(&[(&b, 1), (&a, 1), (&new, 5), (&new_below, 6), (&unknown, 1)], &[&d], false), t0 + SETTLE_GAP * k);
+        }
+        let mut held = w.held.clone();
+        held.sort();
+        assert_eq!(held, vec![(new, 5), (new_below, 6)], "the folders it has listed are followed; the one it knew nothing of is not news");
         let _ = std::fs::remove_dir_all(&d);
     }
 

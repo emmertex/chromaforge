@@ -1905,6 +1905,31 @@ impl Prepared {
         }
     }
 
+    /// The files of the batch a watched folder should offer again when the library could not add
+    /// the batch (its commit or save failed): those that were ready to come in, a companion JPEG
+    /// of one, and those [`crate::cmd::library::retryable_files`] names in a report (still being
+    /// copied in, kept out by a drive that stopped responding or the stopped file reader). Not the
+    /// files that failed for their own reasons, were kept, or are duplicates: they would end the
+    /// same way again.
+    pub fn retry_if_not_added(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for it in &self.items {
+            match it {
+                PreparedItem::Ready(r) => out.push(r.path.clone()),
+                PreparedItem::Copying(path) | PreparedItem::Companion { path, .. } => out.push(path.clone()),
+                PreparedItem::Interrupted(i, _) if matches!(i.why, Interruption::VolumeNotResponding | Interruption::SchedulerStopped) => {
+                    out.push(i.path.clone());
+                }
+                PreparedItem::Interrupted(..)
+                | PreparedItem::Promote(_)
+                | PreparedItem::Duplicate { .. }
+                | PreparedItem::Failed(..)
+                | PreparedItem::Kept(_) => {}
+            }
+        }
+        out
+    }
+
     /// Entries in the batch (after expanding folders).
     pub fn len(&self) -> usize {
         self.items.len()
@@ -3865,6 +3890,42 @@ mod tests_transfers;
 #[cfg(test)]
 mod prepared_tests {
     use super::*;
+
+    /// A batch the library could not add: a watched folder offers again only the files that would
+    /// have come in or were held up from outside, never the ones that failed on their own, were
+    /// kept, or are duplicates.
+    #[test]
+    fn a_batch_not_added_names_only_the_files_worth_another_try() {
+        let interrupted =
+            |path: &str, why| PreparedItem::Interrupted(Box::new(Interrupted { path: path.into(), why, volume: None, folder: None }), "…".into());
+        let ready = ReadyFile {
+            path: "/w/ready.jpg".into(),
+            stored: "/w/ready.jpg".into(),
+            info: Default::default(),
+            sidecar: None,
+            placed: None,
+            promote: None,
+            dng_not_made: None,
+            companion: None,
+            companion_failed: None,
+            companion_from: None,
+        };
+        let batch = Prepared {
+            items: vec![
+                PreparedItem::Ready(Box::new(ready)),
+                PreparedItem::Copying("/w/copying.jpg".into()),
+                PreparedItem::Companion { path: "/w/ready-companion.jpg".into(), raw: CompanionOf::Batch("/w/ready.jpg".into()) },
+                interrupted("/w/drive.jpg", Interruption::VolumeNotResponding),
+                interrupted("/w/reader.jpg", Interruption::SchedulerStopped),
+                interrupted("/w/half-copied.jpg", Interruption::OutcomeUnknown),
+                PreparedItem::Failed("/w/broken.jpg".into(), "bad".into()),
+                PreparedItem::Duplicate { path: "/w/dup.jpg".into(), existing: None, reason: "content", hash: None },
+                PreparedItem::Kept(Kept { path: "/w/kept.jpg".into(), reason: "…".into() }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(batch.retry_if_not_added(), vec!["/w/ready.jpg", "/w/copying.jpg", "/w/ready-companion.jpg", "/w/drive.jpg", "/w/reader.jpg"]);
+    }
 
     /// The CLI's `calibrate` collects the extensions the profile fit reads
     /// ([`crate::camera_profiles::CALIBRATION_EXTENSIONS`]): each must be an import extension too, so
