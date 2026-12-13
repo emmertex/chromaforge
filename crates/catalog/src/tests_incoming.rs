@@ -125,3 +125,166 @@ fn an_open_writer_is_seen() {
     assert!(!writer_active(&f));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// --- boundaries (#199) and the SubIFD queue bound (#013) ---
+
+/// A little-endian classic TIFF: header, then the given IFDs (each a list of (tag, type, count,
+/// value-or-offset) entries) laid out back to back from byte 8, chained by their next pointers,
+/// then `tail` bytes of payload starting at the returned offset.
+fn chain(ifds: &[Vec<(u16, u16, u32, u32)>], tail: &[u8]) -> (Vec<u8>, usize) {
+    let mut b = vec![0u8; 8];
+    b[0..2].copy_from_slice(b"II");
+    b[2..4].copy_from_slice(&42u16.to_le_bytes());
+    b[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let sizes: Vec<usize> = ifds.iter().map(|e| 2 + 12 * e.len() + 4).collect();
+    let tail_at = 8 + sizes.iter().sum::<usize>();
+    let mut at = 8;
+    for (i, entries) in ifds.iter().enumerate() {
+        b.extend((entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, v) in entries {
+            b.extend(tag.to_le_bytes());
+            b.extend(ty.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        at += sizes[i];
+        b.extend((if i + 1 < ifds.len() { at as u32 } else { 0 }).to_le_bytes());
+    }
+    b.extend_from_slice(tail);
+    (b, tail_at)
+}
+
+fn strip(offset: u32, count: u32) -> Vec<(u16, u16, u32, u32)> {
+    vec![(0x0111, 4, 1, offset), (0x0117, 4, 1, count)]
+}
+
+fn filler() -> Vec<(u16, u16, u32, u32)> {
+    vec![(0x0100, 4, 1, 1), (0x0101, 4, 1, 1)]
+}
+
+#[test]
+fn a_file_one_byte_short_of_its_declared_end_is_incomplete() {
+    let b = tiff(1000);
+    let end = declared_end(&b).unwrap();
+    assert_eq!(end, b.len() as u64);
+    assert!(declared_end_past(&b, end - 1));
+    assert!(!declared_end_past(&b, end));
+    assert!(!declared_end_past(&b, end + 1));
+}
+
+#[test]
+fn the_four_gib_classic_limit_is_inclusive() {
+    // end == 2^32 is a real end; one more byte is an impossible one and never means "being copied"
+    let (b, _) = chain(&[strip(64, u32::MAX - 63)], &[]);
+    assert_eq!(declared_end(&b), Some(1 << 32));
+    let (b, _) = chain(&[strip(64, u32::MAX - 62)], &[]);
+    assert_eq!(declared_end(&b), None);
+}
+
+#[test]
+fn only_the_first_64_ifds_are_read() {
+    let ifds = |target: usize| -> Vec<Vec<(u16, u16, u32, u32)>> { (0..70).map(|i| if i == target { strip(0, 9999) } else { filler() }).collect() };
+    let (b, _) = chain(&ifds(63), &[]);
+    assert_eq!(declared_end(&b), Some(9999), "the 64th IFD is read");
+    let (b, _) = chain(&ifds(64), &[]);
+    assert_eq!(declared_end(&b), None, "the 65th is not");
+}
+
+#[test]
+fn only_the_first_512_entries_of_an_ifd_are_read() {
+    let ifd = |at: usize| -> Vec<(u16, u16, u32, u32)> {
+        let mut e: Vec<_> = (0..513).map(|_| (0x0100, 4, 1, 1)).collect();
+        e[at] = (0x0111, 4, 1, 0);
+        e[at + 1] = (0x0117, 4, 1, 77);
+        e
+    };
+    let (b, _) = chain(&[ifd(510)], &[]);
+    assert_eq!(declared_end(&b), Some(77), "entry 512 is read");
+    let (b, _) = chain(&[ifd(511)], &[]);
+    assert_eq!(declared_end(&b), None, "entry 513 is not");
+}
+
+#[test]
+fn only_the_first_65536_values_of_an_entry_are_read() {
+    let build = |k: usize| -> Vec<u8> {
+        let n = 65537usize;
+        let mut payload = vec![0u8; n * 4 * 2];
+        let (offs, counts) = payload.split_at_mut(n * 4);
+        offs[k * 4..k * 4 + 4].copy_from_slice(&100u32.to_le_bytes());
+        counts[k * 4..k * 4 + 4].copy_from_slice(&50u32.to_le_bytes());
+        // the entries need the payload's final position: one IFD of two entries, 8 + 2 + 24 + 4
+        let at = 8 + 2 + 24 + 4;
+        let (b, _) = chain(&[vec![(0x0111, 4, n as u32, at as u32), (0x0117, 4, n as u32, (at + n * 4) as u32)]], &payload);
+        b
+    };
+    assert_eq!(declared_end(&build(65535)), Some(150), "value 65536 is read");
+    assert_eq!(declared_end(&build(65536)), Some(0), "value 65537 is not");
+}
+
+#[test]
+fn a_subifd_list_cannot_grow_the_work_queue_past_the_ifd_limit() {
+    // 64 reachable IFDs, each listing 512 SubIFD entries that point at one 64Ki-value array
+    const N: u32 = 65536;
+    let ifd_len = 2 + 12 * 512 + 4;
+    let array_at = 8 + 64 * ifd_len;
+    let ifd = || -> Vec<(u16, u16, u32, u32)> { (0..512).map(|_| (0x014a, 4, N, array_at as u32)).collect() };
+    let ifds: Vec<_> = (0..64).map(|_| ifd()).collect();
+    let (b, at) = chain(&ifds, &vec![0u8; N as usize * 4]);
+    assert_eq!(at, array_at);
+    let started = std::time::Instant::now();
+    let (end, peak) = declared_end_walk(&b);
+    assert_eq!(end, None);
+    assert!(peak <= 2 * 64, "queue peaked at {peak}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the walk is bounded in time too");
+}
+
+#[test]
+fn the_declared_count_not_the_capped_one_decides_inline_or_offset() {
+    // three SHORT values do not fit in the 4 value bytes, so they live at the offset: the capped
+    // read of one value (the Panasonic data offset) must still come from there
+    let mut b = vec![0u8; 8];
+    b[0..2].copy_from_slice(b"II");
+    b[2..4].copy_from_slice(&0x55u16.to_le_bytes());
+    b[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let mut entries = vec![(0x0111u16, 4u16, 1u32, u32::MAX), (0x0117, 4, 1, 1000), (0x0118, 3, 3, 8 + 2 + 48 + 4)];
+    entries.push((0x0100, 4, 1, 1));
+    b.extend((entries.len() as u16).to_le_bytes());
+    for (t, ty, c, v) in &entries {
+        b.extend(t.to_le_bytes());
+        b.extend(ty.to_le_bytes());
+        b.extend(c.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(0u32.to_le_bytes());
+    assert_eq!(b.len(), 8 + 2 + 48 + 4);
+    // the 3 SHORTs, at the offset above: the first is the real data offset 64
+    b.extend([64, 0, 0, 0, 0, 0]);
+    assert_eq!(declared_end(&b), Some(1064));
+}
+
+#[test]
+fn a_modification_time_settles_after_exactly_ten_minutes() {
+    use std::time::{Duration, SystemTime};
+    let now = SystemTime::now();
+    assert_eq!(SETTLE, Duration::from_secs(600));
+    assert!(modified_recently(now, now));
+    assert!(modified_recently(now, now - (SETTLE - Duration::from_secs(1))), "just under");
+    assert!(!modified_recently(now, now - SETTLE), "exactly SETTLE old is settled");
+    assert!(!modified_recently(now, now - (SETTLE + Duration::from_secs(1))), "just over");
+    // a clock-skewed NAS stamps files in the future: not settled
+    assert!(modified_recently(now, now + Duration::from_secs(3600)));
+}
+
+#[test]
+fn an_unreadable_modification_time_is_not_recent() {
+    let dir = std::env::temp_dir().join(format!("incoming-mtime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.nef");
+    std::fs::write(&f, b"x").unwrap();
+    assert!(recently_modified(&f), "a file written just now");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&f).unwrap().set_modified(old).unwrap();
+    assert!(!recently_modified(&f), "an hour old");
+    assert!(!recently_modified(&dir.join("missing.nef")), "no metadata: not recent");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

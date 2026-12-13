@@ -49,8 +49,12 @@ pub struct ExportReport {
     pub albums: usize,
     pub stacks: usize,
     pub originals_copied: usize,
+    /// Companion JPEGs of raws ([`Photo::companion_jpeg`]) copied beside their raw's copy in `Originals/`.
+    pub companions_copied: usize,
     /// Originals that couldn't be copied (missing, unreadable): path and reason. Their photos are
-    /// exported pointing at the original location.
+    /// exported pointing at the original location. A raw's companion JPEG that couldn't be copied is listed here too:
+    /// its raw's copy is exported without the link (a link to the source library's JPEG would let a rename or move in
+    /// the new catalog act on that library's file).
     pub originals_failed: Vec<(String, String)>,
 }
 
@@ -160,6 +164,80 @@ fn unique_in_below(dir: &Path, name: &str, below: u32) -> Option<PathBuf> {
     crate::safe_file::first_free_numbered_below(stem, ext, 2, below, |n| !dir.join(n).exists()).map(|n| dir.join(n))
 }
 
+/// One file as it is in `dir` under a name no other file has: copied to a hidden temporary name, flushed, read back
+/// against the source, and only then given its name (never over a file that is there, never half-written under it).
+/// `name` is the wanted name (a taken one gets a number); `exact` takes that name or fails with `AlreadyExists`.
+fn copy_durable(src: &Path, dir: &Path, name: &str, exact: bool) -> std::io::Result<PathBuf> {
+    use std::io::{Read, Write};
+    let tmp = dir.join(format!(".{name}.{}.partial", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let copied = (|| {
+        let mut input = std::fs::File::open(src)?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(buf.get(..n).unwrap_or_default())?;
+        }
+        crate::safe_file::sync_file(&out, false)?;
+        drop(out);
+        if !same_bytes(src, &tmp)? {
+            return Err(std::io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));
+        }
+        // (a name another file took meanwhile is tried again: the next free one)
+        for _ in 0..16 {
+            let dest = if exact {
+                dir.join(name)
+            } else {
+                unique_in(dir, name).ok_or_else(|| std::io::Error::other("no free file name in the Originals folder"))?
+            };
+            match crate::safe_file::publish_new(&tmp, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !exact => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name in the Originals folder"))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    copied
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let (n, m) = (read_full(&mut fa, &mut ba)?, read_full(&mut fb, &mut bb)?);
+        if n != m || ba.get(..n) != bb.get(..m) {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut n = 0;
+    while n < buf.len() {
+        let Some(rest) = buf.get_mut(n..) else { break };
+        match f.read(rest) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
 /// Export `opts` of `cat` as a new catalog `parent/name`.
 pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: &str) -> Result<ExportReport> {
     let mut sub = subset(cat, opts);
@@ -171,6 +249,8 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
         std::fs::create_dir_all(&originals).map_err(ioe)?;
         // one copy per file (virtual copies share it)
         let mut copied: HashMap<String, String> = HashMap::new();
+        // a raw's companion JPEG goes beside the raw's copy: its old path -> its new one (`None`: it couldn't be copied)
+        let mut companions: HashMap<String, Option<String>> = HashMap::new();
         let ids: Vec<PhotoId> = sub.photos.keys().copied().collect();
         for id in ids {
             let Some(p) = sub.photos.get_mut(&id) else { continue };
@@ -180,12 +260,8 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
                 Some(n) => n.clone(),
                 None => {
                     let file = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "original".into());
-                    let Some(dest) = unique_in(&originals, &file) else {
-                        report.originals_failed.push((path.clone(), format!("{file}: no free file name in the Originals folder")));
-                        continue;
-                    };
-                    match std::fs::copy(&path, &dest) {
-                        Ok(_) => {
+                    match copy_durable(Path::new(&path), &originals, &file, false) {
+                        Ok(dest) => {
                             report.originals_copied += 1;
                             let n = dest.to_string_lossy().into_owned();
                             copied.insert(path.clone(), n.clone());
@@ -198,8 +274,34 @@ pub fn export_catalog(cat: &Catalog, opts: &ExportOptions, parent: &Path, name: 
                     }
                 }
             };
-            Arc::make_mut(p).source = Source::File { path: new };
+            let p = Arc::make_mut(p);
+            // the companion JPEG travels with the raw (it is renamed and moved with it): beside the copy, same name, or
+            // not linked at all; never left pointing at the source library's file
+            if let Some(old) = p.companion_jpeg.take() {
+                let linked = companions
+                    .entry(old.clone())
+                    .or_insert_with(|| {
+                        let ext = Path::new(&old).extension().map_or_else(|| "jpg".to_string(), |e| e.to_string_lossy().into_owned());
+                        let stem = Path::new(&new).file_stem().map_or_else(|| "original".to_string(), |s| s.to_string_lossy().into_owned());
+                        match copy_durable(Path::new(&old), &originals, &format!("{stem}.{ext}"), true) {
+                            Ok(dest) => {
+                                report.companions_copied += 1;
+                                Some(dest.to_string_lossy().into_owned())
+                            }
+                            Err(e) => {
+                                report.originals_failed.push((old.clone(), format!("companion JPEG, left unlinked: {e}")));
+                                None
+                            }
+                        }
+                    })
+                    .clone();
+                p.companion_jpeg = linked;
+            }
+            // the stamp describes the sidecar of the file that was copied; none was copied, so nothing is known of one
+            p.xmp = None;
+            p.source = Source::File { path: new };
         }
+        crate::safe_file::sync_dir(&originals);
     }
     report.photos = sub.photos.len();
     report.albums = sub.albums.values().filter(|a| !a.folder).count();
@@ -271,6 +373,20 @@ impl ReadReport {
     }
 }
 
+/// A file of the other catalog, read as the store reads one (never through a link, a FIFO or a device): `None` only when
+/// there is no such file; any other failure is an error, since a catalog read without it is not the catalog.
+fn read_other(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(mut file) = crate::safe_file::open_regular(path, std::fs::OpenOptions::new().read(true))
+        .map_err(|e| CatalogError::Io(format!("{}: {e}", path.display())))?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| CatalogError::Io(format!("{}: {e}", path.display())))?;
+    Ok(Some(bytes))
+}
+
 /// [`load_readonly`], and what reading it left out ([`ReadReport`]). Give the report to the plan
 /// ([`ImportPlan::with_read_report`]) so whoever shows the plan can say what did not come across.
 pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
@@ -286,7 +402,13 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         return Ok((cat, ReadReport { legacy: Some(report), ..Default::default() }));
     }
     let db_path = dir.join(DB_FILE);
-    if db_path.exists() {
+    // (a store that can't even be looked at is an error, not "no store": the files below would be read as a v3 library)
+    let has_store = match std::fs::metadata(&db_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(CatalogError::Io(format!("{}: {e}", db_path.display()))),
+    };
+    if has_store {
         let mut db = CatalogDb::open(&db_path)?;
         let (mut cat, seq, unreadable) = db.load()?;
         let damaged = db.damaged();
@@ -301,7 +423,8 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
         let mut report = ReadReport { unreadable_records: unreadable, damaged_records: damaged, ..Default::default() };
         // the log as `Journal::open` follows it: records after the store's, in order, up to the first that is damaged or
         // doesn't follow (what comes after it is left out, and counted; a torn end is not)
-        let log = std::fs::read(dir.join(LOG)).unwrap_or_default();
+        // (no log is an empty one; a log that can't be read is not: its records are edits the plan would silently lack)
+        let log = read_other(&dir.join(LOG))?.unwrap_or_default();
         let mut next = seq.saturating_add(1);
         let mut lines = log.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace));
         for line in lines.by_ref() {
@@ -336,7 +459,7 @@ pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     }
     let m = MemStore::new();
     for f in [SNAPSHOT, LOG] {
-        if let Ok(b) = std::fs::read(dir.join(f)) {
+        if let Some(b) = read_other(&dir.join(f))? {
             m.set(f, b);
         }
     }
@@ -415,6 +538,9 @@ pub struct ImportDropped {
     pub layouts: usize,
     /// Frames of a merged photo whose own photo is in no catalog.
     pub merge_frames: usize,
+    /// Stacks of the other catalog with a photo this library already has and one it doesn't: the new photos come in
+    /// ungrouped (a stack is only brought when every member is new). Counted in stacks.
+    pub stacks: usize,
 }
 
 impl ImportDropped {
@@ -434,6 +560,7 @@ impl ImportDropped {
             self.layout_photos,
             self.layouts,
             self.merge_frames,
+            self.stacks,
         ]
         .iter()
         .fold(0usize, |sum, n| sum.saturating_add(*n))
@@ -525,7 +652,16 @@ pub fn plan_import(cat: &Catalog, other: &Catalog) -> ImportPlan {
             plan.dropped.merge_frames += m.frames.iter().filter(|f| f.photo.is_some_and(|ph| photo_of(ph).is_none())).count();
         }
     }
+    let new_photos: HashSet<PhotoId> = plan.new_photos.iter().copied().collect();
+    plan.dropped.stacks += other.stacks().filter(|s| split_stack(&s.photos, &new_photos)).count();
     plan
+}
+
+/// Whether a stack of the other catalog is only partly new: some of its photos are new here and some are photos this
+/// library has already. Such a stack is not brought (its new photos arrive ungrouped), so the import counts it.
+fn split_stack(members: &[PhotoId], new_photos: &HashSet<PhotoId>) -> bool {
+    let new = members.iter().filter(|p| new_photos.contains(p)).count();
+    new > 0 && new < members.len()
 }
 
 /// Where an id of the other catalog goes in this library: `None` for one that names nothing there (nothing to carry over).
@@ -774,28 +910,35 @@ impl ImportPlan {
             None => other.album(a).is_some_and(Album::is_smart),
         };
         let lookup = Lookup { photo: &photo_of, album: &album_of, is_smart: &is_smart };
+        // what each collection both catalogs have holds once the sources before this one are in it: several collections of
+        // the other catalog can share one path (nothing makes names unique), and each adds to the same one here
+        let mut holds: HashMap<AlbumId, Vec<PhotoId>> = HashMap::new();
+        let mut ordered: HashSet<AlbumId> = HashSet::new();
         for (a, place) in placed {
             match place {
                 Place::Found(h) => {
                     let Some(h) = cat.album(h) else { continue };
                     if !h.folder && !h.is_smart() && !a.is_smart() {
-                        let have: HashSet<PhotoId> = h.photos.iter().copied().collect();
-                        let mut all = h.photos.clone();
+                        let so_far = holds.get(&h.id).unwrap_or(&h.photos);
+                        let have: HashSet<PhotoId> = so_far.iter().copied().collect();
+                        let mut all = so_far.clone();
                         all.extend(a.photos.iter().filter_map(|p| map.get(p).copied()).filter(|p| !have.contains(p)));
                         dropped.album_photos += a.photos.iter().filter(|p| !map.contains_key(p)).count();
                         // its Custom Order comes along when this one has none of its own (issue #2106): the
                         // other's order of the photos it now holds, the rest after them as they were added
-                        let order: Vec<PhotoId> = if h.photo_order.is_empty() {
+                        let order: Vec<PhotoId> = if h.photo_order.is_empty() && !ordered.contains(&h.id) {
                             let members: HashSet<PhotoId> = all.iter().copied().collect();
                             let mut seen = HashSet::with_capacity(a.photo_order.len());
                             a.photo_order.iter().filter_map(|p| map.get(p).copied()).filter(|p| members.contains(p) && seen.insert(*p)).collect()
                         } else {
                             Vec::new()
                         };
-                        if all.len() != h.photos.len() {
+                        if all.len() != so_far.len() {
+                            holds.insert(h.id, all.clone());
                             ops.push(Op::SetAlbumPhotos { id: h.id, photos: all });
                         }
                         if !order.is_empty() {
+                            ordered.insert(h.id);
                             ops.push(Op::SetAlbumPhotoOrder { id: h.id, order });
                         }
                     } else if !a.is_smart() {
@@ -832,6 +975,8 @@ impl ImportPlan {
             let all_new = s.photos.iter().all(|p| new_photos.contains(p));
             if all_new && ids.len() >= 2 {
                 ops.push(Op::AddStack { stack: Stack { id: cat.alloc_stack_id(), photos: ids, collapsed: s.collapsed } });
+            } else if split_stack(&s.photos, &new_photos) {
+                dropped.stacks += 1;
             }
         }
         for p in self.new_photos.iter().filter_map(|id| other.photo(*id)) {
@@ -876,5 +1021,253 @@ mod name_tests {
         assert_eq!(unique_in_below(&d, "a.jpg", 5), None, "at the bound: every number tried is taken");
         assert_eq!(unique_in_below(&d, "a.jpg", 2), None, "no number to try");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod k3_tests {
+    use super::*;
+    use crate::tests_v4::{Scratch, fill};
+
+    fn photo(c: &mut Catalog, path: &str) -> PhotoId {
+        let id = c.alloc_photo_id();
+        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+        c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-05-01T10:00:00")) })
+            .unwrap();
+        id
+    }
+
+    fn album(c: &mut Catalog, name: &str, photos: &[PhotoId]) -> AlbumId {
+        let id = c.alloc_album_id();
+        c.apply(Op::AddAlbum { album: Album::new(id, name) }).unwrap();
+        c.apply(Op::SetAlbumPhotos { id, photos: photos.to_vec() }).unwrap();
+        id
+    }
+
+    // ---- #150: collections of one path
+
+    #[test]
+    fn collections_of_the_other_catalog_with_one_path_all_add_to_the_one_here() {
+        let mut here = Catalog::new();
+        let x = photo(&mut here, "/here/x.jpg");
+        let trip = album(&mut here, "Trip", &[x]);
+        let mut other = Catalog::new();
+        let ids: Vec<PhotoId> = ["a", "b", "c", "d"].iter().map(|n| photo(&mut other, &format!("/other/{n}.jpg"))).collect();
+        album(&mut other, "Trip", &ids[..2]);
+        album(&mut other, "Trip", &ids[2..]);
+        let plan = plan_import(&here, &other);
+        let (op, dropped) = plan.ops_counted(&mut here, &other, ConflictRule::Keep);
+        assert!(!dropped.any(), "nothing is left out: {dropped:?}");
+        here.apply(op).unwrap();
+        let held: Vec<String> = here.album(trip).unwrap().photos.iter().map(|p| here.photo(*p).unwrap().file_name.clone()).collect();
+        assert_eq!(held, ["x.jpg", "a.jpg", "b.jpg", "c.jpg", "d.jpg"], "the second collection did not overwrite the first");
+    }
+
+    // ---- #152: a stack that is only partly new is counted
+
+    #[test]
+    fn a_stack_with_a_photo_this_library_has_and_a_new_one_is_counted_not_silently_dropped() {
+        let mut here = Catalog::new();
+        let shared = photo(&mut here, "/shoot/shared.jpg");
+        let _ = shared;
+        let mut other = Catalog::new();
+        let (s, n1, n2, n3) = (
+            photo(&mut other, "/shoot/shared.jpg"),
+            photo(&mut other, "/shoot/n1.jpg"),
+            photo(&mut other, "/shoot/n2.jpg"),
+            photo(&mut other, "/shoot/n3.jpg"),
+        );
+        for (members, id) in [(vec![s, n1], 1), (vec![n2, n3], 2)] {
+            other.apply(Op::AddStack { stack: Stack { id: crate::StackId(id), photos: members, collapsed: false } }).unwrap();
+        }
+        let plan = plan_import(&here, &other);
+        assert_eq!(plan.dropped.stacks, 1, "the mixed stack; the all-new one is brought");
+        let (op, counted) = plan.ops_counted(&mut here, &other, ConflictRule::Keep);
+        assert_eq!(counted, plan.dropped, "the plan says what the ops leave out");
+        assert!(plan.dropped.any() && plan.dropped.total() == 1);
+        here.apply(op).unwrap();
+        assert_eq!(here.stacks().count(), 1, "only the all-new stack came");
+    }
+
+    #[test]
+    fn a_stack_wholly_here_or_wholly_new_is_not_counted() {
+        let mut here = Catalog::new();
+        let (a, b) = (photo(&mut here, "/shoot/a.jpg"), photo(&mut here, "/shoot/b.jpg"));
+        let _ = (a, b);
+        let mut other = Catalog::new();
+        let (a, b) = (photo(&mut other, "/shoot/a.jpg"), photo(&mut other, "/shoot/b.jpg"));
+        other.apply(Op::AddStack { stack: Stack { id: crate::StackId(1), photos: vec![a, b], collapsed: false } }).unwrap();
+        assert_eq!(plan_import(&here, &other).dropped.stacks, 0, "both here already: nothing arrives ungrouped");
+    }
+
+    // ---- #010 / #106 / #149: an unreadable log is an error, not an empty one
+
+    fn v4_library(s: &Scratch) -> PathBuf {
+        let dir = s.path().join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut j, mut c, _) = Journal::open(Box::new(crate::FsStore::open(&dir).unwrap())).unwrap();
+        fill(&mut j, &mut c, 3);
+        drop(j);
+        dir
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_an_error_not_an_empty_log() {
+        let s = Scratch::new("k3-read-v4");
+        let dir = v4_library(&s);
+        let (cat, report) = load_readonly_with_report(&dir).unwrap();
+        assert_eq!(cat.len(), 3);
+        assert!(!report.any_loss());
+        // no log at all is an empty log
+        let log = dir.join(LOG);
+        let kept = std::fs::read(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert!(load_readonly_with_report(&dir).is_ok(), "a store without a log is read");
+        // a log that is there but can't be read: not "no log"
+        std::fs::create_dir(&log).unwrap();
+        let e = load_readonly_with_report(&dir).unwrap_err();
+        assert!(matches!(e, CatalogError::Io(_)), "{e:?}");
+        assert!(e.to_string().contains(LOG), "{e}");
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, kept).unwrap();
+        assert!(load_readonly_with_report(&dir).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_without_read_permission_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new("k3-read-perm");
+        let dir = v4_library(&s);
+        let log = dir.join(LOG);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::File::open(&log).is_ok(); // running as root
+        let r = load_readonly_with_report(&dir);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if !readable_anyway {
+            assert!(matches!(r, Err(CatalogError::Io(_))), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_v3_snapshot_that_cannot_be_read_is_an_error_not_an_empty_catalog() {
+        let s = Scratch::new("k3-read-v3");
+        let dir = s.path().join("v3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = format!(
+            "{{\"format\":\"lcc-catalog\",\"version\":{},\"seq\":0,\"catalog\":{}}}\n",
+            crate::journal::VERSION,
+            Catalog::new().to_snapshot()
+        );
+        std::fs::write(dir.join(SNAPSHOT), &snap).unwrap();
+        assert_eq!(load_readonly_with_report(&dir).unwrap().0.len(), 0, "a readable one is read");
+        std::fs::remove_file(dir.join(SNAPSHOT)).unwrap();
+        std::fs::create_dir(dir.join(SNAPSHOT)).unwrap();
+        assert!(load_readonly_with_report(&dir).is_err(), "an unreadable snapshot is never an empty catalog");
+    }
+
+    // ---- #151 / #107 / #021: export with originals
+
+    fn raw_with_companion(s: &Scratch, companion: bool) -> (Catalog, PhotoId, PathBuf, PathBuf) {
+        let files = s.path().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let (raw, jpg) = (files.join("a.nef"), files.join("a.jpg"));
+        std::fs::write(&raw, vec![7u8; 3 << 20]).unwrap();
+        if companion {
+            std::fs::write(&jpg, b"the companion").unwrap();
+        }
+        let mut c = Catalog::new();
+        let id = photo(&mut c, &raw.to_string_lossy());
+        let mut p = (**c.photo(id).unwrap()).clone();
+        p.companion_jpeg = Some(jpg.to_string_lossy().into_owned());
+        p.xmp = Some(p.xmp_stamp_now(Some(crate::xmp_state::SidecarStat { mtime: 5, size: 6 })));
+        c.photos.insert(id, Arc::new(p));
+        (c, id, raw, jpg)
+    }
+
+    #[test]
+    fn an_exported_raw_takes_its_companion_jpeg_along_and_links_the_copy() {
+        let s = Scratch::new("k3-export-companion");
+        let (c, id, raw, jpg) = raw_with_companion(&s, true);
+        let opts = ExportOptions { photos: vec![id], include_originals: true, include_previews: false };
+        let rep = export_catalog(&c, &opts, s.path(), "Out").unwrap();
+        assert_eq!((rep.originals_copied, rep.companions_copied), (1, 1));
+        assert!(rep.originals_failed.is_empty(), "{:?}", rep.originals_failed);
+        let out = load_readonly(&rep.entry).unwrap();
+        let p = out.photo(id).unwrap();
+        let originals = s.path().join("Out").join("Originals");
+        let Source::File { path } = &p.source else { panic!() };
+        assert_eq!(Path::new(path), originals.join("a.nef"));
+        assert_eq!(p.companion_jpeg.as_deref().map(Path::new), Some(originals.join("a.jpg").as_path()), "not the source library's file");
+        assert_eq!(std::fs::read(originals.join("a.jpg")).unwrap(), b"the companion");
+        assert_eq!(std::fs::read(originals.join("a.nef")).unwrap(), std::fs::read(&raw).unwrap());
+        assert!(p.xmp.is_none(), "the stamp described the source's sidecar, which was not copied");
+        assert!(raw.exists() && jpg.exists(), "the source is untouched");
+        let leftovers: Vec<_> = std::fs::read_dir(&originals).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers.len(), 2, "no temporary files are left: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_companion_that_cannot_be_copied_is_unlinked_and_reported_never_left_pointing_at_the_source() {
+        let s = Scratch::new("k3-export-nocompanion");
+        let (c, id, _, jpg) = raw_with_companion(&s, false);
+        let opts = ExportOptions { photos: vec![id], include_originals: true, include_previews: false };
+        let rep = export_catalog(&c, &opts, s.path(), "Out").unwrap();
+        assert_eq!((rep.originals_copied, rep.companions_copied), (1, 0));
+        assert_eq!(rep.originals_failed.len(), 1);
+        assert_eq!(rep.originals_failed[0].0, jpg.to_string_lossy());
+        let out = load_readonly(&rep.entry).unwrap();
+        assert_eq!(out.photo(id).unwrap().companion_jpeg, None);
+        let originals = s.path().join("Out").join("Originals");
+        assert!(originals.join("a.nef").exists());
+    }
+
+    #[test]
+    fn without_originals_the_photo_and_its_companion_still_name_the_source_files() {
+        let s = Scratch::new("k3-export-plain");
+        let (c, id, raw, jpg) = raw_with_companion(&s, true);
+        let opts = ExportOptions { photos: vec![id], include_originals: false, include_previews: false };
+        let rep = export_catalog(&c, &opts, s.path(), "Out").unwrap();
+        let p = load_readonly(&rep.entry).unwrap().photo(id).unwrap().clone();
+        assert_eq!(p.source, Source::File { path: raw.to_string_lossy().into_owned() });
+        assert_eq!(p.companion_jpeg.as_deref(), Some(&*jpg.to_string_lossy()));
+        assert!(p.xmp.is_some(), "the stamp still describes the sidecar next to the file it names");
+    }
+
+    #[test]
+    fn a_copy_never_replaces_a_file_that_is_there_and_leaves_no_partial() {
+        let s = Scratch::new("k3-copy-durable");
+        let dir = s.path().join("o");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = s.path().join("a.jpg");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(dir.join("a.jpg"), b"theirs").unwrap();
+        let made = copy_durable(&src, &dir, "a.jpg", false).unwrap();
+        assert_eq!(made, dir.join("a-2.jpg"));
+        assert_eq!(std::fs::read(dir.join("a.jpg")).unwrap(), b"theirs");
+        // a name that must be exact is refused, not numbered or replaced
+        let e = copy_durable(&src, &dir, "a.jpg", true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("a.jpg")).unwrap(), b"theirs");
+        // a source that can't be read leaves nothing behind
+        assert!(copy_durable(&s.path().join("missing.jpg"), &dir, "m.jpg", false).is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| !n.ends_with(".partial")), "{names:?}");
+    }
+
+    #[test]
+    fn a_copy_that_reads_back_different_is_refused() {
+        // two files of the same length with different bytes: what a read-back of a bad copy would see
+        let s = Scratch::new("k3-same-bytes");
+        let (a, b) = (s.path().join("a"), s.path().join("b"));
+        let mut big = vec![1u8; (1 << 20) + 5];
+        std::fs::write(&a, &big).unwrap();
+        std::fs::write(&b, &big).unwrap();
+        assert!(same_bytes(&a, &b).unwrap(), "the same bytes, across a chunk boundary");
+        *big.last_mut().unwrap() = 2;
+        std::fs::write(&b, &big).unwrap();
+        assert!(!same_bytes(&a, &b).unwrap(), "one byte past the first chunk differs");
+        std::fs::write(&b, &big[..big.len() - 1]).unwrap();
+        assert!(!same_bytes(&a, &b).unwrap(), "a short copy");
     }
 }
