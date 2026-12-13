@@ -118,7 +118,8 @@ pub fn to_pdf(
     let page = &doc.page;
     let bleed = f64::from(page.bleed.max(0.0));
     // marks start outside the bleed, so the page grows with it to keep them on the paper
-    let pad = if settings.options.crop_marks { MARK_OFFSET.max(bleed) + MARK_LENGTH + 4.0 } else { 0.0 };
+    let crop_marks = settings.page_crop_marks();
+    let pad = if crop_marks { MARK_OFFSET.max(bleed) + MARK_LENGTH + 4.0 } else { 0.0 };
     let margin = pad.max(bleed);
     let (pw, ph) = (f64::from(page.size.w) + 2.0 * margin, f64::from(page.size.h) + 2.0 * margin);
     let mut pdf = lcc_pdf::Document::new();
@@ -234,7 +235,7 @@ pub fn to_pdf(
                 }
             }
         }
-        if settings.options.crop_marks {
+        if crop_marks {
             out.crop_marks(trim, MARK_OFFSET.max(bleed), MARK_LENGTH, MARK_WIDTH);
         }
         pdf.push_page(out).map_err(|e| PrintError::Output(e.to_string()))?;
