@@ -11,7 +11,7 @@
 //!
 //! | table | key → value |
 //! |---|---|
-//! | `meta` | `format`, `version`, `seq`, `head` (ids counters, label names, browse times, the folders' records: colour labels and Custom Orders) |
+//! | `meta` | `format`, `version`, `seq`, `generation` (up by one with each write of the store: tells whether the file is still the one a session read), `head` (ids counters, label names, browse times, the folders' records: colour labels and Custom Orders) |
 //! | `photos` | photo id → photo JSON, develop settings as references ([`crate::settings_ref`]) |
 //! | `develop_settings` | settings hash → settings JSON (develop, History steps, Versions; shared) |
 //! | `collections` | album id → album JSON (albums, smart albums, folders of albums) |
@@ -399,7 +399,8 @@ fn open_database_chunked(path: &Path, budget: u64) -> Result<(Database, Arc<File
 }
 
 /// The store opened for reading with redb's full machinery (a store that wasn't closed cleanly is repaired in memory)
-/// without writing to the file: see [`Unwritten`].
+/// without writing to the file: see [`Unwritten`]. The repair is kept nowhere: until a checkpoint writes the store, every
+/// open of it makes the repair again (the trade for an open that writes nothing).
 fn open_database_unwritten(path: &Path) -> Result<Database> {
     let mut b = Database::builder();
     b.set_cache_size(64 << 20);
@@ -1062,9 +1063,11 @@ impl CatalogDb {
     /// (0 when the store has none).
     fn check_format(&self) -> Result<(u64, u64, u32)> {
         // Read without writing: a writable open makes redb flush (and so change the file's modification time, which the
-        // backup media copy again) even when nothing is written to it. The store is opened writable only when it can't be
-        // read as it is (it wasn't closed cleanly and needs redb's own repair, or it is damaged: what is wrong with it is
-        // then reported by that open). The second open repairs in memory ([`Unwritten`]): opening a library writes nothing.
+        // backup media copy again) even when nothing is written to it. A store redb won't read as it is (it wasn't closed
+        // cleanly and needs its repair, or it is damaged: what is wrong with a damaged one is then reported by that open)
+        // is opened under [`Unwritten`], which keeps the repair in memory: this read of the store file writes nothing.
+        // (Marking an older store's version, the log and the settings file are written, when they need it, by the opens of
+        // their own: see `Journal::open`.)
         let read = match redb::ReadOnlyDatabase::open(&self.path) {
             Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::format_of(&r)),
             Err(_) => open_database_unwritten(&self.path).and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
@@ -2533,17 +2536,74 @@ mod tests_store {
         assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()));
         drop(db);
         assert_eq!(state(s.path()), before, "the load changed the store");
-        // read-only media
+        // read-only media: loaded in pieces, and (the common case) whole
         let original = std::fs::metadata(&path).unwrap().permissions();
         let mut read_only = original.clone();
         read_only.set_readonly(true);
         std::fs::set_permissions(&path, read_only).unwrap();
-        let mut db = CatalogDb::open(&path).unwrap();
-        db.set_memory_max(0);
-        let loaded = db.load();
+        // (as root the permission bit doesn't bind, and the loads below would prove nothing)
+        let binds = std::fs::OpenOptions::new().write(true).open(&path).is_err();
+        let loaded = binds.then(|| {
+            let mut pieces = CatalogDb::open(&path).unwrap();
+            pieces.set_memory_max(0);
+            let in_pieces = pieces.load();
+            let whole = CatalogDb::open(&path).unwrap().load();
+            (in_pieces, whole)
+        });
         std::fs::set_permissions(&path, original).unwrap();
-        let (got, _, bad) = loaded.expect("a store that can't be written loads");
-        assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()));
+        let Some((in_pieces, whole)) = loaded else {
+            lcc_testkit::skip!(System, "the read-only permission doesn't bind here (running as root?)");
+            return;
+        };
+        for (what, loaded) in [("in pieces", in_pieces), ("whole", whole)] {
+            let (got, _, bad) = loaded.unwrap_or_else(|e| panic!("a store that can't be written loads {what}: {e}"));
+            assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()), "{what}");
+        }
+    }
+
+    /// A store that wasn't closed cleanly (redb's "recovery required" flag is set in its header, as a crash leaves it) is
+    /// repaired by redb, which writes to the file. Opening it, reading its format and loading it do that repair in memory
+    /// ([`Unwritten`]) and write nothing: the file's bytes and modification time are as they were (a backup copies a
+    /// changed file again), and what is read is the library.
+    #[test]
+    fn a_store_that_was_not_closed_cleanly_is_read_without_writing_to_it() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        // redb's header: its 9-byte magic number, then a byte of flags whose bit 1 is "recovery required"
+        const FLAGS_AT: u64 = 9;
+        const RECOVERY_REQUIRED: u8 = 2;
+        fn mark_unclean(path: &Path) {
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+            let mut flags = [0u8; 1];
+            f.seek(SeekFrom::Start(FLAGS_AT)).unwrap();
+            f.read_exact(&mut flags).unwrap();
+            flags[0] |= RECOVERY_REQUIRED;
+            f.seek(SeekFrom::Start(FLAGS_AT)).unwrap();
+            f.write_all(&flags).unwrap();
+        }
+        let (s, c) = library("unclean");
+        let path = s.path().join(DB_FILE);
+        mark_unclean(&path);
+        // the fixture is what it says: redb won't read this store as it is, and a writable open repairs it by writing
+        assert!(redb::ReadOnlyDatabase::open(&path).is_err(), "the store reads as it is: it isn't marked unclean");
+        let probe = Scratch::new("unclean-probe");
+        let copy = probe.path().join(DB_FILE);
+        std::fs::copy(&path, &copy).unwrap();
+        let unrepaired = std::fs::read(&copy).unwrap();
+        drop(redb::Database::open(&copy).unwrap());
+        assert_ne!(std::fs::read(&copy).unwrap(), unrepaired, "a writable open of the store doesn't write: nothing proves the open below doesn't");
+
+        let before = state(s.path());
+        let mut db = CatalogDb::open(&path).expect("an unclean store opens");
+        let want = CatalogDb::open(&path).unwrap().seq().unwrap();
+        assert_eq!(db.seq().unwrap(), want);
+        assert!(want > 0, "the repaired store is read: it holds the library's ops");
+        let (got, _, bad) = db.load().unwrap();
+        assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()), "the repaired store holds the library");
+        db.set_memory_max(0);
+        let (got, _, bad) = db.load().unwrap();
+        assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()), "and in pieces");
+        drop(db);
+        assert_eq!(state(s.path()), before, "reading an unclean store wrote to it");
     }
 
     /// What redb writes while it has a store open stays in memory: read back as written, over the file's own bytes, with the
@@ -2577,6 +2637,16 @@ mod tests_store {
         let mut kept = vec![0u8; 10];
         over.read(100, &mut kept).unwrap();
         assert_eq!(kept, base[100..110]);
+        // the block the cut falls in (kept: the write at 4090 made it) holds what was written before the cut, and zeros
+        // after it, not the file's bytes that were cut off
+        let mut before_cut = vec![0u8; 5000 - 4096];
+        over.read(4096, &mut before_cut).unwrap();
+        let mut want = base[4096..5000].to_vec();
+        want[..14].fill(7);
+        assert_eq!(before_cut, want, "what the cut left");
+        let mut after_cut = vec![1u8; 8192 - 5000];
+        over.read(5000, &mut after_cut).unwrap();
+        assert!(after_cut.iter().all(|b| *b == 0), "the rest of the block the cut fell in kept the bytes cut off");
         // past the end is an error, not a panic
         assert!(over.read(8995, &mut [0u8; 10]).is_err());
         assert!(over.read(u64::MAX - 2, &mut [0u8; 10]).is_err());
