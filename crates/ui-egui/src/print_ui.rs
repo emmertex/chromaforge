@@ -999,6 +999,18 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(state_json(app))
 }
 
+/// Writes `files` (path, bytes) with `write`, after every path is checked against the library's
+/// originals once more: the pages were rendered since the first check, and a name that was free
+/// then may be a link to an original now. Any path refused means nothing is written.
+fn write_checked(
+    guard: &lcc_engine::originals::OriginalGuard,
+    files: &[(&str, &[u8])],
+    write: &dyn Fn(&str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    files.iter().try_for_each(|(path, _)| guard.check(std::path::Path::new(path)))?;
+    files.iter().try_for_each(|(path, bytes)| write(path, bytes))
+}
+
 fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
@@ -1046,10 +1058,18 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    if !path.is_empty() {
-        app.session.check_write_target(&path)?;
-    }
     let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
+    // every file this print writes, not only the one the user named: a JPEG print of several
+    // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
+    let targets = match settings.destination {
+        Destination::Printer => Vec::new(),
+        Destination::Pdf => vec![path.clone()],
+        Destination::Jpeg => lcc_engine::creations::page_paths(&path, doc.pages.len(), 1, Some("jpg")),
+    };
+    for t in &targets {
+        app.session.check_write_target(t)?;
+    }
+    let guard = app.session.original_guard();
 
     let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
 
@@ -1127,27 +1147,17 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     }));
                 }
                 let out = lcc_print::output::to_pdf(&doc, &settings, &src, &text, &opt, progress).map_err(|e| e.to_string())?;
-                let bytes = out.files.into_iter().next().unwrap_or_default();
-                {
-                    write_file(&path, &bytes)?;
-                    Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
-                }
+                let bytes = out.files.into_iter().next().ok_or("the PDF was not written")?;
+                write_checked(&guard, &[(&path, &bytes)], &write_file)?;
+                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
             }
             Destination::Jpeg => {
                 let out = lcc_print::output::to_jpeg_icc(&doc, &settings, &src, &text, color.profile.as_deref().map(Vec::as_slice), progress)
                     .map_err(|e| e.to_string())?;
-                let n = out.files.len();
-                let mut paths = Vec::new();
-                for (i, bytes) in out.files.iter().enumerate() {
-                    let p = if n == 1 {
-                        path.clone()
-                    } else {
-                        let (stem, ext) = path.rsplit_once('.').unwrap_or((path.as_str(), "jpg"));
-                        format!("{stem}-{}.{ext}", i + 1)
-                    };
-                    write_file(&p, bytes)?;
-                    paths.push(p);
-                }
+                // all the names are checked again, now, before the first is written
+                let paths = lcc_engine::creations::page_paths(&path, out.files.len(), 1, Some("jpg"));
+                let files: Vec<(&str, &[u8])> = paths.iter().map(String::as_str).zip(out.files.iter().map(Vec::as_slice)).collect();
+                write_checked(&guard, &files, &write_file)?;
                 Ok(json!({"paths": paths, "pages": out.pages, "warnings": out.warnings}))
             }
         }
@@ -2535,6 +2545,152 @@ mod tests {
         assert!(app.print.save_failed.is_none());
         assert!(cfg.join("print.json").is_file());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The Print module's JPEG page files (`creations::page_paths`, the one numbering every
+    /// command shares): one page keeps the path; several number it before the extension, with a
+    /// dot in a folder name or a missing extension not confusing it; and `write_checked` refuses
+    /// the whole write when any of them is an original.
+    #[test]
+    fn jpeg_pages_are_numbered_before_the_extension_and_each_is_checked() {
+        let names = |p: &str, n: usize| lcc_engine::creations::page_paths(p, n, 1, Some("jpg"));
+        assert_eq!(names("out/Print.jpg", 1), ["out/Print.jpg"]);
+        assert_eq!(names("out/Print.jpg", 2), ["out/Print-1.jpg", "out/Print-2.jpg"]);
+        assert_eq!(names("Print.JPEG", 2), ["Print-1.JPEG", "Print-2.JPEG"]);
+        assert_eq!(names("Print", 2), ["Print-1.jpg", "Print-2.jpg"], "no extension");
+        assert_eq!(names("Print.", 2), ["Print-1.jpg", "Print-2.jpg"], "an empty extension");
+        assert_eq!(names("/a.b/Print", 2), ["/a.b/Print-1.jpg", "/a.b/Print-2.jpg"], "a dot in a folder is not an extension");
+        assert_eq!(names("C:\\a.b\\Print", 2), ["C:\\a.b\\Print-1.jpg", "C:\\a.b\\Print-2.jpg"]);
+        assert_eq!(names("/x/.jpg", 2), ["/x/.jpg-1.jpg", "/x/.jpg-2.jpg"], "a leading dot is part of the name");
+        assert!(names("Print.jpg", 0).is_empty());
+        assert_eq!(names("a.b.c.jpg", 3).len(), 3);
+
+        let dir = lcc_testkit::TempDir::new("lcc-print-jpeg-targets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("Proof-2.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let mut s = lcc_engine::Session::new();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(1),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "Proof-2.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let guard = s.original_guard();
+        let named = |n: usize| names(&dir.join("Proof.jpg").to_string_lossy(), n);
+        let written = std::sync::Mutex::new(Vec::<String>::new());
+        let write = |p: &str, _: &[u8]| {
+            written.lock().unwrap().push(p.to_string());
+            Ok(())
+        };
+        let put = |paths: &[String]| {
+            let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), b"page".as_slice())).collect();
+            write_checked(&guard, &files, &write)
+        };
+        assert!(put(&named(1)).is_ok(), "one page is Proof.jpg");
+        assert_eq!(written.lock().unwrap().len(), 1);
+        written.lock().unwrap().clear();
+        let e = put(&named(2)).unwrap_err();
+        assert!(e.contains("Proof-2.jpg") && e.contains("original"), "{e}");
+        assert!(written.lock().unwrap().is_empty(), "Proof-1.jpg is not written when Proof-2.jpg is refused");
+        assert!(put(&[dir.join("Proof.xmp").to_string_lossy().to_string()]).is_ok(), "a name no original has");
+        assert!(put(&[orig.to_string_lossy().to_string()]).is_err());
+        assert!(put(&[]).is_ok());
+        // a write that fails is the print's error
+        assert_eq!(write_checked(&guard, &[("free.jpg", b"x")], &|_, _| Err("disk full".into())), Err("disk full".to_string()));
+    }
+
+    /// The check right before the files are written is a second gate, not a copy of the first: a
+    /// name that was free when the print started (so `Session::check_write_target` let it through)
+    /// can be a link to an original by the time the pages are rendered, and then nothing is
+    /// written. Both outputs end in `write_checked`, which a PDF and a JPEG print share.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_becomes_a_link_to_an_original_during_the_print_is_refused_at_the_write() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-late-link");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("IMG_1.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let mut s = lcc_engine::Session::new();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(1),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "IMG_1.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let (pdf, page_1, page_2) = (dir.join("Late.pdf"), dir.join("Late-1.jpg"), dir.join("Late-2.jpg"));
+        let text = |p: &std::path::Path| p.to_string_lossy().to_string();
+        for p in [&pdf, &page_1, &page_2] {
+            assert!(s.check_write_target(&text(p)).is_ok(), "{p:?} is free when the print starts");
+        }
+        let guard = s.original_guard();
+        // ...the print runs...
+        std::os::unix::fs::symlink(&orig, &pdf).unwrap();
+        std::os::unix::fs::symlink(&orig, &page_2).unwrap();
+        let wrote = std::sync::Mutex::new(Vec::<String>::new());
+        let write = |p: &str, _: &[u8]| {
+            wrote.lock().unwrap().push(p.to_string());
+            Ok(())
+        };
+        let e = write_checked(&guard, &[(&text(&pdf), b"%PDF-")], &write).unwrap_err();
+        assert!(e.contains("original"), "{e}");
+        let pages = [(text(&page_1), b"1".as_slice()), (text(&page_2), b"2".as_slice())];
+        let files: Vec<(&str, &[u8])> = pages.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        assert!(write_checked(&guard, &files, &write).unwrap_err().contains("original"));
+        assert!(wrote.lock().unwrap().is_empty(), "no page is written when one is refused");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original");
+    }
+
+    /// A JPEG print whose page files include an original is refused before anything is rendered or
+    /// written, and the original is untouched.
+    #[test]
+    fn a_jpeg_print_never_numbers_a_page_onto_an_original() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-jpeg-original");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("Proof-2.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let wrote = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = wrote.clone();
+        let services = crate::Services {
+            write_shared: Some(std::sync::Arc::new(move |path: &str, _: &[u8]| {
+                log.lock().unwrap().push(path.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut session = lcc_engine::Session::with_demo();
+        let ids: Vec<u64> = session.catalog.photos().take(5).map(|p| p.id.0).collect();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(9_000_001),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "Proof-2.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+        let mut app = LccApp::new(session, services);
+        app.run("printui.template", json!({"name": "2×2 Cells"})).unwrap();
+        assert!(app.run("printui.state", json!({})).unwrap()["pages"].as_u64().unwrap() >= 2, "five photos on 2×2 pages");
+        let target = dir.join("Proof.jpg").to_string_lossy().to_string();
+        let e = app.run("printui.print", json!({"destination": "jpeg", "path": target})).unwrap_err();
+        assert!(e.contains("Proof-2.jpg") && e.contains("original"), "{e}");
+        assert!(!app.print.busy, "nothing started");
+        assert!(wrote.lock().unwrap().is_empty(), "nothing written");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original");
     }
 
     #[test]
