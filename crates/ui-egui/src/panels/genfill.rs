@@ -610,7 +610,7 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
         row(ui, "Best at:", crate::i18n::tr(good).to_string());
         row(ui, "Weak spots:", crate::i18n::tr(weak).to_string());
     }
-    if p["local"] == true {
+    if p.field("local") == true {
         return;
     }
     row(

@@ -212,6 +212,9 @@ impl Segmenter {
     /// Whether openly licensed model `key` is installed.
     pub fn open_model_installed(&self, key: &str) -> bool {
         match (reg::by_key(key), self.open_model_dir(key)) {
+            // The FLUX tokenizer comes from a different folder. A failed last file must leave Download available.
+            #[cfg(feature = "sam")]
+            (Some(m), Some(dir)) if key == "flux2-klein" => m.installed_in(&dir) && m.missing_companions(&dir).is_empty(),
             (Some(m), Some(dir)) => m.installed_in(&dir),
             _ => false,
         }

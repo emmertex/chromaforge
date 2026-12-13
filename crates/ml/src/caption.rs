@@ -263,7 +263,8 @@ fn last_logits(t: &Tensor) -> Result<Vec<f32>, JobError> {
     match t.shape.as_slice() {
         [1, len, vocab] if *len > 0 && *vocab > 0 => {
             let start = (len - 1).checked_mul(*vocab).ok_or_else(|| JobError::Failed("logits overflow".into()))?;
-            t.data.get(start..start + vocab).map(<[f32]>::to_vec).ok_or_else(|| JobError::Failed("short logits".into()))
+            let end = start.checked_add(*vocab).ok_or_else(|| JobError::Failed("logits overflow".into()))?;
+            t.data.get(start..end).map(<[f32]>::to_vec).ok_or_else(|| JobError::Failed("short logits".into()))
         }
         s => Err(JobError::Failed(format!("the decoder's logits have the shape {s:?}"))),
     }
@@ -397,6 +398,7 @@ mod tests {
 
     #[test]
     fn tensors_join_and_logits_are_read_safely() {
+        assert!(last_logits(&Tensor { shape: vec![1, 2, usize::MAX], data: vec![] }).is_err());
         let a = Tensor::new(vec![1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
         let b = Tensor::new(vec![1, 1, 2], vec![5.0, 6.0]).unwrap();
         let j = concat_seq(&a, &b).unwrap();

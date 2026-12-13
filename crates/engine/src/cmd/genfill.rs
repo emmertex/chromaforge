@@ -53,8 +53,8 @@ pub fn provider_json(s: &Session, pr: lcc_genfill::cloud::Provider) -> Value {
         "id": i.id,
         "name": i.name,
         "default": pr == lcc_genfill::cloud::DEFAULT,
-        // this computer: ready once its model is installed (Settings ▸ AI Models); needs no key or consent
-        "installed":pr.is_local() && lcc_genfill::local::model_dir().is_some_and(|dir|lcc_genfill::local::installed_in(&dir)),
+        // This computer needs a complete download and an explicit opt-in.
+        "installed":pr.is_local() && s.segmenter.open_model_installed("flux2-klein"),
         "supported":!pr.is_local() || lcc_onnxrt::compiled_in(),
         "local": pr.is_local(),
         "model": if pr.is_local() { json!("flux2-klein") } else { Value::Null },
@@ -126,7 +126,7 @@ pub fn plan_json(
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key, consent or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
+        cmd!(query "genfill.providers", "Generative Fill Providers", [], None, "{} → {providers: [{id, name, default, local (runs on this computer: no key or cost; configured once model flux2-klein is installed and enabled), model, configured, keySource: none|settings|env, keyHint (last 4 characters), keyEnv, keyUrl, consented, maxSide, usdPerImage, policy: {summary, url, trainsByDefault, checked, provenance}, caveat}], mock: bool, running}: never the keys", |_| Ok(()), |s, _| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let list: Vec<Value> = lcc_genfill::cloud::ALL.iter().map(|p| provider_json(s, *p)).collect();
@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             {
                 let pr = provider(p, c)?;
                 let accept = p.get("accept").and_then(Value::as_bool).ok_or_else(|| bad(c, "missing bool `accept`"))?;
-                if pr.is_local() && accept && !lcc_genfill::local::available(){return Err(bad(c,"Download FLUX.2 klein first in a build with ONNX Runtime"))}
+                if pr.is_local() && accept && (!s.segmenter.open_model_installed("flux2-klein") || !lcc_genfill::local::available()){return Err(bad(c,"Download FLUX.2 klein first in a build with ONNX Runtime"))}
                 s.genfill_consent(pr.info().id, accept).map_err(|e| bad(c, e))?;
                 Ok(json!({"provider": pr.info().id, "consented": s.genfill.consented(pr.info().id)}))
             }

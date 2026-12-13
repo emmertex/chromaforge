@@ -286,7 +286,11 @@ impl Model {
             Tensor::new(vec![1, TOKEN_CHANNELS, th, tw], lat)
         }
         .map_err(local)?;
-        to_rgb(&first(self.decoder.run_inputs(&by_name(&self.decoder, vec![(name.as_str(), Input::F32(input))])?).map_err(local)?)?)
+        let image = first(self.decoder.run_inputs(&by_name(&self.decoder, vec![(name.as_str(), Input::F32(input))])?).map_err(local)?)?;
+        if image.shape != [1, 3, th * TOKEN_PX, tw * TOKEN_PX] {
+            return Err(local(format!("unexpected decoder image shape {:?}", image.shape)));
+        }
+        to_rgb(&image)
     }
 
     /// The prompt's `[1, 512, d]` embedding.
@@ -398,6 +402,9 @@ pub fn generate(r: &Request, cancel: &AtomicBool, progress: &dyn Fn(u32, u32)) -
                 ],
             )?;
             let pred = first(m.transformer.run_inputs(&inputs).map_err(local)?)?;
+            if !matches!(pred.shape.as_slice(), [1,count,TOKEN_CHANNELS] if *count==n || *count==2*n) {
+                return Err(local(format!("unexpected transformer output shape {:?}", pred.shape)));
+            }
             let vel = pred.data.get(..n * TOKEN_CHANNELS).ok_or_else(|| local(format!("the transformer answered {:?}", pred.shape)))?;
             sampler::step(&mut x, vel, sigma, next, &keep, &x0, &eps, TOKEN_CHANNELS);
             progress((2 + v * STEPS + i + 1) as u32, total);
