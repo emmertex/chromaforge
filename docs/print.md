@@ -14,7 +14,9 @@ The Print module is the only print implementation; the File ▸ Print dialog tha
 | `export.contactSheet` (headless; File ▸ More Exports ▸ Contact Sheet PDF…) | `ContactSheetOptions` (`paper` = any `lcc_print::job::PAPERS` key or customary name, `landscape`, `columns` 1–8, `rows` 1–10, `captions`) → Single Image / Contact Sheet `PrintSettings` (9 pt gutters, `{Filename}` photo info, 150 ppi) → `lcc_print::output::to_pdf`. Any other parameter is refused with a pointer to the module. |
 | `print.template.import` | Always fails: `.lcprint` files (the old dialog's templates) are unsupported; dropping one on the window says the same and imports nothing. |
 
-Saved dialog templates in a library's `prefs.json` (`printTemplates`, `printTemplateFolders`) are no longer read and are dropped the next time the preferences are saved.
+Saved dialog templates in a library's `prefs.json` (`printTemplates`, `printTemplateFolders`) are not read by the Print module; they are kept, unchanged, whenever the preferences are saved, so an older version still finds them.
+
+Not carried over from the old dialog: Auto Layout (Picture Package packing covers part of it), New Page / editing the cells of a second Custom Package page (the Print module edits page 1; pages of an imported Lightroom Saved Print print but cannot be selected), Export Template to a file (templates live in `print.json`), the Page Grid overlay (Snap ▸ Grid draws its own grid on a Custom Package), *Managed by Printer (Adobe RGB)* (pick an ICC profile for a wide gamut), the 2×2, 3.5×5, 4×5 and 3×3 cell presets (cells can be sized by hand), and *pt* in the Units picker (`printui.guides {units: "pt"}` still takes it).
 
 ## Layout features
 
