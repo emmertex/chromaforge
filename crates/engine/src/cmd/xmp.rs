@@ -1,10 +1,11 @@
 //! XMP sidecar commands: save/read metadata to/from files, sidecar preferences.
 
-use lcc_catalog::Op;
+use lcc_catalog::{PhotoId, XmpStatus};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection, str_param};
-use crate::sidecar::SidecarNaming;
+use crate::sidecar::{ReadItem, SidecarNaming};
+use crate::sync::SyncSkipWhy;
 use crate::{Result, Session};
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -37,75 +38,103 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
 }
 
-fn read(s: &mut Session, p: &Value) -> Result<Value> {
-    // read what the automatic writes queued so far wrote
-    s.settle_sidecar_writes()?;
-    let mut ops = Vec::new();
-    let mut read = Vec::new();
-    let mut failed = Vec::new();
-    let mut stamped = Vec::new();
-    let mut warnings = Vec::new();
-    let mut fields = Vec::new();
-    let ids = s.targets(p)?;
+/// What reading sidecars onto photos did ([`read_files`]).
+pub(crate) struct ReadDone {
+    /// Each photo read, and the file its settings came from.
+    pub read: Vec<(PhotoId, std::path::PathBuf)>,
+    /// Each photo that could not be read, and why.
+    pub failed: Vec<(PhotoId, String)>,
+    /// What the sidecars say that could not be carried over whole, typed and naming the photo ([`crate::sidecar::SidecarData::read_warnings`]).
+    pub warnings: Vec<crate::import::ImportWarning>,
+    /// Plug-in field values that changed.
+    pub plugin_fields: usize,
+}
+
+/// Read each photo's sidecar (or embedded XMP) onto it as one undo step: what `photo.readMetadataFromFile` does, for the
+/// commands and for Synchronize's automatic read. The part every reader of sidecars shares, the stamps (taken from the
+/// file as it was read), the leaving out of the automatic write and the plug-in fields, is [`Session::commit_sidecar_reads`].
+pub(crate) fn read_files(s: &mut Session, ids: Vec<PhotoId>) -> Result<ReadDone> {
+    let mut items = Vec::new();
+    let mut done = ReadDone { read: Vec::new(), failed: Vec::new(), warnings: Vec::new(), plugin_fields: 0 };
     let namings = s.sidecar_namings(&ids);
     for (id, naming) in ids.into_iter().zip(namings) {
         match s.read_sidecar_op_named(id, naming) {
-            Ok(Some((op, from, mut photo_warnings, plugin_fields))) => {
-                ops.push(op);
-                fields.push((id, plugin_fields));
-                stamped.push(id);
-                read.push(json!({"id": id.0, "from": from.display().to_string()}));
-                warnings.append(&mut photo_warnings);
+            Ok(Some(r)) => {
+                items.push(ReadItem { id, op: r.op, fields: r.fields, stat: r.stat });
+                done.read.push((id, r.from));
+                done.warnings.extend(r.warnings);
             }
-            Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
-            Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
+            Ok(None) => done.failed.push((id, "no XMP sidecar or embedded XMP".to_string())),
+            Err(e) => done.failed.push((id, e.to_string())),
         }
     }
-    if !ops.is_empty() {
-        s.commit("Read Metadata from File", Op::Batch { ops })?;
-        // what was just read is what the catalog holds: in step with the file
-        s.record_xmp_stamps(&stamped, false);
-        // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
-        // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
-        // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.
-        s.skip_auto_write = true;
-    }
-    let restored = crate::cmd::plugins::restore_fields(s, &fields);
+    done.plugin_fields = s.commit_sidecar_reads("Read Metadata from File", items)?;
+    Ok(done)
+}
+
+/// A read's result as the commands reply with it.
+fn read_json(d: &ReadDone) -> Value {
+    let read: Vec<Value> = d.read.iter().map(|(id, from)| json!({"id": id.0, "from": from.display().to_string()})).collect();
+    let failed: Vec<Value> = d.failed.iter().map(|(id, e)| json!({"id": id.0, "error": e})).collect();
     let mut result = json!({"read": read, "failed": failed});
-    if restored > 0 {
-        result["pluginFields"] = json!(restored);
+    if d.plugin_fields > 0 {
+        result["pluginFields"] = json!(d.plugin_fields);
     }
-    if !warnings.is_empty() {
-        result["warnings"] = serde_json::to_value(warnings).unwrap_or_default();
+    if !d.warnings.is_empty() {
+        result["warnings"] = serde_json::to_value(&d.warnings).unwrap_or_default();
     }
-    Ok(result)
+    result
+}
+
+fn read(s: &mut Session, p: &Value) -> Result<Value> {
+    // read what the automatic writes queued so far wrote
+    s.settle_sidecar_writes()?;
+    let ids = s.targets(p)?;
+    Ok(read_json(&read_files(s, ids)?))
+}
+
+/// What the automatic read did ([`auto_read_sidecars`]).
+pub(crate) struct AutoRead {
+    pub done: ReadDone,
+    /// Photos changed here and in their sidecar: left as they are.
+    pub conflicts: Vec<PhotoId>,
+    /// Photos left alone, each with the reason ([`SyncSkipWhy`]).
+    pub skipped: Vec<(PhotoId, SyncSkipWhy)>,
+}
+
+/// The automatic read of `ids`' sidecars, typed: the one triage by the photo's metadata status
+/// ([`Session::xmp_status`]) that `photo.autoReadMetadata` and Synchronize both use. A sidecar changed on disk only (another
+/// app edited it while the photo stood still here) is read, through [`read_files`]; one changed on both sides is a conflict;
+/// every other status is named in `skipped`, with its reason.
+pub(crate) fn auto_read_sidecars(s: &mut Session, ids: Vec<PhotoId>) -> Result<AutoRead> {
+    // (what the automatic writes queued so far wrote)
+    s.settle_sidecar_writes()?;
+    let mut changed = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut skipped = Vec::new();
+    for id in ids {
+        match s.xmp_status(id) {
+            XmpStatus::ChangedOnDisk if !s.sidecar_complete(id) => skipped.push((id, SyncSkipWhy::Incomplete)),
+            XmpStatus::ChangedOnDisk => changed.push(id),
+            XmpStatus::Conflict => conflicts.push(id),
+            other => skipped.extend(SyncSkipWhy::of(other).map(|why| (id, why))),
+        }
+    }
+    let done = read_files(s, changed)?;
+    Ok(AutoRead { done, conflicts, skipped })
 }
 
 /// `photo.autoReadMetadata`: read the sidecars that changed on disk (another app edited them)
 /// while the photo is unchanged in the catalog since the last sync, through Read Metadata from
 /// File (one undo step, journaled). Photos changed on both sides keep their conflict.
 fn auto_read(s: &mut Session, p: &Value) -> Result<Value> {
-    use lcc_catalog::XmpStatus;
     let ids = s.targets(p)?;
-    let mut changed = Vec::new();
-    let mut conflicts = Vec::new();
-    let mut incomplete = Vec::new();
-    for id in ids {
-        match s.xmp_status(id) {
-            XmpStatus::ChangedOnDisk if !s.sidecar_complete(id) => {
-                incomplete.push(json!({"id": id.0, "error": "the sidecar is empty or incomplete (still being written?)"}))
-            }
-            XmpStatus::ChangedOnDisk => changed.push(id.0),
-            XmpStatus::Conflict => conflicts.push(id.0),
-            _ => {}
-        }
+    let a = auto_read_sidecars(s, ids)?;
+    let mut out = read_json(&a.done);
+    out["conflicts"] = json!(a.conflicts.iter().map(|id| id.0).collect::<Vec<u64>>());
+    if !a.skipped.is_empty() {
+        out["skipped"] = json!(a.skipped.iter().map(|(id, why)| json!({"id": id.0, "why": why})).collect::<Vec<Value>>());
     }
-    let mut out =
-        if changed.is_empty() { json!({"read": [], "failed": []}) } else { s.execute("photo.readMetadataFromFile", &json!({"ids": changed}))? };
-    if let Some(f) = out.get_mut("failed").and_then(Value::as_array_mut) {
-        f.extend(incomplete);
-    }
-    out["conflicts"] = json!(conflicts);
     Ok(out)
 }
 
@@ -178,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Read Changed Metadata Files",
             [],
             None,
-            "{ids?}: reads the XMP sidecars that changed on disk (another app edited them) of photos unchanged in the catalog since the last sync, through Read Metadata from File (one undo step); photos changed on both sides are left as conflicts. The app runs it when a sidecar check finds such a change and library.xmpPreferences autoRead is on → {read, failed, conflicts: [id], warnings?}",
+            "{ids?}: reads the XMP sidecars that changed on disk (another app edited them) of photos unchanged in the catalog since the last sync, through Read Metadata from File (one undo step); photos changed on both sides are left as conflicts, and every other photo is left alone, with the reason in `skipped`. The app runs it when a sidecar check finds such a change and library.xmpPreferences autoRead is on, and folder.synchronize runs it for the sidecars its scan found news in → {read, failed, conflicts: [id], skipped?: [{id, why: noRecord (the library never read or wrote this sidecar: it can't tell which side changed) | changedHere (the photo was changed here and the file is as the library last had it) | inSync | incomplete (empty or cut off: an app is still writing it)}], warnings?}",
             always,
             auto_read
         ),
