@@ -1,0 +1,415 @@
+//! The embedded-metadata sync baseline (issue #2258): the per-category state table, what a read records, the derived
+//! pending state, what the prints do and don't follow, hostile stamps, and the format-30 op and field.
+
+use std::sync::Arc;
+
+use crate::embedded_state::{
+    CAPTION, COPYRIGHT, EMBEDDED_ALL, EMBEDDED_CATEGORIES, GPS, KEYWORDS, LABEL, PEOPLE, PICK, RATING, TITLE, embedded_fold, people_of,
+};
+use crate::journal::{SNAPSHOT, decode_record, encode_record};
+use crate::{
+    Catalog, ColorLabel, EmbeddedCategoryState, EmbeddedPrints, EmbeddedProblem, EmbeddedSnapshot, EmbeddedStamp, EmbeddedState, Flag, Journal,
+    MemStore, Op, Photo, PhotoId, Source,
+};
+
+fn add_photo(cat: &mut Catalog, name: &str) -> PhotoId {
+    let id = cat.alloc_photo_id();
+    let p = Photo::new(id, Source::File { path: format!("/x/{name}") }, name, "JPEG", 100, 100, "2026-12-06T00:00:00Z");
+    cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+/// The catalog's side of photo `id`, and its prints.
+fn side(cat: &Catalog, id: PhotoId) -> (EmbeddedSnapshot, EmbeddedPrints) {
+    let snap = cat.embedded_snapshot(cat.photo(id).unwrap());
+    let prints = snap.prints();
+    (snap, prints)
+}
+
+fn region(kind: lcc_meta::RegionKind, name: Option<&str>) -> lcc_meta::Region {
+    lcc_meta::Region { rect: lcc_meta::Rect { x0: 0.1, y0: 0.1, x1: 0.4, y1: 0.5 }, kind, name: name.map(str::to_string), description: None }
+}
+
+/// A stamp whose baseline is `catalog` on the catalog's side and `file` on the file's, in every category.
+fn baseline(catalog: u64, file: u64) -> EmbeddedStamp {
+    EmbeddedStamp { catalog: vec![catalog; 10], file: vec![file; 10], ..Default::default() }
+}
+
+#[test]
+fn category_states_follow_each_sides_own_baseline() {
+    // the two sides' prints are never compared with each other: 5 and 7 are in sync
+    let s = baseline(5, 7);
+    assert_eq!(s.category(RATING, 5), EmbeddedCategoryState::Same);
+    assert_eq!(s.category(RATING, 6), EmbeddedCategoryState::CatalogNewer);
+    let read = EmbeddedStamp { seen: vec![8; 10], ..s.clone() };
+    assert_eq!(read.category(RATING, 5), EmbeddedCategoryState::FileNewer);
+    assert_eq!(read.category(RATING, 6), EmbeddedCategoryState::Conflict);
+    // a read that found the baseline again, and one recorded for some categories only
+    assert_eq!(EmbeddedStamp { seen: vec![7; 10], ..s.clone() }.category(GPS, 5), EmbeddedCategoryState::Same);
+    let partly = EmbeddedStamp { seen: vec![0, 8], ..s.clone() };
+    assert_eq!(partly.category(RATING, 5), EmbeddedCategoryState::Same);
+    assert_eq!(partly.category(LABEL, 5), EmbeddedCategoryState::FileNewer);
+    assert_eq!(partly.category(PICK, 5), EmbeddedCategoryState::Same);
+    // no baseline, and a provisional one (the file was never seen to agree), say nothing either way
+    assert_eq!(EmbeddedStamp::default().category(RATING, 5), EmbeddedCategoryState::Unknown);
+    let provisional = EmbeddedStamp::provisional(&[5; 10]);
+    assert_eq!(provisional.category(RATING, 5), EmbeddedCategoryState::Unknown);
+    assert_eq!(provisional.category(RATING, 6), EmbeddedCategoryState::Unknown);
+    assert_eq!(EmbeddedStamp { seen: vec![8; 10], ..provisional }.category(RATING, 6), EmbeddedCategoryState::Unknown);
+}
+
+#[test]
+fn photo_state_orders_conflict_unknown_and_direction() {
+    let now: EmbeddedPrints = [5; 10];
+    let mut edited = now;
+    edited[RATING] = 6;
+    let base = baseline(5, 7);
+    assert_eq!(base.state(&now, EMBEDDED_ALL), EmbeddedState::InSync);
+    assert_eq!(base.state(&edited, EMBEDDED_ALL), EmbeddedState::CatalogNewer);
+    let mut seen = vec![7u64; 10];
+    seen[TITLE] = 9;
+    let read = EmbeddedStamp { seen, ..base.clone() };
+    assert_eq!(read.state(&now, EMBEDDED_ALL), EmbeddedState::FileNewer);
+    // one side moved in one category and the other in another: neither may overwrite the other
+    assert_eq!(read.state(&edited, EMBEDDED_ALL), EmbeddedState::Conflict);
+    // a category that is not enabled takes no part
+    let (no_title, no_rating) = (EMBEDDED_ALL & !(1u16 << TITLE), EMBEDDED_ALL & !(1u16 << RATING));
+    assert_eq!(read.state(&edited, no_title), EmbeddedState::CatalogNewer);
+    assert_eq!(read.state(&edited, no_rating), EmbeddedState::FileNewer);
+    assert_eq!(read.state(&edited, 0), EmbeddedState::InSync);
+    // a category without a baseline outranks a direction, not a conflict
+    let mut catalog = vec![5u64; 10];
+    catalog[GPS] = 0;
+    let partial = EmbeddedStamp { catalog, ..read.clone() };
+    assert_eq!(partial.state(&now, EMBEDDED_ALL), EmbeddedState::Unknown);
+    assert_eq!(partial.state(&edited, EMBEDDED_ALL), EmbeddedState::Conflict);
+    assert_eq!(partial.state(&now, EMBEDDED_ALL & !(1u16 << GPS)), EmbeddedState::FileNewer);
+    // a file that can't be compared says so whatever the baseline; one that only can't be written still compares
+    for (problem, want) in [
+        (EmbeddedProblem::Missing, EmbeddedState::Missing),
+        (EmbeddedProblem::Unreadable, EmbeddedState::Unreadable),
+        (EmbeddedProblem::ExtendedXmp, EmbeddedState::Unsupported),
+        (EmbeddedProblem::MultiPicture, EmbeddedState::CatalogNewer),
+        (EmbeddedProblem::ReadOnly, EmbeddedState::CatalogNewer),
+    ] {
+        let failed = EmbeddedStamp::failed(Some(&base), problem);
+        assert_eq!(failed.state(&edited, EMBEDDED_ALL), want, "{problem:?}");
+        assert_eq!((&failed.catalog, &failed.file), (&base.catalog, &base.file), "the baseline is kept");
+    }
+    assert_eq!(EmbeddedStamp::failed(None, EmbeddedProblem::Missing).state(&now, EMBEDDED_ALL), EmbeddedState::Missing);
+    // the names the states and problems go by
+    let keys: Vec<&str> = [
+        EmbeddedState::InSync,
+        EmbeddedState::CatalogNewer,
+        EmbeddedState::FileNewer,
+        EmbeddedState::Conflict,
+        EmbeddedState::Unknown,
+        EmbeddedState::Unsupported,
+        EmbeddedState::Missing,
+        EmbeddedState::Unreadable,
+    ]
+    .into_iter()
+    .map(EmbeddedState::key)
+    .collect();
+    assert_eq!(keys, ["inSync", "catalogNewer", "fileNewer", "conflict", "unknown", "unsupported", "missing", "unreadable"]);
+    for problem in [
+        EmbeddedProblem::Missing,
+        EmbeddedProblem::Unreadable,
+        EmbeddedProblem::ExtendedXmp,
+        EmbeddedProblem::MultiPicture,
+        EmbeddedProblem::TrailingData,
+        EmbeddedProblem::SignedContent,
+        EmbeddedProblem::Linked,
+        EmbeddedProblem::ReadOnly,
+        EmbeddedProblem::TooLarge,
+        EmbeddedProblem::Held,
+    ] {
+        assert_eq!(serde_json::to_string(&problem).unwrap(), format!("\"{}\"", problem.key()), "stored under the name it reports");
+    }
+}
+
+#[test]
+fn observed_sets_a_baseline_only_on_equality_and_verifies_a_provisional_one() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let (catalog, prints) = side(&cat, id);
+    // both sides say the same: that is the baseline
+    let agreed = EmbeddedStamp::observed(None, &catalog, &catalog);
+    assert_eq!(agreed.state(&prints, EMBEDDED_ALL), EmbeddedState::InSync);
+    assert!(agreed.seen.is_empty(), "a read that found the baseline stores it once: {agreed:?}");
+    assert_eq!(EmbeddedStamp::observed(Some(&agreed), &catalog, &catalog), agreed);
+    // they differ and nothing says which one moved: no baseline for that category, the others agree
+    let file = EmbeddedSnapshot { rating: 4, ..catalog.clone() }.canonical();
+    let differing = EmbeddedStamp::observed(None, &catalog, &file);
+    assert_eq!(differing.category(RATING, prints[RATING]), EmbeddedCategoryState::Unknown);
+    assert_eq!(differing.category(TITLE, prints[TITLE]), EmbeddedCategoryState::Same);
+    assert_eq!(differing.state(&prints, EMBEDDED_ALL), EmbeddedState::Unknown);
+    assert_eq!(differing.state(&prints, EMBEDDED_ALL & !(1u16 << RATING)), EmbeddedState::InSync);
+    assert_eq!(EmbeddedStamp::observed(Some(&differing), &catalog, &file), differing);
+    // a provisional baseline, an edit in the catalog, then the file is seen to be as the catalog was: the catalog moved
+    let provisional = EmbeddedStamp::provisional(&prints);
+    let edited = EmbeddedSnapshot { rating: 3, ..catalog.clone() }.canonical();
+    let verified = EmbeddedStamp::observed(Some(&provisional), &edited, &catalog);
+    assert_eq!(verified.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::CatalogNewer);
+    assert_eq!(verified.state(&edited.prints(), EMBEDDED_ALL), EmbeddedState::CatalogNewer);
+    assert_eq!(EmbeddedStamp::observed(Some(&verified), &edited, &catalog), verified, "a second look changes nothing");
+    // the file is neither as the catalog is nor as it was: still nothing to go by
+    let unverified = EmbeddedStamp::observed(Some(&provisional), &edited, &file);
+    assert_eq!(unverified.category(RATING, edited.prints()[RATING]), EmbeddedCategoryState::Unknown);
+    assert_eq!(unverified.state(&edited.prints(), EMBEDDED_ALL), EmbeddedState::Unknown);
+    // with a baseline, a file that moved is recorded as seen and the baseline stays; moving back clears it
+    let moved = EmbeddedStamp::observed(Some(&agreed), &catalog, &file);
+    assert_eq!((&moved.catalog, &moved.file), (&agreed.catalog, &agreed.file));
+    assert!(!moved.seen.is_empty());
+    assert_eq!(moved.state(&prints, EMBEDDED_ALL), EmbeddedState::FileNewer);
+    assert_eq!(EmbeddedStamp::observed(Some(&moved), &catalog, &catalog), agreed);
+    // a read clears the problem of the one before and keeps a standing refusal
+    let failed = EmbeddedStamp { refused: 9, ..EmbeddedStamp::failed(Some(&agreed), EmbeddedProblem::Unreadable) };
+    let again = EmbeddedStamp::observed(Some(&failed), &catalog, &catalog);
+    assert_eq!((again.problem, again.refused), (None, 9));
+}
+
+#[test]
+fn pending_is_derived_and_leaves_when_undone_or_refused() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let pending = |cat: &Catalog, mask: u16| cat.embedded_pending(cat.photo(id).unwrap(), mask);
+    let state = |cat: &Catalog| cat.embedded_state(cat.photo(id).unwrap(), EMBEDDED_ALL);
+    // no stamp: nothing is known, nothing is pending
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::Unknown, false));
+    let (snap, _) = side(&cat, id);
+    let agreed = EmbeddedStamp::observed(None, &snap, &snap);
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(agreed.clone()) }).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::InSync, false));
+    // an edit makes it pending with no bookkeeping of its own, and undoing the edit takes it back out
+    let undo = cat.apply(Op::SetRating { id, rating: 4 }).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::CatalogNewer, true));
+    assert!(!pending(&cat, EMBEDDED_ALL & !(1u16 << RATING)), "the rating is not one of the enabled categories");
+    let redo = cat.apply(undo).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::InSync, false));
+    cat.apply(redo).unwrap();
+    assert!(pending(&cat, EMBEDDED_ALL));
+    // a write that was refused for a standing reason is not tried again for the same catalog state
+    let (_, now) = side(&cat, id);
+    let refused = EmbeddedStamp { refused: embedded_fold(&now, EMBEDDED_ALL), ..agreed.clone() };
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(refused) }).unwrap();
+    assert!(!pending(&cat, EMBEDDED_ALL));
+    assert_eq!(state(&cat), EmbeddedState::CatalogNewer, "it is still out of date");
+    // ... until the catalog changes again
+    cat.apply(Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    assert!(pending(&cat, EMBEDDED_ALL));
+    // a provisional baseline counts: the edit made since is pending though the file was never read
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(EmbeddedStamp::provisional(&snap.prints())) }).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::Unknown, true));
+    // the file moved as well: a conflict is never pending
+    let file = EmbeddedSnapshot { title: "from the file".into(), ..snap.clone() }.canonical();
+    let (catalog_now, _) = side(&cat, id);
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(EmbeddedStamp::observed(Some(&agreed), &catalog_now, &file)) }).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::Conflict, false));
+    // ... nor while its file can't be looked at: a drive going offline does not put the conflict in the queue
+    let conflicting = cat.photo(id).unwrap().embedded.clone().unwrap();
+    for (problem, shown) in [
+        (EmbeddedProblem::Missing, EmbeddedState::Missing),
+        (EmbeddedProblem::Unreadable, EmbeddedState::Unreadable),
+        (EmbeddedProblem::ExtendedXmp, EmbeddedState::Unsupported),
+        (EmbeddedProblem::ReadOnly, EmbeddedState::Conflict),
+    ] {
+        cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(EmbeddedStamp::failed(Some(&conflicting), problem)) }).unwrap();
+        assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (shown, false), "{problem:?}");
+    }
+    // a change that is not in conflict stays pending through the same problem: it is written when the file is back
+    cat.apply(Op::SetEmbeddedStamp { id, stamp: Some(EmbeddedStamp::failed(Some(&agreed), EmbeddedProblem::Missing)) }).unwrap();
+    assert_eq!((state(&cat), pending(&cat, EMBEDDED_ALL)), (EmbeddedState::Missing, true));
+    // the fold is one number per catalog state and set of categories, never the "none" value
+    assert_ne!(embedded_fold(&now, EMBEDDED_ALL), embedded_fold(&snap.prints(), EMBEDDED_ALL));
+    assert_ne!(embedded_fold(&now, EMBEDDED_ALL), embedded_fold(&now, 1));
+    assert!(embedded_fold(&now, 0) != 0 && embedded_fold(&[0; 10], u16::MAX) != 0);
+}
+
+#[test]
+fn prints_ignore_what_is_not_metadata() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let mut meta = cat.photo(id).unwrap().meta.clone();
+    meta.title = "Harbour".into();
+    meta.caption = "First line\r\nsecond line".into();
+    meta.creator = "A. Person".into();
+    meta.copyright = "© A. Person".into();
+    meta.keywords = vec!["Birds".into(), "travel|Asia".into()];
+    meta.regions = vec![region(lcc_meta::RegionKind::Face, Some("Anna")), region(lcc_meta::RegionKind::Pet, Some("Rex"))];
+    meta.gps = Some((48.85837, 2.294481));
+    cat.apply(Op::SetMeta { id, meta: Box::new(meta.clone()) }).unwrap();
+    cat.apply(Op::SetLabel { id, label: Some(ColorLabel::Red) }).unwrap();
+    cat.apply(Op::SetRating { id, rating: 3 }).unwrap();
+    let (snap, before) = side(&cat, id);
+    assert!((0..EMBEDDED_CATEGORIES.len()).all(|c| c == PICK || !snap.is_empty(c)), "every category but the flag is stated: {snap:?}");
+    assert!(before.iter().all(|p| *p != 0), "a print is never the \"none\" value: {before:?}");
+    assert!(EmbeddedSnapshot::default().prints().iter().all(|p| *p != 0));
+
+    // the same metadata said another way: keyword order and case, line ends, an unnamed detection, the order of regions
+    let mut respelled = meta.clone();
+    respelled.keywords = vec!["TRAVEL | asia".into(), "birds".into(), "Birds".into()];
+    respelled.caption = "  First line\nsecond line ".into();
+    respelled.regions.reverse();
+    respelled.regions.push(region(lcc_meta::RegionKind::Face, None));
+    respelled.regions.push(region(lcc_meta::RegionKind::Face, Some("   ")));
+    cat.apply(Op::SetMeta { id, meta: Box::new(respelled) }).unwrap();
+    assert_eq!(side(&cat, id).1, before);
+    assert_eq!(people_of(&cat.photo(id).unwrap().meta.regions), ["face\u{1f}Anna", "pet\u{1f}Rex"]);
+
+    // what is not one of the categories: develop settings, the remembered removed position, other fields of the photo
+    let mut p = (**cat.photo(id).unwrap()).clone();
+    let mut develop = lcc_develop::DevelopSettings::default();
+    develop.light.exposure = 1.5;
+    p.develop = Arc::new(develop);
+    p.meta.gps_removed = Some((1.0, 2.0));
+    p.meta.headline = "not synced".into();
+    p.file_size = 99;
+    assert_eq!(EmbeddedSnapshot::of(&p, Some("Red")).prints(), before);
+
+    // each category's value is its own print
+    let moved = |change: &dyn Fn(&mut Photo)| -> Vec<usize> {
+        let mut q = p.clone();
+        change(&mut q);
+        let now = EmbeddedSnapshot::of(&q, Some("Red")).prints();
+        (0..now.len()).filter(|c| now[*c] != before[*c]).collect()
+    };
+    assert_eq!(moved(&|q| q.rating = 4), [RATING]);
+    assert_eq!(moved(&|q| q.flag = Flag::Reject), [PICK]);
+    assert_eq!(moved(&|q| q.meta.caption.push('!')), [CAPTION]);
+    assert_eq!(moved(&|q| q.meta.keywords.push("new".into())), [KEYWORDS]);
+    assert_eq!(moved(&|q| q.meta.regions.push(region(lcc_meta::RegionKind::Face, Some("Ben")))), [PEOPLE]);
+    assert_eq!(moved(&|q| q.meta.regions.retain(|r| r.name.as_deref() != Some("Rex"))), [PEOPLE]);
+    assert_eq!(moved(&|q| q.meta.copyright_status = crate::CopyrightStatus::Copyrighted), [COPYRIGHT]);
+    assert_eq!(moved(&|q| q.meta.gps = None), [GPS]);
+
+    // the label is compared by the name the label set gives it, so renaming the set is a change of every photo with it
+    cat.apply(Op::SetLabelName { label: ColorLabel::Red, name: Some("Print".into()) }).unwrap();
+    let renamed = side(&cat, id).1;
+    assert_eq!((0..renamed.len()).filter(|c| renamed[*c] != before[*c]).collect::<Vec<_>>(), [LABEL]);
+
+    // hostile values: a position that is not a number is no position, a rating past five is five
+    let hostile = EmbeddedSnapshot { gps: Some((f64::NAN, f64::INFINITY)), rating: 200, ..Default::default() };
+    assert_eq!(hostile.prints()[GPS], EmbeddedSnapshot::default().prints()[GPS]);
+    assert!(hostile.is_empty(GPS) && hostile.same(&EmbeddedSnapshot::default(), GPS));
+    let canonical = hostile.canonical();
+    assert_eq!((canonical.gps, canonical.rating), (None, 5));
+    p.meta.gps = Some((f64::NEG_INFINITY, 1.0));
+    assert_eq!(EmbeddedSnapshot::of(&p, None).gps, None);
+}
+
+#[test]
+fn positions_within_rounding_are_the_same() {
+    let at = |lat: f64, lon: f64| EmbeddedSnapshot { gps: Some((lat, lon)), ..Default::default() };
+    let (catalog, file) = (at(48.8583704, 2.2944813), at(48.85837, 2.294481));
+    assert!(catalog.same(&file, GPS) && file.same(&catalog, GPS));
+    assert!(!catalog.same(&at(48.8584, 2.294481), GPS), "thirty millionths of a degree is another place");
+    assert!(!catalog.same(&at(48.8583704, 2.2945), GPS));
+    assert!(!catalog.same(&EmbeddedSnapshot::default(), GPS) && !EmbeddedSnapshot::default().same(&file, GPS));
+    assert!(EmbeddedSnapshot::default().same(&EmbeddedSnapshot::default(), GPS));
+    // a read of the two records them as agreeing, each under its own print
+    let stamp = EmbeddedStamp::observed(None, &catalog, &file);
+    assert_ne!(catalog.prints()[GPS], file.prints()[GPS]);
+    assert_eq!(stamp.category(GPS, catalog.prints()[GPS]), EmbeddedCategoryState::Same);
+    assert_eq!(stamp.state(&catalog.prints(), EMBEDDED_ALL), EmbeddedState::InSync);
+    // a category that does not exist is no difference, and states nothing
+    assert!(catalog.same(&file, 99) && catalog.is_empty(99));
+}
+
+#[test]
+fn hostile_stamps_do_not_panic() {
+    let now: EmbeddedPrints = [3; 10];
+    let (catalog, file) = (EmbeddedSnapshot::default(), EmbeddedSnapshot { rating: 2, ..Default::default() });
+    for n in [0usize, 3, 40] {
+        let stamp = EmbeddedStamp { catalog: vec![3; n], file: vec![u64::MAX; n], seen: vec![1; n], problem: None, refused: u64::MAX };
+        for c in [0, 2, 3, 9, 10, 39, 40, usize::MAX] {
+            let _ = stamp.category(c, 3);
+        }
+        for mask in [0, 1, EMBEDDED_ALL, u16::MAX] {
+            let _ = (stamp.state(&now, mask), stamp.dirty(&now, mask), stamp.pending(&now, mask), embedded_fold(&now, mask));
+        }
+        let read = EmbeddedStamp::observed(Some(&stamp), &catalog, &file);
+        assert_eq!((read.catalog.len(), read.file.len()), (10, 10), "a read leaves a stamp of the categories there are");
+        assert_eq!(EmbeddedStamp::observed(Some(&read), &catalog, &file), read);
+        assert_eq!(EmbeddedStamp::failed(Some(&stamp), EmbeddedProblem::Held).catalog.len(), n);
+    }
+    // a short stamp: the categories past its end have no baseline
+    let short = EmbeddedStamp { catalog: vec![3; 3], file: vec![3; 3], ..Default::default() };
+    assert_eq!(short.category(2, 3), EmbeddedCategoryState::Same);
+    assert_eq!(short.category(3, 3), EmbeddedCategoryState::Unknown);
+    assert_eq!(short.state(&now, 0b111), EmbeddedState::InSync);
+    assert_eq!(short.state(&now, EMBEDDED_ALL), EmbeddedState::Unknown);
+    assert!(!short.dirty(&now, EMBEDDED_ALL) && short.dirty(&[4; 10], EMBEDDED_ALL));
+    // a stored stamp with fields missing, lists of any length and a field this build does not know
+    let stored: EmbeddedStamp = serde_json::from_str(r#"{"catalog":[1],"seen":[18446744073709551615,0,0,0,0,0,0,0,0,0,0,7],"later":true}"#).unwrap();
+    assert_eq!((stored.catalog.len(), stored.file.len(), stored.seen.len(), stored.problem, stored.refused), (1, 0, 12, None, 0));
+    assert_eq!(stored.state(&now, u16::MAX), EmbeddedState::Unknown);
+    assert!(serde_json::from_str::<EmbeddedStamp>(r#"{"catalog":[-1]}"#).is_err());
+    assert!(serde_json::from_str::<EmbeddedStamp>(r#"{"catalog":"x"}"#).is_err());
+}
+
+#[test]
+fn stamp_op_round_trips_and_inverts() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    assert!(!cat.to_snapshot().contains("\"embedded\""), "unset, it is not written");
+    let stamp = EmbeddedStamp { catalog: vec![1, 2], file: vec![1, 3], seen: vec![0, 4], problem: Some(EmbeddedProblem::ReadOnly), refused: 7 };
+    assert_eq!(serde_json::to_string(&stamp).unwrap(), r#"{"catalog":[1,2],"file":[1,3],"seen":[0,4],"problem":"readOnly","refused":7}"#);
+    assert_eq!(serde_json::to_string(&EmbeddedStamp::default()).unwrap(), "{}");
+    // applying it hands back the stamp it replaced, as every op does
+    let op = Op::SetEmbeddedStamp { id, stamp: Some(stamp.clone()) };
+    let undo = cat.apply(op.clone()).unwrap();
+    assert_eq!(undo, Op::SetEmbeddedStamp { id, stamp: None });
+    assert_eq!(cat.photo(id).unwrap().embedded.as_ref(), Some(&stamp));
+    // the log record and the snapshot carry it
+    let line = encode_record(1, &op);
+    assert!(line.contains("\"op\":\"setEmbeddedStamp\""), "{line}");
+    assert_eq!(decode_record(&line), Some((1, op.clone())));
+    let snap = cat.to_snapshot();
+    assert_eq!(Catalog::from_snapshot(&snap).unwrap().photo(id).unwrap().embedded.as_ref(), Some(&stamp));
+    let redo = cat.apply(undo).unwrap();
+    assert_eq!(cat.photo(id).unwrap().embedded, None);
+    assert_eq!(redo, op);
+    // a photo that isn't there is an error and changes nothing
+    let before = cat.to_snapshot();
+    assert!(cat.apply(Op::SetEmbeddedStamp { id: PhotoId(9999), stamp: Some(stamp) }).is_err());
+    assert_eq!(cat.to_snapshot(), before);
+
+    // a library saved by the previous format has no such field: it opens with no baseline, and is upgraded
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lcc-catalog\",\"version\":29,\"seq\":2,\"catalog\":{before}}}\n").into_bytes());
+    let (_, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(loaded.photo(id).unwrap().embedded, None);
+    assert_eq!(r.upgraded_from, Some(29));
+}
+
+#[test]
+fn unsupported_reasons() {
+    let mut cat = Catalog::new();
+    let id = add_photo(&mut cat, "a.jpg");
+    let p = (**cat.photo(id).unwrap()).clone();
+    assert_eq!(p.embedded_unsupported(), None);
+    let cases = [
+        (Photo { copy_of: Some(PhotoId(1)), ..p.clone() }, "virtualCopy"),
+        (Photo { local: true, ..p.clone() }, "browsed"),
+        (Photo { format: "PNG".into(), ..p.clone() }, "format"),
+        (Photo { format: "jpeg".into(), ..p.clone() }, "format"),
+        (Photo { source: Source::Demo { scene: 0 }, ..p.clone() }, "notAFile"),
+        (Photo { deleted: true, ..p.clone() }, "deleted"),
+        // a JPEG that stands in for an original kept elsewhere (a linked photo's preview from its server)
+        (Photo { preview_only: Some("the original stays on the server".into()), ..p.clone() }, "previewOnly"),
+        // a raw shown from its embedded preview is its own original, and is refused as any raw is
+        (Photo { preview_only: Some("no decoder for this raw".into()), format: "NEF".into(), ..p.clone() }, "format"),
+    ];
+    for (mut q, why) in cases {
+        assert_eq!(q.embedded_unsupported(), Some(why));
+        // whatever its stamp says: a baseline the catalog has moved away from
+        q.embedded = Some(baseline(1, 1));
+        assert_eq!(cat.embedded_state(&q, EMBEDDED_ALL), EmbeddedState::Unsupported, "{why}");
+        assert!(!cat.embedded_pending(&q, EMBEDDED_ALL), "{why}");
+    }
+    // the same stamp on a JPEG original of the catalog is a pending change
+    let q = Photo { embedded: Some(baseline(1, 1)), ..p };
+    assert_eq!(cat.embedded_state(&q, EMBEDDED_ALL), EmbeddedState::CatalogNewer);
+    assert!(cat.embedded_pending(&q, EMBEDDED_ALL));
+}

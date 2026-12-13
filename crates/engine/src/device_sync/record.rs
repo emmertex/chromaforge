@@ -180,6 +180,8 @@ pub(super) fn info(p: &Photo) -> Value {
     q.exported = None;
     q.local = false;
     q.local_baseline = None;
+    // (the embedded-metadata baseline is about this device's file)
+    q.embedded = None;
     q.deleted = false;
     q.rating = 0;
     q.flag = lcc_catalog::Flag::None;
@@ -227,6 +229,7 @@ pub(super) fn photo_from(info: &Value, key: &str, id: PhotoId, path: &str, impor
     p.copy_name = None;
     p.local = false;
     p.local_baseline = None;
+    p.embedded = None;
     p.deleted = false;
     p.history.clear();
     p.history_cursor = None;

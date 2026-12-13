@@ -240,6 +240,7 @@ fn op_variants_are_versioned() {
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
             Op::SetCullReport { .. } => 26,
+            Op::SetEmbeddedStamp { .. } => 30,
         }
     }
     /// v20: `Analysis.quality` (the Image Quality Scanner's scores); v21: `QualityScan.rating_written`; v22:
@@ -248,7 +249,8 @@ fn op_variants_are_versioned() {
     /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996); v27:
     /// `Analysis.ai_aesthetic` (the AI aesthetic score, issue #488); v28: no new field, the v4 store's
     /// records carry checksums (`crate::sealed`, issue #1903); v29:
-    /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000).
+    /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000); v30: `Photo.embedded` /
+    /// `Op::SetEmbeddedStamp` (the embedded-metadata sync baseline, issue #2258).
     const NEWEST_FIELDS: u32 = 29;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
@@ -256,7 +258,7 @@ fn op_variants_are_versioned() {
         id,
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
-    let newest = since(&Op::SetCullReport { id: crate::PhotoId(1), report: None });
+    let newest = since(&Op::SetEmbeddedStamp { id: crate::PhotoId(1), stamp: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
