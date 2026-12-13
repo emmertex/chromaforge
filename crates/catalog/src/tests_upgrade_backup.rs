@@ -228,3 +228,56 @@ fn a_backup_never_overwrites_a_file_that_is_already_there() {
     assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
     assert_eq!(std::fs::read(to.join("a")).unwrap(), b"kept");
 }
+
+/// A live state file (presets, folder stamps) that the app rewrites by renaming a new file over it while it is being
+/// copied is no mismatch: the copy is checked against the file that was read, not against whatever is at its path later.
+#[test]
+fn a_file_rewritten_while_it_is_backed_up_is_checked_against_what_was_read() {
+    let s = Scratch::new("backup-rewritten");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("presets.json"), b"the presets as they were").unwrap();
+    with_fault(Fault::SourceRewritten, || crate::upgrade_backup::copy_synced(&from, &to, &["presets.json".to_string()])).unwrap();
+    assert_eq!(std::fs::read(to.join("presets.json")).unwrap(), b"the presets as they were");
+    assert_ne!(std::fs::read(from.join("presets.json")).unwrap(), b"the presets as they were", "the app's new file is at the path");
+}
+
+/// A copy that reads back different is refused by the shared copy whatever the file is: the file that was read still
+/// decides (the rewritten-source test above must not make every copy pass).
+#[test]
+fn a_backup_copy_that_reads_back_different_is_refused() {
+    let s = Scratch::new("backup-spoiled-file");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), b"bytes").unwrap();
+    let e = with_fault(Fault::Spoiled, || crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()])).unwrap_err();
+    assert!(e.to_string().contains("backup of a") && e.to_string().contains("doesn't match"), "{e}");
+}
+
+/// A signal that interrupts a read of a file being backed up is retried, not a failed backup.
+#[test]
+fn an_interrupted_read_does_not_fail_a_backup() {
+    let s = Scratch::new("backup-eintr");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), vec![9u8; (1 << 20) + 3]).unwrap();
+    with_fault(Fault::InterruptedReads, || crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()])).unwrap();
+    assert_eq!(std::fs::read(to.join("a")).unwrap(), vec![9u8; (1 << 20) + 3]);
+}
+
+/// The names a backup holds: the files given, then the library's entry file and its settings file.
+#[test]
+fn a_backup_holds_the_given_files_then_the_entry_file_and_the_settings_file() {
+    let s = older_store("backup-names", Some("11"));
+    let names = crate::upgrade_backup::with_entry_and_settings(s.path(), &["a", "b"]);
+    let entry = library::find_entry(s.path()).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).expect("an entry file");
+    assert_eq!(names, ["a".to_string(), "b".to_string(), entry, library::SETTINGS_FILE.to_string()]);
+    assert_eq!(
+        crate::upgrade_backup::with_entry_and_settings(&s.path().join("none"), &[]),
+        [library::SETTINGS_FILE.to_string()],
+        "no entry file: none named"
+    );
+}
