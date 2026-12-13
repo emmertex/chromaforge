@@ -379,7 +379,7 @@ pub fn auto_read(app: &mut LccApp) {
 }
 
 fn stat_of(path: &str, naming: lcc_engine::sidecar::SidecarNaming) -> Option<SidecarStat> {
-    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| std::fs::metadata(f).ok()).map(|m| SidecarStat { mtime: mtime(&m), size: m.len() })
+    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| SidecarStat::at(&f))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -448,13 +448,34 @@ mod stat_worker {
     }
 }
 
-fn mtime(m: &std::fs::Metadata) -> i64 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The badge compares the grid's look at a sidecar with the stamp the engine wrote (`SidecarStat::at`): they must be
+    /// the same value for the same file, including a modification time with a fraction of a second.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_grids_look_at_a_sidecar_is_the_one_the_engine_stamps() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let d = lcc_testkit::TempDir::new("cells-stat-parity");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("DSC_0002.NEF");
+        std::fs::write(&original, b"raw").unwrap();
+        let sidecar = d.join("DSC_0002.xmp");
+        std::fs::write(&sidecar, b"<x:xmpmeta/>").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&sidecar).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.75)).unwrap();
+        drop(file);
+        let engine = SidecarStat::at(&sidecar);
+        assert_eq!(engine, Some(SidecarStat { mtime: 1_700_000_000, size: 12 }));
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), engine);
+        // no sidecar: no look, on both sides
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

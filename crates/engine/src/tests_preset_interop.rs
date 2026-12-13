@@ -486,7 +486,7 @@ fn hostile_preset_files_do_not_panic() {
         ("a.zip", b"PK\x03\x04garbage".to_vec()),
     ];
     for (name, bytes) in &cases {
-        let _ = metadata_files::parse_bytes(name, bytes);
+        let _ = metadata_files::parse_bytes(name, bytes, 10_000);
         let _ = export_preset_files::parse_bytes(name, bytes);
     }
     // through the commands too, from disk
@@ -870,6 +870,277 @@ fn free_names_give_what_free_name_gives() {
         assert_eq!(names.claim(ask), want, "{ask:?}");
         taken.push(want);
     }
+}
+
+/// A crafted file of thousands of presets sharing a name and differing only in their fields used to take cubic time in
+/// the number of presets (a hang on the UI thread): each is named in turn from an index, the identical ones are skipped,
+/// and one import adds at most 10,000 in all, saying so.
+#[test]
+fn importing_many_presets_of_one_name_is_linear_unique_and_capped_with_a_note() {
+    let dir = temp_dir("meta-many");
+    let mut s = Session::new();
+    let n = 3000usize;
+    let list = |name: &str, count: usize| -> String {
+        let presets: Vec<Value> = (0..count).map(|i| json!({"name": name, "fields": {"title": format!("t{i}")}})).collect();
+        json!({"format": "photo.metadataPresets", "version": 1, "presets": presets}).to_string()
+    };
+    let f = write(&dir.join("same.lcmeta"), &list("Same", n));
+    let t = std::time::Instant::now();
+    let r = s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "took {:?}", t.elapsed());
+    assert_eq!(r["imported"].as_array().unwrap().len(), n, "{}", r["failed"]);
+    let mut names: Vec<String> = s.metadata_presets.iter().map(|m| m.name.to_ascii_lowercase()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), n, "every preset has a name of its own");
+    assert!(names.contains(&"same".to_string()) && names.contains(&format!("same ({n})").to_lowercase()));
+    // (identity is the file's name and fields: a preset that was renamed on import is not found again by its old name)
+    // an identical preset (name ignoring case, and fields) later in an import is skipped
+    let mut d = Session::new();
+    let twice = json!({"format": "photo.metadataPresets", "presets": [{"name": "D", "fields": {"title": "x"}}, {"name": "d", "fields": {"title": "x"}}, {"name": "D", "fields": {"title": "y"}}]});
+    let f = write(&dir.join("twice.lcmeta"), &twice.to_string());
+    let r = d.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    let skipped: Vec<bool> = r["imported"].as_array().unwrap().iter().map(|row| row["skipped"] == true).collect();
+    assert_eq!(skipped, [false, true, false], "{r}");
+    assert_eq!(d.metadata_presets.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["D", "D (2)"]);
+
+    // across files, one import adds at most 10,000 and says what it left out
+    let mut s = Session::new();
+    let a = write(&dir.join("a.lcmeta"), &list("A", 6000));
+    let b = write(&dir.join("b.lcmeta"), &list("B", 6000));
+    let r = s.execute("metadata.importPresets", &json!({"paths": [a, b]})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 10_000, "{}", r["failed"]);
+    assert_eq!(s.metadata_presets.len(), 10_000);
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0][1].as_str().unwrap().contains("at most 10000"), "{failed:?}");
+    assert_eq!(meta_import_summary(&r), (10_000, 2000, vec![CAP_CODE.to_string()], 1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The most metadata presets one import adds, and the `code` of the warning that says it left some out.
+const CAP: usize = 10_000;
+const CAP_CODE: &str = metadata_files::CAP_WARNING_CODE;
+
+/// An `.lcmeta` file of `count` presets named `{prefix}{i}`, each with fields of its own (none is a duplicate).
+fn meta_list(prefix: &str, count: usize) -> String {
+    let presets: Vec<Value> = (0..count).map(|i| json!({"name": format!("{prefix}{i}"), "fields": {"title": format!("t{i}")}})).collect();
+    json!({"format": "photo.metadataPresets", "version": 1, "presets": presets}).to_string()
+}
+
+/// What a metadata-preset import reports, from `metadata.importPresets` or `preset.import` alike: (rows of metadata
+/// presets, presets the cap left out, codes of the warnings, `failed` rows that name the cap). Each warning is checked
+/// to carry the cap and the count.
+fn meta_import_summary(r: &Value) -> (usize, u64, Vec<String>, usize) {
+    let (rows, left) = match r.get("metadataPresets") {
+        Some(rows) => (rows, &r["metadataPresetsLeftOut"]),
+        None => (&r["imported"], &r["leftOut"]),
+    };
+    let warnings = r["warnings"].as_array().unwrap();
+    for w in warnings {
+        assert_eq!((w["limit"].as_u64(), &w["leftOut"]), (Some(CAP as u64), left), "{w}");
+    }
+    let codes = warnings.iter().map(|w| w["code"].as_str().unwrap().to_string()).collect();
+    let cap_rows = r["failed"].as_array().unwrap().iter().filter(|f| f[1].as_str().is_some_and(|t| t.contains("at most 10000"))).count();
+    (rows.as_array().unwrap().len(), left.as_u64().unwrap(), codes, cap_rows)
+}
+
+/// The cap is one cap over the whole import, whichever command reads the files: a single `.lcmeta` list and a zip of
+/// several lists, at one below, at and one above [`CAP`], through `metadata.importPresets` and `preset.import`. Over it,
+/// the import adds exactly [`CAP`], counts the rest in `leftOut`, carries a typed warning and a `failed` row; at or
+/// below it says nothing of the kind. (A zip entry after the cap is reached is counted too, not read.)
+#[test]
+fn the_metadata_preset_cap_is_one_count_over_the_import_at_the_boundary() {
+    let dir = temp_dir("meta-cap");
+    let want = |n: usize| -> (usize, u64, Vec<String>, usize) {
+        let left = n.saturating_sub(CAP);
+        (n.min(CAP), left as u64, if left > 0 { vec![CAP_CODE.to_string()] } else { vec![] }, usize::from(left > 0))
+    };
+    for n in [CAP - 1, CAP, CAP + 1] {
+        let single = write(&dir.join(format!("single-{n}.lcmeta")), &meta_list("S", n));
+        // a zip of three lists, the sizes adding up to `n`
+        let (a, b) = (n / 3, n / 3);
+        let bundle = crate::preset_import::tests::zip(
+            &[
+                ("one.lcmeta", meta_list("A", a).as_bytes()),
+                ("two.lcmeta", meta_list("B", b).as_bytes()),
+                ("three.lcmeta", meta_list("C", n - a - b).as_bytes()),
+            ],
+            false,
+        );
+        let zip_path = dir.join(format!("bundle-{n}.zip"));
+        std::fs::write(&zip_path, bundle).unwrap();
+        let zip_path = zip_path.to_string_lossy().to_string();
+        for (what, path) in [("single", &single), ("zip", &zip_path)] {
+            for command in ["metadata.importPresets", "preset.import"] {
+                let mut s = Session::new();
+                let r = s.execute(command, &json!({"paths": [path], "dryRun": true})).unwrap();
+                assert_eq!(meta_import_summary(&r), want(n), "{what} of {n} through {command}: {}", r["failed"]);
+            }
+        }
+    }
+    // one real (not dry) import above the cap adds exactly the cap
+    let mut s = Session::new();
+    let big = write(&dir.join("big.lcmeta"), &meta_list("Big", CAP + 1));
+    let r = s.execute("metadata.importPresets", &json!({"paths": [big]})).unwrap();
+    assert_eq!((s.metadata_presets.len(), r["leftOut"].as_u64()), (CAP, Some(1)), "{}", r["failed"]);
+
+    // past the cap, a later entry of the bundle (a list, or a one-preset Lightroom template) is counted, not read
+    let tail = crate::preset_import::tests::zip(
+        &[("full.lcmeta", meta_list("F", CAP).as_bytes()), ("more.lcmeta", meta_list("M", 5).as_bytes()), ("t.lrtemplate", LR_METADATA.as_bytes())],
+        false,
+    );
+    let parsed = metadata_files::parse_bytes("tail.zip", &tail, CAP).unwrap().unwrap();
+    assert_eq!((parsed.found.len(), parsed.left_out), (CAP, 6));
+    // the room a read is given is never exceeded (nothing past it is built): 0, 1, and the whole file
+    for room in [0usize, 1, CAP] {
+        let parsed = metadata_files::parse_bytes("tail.zip", &tail, room).unwrap().unwrap();
+        assert_eq!((parsed.found.len(), parsed.left_out), (room, CAP + 6 - room), "room {room}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bundle's refused entries are reported by name with their reason, not dropped: an `.lcmeta` of a later format, one
+/// with no `presets` list, an empty list, a zip inside the zip. The good entries beside them import; a bundle of
+/// only refused entries says why instead of "not a metadata preset". Through both commands.
+#[test]
+fn a_bundles_refused_entries_are_reported_with_their_reason() {
+    let dir = temp_dir("meta-zip-refused");
+    let good = r#"{"format": "photo.metadataPresets", "version": 1, "presets": [{"name": "Good", "fields": {"title": "T"}}]}"#;
+    let newer = r#"{"format": "photo.metadataPresets", "version": 2, "presets": [{"name": "New", "fields": {}}]}"#;
+    let no_list = r#"{"format": "photo.metadataPresets", "version": 1}"#;
+    let empty = r#"{"format": "photo.metadataPresets", "version": 1, "presets": []}"#;
+    let inner_zip = crate::preset_import::tests::zip(&[("x.lcmeta", good.as_bytes())], false);
+    let reasons = |r: &Value| -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = r["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f[0].as_str().unwrap().rsplit('/').next().unwrap().to_string(), f[1].as_str().unwrap().to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let mixed = crate::preset_import::tests::zip(
+        &[
+            ("good.lcmeta", good.as_bytes()),
+            ("newer.lcmeta", newer.as_bytes()),
+            ("nolist.lcmeta", no_list.as_bytes()),
+            ("empty.lcmeta", empty.as_bytes()),
+            ("inner.zip", &inner_zip),
+        ],
+        false,
+    );
+    let only_newer = crate::preset_import::tests::zip(&[("newer.lcmeta", newer.as_bytes())], false);
+    for command in ["metadata.importPresets", "preset.import"] {
+        let mut s = Session::new();
+        let p = dir.join("mixed.zip");
+        std::fs::write(&p, &mixed).unwrap();
+        let r = s.execute(command, &json!({"paths": [p.to_string_lossy()]})).unwrap();
+        assert_eq!(s.metadata_presets.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Good"], "{command}: {r}");
+        let got = reasons(&r);
+        let find = |name: &str| got.iter().find(|(n, _)| n == name).map(|(_, why)| why.as_str()).unwrap_or("");
+        assert!(find("newer.lcmeta").contains("newer version"), "{command}: {got:?}");
+        assert!(find("nolist.lcmeta").contains("no `presets` list"), "{command}: {got:?}");
+        assert!(find("empty.lcmeta").contains("lists no metadata presets"), "{command}: {got:?}");
+        assert!(find("inner.zip").contains("zip inside a zip"), "{command}: {got:?}");
+        assert!(!got.iter().any(|(_, why)| why.contains("not a metadata preset")), "{command}: {got:?}");
+
+        let mut s = Session::new();
+        let p = dir.join("only-newer.zip");
+        std::fs::write(&p, &only_newer).unwrap();
+        let r = s.execute(command, &json!({"paths": [p.to_string_lossy()]})).unwrap();
+        assert!(s.metadata_presets.is_empty());
+        let got = reasons(&r);
+        assert!(got.iter().any(|(n, why)| n == "newer.lcmeta" && why.contains("newer version")), "{command}: {got:?}");
+        assert!(!got.iter().any(|(_, why)| why == "not a metadata preset"), "{command}: {got:?}");
+    }
+    // a refusal list is bounded: many refused entries give a bounded number of rows and one line that counts the rest
+    let many: Vec<(String, &[u8])> = (0..250).map(|i| (format!("n{i}.lcmeta"), newer.as_bytes())).collect();
+    let many_refs: Vec<(&str, &[u8])> = many.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    let big = crate::preset_import::tests::zip(&many_refs, false);
+    let parsed = metadata_files::parse_bytes("many.zip", &big, CAP).unwrap().unwrap();
+    assert_eq!((parsed.refused.len(), parsed.refused_more), (100, 150));
+    let mut failed = Vec::new();
+    let mut gathered = metadata_files::Gathered::default();
+    assert!(gathered.read("many.zip", &big, &mut failed));
+    assert_eq!(failed.len(), 101, "100 listed and one line for the rest");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A preset with no name in an `.lcmeta` file is not imported, and the import says how many (it used to skip them silently).
+#[test]
+fn nameless_presets_in_a_native_file_are_reported() {
+    let dir = temp_dir("meta-nameless");
+    let mut s = Session::new();
+    let body = r#"{"format": "photo.metadataPresets", "presets": [{"name": "Ok", "fields": {}}, {"fields": {}}, {"name": "  "}, 7]}"#;
+    let f = write(&dir.join("n.lcmeta"), body);
+    let r = s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    assert_eq!(s.metadata_presets.len(), 1, "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0][1].as_str().unwrap().starts_with("3 presets without a name"), "{failed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Lightroom `.lrtemplate`'s country code is carried (the XMP route has its own test above), not listed as unmapped.
+#[test]
+fn a_lightroom_templates_country_code_is_carried() {
+    let dir = temp_dir("meta-lr-cc");
+    let mut s = Session::new();
+    let body =
+        "s = { title = \"Where\", type = \"Metadata\", value = { [\"com.adobe.country\"] = \"Australia\", [\"com.adobe.countryCode\"] = \"AU\" } }";
+    let f = write(&dir.join("Where.lrtemplate"), body);
+    let r = s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    assert_eq!(r["imported"][0]["unmapped"], json!([]), "{r}");
+    assert_eq!(s.metadata_presets[0].fields["countryCode"], "AU");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `.lcmeta` file of a later format is refused (its fields may mean other things); the version this app writes, an
+/// older or missing one is read. The boundary is 1 (written and read), 2 refused.
+#[test]
+fn an_lcmeta_file_of_a_newer_version_is_refused() {
+    let dir = temp_dir("meta-version");
+    let body = |version: &str| format!(r#"{{"format": "photo.metadataPresets"{version}, "presets": [{{"name": "P", "fields": {{"title": "T"}}}}]}}"#);
+    for (version, ok) in [
+        ("", true),
+        (r#", "version": 0"#, true),
+        (r#", "version": 1"#, true),
+        (r#", "version": 2"#, false),
+        (r#", "version": 99999999999"#, false),
+        (r#", "version": "1""#, false),
+        (r#", "version": -1"#, false),
+        (r#", "version": null"#, true),
+    ] {
+        let mut s = Session::new();
+        let f = write(&dir.join("v.lcmeta"), &body(version));
+        let r = s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+        assert_eq!((s.metadata_presets.len(), r["failed"].as_array().unwrap().len()), if ok { (1, 0) } else { (0, 1) }, "{version}: {r}");
+    }
+    // what this app exports is read back
+    let mut s = Session::new();
+    let f = write(&dir.join("seed.lcmeta"), &body(""));
+    s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    let out = dir.join("out.lcmeta").to_string_lossy().into_owned();
+    s.execute("metadata.exportPresets", &json!({"path": out})).unwrap();
+    let mut t = Session::new();
+    let r = t.execute("metadata.importPresets", &json!({"paths": [out]})).unwrap();
+    assert_eq!((t.metadata_presets.len(), r["failed"].as_array().unwrap().len()), (1, 0), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A template's country code is carried over, so the import doesn't list it among the fields not carried over.
+#[test]
+fn a_templates_country_code_is_carried_not_reported_as_unmapped() {
+    let dir = temp_dir("meta-cc");
+    let mut s = Session::new();
+    let m = lcc_meta::Metadata { country: Some("Australia".into()), country_code: Some("AU".into()), ..Default::default() };
+    let f = write(&dir.join("Where.xmp"), &lcc_meta::write_xmp(&m, None));
+    let r = s.execute("metadata.importPresets", &json!({"paths": [f]})).unwrap();
+    assert_eq!(r["imported"][0]["unmapped"], json!([]), "{r}");
+    assert_eq!(s.metadata_presets[0].fields["countryCode"], "AU");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// FX-184: the privacy options fail closed. A Lightroom preset's metadata option this table doesn't know (or can't

@@ -934,6 +934,49 @@ fn ai_keywords_add_words_once_skip_tagged_photos_and_write_sidecars() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// AI keywords written to a sidecar are written as every automatic write is: a sidecar another app changed that the
+/// library hasn't read is left as it is (and reported), the tagging stays in the catalog, and a sidecar that is ours is
+/// written and recorded in step.
+#[test]
+fn ai_keywords_leave_a_sidecar_another_app_changed_and_record_the_ones_they_write() {
+    use lcc_catalog::XmpStatus;
+    let d = temp_dir("aikw-conflict");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let warm_path = d.join("photos").join("warm.png");
+    let cool_path = d.join("photos").join("cool.png");
+    write_solid_png(&warm_path, [240, 30, 20, 255]);
+    write_solid_png(&cool_path, [20, 50, 240, 255]);
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(d.join("ml-models"));
+    s.open_library(d.join("lib"), false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [warm_path.to_string_lossy(), cool_path.to_string_lossy()]})).unwrap();
+    let warm = s.catalog.photos().find(|p| p.file_name == "warm.png").unwrap().id;
+    let cool = s.catalog.photos().find(|p| p.file_name == "cool.png").unwrap().id;
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("ml.keywords.settings", &json!({"builtin": false, "extra": "golden sunset, deep blue ocean, green forest, purple flower", "minScore": -1, "minZ": 0, "maxKeywords": 1}))
+        .unwrap();
+    // both photos have a sidecar the library is in step with; another app then edits the warm photo's
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [warm.0, cool.0]})).unwrap();
+    let warm_xmp = d.join("photos").join("warm.xmp");
+    let mut theirs = std::fs::read_to_string(&warm_xmp).unwrap();
+    theirs.push_str("\n<!-- another app's edit -->\n");
+    std::fs::write(&warm_xmp, &theirs).unwrap();
+
+    let r = s.execute("photo.aiKeywords", &json!({"ids": [warm.0, cool.0], "wait": true, "writeFiles": true})).unwrap();
+    assert_eq!(r["taggedCount"], 2, "the keywords are in the catalog either way: {r}");
+    assert_eq!(std::fs::read_to_string(&warm_xmp).unwrap(), theirs, "the other app's sidecar is left as it is");
+    let errors = r["fileErrors"].as_array().unwrap();
+    assert_eq!((errors.len(), &errors[0]["id"]), (1, &json!(warm.0)), "{r}");
+    assert_eq!(s.xmp_status(warm), XmpStatus::Conflict);
+    // the cool photo's sidecar was ours: written, and in step with the catalog
+    assert_eq!(r["written"].as_array().unwrap().len(), 1, "{r}");
+    assert!(std::fs::read_to_string(d.join("photos").join("cool.xmp")).unwrap().contains("deep blue ocean"));
+    assert_eq!(s.xmp_status(cool), XmpStatus::InSync);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
     let d = temp_dir("aikw-bg");

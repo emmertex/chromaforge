@@ -12,7 +12,8 @@
 //! Then `lcc_ml::tags::pick` chooses each photo's words, and they are added to its keywords in one undoable "AI
 //! Keywords" step. Photos that already have keywords are skipped unless asked (`skipTagged: false`), so a second run
 //! over a folder only does the new photos. The keywords reach the files' XMP sidecars when `writeFiles` is set or
-//! XMP auto-write is on. The run has its own row in the activity stack ("Finding keywords · 3 of 20"); its ✕ stops it
+//! XMP auto-write is on (a sidecar another app changed that the library hasn't read is left as it is, reported in
+//! `fileErrors`, and its photo's id in `leftAsIs`, as every automatic write leaves it). The run has its own row in the activity stack ("Finding keywords · 3 of 20"); its ✕ stops it
 //! and nothing is written. See `docs/ml-backend.md`.
 
 use std::collections::HashSet;
@@ -30,6 +31,7 @@ use serde_json::{Value, json};
 use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::bad;
 use crate::ml::Output;
+use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarSaveOutcome};
 use crate::{AiModel, EngineError, Session};
 
 /// The activity row's kind and label.
@@ -479,14 +481,30 @@ impl Session {
         }
         let mut written = Vec::new();
         let mut file_errors = Vec::new();
+        // the photos whose sidecar another app changed that the library hasn't read, left as it is (also named in `fileErrors`)
+        let mut left_as_is = Vec::new();
         if !changed.is_empty() && (run.write_files || self.xmp.auto_write) {
             // written here, once, rather than again by auto-write after the command
             self.skip_auto_write = true;
-            for &id in &changed {
-                match self.save_sidecar(id) {
-                    Ok(saved) => written.push(saved.path.display().to_string()),
-                    Err(e) => file_errors.push(json!({"id": id.0, "error": e.to_string()})),
+            // As every automatic write: a sidecar another app changed that the library hasn't read is left as it is (merging
+            // over it would replace that app's rating, title, caption and keywords); the photo shows as a conflict for the
+            // person to settle with Read or Save Metadata. The tagging itself is in the catalog.
+            let owners = self.stem_owners();
+            match self.save_sidecars_settled(&changed, &owners, ForeignChange::Respect) {
+                Ok(results) => {
+                    for (id, result) in results {
+                        match result {
+                            Ok(SidecarSaveOutcome::Written(saved)) => written.push(saved.path.display().to_string()),
+                            Ok(SidecarSaveOutcome::LeftAsIs) => {
+                                left_as_is.push(id.0);
+                                file_errors.push(json!({"id": id.0, "error": LEFT_AS_IS_REASON}));
+                            }
+                            Err(e) => file_errors.push(json!({"id": id.0, "error": e.to_string()})),
+                        }
+                    }
                 }
+                // (an automatic write still queued would land after these, and one is stuck)
+                Err(e) => file_errors.extend(changed.iter().map(|id| json!({"id": id.0, "error": e.to_string()}))),
             }
         }
         let mut v = json!({
@@ -500,6 +518,7 @@ impl Session {
             "failed": failed,
             "written": written,
             "fileErrors": file_errors,
+            "leftAsIs": left_as_is,
         });
         if let (Some(e), Some(o)) = (error, v.as_object_mut()) {
             o.insert("ok".into(), json!(false));
@@ -564,6 +583,42 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(settings_path(&d), b"{not json").unwrap();
         assert_eq!(read_settings(&d), KeywordSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue #079: a run that writes sidecars says, in a typed list, which photos' sidecar it left as it was because another
+    /// app changed it and the library has not read it (`leftAsIs`, the photos' ids), beside the `fileErrors` text, and
+    /// writes the others.
+    #[test]
+    fn a_run_names_the_photos_whose_sidecar_it_left_as_another_app_saved_it() {
+        let d = std::env::temp_dir().join(format!("lc-aikw-leftasis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (src, photos) = (d.join("synthetic-src"), d.join("photos"));
+        std::fs::create_dir_all(&photos).unwrap();
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        crate::tests_xmp::write_png(&photos.join("a.png"), 3);
+        crate::tests_xmp::write_png(&photos.join("b.png"), 9);
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(d.join("ml-models"));
+        s.open_library(d.join("lib"), false).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+        s.execute("library.import", &json!({"paths": [photos.to_string_lossy()]})).unwrap();
+        let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+        let (a, b) = (id_of(&s, "a.png"), id_of(&s, "b.png"));
+        s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+        s.execute("ml.keywords.settings", &json!({"builtin": false, "extra": "golden sunset, deep blue ocean, green forest, purple flower", "minScore": -1, "minZ": 0, "maxKeywords": 1}))
+            .unwrap();
+        // both photos have a sidecar the library is in step with; another app then saves the first one's
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [a.0, b.0]})).unwrap();
+        let theirs_path = photos.join("a.xmp");
+        let theirs = std::fs::read_to_string(&theirs_path).unwrap() + "\n<!-- another app's edit -->\n";
+        std::fs::write(&theirs_path, &theirs).unwrap();
+
+        let r = s.execute("photo.aiKeywords", &json!({"ids": [a.0, b.0], "wait": true, "writeFiles": true})).unwrap();
+        assert_eq!(r["taggedCount"], 2, "{r}");
+        assert_eq!(r["leftAsIs"], json!([a.0]), "{r}");
+        assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_eq!(std::fs::read_to_string(&theirs_path).unwrap(), theirs, "left as the other app saved it");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

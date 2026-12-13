@@ -1783,3 +1783,27 @@ fn an_explicit_read_leaves_only_the_sidecars_it_read_out_of_the_auto_write() {
     assert!(std::fs::read(&side_a).unwrap() == before, "the sidecar it read is left as the other app saved it");
     assert!(side_b.exists(), "the edit made to another photo in the same command has its sidecar written");
 }
+
+/// A read committed outside any command (a host that drives the steps of a synchronize itself, as `sync_in_halves` does)
+/// leaves nothing waiting for the next command: with auto-write on, the next command's edit of a photo that read covered
+/// still has its sidecar written. (The read's own sidecars are left out of the automatic write that ends the command it
+/// ran in; committed between commands it has none to leave them out of.)
+#[test]
+fn a_read_committed_between_commands_does_not_swallow_the_next_commands_sidecar_write() {
+    let dir = Scratch::new("read-between-commands");
+    let mut s = library(&dir);
+    let id = id_of(&s, "a.png");
+    let sidecar = Path::new(&dir.path("trip/a.png")).with_extension("xmp");
+    write_crs_sidecar(&dir.path("trip/a.png"), "0.5", "");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let before = std::fs::read(&sidecar).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: false, read_metadata: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!(r.read, 1, "{r:?}");
+    assert_eq!(exposure_of(&s, "a.png"), 0.5, "the sidecar was read");
+    assert!(std::fs::read(&sidecar).unwrap() == before, "the read itself writes nothing");
+    // the next command edits the photo the read covered: its sidecar takes the edit
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    let after = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(after.contains("<xmp:Rating>4</xmp:Rating>"), "the edit made after the read is in the sidecar:\n{after}");
+}
