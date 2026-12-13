@@ -1360,8 +1360,8 @@ fn a_photos_destinations_name_the_published_file_and_the_immich_page() {
 
     let d = s.execute("publish.destinations", &json!({"id": ids[0]})).unwrap();
     let names: Vec<&str> = d.as_array().unwrap().iter().map(|x| x["collectionName"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["Web", "Best", "Album"], "{d}");
-    assert_eq!(d[0]["file"], json!(out.join("Web").join("p0.jpg").to_string_lossy()));
+    assert_eq!(names, vec!["Best", "Web", "Album"], "the panel's order: each service's collections by name: {d}");
+    assert_eq!(d[0]["file"], json!(out.join("Best").join("p0.jpg").to_string_lossy()));
     assert!(std::path::Path::new(d[1]["file"].as_str().unwrap()).is_file(), "{d}");
     assert_eq!(
         (d[2]["url"].clone(), d[2]["file"].clone()),
@@ -1370,4 +1370,47 @@ fn a_photos_destinations_name_the_published_file_and_the_immich_page() {
     );
     // a photo published nowhere
     assert_eq!(s.execute("publish.destinations", &json!({"id": ids[1]})).unwrap(), json!([]));
+}
+
+/// A service set to publish only the top photo of each stack sends the stack's top and leaves the photos under
+/// it (a merge's sources) off the service: one already sent is removed on the next run. The setting is kept in
+/// `publish.json`, and the counts follow it when it changes.
+#[test]
+fn a_service_can_publish_only_the_top_photo_of_each_stack() {
+    let (root, mut s) = library("stack-tops");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p1.jpg", "p2.jpg"]);
+
+    // p0 on top of p1: with the setting on, p1 is to remove and goes on the next run
+    s.execute("stack.group", &json!({"ids": [ids[0], ids[1]], "top": ids[0]})).unwrap();
+    let svc = s.execute("publish.updateService", &json!({"service": "Disk", "stackTopsOnly": true})).unwrap();
+    assert_eq!(svc["stackTopsOnly"], true);
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!((st["toRemove"].clone(), st["published"].as_array().unwrap().len()), (json!([ids[1]]), 2), "{st}");
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["removed"], json!([ids[1]]));
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p2.jpg"]);
+
+    // kept across a reopen
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.execute("publish.services", &json!({})).unwrap()["services"][0]["stackTopsOnly"], true);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+
+    // off again: the photo under the top is new
+    s.execute("publish.updateService", &json!({"service": "Disk", "stackTopsOnly": false})).unwrap();
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["new"], json!([ids[1]]));
 }

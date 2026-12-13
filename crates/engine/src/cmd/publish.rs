@@ -33,6 +33,7 @@ fn save(s: &mut Session, dir: &std::path::Path, cfg: &PublishConfig, c: &str) ->
     cfg.save(dir).map_err(|e| bad(c, e.to_string()))?;
     s.catalog.set_publish_services(service_names(cfg));
     s.publish_albums = published_albums(cfg);
+    s.publish_stack_tops = stack_tops_services(cfg);
     Ok(())
 }
 
@@ -57,7 +58,8 @@ pub struct Destination {
     pub file: Option<PathBuf>,
 }
 
-/// Where `photo` is published (`publish.destinations`): its publish links in service and collection order. Reads
+/// Where `photo` is published (`publish.destinations`): its publish links in the Publish Services panel's order
+/// (services as in `publish.json`, each one's collections by name). Reads
 /// `publish.json` and the Immich accounts, so it's for a click, not for every frame.
 pub fn destinations(s: &mut Session, photo: PhotoId) -> Vec<Destination> {
     let Some(dir) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else { return Vec::new() };
@@ -75,13 +77,18 @@ pub fn destinations(s: &mut Session, photo: PhotoId) -> Vec<Destination> {
     };
     let mut out = Vec::new();
     for svc in &cfg.services {
-        for coll in &svc.collections {
+        // collections by name, as the Publish Services panel lists them
+        let mut colls: Vec<(&lcc_publish::CollectionConfig, String)> =
+            svc.collections.iter().map(|c| (c, s.catalog.album(c.album).map(|a| a.name.clone()).unwrap_or_else(|| c.folder.clone()))).collect();
+        colls.sort_by(|a, b| lcc_catalog::names::name_order(&a.1, &b.1));
+        for (coll, collection_name) in colls {
             let acct = lcc_publish::account_id(&svc.id, coll.album);
             let Some(link) = links.iter().find(|l| l.account_id == acct) else { continue };
             let (mut url, mut file) = (None, None);
             match svc.kind.as_str() {
                 lcc_publish::KIND_IMMICH => {
-                    let render = link.remote_id.split('+').find_map(|x| x.strip_prefix("r:").or_else(|| x.strip_prefix("o:")));
+                    let (render, original) = lcc_immich::publish::parse_remote(&link.remote_id);
+                    let render = render.or(original);
                     if let (Some(asset), Some(base)) = (render, svc.settings.get("account").and_then(Value::as_str).and_then(|a| accounts.get(a))) {
                         url = Some(lcc_immich::client::asset_web_url(base, asset));
                     }
@@ -96,13 +103,18 @@ pub fn destinations(s: &mut Session, photo: PhotoId) -> Vec<Destination> {
                 service_name: svc.name.clone(),
                 kind: svc.kind.clone(),
                 collection: coll.album,
-                collection_name: s.catalog.album(coll.album).map(|a| a.name.clone()).unwrap_or_else(|| coll.folder.clone()),
+                collection_name,
                 url,
                 file,
             });
         }
     }
     out
+}
+
+/// The services that publish only the top photo of each stack.
+fn stack_tops_services(cfg: &PublishConfig) -> std::collections::HashSet<String> {
+    cfg.services.iter().filter(|x| x.stack_tops_only).map(|x| x.id.clone()).collect()
 }
 
 /// Whether `album` is a published collection: kept in memory from `publish.json` (read when the library opens,
@@ -142,6 +154,7 @@ pub(crate) fn refresh_service_names(s: &mut Session) {
     let cfg = s.library.as_ref().filter(|l| l.on_disk).and_then(|l| PublishConfig::load(&l.dir).ok());
     s.catalog.set_publish_services(cfg.as_ref().map(service_names).unwrap_or_default());
     s.publish_albums = cfg.as_ref().map(published_albums).unwrap_or_default();
+    s.publish_stack_tops = cfg.as_ref().map(stack_tops_services).unwrap_or_default();
 }
 
 /// `service`: a service id, or its name.
@@ -177,9 +190,10 @@ struct Counts {
     library: u64,
     revision: u64,
     fingerprints: std::collections::HashMap<PhotoId, String>,
-    /// Per service id and collection: the status, and the minute it holds for (`Some` for a smart collection
-    /// whose rules use today's date).
-    statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, std::sync::Arc<lcc_publish::Status>)>,
+    /// Per service id and collection: the status, the minute it holds for (`Some` for a smart collection whose
+    /// rules use today's date) and whether it left out the photos under each stack's top.
+    #[allow(clippy::type_complexity)]
+    statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, bool, std::sync::Arc<lcc_publish::Status>)>,
     /// Per service id and collection: the published photos as a set, for the status it was made from.
     published:
         std::collections::HashMap<(String, AlbumId), (std::sync::Arc<lcc_publish::Status>, std::sync::Arc<std::collections::HashSet<PhotoId>>)>,
@@ -228,14 +242,16 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
     }
     // the clock smart rules count back from (`rules::now`), to the minute, as the grid's relative-date views
     let minute = crate::albums_depend_on_clock(cat, vec![album]).then(|| crate::clock_minute(&lcc_catalog::rules::now()).to_owned());
+    let tops_only = s.publish_stack_tops.contains(service);
     let key = (service.to_owned(), album);
-    if let Some((m, st)) = c.statuses.get(&key)
+    if let Some((m, t, st)) = c.statuses.get(&key)
         && *m == minute
+        && *t == tops_only
     {
         return st.clone();
     }
     let (fingerprints, worked) = (&mut c.fingerprints, &mut c.fingerprints_worked);
-    let st = std::sync::Arc::new(lcc_publish::status_with(cat, service, album, &mut |p| {
+    let st = std::sync::Arc::new(lcc_publish::status_with(cat, service, album, tops_only, &mut |p| {
         fingerprints
             .entry(p.id)
             .or_insert_with(|| {
@@ -245,7 +261,7 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
             .clone()
     }));
     c.collections_counted += 1;
-    c.statuses.insert(key, (minute, st.clone()));
+    c.statuses.insert(key, (minute, tops_only, st.clone()));
     st
 }
 
@@ -297,7 +313,7 @@ fn service_json(s: &Session, svc: &ServiceConfig) -> Value {
     };
     json!({
         "id": svc.id, "kind": svc.kind, "name": svc.name, "settings": svc.settings, "export": svc.export,
-        "set": svc.set.map(|a| a.0), "collections": colls, "capabilities": caps,
+        "set": svc.set.map(|a| a.0), "collections": colls, "capabilities": caps, "stackTopsOnly": svc.stack_tops_only,
     })
 }
 
@@ -369,7 +385,8 @@ pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     album.folder = true;
     s.commit("New Publish Service", Op::AddAlbum { album })?;
     let id = cfg.alloc_id();
-    cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new() });
+    let stack_tops_only = super::bool_or(p, "stackTopsOnly", false);
+    cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new(), stack_tops_only });
     save(s, &dir, &cfg, C)?;
     Ok(cfg.service(&id).map(|x| service_json(s, x)).unwrap_or(Value::Null))
 }
@@ -391,6 +408,9 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(e) = p.get("export") {
         next.export = e.clone();
+    }
+    if let Some(b) = p.get("stackTopsOnly").and_then(Value::as_bool) {
+        next.stack_tops_only = b;
     }
     check(&next.kind, &next.settings, &next.export, C)?;
     if next.name != svc.name
@@ -1292,14 +1312,14 @@ fn review_comments(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "publish.services", "Publish Services", [], None,
-            "{} → {services: [{id, kind, name, settings, export, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
+            "{} → {services: [{id, kind, name, settings, export, stackTopsOnly, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
             always, |s, _| services(s)),
         cmd!(
             "publish.createService",
             "Set Up Publish Service…",
             [],
             None,
-            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px)}: also makes the service's collection set → the service",
+            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px), stackTopsOnly?: bool (publish only the top photo of each stack; default false)}: also makes the service's collection set → the service",
             always,
             create_service
         ),
@@ -1308,7 +1328,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Publish Service",
             [],
             None,
-            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
+            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, stackTopsOnly?: bool, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
             always,
             update_service
         ),

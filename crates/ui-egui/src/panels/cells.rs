@@ -179,18 +179,30 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
 }
 
 /// How many publish links `id` has (a grid cell asks every frame: a count of the catalog's links).
+#[cfg(not(target_arch = "wasm32"))]
 fn published_count(cat: &lcc_catalog::Catalog, id: PhotoId) -> usize {
     cat.remote_of(id).filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE).count()
 }
 
 /// The published badge's tooltip, "Published to Immich: Óscar, Australia", from the catalog alone (asked every
 /// frame): each link's account is `<service id>/<album id>`, named by the catalog's publish services and albums.
+/// Services in the order they were made (`svc-1`, `svc-2`, …: the catalog doesn't hold the panel's order), each
+/// one's collections by name, as the panel and the badge's menu list them.
 fn published_tip(cat: &lcc_catalog::Catalog, id: PhotoId) -> Option<String> {
+    let mut links: Vec<(u64, &str, String)> = cat
+        .remote_of(id)
+        .filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE)
+        .map(|l| {
+            let (svc, album) = l.account_id.split_once('/').unwrap_or((l.account_id.as_str(), ""));
+            let made = svc.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(u64::MAX);
+            let collection = album.parse().ok().and_then(|a| cat.album(lcc_catalog::AlbumId(a))).map(|a| a.name.clone()).unwrap_or_default();
+            (made, svc, collection)
+        })
+        .collect();
+    links.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| lcc_catalog::names::name_order(&a.2, &b.2)));
     let mut by_service: Vec<(String, Vec<String>)> = Vec::new();
-    for l in cat.remote_of(id).filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE) {
-        let (svc, album) = l.account_id.split_once('/').unwrap_or((l.account_id.as_str(), ""));
+    for (_, svc, collection) in links {
         let service = cat.publish_service_name(svc).unwrap_or(svc).to_string();
-        let collection = album.parse().ok().and_then(|a| cat.album(lcc_catalog::AlbumId(a))).map(|a| a.name.clone()).unwrap_or_default();
         match by_service.iter_mut().find(|(s, _)| *s == service) {
             Some((_, c)) => c.push(collection),
             None => by_service.push((service, vec![collection])),
@@ -514,7 +526,7 @@ mod tests {
         h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Best", "addSelected": true})).unwrap();
         h.app.run("publish.run", json!({"service": "Disk"})).unwrap();
 
-        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[0])).as_deref(), Some("Published to Disk: Web, Best"));
+        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[0])).as_deref(), Some("Published to Disk: Best, Web"));
         assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[1])).as_deref(), Some("Published to Disk: Web"));
 
         let t = std::time::Duration::from_secs(20);
@@ -539,6 +551,10 @@ mod tests {
         }
         h.request("ui.clickWidget", json!({"id": format!("published:{}:1", ids[0])}), t);
         h.step();
-        assert_eq!(revealed.lock().unwrap().last().cloned(), Some(out.join("Best").join("p0.jpg").to_string_lossy().to_string()));
+        assert_eq!(
+            revealed.lock().unwrap().last().cloned(),
+            Some(out.join("Web").join("p0.jpg").to_string_lossy().to_string()),
+            "Best, Web: the second is Web"
+        );
     }
 }

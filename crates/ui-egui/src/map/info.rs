@@ -20,18 +20,23 @@ pub fn place_text(names: &GeoNames, at: LatLon) -> Option<String> {
 }
 
 impl MapUi {
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The place names for the info box: the settings folder's, through the same loader and staleness rule the
+    /// engine's lookups use ([`GeoNamesCache`]), so a download made in this session shows at once and a folder that
+    /// can't be read is asked about again only when it changes. `None` while there are none (or none can be read:
+    /// the box then shows no place; the lookups say why).
     fn place_names(&mut self) -> Option<std::sync::Arc<GeoNames>> {
-        if self.names.is_none() {
-            let loaded = super::settings_dir().and_then(|d| GeoNames::load(&d.join("geonames")).ok()).filter(|g| !g.is_empty());
-            self.names = Some(loaded.map(std::sync::Arc::new));
+        match super::settings_dir() {
+            Some(dir) => self.names.load(&dir.join("geonames")).ok(),
+            // no settings folder (a test, the web app): only names put in the cache directly
+            None => self.names.pinned_names(),
         }
-        self.names.clone().flatten()
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn place_names(&mut self) -> Option<std::sync::Arc<GeoNames>> {
-        self.names.clone().flatten()
+    /// Forget the place name worked out for the centre, so the next frame reads the names again. The name is cached
+    /// until the centre moves, and a lookup that found none is cached too: after a place-names download that would
+    /// keep the box empty until the user panned.
+    pub(crate) fn forget_centre_name(&mut self) {
+        self.centre_name = None;
     }
 
     fn centre_place(&mut self) -> Option<String> {
