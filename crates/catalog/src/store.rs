@@ -206,10 +206,13 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
 }
 
 /// Stage what `fill` writes at `tmp` (a fresh file, never through a link at that name), flush it to disk, then rename it
-/// over `dest`; returns the length written. The one copy of that sequence for the catalog's own files: the store's
+/// over `dest`; returns the length written. The copy of that sequence the catalog's own files share: the store's
 /// two writers and the log thread's rewrite ([`crate::log_writer`]) all come here, so what happens, and in which order
 /// (temp file synced BEFORE the rename: a rename that landed before its data would leave a zero-length or partial
-/// file after a power cut), is decided once. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename
+/// file after a power cut), is decided once for them. Not the only one: `safe_file::write_atomic` (settings, the
+/// library's state files, XMP) stages and renames with its own temp name, mode keeping and fault injection, and the
+/// optimise rewrite, the v3 migration and the backup folder's publish call `std::fs::rename` themselves, outside the
+/// order trace the durability tests read; folding those in changes their on-disk effects and is not done. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename
 /// included). The caller syncs the folder, and says whether a failure of that is reported ([`not_durable`]) or not.
 pub(crate) fn stage_and_publish(tmp: &Path, dest: &Path, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
     use std::io::Write;

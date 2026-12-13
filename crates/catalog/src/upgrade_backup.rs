@@ -153,14 +153,26 @@ pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Re
     Ok(())
 }
 
-/// Each of `names` that is a file in `dir`, copied into `to_dir` ([`copy_verified`]); the progress counts every byte of
-/// all of them once. A failure names the file.
+/// Each of `names` that is a file in `dir`, copied into `to_dir` ([`copy_verified`]); one that is a folder is made in
+/// `to_dir` and the regular files directly inside it are copied into it (nothing deeper: a library's own folders of
+/// state, `Profiles/`, are flat). A name that is neither is skipped. The progress counts every byte of all of them once.
+/// A failure names the file.
 fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    let sources: Vec<(&String, PathBuf)> = names.iter().map(|n| (n, dir.join(n))).filter(|(_, p)| p.is_file()).collect();
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    for name in names {
+        let src = dir.join(name);
+        if src.is_file() {
+            sources.push((name.clone(), src));
+        } else if src.is_dir() {
+            std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            let inside = files_in(&src, MAX_SCAN).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path)));
+        }
+    }
     let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let mut written = 0u64;
     for (name, src) in sources {
-        copy_verified(&src, &to_dir.join(name), Some((total, &mut written)))
+        copy_verified(&src, &to_dir.join(&name), Some((total, &mut written)))
             .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
         #[cfg(test)]
         // (the first file is the only one that was copied when it ends the backup)
@@ -169,6 +181,22 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The regular files directly in `folder` as `(name, path)`; a folder with more than `cap` entries is an error (a copy
+/// that left some out would be no copy of it).
+fn files_in(folder: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for (n, entry) in std::fs::read_dir(folder)?.enumerate() {
+        if n >= cap {
+            return Err(io::Error::other(format!("{} holds more than {cap} entries", folder.display())));
+        }
+        let entry = entry?;
+        if entry.path().is_file() {
+            found.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        }
+    }
+    Ok(found)
 }
 
 /// What a copy reads its source through: [`read_retrying`] reads it, so a signal is no failure. (tests)
@@ -328,6 +356,62 @@ mod tests {
             self.data = &self.data[n..];
             Ok(n)
         }
+    }
+
+    fn names(of: &[&str]) -> Vec<String> {
+        of.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    /// A named folder is made in the copy with the regular files directly in it; nothing deeper, and a name that is
+    /// not there is skipped as it always was (an empty folder is an empty folder).
+    #[test]
+    fn a_named_folder_is_copied_one_level_deep() {
+        let s = crate::tests_v4::Scratch::new("copy-folder");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(from.join("Profiles").join("deeper")).unwrap();
+        std::fs::create_dir_all(from.join("Empty")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("Profiles").join("warm.cube"), b"warm").unwrap();
+        std::fs::write(from.join("Profiles").join("cool.cube"), b"cool").unwrap();
+        std::fs::write(from.join("Profiles").join("deeper").join("lost.cube"), b"deeper").unwrap();
+        std::fs::write(from.join("plain.json"), b"plain").unwrap();
+        copy_synced(&from, &to, &names(&["plain.json", "Profiles", "Empty", "missing", "Missing.d"])).unwrap();
+        assert_eq!(std::fs::read(to.join("plain.json")).unwrap(), b"plain", "a file as before");
+        assert_eq!(std::fs::read(to.join("Profiles").join("warm.cube")).unwrap(), b"warm");
+        assert_eq!(std::fs::read(to.join("Profiles").join("cool.cube")).unwrap(), b"cool");
+        assert!(!to.join("Profiles").join("deeper").exists(), "a folder inside is not copied");
+        assert!(to.join("Empty").is_dir() && std::fs::read_dir(to.join("Empty")).unwrap().next().is_none(), "an empty folder stays empty");
+        assert!(!to.join("missing").exists() && !to.join("Missing.d").exists(), "a name that is not there is skipped");
+    }
+
+    /// A folder that is already in the copy is an error naming it (a copy never goes over what is there), and nothing in
+    /// it is touched.
+    #[test]
+    fn a_folder_already_in_the_copy_is_refused_and_named() {
+        let s = crate::tests_v4::Scratch::new("copy-folder-fail");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(from.join("Profiles")).unwrap();
+        std::fs::create_dir_all(to.join("Profiles")).unwrap();
+        std::fs::write(from.join("Profiles").join("warm.cube"), b"warm").unwrap();
+        std::fs::write(to.join("Profiles").join("theirs.cube"), b"theirs").unwrap();
+        let e = copy_synced(&from, &to, &names(&["Profiles"])).unwrap_err();
+        assert!(e.to_string().contains("Profiles"), "{e}");
+        assert!(!to.join("Profiles").join("warm.cube").exists(), "nothing is added to a folder that was already there");
+        assert_eq!(std::fs::read(to.join("Profiles").join("theirs.cube")).unwrap(), b"theirs");
+    }
+
+    /// A folder with more entries than the cap is refused whole, not copied without some of its files.
+    #[test]
+    fn a_folder_past_the_cap_is_refused_not_cut_short() {
+        let s = crate::tests_v4::Scratch::new("copy-folder-cap");
+        for i in 0..3 {
+            std::fs::write(s.path().join(format!("{i}.cube")), b"x").unwrap();
+        }
+        assert_eq!(files_in(s.path(), 4).unwrap().len(), 3, "room to spare");
+        assert_eq!(files_in(s.path(), 3).unwrap().len(), 3, "exactly full");
+        let e = files_in(s.path(), 2).unwrap_err();
+        assert!(e.to_string().contains("more than 2"), "{e}");
+        assert_eq!(files_in(s.path(), 0).unwrap_err().kind(), io::ErrorKind::Other, "a cap of none holds nothing");
     }
 
     /// An interrupted read is tried again, as many times as it takes, and end of file is still end of file; any other
