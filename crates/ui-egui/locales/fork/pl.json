@@ -4305,6 +4305,7 @@
   "When importing a Lightroom catalog": "Podczas importu katalogu Lightroom",
   "When importing a Lightroom or Capture One catalog": "Podczas importu katalogu Lightroom lub Capture One",
   "When pins show on the photo (Shift+H cycles)": "Kiedy znaczniki są widoczne na zdjęciu (Shift+H przełącza)",
+  "Where a Photo Is Published": "Gdzie opublikowano zdjęcie",
   "Where the camera software saves shots": "Gdzie oprogramowanie aparatu zapisuje zdjęcia",
   "Which catalog is kept?": "Który katalog zostaje zachowany?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Który dekoder odczytuje pliki raw każdego aparatu. Auto używa własnego dekodera {app}, a LibRaw lub dnglab dla plików, których nie potrafi odczytać. W obu przypadkach zdjęcie wywołuje {app}.",

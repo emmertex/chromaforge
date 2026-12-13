@@ -4271,6 +4271,7 @@
   "When importing a Lightroom catalog": "Saat mengimpor katalog Lightroom",
   "When importing a Lightroom or Capture One catalog": "Saat mengimpor katalog Lightroom atau Capture One",
   "When pins show on the photo (Shift+H cycles)": "Kapan pin ditampilkan di foto (Shift+H untuk berganti)",
+  "Where a Photo Is Published": "Tempat foto dipublikasikan",
   "Where the camera software saves shots": "Lokasi perangkat lunak kamera menyimpan hasil jepretan",
   "Which catalog is kept?": "Katalog mana yang dipertahankan?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Dekoder yang membaca berkas raw setiap kamera. Auto memakai dekoder milik {app}, dan LibRaw atau dnglab untuk berkas yang tidak bisa dibacanya. Bagaimanapun, {app} yang mengembangkan gambarnya.",

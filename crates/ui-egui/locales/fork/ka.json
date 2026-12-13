@@ -4471,6 +4471,7 @@
   "When importing a Lightroom catalog": "Lightroom-ის კატალოგის იმპორტისას",
   "When importing a Lightroom or Capture One catalog": "Lightroom-ის ან Capture One-ის კატალოგის იმპორტისას",
   "When pins show on the photo (Shift+H cycles)": "როდის ჩანს მარკერები ფოტოზე (Shift+H ცვლის)",
+  "Where a Photo Is Published": "სადაა ფოტო გამოქვეყნებული",
   "Where the camera software saves shots": "სად ინახავს კამერის პროგრამა კადრებს",
   "Which catalog is kept?": "რომელი კატალოგი შენარჩუნდება?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "რომელი დეკოდერი კითხულობს თითოეული კამერის raw ფაილებს. ავტო იყენებს {app}-ის საკუთარ დეკოდერს, ხოლო ფაილებისთვის, რომლებსაც ვერ კითხულობს, LibRaw-ს ან dnglab-ს. ორივე შემთხვევაში სურათს {app} ამჟღავნებს.",

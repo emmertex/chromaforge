@@ -4030,6 +4030,7 @@
   "When importing a Lightroom catalog": "Під час імпорту каталогу Lightroom",
   "When importing a Lightroom or Capture One catalog": "Під час імпорту каталогу Lightroom або Capture One",
   "When pins show on the photo (Shift+H cycles)": "Коли маркери видно на фото (Shift+H перемикає)",
+  "Where a Photo Is Published": "Де опубліковано фото",
   "Where the camera software saves shots": "Куди програма камери зберігає знімки",
   "Which catalog is kept?": "Який каталог зберігається?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Який декодер читає RAW-файли кожної камери. «Авто» використовує власний декодер {app}, а для файлів, які він не може прочитати, LibRaw або dnglab. У будь-якому разі зображення проявляє {app}.",

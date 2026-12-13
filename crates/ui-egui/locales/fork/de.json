@@ -3914,6 +3914,7 @@
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Rad: Zoom · Rechtsziehen oder Leertaste-Ziehen: verschieben · Doppelklick: einpassen",
   "When importing a Lightroom catalog": "Beim Importieren eines Lightroom-Katalogs",
   "When importing a Lightroom or Capture One catalog": "Beim Import eines Lightroom- oder Capture-One-Katalogs",
+  "Where a Photo Is Published": "Wo ein Foto veröffentlicht ist",
   "Where the camera software saves shots": "Wo die Kamerasoftware Aufnahmen speichert",
   "Which catalog is kept?": "Welcher Katalog wird behalten?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Welcher Decoder die Raw-Dateien jeder Kamera liest. Auto verwendet den eigenen Decoder von {app} und LibRaw oder dnglab für Dateien, die er nicht lesen kann. In beiden Fällen entwickelt {app} das Bild.",

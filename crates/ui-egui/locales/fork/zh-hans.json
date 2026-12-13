@@ -4119,6 +4119,7 @@
   "When importing a Lightroom catalog": "导入 Lightroom 目录时",
   "When importing a Lightroom or Capture One catalog": "导入 Lightroom 或 Capture One 目录时",
   "When pins show on the photo (Shift+H cycles)": "图钉何时显示在照片上（Shift+H 循环切换）",
+  "Where a Photo Is Published": "照片的发布位置",
   "Where the camera software saves shots": "相机软件保存拍摄文件的位置",
   "Which catalog is kept?": "保留哪个目录？",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "由哪个解码器读取每台相机的 raw 文件。自动使用 {app} 自带的解码器，无法读取的文件交给 LibRaw 或 dnglab。无论哪种情况，都由 {app} 冲洗图像。",

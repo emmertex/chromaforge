@@ -3856,6 +3856,7 @@
   "Wheel scroll speed": "Vitesse de défilement de la molette",
   "Wheel: zoom · right-drag or Space-drag: move · double-click: fit": "Molette : zoom · glisser clic droit ou Espace : déplacer · double-clic : ajuster",
   "When importing a Lightroom or Capture One catalog": "À l’importation d’un catalogue Lightroom ou Capture One",
+  "Where a Photo Is Published": "Où une photo est publiée",
   "Where the camera software saves shots": "Où le logiciel de l'appareil enregistre les prises de vue",
   "Which catalog is kept?": "Quel catalogue est conservé ?",
   "Which decoder reads each camera's raw files. Auto uses {app}'s own decoder, then LibRaw or dnglab for files it can't read. Either way {app} develops the picture.": "Le décodeur qui lit les fichiers raw de chaque appareil. Auto utilise le décodeur propre à {app}, et LibRaw ou dnglab pour les fichiers qu'il ne sait pas lire. Dans tous les cas, {app} développe l'image.",

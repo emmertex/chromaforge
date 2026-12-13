@@ -42,6 +42,76 @@ fn published_albums(cfg: &PublishConfig) -> std::collections::HashMap<AlbumId, S
     cfg.services.iter().flat_map(|x| x.collections.iter().map(move |c| (c.album, x.id.clone()))).collect()
 }
 
+/// One place a photo is published: a publish link, with what can show it (an Immich service's web page, a Hard
+/// Drive service's file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub service: String,
+    pub service_name: String,
+    pub kind: String,
+    pub collection: AlbumId,
+    /// The collection's album name (its folder or remote name when the album is gone).
+    pub collection_name: String,
+    /// The photo's page on the service (Immich: the rendered copy's asset page).
+    pub url: Option<String>,
+    /// The published file (Hard Drive).
+    pub file: Option<PathBuf>,
+}
+
+/// Where `photo` is published (`publish.destinations`): its publish links in the Publish Services panel's order
+/// (services as in `publish.json`, each one's collections by name). Reads
+/// `publish.json` and the Immich accounts, so it's for a click, not for every frame.
+pub fn destinations(s: &mut Session, photo: PhotoId) -> Vec<Destination> {
+    let Some(dir) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else { return Vec::new() };
+    let Ok(cfg) = PublishConfig::load(&dir) else { return Vec::new() };
+    let links: Vec<RemoteIdentity> = s.catalog.remote_of(photo).filter(|r| r.service == lcc_publish::SERVICE).cloned().collect();
+    let immich: Vec<String> = cfg
+        .services
+        .iter()
+        .filter(|x| x.kind == lcc_publish::KIND_IMMICH)
+        .filter_map(|x| x.settings.get("account").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let accounts: std::collections::HashMap<String, String> = match s.immich_accounts() {
+        Ok(a) => immich.iter().filter_map(|id| a.get(id).map(|x| (id.clone(), x.url.clone()))).collect(),
+        Err(_) => Default::default(),
+    };
+    let mut out = Vec::new();
+    for svc in &cfg.services {
+        // collections by name, as the Publish Services panel lists them
+        let mut colls: Vec<(&lcc_publish::CollectionConfig, String)> =
+            svc.collections.iter().map(|c| (c, s.catalog.album(c.album).map(|a| a.name.clone()).unwrap_or_else(|| c.folder.clone()))).collect();
+        colls.sort_by(|a, b| lcc_catalog::names::name_order(&a.1, &b.1));
+        for (coll, collection_name) in colls {
+            let acct = lcc_publish::account_id(&svc.id, coll.album);
+            let Some(link) = links.iter().find(|l| l.account_id == acct) else { continue };
+            let (mut url, mut file) = (None, None);
+            match svc.kind.as_str() {
+                lcc_publish::KIND_IMMICH => {
+                    let (render, original) = lcc_immich::publish::parse_remote(&link.remote_id);
+                    let render = render.or(original);
+                    if let (Some(asset), Some(base)) = (render, svc.settings.get("account").and_then(Value::as_str).and_then(|a| accounts.get(a))) {
+                        url = Some(lcc_immich::client::asset_web_url(base, asset));
+                    }
+                }
+                lcc_publish::KIND_HARD_DRIVE => {
+                    file = lcc_publish::hard_drive::published_file(svc, coll, &link.remote_id);
+                }
+                _ => {}
+            }
+            out.push(Destination {
+                service: svc.id.clone(),
+                service_name: svc.name.clone(),
+                kind: svc.kind.clone(),
+                collection: coll.album,
+                collection_name,
+                url,
+                file,
+            });
+        }
+    }
+    out
+}
+
 /// The services that publish only the top photo of each stack.
 fn stack_tops_services(cfg: &PublishConfig) -> std::collections::HashSet<String> {
     cfg.services.iter().filter(|x| x.stack_tops_only).map(|x| x.id.clone()).collect()
@@ -1289,6 +1359,19 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             delete_collection
         ),
+        cmd!(query "publish.destinations", "Where a Photo Is Published", [], None,
+        "{id?: photoId (default: the active photo)} → [{service, serviceName, kind, collection, collectionName, url?: the photo's page (Immich), file?: the published file (Hard Drive)}]",
+        always, |s, p| {
+            let id = s.photo_or_active(p, "publish.destinations")?;
+            let list: Vec<Value> = destinations(s, id)
+                .into_iter()
+                .map(|d| {
+                    json!({"service": d.service, "serviceName": d.service_name, "kind": d.kind, "collection": d.collection.0,
+                        "collectionName": d.collection_name, "url": d.url, "file": d.file.map(|f| f.to_string_lossy().to_string())})
+                })
+                .collect();
+            Ok(json!(list))
+        }),
         cmd!(query "publish.status", "Publish Status", [], None,
         "{collection: albumId} → {service, collection, name, new, modified, published, toRemove (photo ids), pending}",
         always, |s, p| {
