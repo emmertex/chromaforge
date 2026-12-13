@@ -20,10 +20,8 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         && state["installed"] == true
     {
         let mut enabled = state["enabled"] == true;
-        if ui.checkbox(&mut enabled, crate::i18n::tr("Write Captions with AI")).changed()
-            && let Err(e) = app.run("ml.captions.enabled", json!({"enabled":enabled}))
-        {
-            app.toast_error(ui.ctx(), e);
+        if ui.checkbox(&mut enabled, crate::i18n::tr("Write Captions with AI")).changed() {
+            error = app.run("ml.captions.enabled", json!({"enabled":enabled})).err();
         }
     }
     body(app, ui, &mut error);
