@@ -203,6 +203,34 @@ fn a_model_runs_on_the_cpu() {
     }
 }
 
+/// `y = float(ids) + x`: an int64 input beside a float32 one, as a language model's token ids and embeddings.
+fn mixed_inputs() -> Vec<u8> {
+    use crate::graph::{Attr, Dim, Graph};
+    let mut g = Graph::new();
+    g.input_i64("ids", &[Dim::Fixed(1), Dim::Named("n")]);
+    g.input("x", &[Dim::Fixed(1), Dim::Named("n")]);
+    let f = g.node("Cast", &["ids"], &[Attr::Int("to", 1)]);
+    g.node_named("Add", &[&f, "x"], &[], "y");
+    g.output("y", &[Dim::Fixed(1), Dim::Named("n")]);
+    g.finish("mixed", 17).unwrap()
+}
+
+#[test]
+fn int64_inputs_run_and_the_wrong_type_is_refused() {
+    let Some(_) = library() else { return };
+    let s = Session::from_bytes(&mixed_inputs(), Want::Cpu { threads: 1 }).unwrap();
+    assert_eq!(s.inputs(), ["ids", "x"]);
+    assert_eq!(s.input_types(), [crate::Elem::I64, crate::Elem::F32]);
+    let ids = crate::Value::I64(crate::TensorI64::new(vec![1, 3], vec![1, 2, 40_000]).unwrap());
+    let x = crate::Value::F32(Tensor::new(vec![1, 3], vec![0.5, 0.5, 0.5]).unwrap());
+    let y = s.run_values(&[ids.clone(), x.clone()]).unwrap();
+    assert_eq!(y[0].data, vec![1.5, 2.5, 40_000.5]);
+    // the types swapped, or f32 everywhere: refused before the runtime sees them
+    assert!(s.run_values(&[x.clone(), ids]).is_err());
+    assert!(s.run(&[Tensor::new(vec![1, 3], vec![0.0; 3]).unwrap(), Tensor::new(vec![1, 3], vec![0.0; 3]).unwrap()]).is_err());
+    assert!(crate::TensorI64::new(vec![2, 2], vec![1]).is_err());
+}
+
 #[test]
 fn bad_inputs_are_errors() {
     let Some(_) = library() else { return };

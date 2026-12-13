@@ -242,6 +242,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast::<text>#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/focus_scan.rs::pump::toast_error::<text>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/focus_scan.rs::report_aesthetic_fit::toast::AI aesthetic score fitted to {n} rated photos",
    "class": "result"
   },

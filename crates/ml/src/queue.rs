@@ -73,6 +73,14 @@ impl Ctx<'_> {
     }
 }
 
+/// Runs `f` with a context that is never cancelled, on the CPU (tests of code that runs inside jobs).
+#[cfg(test)]
+pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&Ctx) -> R) -> R {
+    let device = Device::cpu(None);
+    let (job, batch, stop) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    f(&Ctx { device: &device, job: &job, batch: &batch, stop: &stop })
+}
+
 /// A job's work. It may run twice (on the GPU, then on the CPU after a device failure), so it is `FnMut`.
 pub type Work<T> = Box<dyn FnMut(&Ctx) -> Result<T, JobError> + Send>;
 

@@ -255,6 +255,51 @@ impl Tensor {
     }
 }
 
+/// A tensor of `i64`s, row-major: token ids and attention masks for language models.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensorI64 {
+    pub shape: Vec<usize>,
+    pub data: Vec<i64>,
+}
+
+impl TensorI64 {
+    /// A checked tensor, as [`Tensor::new`].
+    pub fn new(shape: Vec<usize>, data: Vec<i64>) -> Result<TensorI64, Error> {
+        check_shape(&shape, data.len())?;
+        Ok(TensorI64 { shape, data })
+    }
+}
+
+/// One input of [`Session::run_values`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    F32(Tensor),
+    I64(TensorI64),
+}
+
+impl Value {
+    fn shape_and_len(&self) -> (&[usize], usize) {
+        match self {
+            Value::F32(t) => (&t.shape, t.data.len()),
+            Value::I64(t) => (&t.shape, t.data.len()),
+        }
+    }
+
+    fn elem(&self) -> Elem {
+        match self {
+            Value::F32(_) => Elem::F32,
+            Value::I64(_) => Elem::I64,
+        }
+    }
+}
+
+/// The element types an input may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    F32,
+    I64,
+}
+
 /// `Ok` when `shape` is non-empty, has no zero dimension and at most [`MAX_RANK`] dimensions, and holds exactly `len`
 /// (≤ [`MAX_ELEMENTS`]) values.
 pub fn check_shape(shape: &[usize], len: usize) -> Result<(), Error> {
@@ -275,6 +320,7 @@ pub struct Session {
     inner: imp::Session,
     provider: Provider,
     inputs: Vec<String>,
+    input_types: Vec<Elem>,
     outputs: Vec<String>,
 }
 
@@ -311,8 +357,8 @@ impl Session {
             return Err(Error::Load(format!("an input shape with {} dimensions", shape.len())));
         }
         let rt = runtime()?;
-        let (inner, provider, inputs, outputs) = imp::load(rt, bytes, want, shape)?;
-        Ok(Session { inner, provider, inputs, outputs })
+        let (inner, provider, inputs, input_types, outputs) = imp::load(rt, bytes, want, shape)?;
+        Ok(Session { inner, provider, inputs, input_types, outputs })
     }
 
     pub fn provider(&self) -> Provider {
@@ -327,6 +373,11 @@ impl Session {
         &self.outputs
     }
 
+    /// Each input's element type, in [`Session::inputs`]' order.
+    pub fn input_types(&self) -> &[Elem] {
+        &self.input_types
+    }
+
     /// "ONNX Runtime (WebGPU)", with the version when the library says it ("ONNX Runtime 1.32.0 (WebGPU)").
     pub fn describe(&self) -> String {
         match runtime().ok().and_then(|rt| rt.version.as_deref()) {
@@ -335,13 +386,24 @@ impl Session {
         }
     }
 
-    /// Run on `inputs` (the model's input order); every output, in the model's order.
+    /// Run on `inputs` (the model's input order, all `f32`); every output, in the model's order.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+        let values: Vec<Value> = inputs.iter().cloned().map(Value::F32).collect();
+        self.run_values(&values)
+    }
+
+    /// Run on `inputs` (the model's input order, each of the type [`Session::input_types`] says); every output, in the
+    /// model's order.
+    pub fn run_values(&self, inputs: &[Value]) -> Result<Vec<Tensor>, Error> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::Input(format!("the model takes {} inputs, {} were given", self.inputs.len(), inputs.len())));
         }
-        for t in inputs {
-            check_shape(&t.shape, t.data.len())?;
+        for ((v, want), name) in inputs.iter().zip(&self.input_types).zip(&self.inputs) {
+            let (shape, len) = v.shape_and_len();
+            check_shape(shape, len)?;
+            if v.elem() != *want {
+                return Err(Error::Input(format!("the input `{name}` takes {want:?} values, {:?} were given", v.elem())));
+            }
         }
         let out = imp::run(&self.inner, &self.inputs, inputs)?;
         if out.len() != self.outputs.len() {
