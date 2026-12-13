@@ -4207,7 +4207,7 @@ fn sidecar_path(main: &str, ext: &str) -> String {
 /// `path` as folder (with its trailing separator), stem and extension. Both `/` and `\` separate
 /// folders, so a file and its sidecars get the same stem on every platform; a leading dot (a
 /// hidden file's) starts no extension (upstream #1415).
-fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
+pub(crate) fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
     let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
     let (stem, ext) = lcc_catalog::safe_file::split_extension(name);
     (folder, stem, ext)
