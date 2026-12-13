@@ -1115,6 +1115,8 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
     b.set_develop(opened, d, "test").unwrap();
     let render_key = |b: &mut Session| b.render_job(opened, 800, 600, false, true).unwrap().key;
     let key_before = render_key(&mut b);
+    // (the badge is read, and cached, while only the thumbnail is here)
+    assert_eq!(b.sync_pill(opened).map(|p| p.letters()), Some("RT".into()));
 
     // the preview arrives
     let w = wants_of(&mut b, &a_id).into_iter().find(|w| w.key == key).expect("the opened photo is asked for");
@@ -1123,6 +1125,10 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
     deliver(&mut b, &w, &std::fs::read(&smart).unwrap());
     let l = b.device_sync.lib.as_ref().unwrap();
     assert!(!l.opened.contains(&key) && !l.wanting.contains(&key), "held: no longer waited for");
+    // the badge shows what is held, not what the collection takes, and the cached one is refreshed
+    let pill = b.sync_pill(opened).unwrap();
+    assert_eq!((pill.letters(), pill.depth, pill.status), ("RP".into(), lcc_sync::Depth::Preview, lcc_sync::Status::Synced));
+    assert_eq!(b.sync_pill(bulk).map(|p| p.letters()), Some("RT".into()), "a photo still holding its thumbnail says so");
     assert!(!b.sync_thumbnail_only(opened));
     assert_eq!(b.sync_holds(opened), Some(lcc_sync::Depth::Preview), "kept while the previews fetched on open fit their budget");
     assert!(b.device_sync.lib.as_ref().unwrap().kept.entries.contains_key(&key), "kept as one fetched on open (the collection takes thumbnails)");

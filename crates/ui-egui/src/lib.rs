@@ -4871,7 +4871,11 @@ mod tests_modern_library;
 #[cfg(test)]
 mod tests_modern_sheets;
 #[cfg(test)]
+mod tests_phone_info_overlay;
+#[cfg(test)]
 mod tests_phone_menus;
+#[cfg(test)]
+mod tests_phone_notice;
 #[cfg(test)]
 mod tests_pill_slider;
 #[cfg(test)]

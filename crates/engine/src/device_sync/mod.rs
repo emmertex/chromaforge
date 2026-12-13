@@ -623,8 +623,13 @@ fn with_moving(p: Option<Pill>, hub: Option<&Hub>, key: Option<&String>) -> Opti
 }
 
 fn photo_pill(r: &Replica, key: &str) -> Option<Pill> {
-    let (location, depth) = pill::of_photo(r.collections_of(key), &r.device)?;
+    let (location, mut depth) = pill::of_photo(r.collections_of(key), &r.device)?;
     let have = r.photos.get(key).map_or(Depth::None, |e| e.have);
+    // a photo from elsewhere shows what this device holds if that is more than the collection takes (a
+    // preview fetched on open); here the depth is the grant, which is not what is held
+    if location != Location::Local {
+        depth = depth.max(have);
+    }
     let status = if have < r.depth_wanted(key) {
         Status::RemoteAhead
     } else if r.photo_ahead(key) {
