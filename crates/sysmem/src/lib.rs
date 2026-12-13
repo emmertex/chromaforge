@@ -99,19 +99,15 @@ pub fn lowest_thread_priority() -> bool {
     }
 }
 
-/// Nice 10 on Linux/Android, lowest on Windows: for sync work built ahead of a request.
+/// Nice 10 or higher on Linux/Android, lowest on Windows: for sync work built ahead of a request.
 pub fn background_thread_priority() -> bool {
     #[cfg(windows)]
     {
         windows::lowest()
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
     {
-        bionic::lower()
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        glibc::lower()
+        priority::lower()
     }
     #[cfg(not(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
     {
@@ -159,6 +155,41 @@ fn parse_df(text: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+#[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
+#[allow(unsafe_code)]
+mod priority {
+    use std::ffi::c_int;
+
+    const BACKGROUND_NICE: c_int = 10;
+    const PRIO_PROCESS: c_int = 0;
+
+    unsafe extern "C" {
+        fn getpriority(which: c_int, who: u32) -> c_int;
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
+    }
+
+    pub fn lower() -> bool {
+        // SAFETY: both calls take integers only. PRIO_PROCESS with who = 0 targets
+        // the calling thread on Linux and Android. A read of -1 (error or valid
+        // nice value) still leaves setpriority to report whether it succeeded.
+        unsafe { getpriority(PRIO_PROCESS, 0) >= BACKGROUND_NICE || setpriority(PRIO_PROCESS, 0, BACKGROUND_NICE) == 0 }
+    }
+
+    #[test]
+    fn already_idle_thread_stays_idle() {
+        std::thread::spawn(|| {
+            // SAFETY: same as above, confined to this disposable thread.
+            unsafe {
+                assert_eq!(setpriority(PRIO_PROCESS, 0, 19), 0);
+                assert!(super::background_thread_priority());
+                assert_eq!(getpriority(PRIO_PROCESS, 0), 19);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 mod bionic {
@@ -167,22 +198,8 @@ mod bionic {
     const M_PURGE_ALL: c_int = -104;
     const M_PURGE: c_int = -101;
 
-    /// The nice value of work made ahead of time (0 is normal, 19 the lowest).
-    const BACKGROUND_NICE: c_int = 10;
-    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
-    const PRIO_PROCESS: c_int = 0;
-
     unsafe extern "C" {
-        fn gettid() -> c_int;
-        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         fn mallopt(param: c_int, value: c_int) -> c_int;
-    }
-
-    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
-    pub fn lower() -> bool {
-        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
-        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
-        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {
@@ -204,24 +221,8 @@ mod bionic {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 mod glibc {
-    use std::ffi::c_int;
-
-    /// The nice value of work made ahead of time (0 is normal, 19 the lowest).
-    const BACKGROUND_NICE: c_int = 10;
-    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
-    const PRIO_PROCESS: c_int = 0;
-
     unsafe extern "C" {
-        fn gettid() -> c_int;
-        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         fn malloc_trim(pad: usize) -> std::ffi::c_int;
-    }
-
-    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
-    pub fn lower() -> bool {
-        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
-        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
-        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {
@@ -394,7 +395,6 @@ mod tests {
             assert_eq!(changed, cfg!(windows));
             assert_eq!(again, cfg!(windows));
         }
-        // a thread set to background work keeps working (raising the nice value is always allowed)
         {
             let (changed, sum) = std::thread::spawn(|| (super::background_thread_priority(), (0..1000u64).sum::<u64>())).join().unwrap();
             assert_eq!(sum, 499_500);
