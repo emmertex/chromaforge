@@ -192,6 +192,51 @@ fn cancel_pairing_without_a_pairing_is_harmless() {
     assert!(v["pairing"].is_null());
 }
 
+/// A paired device's address is set, shown and saved; bad ones are refused. The listening port is picked and kept.
+#[test]
+fn an_address_is_set_checked_and_saved_and_the_port_is_kept() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-address");
+    let mut a = session(&dir, "a", 33000 + (std::process::id() % 2000) as u16);
+    let path = dir.join("a.json");
+    let mut store = lcc_peer::Store::load_or_create(&path, "Desk").unwrap();
+    let key = store.identity.public_key().unwrap();
+    store.add_peer(lcc_peer::Peer { device_id: "bb".into(), name: "Tablet".into(), public_key: key, paired_at: 1, address: None });
+    store.save(&path).unwrap();
+    // before the service runs: straight into the file
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": " tablet.example.ts.net:4711 "})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    a.execute("sync.find", &json!({"on": true})).unwrap();
+    let v = status(&mut a);
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    let port = v["port"].as_u64().unwrap();
+    assert!(port > 0, "{v}");
+    // the port was picked and saved; this device's addresses carry it
+    assert_eq!(saved_port_and_address(&path).0.map(u64::from), Some(port));
+    for addr in v["addresses"].as_array().unwrap() {
+        assert!(addr.as_str().unwrap().ends_with(&format!(":{port}")), "{addr}");
+    }
+    assert!(a.execute("sync.setListenPort", &json!({"port": "4711"})).is_err(), "the setting is gone");
+    // while it runs: through the service, and saved
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": "[fd7a::1]:80"})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "[fd7a::1]:80");
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), Some("[fd7a::1]:80".into())));
+    // empty clears it
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": ""})).unwrap();
+    assert!(v["paired"][0]["address"].is_null());
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
+    // bad input is an error and changes nothing
+    for p in [
+        json!({"device": "bb", "address": "tablet"}),
+        json!({"device": "bb", "address": "tablet:0"}),
+        json!({"device": "bb", "address": "tablet:70000"}),
+        json!({"device": "nobody", "address": "tablet:80"}),
+        json!({"address": "tablet:80"}),
+    ] {
+        assert!(a.execute("sync.setAddress", &p).is_err(), "{p}");
+    }
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
+}
+
 // ── in-process exchanges (no network): the catalogue side of sync ─────────────────────────────
 
 /// Runs the SHA-1 back-fill until nothing is left to hash.

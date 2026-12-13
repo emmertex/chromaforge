@@ -15,7 +15,7 @@ pub mod secure;
 pub mod service;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use identity::{Identity, Peer, Store};
+pub use identity::{AddressProblem, Identity, Peer, Store, parse_address};
 #[cfg(not(target_arch = "wasm32"))]
 pub use secure::{Channel, Frame};
 #[cfg(not(target_arch = "wasm32"))]

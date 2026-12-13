@@ -32,7 +32,7 @@ pub(crate) fn offline(dir: &std::path::Path, name: &str) -> (Session, lcc_peer::
     s.device_sync.store_path = Some(store);
     s.open_library(dir.join(format!("{name}-lib")), false).unwrap();
     super::ensure_lib(&mut s);
-    let peer = lcc_peer::Peer { device_id: st.identity.device_id, name: name.into(), public_key: String::new(), paired_at: 0 };
+    let peer = lcc_peer::Peer { device_id: st.identity.device_id, name: name.into(), public_key: String::new(), paired_at: 0, address: None };
     (s, peer)
 }
 
@@ -184,4 +184,19 @@ pub fn forget_opened(s: &mut Session) {
     if let Some(l) = s.device_sync.lib.as_mut() {
         l.opened.clear();
     }
+}
+
+/// A pairings file at `path` holding one paired device, `device_id` named `name` (its key is this device's own:
+/// nothing connects to it).
+pub fn write_pairings_with_one_device(path: &std::path::Path, device_id: &str, name: &str) {
+    let mut store = lcc_peer::Store::load_or_create(path, "Test device").expect("a new pairings file");
+    let public_key = store.identity.public_key().expect("the public key");
+    store.add_peer(lcc_peer::Peer { device_id: device_id.into(), name: name.into(), public_key, paired_at: 1, address: None });
+    store.save(path).expect("the pairings file is saved");
+}
+
+/// What the pairings file at `path` holds of the listening port and the first paired device's address.
+pub fn saved_port_and_address(path: &std::path::Path) -> (Option<u16>, Option<String>) {
+    let store = lcc_peer::Store::load_or_create(path, "").expect("the pairings file");
+    (store.listen_port, store.peers.first().and_then(|p| p.address.clone()))
 }

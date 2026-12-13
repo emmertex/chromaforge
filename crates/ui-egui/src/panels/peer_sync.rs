@@ -52,6 +52,8 @@ pub struct PeerSyncUi {
     name: String,
     name_loaded: bool,
     errors: BTreeMap<String, String>,
+    /// The "Address" field's text of each paired device (by id), as typed.
+    addresses: BTreeMap<String, String>,
     ticked: f64,
     /// The engine was given a waker that repaints on a queued job ([`pump`]).
     waker_set: bool,
@@ -64,6 +66,16 @@ pub struct PeerSyncUi {
 }
 
 impl PeerSyncUi {
+    #[cfg(test)]
+    pub(crate) fn addresses_in_status(&self) -> Vec<String> {
+        arr(&self.status, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_port(&self) -> Option<u64> {
+        self.status["port"].as_u64()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_status_for_test(&mut self, status: Value) {
         self.status = Arc::new(status);
@@ -336,12 +348,74 @@ fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
         );
     }
     camera_roll_row(app, ui, t, st);
+    addresses_row(ui, t, st);
     if flag(st, "pairingsLost") {
         crate::dialog_frame::note(
             ui,
             RichText::new(tr("The saved pairings couldn't be read and were set aside: pair the devices again.")).size(11.0).color(t.caution),
         );
     }
+}
+
+/// What is wrong with a typed address or port, in the user's language.
+fn problem_text(p: lcc_engine::device_sync::AddressProblem) -> String {
+    use lcc_engine::device_sync::AddressProblem as P;
+    match p {
+        P::Shape => tr("The address must look like host:port."),
+        P::Host => tr("The host must be a name or an IP address."),
+        P::Port => tr("The port must be a number from 1 to 65535."),
+    }
+    .to_string()
+}
+
+/// "Address for other devices:" and one line per address of this machine (`ip:port`), each with a Copy button:
+/// what to type into the Address field of this device on another device that can't find it by itself.
+fn addresses_row(ui: &mut egui::Ui, t: &Tokens, st: &Value) {
+    let addresses: Vec<String> = arr(st, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+    if addresses.is_empty() {
+        return;
+    }
+    ui.label(RichText::new(tr("Address for other devices:")).color(t.text_label));
+    for a in addresses {
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.label(RichText::new(&a).monospace().color(t.text));
+            if text_button(ui, &format!("syncCopyAddress-{a}"), "Copy", false).clicked() {
+                ui.ctx().copy_text(a.clone());
+            }
+        });
+    }
+    super::settings::hint(ui, t, "Type one of these into the Address field for this device on another device, when they aren't on the same network.");
+}
+
+/// A paired device's "Address" field: where to reach it when it isn't found on the network (another network,
+/// a VPN such as Tailscale). Saved at once when valid, else a short error and nothing saved.
+fn address_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, saved: &str) {
+    let key = format!("address:{id}");
+    let text = app.peer_sync.addresses.entry(id.to_string()).or_insert_with(|| saved.to_string());
+    let mut committed = false;
+    crate::dialog_frame::in_control_column(ui, |ui| {
+        super::settings::row(ui, t, "Address", |ui| {
+            let hint = tr("host:port, for a device on another network");
+            let r = crate::text_field::TextField::singleline(&format!("field:syncAddress-{id}"), text).hint(hint).width(260.0).show(ui);
+            committed = r.committed();
+        });
+    });
+    if committed && text.trim() != saved {
+        match lcc_engine::device_sync::parse_address(text) {
+            Ok(address) => {
+                let typed = address.unwrap_or_default();
+                if run(app, &key, "sync.setAddress", json!({"device": id, "address": typed})).is_some() {
+                    app.peer_sync.addresses.insert(id.to_string(), typed);
+                }
+            }
+            Err(p) => {
+                app.peer_sync.errors.insert(key.clone(), problem_text(p));
+            }
+        }
+    } else if committed {
+        app.peer_sync.errors.remove(&key);
+    }
+    error_line(app, ui, t, &key);
 }
 
 fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
@@ -419,7 +493,13 @@ fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64
             }
         });
         link_line(app, ui, t, &links, &id);
+        address_row(app, ui, t, &id, s(d, "address"));
     }
+    super::settings::hint(
+        ui,
+        t,
+        "Address: only for a device {app} doesn't find by itself, such as one reached over a VPN like Tailscale. Type one of the addresses that device shows under Address for other devices.",
+    );
 }
 
 fn link_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, links: &Value, id: &str) {
@@ -460,14 +540,18 @@ fn found_list(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: 
     let found = arr(st, "found");
     let since = app.peer_sync.finding.unwrap_or(now);
     if found.is_empty() && now - since > HINT_AFTER {
-        let r = crate::dialog_frame::note(
-            ui,
-            RichText::new(tr(
+        // a paired device with an address is tried every minute, VPN or not
+        let with_address = arr(st, "paired").iter().any(|d| !s(d, "address").is_empty());
+        let text = if with_address {
+            tr(
+                "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.",
+            )
+        } else {
+            tr(
                 "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.",
-            ))
-            .size(11.0)
-            .color(t.text_dim),
-        );
+            )
+        };
+        let r = crate::dialog_frame::note(ui, RichText::new(text).size(11.0).color(t.text_dim));
         register(ui.ctx(), "text:syncNothingFound", r.rect);
     }
     for d in &found {
