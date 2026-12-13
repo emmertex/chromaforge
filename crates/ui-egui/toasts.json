@@ -434,16 +434,24 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/map/side.rs::report_lookup::toast_error::The lookup stopped early ({why}); the places found so far were filled in",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/map/side.rs::report_lookup::toast::Filled the location of {n} photos",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::No place found",
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>",
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::The place search can't be sent: check the search text (not empty, not very long) and the geocoding server address (https://…/reverse)",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast::Filled the location of {n} photos",
-   "class": "result"
+   "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::poll_jobs::toast_error::<e>#2",
@@ -493,10 +501,6 @@
   {
    "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Looking up locations…",
    "class": "progress"
-  },
-  {
-   "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast::Filled the location of {n} photos",
-   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/map/side.rs::geocode_section::toast_error::<e>",
