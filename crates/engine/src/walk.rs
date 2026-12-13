@@ -122,6 +122,43 @@ pub fn is_hidden_with(path: &Path, metadata: &std::fs::Metadata) -> bool {
     hidden(path) || HIDDEN.is_some_and(|a| a.hides(attribute_word(metadata)))
 }
 
+/// Whether a watched folder's top-level entry is hidden, `followed` being its metadata read through a
+/// link: the one rule Auto Import's listing and tethered capture's both use (a dot-prefixed name or
+/// the operating system's hidden attribute, which is read for a regular file as well). A link's own
+/// attribute counts, not its target's, as in a folder walk.
+pub fn is_hidden_listed(entry: &std::fs::DirEntry, followed: &std::fs::Metadata) -> bool {
+    if entry.file_type().is_ok_and(|t| t.is_symlink()) { is_hidden_entry(entry) } else { is_hidden_with(&entry.path(), followed) }
+}
+
+/// Whether a path's name alone hides it (a dot prefix): what is left of [`is_hidden_listed`] for a
+/// file a caller listed itself, where the attribute can't be read without another look at the disk.
+pub fn is_hidden_name(path: &Path) -> bool {
+    hidden(path)
+}
+
+/// A watched folder as a caller lists it (the `listing` parameter of `library.autoImportScan` and
+/// `tether.scan`, the one parser for both): `[[path, size, modification time?]]`, the time in
+/// nanoseconds since 1970 as [`lcc_watch::Sig`] holds it (without it a file settles by size alone).
+/// Entries that aren't of that shape, and hidden names, are left out; `None` when `listing` isn't a list.
+pub fn parse_listing(listing: Option<&serde_json::Value>) -> Option<Vec<(String, lcc_watch::Sig)>> {
+    let list = listing?.as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|e| {
+                let path = e.get(0)?.as_str()?;
+                let sig = lcc_watch::Sig { size: e.get(1)?.as_u64()?, modified: e.get(2).and_then(serde_json::Value::as_u64) };
+                (!hidden(Path::new(path))).then(|| (path.to_string(), sig))
+            })
+            .collect(),
+    )
+}
+
+/// A listing as [`parse_listing`] reads it (`[[path, size, modification time or null]]`), so a lister
+/// that works on another thread can hand its result to the command.
+pub fn listing_value(files: &[(String, lcc_watch::Sig)]) -> serde_json::Value {
+    files.iter().map(|(p, sig)| serde_json::json!([p, sig.size, sig.modified])).collect()
+}
+
 /// What a folder's listing says an entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -334,7 +371,8 @@ mod tests {
         std::fs::write(dir.join(".dot.jpg"), b"x").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("shown.jpg"), dir.join("link.jpg")).unwrap();
-        let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+        let mut listed: Vec<(String, u64)> =
+            crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap().files.into_iter().map(|(p, sig)| (p, sig.size)).collect();
         listed.sort();
         let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
         let mut expected = vec![entry("shown.jpg", 5)];

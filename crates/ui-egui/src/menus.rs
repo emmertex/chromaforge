@@ -2680,6 +2680,20 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
                 *params.field_mut("path") = json!(path);
             }
+            // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
+            // dialog's answer reaches this arm in `path` (pick::poll runs the command again with it),
+            // like a path a script gives, so the name is completed here whichever way it came: a
+            // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
+            // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
+            // A name that had to be completed was never checked by the dialog's own "replace?"
+            // question (that asked about the bare name), so it must not land on an existing file.
+            if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let path = match completed_pdf_path(given, |p| std::path::Path::new(p).exists()) {
+                    Ok(path) => path,
+                    Err(e) => return Some(Err(e)),
+                };
+                *params.field_mut("path") = json!(path);
+            }
             crate::export_task::start_contact_sheet(app, &params)
         }
         // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
@@ -4540,6 +4554,57 @@ mod curve_import_note_tests {
         ]});
         let note = curve_import_note(&two);
         assert!(note.contains("5 more presets") && note.contains('…') && !note.contains("no name"), "{note}");
+    }
+}
+
+/// `path` with a `.pdf` extension (any case) - the contact sheet is always a PDF. The name is taken
+/// as given, as `export.contactSheet` takes it (no trimming: `a.pdf ` does not end in `.pdf` there
+/// either), and a name with another extension keeps it (`v1.2` → `v1.2.pdf`: nothing is replaced).
+fn with_pdf_extension(path: &str) -> String {
+    if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") }
+}
+
+/// The contact sheet's path with `.pdf` added when the name lacks it. A completed name that
+/// `exists` is refused: nobody was asked about replacing that file (a save dialog asked about the
+/// bare name, a script named another file), and the export replaces its output. A name given with
+/// `.pdf` is the caller's own choice and passes as it is.
+fn completed_pdf_path(given: &str, exists: impl Fn(&str) -> bool) -> Result<String, String> {
+    let path = with_pdf_extension(given);
+    if path != given && exists(&path) {
+        return Err(format!("{path} already exists; give the name with .pdf to replace it"));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod pdf_extension_tests {
+    use super::{completed_pdf_path, with_pdf_extension};
+
+    /// `Sheet` typed into the save dialog while `Sheet.pdf` exists: the dialog never asked about
+    /// replacing it, so the completed name is refused; the full name (the dialog asked, or a script
+    /// chose it) and a free completed name pass.
+    #[test]
+    fn a_completed_name_never_lands_on_an_existing_file() {
+        let exists = |p: &str| p == "/a/Sheet.pdf";
+        let err = completed_pdf_path("/a/Sheet", exists).expect_err("refused");
+        assert!(err.contains("/a/Sheet.pdf") && err.contains("already exists"), "{err}");
+        assert_eq!(completed_pdf_path("/a/Sheet.pdf", exists).as_deref(), Ok("/a/Sheet.pdf"));
+        assert_eq!(completed_pdf_path("/a/Other", exists).as_deref(), Ok("/a/Other.pdf"));
+    }
+
+    /// A save dialog that returns a bare name gets `.pdf` (the export refuses other names); a name that
+    /// already ends in it, in any case, is left alone; an empty name still ends in the extension.
+    #[test]
+    fn a_contact_sheet_path_always_ends_in_pdf() {
+        assert_eq!(with_pdf_extension("/a/Sheet"), "/a/Sheet.pdf");
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf"), "/a/Sheet.pdf");
+        assert_eq!(with_pdf_extension("/a/Sheet.PDF"), "/a/Sheet.PDF");
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf.txt"), "/a/Sheet.pdf.txt.pdf");
+        assert_eq!(with_pdf_extension("/a/v1.2"), "/a/v1.2.pdf");
+        assert_eq!(with_pdf_extension(""), ".pdf");
+        // taken as given, as export.contactSheet takes it: padding hides the extension there too
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf "), "/a/Sheet.pdf .pdf");
+        assert_eq!(with_pdf_extension(" /a/Sheet.pdf"), " /a/Sheet.pdf");
     }
 }
 

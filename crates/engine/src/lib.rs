@@ -509,6 +509,10 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
+    /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
+    /// when the command ends.
+    pub(crate) skip_auto_write_of: Vec<PhotoId>,
     /// The library's `people.json` (roles, appearance examples), loaded when first needed.
     pub(crate) people: people_smart::PeopleState,
     pub(crate) concepts: concepts_store::ConceptState,
@@ -780,6 +784,12 @@ pub struct Session {
     /// (a partial copy that went on growing, issue #1302) or is released by
     /// [`Session::auto_import_retry`] is.
     pub auto_import_tried: std::collections::HashMap<String, u64>,
+    /// Auto import: the tries made at files whose import didn't run or didn't finish
+    /// ([`Session::auto_import_retry`]): each wait is longer and the last gives up, so a batch that
+    /// always fails is not tried (and toasted) for ever.
+    pub auto_import_retries: lcc_watch::Retries<String>,
+    /// Auto import: the last listing stopped at a limit (said once when that changes, not every scan).
+    pub auto_import_limited: bool,
     /// Keyword sets (⌥1–⌥9 apply the current set's keywords), the one in use (`None` = Recent
     /// Keywords) and the recently added keywords, newest first.
     pub keyword_sets: Vec<cmd::keywords::KeywordSet>,
@@ -914,22 +924,42 @@ impl Session {
         })
     }
 
-    /// Auto Import handed `paths` to an import that never ran them (it failed to start or was
-    /// cancelled): those the library still doesn't have are tried again by the next scans.
-    pub fn auto_import_retry(&mut self, paths: &[String]) {
-        let known: std::collections::HashSet<&str> = self
-            .catalog
-            .photos()
-            .filter_map(|p| match &p.source {
-                lcc_catalog::Source::File { path } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        let missing: Vec<&String> = paths.iter().filter(|p| !known.contains(p.as_str())).collect();
-        for p in missing {
+    /// Auto Import handed `paths` to an import that never ran them for a reason that is no
+    /// failure (it was cancelled, or another import was running): those the library still doesn't
+    /// have are tried again by the next scans, at once and as often as it takes.
+    pub fn auto_import_release(&mut self, paths: &[String]) {
+        let known = cmd::library::known_paths(&self.catalog);
+        for p in paths.iter().filter(|p| !known.contains_key(p.as_str())) {
             self.auto_import_tried.remove(p);
             self.auto_import_settle.forget(p);
         }
+    }
+
+    /// Auto Import handed `paths` to an import that failed to run them (it failed to start or as a
+    /// whole) or left them undone (still being copied, a drive that stopped responding): those the
+    /// library still doesn't have are tried again by the next scans, the first retry at once, then
+    /// after a longer wait each time ([`lcc_watch::Retries`]). A file that fails
+    /// [`lcc_watch::MAX_ATTEMPTS`] times is given up on (it is tried again only once it changes, or
+    /// after a restart) and returned here, for the caller to say so.
+    pub fn auto_import_retry(&mut self, paths: &[String]) -> Vec<String> {
+        let known = cmd::library::known_paths(&self.catalog);
+        let mut gave_up = Vec::new();
+        for p in paths.iter().filter(|p| !known.contains_key(p.as_str())) {
+            match self.auto_import_retries.failed(p) {
+                lcc_watch::Retry::After(_) => {
+                    self.auto_import_tried.remove(p);
+                    self.auto_import_settle.forget(p);
+                }
+                lcc_watch::Retry::GaveUp => {
+                    log::warn!(
+                        "auto import: gave up on {p} after {} tries; it is tried again when it changes or the app restarts",
+                        lcc_watch::MAX_ATTEMPTS
+                    );
+                    gave_up.push(p.clone());
+                }
+            }
+        }
+        gave_up
     }
 
     pub fn library_generation(&self) -> u64 {
@@ -1000,6 +1030,7 @@ impl Session {
             change_seq: 0,
             silent_changes: 0,
             skip_auto_write: false,
+            skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
             appearance: Default::default(),
@@ -1124,6 +1155,8 @@ impl Session {
             target_album: None,
             auto_import_settle: Default::default(),
             auto_import_tried: Default::default(),
+            auto_import_retries: Default::default(),
+            auto_import_limited: false,
             keyword_sets: Vec::new(),
             keyword_set: None,
             recent_keywords: Vec::new(),
@@ -1246,8 +1279,9 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
+            let skip_photos = std::mem::take(&mut self.skip_auto_write_of);
             if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
-                self.auto_write_sidecars_since(log_start);
+                self.auto_write_sidecars_since(log_start, &skip_photos);
             }
         }
         if self.depth == 0 {

@@ -185,7 +185,7 @@ pub mod update;
 pub mod video;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod web;
-mod xmp;
+pub(crate) mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -663,6 +663,23 @@ pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) 
 
 pub(crate) fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
+}
+/// Flag parameter: absent/null is `None` (unset, as [`str_opt`]'s and [`f64_opt`]'s are); a supplied non-bool (`"true"`, `1`) is
+/// an error, never the default: [`bool_or`] would take it for "not given" and the command would run on something else than
+/// was asked.
+pub(crate) fn bool_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be true or false, got {v}"))),
+    }
+}
+/// Refuse a parameter `p` carries that `cmd` has no use for: a misspelt key is an error, not an option left at its default.
+pub(crate) fn only_keys(p: &Value, cmd: &str, known: &[&str]) -> Result<()> {
+    if let Some(unknown) = p.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+        return Err(bad(cmd, format!("unknown parameter `{unknown}` (one of {})", known.join(", "))));
+    }
+    Ok(())
 }
 pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)

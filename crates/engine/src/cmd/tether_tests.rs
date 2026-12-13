@@ -3,6 +3,7 @@
 
 use serde_json::json;
 
+use super::Outcome;
 use crate::Session;
 
 #[test]
@@ -81,4 +82,68 @@ fn simulated_camera_captures_downloads_and_imports() {
     assert!(r["error"].as_str().unwrap_or("").contains("cancelled"), "{r}");
     assert!(s.execute("tether.camera", &json!({})).unwrap().is_null());
     assert!(!s.activity.list().iter().any(|t| t.kind == "tether"));
+}
+
+/// A session whose shots `paths` were taken and failed once (so the next failure is the second).
+fn failed_once(paths: &[&str]) -> (lcc_tether::StudioSession, Vec<String>) {
+    let mut ses = lcc_tether::StudioSession::new("Shoot", "/in");
+    let listing: lcc_tether::Listing = paths.iter().map(|p| (p.to_string(), lcc_watch::Sig::sized(5))).collect();
+    ses.fresh(&listing);
+    let taken = ses.fresh(&listing);
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    assert_eq!(taken, paths);
+    (ses, paths)
+}
+
+/// What the user is told of an import, and when: a whole-batch failure on its first try only, its
+/// give-up, shots that failed on their own (named, at most three), and shots given up on; nothing
+/// for a quiet retry or a success.
+#[test]
+fn what_an_import_says_to_the_user() {
+    let (mut ses, shots) = failed_once(&["/in/a.cr3"]);
+    // the first failure
+    let o = Outcome::failed_as_a_whole("no space left", shots.clone());
+    let gave_up = ses.retry(&shots);
+    assert!(gave_up.is_empty());
+    let m = o.message(&ses, &gave_up).expect("said on the first failure");
+    assert!(m.contains("no space left") && m.contains("tried again"), "{m}");
+    assert_eq!(o.fields(&gave_up)["retrying"], json!(1));
+    // the second failure waits and is quiet
+    let (mut ses2, shots2) = failed_once(&["/in/a.cr3"]);
+    ses2.retry(&shots2);
+    ses2.fresh_at(&[("/in/a.cr3".to_string(), lcc_watch::Sig::sized(5))], std::time::SystemTime::now() + std::time::Duration::from_secs(60));
+    let again =
+        ses2.fresh_at(&[("/in/a.cr3".to_string(), lcc_watch::Sig::sized(5))], std::time::SystemTime::now() + std::time::Duration::from_secs(61));
+    assert_eq!(again, shots2);
+    let g = ses2.retry(&shots2);
+    assert_eq!(ses2.attempts("/in/a.cr3"), 2);
+    assert_eq!(Outcome::failed_as_a_whole("no space left", shots2).message(&ses2, &g), None, "a retry in between is quiet");
+    // given up on: said, with how to go on
+    let (mut ses3, shots3) = failed_once(&["/in/a.cr3"]);
+    let o = Outcome::failed_as_a_whole("no space left", shots3.clone());
+    let m = o.message(&ses3, &shots3).expect("said when given up");
+    assert!(m.contains("given up on 1 shots after") && m.contains("by hand"), "{m}");
+    assert_eq!(o.fields(&shots3)["gaveUp"], json!(shots3));
+    assert!(o.fields(&shots3).get("retrying").is_none(), "given up on is not retrying");
+    // a failure with nothing left to try again (the shots are in): said as it is
+    assert_eq!(Outcome::failed_as_a_whole("album: empty name", vec![]).message(&ses3, &[]), Some("album: empty name".into()));
+    ses3.done(&shots3);
+
+    // shots that failed on their own: named, three at most
+    let report = json!({"imported": [1], "failed": [["/in/a.cr3", "unreadable"], ["/in/b.cr3", "short"], ["/in/c.cr3", "x"], ["/in/d.cr3", "y"]]});
+    let o = Outcome::imported(&report, vec![]);
+    let m = o.message(&ses3, &[]).unwrap();
+    assert!(m.starts_with("4 shot(s) could not be imported (a.cr3: unreadable; b.cr3: short; c.cr3: x and 1 more)"), "{m}");
+    assert_eq!(o.fields(&[])["failed"].as_array().map(Vec::len), Some(4), "passed on whole");
+    // one a drive kept out is retried, not reported as a failure of its own
+    let report = json!({"failed": [["/in/a.cr3", "drive"], ["/in/b.cr3", "unreadable"]],
+        "interrupted": [{"path": "/in/a.cr3", "why": "volumeNotResponding"}], "still_copying": ["/in/c.cr3"]});
+    let retry = super::super::library::retryable_files(&report);
+    assert_eq!(retry, ["/in/c.cr3", "/in/a.cr3"]);
+    let o = Outcome::imported(&report, retry);
+    let m = o.message(&ses3, &[]).unwrap();
+    assert!(m.contains("1 shot(s)") && m.contains("b.cr3") && !m.contains("a.cr3"), "{m}");
+    assert_eq!(o.fields(&[])["retrying"], json!(2));
+    // nothing to say for a clean import
+    assert_eq!(Outcome::imported(&json!({"imported": [1], "failed": []}), vec![]).message(&ses3, &[]), None);
 }

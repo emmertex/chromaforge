@@ -4758,6 +4758,7 @@ dependencies = [
  "lcc-brand",
  "lcc-catalog",
  "lcc-codecs",
+ "lcc-color",
  "lcc-engine",
  "lcc-fuzzkit",
  "lcc-pdf",
@@ -4779,6 +4780,7 @@ dependencies = [
  "dhat",
  "lcc-brand",
  "lcc-camdb",
+ "lcc-classic-slideshow",
  "lcc-codecs",
  "lcc-color",
  "lcc-colourfit",
@@ -5847,6 +5849,7 @@ name = "lcc-watch"
 version = "26.50.2"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

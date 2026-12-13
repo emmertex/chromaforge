@@ -34,8 +34,9 @@
 //!   sidecar over an edit made after the file was read, and a save never writes a photo that has
 //!   left the folder.
 //! - **A read** is one undo step ("Read Metadata from Files"), and never writes the sidecars it
-//!   has read, auto-write or not (`Session::skip_auto_write`, as `photo.readMetadataFromFile`
-//!   does, issue #934); [`FolderMetadataJob::finish`] must therefore run inside a command.
+//!   has read, auto-write or not, and records each photo in step with the sidecar as it was
+//!   read ([`Session::commit_sidecar_reads`], as `photo.readMetadataFromFile` does, issue #934);
+//!   [`FolderMetadataJob::finish`] must therefore run inside a command.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +92,8 @@ struct Read {
     from: String,
     /// The sidecar's plug-in fields, restored once the read is committed.
     fields: Vec<(String, String, String)>,
+    /// The sidecar as it was when it was read, recorded as the state the photo is in step with.
+    stat: Option<lcc_catalog::SidecarStat>,
 }
 
 /// A folder's metadata save or read in progress: planned without touching the disk, advanced one
@@ -228,9 +231,9 @@ impl FolderMetadataJob {
                     let naming = namings.get(self.next).copied().unwrap_or(s.xmp.naming);
                     let photo = s.catalog.photo(id).cloned();
                     match (s.read_sidecar_op_named(id, naming), photo) {
-                        (Ok(Some((op, from, mut warnings, fields))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), fields });
-                            self.warnings.append(&mut warnings);
+                        (Ok(Some(r)), Some(photo)) => {
+                            self.reads.push(Read { id, photo, op: r.op, from: r.from.display().to_string(), fields: r.fields, stat: r.stat });
+                            self.warnings.extend(r.warnings);
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -252,26 +255,18 @@ impl FolderMetadataJob {
         let mut result = match self.direction {
             Direction::Save => json!({"written": self.written, "merged": self.merged, "backups": self.backups, "failed": self.failed}),
             Direction::Read => {
-                let mut ops = Vec::new();
+                let mut items = Vec::new();
                 let mut read = Vec::new();
-                let mut fields = Vec::new();
                 for r in std::mem::take(&mut self.reads) {
                     if s.catalog.photo(r.id).is_some_and(|now| Arc::ptr_eq(now, &r.photo)) {
-                        ops.push(r.op);
-                        if !r.fields.is_empty() {
-                            fields.push((r.id, r.fields));
-                        }
+                        items.push(crate::sidecar::ReadItem { id: r.id, op: r.op, fields: r.fields, stat: r.stat });
                         read.push(json!({"id": r.id.0, "from": r.from}));
                     } else {
                         self.failed.push(json!({"id": r.id.0, "error": "the photo changed while the folder was being read (an edit, or an update made in the background): read it again"}));
                     }
                 }
-                if !ops.is_empty() {
-                    s.commit("Read Metadata from Files", Op::Batch { ops })?;
-                    // the sidecars just read are not written back (see the module docs)
-                    s.skip_auto_write = true;
-                    crate::cmd::plugins::restore_fields(s, &fields);
-                }
+                // (in step with the files as they were read, and not written back: see the module docs)
+                s.commit_sidecar_reads("Read Metadata from Files", items)?;
                 let mut r = json!({"read": read, "failed": self.failed});
                 if !self.warnings.is_empty() {
                     r["warnings"] = serde_json::to_value(&self.warnings).unwrap_or_default();
