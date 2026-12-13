@@ -796,6 +796,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                 ))
                 || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                 || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
+                || (r.is_err() && crate::panels::dialogs::keeps_open_on_error(&d))
             {
                 app.ui.dialog = Some(d);
             }

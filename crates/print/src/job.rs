@@ -185,8 +185,14 @@ pub enum CutGuides {
     CropMarks,
 }
 
+/// The print resolutions (ppi) a job accepts; `to_pdf` clamps what it is given to them.
+pub const MIN_DPI: f32 = 36.0;
+pub const MAX_DPI: f32 = 1200.0;
+
 /// Cut guide hairline width, crop mark length and the gap between a photo corner and its mark
-/// (points).
+/// (points). These are not the page's trim marks (`output::MARK_OFFSET`/`MARK_LENGTH`: 9 and
+/// 18 pt, outside the paper's trim edge, drawn by the PDF output): a cut mark sits close to
+/// its photo and is made of cells, so the preview, the PDF and the JPEG all draw it alike.
 const CUT_LINE_PT: f32 = 0.5;
 const CUT_MARK_PT: f32 = 9.0;
 const CUT_MARK_GAP_PT: f32 = 2.0;
@@ -207,8 +213,11 @@ fn cut_guide_cells(guides: CutGuides, page: &Page, photos: &[Rect], ink: Color) 
                 v.sort_by(f32::total_cmp);
                 v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
             }
-            out.extend(xs.into_iter().filter(|x| (0.0..=w).contains(x)).map(|x| line(Rect::new((x - half).max(0.0), 0.0, CUT_LINE_PT, h))));
-            out.extend(ys.into_iter().filter(|y| (0.0..=h).contains(y)).map(|y| line(Rect::new(0.0, (y - half).max(0.0), w, CUT_LINE_PT))));
+            // a line on the page edge keeps the half of its width that is on the page
+            let across = xs.into_iter().filter(|x| (0.0..=w).contains(x)).filter_map(|x| clip(Rect::new(x - half, 0.0, CUT_LINE_PT, h), w, h));
+            out.extend(across.map(line));
+            let down = ys.into_iter().filter(|y| (0.0..=h).contains(y)).filter_map(|y| clip(Rect::new(0.0, y - half, w, CUT_LINE_PT), w, h));
+            out.extend(down.map(line));
         }
         CutGuides::CropMarks => {
             for r in photos {
@@ -386,7 +395,7 @@ impl PrintSettings {
     pub fn validate(&self) -> Result<()> {
         self.page.validate()?;
         let j = &self.job;
-        if !(j.dpi.is_finite() && (36.0..=1200.0).contains(&j.dpi)) {
+        if !(j.dpi.is_finite() && (MIN_DPI..=MAX_DPI).contains(&j.dpi)) {
             return Err(PrintError::Invalid("print resolution must be 36–1200 ppi".into()));
         }
         if !(1..=999).contains(&j.copies) {
@@ -405,6 +414,15 @@ impl PrintSettings {
             && !(p.size.is_finite() && (2.0..=400.0).contains(&p.size) && p.opacity.is_finite())
         {
             return Err(PrintError::Invalid("identity plate size must be 2–400 pt".into()));
+        }
+        if let LayoutStyle::CustomPackage { pages } = &self.layout {
+            // bounded here, before any page is copied for the photos
+            if pages.len() > lcc_layout::MAX_PAGES {
+                return Err(PrintError::Invalid(format!("a custom package has at most {} pages", lcc_layout::MAX_PAGES)));
+            }
+            for p in pages {
+                p.validate()?;
+            }
         }
         Ok(())
     }
@@ -456,7 +474,15 @@ impl PrintSettings {
                     grid.caption = None;
                 }
                 let base = grid.layout(&self.page, fit)?;
-                pages = fill(&[base], photos, self.image.repeat_one);
+                // a grid is up to 100 × 100 cells: bounded before `fill` copies it once per photo
+                if base.cells.len() > lcc_layout::MAX_CELLS {
+                    return Err(PrintError::Invalid(format!(
+                        "a grid of {} cells is more than the {} a page holds",
+                        base.cells.len(),
+                        lcc_layout::MAX_CELLS
+                    )));
+                }
+                pages = fill(&[base], photos, self.image.repeat_one)?;
             }
             LayoutStyle::PicturePackage(spec) => {
                 let package = lcc_layout::package::package_pages(&self.page, &spec.cells, spec.gap)?;
@@ -479,7 +505,7 @@ impl PrintSettings {
                 if custom.is_empty() {
                     return Err(PrintError::Invalid("a custom package needs a page".into()));
                 }
-                pages = fill(custom, photos, self.image.repeat_one);
+                pages = fill(custom, photos, self.image.repeat_one)?;
             }
         }
         if pages.len() > lcc_layout::MAX_PAGES {
@@ -581,14 +607,20 @@ impl PrintSettings {
 }
 
 /// `templates` filled with `photos`: empty photo cells take the photos in order and the pages
-/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell.
-fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<PageLayout> {
+/// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell. More
+/// than [`lcc_layout::MAX_PAGES`] pages is an error: with `repeat_one` found before any page is
+/// copied, otherwise as soon as the page past the limit would be made (at most that many copies).
+fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
+    let too_many = || PrintError::Invalid("too many pages".into());
     let slots: usize = templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).sum();
     if photos.is_empty() || slots == 0 {
-        return templates.to_vec();
+        return Ok(templates.to_vec());
     }
     let mut out = Vec::new();
     if repeat_one {
+        if photos.len().checked_mul(templates.len()).is_none_or(|n| n > lcc_layout::MAX_PAGES) {
+            return Err(too_many());
+        }
         for photo in photos {
             for t in templates {
                 let mut p = t.clone();
@@ -596,14 +628,17 @@ fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<Pa
                 out.push(p);
             }
         }
-        return out;
+        return Ok(out);
     }
     let mut next = photos.iter();
     let mut left = photos.len();
-    while left > 0 && out.len() <= lcc_layout::MAX_PAGES {
+    while left > 0 {
         for t in templates {
             if left == 0 {
                 break;
+            }
+            if out.len() >= lcc_layout::MAX_PAGES {
+                return Err(too_many());
             }
             let mut p = t.clone();
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut).filter(|c| c.photo.is_none()) {
@@ -615,7 +650,7 @@ fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Vec<Pa
             out.push(p);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Built-in print templates (own designs): (name, settings).
@@ -840,13 +875,265 @@ mod tests {
         assert!(doc.pages[0].cells.len() <= lcc_layout::MAX_CELLS);
     }
 
+    /// Edges closer than 0.01 pt merge into the line already kept, so a chain of edges each under
+    /// 0.01 pt from the next still splits where it has drifted 0.01 pt or more from the kept one.
+    /// (The `<` against exactly 0.01 is not testable: no f32 sum is exactly 0.01 pt apart.)
+    #[test]
+    fn cut_guide_edges_merge_against_the_line_kept_not_the_neighbour() {
+        let page = Page::new(inch(8.5, 11.0));
+        let photos: Vec<Rect> = [0.0f32, 0.006, 0.012].iter().map(|d| Rect::new(100.0 + d, 100.0, 50.0, 50.0)).collect();
+        let lines = cut_guide_cells(CutGuides::Lines, &page, &photos, lcc_layout::BLACK);
+        let vertical = lines.iter().filter(|c| c.rect.h > c.rect.w).count();
+        assert_eq!(vertical, 4, "100.000 and 100.006 merge, 100.012 is a line of its own; likewise at 150");
+    }
+
+    /// Cut guide ink follows the page colour's brightness as Rec. 601 luma (a mid-dark green is
+    /// dark by it, light by Rec. 709) and ignores the page colour's alpha.
+    #[test]
+    fn cut_guide_ink_uses_rec_601_luma_and_ignores_alpha() {
+        let ink = |bg: Color| {
+            let mut s = PrintSettings {
+                layout: LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(200.0, 150.0)], gap: 9.0 }),
+                ..PrintSettings::default()
+            };
+            s.options.cut_guides = CutGuides::Lines;
+            s.options.background = bg;
+            s.build(&ids(1)).unwrap().pages[0].cells.iter().find_map(|c| match &c.kind {
+                CellKind::Graphic(g) => g.fill,
+                _ => None,
+            })
+        };
+        // 0.299·0 + 0.587·200 + 0.114·0 = 117.4 (Rec. 709: 143.0)
+        assert_eq!(ink([0, 200, 0, 255]), Some(lcc_layout::WHITE));
+        // 0.299·200 + 0.587·200 + 0.114·0 = 177.2 (Rec. 709: 185.6): light on both
+        assert_eq!(ink([200, 200, 0, 255]), Some(lcc_layout::BLACK));
+        // the alpha channel is not part of the brightness: a dark transparent page still gets white guides
+        assert_eq!(ink([10, 10, 10, 0]), Some(lcc_layout::WHITE));
+        assert_eq!(ink([250, 250, 250, 0]), Some(lcc_layout::BLACK));
+    }
+
+    /// Where Cut Guides crop marks go: each corner's two marks point out from the photo, along
+    /// its edges extended, 2 pt away and 9 pt long, and sit outside the photo.
+    #[test]
+    fn crop_mark_cut_guides_point_away_from_the_photo() {
+        let page = Page::new(inch(8.5, 11.0));
+        let photo = Rect::new(100.0, 200.0, 150.0, 100.0);
+        let marks: Vec<Rect> = cut_guide_cells(CutGuides::CropMarks, &page, &[photo], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert_eq!(marks.len(), 8);
+        let (gap, len, half) = (CUT_MARK_GAP_PT, CUT_MARK_PT, CUT_LINE_PT / 2.0);
+        let near = |a: &Rect, b: Rect| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3 && (a.w - b.w).abs() < 1e-3 && (a.h - b.h).abs() < 1e-3;
+        // (corner x, corner y, direction out of the photo)
+        for (x, y, dx, dy) in [(100.0f32, 200.0f32, -1.0f32, -1.0f32), (250.0, 200.0, 1.0, -1.0), (100.0, 300.0, -1.0, 1.0), (250.0, 300.0, 1.0, 1.0)]
+        {
+            let hx = if dx < 0.0 { x - gap - len } else { x + gap };
+            let vy = if dy < 0.0 { y - gap - len } else { y + gap };
+            let horizontal = Rect::new(hx, y - half, len, CUT_LINE_PT);
+            let vertical = Rect::new(x - half, vy, CUT_LINE_PT, len);
+            assert!(marks.iter().any(|m| near(m, horizontal)), "horizontal mark at ({x}, {y}): {marks:?}");
+            assert!(marks.iter().any(|m| near(m, vertical)), "vertical mark at ({x}, {y}): {marks:?}");
+        }
+        // a photo flush with the page edge: marks that would lie off the page are cut to it or dropped
+        let flush = Rect::new(0.0, 0.0, 612.0, 100.0);
+        let edge: Vec<Rect> = cut_guide_cells(CutGuides::CropMarks, &page, &[flush], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert!(!edge.is_empty() && edge.len() < 8, "{edge:?}");
+        for m in &edge {
+            assert!(m.x >= 0.0 && m.y >= 0.0 && m.right() <= 612.0 && m.bottom() <= 792.0 && m.w > 0.0 && m.h > 0.0, "{m:?} is off the page");
+        }
+        // no mark enters the photo or touches its corner
+        for m in &marks {
+            let inside = m.x < photo.right() && m.right() > photo.x && m.y < photo.bottom() && m.bottom() > photo.y;
+            assert!(!inside, "{m:?} overlaps the photo");
+        }
+        // lines: a hairline on each photo edge, full page across
+        let lines: Vec<Rect> = cut_guide_cells(CutGuides::Lines, &page, &[photo], lcc_layout::BLACK).into_iter().map(|c| c.rect).collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().any(|r| near(r, Rect::new(100.0 - half, 0.0, CUT_LINE_PT, 792.0))));
+        assert!(lines.iter().any(|r| near(r, Rect::new(0.0, 300.0 - half, 612.0, CUT_LINE_PT))));
+    }
+
+    /// Lines at and just past the page edge, and edges that are the same line within 0.01 pt.
+    #[test]
+    fn cut_guide_lines_deduplicate_and_stay_on_the_page() {
+        let page = Page::new(inch(8.5, 11.0));
+        let lines = |photos: &[Rect]| -> Vec<Rect> {
+            cut_guide_cells(CutGuides::Lines, &page, photos, lcc_layout::BLACK).into_iter().map(|c| c.rect).collect()
+        };
+        let vertical = |v: &[Rect]| v.iter().filter(|r| r.h > r.w).count();
+        // two photos side by side: the shared edge is one line unless the edges differ by 0.01 pt or more
+        let pair = |gap: f32| [Rect::new(100.0, 100.0, 100.0, 50.0), Rect::new(200.0 + gap, 100.0, 100.0, 50.0)];
+        assert_eq!(vertical(&lines(&pair(0.0))), 3);
+        assert_eq!(vertical(&lines(&pair(0.005))), 3, "0.005 pt apart is the same line");
+        assert_eq!(vertical(&lines(&pair(0.02))), 4, "0.02 pt apart are two lines");
+        // an edge exactly on the page edge is drawn, half of it on the page; just past it is not
+        let flush = lines(&[Rect::new(0.0, 0.0, 612.0, 792.0)]);
+        assert_eq!(flush.len(), 4, "{flush:?}");
+        for r in &flush {
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 612.0 && r.bottom() <= 792.0, "{r:?} is off the page");
+            assert!(r.w.min(r.h) > 0.0);
+        }
+        assert!(lines(&[Rect::new(612.1, 792.1, 10.0, 10.0)]).iter().all(|r| r.x < 612.0 && r.y < 792.0));
+        assert_eq!(lines(&[Rect::new(612.1, 792.1, 10.0, 10.0)]).len(), 0);
+    }
+
+    /// Black ink on a light page, white on a dark one; 127/128 is the boundary.
+    #[test]
+    fn cut_guide_ink_follows_the_page_brightness() {
+        let ink = |bg: Color| {
+            let mut s = PrintSettings {
+                layout: LayoutStyle::PicturePackage(PackageSpec { cells: vec![Size::new(200.0, 150.0)], gap: 9.0 }),
+                ..PrintSettings::default()
+            };
+            s.options.cut_guides = CutGuides::Lines;
+            s.options.background = bg;
+            let doc = s.build(&ids(1)).unwrap();
+            doc.pages[0].cells.iter().find_map(|c| match &c.kind {
+                CellKind::Graphic(g) => g.fill,
+                _ => None,
+            })
+        };
+        assert_eq!(ink(lcc_layout::WHITE), Some(lcc_layout::BLACK), "the default page");
+        assert_eq!(ink(PageOptions::default().background), Some(lcc_layout::BLACK));
+        assert_eq!(ink([127, 127, 127, 255]), Some(lcc_layout::WHITE), "just below mid-grey");
+        assert_eq!(ink([129, 129, 129, 255]), Some(lcc_layout::BLACK), "just above");
+        assert_eq!(ink([128, 128, 128, 255]), Some(lcc_layout::BLACK), "mid-grey takes black: the threshold is `< 128`");
+        assert_eq!(ink([0, 0, 0, 255]), Some(lcc_layout::WHITE));
+        assert_eq!(ink([255, 0, 0, 255]), Some(lcc_layout::WHITE), "red is dark (luma 76)");
+        assert_eq!(ink([0, 255, 0, 255]), Some(lcc_layout::BLACK), "green is light (luma 150)");
+    }
     #[test]
     fn japanese_papers_answer_to_their_customary_names() {
         assert_eq!(paper("L判").map(|p| p.key), Some("l"));
+        assert_eq!(paper("l判").map(|p| p.key), Some("l"), "any case");
         assert_eq!(paper(" はがき ").map(|p| p.key), Some("postcard"));
         assert_eq!(paper("2L").map(|p| p.key), Some("2l"));
         let card = paper("名刺").unwrap().size;
         assert!((card.w - 55.0 * 72.0 / 25.4).abs() < 0.01 && card.h > card.w);
         assert!(paper("nope").is_none());
+        assert!(paper("").is_none() && paper("  ").is_none());
+        // every customary name resolves to a paper that exists, and every paper answers to its key
+        for (alias, key) in PAPER_ALIASES {
+            assert_eq!(paper(alias).map(|p| p.key), Some(*key), "alias {alias}");
+        }
+        for p in PAPERS {
+            assert_eq!(paper(p.key), Some(*p), "{}", p.key);
+            assert_eq!(paper(&p.key.to_uppercase()), Some(*p), "{} in capitals", p.key);
+        }
+        let keys: Vec<&str> = PAPERS.iter().map(|p| p.key).collect();
+        assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "paper keys are unique");
+    }
+
+    /// The Japanese photo and card sizes, in millimetres, by their customary names.
+    #[test]
+    fn japanese_paper_sizes_are_the_customary_ones() {
+        for (name, w, h) in [
+            ("L判", 89.0, 127.0),
+            ("2L判", 127.0, 178.0),
+            ("KG判", 102.0, 152.0),
+            ("はがき", 100.0, 148.0),
+            ("往復はがき", 148.0, 200.0),
+            ("六切", 203.0, 254.0),
+            ("四切", 254.0, 305.0),
+            ("名刺", 55.0, 91.0),
+        ] {
+            let p = paper(name).unwrap_or_else(|| panic!("{name}"));
+            let mm = |pt: f32| pt * 25.4 / 72.0;
+            assert!((mm(p.size.w) - w).abs() < 0.01 && (mm(p.size.h) - h).abs() < 0.01, "{name}: {:?}", p.size);
+            assert!(p.label.contains(&format!("{w:.0} × {h:.0} mm")), "{name}: label {}", p.label);
+        }
+    }
+
+    /// The numeric limits of the settings: at, just below and just above each.
+    #[test]
+    fn settings_limits_are_pinned_at_their_edges() {
+        let ok = |f: &dyn Fn(&mut PrintSettings)| {
+            let mut s = PrintSettings::default();
+            f(&mut s);
+            s.validate().is_ok()
+        };
+        // resolution 36–1200 ppi
+        assert!(!ok(&|s| s.job.dpi = 35.99) && ok(&|s| s.job.dpi = 36.0) && ok(&|s| s.job.dpi = 36.01));
+        assert!(ok(&|s| s.job.dpi = 1199.99) && ok(&|s| s.job.dpi = 1200.0) && !ok(&|s| s.job.dpi = 1200.01));
+        assert!(!ok(&|s| s.job.dpi = f32::INFINITY) && !ok(&|s| s.job.dpi = f32::NEG_INFINITY) && !ok(&|s| s.job.dpi = 0.0));
+        // copies 1–999
+        assert!(!ok(&|s| s.job.copies = 0) && ok(&|s| s.job.copies = 1) && ok(&|s| s.job.copies = 2));
+        assert!(ok(&|s| s.job.copies = 998) && ok(&|s| s.job.copies = 999) && !ok(&|s| s.job.copies = 1000));
+        assert!(!ok(&|s| s.job.copies = u32::MAX));
+        // print adjustment −100–100 and font size 2–72 pt
+        assert!(ok(&|s| s.job.color.brightness = 100.0) && !ok(&|s| s.job.color.brightness = 100.01));
+        assert!(ok(&|s| s.job.color.brightness = -100.0) && !ok(&|s| s.job.color.brightness = -100.01) && ok(&|s| s.job.color.brightness = 99.99));
+        assert!(ok(&|s| s.job.color.contrast = -100.0) && !ok(&|s| s.job.color.contrast = -100.01));
+        assert!(ok(&|s| s.job.color.contrast = 100.0) && !ok(&|s| s.job.color.contrast = 100.01) && ok(&|s| s.job.color.contrast = -99.99));
+        assert!(!ok(&|s| s.job.color.brightness = f32::NAN) && !ok(&|s| s.job.color.brightness = f32::INFINITY));
+        assert!(!ok(&|s| s.options.font_size = 1.99) && ok(&|s| s.options.font_size = 2.0));
+        assert!(ok(&|s| s.options.font_size = 72.0) && !ok(&|s| s.options.font_size = 72.01));
+        // identity plate size 2–400 pt, opacity a finite number
+        let plate = |size: f32, opacity: f32| IdentityPlate { text: "x".into(), size, opacity, ..Default::default() };
+        assert!(!ok(&|s| s.options.identity_plate = Some(plate(1.99, 1.0))) && ok(&|s| s.options.identity_plate = Some(plate(2.0, 1.0))));
+        assert!(ok(&|s| s.options.identity_plate = Some(plate(400.0, 1.0))) && !ok(&|s| s.options.identity_plate = Some(plate(400.01, 1.0))));
+        assert!(!ok(&|s| s.options.identity_plate = Some(plate(10.0, f32::NAN))) && !ok(&|s| s.options.identity_plate = Some(plate(f32::NAN, 1.0))));
+        assert!(ok(&|s| s.options.identity_plate = Some(plate(10.0, 5.0))), "an opacity past 1 is clamped, not refused");
+        // a custom package: at most MAX_PAGES pages, each within the cell limit
+        let pages = |n: usize| LayoutStyle::CustomPackage { pages: vec![PageLayout::default(); n] };
+        assert!(ok(&|s| s.layout = pages(lcc_layout::MAX_PAGES)) && !ok(&|s| s.layout = pages(lcc_layout::MAX_PAGES + 1)));
+        let cells = |n: usize| LayoutStyle::CustomPackage {
+            pages: vec![PageLayout { cells: vec![Cell::photo(Rect::new(0.0, 0.0, 10.0, 10.0)); n], guides: Vec::new() }],
+        };
+        assert!(ok(&|s| s.layout = cells(lcc_layout::MAX_CELLS)) && !ok(&|s| s.layout = cells(lcc_layout::MAX_CELLS + 1)));
+        let json = serde_json::to_string(&PrintSettings { layout: pages(lcc_layout::MAX_PAGES + 1), ..PrintSettings::default() }).unwrap();
+        assert!(PrintSettings::from_json(&json).is_err(), "hostile settings are refused when read");
+    }
+
+    /// Photos × pages is bounded before any page is copied: a hostile package and a long photo
+    /// list can't ask for millions of page copies, and the page limit itself is the boundary.
+    #[test]
+    fn page_count_is_capped_before_pages_are_copied() {
+        let one = vec![PageLayout { cells: vec![Cell::photo(Rect::new(0.0, 0.0, 10.0, 10.0))], guides: Vec::new() }];
+        let many = vec![one[0].clone(); 2_000];
+        // repeat one: photos × templates over the limit is refused outright (10 million pages)
+        assert!(fill(&many, &ids(5_000), true).is_err());
+        assert!(fill(&many, &ids(1), true).is_ok_and(|p| p.len() == 2_000));
+        assert!(fill(&many, &ids(2), true).is_err());
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES), true).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES + 1), true).is_err());
+        // one photo per cell: the same boundary
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES), false).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&one, &ids(lcc_layout::MAX_PAGES + 1), false).is_err());
+        // through build: a grid of one cell, 2000 photos and 2001
+        let s = PrintSettings::default();
+        assert_eq!(s.build(&ids(lcc_layout::MAX_PAGES)).unwrap().pages.len(), lcc_layout::MAX_PAGES);
+        assert!(s.build(&ids(lcc_layout::MAX_PAGES + 1)).is_err());
+        // several templates alternate past the limit in the second pass too
+        let two = vec![one[0].clone(), one[0].clone()];
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES), false).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES + 1), false).is_err());
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES / 2), true).is_ok_and(|p| p.len() == lcc_layout::MAX_PAGES));
+        assert!(fill(&two, &ids(lcc_layout::MAX_PAGES / 2 + 1), true).is_err());
+        let mut rep = PrintSettings { layout: LayoutStyle::CustomPackage { pages: one }, ..PrintSettings::default() };
+        rep.image.repeat_one = true;
+        assert!(rep.build(&ids(lcc_layout::MAX_PAGES)).is_ok() && rep.build(&ids(lcc_layout::MAX_PAGES + 1)).is_err());
+    }
+
+    /// A Single Image grid holds at most MAX_CELLS cells a page: refused before the page is copied
+    /// once per photo (a 100 × 100 grid, repeated for 2000 photos, would be 20 million cells).
+    #[test]
+    fn a_grid_past_the_cell_limit_is_refused_before_it_is_copied() {
+        let grid = |rows: u32, cols: u32, repeat: bool| {
+            let mut s = PrintSettings { layout: LayoutStyle::SingleImage { grid: Grid::new(rows, cols) }, ..PrintSettings::default() };
+            s.image.repeat_one = repeat;
+            s
+        };
+        // 100 × 20 = 2000 cells is the limit, 100 × 21 is one row over (one photo cell past it)
+        assert_eq!(grid(100, 20, false).build(&ids(1)).unwrap().pages[0].cells.len(), lcc_layout::MAX_CELLS);
+        let e = grid(100, 21, false).build(&ids(1)).unwrap_err().to_string();
+        assert!(e.contains("2100") && e.contains("2000"), "{e}");
+        assert!(grid(100, 21, false).build(&[]).is_err(), "even with no photos to place");
+        // the hostile case: the largest grid, a photo per page, the most photos
+        let start = std::time::Instant::now();
+        for repeat in [true, false] {
+            assert!(grid(100, 100, repeat).build(&ids(MAX_PHOTOS)).is_err(), "repeat {repeat}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "refused up front: {:?}", start.elapsed());
+        // 40 × 50 is the limit too: a page of them still repeats a photo per page
+        assert_eq!(grid(40, 50, true).build(&ids(3)).unwrap().pages.len(), 3);
     }
 }
