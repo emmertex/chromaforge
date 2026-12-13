@@ -2433,6 +2433,27 @@ pub struct KeywordCategoryProposal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
+    /// settings of what it sends (Lightroom Classic's Publishing Manager).
+    #[cfg(not(target_arch = "wasm32"))]
+    PublishService {
+        form: Box<crate::panels::publish::Form>,
+        opts: lcc_engine::export::ExportOptions,
+        full_size: bool,
+        resize: lcc_engine::export::Resize,
+        limit_kb: u32,
+        /// The export settings as the dialog opened with them (`app.export` params): Save asks to republish when
+        /// they changed.
+        was: serde_json::Value,
+    },
+    /// After a publish service's export settings changed: send its published photos again with them (Lightroom
+    /// Classic asks the same when its Publishing Manager's settings change).
+    #[cfg(not(target_arch = "wasm32"))]
+    PublishRepublish {
+        service: String,
+        name: String,
+        photos: usize,
+    },
     /// Tools ▸ Crop Guide Overlay ▸ Choose Overlays to Cycle…: the guides `view.cropOverlay` visits.
     CropOverlays {
         picked: Vec<CropOverlay>,
