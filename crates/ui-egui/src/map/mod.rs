@@ -1,5 +1,6 @@
 mod info;
 mod side;
+pub(crate) use side::download_done;
 #[cfg(test)]
 mod tests;
 pub mod tiles;
@@ -63,8 +64,29 @@ pub struct LoadedTrack {
     pub shown: bool,
 }
 
+/// Why a place search gave no answer. The geocoding crate's messages are English, so a request it
+/// refuses before sending anything ([`lcc_geo::GeoError::Invalid`]: empty or over-long search text,
+/// a geocoding server address a search can't use) is told apart here and worded through `tr`.
+#[derive(Debug, PartialEq)]
+pub enum SearchFailure {
+    Refused,
+    Failed(String),
+}
+
+impl From<String> for SearchFailure {
+    fn from(e: String) -> Self {
+        SearchFailure::Failed(e)
+    }
+}
+
+impl From<&str> for SearchFailure {
+    fn from(e: &str) -> Self {
+        SearchFailure::Failed(e.to_string())
+    }
+}
+
 pub enum Job {
-    Search(Receiver<Result<Vec<(String, LatLon)>, String>>),
+    Search(Receiver<Result<Vec<(String, LatLon)>, SearchFailure>>),
     Geocode(Receiver<Result<Value, String>>),
 }
 
@@ -124,7 +146,8 @@ pub struct MapUi {
     pub glide: Option<Glide>,
     pub last_selection: Option<Vec<u64>>,
     pub canvas: Option<egui::Rect>,
-    pub(crate) names: Option<Option<std::sync::Arc<lcc_geo::geocode::GeoNames>>>,
+    /// The place names the info box shows the map centre's place from.
+    pub(crate) names: lcc_geo::geocode::GeoNamesCache,
     centre_name: Option<(LatLon, Option<String>)>,
     pins_cache: Option<(u64, usize, String, i64, std::sync::Arc<Vec<lcc_geo::Cluster<u64>>>)>,
 }
@@ -173,7 +196,7 @@ impl Default for MapUi {
             glide: None,
             last_selection: None,
             canvas: None,
-            names: None,
+            names: lcc_geo::geocode::GeoNamesCache::default(),
             centre_name: None,
             pins_cache: None,
         }
