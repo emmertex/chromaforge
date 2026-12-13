@@ -2827,6 +2827,7 @@
   "Publish Services": "發佈服務",
   "Publish Status": "發佈狀態",
   "Publish collections to a folder kept in sync.": "將收藏集發佈到保持同步的資料夾。",
+  "Publish only the top photo of each stack": "只發佈每個堆疊的頂端照片",
   "Publish services need a catalog on disk.": "發佈服務需要磁碟上的目錄。",
   "Published": "已發佈",
   "Published Photo Comments": "已發佈照片的留言",

@@ -2860,6 +2860,7 @@
   "Publish Services": "Julkaisupalvelut",
   "Publish Status": "Julkaisun tila",
   "Publish collections to a folder kept in sync.": "Julkaise kokoelmat kansioon, joka pidetään synkronoituna.",
+  "Publish only the top photo of each stack": "Julkaise vain kunkin pinon päällimmäinen kuva",
   "Publish services need a catalog on disk.": "Julkaisupalvelut vaativat levyllä olevan katalogin.",
   "Published": "Julkaistu",
   "Published Photo Comments": "Julkaistujen kuvien kommentit",

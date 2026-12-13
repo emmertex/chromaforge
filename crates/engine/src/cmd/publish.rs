@@ -1242,14 +1242,14 @@ fn review_comments(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "publish.services", "Publish Services", [], None,
-            "{} → {services: [{id, kind, name, settings, export, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
+            "{} → {services: [{id, kind, name, settings, export, stackTopsOnly, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
             always, |s, _| services(s)),
         cmd!(
             "publish.createService",
             "Set Up Publish Service…",
             [],
             None,
-            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px)}: also makes the service's collection set → the service",
+            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px), stackTopsOnly?: bool (publish only the top photo of each stack; default false)}: also makes the service's collection set → the service",
             always,
             create_service
         ),
@@ -1258,7 +1258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Publish Service",
             [],
             None,
-            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
+            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, stackTopsOnly?: bool, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
             always,
             update_service
         ),
