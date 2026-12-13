@@ -1586,7 +1586,7 @@ fn print_slideshow_and_web_gallery_exports_stop_from_their_rows() {
     app.tasks.start_delay = Some(Duration::from_millis(300));
     app.run("slideshow.exportPdf", json!({"dir": dir.to_string_lossy(), "width": 64, "height": 48, "name": "Show"})).unwrap();
     stop(&mut app, "slideshow");
-    let last = app.ui.slides.export_last.clone().unwrap();
+    let last = app.run("slideshow.exportStatus", json!({})).unwrap();
     assert!(last["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{last}");
     assert!(!app.ui.slides.export_busy);
 

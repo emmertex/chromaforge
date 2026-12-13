@@ -13,9 +13,15 @@ import { Aside } from '@astrojs/starlight/components';
 - **PDF**: a page per slide with duration and fade transitions for a viewer's presentation mode.
 - **JPEG**: `name-001.jpg`, `-002.jpg`… into a folder.
 - **Video**: H.264 + AAC in MP4, or ProRes in MOV; includes fades, pan and zoom, overlays, titles and the mixed music.
-- Playback and export use the same renderer, so they match.
-- Runs in the background (activity stack); a cancelled export leaves no partial file; a photo that cannot be rendered stops the export and the message says why.
-- From a script or the command line: the `slideshow.export` command.
+- Playback and export share the layout and the timing (the same slide, photo and margin rectangles, the same fades) but not the drawing code: the on-screen show is painted by the app's own screen painter, an export is composed by the export renderer, so a shadow, a stroke, stars or text can differ slightly. The slide preview (`slideshow.renderSlide`) draws a slide exactly as the export will.
+- Runs in the background (activity stack); a cancelled or failed export leaves no partial file and leaves every file that was already there as it was; a photo that cannot be rendered stops the export, removes the frames already written, and the message names the photo and says why. The files are written under hidden `.name.part` names and moved into place together when the last one is done.
+- A file with the same name in the folder is replaced, and the result lists it (`replaced`). Frames left by an earlier, longer JPEG sequence of the same name (`name-004.jpg` after a three-slide show) are not deleted; the result lists them as `stale`, so you can remove them before you open the folder as an image sequence.
+- An export never writes over one of your photos' own files (or their sidecars): if a file it would write is one of them, it stops before writing anything and names it.
+- File names are kept exactly as you give them. A name with a character a file name can't hold (`/ \ : * ? " < > |`), one that starts or ends with a dot, one longer than 235 bytes (a character is one to four), or a Windows device name such as `CON` is refused, not changed; so is a `path` whose extension is not lower case (`Show.PDF`) or whose file name has blanks around it. When you give no name, the saved slideshow's name or the folder's name is used, made safe by the same rule (a forbidden character becomes `_`, a device name gets a `_`, a long name is cut) and never refused.
+- A video is at most 4096 pixels a side (4096 × 2304 pixels in all).
+- A backdrop picture that can't be read stops the export; the slide preview refuses it too.
+- From a script or the command line: the `slideshow.export` command. `size` is the long side of the slide (a video too; the buttons' `exportJpeg`, `exportPdf` and `exportVideo` commands take the same); give `size` or `width` and `height`, not both. A misspelled parameter or setting is refused with the names that are valid. Without a window, `template` names a built-in template or one in the earlier templates folder.
+- If the export stops unexpectedly (a bug), the app says so, drops its activity row and lets you start the next export.
 - 🟡 Other codecs (AV1, WebM) are not made.
 
 <NeedsImage what="A slideshow video playing in an external player, with a fade between slides" />

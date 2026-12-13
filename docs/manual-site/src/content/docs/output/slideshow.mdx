@@ -10,13 +10,13 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 - Open: **Slideshow** in the module bar. Plays the photos in the filmstrip ("Use: All Filmstrip Photos").
-- **Template Browser** (left): Default, Caption and Rating, Crop to Fill, Exif Metadata, Simple, Widescreen. **Save Template** keeps your own. **Import Template…** and **Export Template…** (under the list) read and write template files.
-- Slideshow settings and templates made before the app had only this module are brought over once, as templates in the **Imported** folder.
-- **Saved Slideshows**: **Create Saved Slideshow** stores it as a collection.
+- **Template Browser** (left): Default, Caption and Rating, Crop to Fill, Exif Metadata, Simple, Widescreen. **Save Template** keeps your own: a name that another template already has (in any case, built-in ones too) is refused, except the one applied, which it updates; **New Template…** in the Slideshow menu refuses a taken name the same way. **Import Template…** and **Export Template…** (under the list) read and write template files.
+- Slideshow settings and templates made before the app had only this module are brought over as templates in the **Imported** folder, the first time you use the Slideshow with a library open (never before a library is open): the settings the app keeps for every library once, and the ones only a library has once for that library, and the template files once. A message says when something did not come over, and **Earlier settings not brought over** under the template list names each; the list stays there from one session to the next. What the module has no setting for is left behind: an identity plate's colour or picture, a watermark picture and its styling, a text shadow's strength, the rating stars' position, a template's description, a date format in a text overlay. A token in a text overlay that the module doesn't have (`{folder}`, `{city}`…) stays as typed, so you can see and replace it. A template's background picture is looked up in the library that is open when the template files are brought over.
+- **Saved Slideshows**: **Create Saved Slideshow** stores it as a collection. Saved slideshows from before the catalog kept them move into it when a library is open; one that cannot be moved yet (a read-only catalog, a full disk) stays in the list marked "not in the catalog yet", with a message the first time, and is tried again later.
 - **Options**: Zoom to Fill Frame, Stroke Border, Cast Shadow (opacity, offset, radius, angle).
 - **Layout**: Show Guides, margins linked (**Link All**) or per side, aspect preview (Screen and others).
 - **Overlays**: Identity Plate, Rating Stars, Watermark text, text overlays with tokens (**Add Text**, **Tokens**), on the photo or the slide, with shadow.
-- **Backdrop**: Background Color, Color Wash, Background Image with opacity.
+- **Backdrop**: Background Color, Color Wash, Background Image with opacity. A picture that cannot be read is said on the slide in the module, and an export refuses it.
 - **Titles**: **Intro Screen** and **Ending Screen** (colour, identity plate or text).
 - **Playback**: Manual Slideshow, slide and fade durations, fade colour, Random Order, Repeat Slideshow, Pan and Zoom, Draft Quality.
 - **Music**: **Soundtrack** (WAV, FLAC, Ogg Vorbis; **Add**), **Fit to Music**, Volume, Balance. 🟡 MP3 and AAC are not decoded.
