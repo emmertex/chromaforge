@@ -72,6 +72,8 @@ pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+pub use lcc_peer::{AddressProblem, parse_address};
+
 fn other(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
 }
@@ -802,8 +804,10 @@ fn base_status(s: &mut Session) -> Result<Value> {
         "name": stored.as_ref().map_or_else(default_device_name, |s| s.identity.name.clone()),
         "finding": false,
         "found": [],
-        "paired": stored.map(|s| s.peers.iter().map(|p| json!({"deviceId": p.device_id, "name": p.name, "online": false, "pairedAt": p.paired_at})).collect::<Vec<_>>()).unwrap_or_default(),
+        "paired": stored.map(|s| s.peers.iter().map(|p| json!({"deviceId": p.device_id, "name": p.name, "online": false, "pairedAt": p.paired_at, "address": p.address})).collect::<Vec<_>>()).unwrap_or_default(),
         "pairing": null,
+        "port": null,
+        "addresses": [],
     }))
 }
 
@@ -890,6 +894,24 @@ pub(crate) fn unpair(s: &mut Session, device: &str) -> Result<Value> {
     if let Some(h) = &s.device_sync.hub {
         lock(&h.offers).retain(|o| o.peer.device_id != device);
         lock(&h.links).remove(device);
+    }
+    status(s)
+}
+
+/// The address ("host:port") a paired device is tried at when the network doesn't announce it, as typed (empty
+/// clears it). Refused if it isn't a host and a port from 1 to 65535.
+pub(crate) fn set_address(s: &mut Session, device: &str, typed: &str) -> Result<Value> {
+    let address = lcc_peer::parse_address(typed).map_err(other)?;
+    match &s.device_sync.service {
+        Some(svc) => svc.set_address(device, address).map_err(other)?,
+        None => {
+            let path = s.device_sync.store_path.clone().ok_or_else(|| EngineError::Other("sync needs a settings folder".into()))?;
+            let mut store = s.device_sync.stored().ok_or_else(|| EngineError::Other("no device is paired".into()))?;
+            if !store.set_address(device, address) {
+                return Err(EngineError::Other(format!("no paired device `{device}`")));
+            }
+            store.save_merged(&path, None).map_err(other)?;
+        }
     }
     status(s)
 }

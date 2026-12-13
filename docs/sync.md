@@ -145,7 +145,7 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 
 ## Files on disk
 
-- `Chromaforge/sync/peers.json`: device identity and paired peers.
+- `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local addresses as `addresses` (`ip:port`), shown under This Device. An optional per-peer `address`, set in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a reply makes it online for 90 s, a failure drops it at once; pairing again keeps it; connections still go through the paired handshake).
 - `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
 - `<catalogue>/sync/previews.json`: previews kept on open, by photo key: last viewed (Unix ms) and size.
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
@@ -157,6 +157,6 @@ Tracked in [gaps.md](gaps.md) (gaps 31–33):
 - Virtual copies, versions, history, and hierarchical keyword trees do not sync.
 - Requires matching `lcc_sync::proto::VERSION` (3 since thumbnails; older refused with "update the app on both devices") and `lcc_sync::proto::release_line` (first two version numbers; patch releases sync, #1294). Pairing `lcc-peer-v2` (≥26.47.0) rejects ≤26.46 ("connection closed" on older peer).
 - Max clock skew: 5 minutes (refused with error beyond that).
-- LAN only; mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
+- mDNS is LAN only (devices across a VPN need a manual `address`); mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
 - Re-importing identical bytes maps to the existing photo, not a new one.
 - Tested over loopback on a single machine only; untested between separate physical devices.
