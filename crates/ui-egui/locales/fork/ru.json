@@ -2823,6 +2823,7 @@
   "Publish Services": "Службы публикации",
   "Publish Status": "Состояние публикации",
   "Publish collections to a folder kept in sync.": "Публикуйте коллекции в папку, которая поддерживается в актуальном состоянии.",
+  "Publish only the top photo of each stack": "Публиковать только верхнее фото каждой стопки",
   "Publish services need a catalog on disk.": "Службам публикации нужен каталог на диске.",
   "Published": "Опубликовано",
   "Published Photo Comments": "Комментарии к опубликованным фото",

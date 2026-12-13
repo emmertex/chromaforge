@@ -33,12 +33,18 @@ fn save(s: &mut Session, dir: &std::path::Path, cfg: &PublishConfig, c: &str) ->
     cfg.save(dir).map_err(|e| bad(c, e.to_string()))?;
     s.catalog.set_publish_services(service_names(cfg));
     s.publish_albums = published_albums(cfg);
+    s.publish_stack_tops = stack_tops_services(cfg);
     Ok(())
 }
 
 /// Each published collection's album and its service id.
 fn published_albums(cfg: &PublishConfig) -> std::collections::HashMap<AlbumId, String> {
     cfg.services.iter().flat_map(|x| x.collections.iter().map(move |c| (c.album, x.id.clone()))).collect()
+}
+
+/// The services that publish only the top photo of each stack.
+fn stack_tops_services(cfg: &PublishConfig) -> std::collections::HashSet<String> {
+    cfg.services.iter().filter(|x| x.stack_tops_only).map(|x| x.id.clone()).collect()
 }
 
 /// Whether `album` is a published collection: kept in memory from `publish.json` (read when the library opens,
@@ -78,6 +84,7 @@ pub(crate) fn refresh_service_names(s: &mut Session) {
     let cfg = s.library.as_ref().filter(|l| l.on_disk).and_then(|l| PublishConfig::load(&l.dir).ok());
     s.catalog.set_publish_services(cfg.as_ref().map(service_names).unwrap_or_default());
     s.publish_albums = cfg.as_ref().map(published_albums).unwrap_or_default();
+    s.publish_stack_tops = cfg.as_ref().map(stack_tops_services).unwrap_or_default();
 }
 
 /// `service`: a service id, or its name.
@@ -113,9 +120,10 @@ struct Counts {
     library: u64,
     revision: u64,
     fingerprints: std::collections::HashMap<PhotoId, String>,
-    /// Per service id and collection: the status, and the minute it holds for (`Some` for a smart collection
-    /// whose rules use today's date).
-    statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, std::sync::Arc<lcc_publish::Status>)>,
+    /// Per service id and collection: the status, the minute it holds for (`Some` for a smart collection whose
+    /// rules use today's date) and whether it left out the photos under each stack's top.
+    #[allow(clippy::type_complexity)]
+    statuses: std::collections::HashMap<(String, AlbumId), (Option<String>, bool, std::sync::Arc<lcc_publish::Status>)>,
     /// Per service id and collection: the published photos as a set, for the status it was made from.
     published:
         std::collections::HashMap<(String, AlbumId), (std::sync::Arc<lcc_publish::Status>, std::sync::Arc<std::collections::HashSet<PhotoId>>)>,
@@ -164,14 +172,16 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
     }
     // the clock smart rules count back from (`rules::now`), to the minute, as the grid's relative-date views
     let minute = crate::albums_depend_on_clock(cat, vec![album]).then(|| crate::clock_minute(&lcc_catalog::rules::now()).to_owned());
+    let tops_only = s.publish_stack_tops.contains(service);
     let key = (service.to_owned(), album);
-    if let Some((m, st)) = c.statuses.get(&key)
+    if let Some((m, t, st)) = c.statuses.get(&key)
         && *m == minute
+        && *t == tops_only
     {
         return st.clone();
     }
     let (fingerprints, worked) = (&mut c.fingerprints, &mut c.fingerprints_worked);
-    let st = std::sync::Arc::new(lcc_publish::status_with(cat, service, album, &mut |p| {
+    let st = std::sync::Arc::new(lcc_publish::status_with(cat, service, album, tops_only, &mut |p| {
         fingerprints
             .entry(p.id)
             .or_insert_with(|| {
@@ -181,7 +191,7 @@ pub(crate) fn counted(s: &Session, service: &str, album: AlbumId) -> std::sync::
             .clone()
     }));
     c.collections_counted += 1;
-    c.statuses.insert(key, (minute, st.clone()));
+    c.statuses.insert(key, (minute, tops_only, st.clone()));
     st
 }
 
@@ -233,7 +243,7 @@ fn service_json(s: &Session, svc: &ServiceConfig) -> Value {
     };
     json!({
         "id": svc.id, "kind": svc.kind, "name": svc.name, "settings": svc.settings, "export": svc.export,
-        "set": svc.set.map(|a| a.0), "collections": colls, "capabilities": caps,
+        "set": svc.set.map(|a| a.0), "collections": colls, "capabilities": caps, "stackTopsOnly": svc.stack_tops_only,
     })
 }
 
@@ -305,7 +315,8 @@ pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     album.folder = true;
     s.commit("New Publish Service", Op::AddAlbum { album })?;
     let id = cfg.alloc_id();
-    cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new() });
+    let stack_tops_only = super::bool_or(p, "stackTopsOnly", false);
+    cfg.services.push(ServiceConfig { id: id.clone(), kind, name, settings, export, set: Some(set), collections: Vec::new(), stack_tops_only });
     save(s, &dir, &cfg, C)?;
     Ok(cfg.service(&id).map(|x| service_json(s, x)).unwrap_or(Value::Null))
 }
@@ -327,6 +338,9 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(e) = p.get("export") {
         next.export = e.clone();
+    }
+    if let Some(b) = p.get("stackTopsOnly").and_then(Value::as_bool) {
+        next.stack_tops_only = b;
     }
     check(&next.kind, &next.settings, &next.export, C)?;
     if next.name != svc.name
@@ -1228,14 +1242,14 @@ fn review_comments(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "publish.services", "Publish Services", [], None,
-            "{} → {services: [{id, kind, name, settings, export, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
+            "{} → {services: [{id, kind, name, settings, export, stackTopsOnly, set, collections: [{album, name, folder, new, modified, published, toRemove}], capabilities}], kinds}",
             always, |s, _| services(s)),
         cmd!(
             "publish.createService",
             "Set Up Publish Service…",
             [],
             None,
-            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px)}: also makes the service's collection set → the service",
+            "{kind?: hardDrive (default), name?, dir: absolute folder (Hard Drive), export?: app.export params without targets (default JPEG, 2048 px), stackTopsOnly?: bool (publish only the top photo of each stack; default false)}: also makes the service's collection set → the service",
             always,
             create_service
         ),
@@ -1244,7 +1258,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Publish Service",
             [],
             None,
-            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
+            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, stackTopsOnly?: bool, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
             always,
             update_service
         ),

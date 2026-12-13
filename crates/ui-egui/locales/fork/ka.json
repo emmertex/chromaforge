@@ -3006,6 +3006,7 @@
   "Publish Services": "გამოქვეყნების სერვისები",
   "Publish Status": "გამოქვეყნების მდგომარეობა",
   "Publish collections to a folder kept in sync.": "კოლექციების გამოქვეყნება სინქრონიზებულ საქაღალდეში.",
+  "Publish only the top photo of each stack": "თითოეული დასტიდან მხოლოდ ზედა ფოტოს გამოქვეყნება",
   "Publish services need a catalog on disk.": "გამოქვეყნების სერვისებს დისკზე არსებული კატალოგი სჭირდება.",
   "Published": "გამოქვეყნებულია",
   "Published Photo Comments": "გამოქვეყნებული ფოტოების კომენტარები",
