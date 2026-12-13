@@ -51,7 +51,7 @@ pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
         })
         .filter(|(sc, _)| !taken.contains(sc))
         .collect();
-    global.sort_by_cached_key(|r| r.1.to_lowercase());
+    global.sort_by_cached_key(|r| lcc_catalog::names::name_key(&r.1));
     global.dedup();
     (own, global)
 }

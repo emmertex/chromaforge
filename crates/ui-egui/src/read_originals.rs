@@ -17,6 +17,9 @@ pub struct OriginalsState {
 
     tried: HashSet<PhotoId>,
 
+    /// `tried` holds the photos whose originals were away when last tried (issue #2236).
+    seeded: bool,
+
     idle: bool,
     running: bool,
 
@@ -28,6 +31,18 @@ pub struct OriginalsState {
 
     #[cfg(test)]
     batch: Option<usize>,
+}
+
+#[cfg(test)]
+impl OriginalsState {
+    /// Whether the photos left out across launches were taken in, and the photos left to read are listed.
+    pub(crate) fn settled(&self) -> bool {
+        self.seeded && self.idle
+    }
+
+    pub(crate) fn tried(&self, id: PhotoId) -> bool {
+        self.tried.contains(&id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +87,15 @@ pub fn tick(app: &mut LccApp) {
         app.ui.originals.idle = true;
         return;
     };
+    // the photos whose originals were away when last tried are left out, across launches (issue #2236); the look at
+    // whether they are back comes first, so those that are back are read
+    if !state.seeded {
+        let Some(left_out) = read_originals::left_out(&mut app.session) else { return };
+        let state = &mut app.ui.originals;
+        state.tried.extend(left_out);
+        state.seeded = true;
+    }
+    let state = &app.ui.originals;
 
     let (batch, next) = read_originals::next_batch(&app.session.catalog, &state.tried, batch_size(state), usize::MAX);
     if batch.is_empty() {
@@ -103,9 +127,12 @@ pub fn tick(app: &mut LccApp) {
     let work = move |task: lcc_engine::activity::TaskHandle| {
         task.progress(done_before, total);
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-        reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total))
+        let results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        // (which of the files that couldn't be read aren't there: looked at here, off the UI thread)
+        let away = read_originals::away(&results);
+        (results, away)
     };
-    let done = move |app: &mut LccApp, _ctx: &egui::Context, results| {
+    let done = move |app: &mut LccApp, _ctx: &egui::Context, (results, away): (Vec<_>, Vec<_>)| {
         if app.session.library_generation() != library {
             return;
         }
@@ -116,6 +143,7 @@ pub fn tick(app: &mut LccApp) {
             app.ui.originals.total = 0;
             app.ui.originals.run = None;
         }
+        read_originals::remember_away(&mut app.session, &away);
         match read_originals::apply(&mut app.session, results) {
             Ok(r) => {
                 for (id, same) in r.duplicates {

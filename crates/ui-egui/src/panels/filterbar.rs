@@ -797,7 +797,7 @@ fn column_rows<'a>(field: &str, values: &'a [Value]) -> Vec<(&'a str, u64, Strin
         .map(|(value, count)| (value, count, value_label(field, value)))
         .collect();
     if !lcc_catalog::facets::is_numeric(field) {
-        rows.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase()).then_with(|| a.2.cmp(&b.2)));
+        rows.sort_by(|a, b| lcc_catalog::names::name_order(&a.2, &b.2));
     }
     rows
 }

@@ -350,6 +350,40 @@ fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(P
     });
 }
 
+/// The `eps` of the guided filter that snaps an automatic selection's edges to the photo's.
+pub const AUTO_EDGE_EPS: f32 = 0.01;
+
+/// An AI shape drawn from its automatic selection grid, before its edges are snapped to the photo's.
+pub struct AutoGridAlpha {
+    /// The grid enlarged to the render's size.
+    pub coarse: Plane,
+    /// The sigma of the guided filter ([`guided_cross`] by the photo's log luminance, [`AUTO_EDGE_EPS`]) that
+    /// snaps it: about a grid cell.
+    pub sigma: f32,
+    /// The shape is the rest of the filtered selection (Background).
+    pub complement: bool,
+}
+
+/// What [`shape_alpha`] filters for a shape it draws from an automatic selection grid, so a renderer can run the
+/// filter itself (on a graphics card). `None` for shapes drawn another way.
+pub fn auto_grid_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, mattes: Option<&Mattes>) -> Option<AutoGridAlpha> {
+    let (shape, complement) = match shape {
+        MaskShape::Background => (&MaskShape::Subject, true),
+        s => (s, false),
+    };
+    if matches!(shape, MaskShape::People { seg: Some(_), .. } | MaskShape::Concept { seg: Some(_), .. } | MaskShape::DepthRange { .. }) {
+        return None;
+    }
+    let mattes = mattes?;
+    if !mattes.for_shape(shape).is_empty() {
+        return None;
+    }
+    let grid = mattes.auto.as_deref()?.for_shape(shape).filter(|_| crate::auto_mask::wants(shape))?;
+    let coarse = crate::auto_mask::sample(grid, frame, w, h);
+    let cell = (frame_px(frame, w) / grid.width.max(grid.height).max(1) as f32).max(1.0);
+    Some(AutoGridAlpha { coarse, sigma: 1.5 * cell, complement })
+}
+
 /// The alpha plane of one component shape. AI shapes use the source's matching `mattes`, if any.
 #[allow(clippy::too_many_arguments)]
 pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
@@ -379,14 +413,9 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
         out.map_in_place(|d| crate::depth_model::range_alpha(d, lo, hi, f));
         return out;
     }
-    if let Some(auto) = mattes.and_then(|m| m.auto.as_deref()) {
-        let grid = auto.for_shape(shape);
-        if let Some(grid) = grid.filter(|_| crate::auto_mask::wants(shape)) {
-            let coarse = crate::auto_mask::sample(grid, frame, w, h);
-            // snap the coarse grid's edges to the photo's (radius: a grid cell)
-            let cell = (frame_px(frame, w) / grid.width.max(grid.height).max(1) as f32).max(1.0);
-            return guided_cross(log_l, &coarse, 1.5 * cell, 0.01);
-        }
+    // (Background was handled above, so this is never the complement)
+    if let Some(auto) = auto_grid_alpha(shape, frame, w, h, mattes) {
+        return guided_cross(log_l, &auto.coarse, auto.sigma, AUTO_EDGE_EPS);
     }
     let mut out = Plane::new(w, h);
     let to_long = |p: Point| frame.norm_to_long(p);

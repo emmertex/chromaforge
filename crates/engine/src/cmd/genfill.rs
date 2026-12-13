@@ -373,6 +373,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.active_mask = None;
                 }
                 s.active_spot = Some(n - 1);
+                s.spot_picked = None;
                 Ok(json!({"index": n - 1, "dabs": dabs}))
             }
         ),

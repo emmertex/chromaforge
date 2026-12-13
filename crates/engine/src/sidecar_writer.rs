@@ -23,11 +23,26 @@ pub(crate) struct Job {
     pub photo: Box<lcc_catalog::Photo>,
     pub packets: crate::sidecar::Packets,
     pub stamp: String,
+    /// The sidecar as the library last saw it in step with the photo: `Some(None)` there was none, `None` the library
+    /// has no record. A sidecar there now that is neither this nor one this writer wrote was changed by another app
+    /// and not read yet: the write is skipped rather than made over it (issue #1589).
+    pub expect: Option<Option<lcc_catalog::SidecarStat>>,
 }
 
-/// A finished write: the photo, the original it was queued for, and the sidecar's path and the bytes written (`None`:
-/// skipped, the original wasn't there), or why it failed.
-pub(crate) type Done = (PhotoId, PathBuf, Result<Option<(PathBuf, Vec<u8>)>, String>);
+/// What a background write did.
+#[derive(Debug)]
+pub(crate) enum Written {
+    /// The sidecar at `path` now holds `bytes`; `stat` is the file as written, `fingerprint` the photo's state the
+    /// packet was made from (what the library is now in step with).
+    Wrote { path: PathBuf, bytes: Vec<u8>, stat: Option<lcc_catalog::SidecarStat>, fingerprint: u64 },
+    /// Skipped: the original wasn't there.
+    Gone,
+    /// Skipped: the sidecar at this path was changed by another app since the library was last in step with it.
+    ChangedOnDisk(PathBuf),
+}
+
+/// A finished write: the photo, the original it was queued for, and what the write did, or why it failed.
+pub(crate) type Done = (PhotoId, PathBuf, Result<Written, String>);
 
 #[derive(Default)]
 struct State {
@@ -45,6 +60,9 @@ struct State {
     row: Option<crate::activity::TaskHandle>,
     /// The thread has made every queued write and ended.
     exited: bool,
+    /// The sidecar each photo's last write here left, so a write queued before the library took the previous one in
+    /// doesn't take that write for another app's.
+    wrote: HashMap<PhotoId, lcc_catalog::SidecarStat>,
 }
 
 type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -158,7 +176,9 @@ impl Writer {
 }
 
 impl Drop for Writer {
-    /// The queued writes are still made (the thread ends when the queue is empty).
+    /// The queued writes are still made while the process runs (the thread ends when the queue is empty). A write the
+    /// app quit before is lost: its photo is never recorded in step, so it shows as changed in the catalog (the grid
+    /// badge, the Metadata Status filter) until its sidecar is saved.
     fn drop(&mut self) {
         self.shutdown(SHUTDOWN_LIMIT);
     }
@@ -169,7 +189,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
     // retry anyway)
     let mut row: Option<crate::activity::TaskGuard> = None;
     loop {
-        let job = {
+        let (job, own) = {
             let mut s = lock(shared);
             loop {
                 if let Some(id) = s.queue.pop_front() {
@@ -185,7 +205,8 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                         });
                         guard.progress(s.batch_done, s.batch_total);
                         s.row = Some(guard.handle());
-                        break job;
+                        let own = s.wrote.get(&id).copied();
+                        break (job, own);
                     }
                     continue;
                 }
@@ -198,7 +219,7 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
         // a panic here must not end the thread with its job counted as busy forever
         #[cfg(all(test, unix))]
         stall::wait(&job.preferred);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::sidecar::write_job(&job)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::sidecar::write_job(&job, own)))
             .unwrap_or_else(|_| Err(format!("{}: writing the sidecar failed", job.preferred.display())));
         let mut s = lock(shared);
         s.busy = s.busy.saturating_sub(1);
@@ -210,6 +231,9 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
             row = None;
         } else if let Some(r) = &row {
             r.progress(s.batch_done, s.batch_total);
+        }
+        if let Ok(Written::Wrote { stat: Some(stat), .. }) = &result {
+            s.wrote.insert(job.id, *stat);
         }
         s.done.push((job.id, job.original, result));
         shared.1.notify_all();
@@ -250,8 +274,9 @@ mod tests {
                 preferred: sidecar.clone(),
                 candidates: vec![sidecar.clone()],
                 photo: Box::new(lcc_catalog::Photo::new(PhotoId(i), lcc_catalog::Source::Demo { scene: 0 }, "p.png", "PNG", 1, 1, "s")),
-                packets: crate::sidecar::Packets { with_gps: packet.clone(), without_gps: packet.clone() },
+                packets: crate::sidecar::Packets::plain(packet.clone(), packet.clone()),
                 stamp: "s".into(),
+                expect: None,
             });
             sidecars.push(sidecar);
         }
@@ -290,8 +315,9 @@ mod tests {
             preferred: sidecar.clone(),
             candidates: vec![sidecar.clone()],
             photo: Box::new(lcc_catalog::Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.png", "PNG", 1, 1, "s")),
-            packets: crate::sidecar::Packets { with_gps: packet.clone(), without_gps: packet },
+            packets: crate::sidecar::Packets::plain(packet.clone(), packet),
             stamp: "s".into(),
+            expect: None,
         });
         // the write has started (and is held)
         while lock(&w.shared).busy == 0 {

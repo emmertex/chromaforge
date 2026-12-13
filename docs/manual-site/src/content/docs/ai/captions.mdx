@@ -20,6 +20,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## The model
 
+AI captions are off by default. Once the download finishes, turn on **Settings ▸ AI Models ▸ Write Captions with AI**. Clear it to disable captions without removing the model. Scripts can use `ml.captions.enabled {"enabled":true}`.
+
 The first run asks to download the **Florence-2** caption model (Microsoft, MIT licence, about 275 MB, the int8 build from `onnx-community/Florence-2-base-ft` on Hugging Face, pinned to one revision and checked by SHA-256). It is kept with the other models ([Models and set-up](../models/)). `ml.captions.status` says whether it is there and `ml.captions.remove` deletes it.
 
 ## Limits
@@ -29,5 +31,5 @@ The first run asks to download the **Florence-2** caption model (Microsoft, MIT 
 - The caption describes what is visible; it does not know names, places or dates.
 
 <Aside type="note" title="Scripts and agents">
-`photo.aiCaption {ids?, detail?, overwrite?, apply?, writeFiles?, wait?}` is the same command. `detail` is `short` (default), `detailed` or `paragraph`; `overwrite: true` replaces existing captions; `apply: false` only reports the captions; `writeFiles: true` writes the sidecars whatever the auto-write setting; `wait: true` returns the answer. `ml.captions.download {acknowledged: true}` fetches the model.
+`photo.aiCaption {ids?, detail?, overwrite?, apply?, writeFiles?, wait?}` is the same command. `detail` is `short`, `detailed` (default) or `paragraph`; `overwrite: true` replaces existing captions; `apply: false` only reports the captions; `writeFiles: true` writes the sidecars whatever the auto-write setting; `wait: true` returns the answer. `ml.captions.download {acknowledged: true}` fetches the model.
 </Aside>

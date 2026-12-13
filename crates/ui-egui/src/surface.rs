@@ -242,7 +242,7 @@ fn zoom_percent(app: &LccApp) -> f64 {
     }
 }
 
-fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
+pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
     let Some(spec) = ls::targets::target_spec(target) else { return };
     let v = spec.clamp(v) as f32;
     match target {
@@ -258,7 +258,7 @@ fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
         }
         "ui.removeSize" => {
             app.ui.remove_size = (v / 1000.0).clamp(0.001, 0.25);
-            if app.session.active_spot.is_some() {
+            if app.session.picked_spot().is_some() {
                 let _ = app.run("spot.update", json!({"size": app.ui.remove_size}));
             }
         }
@@ -290,8 +290,12 @@ fn begin(app: &mut LccApp, target: &str) {
     let Some(photo) = app.session.active() else { return };
     let label = label_of(target);
 
+    // Apply to Selected moves each selected photo by the dial's step from its own value. Auto Sync
+    // wins over it and needs no `ids`: the engine's live follow gives every selected photo the same
+    // value as the one on screen, as a slider drag does
     let ids: Vec<u64> = if spec.kind == TargetKind::Develop
-        && (app.surface.settings().apply_to_selected || app.session.auto_sync)
+        && app.surface.settings().apply_to_selected
+        && !app.session.auto_sync
         && app.session.selection.ids.len() > 1
         && app.session.selection.ids.contains(&photo)
     {

@@ -27,7 +27,7 @@ import Shot from '../../../components/Shot.astro';
   - A folder that cannot be listed shows the reason instead of an empty "No photos in this folder".
 - **Local**: browse any folder on disk without importing; see [Import](../import/). A folder under Local shows every photo in it, including those already in the library.
 - **Quick Collection** (`B` toggles a photo in): **Cmd/Ctrl+B** shows it, **Cmd/Ctrl+Alt+B** clears it, **Cmd/Ctrl+Shift+B** saves it as a collection.
-- **Move to Folder**, **Show in file manager**, **Delete** (to Recently Deleted), **Restore**, **Delete Permanently**, **Delete from Disk** (moves the files to the system trash; the Delete dialog acts on the photos it asked about, even if the selection changes while it is open, and a sidecar a raw and its JPEG share goes only when both files went).
+- **Move to Folder**, **Show in file manager**, **Delete** (to Recently Deleted), **Restore**, **Delete Permanently**, **Delete from Disk** (moves the files to the system trash; the Delete dialog acts on the photos it asked about, even if the selection changes while it is open, a sidecar a raw and its JPEG share goes only when both files went, and a sidecar spelled like another file's on a case-sensitive disk stays with that file. XMP writes still waiting are made first. When some files can't go to the trash, a message says how many; their photos stay in the library).
 - **Delete Rejected** removes every rejected photo; **Hide Rejected Photos** just filters them out.
 - Drag the left-panel sections to reorder; show or hide them with **View ▸ Show Sidebar Section**.
 

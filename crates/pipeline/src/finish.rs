@@ -252,13 +252,24 @@ pub const MASK_SUMS: usize = 17 + crate::colorops::LOCAL_GRADE_TERMS;
 /// pixel is pushed to black (V1 clipped shadows next to bright sky from +10). The GPU mirrors it in
 /// `finish.wgsl`. Sources: He, Sun, Tang, "Single Image Haze Removal Using Dark Channel Prior"
 /// (CVPR 2009), with own easing and veil limit.
+/// A channel is never pushed below where it started or 0 ([`dehaze_floor`]).
 #[inline]
 pub fn dehaze_v3_pixel(c: [f32; 3], dz: f32, d: f32, air: f32) -> [f32; 3] {
     let k = dz.clamp(0.0, 1.0);
     let k = k * (0.4 + 0.6 * k);
     let t = (1.0 - 0.95 * k * d).max(0.3);
     let veil = (air * (1.0 - t)).min(0.9 * c[0].min(c[1]).min(c[2]).max(0.0));
-    c.map(|v| ((v - veil) / t).max(0.0))
+    c.map(|v| dehaze_floor((v - veil) / t, v))
+}
+
+/// Positive dehaze's lower bound for a channel that was `before`: 0, or `before` itself when it was already negative.
+/// Process V13 keeps negative values through the white balance (#1718); flooring them at 0 made the smallest
+/// Dehaze (the soft edge of a mask) jump the pixel, and the GPU, whose mask alpha can be 0 where the CPU's is a
+/// hair above, rendered those pixels up to 11 levels apart. With non-negative input (every earlier process) this is
+/// the plain floor at 0.
+#[inline]
+pub fn dehaze_floor(v: f32, before: f32) -> f32 {
+    v.max(before.min(0.0))
 }
 
 /// A mask's local adjustments as the per-pixel stage uses them (alpha-weighted sums), in order:
@@ -910,7 +921,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     c = dehaze_v3_pixel(c, dz, d, air);
                 } else if dz > 0.0 {
                     let t = (1.0 - 0.95 * dz.min(1.0) * d).max(0.12);
-                    c = c.map(|v| ((v - air * (1.0 - t)) / t).max(0.0));
+                    c = c.map(|v| dehaze_floor((v - air * (1.0 - t)) / t, v));
                 } else {
                     let k = (-dz).min(1.0) * 0.7 * (0.35 + 0.65 * d);
                     c = c.map(|v| v + (air * 0.9 - v) * k);

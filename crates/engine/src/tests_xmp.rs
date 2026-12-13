@@ -2925,3 +2925,76 @@ fn a_save_replaces_the_plugin_fields_in_an_existing_sidecar() {
     let cleared = crate::sidecar::SavePacket::plain(&none).merge_into(&old).unwrap();
     assert!(!cleared.contains("old-value"), "{cleared}");
 }
+
+/// Another app (Lightroom with its own XMP writing on) changes a sidecar the library was in step with, and before it
+/// is read the photo is edited here: the automatic write leaves that sidecar as it is and marks the photo as a
+/// conflict, in a write made in the command and on the writer thread alike, and later edits leave it too until the
+/// person settles it; Read Metadata from File does, and writes go on after (issue #1589).
+#[test]
+fn an_automatic_write_leaves_a_sidecar_another_app_changed() {
+    for background in [false, true] {
+        let src = temp_dir(&format!("auto-unread-{background}"));
+        write_png(&src.join("a.png"), 4);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.set_background_sidecar_writes(background);
+        let id = s.catalog.photos().next().unwrap().id;
+        s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+        s.flush_sidecar_writes();
+        assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync, "background {background}");
+        // the other app's edit: a caption, written as a whole new packet
+        let sidecar = src.join("a.xmp");
+        let theirs = std::fs::read_to_string(&sidecar)
+            .unwrap()
+            .replace("<xmp:Rating>5</xmp:Rating>", "<xmp:Rating>5</xmp:Rating><dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Sunset at the pier</rdf:li></rdf:Alt></dc:description>");
+        assert!(theirs.contains("Sunset"), "the packet took the caption");
+        std::fs::write(&sidecar, &theirs).unwrap();
+        for rating in [3, 2] {
+            s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+            s.flush_sidecar_writes();
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), theirs, "background {background}: the other app's edit stays");
+            assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::Conflict, "background {background}");
+            assert_eq!(s.unsaved_sidecars(), 0, "nothing waits to overwrite it");
+        }
+        // settled by reading it: the caption comes in, and the next edit is written over it again
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.caption, "Sunset at the pier");
+        s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+        s.flush_sidecar_writes();
+        let now = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(now.contains("<xmp:Rating>1</xmp:Rating>") && now.contains("Sunset at the pier"), "background {background}: {now}");
+        assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync, "background {background}");
+        s.set_background_sidecar_writes(false);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+/// A sidecar written by a retry (the folder was read-only, as a share that dropped out) records the photo in step
+/// with it, as a first write does, so it doesn't show a false conflict when another edit follows (issue #1589).
+#[cfg(unix)]
+#[test]
+fn a_retried_write_records_the_photo_in_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = temp_dir("auto-retry-stamp");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(src.join(".probe"), b"x").is_ok() {
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1);
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r, json!({"written": 1, "waiting": 0}));
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).unwrap().contains("<xmp:Rating>2</xmp:Rating>"), "the next edit is written");
+    let _ = std::fs::remove_dir_all(&src);
+}

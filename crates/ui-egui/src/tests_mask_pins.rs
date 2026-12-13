@@ -330,27 +330,108 @@ fn a_waiting_detail_pass_is_dropped_on_another_photo() {
     assert!(h.app.ui.detail_due.is_none());
 }
 
-/// The selected mask's outline, handles and guides follow Tool Overlay and Show Pins as its pin does: hidden is not
-/// drawn and cannot be grabbed.
+fn handles(h: &Headless, mask: u32) -> usize {
+    let prefix = format!("maskHandle:{mask}:");
+    h.app.widgets.iter().filter(|(w, _)| w.starts_with(&prefix)).count()
+}
+
+fn has_pin(h: &Headless, mask: u32) -> bool {
+    let id = format!("maskPin:{mask}:0");
+    h.app.widgets.iter().any(|(w, _)| *w == id)
+}
+
+/// A point over the panel to the right of the canvas, in the photo's coordinates.
+fn off_the_canvas(h: &Headless) -> (f64, f64) {
+    let (img, canvas) = (h.app.image_rect.expect("photo on screen"), h.app.canvas_rect.expect("canvas"));
+    (f64::from((canvas.right() + 40.0 - img.left()) / img.width()), 0.5)
+}
+
+/// The selected mask's lines, handles and pin stay on the photo with the pointer off it, in the Tool Overlay mode the
+/// app starts in. Only the tinted overlay comes and goes with the pointer.
 #[test]
-fn the_selected_masks_handles_follow_tool_overlay_and_show_pins() {
+fn mask_controls_stay_when_the_pointer_leaves_the_photo() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "view.toolOverlay", json!({"mode": "auto"}));
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    h.settle(SETTLE);
+    for (what, (x, y)) in [("on the photo", (0.2, 0.2)), ("beside the photo", beside_the_photo(&h)), ("off the canvas", off_the_canvas(&h))] {
+        pointer(&mut h, json!([{"kind": "move", "x": x, "y": y}]));
+        assert_eq!(handles(&h, 1), 2, "pointer {what}: handles");
+        assert!(has_pin(&h, 1), "pointer {what}: pin");
+    }
+}
+
+/// A drag of a gradient's handle that runs off the canvas keeps the controls drawn and keeps moving the handle, until
+/// the button is let go; they are still there afterwards.
+#[test]
+fn a_handle_dragged_off_the_canvas_keeps_going_and_stays_drawn() {
+    // handle 1 of either shape: the linear's start, the radial's right edge
+    for (kind, params) in [
+        ("linear", json!({"kind": "linear", "start": [0.3, 0.3], "end": [0.3, 0.45]})),
+        ("radial", json!({"kind": "radial", "center": [0.6, 0.6], "rx": 0.1, "ry": 0.1})),
+    ] {
+        let mut h = photo_with_a_gradient();
+        exec(&mut h, "view.toolOverlay", json!({"mode": "auto"}));
+        exec(&mut h, "mask.add", params);
+        h.settle(SETTLE);
+        // the pointer on the photo, so the handles are there to press
+        pointer(&mut h, json!([{"kind": "move", "x": 0.1, "y": 0.9}]));
+        let want = handles(&h, 2);
+        let grip = if kind == "linear" { "maskHandle:2:0:0" } else { "maskHandle:2:0:1" };
+        let at = h.app.widgets.iter().find(|(w, _)| w == grip).expect("the shape's handle").1.center();
+        let img = h.app.image_rect.expect("photo on screen");
+        let press = (f64::from((at.x - img.left()) / img.width()), f64::from((at.y - img.top()) / img.height()));
+        let (ox, oy) = off_the_canvas(&h);
+        pointer(
+            &mut h,
+            json!([{"kind": "down", "x": press.0, "y": press.1}, {"kind": "drag", "x": 0.9, "y": press.1}, {"kind": "drag", "x": ox, "y": oy}]),
+        );
+        assert_eq!(handles(&h, 2), want, "{kind}: drawn while the drag is off the canvas");
+        assert!(has_pin(&h, 2), "{kind}: pin drawn while the drag is off the canvas");
+        let before = masks(&h)[1].components[0].shape.clone();
+        pointer(&mut h, json!([{"kind": "drag", "x": ox + 0.05, "y": oy + 0.1}]));
+        assert_ne!(masks(&h)[1].components[0].shape, before, "{kind}: the handle still follows the pointer");
+        pointer(&mut h, json!([{"kind": "up", "x": ox + 0.05, "y": oy + 0.1}]));
+        assert!(h.app.gesture.is_none(), "{kind}: the release ends the drag");
+        assert_eq!(handles(&h, 2), want, "{kind}: still drawn after letting go off the canvas");
+        assert!(has_pin(&h, 2), "{kind}: pin still drawn after letting go off the canvas");
+    }
+}
+
+/// A new gradient drawn with a drag that runs off the canvas shows its lines and handles all the way.
+#[test]
+fn a_new_gradient_drawn_off_the_canvas_stays_drawn() {
+    for (tool, want) in [("linear", 2), ("radial", 6)] {
+        let mut h = photo_with_a_gradient();
+        exec(&mut h, "view.toolOverlay", json!({"mode": "auto"}));
+        exec(&mut h, &format!("tool.{tool}"), json!({}));
+        h.settle(SETTLE);
+        let (ox, oy) = off_the_canvas(&h);
+        pointer(&mut h, json!([{"kind": "down", "x": 0.7, "y": 0.2}, {"kind": "drag", "x": 0.85, "y": 0.35}, {"kind": "drag", "x": ox, "y": oy}]));
+        assert_eq!(masks(&h).len(), 2, "{tool}: the drag made a mask");
+        assert!(h.app.ui.mask_drawing.is_some(), "{tool}: still drawing");
+        assert_eq!(handles(&h, 2), want, "{tool}: handles while drawing, off the canvas");
+        assert!(has_pin(&h, 2), "{tool}: pin while drawing, off the canvas");
+        pointer(&mut h, json!([{"kind": "up", "x": ox, "y": oy}]));
+        assert!(h.app.ui.mask_drawing.is_none(), "{tool}: the release ends the drag");
+        assert_eq!(handles(&h, 2), want, "{tool}: handles after letting go");
+    }
+}
+
+/// The selected mask's handles show whatever Tool Overlay and Show Pins say (those choose the pins).
+#[test]
+fn the_selected_masks_handles_show_in_every_tool_overlay_mode() {
     let mut h = photo_with_a_gradient();
     exec(&mut h, "mask.select", json!({"id": 1}));
-    let handles = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("maskHandle:1:")).count();
-    for (mode, want) in [("always", 2), ("selected", 2), ("never", 0)] {
+    for mode in ["auto", "always", "selected", "never"] {
         exec(&mut h, "view.toolOverlay", json!({"mode": mode}));
         h.settle(SETTLE);
-        assert_eq!(handles(&h), want, "Tool Overlay {mode}");
+        assert_eq!(handles(&h, 1), 2, "Tool Overlay {mode}");
     }
-    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
     exec(&mut h, "view.maskPins", json!({"show": false}));
     h.settle(SETTLE);
-    assert_eq!(handles(&h), 0, "Show Pins off hides the handles with the pins");
-    // and a drag that starts where a hidden handle would be moves nothing but the mask's body (here: the whole gradient is
-    // grabbed by its body only inside the guides, so the shape's two ends stay as they are for a press off the body)
-    exec(&mut h, "view.maskPins", json!({"show": true}));
-    h.settle(SETTLE);
-    assert_eq!(handles(&h), 2, "back with Show Pins");
+    assert_eq!(handles(&h, 1), 2, "Show Pins off");
+    assert!(!has_pin(&h, 1), "Show Pins off hides the pin");
 }
 
 /// The Remove panel on the demo photo, every pin showing, no spots yet.

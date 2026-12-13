@@ -85,6 +85,7 @@ fn config_round_trips_and_damage_is_an_error() {
         export: json!({"format": "jpeg"}),
         set: Some(AlbumId(1)),
         collections: vec![CollectionConfig { album: AlbumId(2), folder: "Web".into(), sidecars: Default::default() }],
+        stack_tops_only: false,
     });
     c.save(&d).unwrap();
     let back = PublishConfig::load(&d).unwrap();
@@ -106,6 +107,7 @@ fn svc(dir: &std::path::Path) -> (ServiceConfig, CollectionConfig) {
         export: json!({}),
         set: None,
         collections: vec![coll.clone()],
+        stack_tops_only: false,
     };
     (s, coll)
 }
@@ -352,4 +354,32 @@ fn hard_drive_trusts_a_recorded_sidecar_list_over_a_stem_guess() {
     let r = hd.publish(&Upload { photo: PhotoId(1), file_name: "a.jpg", bytes: b"new render", sidecars: &side, previous: Some("a.jpg") }).unwrap();
     assert_eq!(r.remote_id, "a-2.jpg", "a.xmp is not this photo's: another name");
     assert_eq!(std::fs::read(web.join("a.xmp")).unwrap(), b"the user's own sidecar");
+}
+
+#[test]
+fn stack_tops_only_leaves_out_the_photos_under_a_top_in_the_collection() {
+    // 1 on top of 2 and 3 (a panorama over its frames); 4 on top of 5, but only 5 is in the collection
+    let (mut c, a) = catalog(5);
+    let op = c.stack_with_ops(PhotoId(1), &[PhotoId(2), PhotoId(3)]).unwrap();
+    c.apply(op).unwrap();
+    let op = c.stack_with_ops(PhotoId(4), &[PhotoId(5)]).unwrap();
+    c.apply(op).unwrap();
+    c.apply(Op::SetAlbumPhotos { id: a, photos: vec![PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(5)] }).unwrap();
+    let f2 = fingerprint(c.photo(PhotoId(2)).unwrap());
+    link(&mut c, a, 2, f2);
+    let fp = &mut |p: &Photo| fingerprint(p);
+
+    // off: every photo of the collection counts, stacked or not
+    let all = status_with(&c, "svc-1", a, false, fp);
+    assert_eq!((all.new.clone(), all.published.clone()), (vec![PhotoId(1), PhotoId(3), PhotoId(5)], vec![PhotoId(2)]));
+
+    // on: 3 is never sent, 2 (already sent) is to remove; 5 stays, its top isn't in the collection
+    let tops = status_with(&c, "svc-1", a, true, fp);
+    assert_eq!(tops.new, vec![PhotoId(1), PhotoId(5)]);
+    assert_eq!((tops.published.len(), tops.to_remove.clone()), (0, vec![PhotoId(2)]));
+
+    // a deleted top doesn't hide what is under it
+    c.apply(Op::SetDeleted { id: PhotoId(1), deleted: true }).unwrap();
+    let st = status_with(&c, "svc-1", a, true, fp);
+    assert_eq!((st.new, st.published), (vec![PhotoId(3), PhotoId(5)], vec![PhotoId(2)]));
 }

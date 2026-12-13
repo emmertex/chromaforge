@@ -1004,7 +1004,7 @@ fn quality_card(ui: &mut egui::Ui, q: &lcc_catalog::QualityScan) {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(crate::i18n::tr("Image Quality")).font(t.semibold(12.0)).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let score = if q.has_score() && q.score.is_finite() { format!("{:.1}/100", q.score.clamp(0.0, 100.0)) } else { "—".into() };
+                    let score = if q.has_score() && q.score.is_finite() { format!("{:.1}/100", q.score.clamp(0.0, 100.0)) } else { "–".into() };
                     ui.label(egui::RichText::new(score).font(t.semibold(11.5)).color(t.text));
                     egui::Frame::NONE.fill(color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
                         ui,
@@ -1023,7 +1023,7 @@ fn quality_card(ui: &mut egui::Ui, q: &lcc_catalog::QualityScan) {
                         let v = v.clamp(0.0, 100.0);
                         cull_bar_row(ui, &t, crate::i18n::tr(label), &format!("{v:.0}"), v / 100.0, t.text_dim, false);
                     }
-                    None => cull_bar_row(ui, &t, crate::i18n::tr(label), "—", 0.0, t.text_dim, false),
+                    None => cull_bar_row(ui, &t, crate::i18n::tr(label), "–", 0.0, t.text_dim, false),
                 }
             }
         });

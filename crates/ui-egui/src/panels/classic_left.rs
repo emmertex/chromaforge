@@ -49,6 +49,20 @@ const BOTTOM_BAR_H: f32 = 46.0;
 
 /// Library's bar: Import… / Export….
 pub(crate) const LIBRARY_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-export", "Export…", "file.export")];
+/// In a published collection Export… gives way to Publish, as in Lightroom Classic.
+pub(crate) const PUBLISH_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-publish", "Publish", "publish.now")];
+
+/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub(crate) fn library_bar(app: &LccApp) -> Bar {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let LibrarySource::Album(a) = app.session.source
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, a)
+    {
+        return PUBLISH_BAR;
+    }
+    LIBRARY_BAR
+}
 /// Develop's bar: Copy… / Paste.
 pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
 

@@ -380,8 +380,11 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "documentScore",
         ],
     ),
-    ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
-    ("AI", &["aiAesthetic"]),
+    // the AI aesthetic score sits with the other quality scores: a group of its own outgrew the field menu (#488)
+    (
+        "Image Quality",
+        &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict", "aiAesthetic"],
+    ),
 ];
 
 pub fn field_group(field: &str) -> Option<&'static str> {

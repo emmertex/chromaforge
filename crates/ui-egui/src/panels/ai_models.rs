@@ -15,6 +15,17 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let key = egui::Id::new("ai-models-error");
     let mut error: Option<String> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     super::settings::heading_help(ui, t, "AI Models", "aiModels");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if let Ok(state) = app.session.execute("ml.captions.enabled", &json!({}))
+        && state["installed"] == true
+    {
+        let mut enabled = state["enabled"] == true;
+        if ui.checkbox(&mut enabled, crate::i18n::tr("Write Captions with AI")).changed()
+            && let Err(e) = app.run("ml.captions.enabled", json!({"enabled":enabled}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
     body(app, ui, &mut error);
     ui.data_mut(|d| d.insert_temp(key, error));
     sam3_folder(app, ui, t);

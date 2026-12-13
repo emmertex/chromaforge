@@ -1890,6 +1890,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = dd.spots.len();
                 s.set_develop(id, dd, "Remove")?;
                 s.active_spot = Some(n - 1);
+                s.spot_picked = None;
                 Ok(json!({"index": n - 1}))
             }
         ),
@@ -1900,6 +1901,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some(_) => return Err(bad("spot.select", "no such spot")),
                 None => None,
             };
+            s.spot_picked = s.active_spot;
             Ok(json!({"activeSpot": s.active_spot}))
         }),
         cmd!(
@@ -2011,11 +2013,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 spots.remove(i);
                 Ok(())
             })?;
-            s.active_spot = match s.active_spot {
+            let after = |a: Option<usize>| match a {
                 Some(a) if a == i => None,
                 Some(a) if a > i => Some(a - 1),
                 a => a,
             };
+            s.active_spot = after(s.active_spot);
+            s.spot_picked = after(s.spot_picked);
             ok()
         }),
         // ---- Red eye / pet eye

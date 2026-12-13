@@ -9,7 +9,7 @@
 //! auto-write is on. The run has its own row in the activity stack ("Writing captions · 3 of 20"); its ✕ stops it
 //! and nothing is written. ONNX Runtime is desktop-only, so the web and Android builds say captions are unavailable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -57,6 +57,8 @@ struct Download {
 }
 
 struct Run {
+    serial: u64,
+    originals: HashMap<PhotoId, String>,
     waiting: HashSet<PhotoId>,
     total: usize,
     apply: bool,
@@ -72,6 +74,7 @@ struct Run {
 
 #[derive(Default)]
 pub(crate) struct State {
+    serial: u64,
     /// The loaded model, shared with the jobs (loaded by the first one).
     model: Arc<Mutex<Option<Arc<Florence2>>>>,
     download: Option<Download>,
@@ -82,6 +85,18 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn library_changed(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        self.last = None;
+        self.done_unseen = None;
+    }
+
+    fn downloading(&self) -> bool {
+        self.download.as_ref().is_some_and(|d| matches!(*lock(&d.state), DownloadState::Running { .. }))
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.run.is_some()
     }
@@ -200,6 +215,35 @@ impl Session {
         }
     }
 
+    pub(crate) fn ml_captions_enabled(&mut self, p: &Value) -> crate::Result<Value> {
+        const C: &str = "ml.captions.enabled";
+        let dir = self.caption_model_dir();
+        let installed = dir.as_deref().is_some_and(caption::installed);
+        if let Some(value) = p.get("enabled") {
+            let enabled = value.as_bool().ok_or_else(|| bad(C, "enabled must be true or false"))?;
+            if self.ml.captions.downloading() || self.ml.captions.busy() {
+                return Err(bad(C, "wait for the caption task to finish"));
+            }
+            let path = dir.as_ref().ok_or_else(|| bad(C, "no models folder"))?.join(".enabled");
+            if enabled {
+                if !installed {
+                    return Err(bad(C, "download Florence-2 first"));
+                }
+                if !path.is_file() {
+                    std::fs::File::create_new(path).map_err(|e| bad(C, e.to_string()))?;
+                }
+            } else {
+                if let Err(e) = std::fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(bad(C, e.to_string()));
+                }
+                self.ml.captions.model = Arc::default();
+            }
+        }
+        Ok(json!({"installed":installed,"enabled":installed && dir.is_some_and(|d|d.join(".enabled").is_file())}))
+    }
+
     /// `ml.captions.status {}`.
     pub(crate) fn ml_captions_status(&mut self, _p: &Value) -> crate::Result<Value> {
         let dir = self.caption_model_dir();
@@ -210,6 +254,7 @@ impl Session {
         };
         let size: u64 = caption::download_files().iter().map(|f| f.size_bytes).sum();
         Ok(json!({
+            "enabled": installed && dir.as_ref().is_some_and(|d|d.join(".enabled").is_file()),
             "modelId": caption::FLORENCE2_ID,
             "installed": installed,
             "path": dir.map(|d| d.display().to_string()),
@@ -248,7 +293,10 @@ impl Session {
             return self.ml_captions_status(p);
         }
         let models_dir = self.ml_models_dir.clone().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
-        *lock(&self.ml.captions.model) = None;
+        if self.ml.captions.busy() || self.ml.captions.downloading() {
+            return Err(bad(C, "wait for the current caption task to finish"));
+        }
+        self.ml.captions.model = Arc::default();
         self.ml.captions.download = Some(start_download(&models_dir, &self.activity).map_err(|e| bad(C, e))?);
         self.ml_captions_status(p)
     }
@@ -256,10 +304,10 @@ impl Session {
     /// `ml.captions.remove {}`.
     pub(crate) fn ml_captions_remove(&mut self, _p: &Value) -> crate::Result<Value> {
         const C: &str = "ml.captions.remove";
-        if self.ml.captions.busy() {
-            return Err(bad(C, "captions are being written; wait for them, or stop it in the activity stack"));
+        if self.ml.captions.busy() || self.ml.captions.downloading() {
+            return Err(bad(C, "wait for the current caption task to finish"));
         }
-        *lock(&self.ml.captions.model) = None;
+        self.ml.captions.model = Arc::default();
         let dir = self.caption_model_dir().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
         let removed = dir.is_dir();
         if removed {
@@ -276,7 +324,8 @@ impl Session {
         let model = Arc::clone(&self.ml.captions.model);
         let dir = dir.to_path_buf();
         let mut job = Some(job);
-        let work = Job::new(format!("{KEY}{}", id.0), move |ctx: &Ctx| -> Result<Output, JobError> {
+        let serial = self.ml.captions.serial;
+        let work = Job::new(format!("{KEY}{serial}:{}", id.0), move |ctx: &Ctx| -> Result<Output, JobError> {
             ctx.check()?;
             let m = {
                 let mut slot = lock(&model);
@@ -338,6 +387,12 @@ impl Session {
             msg: bad(C, "the caption model is not installed: download it in Settings ▸ AI Models (or with `ml.captions.download`)").to_string(),
         })?;
 
+        if self.ml.captions.downloading() || !dir.join(".enabled").is_file() {
+            return Err(bad(C, "Enable Write Captions with AI in Settings ▸ AI Models first"));
+        }
+        self.ml.captions.serial = self.ml.captions.serial.wrapping_add(1);
+        let serial = self.ml.captions.serial;
+        let mut originals = HashMap::new();
         let cancel = Arc::new(AtomicBool::new(false));
         let row = self.activity.start(ROW_KIND, ROW_LABEL, Cancel::Flag(Arc::clone(&cancel)));
         let priority = if wait { Priority::Interactive } else { Priority::Background };
@@ -349,6 +404,9 @@ impl Session {
             }
             let eligible = self.catalog.photo(id).is_some_and(|ph| ph.in_library() && (overwrite || ph.meta.caption.trim().is_empty()));
             if eligible && self.queue_caption(&dir, id, detail, priority) {
+                if let Some(ph) = self.catalog.photo(id) {
+                    originals.insert(id, ph.meta.caption.clone());
+                }
                 waiting.insert(id);
             } else {
                 skipped += 1;
@@ -362,8 +420,21 @@ impl Session {
         let total = waiting.len();
         row.progress(0, total as u64);
         self.ml.captions.last = None;
-        self.ml.captions.run =
-            Some(Run { waiting, total, apply, write_files, detail, skipped, found: Vec::new(), failed: Vec::new(), device: None, row, cancel });
+        self.ml.captions.run = Some(Run {
+            serial,
+            originals,
+            waiting,
+            total,
+            apply,
+            write_files,
+            detail,
+            skipped,
+            found: Vec::new(),
+            failed: Vec::new(),
+            device: None,
+            row,
+            cancel,
+        });
         if wait {
             let started = web_time::Instant::now();
             while self.ml.captions.run.is_some() && started.elapsed() < Duration::from_millis(budget) {
@@ -381,10 +452,10 @@ impl Session {
     }
 
     /// A finished `caption:` job (`crate::ml`'s drain hands them here).
-    pub(crate) fn caption_finished(&mut self, id: PhotoId, outcome: Outcome<Output>) {
+    pub(crate) fn caption_finished(&mut self, serial: u64, id: PhotoId, outcome: Outcome<Output>) {
         let name = self.catalog.photo(id).map(|p| p.file_name.clone());
         let Some(run) = self.ml.captions.run.as_mut() else { return };
-        if !run.waiting.remove(&id) {
+        if run.serial != serial || !run.waiting.remove(&id) {
             return;
         }
         match outcome {
@@ -404,7 +475,11 @@ impl Session {
             run.row.detail(&name);
         }
         if run.waiting.is_empty() {
-            self.finish_caption_run();
+            if run.cancel.load(Ordering::Relaxed) {
+                self.captions_check_cancel();
+            } else {
+                self.finish_caption_run();
+            }
         }
     }
 
@@ -415,16 +490,10 @@ impl Session {
         {
             if let Some(q) = self.ml.queue.as_ref() {
                 for id in &run.waiting {
-                    q.cancel(&format!("{KEY}{}", id.0));
+                    q.cancel(&format!("{KEY}{}:{}", run.serial, id.0));
                 }
             }
             self.captions_done(json!({"done": true, "cancelled": true, "total": run.total, "captionedCount": 0}));
-        }
-        // a finished download: the next run loads the new files
-        if let Some(d) = &self.ml.captions.download
-            && !matches!(*lock(&d.state), DownloadState::Running { .. })
-        {
-            *lock(&self.ml.captions.model) = None;
         }
     }
 
@@ -438,6 +507,8 @@ impl Session {
             if run.apply
                 && !text.is_empty()
                 && let Some(ph) = self.catalog.photo(*id)
+                && ph.in_library()
+                && run.originals.get(id) == Some(&ph.meta.caption)
             {
                 let mut meta = ph.meta.clone();
                 if meta.caption != *text {
@@ -540,8 +611,45 @@ mod tests {
         assert!(s.execute("photo.aiCaption", &json!({"ids": [id.0], "detail": "huge"})).is_err());
         let st = s.execute("ml.captions.status", &json!({})).unwrap();
         assert_eq!(st["installed"], false, "{st}");
+        assert_eq!(st["enabled"], false);
+        assert!(s.execute("ml.captions.enabled", &json!({"enabled":true})).is_err());
         assert!(s.execute("ml.captions.download", &json!({})).is_err(), "the licence must be acknowledged");
         assert_eq!(s.execute("ml.captions.remove", &json!({})).unwrap()["removed"], false);
+        let dir = s.caption_model_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in caption::download_files() {
+            std::fs::File::create(dir.join(f.name)).unwrap().set_len(f.size_bytes).unwrap();
+        }
+        for (params, expected) in [(json!({}), false), (json!({"enabled":true}), true), (json!({}), true), (json!({"enabled":false}), false)] {
+            let status = s.execute("ml.captions.enabled", &params).unwrap();
+            assert_eq!(status["installed"], true);
+            assert_eq!(status["enabled"], expected);
+        }
+        for (cancelled, original) in [(true, ""), (false, "changed during inference")] {
+            let cancel = Arc::new(AtomicBool::new(cancelled));
+            let row = s.activity.start(ROW_KIND, ROW_LABEL, Cancel::Flag(cancel.clone()));
+            s.ml.captions.run = Some(Run {
+                serial: 2,
+                originals: HashMap::from([(id, original.to_owned())]),
+                waiting: HashSet::from([id]),
+                total: 1,
+                apply: true,
+                write_files: false,
+                detail: Detail::default(),
+                skipped: 0,
+                found: vec![],
+                failed: vec![],
+                device: None,
+                row,
+                cancel,
+            });
+            s.caption_finished(1, id, Outcome::Cancelled);
+            assert!(s.ml.captions.busy());
+            s.caption_finished(2, id, Outcome::Done(Box::new(CaptionOutput { id, text: "Generated".into(), device: "CPU".into() })));
+            assert!(!s.ml.captions.busy());
+            assert_eq!(s.catalog.photo(id).unwrap().meta.caption, "");
+        }
+        let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

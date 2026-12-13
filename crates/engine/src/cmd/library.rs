@@ -2215,7 +2215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Rejected Photos",
             ["Photo", "File"],
             None,
-            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does, and needs confirm: true → {deleted, files}",
+            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does, and needs confirm: true → {deleted, files} (recycle: also Delete from Disk's trashed, kept, failed, cancelled and message)",
             always,
             |s, p| {
                 let files = str_param(p, "files").unwrap_or("keep");
@@ -2235,10 +2235,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = rejected.len();
                 if files == "recycle" {
                     let confirm = bool_or(p, "confirm", false);
-                    s.execute("photo.deleteFromDisk", &json!({"ids": rejected, "confirm": confirm}))?;
-                } else {
-                    s.execute("photo.delete", &json!({"ids": rejected}))?;
+                    // the photos whose file stayed are not deleted: report what Delete from Disk did (issue #1588)
+                    let mut r = s.execute("photo.deleteFromDisk", &json!({"ids": rejected, "confirm": confirm}))?;
+                    r["files"] = json!(files);
+                    return Ok(r);
                 }
+                s.execute("photo.delete", &json!({"ids": rejected}))?;
                 Ok(json!({"deleted": n, "files": files}))
             }
         ),

@@ -276,6 +276,33 @@ fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
         }
     }
 
+    let trt_supported = cfg!(any(target_os = "windows", target_os = "linux"));
+    let backend_before = if gpu.get("onnxBackendChoice").and_then(Value::as_str) == Some("tensorrt") { "tensorrt" } else { "auto" };
+    let mut backend = backend_before.to_string();
+    let backend_auto = crate::i18n::tr("Automatic (verified Rust/GPU)");
+    let backend_trt = crate::i18n::tr("TensorRT (NVIDIA)");
+    super::settings::row(ui, t, crate::i18n::tr("Face recognition ONNX backend"), |ui| {
+        let current = if backend == "tensorrt" { backend_trt } else { backend_auto };
+        let combo = crate::widgets::combo_box("settingsFacesOnnxBackend").selected_text(current).width(260.0).show_ui(ui, |ui| {
+            let r = ui.pick_value(&mut backend, "auto".to_string(), backend_auto);
+            register(ui.ctx(), "button:settingsFacesOnnxBackend-auto", r.rect);
+            let r = ui.add_enabled_ui(trt_supported, |ui| ui.pick_value(&mut backend, "tensorrt".to_string(), backend_trt)).inner;
+            register(ui.ctx(), "button:settingsFacesOnnxBackend-tensorrt", r.rect);
+        });
+        register(ui.ctx(), "combo:settingsFacesOnnxBackend", combo.response.rect);
+    });
+    hint(
+        ui,
+        t,
+        crate::i18n::tr("TensorRT applies to ONNX face recognition only. Face detection and FaceMesh use TFLite and keep their existing runner."),
+    );
+    if backend != backend_before {
+        match app.run("faces.gpu", json!({"onnxBackend": backend})) {
+            Ok(_) => app.caches.faces_epoch += 1,
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+
     for (what, label) in [("detection", "Detection"), ("recognition", "Recognition")] {
         let st = &gpu[what];
         let (text, why) = if st.is_null() {

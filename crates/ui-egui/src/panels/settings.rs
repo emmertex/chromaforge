@@ -476,7 +476,7 @@ pub(super) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
 /// Help text: small and muted; in a dialog form, under the control column.
 /// "8 GB", "1.5 GB", "512 MB"; within a few per cent of whole gigabytes it reads as whole ones (a computer's "64 GB"
 /// is a little less, so its automatic quarter is "16 GB", not "15.9 GB").
-fn memory_size(mb: u64) -> String {
+pub(super) fn memory_size(mb: u64) -> String {
     if mb < 1024 {
         return format!("{mb} MB");
     }
@@ -781,7 +781,7 @@ fn cameras(app: &LccApp) -> Vec<String> {
         .map(|p| p.meta.camera.clone())
         .chain(app.session.import_defaults.cameras.iter().map(|c| c.camera.clone()))
         .collect();
-    v.sort_by_key(|c| c.to_lowercase());
+    v.sort_by_cached_key(|c| lcc_catalog::names::name_key(c));
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
 }
@@ -1638,6 +1638,7 @@ fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     {
         let ml_status = crate::panels::ml_models::cached_status(app, ui.ctx());
         crate::panels::ml_models::ml_device_selector(app, ui, t, &ml_status);
+        crate::panels::ml_models::onnx_runtime_library_row(app, ui, t);
     }
     check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "HDR display where the screen supports it (applies at next launch)");
     // `available` waits for a device still being created: say so instead of blocking the frame

@@ -6,7 +6,7 @@ Catalog is source of truth; XMP sidecars mirror metadata/develop settings next t
 
 - **Naming**: `<stem>.xmp` default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` when `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. Shared stems fall back to `<file>.xmp` (see *Shared stems*).
 - **Preferences**: `library.xmpPreferences {autoWrite?, autoRead?, naming?: stem|full}` in `prefs.json`.
-- **Write**: `photo.saveMetadataToFile {ids?}` (`⌘S`), or auto-write (`autoWrite: true`, writes on drag release and undo/redo). Merges into existing sidecars atomically (temp, fsync, rename), returning `{written, merged, backups}`. `folder.saveMetadata {path, background?}` processes folder tree (excluding Local-only browse, Recently Deleted, virtual copies) with activity row; `background: true` yields per-frame via `folder.metadataPump`.
+- **Write**: `photo.saveMetadataToFile {ids?}` (`⌘S`), or auto-write (`autoWrite: true`, writes on drag release and undo/redo; a sidecar changed on disk since the photo was last in step with it, and not read yet, is left as it is and the photo stamped as a conflict (`XmpStamp.disagrees`), as is a photo already in conflict, until Read or Save Metadata settles it; a write, retried or on the writer thread, stamps the photo with the state its packet was made from; writes still queued at quit are lost and the photos stay changed-in-catalog). Merges into existing sidecars atomically (temp, fsync, rename; the new file keeps the old one's permission bits and, on Linux and macOS, its extended attributes such as Finder tags and Linux POSIX ACLs, best effort; macOS ACLs, owner and hard links are not kept; a read-only sidecar stays read-only on Unix, Windows refuses to replace it), returning `{written, merged, backups}`. `folder.saveMetadata {path, background?}` processes folder tree (excluding Local-only browse, Recently Deleted, virtual copies) with activity row; `background: true` yields per-frame via `folder.metadataPump`.
 - **Read**: on `library.import` (counts `sidecars`), `photo.readMetadataFromFile {ids?}` (1 undo step; falls back to embedded XMP in raw/DNG/JPEG if no sidecar; unparseable sidecar fails without falling back to embedded; never writes back even with `autoWrite` on, avoiding `lc:settings` shadowing `crs:`, #934), and `folder.readMetadata {path, background?}` (1 undo step; skips photos edited while queued into `failed`).
 
 ## Owned properties & namespaces
@@ -15,14 +15,14 @@ Namespace prefix `lc:` resolves to `xmp_namespace_uri` / `xmp_namespace_prefix` 
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 (`-1` on read = reject) | `xmp:Rating` |
-| Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
+| Rating 0–5; a rejected photo is written as `-1`, its stars kept in `lc:rating` (a `-1` read from another app = reject) | `xmp:Rating`, `lc:rating` |
+| Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`; a name the app doesn't know is left in the file on save) |
 | Title / description / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status / usage terms / URL | `xmpRights:Marked` (`True`/`False`/absent) / `UsageTerms` / `WebStatement` |
 | Keywords | `dc:subject` |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
-| Location | `lc:location` |
+| Location | `lc:location` (the standard `Iptc4xmpCore:Location` wins on read, so another app's edit is kept) |
 | Quality and culling scores (only with `library.xmpPreferences {writeAnalysis: true}`, off by default; never in exports) | `lc:qualityScore`, `lc:qualityVerdict` (`accepted`/`pending`/`rejected`), `lc:qualitySharpness`/`Noise`/`Exposure`/`Compression` (0–100); `lc:sharpness` (0–100), `lc:clipped` (0–1), `lc:eyesOpen` (0–1), `lc:aesthetic` and `lc:aiAesthetic` (1–10), `lc:cullScore` (0–1), `lc:suggestedStars` (1–5). Read back on import and Read Metadata from File (clamped to range); the burst group and what a scan wrote onto the photo stay in the catalog. Turning the option off removes them at the next write (`lc:*` is owned) |
 | Develop settings | `lc:settings` (exact JSON `DevelopSettings`; absent `process` → V1, [process-versions.md](process-versions.md)) |
 
@@ -30,7 +30,7 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 
 ## Merge, precedence & JPEG rereading
 
-- **Sidecar wins** over catalog except **capture time**, where valid embedded EXIF/IPTC wins (EXIF timestamps with >3 clock components skipped, falling back to DateTimeDigitized, IFD0 DateTime, or embedded XMP). Fallback order when absent: sidecar `exif:DateTimeOriginal` → `photoshop:DateCreated` → `xmp:CreateDate` (ISO 8601; year `1983` or month `1983-04` preserved without day padding).
+- **Sidecar wins** over catalog except **capture time** of a non-raw image, where valid embedded EXIF/IPTC wins; a raw's sidecar time wins over its Exif (Lightroom's Edit Capture Time writes the corrected time there) (EXIF timestamps with >3 clock components skipped, falling back to DateTimeDigitized, IFD0 DateTime, or embedded XMP). Fallback order when absent: sidecar `exif:DateTimeOriginal` → `photoshop:DateCreated` → `xmp:CreateDate` (ISO 8601; year `1983` or month `1983-04` preserved without day padding).
 - **GPS**: XMP replaces embedded EXIF (MWG rule).
 - **Orientation**: XMP `tiff:Orientation` projected only for integers 1–8 (valid EXIF wins).
 - **Foreign `crs:` warnings**: `library.import` emits per-photo `warnings` for unsupported profiles, recalculated Upright geometry, or unmapped adjustments.
@@ -43,14 +43,16 @@ Also owned on write: `photoshop:Headline`, `Iptc4xmpCore:Location`, `Iptc4xmpCor
 ## Preserving existing sidecars on save
 
 - Owned properties replaced/removed in one dedicated `rdf:Description` (stripped from other descriptions by **namespace URI**, not prefix spelling; foreign namespaces bound to `lc:`/`xmp:` stay untouched; character-ref namespace aliases handled).
-- **Capture time & GPS**: written only when app holds a value; year/month-only dates go to `photoshop:DateCreated` (removing any `exif:DateTimeOriginal`); existing sidecar GPS matching within ~1 cm keeps original precision; clearing GPS removes lat/lon/alt only if sidecar still holds that position. Reused by Update DNG Preview & Metadata and Immich sidecar sync.
+- **Capture time & GPS**: written only when app holds a value (a capture time cleared in the app removes `exif:DateTimeOriginal` and `photoshop:DateCreated`); year/month-only dates go to `photoshop:DateCreated` (removing any `exif:DateTimeOriginal`); existing sidecar GPS matching within ~1 cm keeps original precision; clearing GPS removes lat/lon/alt only if sidecar still holds that position. Reused by Update DNG Preview & Metadata and Immich sidecar sync.
 - **Everything else preserved byte-for-byte**: `crs:`, `xmpMM:History`, `lr:hierarchicalSubject`, unknown namespaces, `xmp:CreatorTool`, comments, packet wrapper, padding.
 - **Corrupt XMP**: copied to `<name>.xmp.bak-<date><time>` (`-1`, `-2`…) before overwrite; unreadable permissions fail save without touching file.
 - **Limits**: keywords write only `dc:subject` (`lr:hierarchicalSubject` untouched); `crs:` never written; Levels and Brightness exist only in `lc:settings`.
 
 ## Shared stems
 
-Under stem naming, `Session::sidecar_naming` assigns `<stem>.xmp` to one owner per stem (raw first, then lexicographical filename); other sharing files write/read `<file>.xmp` (falling back to `<stem>.xmp` on read only if absent). `library.import` ranks incoming files identically before cataloguing (#1905).
+Under stem naming, `Session::sidecar_naming` assigns `<stem>.xmp` to one owner per stem (raw first, then lexicographical filename); other sharing files write/read `<file>.xmp`; under either naming a read falls back to `<stem>.xmp` only for the file that owns it among the files beside it (raw first, then name; `sidecar_owner`), so a JPEG never reads its raw's packet. `library.import` ranks incoming files identically before cataloguing (#1905).
+
+One rule (`crates/engine/src/sidecar_owner.rs`, #1588) decides whose sidecar is whose for Import → Move and Delete from Disk: names match ignoring letter case unless the spelling is exactly another listed file's; `<file>.xmp` is that file's; `<stem>.xmp` travels only with its owner (a `{seq}` rename gives no copy to the others) and leaves its folder only once no file sharing the stem is left there; a folder that can't be listed never loses a sidecar. On a case-sensitive volume, reads and saves also find a sidecar spelled in another case (`img_1.xmp` beside `IMG_1.PNG`) instead of writing a second one.
 
 ## Face regions (`mwg-rs:Regions`)
 

@@ -29,7 +29,7 @@ mod tests;
 
 pub use config::{CollectionConfig, PublishConfig, ServiceConfig};
 pub use service::{Capabilities, Comment, PublishError, PublishService, Published, RunInfo, RunResult, RunSummary, Upload, open_service};
-pub use state::{PhotoState, Status, account_id, fingerprint, status};
+pub use state::{PhotoState, Status, account_id, fingerprint, status, status_with};
 
 /// The `service` of every publish link in `remote_identity`.
 pub const SERVICE: &str = "publish";

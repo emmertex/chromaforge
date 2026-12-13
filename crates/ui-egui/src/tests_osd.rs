@@ -491,7 +491,10 @@ fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters()
     let mut problems = Vec::new();
     let mut reported = Vec::new();
     for spec in lcc_engine::command_specs().iter().filter(|s| s.journal && !OUTSIDE.iter().any(|p| s.id.starts_with(p))) {
-        let mut h = demo();
+        // the app of `demo` without its settle: nothing is read off the grid here, every command
+        // runs on three photos opened in the Detail view, whose settle is the one that counts
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
         open(&mut h, 3);
         run(&mut h, "osd.settings", json!({"mode": "always"}));
         h.app.ui.toasts.clear();
@@ -501,14 +504,13 @@ fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters()
         if !shown(&mut h).is_object() {
             continue;
         }
-        reported.push(spec.id);
+        reported.push(spec.id.to_owned());
         if h.app.ui.toast().is_some() {
             problems.push(format!("{}: the overlay reports it, and it toasts: {:?}", spec.id, h.app.ui.toasts));
         }
     }
-    // the sweep must not shrink to nothing if commands start refusing `{}`: these two do their work with it
     for known in ["photo.pick", "photo.reject"] {
-        assert!(reported.contains(&known), "the sweep no longer sees {known} as reported: {reported:?}");
+        assert!(reported.iter().any(|r| r == known), "the sweep no longer sees {known} as reported: {reported:?}");
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
