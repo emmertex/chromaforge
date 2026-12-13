@@ -563,8 +563,11 @@ fn folder_sync_sorts_every_photo_the_auto_read_looked_at_by_its_status() {
     assert_eq!(r.conflicts, Some(vec![ids[1].0]), "{r:?}");
     let mut skipped: Vec<(u64, crate::sync::SyncSkipWhy)> = r.skipped.iter().map(|k| (k.id, k.why)).collect();
     skipped.sort_by_key(|k| k.0);
-    use crate::sync::SyncSkipWhy::{ChangedHere, InStep, Incomplete, NoRecord};
-    assert_eq!(skipped, vec![(ids[2].0, ChangedHere), (ids[3].0, InStep), (ids[4].0, NoRecord), (ids[5].0, Incomplete)], "{r:?}");
+    use crate::sync::SyncSkipWhy::{ChangedHere, InSync, Incomplete, NoRecord};
+    assert_eq!(skipped, vec![(ids[2].0, ChangedHere), (ids[3].0, InSync), (ids[4].0, NoRecord), (ids[5].0, Incomplete)], "{r:?}");
+    // the reply's words are the documented ones: callers branch on them
+    let words: Vec<serde_json::Value> = [ChangedHere, InSync, NoRecord, Incomplete].iter().map(|w| serde_json::to_value(w).unwrap()).collect();
+    assert_eq!(words, vec![json!("changedHere"), json!("inSync"), json!("noRecord"), json!("incomplete")]);
     assert!(r.skipped.iter().all(|k| k.path.ends_with(".png")), "each names its photo's file: {r:?}");
     let ratings: Vec<u8> = ids.iter().map(|id| s.catalog.photo(*id).unwrap().rating).collect();
     assert_eq!(ratings, vec![2, 4, 3, 5, 0, 5], "only p0 was read; the catalog's changes are kept");

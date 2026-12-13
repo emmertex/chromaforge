@@ -251,7 +251,7 @@ pub enum SyncSkipWhy {
     /// ([`lcc_catalog::XmpStatus::ChangedInCatalog`]): the sidecar is the older side. Save Metadata to File writes the library's.
     ChangedHere,
     /// The photo and the sidecar are as they were at the last sync ([`lcc_catalog::XmpStatus::InSync`]): nothing to read.
-    InStep,
+    InSync,
     /// The sidecar is empty or cut off (an app is still writing it); a later look reads it.
     Incomplete,
 }
@@ -264,7 +264,7 @@ impl SyncSkipWhy {
         match status {
             Unknown => Some(SyncSkipWhy::NoRecord),
             ChangedInCatalog => Some(SyncSkipWhy::ChangedHere),
-            InSync => Some(SyncSkipWhy::InStep),
+            InSync => Some(SyncSkipWhy::InSync),
             ChangedOnDisk | Conflict => None,
         }
     }

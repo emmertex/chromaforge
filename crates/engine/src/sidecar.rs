@@ -2799,7 +2799,11 @@ impl Session {
                 ops.iter().for_each(|o| analysis_photos(o, &mut ids));
             }
         }
-        ids.retain(|id| !skip.contains(id));
+        if !skip.is_empty() {
+            // a folder-wide read puts every photo in both lists: a set keeps this linear
+            let skip: std::collections::HashSet<PhotoId> = skip.iter().copied().collect();
+            ids.retain(|id| !skip.contains(id));
+        }
         self.auto_write_sidecars_of(ids);
     }
 
