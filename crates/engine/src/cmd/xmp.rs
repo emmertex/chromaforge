@@ -217,7 +217,7 @@ fn read_embedded_jpeg(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
-        s.commit("Read Embedded JPEG Metadata", Op::Batch { ops })?;
+        s.commit("Read Embedded JPEG Metadata", lcc_catalog::Op::Batch { ops })?;
         // Importing from the image must not write or falsely stamp an existing sidecar.
         s.skip_auto_write = true;
     }
