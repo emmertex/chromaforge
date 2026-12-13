@@ -3,7 +3,7 @@
 //! A short run in `cargo test`; time-boxed long runs under `LCC_FUZZ_SECS` (see `lcc-fuzzkit`).
 //! Crash inputs go into `tests/it/robust.rs`.
 
-use lcc_meta::{MergeRules, Metadata, extract, merge_xmp, parse_iptc, parse_xmp, read_exif, write_xmp};
+use lcc_meta::{MergeRules, Metadata, extract, merge_jpeg_xmp, merge_original_jpeg_xmp, merge_xmp, parse_iptc, parse_xmp, read_exif, write_xmp};
 
 #[test]
 fn fuzz_target() {
@@ -30,5 +30,7 @@ fn fuzz_target() {
         let text = String::from_utf8_lossy(bytes);
         let _ = parse_xmp(&text);
         let _ = merge_xmp(&text, &fresh, rules);
+        let _ = merge_jpeg_xmp(bytes, &fresh, rules);
+        let _ = merge_original_jpeg_xmp(bytes, &fresh, rules);
     });
 }
