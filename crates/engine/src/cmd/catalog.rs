@@ -222,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export as Catalog",
             [],
             None,
-            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/ → {entry, photos, albums, stacks, originalsCopied, originalsFailed}",
+            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/, each raw's companion JPEG beside the raw's copy → {entry, photos, albums, stacks, originalsCopied, companionsCopied: companion JPEGs copied, originalsFailed: [[path, reason]] (a companion that couldn't be copied is listed here too)}; an Originals folder that can't be flushed to disk is an error",
             always,
             export
         ),
