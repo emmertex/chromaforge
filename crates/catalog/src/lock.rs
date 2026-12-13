@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const LOCK: &str = "catalog.lock";
 pub const OWNER: &str = "catalog.lock.owner";
-const MAX_OWNER_BYTES: u64 = 64 << 10;
+pub(crate) const MAX_OWNER_BYTES: u64 = 64 << 10;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -122,7 +122,7 @@ impl Drop for LibraryLock {
     fn drop(&mut self) {
         if self.held {
             let path = self.dir.join(OWNER);
-            let ours = crate::safe_file::read_no_follow(&path)
+            let ours = crate::safe_file::read_no_follow_max(&path, MAX_OWNER_BYTES)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok())
                 .is_some_and(|o| o == self.owner);

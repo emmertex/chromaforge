@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::lock::{LOCK, OWNER};
+use crate::lock::{LOCK, MAX_OWNER_BYTES, OWNER};
 use crate::*;
 
 /// Serializes in-process lock tests so fork/exec in `lock_held_by_another_process_is_released_when_it_dies` doesn't briefly hold another test's FD.
@@ -230,4 +230,109 @@ fn dropping_the_lock_keeps_an_owner_note_that_names_someone_else() {
     assert_eq!(std::fs::read(dir.join(OWNER)).unwrap(), other, "another holder's note stays");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&moved);
+}
+
+/// A valid owner note of exactly `len` bytes (padded with the whitespace JSON ignores).
+fn owner_note_of_len(len: u64) -> Vec<u8> {
+    let mut note = br#"{"pid":7,"program":"held"}"#.to_vec();
+    note.resize(usize::try_from(len).unwrap(), b' ');
+    note
+}
+
+/// What the second opener is told when the holder's owner note can't be used: still a refusal (the OS lock is what
+/// refuses), just without a name: `InUse(None)`, "another program". The note is a best-effort hint: missing, empty,
+/// garbage, the wrong shape, a link, or over the cap (below / at / above `MAX_OWNER_BYTES`) never makes the lock fail.
+#[test]
+fn a_holder_whose_owner_note_cannot_be_used_is_still_refused_just_without_a_name() {
+    let _serial = serial();
+    let dir = temp_dir("owner-unusable");
+    let first = LibraryLock::acquire(&dir, lcc_brand::DISPLAY_NAME).unwrap();
+    assert!(first.held());
+    let note = dir.join(OWNER);
+    let refused_with = |bytes: Option<&[u8]>| {
+        match bytes {
+            Some(b) => std::fs::write(&note, b).unwrap(),
+            None => std::fs::remove_file(&note).unwrap(),
+        }
+        let LockError::InUse(who) = LibraryLock::acquire(&dir, "lcc-cli").unwrap_err();
+        who
+    };
+    for (what, bytes) in [
+        ("missing", None),
+        ("empty", Some(&b""[..])),
+        ("garbage", Some(&b"\xff\xfe not json"[..])),
+        ("a list", Some(&b"[1,2]"[..])),
+        ("a pid that is a word (another version's shape)", Some(&br#"{"pid":"seven"}"#[..])),
+        ("not closed", Some(&br#"{"pid":7,"program":"held""#[..])),
+    ] {
+        let who = refused_with(bytes);
+        assert_eq!(who, None, "{what}");
+    }
+    let e = LibraryLock::acquire(&dir, "lcc-cli").unwrap_err();
+    assert!(e.to_string().contains("already open in another program"), "{e}");
+
+    // the cap: a note of exactly the cap is read, one byte more is not
+    let at = owner_note_of_len(MAX_OWNER_BYTES);
+    assert_eq!(refused_with(Some(&at)).map(|o| o.pid), Some(7), "at the cap");
+    assert_eq!(refused_with(Some(&owner_note_of_len(MAX_OWNER_BYTES - 1))).map(|o| o.pid), Some(7), "just below the cap");
+    assert_eq!(refused_with(Some(&owner_note_of_len(MAX_OWNER_BYTES + 1))), None, "just above the cap");
+
+    // unknown fields (a newer version's note) are ignored; a note with no fields is a nameless owner, as written
+    let newer = br#"{"pid":7,"program":"held","future":{"a":[1,2]}}"#;
+    assert_eq!(refused_with(Some(&newer[..])).map(|o| o.pid), Some(7));
+    assert_eq!(refused_with(Some(&b"{}"[..])), Some(LockOwner::default()), "`{{}}` parses as an owner with nothing filled in");
+
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, newer).unwrap();
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&victim, &note).unwrap();
+        let LockError::InUse(who) = LibraryLock::acquire(&dir, "lcc-cli").unwrap_err();
+        assert_eq!(who, None, "a link at the note is not followed");
+    }
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dropping the lock reads the owner note under the same cap as acquiring (a huge file planted there is not read
+/// whole): a note that names this process but is padded past the cap is not read as this process's own, so it is left
+/// where it is (the same note within the cap is removed, `second_opener_is_refused_until_the_first_lets_go`).
+#[test]
+fn dropping_the_lock_leaves_an_owner_note_that_is_over_the_cap() {
+    let _serial = serial();
+    let dir = temp_dir("owner-over-cap");
+    let l = LibraryLock::acquire(&dir, lcc_brand::DISPLAY_NAME).unwrap();
+    let mut note = std::fs::read(dir.join(OWNER)).unwrap();
+    let ours = note.clone();
+    note.resize(usize::try_from(MAX_OWNER_BYTES).unwrap() + 1, b' ');
+    std::fs::write(dir.join(OWNER), &note).unwrap();
+    drop(l);
+    assert_eq!(std::fs::read(dir.join(OWNER)).unwrap(), note, "left alone");
+    // the boundary: the same note padded to exactly the cap is still read as ours, and goes with the lock
+    let l = LibraryLock::acquire(&dir, lcc_brand::DISPLAY_NAME).unwrap();
+    let mut note = std::fs::read(dir.join(OWNER)).unwrap();
+    assert!(note.len() < ours.len() + 64, "a fresh note");
+    note.resize(usize::try_from(MAX_OWNER_BYTES).unwrap(), b' ');
+    std::fs::write(dir.join(OWNER), &note).unwrap();
+    drop(l);
+    assert!(!dir.join(OWNER).exists(), "a note of exactly the cap is read, is ours, and is removed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `catalog.lock` that can't be opened as a lock (here: a folder there; on a share without `flock` the open itself
+/// fails) opens the library unlocked with a warning: pinned as it is, including that a SECOND opener is then not
+/// excluded either (nothing protects a second writer there) and no owner note is written for a lock not held.
+#[test]
+fn a_lock_file_that_cannot_be_opened_leaves_the_library_unprotected_for_everyone() {
+    let _serial = serial();
+    let dir = temp_dir("lock-unopenable");
+    std::fs::create_dir(dir.join(LOCK)).unwrap();
+    let first = LibraryLock::acquire(&dir, lcc_brand::DISPLAY_NAME).unwrap();
+    let second = LibraryLock::acquire(&dir, "lcc-cli").expect("no lock, so nothing to refuse the second opener with");
+    assert!(!first.held() && !second.held());
+    assert!(!dir.join(OWNER).exists(), "no note for a lock that is not held");
+    drop((first, second));
+    assert!(dir.join(LOCK).is_dir(), "left as it was");
+    let _ = std::fs::remove_dir_all(&dir);
 }

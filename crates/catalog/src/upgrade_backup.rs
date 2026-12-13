@@ -23,6 +23,35 @@ pub(crate) enum Fault {
     FlushFails,
     /// The copy reads back different from what was written (a failing drive).
     Spoiled,
+    /// An `Interrupted` error (a real EINTR that got past the read retry, or a signal during a write) ends the copy.
+    Interrupted,
+}
+
+/// What [`Fault::Crash`] fails with: told apart by its type, never by its error kind (a real `Interrupted` is an
+/// ordinary failure whose partial copy is cleaned up).
+#[cfg(test)]
+#[derive(Debug)]
+struct SimulatedCrash;
+
+#[cfg(test)]
+impl std::fmt::Display for SimulatedCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated crash")
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for SimulatedCrash {}
+
+#[cfg(test)]
+fn is_simulated_crash(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<SimulatedCrash>())
+}
+
+// (tests) The `(bytes so far, total)` every copied chunk reported, whether or not a progress bar is listening.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPORTED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -63,8 +92,10 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
     std::fs::create_dir(&partial)?;
     match fill(dir, &partial, from, to, files) {
         Ok(()) => {}
-        // Simulated crash leaves `.partial` behind.
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        // (tests) a simulated crash leaves `.partial` behind, as a real one would; any other error, an
+        // `Interrupted` one included, is a failure that cleans up
+        #[cfg(test)]
+        Err(e) if is_simulated_crash(&e) => return Err(e),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&partial);
             return Err(e);
@@ -92,10 +123,10 @@ fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Re
         if !src.is_file() {
             continue;
         }
-        copy_verified(&src, &to_dir.join(name), written, total, &mut written)?;
+        copy_verified(&src, &to_dir.join(name), total, &mut written)?;
         #[cfg(test)]
         if i == 0 && fault() == Some(Fault::Crash) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated crash"));
+            return Err(io::Error::other(SimulatedCrash));
         }
         let _ = i;
     }
@@ -117,20 +148,21 @@ pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Re
     let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let mut written = 0u64;
     for (name, src) in sources {
-        copy_verified(&src, &to_dir.join(name), written, total, &mut written)
-            .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+        copy_verified(&src, &to_dir.join(name), total, &mut written).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
     }
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }
 
-fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u64) -> io::Result<()> {
+/// Copy `src` to a NEW file `dst` (never over one that is there), sync it and read it back. `written` is the running
+/// total over all the files of this backup (it is also what progress reports, out of `total`).
+fn copy_verified(src: &Path, dst: &Path, total: u64, written: &mut u64) -> io::Result<()> {
     let report = crate::progress::active();
     let mut input = File::open(src)?;
-    let mut out = File::create(dst)?;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = input.read(&mut buf)?;
+        let n = read_retrying(&mut input, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -145,8 +177,14 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
         }
         out.write_all(chunk)?;
         *written = written.saturating_add(n as u64);
+        #[cfg(test)]
+        REPORTED.with(|r| r.borrow_mut().push((*written, total)));
         if report {
-            crate::progress::bytes(done.saturating_add(*written), total);
+            crate::progress::bytes(*written, total);
+        }
+        #[cfg(test)]
+        if fault() == Some(Fault::Interrupted) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
     }
     #[cfg(test)]
@@ -187,11 +225,21 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
+/// One `read` that is tried again when a signal interrupted it (`EINTR` is not an end of file and not a failure).
+fn read_retrying(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
 fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         let Some(rest) = buf.get_mut(n..) else { break };
-        let k = f.read(rest)?;
+        let k = read_retrying(f, rest)?;
         if k == 0 {
             break;
         }
@@ -207,5 +255,46 @@ fn remove_partials(root: &Path) {
         if name.strip_prefix('.').is_some_and(|n| n.starts_with(BEFORE_UPGRADE_PREFIX)) && name.ends_with(".partial") && e.path().is_dir() {
             let _ = std::fs::remove_dir_all(e.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that fails with `Interrupted` `times` times, then reads `data` (a signal arriving mid-copy).
+    struct Flaky {
+        times: u32,
+        data: &'static [u8],
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.times > 0 {
+                self.times -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = self.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    /// An interrupted read is tried again, as many times as it takes, and end of file is still end of file; any other
+    /// error is passed on.
+    #[test]
+    fn an_interrupted_read_is_retried_not_taken_for_a_failure() {
+        let mut buf = [0u8; 8];
+        let n = read_retrying(&mut Flaky { times: 3, data: b"abc" }, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"abc");
+        assert_eq!(read_retrying(&mut Flaky { times: 2, data: b"" }, &mut buf).unwrap(), 0, "end of file after the interruptions");
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        assert_eq!(read_retrying(&mut Broken, &mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

@@ -182,3 +182,49 @@ fn a_damaged_store_is_refused_by_the_prepare_step() {
     assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "nothing written");
     assert!(crate::progress::migration().is_none_or(|p| p.library != ours), "progress left behind");
 }
+
+/// An `Interrupted` error is an ordinary failure of the copy, not the test-only "simulated crash": the upgrade is
+/// refused, the library is left as it was, and the half-made copy is removed (it used to be left behind, as a crash
+/// leaves it). A real crash still leaves its partial copy (`a_crash_while_copying_...`).
+#[test]
+fn an_interrupted_copy_is_refused_and_cleaned_up_like_any_other_failure() {
+    let s = older_store("keep-interrupted", Some("11"));
+    let e = with_fault(Fault::Interrupted, || open(s.path())).err().expect("refused");
+    assert!(e.to_string().contains("left unchanged"), "{e}");
+    assert_eq!(stored_meta(s.path(), "version").as_deref(), Some("11"), "not upgraded");
+    assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "no partial copy left");
+    let (_, _, r) = open(s.path()).unwrap();
+    assert_eq!(r.upgraded_from, Some(11), "the next open upgrades");
+}
+
+/// Progress counts each byte once: the running total over the files so far, out of the total of all of them (the
+/// second file used to report the first one's bytes twice, so the bar passed 100 %).
+#[test]
+fn backup_progress_never_counts_a_byte_twice() {
+    let s = Scratch::new("backup-progress");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    let names: Vec<String> = ["a", "b", "c"].iter().map(|n| (*n).to_string()).collect();
+    for (n, len) in names.iter().zip([10usize, 20, 30]) {
+        std::fs::write(from.join(n), vec![7u8; len]).unwrap();
+    }
+    crate::upgrade_backup::REPORTED.with(|r| r.borrow_mut().clear());
+    crate::upgrade_backup::copy_synced(&from, &to, &names).unwrap();
+    let reported = crate::upgrade_backup::REPORTED.with(|r| r.borrow().clone());
+    assert_eq!(reported, vec![(10, 60), (30, 60), (60, 60)], "one report per file, each the running total out of the whole");
+}
+
+/// A file already in the backup folder is never overwritten by a copy (it used to be truncated): the copy refuses.
+#[test]
+fn a_backup_never_overwrites_a_file_that_is_already_there() {
+    let s = Scratch::new("backup-no-overwrite");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), b"new").unwrap();
+    std::fs::write(to.join("a"), b"kept").unwrap();
+    let e = crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()]).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(std::fs::read(to.join("a")).unwrap(), b"kept");
+}

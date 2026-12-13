@@ -17,6 +17,37 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 static NO_FULL_SYNC: AtomicUsize = AtomicUsize::new(0);
 static PLAIN_FSYNCS_ALL: AtomicU64 = AtomicU64::new(0);
 
+/// (tests) Which durability steps a write took, and in what order, per path: the only way to tell "synced the temp file
+/// before the rename" from "after" (the sync counters can't), shared by every writer here and in [`crate::store`].
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        /// The temp file's data flushed to disk.
+        SyncTemp,
+        /// The temp file renamed over its target.
+        Rename,
+        /// The temp file given its new name by a hard link / exclusive create (no replace).
+        Publish,
+        /// The folder flushed.
+        SyncDir,
+    }
+
+    static EVENTS: Mutex<Vec<(PathBuf, Step)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(path: &Path, step: Step) {
+        EVENTS.lock().unwrap_or_else(PoisonError::into_inner).push((path.to_path_buf(), step));
+    }
+
+    /// The steps taken on paths under `dir` (any thread), oldest first.
+    pub(crate) fn under(dir: &Path) -> Vec<Step> {
+        EVENTS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, s)| *s).collect()
+    }
+}
+
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
@@ -30,9 +61,18 @@ pub fn syncs_on_this_thread() -> u64 {
     SYNCS.with(Cell::get)
 }
 
-fn counted_sync(f: &File) -> io::Result<()> {
+/// [`sync_file`] with the sync counted ([`syncs_on_this_thread`]) and, in tests, noted in the [`trace`] against `path`
+/// (the staged temp file, or with `folder` the folder) so the order of the durability steps can be asserted.
+fn counted_sync(f: &File, _path: &Path, _folder: bool) -> io::Result<()> {
     SYNCS.with(|c| c.set(c.get() + 1));
+    #[cfg(test)]
+    trace::record(_path, if _folder { trace::Step::SyncDir } else { trace::Step::SyncTemp });
     sync_file(f, false)
+}
+
+/// Flush the data of the staged temp file `tmp` to disk: the step that must come BEFORE its rename.
+pub(crate) fn sync_staged(f: &File, tmp: &Path) -> io::Result<()> {
+    counted_sync(f, tmp, false)
 }
 
 /// Flush file (`sync_all` or `sync_data`); falls back to plain `fsync` on `ENOTSUP`/`Unsupported` (macOS SMB, issue #1407).
@@ -228,10 +268,13 @@ pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("the folder could not be flushed (injected fault)"));
     }
     if cfg!(windows) {
+        // (the step is still the one taken, in order, as far as the trace goes)
+        #[cfg(test)]
+        trace::record(dir, trace::Step::SyncDir);
         return Ok(());
     }
     match File::open(dir) {
-        Ok(d) => dir_sync_outcome(DirSyncStep::Flush, counted_sync(&d)),
+        Ok(d) => dir_sync_outcome(DirSyncStep::Flush, counted_sync(&d, dir, true)),
         Err(e) => dir_sync_outcome(DirSyncStep::Open, Err(e)),
     }
 }
@@ -263,7 +306,7 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
         let n = w.n;
         let f = w.inner.into_inner().map_err(|e| e.into_error())?;
         if let Some(p) = sync {
-            p.flushing(&mut || counted_sync(&f))?;
+            p.flushing(&mut || sync_staged(&f, &tmp))?;
         }
         drop(f);
         spoil(&tmp)?;
@@ -276,6 +319,14 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
             Err(e)
         }
     }
+}
+
+/// Rename the finished temp file over `path`: the one place that step is taken, so the order of the durability steps
+/// (temp file synced, THEN this, THEN the folder) is pinned in tests ([`trace`]).
+pub(crate) fn rename_into_place(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace::record(path, trace::Step::Rename);
+    fs::rename(tmp, path)
 }
 
 /// Atomic + durable replace/create.
@@ -296,7 +347,7 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
     let real = replace_target(path)?;
     let path = real.as_path();
     let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
-    if let Err(e) = keep_mode(&tmp, path).and_then(|()| fs::rename(&tmp, path)) {
+    if let Err(e) = keep_mode(&tmp, path).and_then(|()| rename_into_place(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -318,7 +369,7 @@ pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&
     let (tmp, _) = write_temp(path, Some(&NoProgress), &mut |w| w.write_all(data))?;
     let checked = match keep_mode(&tmp, path).and_then(|()| same_content(&tmp, data, &NoProgress)) {
         Ok(true) => match unchanged(path) {
-            Ok(true) => fs::rename(&tmp, path),
+            Ok(true) => rename_into_place(&tmp, path),
             Ok(false) => Err(io::Error::other("it changed while the new file was being made, so it was left as it is now; try again")),
             Err(e) => Err(e),
         },
@@ -336,8 +387,12 @@ pub fn replace_verified_if(path: &Path, data: &[u8], unchanged: &mut dyn FnMut(&
     Ok(())
 }
 
-/// Copy `0o777` permission bits from `path` to `tmp` on Unix (strips setuid/setgid/sticky).
+/// Give `tmp` what `path` has that survives a replace: its extended attributes, then (Unix) its `0o777` permission bits
+/// (setuid/setgid/sticky are stripped). The attributes go FIRST: once `tmp` carries a read-only mode (0444, 0400) it
+/// can no longer be written, so a `setxattr` after the `chmod` fails for exactly the files whose owner made them
+/// read-only (and on Linux an ACL set after the `chmod` can rewrite the mode bits again).
 fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
+    keep_xattrs(tmp, path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -351,7 +406,6 @@ fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (tmp, path);
-    keep_xattrs(tmp, path);
     Ok(())
 }
 
@@ -507,6 +561,8 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
 
 /// Atomically publish `tmp` at `path` via hard link, falling back to `create_new` + rename.
 pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    trace::record(path, trace::Step::Publish);
     match fs::hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
@@ -558,11 +614,15 @@ fn not_plain(path: &Path) -> io::Error {
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-/// Open existing regular file without following symlinks, FIFOs, or devices (issue #2122).
-pub fn open_existing(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+/// The one "open a plain file, never through a link" ([`open_existing`], [`open_regular`]): the name must be a regular
+/// file (not a link, FIFO, device or folder) when looked at, is opened without following a reparse point (Windows), and
+/// must still be the same file once open (Unix: same device and inode; elsewhere: still a regular file), so a swap
+/// between the look and the open is caught too. `NotFound` is an `Err` here; `refused` is the error for a name that is
+/// not a regular file, `swapped` the one for a name that turned into something else while it was opened.
+fn open_plain(path: &Path, opts: &OpenOptions, refused: fn(&Path) -> io::Error, swapped: fn(&Path) -> io::Error) -> io::Result<File> {
     let before = fs::symlink_metadata(path)?;
     if !before.file_type().is_file() {
-        return Err(not_plain(path));
+        return Err(refused(path));
     }
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut opts = opts.clone();
@@ -581,9 +641,14 @@ pub fn open_existing(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     #[cfg(not(unix))]
     let same = after.file_type().is_file();
     if !same {
-        return Err(not_plain(path));
+        return Err(swapped(path));
     }
     Ok(f)
+}
+
+/// Open existing regular file without following symlinks, FIFOs, or devices (issue #2122).
+pub fn open_existing(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+    open_plain(path, opts, not_plain, not_plain)
 }
 
 pub fn open_or_create(path: &Path, opts: &OpenOptions) -> io::Result<File> {
@@ -660,37 +725,26 @@ fn same_file_id(a: (u64, u64), b: (u64, u64)) -> bool {
 }
 
 /// Open regular file without following symlinks, FIFOs, devices, or dirs (issue #2552); `None` if missing.
-/// `opts` must not create or truncate.
+/// `opts` must not create or truncate. The same open as [`open_existing`] (one [`open_plain`]), with a name that is
+/// missing, or removed while it was opened, as `None` and an error that tells the user what to do.
 pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>> {
-    let before = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !before.file_type().is_file() {
-        return Err(io::Error::new(
+    fn refused(path: &Path) -> io::Error {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "{} is a link or not a regular file; the app won't read or write a catalog file through one. Remove it or put the real file there.",
                 path.display()
             ),
-        ));
+        )
     }
-    let f = match opts.open(path) {
-        Ok(f) => f,
-        // removed since it was looked at
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let after = f.metadata()?;
-        if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
-            return Err(io::Error::other(format!("{} changed while it was being opened; try again", path.display())));
-        }
+    fn swapped(path: &Path) -> io::Error {
+        io::Error::other(format!("{} changed while it was being opened; try again", path.display()))
     }
-    Ok(Some(f))
+    match open_plain(path, opts, refused, swapped) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn open_or_create_regular(path: &Path, opts: &OpenOptions) -> io::Result<(File, bool)> {
@@ -861,6 +915,48 @@ mod tests {
         assert!(!flush_unsupported(&io::Error::from(io::ErrorKind::StorageFull)));
         assert!(!flush_unsupported(&io::Error::from_raw_os_error(5)), "an I/O error is still one");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The durability order of every writer here (issue #134): the temp file's data is flushed BEFORE the rename (a
+    /// rename that lands first leaves a zero-length or partial file after a power cut), the folder after it, and a
+    /// recreatable output takes no sync at all. The sync counters can't see order; [`trace`] can. Verified to fail
+    /// when the rename is moved before the data sync, or the folder sync before the rename.
+    #[test]
+    fn a_durable_write_syncs_the_file_then_renames_then_syncs_the_folder() {
+        use trace::Step::{Publish, Rename, SyncDir, SyncTemp};
+        let steps = |tag: &str, run: &dyn Fn(&Path)| {
+            let d = temp(&format!("order-{tag}"));
+            run(&d);
+            let s = trace::under(&d);
+            let _ = fs::remove_dir_all(&d);
+            s
+        };
+        let atomic = [SyncTemp, Rename, SyncDir];
+        assert_eq!(steps("atomic-new", &|d| write_atomic(&d.join("a.xmp"), b"x").unwrap()), atomic, "a new file");
+        assert_eq!(
+            steps("atomic-replace", &|d| {
+                fs::write(d.join("a.xmp"), b"old").unwrap();
+                write_atomic(&d.join("a.xmp"), b"x").unwrap();
+            }),
+            atomic,
+            "a replace"
+        );
+        assert_eq!(
+            steps("atomic-with", &|d| {
+                let _len = write_atomic_with(&d.join("a.xmp"), &mut |w| w.write_all(b"x")).unwrap();
+            }),
+            atomic
+        );
+        assert_eq!(
+            steps("verified", &|d| {
+                fs::write(d.join("a.dng"), b"old").unwrap();
+                replace_verified(&d.join("a.dng"), b"new").unwrap();
+            }),
+            atomic,
+            "an original replaced after read-back"
+        );
+        assert_eq!(steps("new", &|d| write_new(&d.join("a.dng"), b"x").unwrap()), [SyncTemp, Publish, SyncDir], "a new file is linked into place");
+        assert_eq!(steps("nosync", &|d| write_atomic_nosync(&d.join("a.jpg"), b"x").unwrap()), [Rename], "a recreatable output: no sync at all");
     }
 
     #[test]
@@ -1390,6 +1486,17 @@ mod mode_tests {
         let (tag, comment) = ("user.app-test.tag", "user.app-test.comment");
         if rustix::fs::setxattr(&p, tag, b"Red", rustix::fs::XattrFlags::empty()).is_err() {
             lcc_testkit::skip!(System, "no user extended attributes on this volume");
+        }
+        // a read-only original (0444, 0400) keeps them too: they are copied before the new file is made read-only
+        for m in [0o444, 0o400] {
+            let ro = d.path().join(format!("readonly-{m:o}.xmp"));
+            fs::write(&ro, b"old").unwrap();
+            rustix::fs::setxattr(&ro, tag, b"Blue", rustix::fs::XattrFlags::empty()).unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(m)).unwrap();
+            write_atomic(&ro, b"new").unwrap();
+            let mut buf = [0u8; 16];
+            let got = rustix::fs::getxattr(&ro, tag, &mut buf[..]).ok().map(|n| buf[..n].to_vec());
+            assert_eq!((fs::read(&ro).unwrap(), mode(&ro), got), (b"new".to_vec(), m, Some(b"Blue".to_vec())), "read-only {m:o}");
         }
         rustix::fs::setxattr(&p, comment, &[0xffu8, 0, 1][..], rustix::fs::XattrFlags::empty()).unwrap();
         let read = |p: &Path, name: &str| {
