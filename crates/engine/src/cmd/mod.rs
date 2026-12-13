@@ -314,6 +314,7 @@ macro_rules! cmd {
     };
 }
 pub(crate) use cmd;
+pub use develop::{WbProbe, wb_probe, with_picked_wb};
 pub use masks::SPOT_SIZE;
 
 pub fn command_specs() -> &'static [CommandSpec] {

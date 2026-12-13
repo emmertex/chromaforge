@@ -856,29 +856,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !x.is_finite() || !y.is_finite() {
                     return Err(bad("develop.wbPick", "x and y must be finite numbers"));
                 }
-                let half = wb_pick_half(p.get("size").and_then(Value::as_f64));
                 let id = active(s, "develop.wbPick")?;
-                let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wbPick", e))?;
-                let info = s.source_info(id);
-                let d = s.develop_of(id).unwrap_or_default();
-                // Sample a small neighbourhood in the oriented source.
-                let o = src.oriented(d.orientation);
-                let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
-                let acc = match wb_sample(&o, cx, cy, half) {
-                    WbSample::Neutral(c) => c,
+                let (t, tint) = match wb_probe(s, id, x, y, p.get("size").and_then(Value::as_f64)).map_err(|e| bad("develop.wbPick", e))? {
+                    WbProbe::White { temp, tint } => (temp, tint),
                     // a white balance from a spot with no colour left is wrong: nothing changes and
                     // the selector stays armed (OneSlips, test notes 2026-10-25 note 13)
                     refused => {
                         let (why, message) = match refused {
-                            WbSample::TooDark => ("dark", "This spot is too dark to read its colour: click a brighter neutral area"),
+                            WbProbe::TooDark => ("dark", "This spot is too dark to read its colour: click a brighter neutral area"),
                             _ => ("bright", "This spot is too bright to read its colour: click a slightly darker neutral area"),
                         };
                         return Ok(json!({"applied": false, "refused": why, "message": message}));
                     }
                 };
-                // the spot as sampled: auto white balance's weighting is for a whole photo, and it left out a dark
-                // or strongly coloured spot that `wb_sample` accepts, returning As Shot as if applied
-                let (t, tint) = lcc_pipeline::auto::neutral_wb(acc.map(f64::from), &info);
+                let info = s.source_info(id);
                 edit(s, "develop.wbPick", "White Balance", |d| {
                     lcc_pipeline::local::normalize_wb(d, &info);
                     d.wb.mode = WbMode::Custom;
@@ -2465,6 +2456,49 @@ mod recipe_tests {
     fn recipe(items: &[(&str, f64)]) -> Vec<(String, f64)> {
         items.iter().map(|(id, v)| (id.to_string(), *v)).collect()
     }
+}
+
+/// What the White Balance Selector reads at a spot ([`wb_probe`]): the white that makes it neutral, or why it can't.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WbProbe {
+    White { temp: f64, tint: f64 },
+    TooDark,
+    TooBright,
+}
+
+/// The white balance a White Balance Selector click at `(x, y)` (normalised coordinates of the oriented photo)
+/// would set on photo `id`, averaging a square of `size` pixels (`develop.wbPick`'s `size`), without changing
+/// anything: `develop.wbPick` sets it, and the Navigator previews it while the selector hovers.
+pub fn wb_probe(s: &mut Session, id: PhotoId, x: f64, y: f64, size: Option<f64>) -> std::result::Result<WbProbe, String> {
+    let half = wb_pick_half(size);
+    let src = s.source_now(id, SourceLevel::Thumb)?;
+    let info = s.source_info(id);
+    let d = s.develop_of(id).unwrap_or_default();
+    // sample a small neighbourhood in the oriented source
+    let o = src.oriented(d.orientation);
+    let (cx, cy) = ((x.clamp(0.0, 1.0) * o.width as f64) as isize, (y.clamp(0.0, 1.0) * o.height as f64) as isize);
+    Ok(match wb_sample(&o, cx, cy, half) {
+        // the spot as sampled: auto white balance's weighting is for a whole photo, and it left out a dark
+        // or strongly coloured spot that `wb_sample` accepts, returning As Shot as if applied
+        WbSample::Neutral(c) => {
+            let (temp, tint) = lcc_pipeline::auto::neutral_wb(c.map(f64::from), &info);
+            WbProbe::White { temp, tint }
+        }
+        WbSample::TooDark => WbProbe::TooDark,
+        WbSample::TooBright => WbProbe::TooBright,
+    })
+}
+
+/// Photo `id`'s develop settings with the white balance a White Balance Selector click sets: Custom, `temp` and
+/// `tint`, on the photo's own scale (what `develop.wbPick` stores; the Navigator renders it while hovering).
+pub fn with_picked_wb(s: &Session, id: PhotoId, temp: f64, tint: f64) -> DevelopSettings {
+    let info = s.source_info(id);
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    lcc_pipeline::local::normalize_wb(&mut d, &info);
+    d.wb.mode = WbMode::Custom;
+    d.wb.temp = temp;
+    d.wb.tint = tint;
+    d
 }
 
 /// Half the side of `develop.wbPick`'s averaged square: `size` (pixels, rounded to the next odd

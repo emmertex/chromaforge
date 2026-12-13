@@ -3886,6 +3886,29 @@ fn general_cursor(app: &LccApp, ui: &egui::Ui, resp: &egui::Response, img: Rect,
     ui.ctx().set_cursor_icon(cursor);
 }
 
+/// The White Balance Selector over the photo at `(x, y)` (normalised): what a click there would set, kept in
+/// [`LccApp::wb_hover`] for the Navigator's preview. Read again only when the spot, the sample size or the photo
+/// changes (the pointer at rest costs nothing); off the photo there is nothing to preview.
+fn wb_hover(app: &mut LccApp, x: f64, y: f64) {
+    let Some(photo) = app.session.selection.active else {
+        app.wb_hover = None;
+        return;
+    };
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        app.wb_hover = None;
+        return;
+    }
+    let (at, sample) = ((x as f32, y as f32), app.ui.wb_sample);
+    if app.wb_hover.is_some_and(|h| h.photo == photo && h.at == at && h.sample == sample) {
+        return;
+    }
+    let white = match lcc_engine::cmd::wb_probe(&mut app.session, photo, x, y, Some(f64::from(sample))) {
+        Ok(lcc_engine::cmd::WbProbe::White { temp, tint }) => Some((temp, tint)),
+        _ => None,
+    };
+    app.wb_hover = Some(crate::WbHover { photo, at, sample, white });
+}
+
 fn general_interaction(
     app: &mut LccApp,
     ui: &mut egui::Ui,
@@ -3912,6 +3935,10 @@ fn general_interaction(
             }
         } else if let Some(q) = resp.hover_pos() {
             wb_loupe(app, ui, q, img, canvas);
+            let n = map.norm(q);
+            wb_hover(app, n.x, n.y);
+        } else {
+            app.wb_hover = None;
         }
         return;
     }
