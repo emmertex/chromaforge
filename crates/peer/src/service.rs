@@ -629,6 +629,9 @@ impl Service {
 
     pub fn status(&self) -> Status {
         let store = lock(&self.inner.store).clone();
+        // getifaddrs can be slow: ask before taking the state lock
+        let port = self.bound[1].port();
+        let addresses: Vec<String> = reachable_addrs().into_iter().map(|ip| SocketAddr::new(ip, port).to_string()).collect();
         let mut st = lock(&self.inner.state);
         st.found.retain(|_, f| f.fresh());
         let mut found: Vec<FoundDevice> = st
@@ -675,8 +678,8 @@ impl Service {
             paired,
             pairing,
             name_collides: store.name_collides(&others),
-            port: self.bound[1].port(),
-            addresses: reachable_addrs().into_iter().map(|ip| SocketAddr::new(ip, self.bound[1].port()).to_string()).collect(),
+            port,
+            addresses,
             pairings_lost: self.inner.lost.is_some(),
         }
     }
