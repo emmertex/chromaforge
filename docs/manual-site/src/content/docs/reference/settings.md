@@ -281,7 +281,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - **Fit to My Ratings** / **Re-fit to My Ratings** fits it in the background to the open library's star ratings and rejects (at least 20 indexed; a **Cancel** button while it runs); **Reset to Captions** removes the fitted file. See [AI aesthetic score](../../ai/aesthetic/).
 
 ## Generative Fill
-- One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
+- **This computer (FLUX.2 klein)** first: **Enable** turns local generation on after download (off by default), and **Open AI Models** to download it (about
+  6.7 GB). It needs no key or consent.
+- One card per online image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See
   [Generative Remove](../../ai/generative-remove/).
 

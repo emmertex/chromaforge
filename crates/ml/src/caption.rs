@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use lcc_onnxrt::{Elem, Session, Tensor, TensorI64, Value, Want};
+use lcc_onnxrt::{Input, Session, Tensor, Want};
 
 use crate::bart::BartTokenizer;
 use crate::encoder::{MAX_IMAGE_DIM, RgbImage};
@@ -187,17 +187,16 @@ impl Florence2 {
         let fail = |e: lcc_onnxrt::Error| JobError::Failed(e.to_string());
         let pixels = pixel_values(img)?;
         ctx.check()?;
-        let image = run_named(&self.vision, &[("pixel_values", Value::F32(Tensor::new(vec![1, 3, INPUT_EDGE, INPUT_EDGE], pixels).map_err(fail)?))])
+        let image = run_named(&self.vision, &[("pixel_values", Input::F32(Tensor::new(vec![1, 3, INPUT_EDGE, INPUT_EDGE], pixels).map_err(fail)?))])
             .map_err(fail)?;
         let image = first(image)?;
         let prompt_ids: Vec<i64> = self.tokenizer.encode(detail.prompt()).into_iter().map(i64::from).collect();
         let prompt = self.embed_ids(&prompt_ids)?;
         let joined = concat_seq(&image, &prompt)?;
         let seq = *joined.shape.get(1).ok_or_else(|| JobError::Failed("the image tokens have no length".into()))?;
-        let mask = TensorI64::new(vec![1, seq], vec![1; seq]).map_err(fail)?;
+        let mask = Input::i64(vec![1, seq], vec![1; seq]).map_err(fail)?;
         ctx.check()?;
-        let encoded =
-            first(run_named(&self.encoder, &[("inputs_embeds", Value::F32(joined)), ("attention_mask", Value::I64(mask.clone()))]).map_err(fail)?)?;
+        let encoded = first(run_named(&self.encoder, &[("inputs_embeds", Input::F32(joined)), ("attention_mask", mask.clone())]).map_err(fail)?)?;
 
         let start = [self.tokenizer.eos_id, self.tokenizer.bos_id];
         let ids = generate(&start, self.tokenizer.eos_id, detail.max_tokens(), |ids| {
@@ -207,9 +206,9 @@ impl Florence2 {
             let out = run_named(
                 &self.decoder,
                 &[
-                    ("inputs_embeds", Value::F32(embeds)),
-                    ("encoder_hidden_states", Value::F32(encoded.clone())),
-                    ("encoder_attention_mask", Value::I64(mask.clone())),
+                    ("inputs_embeds", Input::F32(embeds)),
+                    ("encoder_hidden_states", Input::F32(encoded.clone())),
+                    ("encoder_attention_mask", mask.clone()),
                 ],
             )
             .map_err(fail)?;
@@ -220,31 +219,24 @@ impl Florence2 {
 
     fn embed_ids(&self, ids: &[i64]) -> Result<Tensor, JobError> {
         let fail = |e: lcc_onnxrt::Error| JobError::Failed(e.to_string());
-        let t = TensorI64::new(vec![1, ids.len()], ids.to_vec()).map_err(fail)?;
-        first(run_named(&self.embed, &[("input_ids", Value::I64(t))]).map_err(fail)?)
+        let t = Input::i64(vec![1, ids.len()], ids.to_vec()).map_err(fail)?;
+        first(run_named(&self.embed, &[("input_ids", t)]).map_err(fail)?)
     }
 }
 
 /// Runs `s` with inputs given by name, in whatever order the model lists them. A name the model doesn't have is
 /// ignored; one it needs and isn't given is an error.
-fn run_named(s: &Session, named: &[(&str, Value)]) -> Result<Vec<Tensor>, lcc_onnxrt::Error> {
+fn run_named(s: &Session, named: &[(&str, Input)]) -> Result<Vec<Tensor>, lcc_onnxrt::Error> {
     let mut inputs = Vec::with_capacity(s.inputs().len());
-    for (name, want) in s.inputs().iter().zip(s.input_types()) {
+    for name in s.inputs() {
         let v = named
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.clone())
             .ok_or_else(|| lcc_onnxrt::Error::Input(format!("the model asks for `{name}`, which this runner does not give")))?;
-        let elem = match v {
-            Value::F32(_) => Elem::F32,
-            Value::I64(_) => Elem::I64,
-        };
-        if elem != *want {
-            return Err(lcc_onnxrt::Error::Input(format!("`{name}` is {want:?} in the model")));
-        }
         inputs.push(v);
     }
-    s.run_values(&inputs)
+    s.run_inputs(&inputs)
 }
 
 fn first(v: Vec<Tensor>) -> Result<Tensor, JobError> {
@@ -271,7 +263,8 @@ fn last_logits(t: &Tensor) -> Result<Vec<f32>, JobError> {
     match t.shape.as_slice() {
         [1, len, vocab] if *len > 0 && *vocab > 0 => {
             let start = (len - 1).checked_mul(*vocab).ok_or_else(|| JobError::Failed("logits overflow".into()))?;
-            t.data.get(start..start + vocab).map(<[f32]>::to_vec).ok_or_else(|| JobError::Failed("short logits".into()))
+            let end = start.checked_add(*vocab).ok_or_else(|| JobError::Failed("logits overflow".into()))?;
+            t.data.get(start..end).map(<[f32]>::to_vec).ok_or_else(|| JobError::Failed("short logits".into()))
         }
         s => Err(JobError::Failed(format!("the decoder's logits have the shape {s:?}"))),
     }
@@ -405,6 +398,7 @@ mod tests {
 
     #[test]
     fn tensors_join_and_logits_are_read_safely() {
+        assert!(last_logits(&Tensor { shape: vec![1, 2, usize::MAX], data: vec![] }).is_err());
         let a = Tensor::new(vec![1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
         let b = Tensor::new(vec![1, 1, 2], vec![5.0, 6.0]).unwrap();
         let j = concat_seq(&a, &b).unwrap();
