@@ -54,7 +54,7 @@ fn prect(r: &lcc_layout::Rect, dx: f64, dy: f64) -> PRect {
 }
 
 /// RGB samples of `img` composited over white.
-fn rgb_over_white(img: &Rgba8) -> Vec<u8> {
+pub(crate) fn rgb_over_white(img: &Rgba8) -> Vec<u8> {
     let mut out = Vec::with_capacity(img.data.len().saturating_mul(3));
     for p in &img.data {
         let a = u32::from(p[3]);
