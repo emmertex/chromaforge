@@ -54,6 +54,9 @@ pub(crate) fn note_dialog_bottom(ui: &egui::Ui) {
     }
 }
 
+/// The largest number the import dialog's "Start at" takes (as Rename Photos').
+pub(crate) const RENAME_START_MAX: u32 = 999_999;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportDialog {
@@ -101,6 +104,9 @@ pub struct ImportDialog {
     pub folder_template: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
+    /// Copy, with a rename template: the number `{seq}` starts at (0 = 1, the engine's default). The
+    /// last import with renaming leaves the next number here; an import preset does not keep it.
+    pub rename_start: u32,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// When true, an inline creator for a new metadata preset is shown.
@@ -386,7 +392,7 @@ impl ImportDialog {
             }
             if !self.rename.trim().is_empty() {
                 *params.field_mut("rename") = json!(self.rename.trim());
-                *params.field_mut("renameStart") = json!(1);
+                *params.field_mut("renameStart") = json!(self.rename_start.clamp(1, RENAME_START_MAX));
             }
             if self.dng && !self.move_files {
                 *params.field_mut("dng") = json!(true);
@@ -432,6 +438,9 @@ pub struct ImportTask {
     pub done: usize,
     params: Value,
     pub imported: usize,
+    /// With a rename template: the number the next file would get for `{seq}`, as the batches added so far
+    /// left it ([`lcc_engine::import::ImportReport::rename_next`]).
+    pub rename_next: Option<u32>,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
     pub duplicates: usize,
@@ -960,6 +969,8 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             let mut d = ImportDialog::new(out.candidates);
             // the preset stack and camera profiles used last (the Import tab's, kept between sessions)
             d.take_stack_of(&app.ui.settings.import_tab.opts);
+            // and where the last import with renaming left the numbering
+            d.rename_start = app.ui.settings.import_tab.opts.rename_start;
             d
         }
     };
@@ -1341,6 +1352,10 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
             }
             let len = |k: &str| v.field(k).as_array().map_or(0, Vec::len);
             task.imported += len("imported");
+            // the number the next file would get: the highest the import has given out, plus one
+            if let Some(next) = v.field("renameNext").as_u64().and_then(|n| u32::try_from(n).ok()) {
+                task.rename_next = task.rename_next.max(Some(next));
+            }
             task.restored += len("restored");
             task.duplicates += len("duplicates");
             task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
@@ -1456,6 +1471,13 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
         if gave_up > 0 {
             log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
         }
+    }
+    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing was added)
+    if !task.cancelled
+        && task.imported > 0
+        && let Some(next) = task.rename_next
+    {
+        app.ui.settings.import_tab.opts.rename_start = next.clamp(1, RENAME_START_MAX);
     }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -1902,6 +1924,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
         unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
+        // where {seq} starts; the last import with renaming leaves the next number here
+        if !d.rename.trim().is_empty() {
+            d.rename_start = d.rename_start.clamp(1, RENAME_START_MAX);
+            field(ui, "Start at", |ui| {
+                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=RENAME_START_MAX));
+                register(ui.ctx(), "field:importRenameStart", r.rect);
+            });
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -2419,7 +2449,11 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lcc_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() {
+        c.name.clone()
+    } else {
+        lcc_engine::rename::expand(d.rename.trim(), &q, d.rename_start.clamp(1, RENAME_START_MAX) as usize)
+    };
     let root = if d.destination.trim().is_empty() {
         app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
     } else {
