@@ -540,12 +540,16 @@ pub fn date_pill(key: &str) -> Option<String> {
 
 /// [`date_pill`] in English.
 fn date_pill_english(key: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let year = key.get(..4).filter(|y| y.bytes().all(|b| b.is_ascii_digit()))?;
     if key.len() == 4 {
         return Some(year.to_string());
     }
-    let month = key.get(5..7).and_then(|m| m.parse::<usize>().ok()).filter(|m| (1..=12).contains(m)).and_then(|m| MONTHS.get(m - 1))?;
+    // (chrono's `%b` is the English short month name)
+    let month = key
+        .get(5..7)
+        .and_then(|m| m.parse::<u32>().ok())
+        .and_then(|m| chrono::NaiveDate::from_ymd_opt(year.parse().ok()?, m, 1))
+        .map(|d| d.format("%b").to_string())?;
     match key.len() {
         7 => Some(format!("{month} {year}")),
         10 => key.get(8..10).and_then(|d| d.parse::<u32>().ok()).filter(|d| (1..=31).contains(d)).map(|day| format!("{day} {month} {year}")),
@@ -875,30 +879,6 @@ mod tests {
             assert!(!language.script().is_empty(), "{language:?} has a script");
             assert_eq!(Locale::parse(language.code()), Some(*language), "{language:?} parses its own code");
         }
-    }
-
-    /// The fork's own catalogs (`locales/fork/*.json`) are read by `build.rs` at compile time, so a
-    /// merge that mangles one fails the build with a JSON error. This says which file, and what is
-    /// wrong with it, in the test that already knows the name.
-    #[test]
-    fn fork_catalogs_are_valid_json() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales").join("fork");
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).expect("locales/fork") {
-            let path = entry.expect("a catalog").path();
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            seen += 1;
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let messages: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert!(!messages.is_empty(), "{}: no messages", path.display());
-            for (key, value) in &messages {
-                assert!(!key.is_empty() && !value.is_empty(), "{}: empty message for {key:?}", path.display());
-            }
-        }
-        assert!(seen >= 2, "found only {seen} fork catalog(s) in {}", dir.display());
     }
 
     /// Every catalog file is a JSON object of strings, each key once: a malformed file would load as

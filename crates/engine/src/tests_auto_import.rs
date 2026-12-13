@@ -179,7 +179,8 @@ fn hostile_listing_entries_are_skipped() {
 }
 
 /// A copier that preallocates the final size and fills it in later: the file tried while it was
-/// still empty bytes is tried again once it's rewritten at the same size (its time changed).
+/// still empty bytes is tried again once it's rewritten at the same size (its time changed) and
+/// has settled again (the watched-folder rule: two looks in a row agree).
 #[test]
 fn a_tried_file_rewritten_at_the_same_size_is_tried_again() {
     let dir = tmp("prealloc");
@@ -193,5 +194,6 @@ fn a_tried_file_rewritten_at_the_same_size_is_tried_again() {
     let f = std::fs::File::options().write(true).open(dir.join("w.jpg")).unwrap();
     f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
     drop(f);
-    assert!(scan(&mut s).is_some(), "same size, rewritten: tried again");
+    assert!(scan(&mut s).is_none(), "rewritten: seen, waiting for it to settle");
+    assert!(scan(&mut s).is_some(), "same size, rewritten, settled: tried again");
 }

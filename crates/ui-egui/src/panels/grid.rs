@@ -597,11 +597,34 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 count_w += bw + 10.0;
                 bw_taken = bw + 10.0;
             }
+            // a published collection: its service after the title, and Publish left of the count, as Lightroom Classic's
+            // bar above a published collection's grid
+            #[allow(unused_mut)]
+            let mut service: Option<String> = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(on) = lcc_engine::cmd::publish::on_screen(&app.session) {
+                let label = crate::i18n::tr("Publish");
+                let bw = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), t.text).size().x + 18.0;
+                let br = egui::Rect::from_center_size(pos2(hr.right() - 30.0 - count_w - bw / 2.0, hr.center().y), vec2(bw, 24.0));
+                let enabled = crate::panels::publish::now_enabled(app);
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                if bar.add_enabled_ui(enabled, |ui| crate::widgets::text_button(ui, "gridPublish", "Publish", false)).inner.clicked() {
+                    let _ = app.run("publish.now", serde_json::json!({}));
+                }
+                count_w += bw + 10.0;
+                bw_taken = bw + 10.0;
+                service = Some(on.service_name);
+            }
+            let service_w = service.as_ref().map_or(0.0, |n| ui.painter().layout_no_wrap(n.clone(), t.font(12.5), t.text_dim).size().x + 12.0);
             // the title gives way to the count: a long album or folder name is trimmed, in full on hover
-            let room = (hr.width() - 20.0 - count_w - 36.0 - if crate::modern::on(app) { 20.0 } else { 0.0 }).max(0.0);
+            let room = (hr.width() - 20.0 - count_w - 36.0 - service_w - if crate::modern::on(app) { 20.0 } else { 0.0 }).max(0.0);
             let font = t.semibold(17.0);
             let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
             let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+            if let Some(name) = &service {
+                let r = ui.painter().text(pos2(title_rect.right() + 12.0, hr.center().y), Align2::LEFT_CENTER, name, t.font(12.5), t.text_dim);
+                crate::widgets::register(ui.ctx(), "grid:service", r);
+            }
             let count_x = hr.right() - 20.0;
             let count_box = Rect::from_min_max(pos2(count_x - (count_w - bw_taken).max(0.0), hr.top()), pos2(count_x, hr.bottom()));
             let label =
@@ -1363,6 +1386,13 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     let kept = app.renderer.thumb(id).is_some_and(|t| t.quick == Some(lcc_engine::media::QuickSource::Kept));
     if !kept && app.renderer.thumb_failure(id).is_none() {
         return;
+    }
+    // a file of it came from another device since (peer sync): the failure was from before it
+    if !kept {
+        app.renderer.retry_arrived(id, app.session.media.arrival(id));
+        if app.renderer.thumb_failure(id).is_none() {
+            return;
+        }
     }
     let Some(lcc_catalog::Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return };
     let availability = &app.session.media.availability;
@@ -2483,6 +2513,17 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
+    }
+    // in a published collection, as in Lightroom: the menu's published photos go out again with the next publish
+    // (publishing is native-only)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
+    {
+        let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
+        if item(ui, "markToRepublish", crate::i18n::tr("Mark to Republish"), published).clicked() {
+            let _ = app.run("publish.markToRepublish", t.ids(json!({"collection": aid.0})));
+        }
     }
     submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
         // (the new copy becomes the selection, as in the Photo menu)

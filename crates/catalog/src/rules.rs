@@ -63,6 +63,7 @@ pub const MASK_TYPES: &[(&str, &str)] = &[
     ("brush", "Brush"),
     ("linear", "Linear Gradient"),
     ("radial", "Radial Gradient"),
+    ("path", "Path"),
     ("colorRange", "Color Range"),
     ("luminanceRange", "Luminance Range"),
     ("depthRange", "Depth Range"),
@@ -103,6 +104,7 @@ pub fn mask_types(p: &Photo) -> Vec<&'static str> {
             S::Brush { .. } => "brush",
             S::Linear { .. } => "linear",
             S::Radial { .. } => "radial",
+            S::Path { .. } => "path",
             S::ColorRange { .. } => "colorRange",
             S::LuminanceRange { .. } => "luminanceRange",
             S::DepthRange { .. } => "depthRange",
@@ -274,6 +276,8 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("qualityExposure", "Exposure (quality scan)", Kind::Number),
     ("qualityCompression", "Compression (quality scan)", Kind::Number),
     ("qualityVerdict", "Quality Verdict", Kind::Choice(&[("accepted", "Accepted"), ("pending", "Pending"), ("rejected", "Rejected")])),
+    // AI aesthetic score (issue #488)
+    ("aiAesthetic", "AI Aesthetic Score", Kind::Number),
 ];
 
 pub const TOP_LEVEL_FIELDS: &[&str] = &["rating", "flag", "label", "text"];
@@ -376,7 +380,11 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "documentScore",
         ],
     ),
-    ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
+    // the AI aesthetic score sits with the other quality scores: a group of its own outgrew the field menu (#488)
+    (
+        "Image Quality",
+        &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict", "aiAesthetic"],
+    ),
 ];
 
 pub fn field_group(field: &str) -> Option<&'static str> {
@@ -1834,6 +1842,7 @@ impl Rule {
             "eyesOpen" => num_op(op, p.analysis.and_then(|a| a.eyes_open).map(|v| v as f64), value),
             "aesthetic" => num_op(op, p.analysis.and_then(|a| a.aesthetic).map(|v| v as f64), value),
             "cullScore" => num_op(op, p.analysis.and_then(|a| a.cull_score).map(|v| v as f64), value),
+            "aiAesthetic" => num_op(op, p.analysis.and_then(|a| a.ai_aesthetic).map(|v| v as f64), value),
             "suggestedStars" => num_op(op, p.analysis.and_then(|a| a.suggested).map(f64::from), value),
             "cullBadge" => {
                 let have = p.cull_report.as_deref().map(crate::CullReport::badge_key);
@@ -3392,5 +3401,9 @@ mod tests {
         p.analysis = Some(Analysis { sharpness: 10.0, clipped: 0.0, group: None, best: false, ..Analysis::default() });
         assert!(!rs(json!({"rules": [{"field": "eyesOpen", "op": "gte", "value": 0.0}]})).matches(&p, &cat), "missing eyes-open is not 0");
         assert!(!rs(json!({"rules": [{"field": "suggestedStars", "op": "gte", "value": 1}]})).matches(&p, &cat), "no suggestion is not 0 stars");
+        assert!(!rs(json!({"rules": [{"field": "aiAesthetic", "op": "lte", "value": 10}]})).matches(&p, &cat), "an unscored photo has no AI score");
+        p.analysis = Some(Analysis { ai_aesthetic: Some(7.5), ..Analysis::default() });
+        assert!(rs(json!({"rules": [{"field": "aiAesthetic", "op": "gte", "value": 7}]})).matches(&p, &cat));
+        assert!(!rs(json!({"rules": [{"field": "aiAesthetic", "op": "lt", "value": 7}]})).matches(&p, &cat));
     }
 }

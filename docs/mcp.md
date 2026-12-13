@@ -69,7 +69,7 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 | `pointer_gesture {events}` | Normalized-image pointer gestures |
 
 - **Per-command tools (`cmd_*`):** `.` → `_` (`photo.rate` → `cmd_photo_rate`). Omitted with `--compact`.
-  - Slideshow examples: `cmd_slideshow_layout`, `cmd_slideshow_playback`, `cmd_slideshow_overlays`, `cmd_slideshow_titles`, `cmd_slideshow_templates_{list,apply,save,update,rename,delete,import,export}` (`<settings>/slideshow-templates`), `cmd_slideshow_preview`, `cmd_slideshow_export {format: "pdf"|"jpeg"|"video", path, size?, quality?, fps?, container?: "mp4"|"webm", fullScreen?, name?, ids?, wait?}` (`cmd_activity_list`/`cancel`, `cmd_slideshow_exportStatus`).
+  - Slideshow examples: `cmd_slideshow_export {format: "pdf"|"jpeg"|"video", path | dir, size? | width + height, quality?, fps?, codec?: "h264"|"prores", ids?, template?, settings?, wait?}`, `cmd_slideshow_exportStatus`, `cmd_slideshow_renderSlide {id? | title?, size?, template?, settings?, path?}`. Headless they use the default settings, a built-in `template` and `settings` changes, and finish before replying; with `--connect` the Slideshow module's settings and photos, and every module command (`cmd_slideshow_set`, `cmd_slideshow_applyTemplate`, `cmd_slideshow_play`, …; `docs/slideshow.md`).
   - Recheck/import helpers: `cmd_library_recheckPreviewOnly {all?: true}` → `{checked, updated, cleared}`; `cmd_library_readOriginals {limit?}` (default 1024) → `{checked, updated, unreadable, duplicates, remaining}`.
 
 ## Resources (`resources/list`, `resources/read`, snapshot-only)

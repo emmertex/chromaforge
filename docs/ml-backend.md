@@ -30,12 +30,26 @@ Shared queue/device/model backend (`crates/ml`, `lcc-ml`, L3) for semantic searc
 ## ONNX Runtime & orientation detection
 
 - **ONNX Runtime (`crates/onnxrt`, [`onnxruntime.md`](onnxruntime.md), `crates/ml/src/onnx.rs`):** CLIP vision tower built in-memory as opset-17 ONNX from CPU weights (no second download); tried before wgpu in `clip_accelerator_for` and CPU-verified. Text tower stays on wgpu.
+- **TensorRT (optional, NVIDIA):** ONNX Runtime sessions can prefer the TensorRT provider (Settings ▸ AI Models); FP16 engines are cached by model/runtime/device/input shape and a failed or unsupported build falls through to the usual providers. An externally installed TensorRT-enabled ONNX Runtime can be selected and probed in Settings ▸ Performance without bundling it. Face recognition can separately opt ONNX embedding models into TensorRT from Settings ▸ Faces (checked against the Rust reference, safe fallback); Face detection/FaceMesh remain TFLite (#2031).
 - **Orientation (`crates/ml/src/orient.rs`, `crates/engine/src/ml_orient.rs`, #490):**
   - `photo.autoOrient {ids?, minConfidence?, apply?, wait?}` (Photo ▸ Rotate & Flip ▸ Auto Orient (AI)): renders 448 px long edge, embeds 0°/90°/180°/270° CW in one `orient:<id>` batch, classifies via `orientationHead` (`4 × embed_dim` + bias JSON; version/shape/finite checked), log-prob pools across 4 views, applies turns ≥ threshold as one `"Auto Orient"` history step (rotates crop/masks; skips manually rotated photos) only if all photos succeed. Activity row `mlOrient` (`"Detecting orientation · n of m"`).
   - `ml.orientation.fit {ids?, out?, steps?, wait?}`: full-batch softmax regression on upright library photos; 1-in-5 hash holdout picks lowest threshold achieving 98% accuracy, then refits all; saves `<models>/orientation-<model id>.json` (matched by exact `embedder` tag). `wait: false` runs async under `mlOrient` (Settings ▸ AI Models ▸ Orientation classifier).
   - `ml.orientation.clear`, `ml.orientation.status`; `lcc_ml::orient::builtin` slot exists (none bundled yet).
 
+## AI keywords (#1945)
+
+- **`lcc_ml::tags`:** zero-shot keywords from CLIP. Each vocabulary word is embedded as `"a photo of <word>"` by the text tower; a photo's search embedding is compared with each by cosine, and `pick` keeps words with cosine ≥ `minScore` (0.20) **and** ≥ `minZ` (2.0) standard deviations above the photo's mean over the vocabulary, best first, at most `maxKeywords` (8). Built-in vocabulary `BUILTIN` (~330 original everyday subjects); user `extra` and `banned` lists; `vocabulary_key` fingerprints a list.
+- **Engine (`crates/engine/src/ml_tags.rs`):** `photo.aiKeywords {ids?, skipTagged?: true, apply?: true, writeFiles?, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?}`: words job `aikw:words` (vectors cached per model tag + list), photos not yet in the search index queued at interactive priority, then one `"AI Keywords"` `SetMeta` batch. Skips photos that already have keywords. Sidecars written with `writeFiles` or XMP auto-write. Activity row `mlKeywords` (`"Finding keywords · n of m"`); background runs finish in `ml.pump` (`keywordsBusy`, `keywordsDone`).
+- **`ml.keywords.settings {builtin?, extra?, banned?, maxKeywords?, minScore?, minZ?, parent?, reset?}`** → saved as `<models>/ai-keywords.json` (read capped, out-of-range values reset).
+- **UI:** Metadata ▸ Find Keywords with AI; toast on finish; missing CLIP offers Settings ▸ AI Models.
+- **Next:** Florence-2-base captions via ONNX Runtime (desktop), written to `meta.caption`.
+
+## AI aesthetic score (#488)
+
+- **Head (`crates/ml/src/aesthetic.rs`):** `score = 1 + 9·sigmoid(w·e + b)` on the unit-length CLIP embedding the store already holds. **Prompts** head (zero-shot): mean good-caption minus mean bad-caption text embedding (`aesthetic::PROMPTS`, 5 pairs) × CLIP's logit scale 100, so `sigmoid` is the two-way softmax CLIP gives each pair (CLIP-IQA idea, Wang et al. 2023, reference only). **Fitted** head: ridge regression in logit space on the library's ratings (stars 1–5 → 2–10, reject → 1), pulled towards the prompts head (`λ·n·‖w − w0‖²`), λ chosen from a grid on a 1-in-5 hash holdout, exact Cholesky in `f64`, refitted on all; report: held-out Spearman, the prompts head's Spearman, MAE. ≥ 20 rated indexed photos, ≤ 20 000 sampled. JSON `aesthetic-<model id>.json` beside the models (version/shape/finite/embedder-tag checked, 1 MiB cap).
+- **Session (`crates/engine/src/ml_aesthetic.rs`):** prompts head made once per model tag by an `aesthetic:prompts` job; `ml.pump` scores new embeddings and, after a head change, every photo (≤ 20 000 per pump), writing `Analysis.ai_aesthetic` (catalog format 27) with `apply_unrecorded` (no undo step) only where the score moved by ≥ 0.005. Commands `ml.aesthetic.{score, fit, clear, status}`; the fit runs as `aesthetic:fit` with activity row `mlAesthetic`. Sort `aiAesthetic`, smart-album field `aiAesthetic`, Settings ▸ AI Models ▸ AI aesthetic score.
+
 ## Next & tests
 
-- **Next (#491):** Aesthetic head (#488), culling proposals (#489, user-confirmed only), built-in CLIP ViT-B/32 orientation classifier + import option.
+- **Next (#491):** culling proposals (#489, user-confirmed only), built-in CLIP ViT-B/32 orientation classifier + import option.
 - **Tests:** `crates/ml/src/tests.rs` + unit tests across `manifest.rs`/`known.rs`/`store.rs`/`encoder.rs`/`tokenizer.rs`/`weights.rs`/`clip.rs`; `crates/engine/src/tests_ml.rs`; `crates/ui-egui/src/tests_filter_search.rs`.

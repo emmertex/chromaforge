@@ -1161,6 +1161,11 @@ fn live_variants_match_avifdec() {
     // avifdec applies the clean aperture, rotation and mirror to its PNG only from libavif 1.4.0 on: an older one's output
     // is the stored picture, not the displayed one, and no oracle for the transformed variants below
     let version = Command::new("avifdec").arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    // avifdec built with libyuv converts YUV→RGB in libyuv's fixed point, a few levels from exact even in 4:4:4: an
+    // oracle at that precision only (measured on such a build: worst 6 levels at a grid seam, mean ≤ 0.9; a wrong
+    // matrix or swapped channel is tens of levels off)
+    let libyuv = version.as_deref().is_some_and(|v| v.contains("libyuv : available"));
+    let (exact, mean_max) = if libyuv { (6.0, 1.0) } else { (1.0, 0.2) };
     match version.as_deref().and_then(libavif_version) {
         Some(v) if v >= (1, 4) => {}
         found => {
@@ -1223,8 +1228,11 @@ fn live_variants_match_avifdec() {
         let (worst, mean) = against_avifdec(dir, name);
         // Everything but a grid is within one level of libavif's (rounding); a grid's chroma is upsampled
         // tile by tile here and across the whole canvas by libavif, so its seams differ by a few levels.
-        let allowed = if name.starts_with("grid") { 6.0 } else { 1.0 };
-        assert!(worst <= allowed && mean <= 0.2, "{name}: worst {worst} levels (allowed {allowed}), mean {mean:.3} (allowed 0.2)");
+        let allowed = if name.starts_with("grid") { 6.0_f64.max(exact) } else { exact };
+        assert!(
+            worst <= allowed && mean <= mean_max,
+            "{name}: worst {worst} levels (allowed {allowed}), mean {mean:.3} (allowed {mean_max}; libyuv {libyuv})"
+        );
     }
     // libavif 1.4.2 does not expand the range of a limited-range monochrome picture (see the header),
     // so its output is no oracle: the source's own luma is

@@ -412,10 +412,10 @@ fn folder_sync_auto_reads_unless_turned_off() {
     let folder = side.parent().unwrap().to_string_lossy().to_string();
     s.execute("library.xmpPreferences", &json!({"autoRead": false})).unwrap();
     rerate_on_disk(&side, 1);
-    s.execute("folder.sync", &json!({"path": folder, "import": false})).unwrap();
+    s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "off: only listed");
     s.execute("library.xmpPreferences", &json!({"autoRead": true})).unwrap();
-    s.execute("folder.sync", &json!({"path": folder, "import": false})).unwrap();
+    s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().rating, 1);
 }
 

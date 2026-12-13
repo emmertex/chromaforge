@@ -9,8 +9,12 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 
 fn open(tab: &str) -> Headless {
+    open_sized(tab, [1600.0, 1400.0])
+}
+
+fn open_sized(tab: &str, size: [f32; 2]) -> Headless {
     let services = Services { png: None, ..Default::default() };
-    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new(), services), [1600.0, 1400.0], 1.0);
+    let mut h = Headless::new(LccApp::new(lcc_engine::Session::new(), services), size, 1.0);
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": tab}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.request("ui.widgets", json!({}), T);
@@ -54,8 +58,8 @@ fn a_checkbox_s_text_and_a_hint_keep_their_section_listed() {
     search(&mut h, "use the gpu for rendering");
     assert!(listed(&h, "performance"), "a checkbox's text");
     assert!(!listed(&h, "interface"), "a page without it is dropped");
-    search(&mut h, "stays up for its duration");
-    assert!(listed(&h, "slideshow"), "a hint's text");
+    search(&mut h, "new raw photos start from");
+    assert!(listed(&h, "import"), "a hint's text");
     assert!(!listed(&h, "interface"), "a page without it is dropped");
     assert!(!listed(&h, "general"));
 }
@@ -97,9 +101,9 @@ fn a_command_id_finds_the_section_of_its_control() {
 #[test]
 fn the_open_page_stays_open_when_the_search_hides_it() {
     let mut h = open("display");
-    search(&mut h, "stays up for its duration");
+    search(&mut h, "new raw photos start from");
     assert!(!listed(&h, "display"), "the open section has no match, so the list drops it");
-    assert!(listed(&h, "slideshow"));
+    assert!(listed(&h, "import"));
     assert_eq!(open_tab(&h), "display", "the search never switches the page");
 }
 
@@ -181,4 +185,40 @@ fn a_word_without_a_dot_never_finds_a_command_id() {
     assert!(!listed(&h, "performance"), "a word of an id alone finds nothing");
     search(&mut h, "settings.hdrDisplay");
     assert!(listed(&h, "performance"), "the id as a whole finds it");
+}
+
+#[test]
+fn opening_each_page_in_turn_keeps_every_section_that_matched_listed() {
+    // (a short window: what is scrolled out of view is not drawn, so the open page says less than all of it)
+    let mut h = open_sized("general", [1600.0, 500.0]);
+    search(&mut h, "eye");
+    let all: Vec<&str> = [
+        "general",
+        "external",
+        "import",
+        "folders",
+        "performance",
+        "display",
+        "interface",
+        "notifications",
+        "faces",
+        "profiles",
+        "develop",
+        "denoise",
+        "ai",
+        "genfill",
+        "shortcuts",
+    ]
+    .into_iter()
+    .filter(|k| listed(&h, k))
+    .collect();
+    assert!(all.len() > 2, "\"eye\" is on several pages: {all:?}");
+    for tab in all.iter().rev() {
+        let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": tab}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        steps(&mut h, 12);
+        for section in &all {
+            assert!(listed(&h, section), "opening {tab} dropped {section}, which still matches");
+        }
+    }
 }

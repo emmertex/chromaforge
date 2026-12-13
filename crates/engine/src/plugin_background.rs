@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use lcc_plugins::background::{MAX_WATCH_FILES, Planned, TimerSpec, WatchSpec, matches};
 
@@ -78,7 +78,8 @@ pub struct Due {
 }
 
 /// A file's size and modification time: it settled when two looks agree.
-type Sig = (u64, Option<SystemTime>);
+/// What a look sees of a file (size and modification time): the shared watched-folder signature.
+type Sig = lcc_watch::Sig;
 
 /// One look at a folder: its files with their [`Sig`], and whether the look stopped at
 /// [`MAX_SCAN_FILES`] or [`MAX_SCAN_ENTRIES`] (the listing is then not the whole folder).
@@ -136,26 +137,27 @@ fn list_files(root: &Path, recursive: bool, patterns: &[String]) -> Result<Listi
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
-            out.push((e.path(), (m.len(), m.modified().ok())));
+            out.push((e.path(), Sig::new(m.len(), m.modified().ok())));
         }
     }
     Ok(Listing { files: out, truncated: false })
 }
 
-/// The "same size across two looks" rule for one folder.
+/// One folder's files already reported (or there when the watch began), and the shared
+/// watched-folder rule ([`lcc_watch`]) for the rest.
 #[derive(Default)]
 struct Settle {
     /// Files reported (or there when the watch began), as last seen.
     known: HashMap<PathBuf, Sig>,
-    /// Files new or changed at the last look: reported if the next agrees.
-    seen: HashMap<PathBuf, Sig>,
+    /// Files new or changed since: reported once they settle.
+    settle: lcc_watch::Settle<PathBuf>,
 }
 
 impl Settle {
     /// What is there now is not news.
     fn baseline(&mut self, listing: Vec<(PathBuf, Sig)>) {
         self.known = listing.into_iter().collect();
-        self.seen.clear();
+        self.settle = lcc_watch::Settle::default();
     }
 
     /// A look that didn't list the whole folder: which files it shows shifts from look to look,
@@ -163,36 +165,25 @@ impl Settle {
     /// reported), nothing is forgotten.
     fn absorb(&mut self, listing: Vec<(PathBuf, Sig)>) {
         self.known.extend(listing);
-        self.seen.clear();
+        self.settle = lcc_watch::Settle::default();
     }
 
     /// The files of `listing` (a whole folder) that settled since the last look (not empty, size
     /// and time as the last look saw them): `(path, size)`. Files that went are forgotten, so one
     /// written there again is news again.
     fn fresh(&mut self, listing: Vec<(PathBuf, Sig)>) -> Vec<(PathBuf, u64)> {
-        let mut out = Vec::new();
-        let mut seen = HashMap::new();
         let present: HashSet<PathBuf> = listing.iter().map(|(p, _)| p.clone()).collect();
-        for (path, sig) in listing {
-            if self.known.get(&path) == Some(&sig) {
-                continue;
-            }
-            if sig.0 > 0 && self.seen.get(&path) == Some(&sig) {
-                out.push((path.clone(), sig.0));
-                self.known.insert(path, sig);
-            } else {
-                seen.insert(path, sig);
-            }
-        }
+        let changed: Vec<(PathBuf, Sig)> = listing.into_iter().filter(|(p, sig)| self.known.get(p) != Some(sig)).collect();
+        let out = self.settle.look(changed);
+        self.known.extend(out.iter().cloned());
         self.known.retain(|p, _| present.contains(p));
-        self.seen = seen;
-        out
+        out.into_iter().map(|(p, sig)| (p, sig.size)).collect()
     }
 
     /// Something is waiting for a second look (an empty file waits for its contents, which a
     /// change notification or the next poll brings).
     fn pending(&self) -> bool {
-        self.seen.values().any(|s| s.0 > 0)
+        self.settle.pending()
     }
 }
 
@@ -632,7 +623,7 @@ mod tests {
         let d = dir("truncated");
         let t0 = Instant::now();
         let mut w = LiveWatch::start("test.bg", "Bg", planned(&d, false, &[], None)[0].watches[0].clone(), t0);
-        let sig = |n: u64| (n, Some(SystemTime::UNIX_EPOCH));
+        let sig = |n: u64| Sig::new(n, Some(std::time::SystemTime::UNIX_EPOCH));
         let (a, b, c, new) = (d.join("a"), d.join("b"), d.join("c"), d.join("new"));
         // the first look: a, b and c are there (it saw only a and b)
         w.scanned("test.bg", Ok(Listing { files: vec![(a.clone(), sig(1)), (b.clone(), sig(1))], truncated: true }), t0);

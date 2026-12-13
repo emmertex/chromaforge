@@ -491,7 +491,8 @@ impl Replica {
             if c.owner == me {
                 return Err(Refused::Owner);
             }
-            if take > c.grant.v.most() || (c.is_immich() && take > Take::FullQuality) {
+            // (an Immich album's files come from the server, which has previews and originals only)
+            if take > c.grant.v.most() || (c.is_immich() && (take > Take::FullQuality || take == Take::Thumbnails)) {
                 return Err(Refused::NotAllowed);
             }
             let changed = c.takes.get(me).is_none_or(|t| t.v != take);

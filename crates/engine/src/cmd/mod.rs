@@ -59,6 +59,7 @@ pub mod manage;
 pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
+mod mask_path;
 mod masks;
 pub(crate) mod match_look;
 mod merge;
@@ -165,7 +166,7 @@ pub mod plugins {
 mod prefs;
 mod preset_files;
 pub mod previews;
-mod print;
+pub mod print;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 mod query;
@@ -174,7 +175,6 @@ pub mod read_originals;
 pub mod recheck;
 pub mod reload;
 pub mod sensor;
-mod slideshow;
 pub(crate) mod source;
 mod store;
 mod sync;
@@ -333,6 +333,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(levels::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(mask_path::specs());
         v.extend(retouch::specs());
         v.extend(retouch::retouch_specs());
         v.extend(lens_blur::specs());
@@ -373,7 +374,6 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(device_sync::specs());
         v.extend(preset_files::specs());
         v.extend(prefs::specs());
-        v.extend(slideshow::specs());
         v.extend(export::specs());
         v.extend(crate::creations::specs());
         v.extend(print::specs());

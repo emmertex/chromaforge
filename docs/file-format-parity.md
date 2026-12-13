@@ -28,7 +28,7 @@ Non-raw formats read/written by Lightroom vs. Chromaforge (camera raw formats: [
 | Original + sidecar | — | ✅ | — | ✅ | |
 | HDR gain map (ISO 21496-1) | ✅ | ✅ | ✅ JPEG read; AVIF/JXL show SDR base (`gainmap::read_avif`/`read_jxl` exist, unused on import) | ✅ JPEG always; AVIF/JXL with `hdrMode: gainMap` | `crates/codecs/src/gainmap.rs`, `avif_gainmap.rs`, `jxl_encode.rs` |
 | PQ / HLG HDR | ✅ | ✅ AVIF, JXL, TIFF | — | 🟡 PQ AVIF, PQ JXL, float TIFF; no HLG | |
-| Contact sheet / print PDF | — | ✅ Print (PDF/JPEG/printer) | — | 🟡 paginated contact-sheet PDF (A4/Letter, 150 dpi, sRGB) | `crates/engine/src/contact_sheet.rs` |
+| Contact sheet / print PDF | — | ✅ Print (PDF/JPEG/printer) | — | 🟡 paginated contact-sheet PDF (Print module contact sheet layout, any Print paper, 150 ppi, sRGB, text captions) | `crates/engine/src/creations.rs` |
 | Video (MP4, MOV, AVCHD…) | ✅ play, trim, edit | ✅ | 🟡 catalogued (kind, duration) | ⬜ | video gap |
 
 - **Known AVIF gain-map `tmap` `colr` difference (open, 2026-11-25):** App writes linear-light alternate image in `tmap` `colr` box (matching what the gain map reconstructs); `avifenc` writes PQ. `libavif` 1.4.2 applies it cleanly; other viewers untested.

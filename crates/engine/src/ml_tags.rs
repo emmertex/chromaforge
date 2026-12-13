@@ -1,0 +1,569 @@
+//! AI keywords (issue #1945) in the session: `photo.aiKeywords` gives the selected photos keywords chosen on this
+//! machine by the active CLIP model, and `ml.keywords.settings` keeps the user's own words, banned words and
+//! thresholds.
+//!
+//! A run has two parts, both on the shared AI queue (`lcc_ml::Queue`, never the UI thread):
+//!
+//! 1. the vocabulary's words are embedded by CLIP's text tower (`aikw:words`), once per model and word list: the
+//!    vectors are kept for the session;
+//! 2. each photo's image embedding is taken from the semantic search index (`ml-embeddings-<id>.bin`); photos not
+//!    indexed yet are indexed first, ahead of the background work.
+//!
+//! Then `lcc_ml::tags::pick` chooses each photo's words, and they are added to its keywords in one undoable "AI
+//! Keywords" step. Photos that already have keywords are skipped unless asked (`skipTagged: false`), so a second run
+//! over a folder only does the new photos. The keywords reach the files' XMP sidecars when `writeFiles` is set or
+//! XMP auto-write is on. The run has its own row in the activity stack ("Finding keywords · 3 of 20"); its ✕ stops it
+//! and nothing is written. See `docs/ml-backend.md`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lcc_catalog::{Op, PhotoId};
+use lcc_ml::tags::{self, Options};
+use lcc_ml::{Ctx, Encoder, Job, JobError, Outcome, Priority};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::activity::{Cancel, TaskGuard};
+use crate::cmd::bad;
+use crate::ml::Output;
+use crate::{AiModel, EngineError, Session};
+
+/// The activity row's kind and label.
+pub(crate) const ROW_KIND: &str = "mlKeywords";
+const ROW_LABEL: &str = "Finding keywords";
+/// The job that embeds the vocabulary.
+pub(crate) const WORDS_KEY: &str = "aikw:words";
+/// The settings file beside the models.
+const SETTINGS_FILE: &str = "ai-keywords.json";
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+const WAIT_MS: u64 = 120_000;
+const WAIT_MAX_MS: u64 = 3_600_000;
+/// The history step's name.
+const STEP: &str = "AI Keywords";
+
+/// What `ml.keywords.settings` keeps (`<models>/ai-keywords.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct KeywordSettings {
+    /// Use the built-in word list.
+    pub builtin: bool,
+    /// The user's own words, tried as well.
+    pub extra: Vec<String>,
+    /// Words never given.
+    pub banned: Vec<String>,
+    pub max_keywords: usize,
+    pub min_score: f32,
+    pub min_z: f32,
+    /// A keyword the AI keywords are put inside (`AI` makes `AI|dog`); empty: top level.
+    pub parent: String,
+}
+
+impl Default for KeywordSettings {
+    fn default() -> Self {
+        KeywordSettings {
+            builtin: true,
+            extra: Vec::new(),
+            banned: Vec::new(),
+            max_keywords: tags::DEFAULT_MAX_KEYWORDS,
+            min_score: tags::DEFAULT_MIN_SCORE,
+            min_z: tags::DEFAULT_MIN_Z,
+            parent: String::new(),
+        }
+    }
+}
+
+impl KeywordSettings {
+    fn options(&self) -> Options {
+        Options { max_keywords: self.max_keywords, min_score: self.min_score, min_z: self.min_z }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "builtin": self.builtin,
+            "builtinWords": tags::BUILTIN.len(),
+            "extra": self.extra,
+            "banned": self.banned,
+            "maxKeywords": self.max_keywords,
+            "minScore": self.min_score,
+            "minZ": self.min_z,
+            "parent": self.parent,
+        })
+    }
+}
+
+fn settings_path(models_dir: &Path) -> PathBuf {
+    models_dir.join(SETTINGS_FILE)
+}
+
+fn read_settings(models_dir: &Path) -> KeywordSettings {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(settings_path(models_dir)) else {
+        return KeywordSettings::default();
+    };
+    let mut bytes = Vec::new();
+    if f.take(MAX_SETTINGS_BYTES).read_to_end(&mut bytes).is_err() {
+        return KeywordSettings::default();
+    }
+    match serde_json::from_slice::<KeywordSettings>(&bytes) {
+        Ok(s) => sanitized(s),
+        Err(e) => {
+            log::warn!("ml: {} is not used: {e}", settings_path(models_dir).display());
+            KeywordSettings::default()
+        }
+    }
+}
+
+/// Settings read from a file someone may have edited: numbers back in range, words cleaned.
+fn sanitized(mut s: KeywordSettings) -> KeywordSettings {
+    let d = KeywordSettings::default();
+    s.max_keywords = s.max_keywords.clamp(1, tags::MAX_KEYWORDS);
+    if !(s.min_score.is_finite() && (-1.0..=1.0).contains(&s.min_score)) {
+        s.min_score = d.min_score;
+    }
+    if !(s.min_z.is_finite() && (0.0..=10.0).contains(&s.min_z)) {
+        s.min_z = d.min_z;
+    }
+    s.extra = clean_list(&s.extra);
+    s.banned = clean_list(&s.banned);
+    s.parent = clean_parent(&s.parent);
+    s
+}
+
+fn clean_list(words: &[String]) -> Vec<String> {
+    tags::vocabulary(false, words, &[])
+}
+
+fn clean_parent(p: &str) -> String {
+    lcc_catalog::keywords::clean(p).chars().take(256).collect()
+}
+
+/// A list param: an array of strings, or one comma- or line-separated string.
+fn word_list(p: &Value, key: &str, c: &'static str) -> crate::Result<Option<Vec<String>>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) => Ok(Some(t.split([',', '\n']).map(str::to_string).collect())),
+        Some(Value::Array(a)) => {
+            if a.len() > tags::MAX_VOCABULARY {
+                return Err(bad(c, format!("`{key}` may hold at most {} words", tags::MAX_VOCABULARY)));
+            }
+            a.iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(c, format!("`{key}` must be a list of words"))))
+                .collect::<crate::Result<Vec<_>>>()
+                .map(Some)
+        }
+        Some(_) => Err(bad(c, format!("`{key}` must be a list of words"))),
+    }
+}
+
+fn number(p: &Value, key: &str, lo: f64, hi: f64, c: &'static str) -> crate::Result<Option<f64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() && (lo..=hi).contains(&x) => Ok(Some(x)),
+            _ => Err(bad(c, format!("`{key}` must be a number from {lo} to {hi}"))),
+        },
+    }
+}
+
+/// `settings` with the fields `p` names changed.
+fn apply_settings(mut s: KeywordSettings, p: &Value, c: &'static str) -> crate::Result<KeywordSettings> {
+    if let Some(b) = p.get("builtin") {
+        s.builtin = b.as_bool().ok_or_else(|| bad(c, "`builtin` must be true or false"))?;
+    }
+    if let Some(w) = word_list(p, "extra", c)? {
+        s.extra = clean_list(&w);
+    }
+    if let Some(w) = word_list(p, "banned", c)? {
+        s.banned = clean_list(&w);
+    }
+    if let Some(n) = number(p, "maxKeywords", 1.0, tags::MAX_KEYWORDS as f64, c)? {
+        s.max_keywords = n as usize;
+    }
+    if let Some(n) = number(p, "minScore", -1.0, 1.0, c)? {
+        s.min_score = n as f32;
+    }
+    if let Some(n) = number(p, "minZ", 0.0, 10.0, c)? {
+        s.min_z = n as f32;
+    }
+    if let Some(v) = p.get("parent") {
+        s.parent = match v {
+            Value::Null => String::new(),
+            Value::String(t) => clean_parent(t),
+            _ => return Err(bad(c, "`parent` must be a keyword or null")),
+        };
+    }
+    Ok(s)
+}
+
+/// The vocabulary's vectors for one model.
+struct Words {
+    tag: String,
+    key: u64,
+    words: Vec<String>,
+    vectors: Vec<Vec<f32>>,
+}
+
+/// What the words job gives back.
+struct WordsOutput {
+    tag: String,
+    key: u64,
+    words: Vec<String>,
+    vectors: Vec<Vec<f32>>,
+}
+
+struct Run {
+    targets: Vec<PhotoId>,
+    tag: String,
+    key: u64,
+    settings: KeywordSettings,
+    apply: bool,
+    write_files: bool,
+    skipped: usize,
+    words_failed: Option<String>,
+    row: TaskGuard,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    words: Option<Words>,
+    run: Option<Run>,
+    last: Option<Value>,
+    /// The answer of a run that finished in the background, until `ml.pump` reports it (once).
+    pub(crate) done_unseen: Option<Value>,
+}
+
+impl State {
+    pub(crate) fn busy(&self) -> bool {
+        self.run.is_some()
+    }
+}
+
+impl Session {
+    fn keyword_settings(&self) -> KeywordSettings {
+        self.ml_models_dir.as_deref().map(read_settings).unwrap_or_default()
+    }
+
+    /// `ml.keywords.settings {builtin?, extra?, banned?, maxKeywords?, minScore?, minZ?, parent?, reset?}`.
+    pub(crate) fn ml_keywords_settings(&mut self, p: &Value) -> crate::Result<Value> {
+        const C: &str = "ml.keywords.settings";
+        let reset = p.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let current = if reset { KeywordSettings::default() } else { self.keyword_settings() };
+        let next = apply_settings(current.clone(), p, C)?;
+        if reset || next != current {
+            let dir = self.ml_models_dir.clone().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
+            std::fs::create_dir_all(&dir).map_err(|e| bad(C, format!("{}: {e}", dir.display())))?;
+            let bytes = serde_json::to_vec_pretty(&next).map_err(|e| bad(C, e.to_string()))?;
+            crate::denoise::write_atomic(&settings_path(&dir), &bytes).map_err(|e| bad(C, format!("{}: {e}", settings_path(&dir).display())))?;
+        }
+        let mut v = next.json();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("words".into(), json!(tags::vocabulary(next.builtin, &next.extra, &next.banned).len()));
+            o.insert("running".into(), json!(self.ml.tags.busy()));
+            o.insert("last".into(), self.ml.tags.last.clone().unwrap_or(Value::Null));
+        }
+        Ok(v)
+    }
+
+    /// `photo.aiKeywords {ids?, skipTagged?: true, apply?: true, writeFiles?, maxKeywords?, minScore?, minZ?, wait?, budgetMs?}`.
+    pub(crate) fn photo_ai_keywords(&mut self, p: &Value) -> crate::Result<Value> {
+        const C: &str = "photo.aiKeywords";
+        let targets = self.targets(p).map_err(|e| bad(C, e.to_string()))?;
+        if targets.is_empty() {
+            return Err(bad(C, "no photos are selected"));
+        }
+        if self.ml.tags.busy() {
+            return Err(bad(C, "AI keywords are already being found; wait for them, or stop it in the activity stack"));
+        }
+        let settings = apply_settings(self.keyword_settings(), p, C)?;
+        let skip_tagged = p.get("skipTagged").and_then(Value::as_bool).unwrap_or(true);
+        let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
+        let write_files = p.get("writeFiles").and_then(Value::as_bool).unwrap_or(false);
+        let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+        let budget = p.get("budgetMs").and_then(Value::as_u64).unwrap_or(WAIT_MS).clamp(1, WAIT_MAX_MS);
+
+        let words = tags::vocabulary(settings.builtin, &settings.extra, &settings.banned);
+        if words.len() < 3 {
+            return Err(bad(C, "the word list has fewer than 3 words: turn the built-in words on or add your own (`ml.keywords.settings`)"));
+        }
+        let enc = match self.ensure_ml_encoder(true) {
+            Ok(enc) => enc,
+            Err(why) if self.ml_models_dir.is_some() && self.selected_ml_model().is_none() => {
+                return Err(EngineError::ModelMissing { model: AiModel::Clip, msg: bad(C, why).to_string() });
+            }
+            Err(why) => return Err(bad(C, why)),
+        };
+        let tag = enc.manifest().tag();
+        let key = tags::vocabulary_key(&words);
+
+        let mut chosen = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skipped = 0usize;
+        for id in targets {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.catalog.photo(id) {
+                Some(ph) if ph.in_library() && !(skip_tagged && !ph.meta.keywords.is_empty()) => chosen.push(id),
+                _ => skipped += 1,
+            }
+        }
+        if chosen.is_empty() {
+            let v = json!({"done": true, "checked": 0, "total": 0, "taggedCount": 0, "skipped": skipped, "photos": [], "failed": []});
+            self.tags_done(v.clone());
+            return Ok(v);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let row = self.activity.start(ROW_KIND, ROW_LABEL, Cancel::Flag(Arc::clone(&cancel)));
+        row.progress(0, chosen.len() as u64);
+        // the words, unless this model has them for this list already
+        let have_words = self.ml.tags.words.as_ref().is_some_and(|w| w.tag == tag && w.key == key);
+        if !have_words {
+            self.ml.tags.words = None;
+            self.queue_keyword_words(&enc, words, key, &row)?;
+        }
+        // the photos, unless indexed already
+        self.drain_ml_results();
+        let _ = self.queue_ml_photos(&enc, Some(&chosen), Priority::Interactive);
+        self.ml.tags.last = None;
+        self.ml.tags.run = Some(Run { targets: chosen, tag, key, settings, apply, write_files, skipped, words_failed: None, row, cancel });
+        self.tags_progress();
+        if wait {
+            let started = web_time::Instant::now();
+            while self.ml.tags.run.is_some() && started.elapsed() < Duration::from_millis(budget) {
+                self.drain_ml_results();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(match (&self.ml.tags.run, &self.ml.tags.last) {
+            (None, Some(last)) => last.clone(),
+            (Some(run), _) => json!({"done": false, "queued": run.targets.len(), "skipped": run.skipped}),
+            (None, None) => json!({"done": false, "queued": 0, "skipped": skipped}),
+        })
+    }
+
+    fn queue_keyword_words(&mut self, enc: &Arc<dyn Encoder>, words: Vec<String>, key: u64, row: &TaskGuard) -> crate::Result<()> {
+        let enc = Arc::clone(enc);
+        let handle = row.handle();
+        let mut words = Some(words);
+        let job = Job::new(WORDS_KEY, move |ctx: &Ctx| -> Result<Output, JobError> {
+            let words = words.take().ok_or_else(|| JobError::Failed("the word list was already used".into()))?;
+            let mut vectors = Vec::with_capacity(words.len());
+            for w in &words {
+                ctx.check()?;
+                if handle.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
+                let mut v = enc.encode_text(&tags::prompt(w), ctx)?;
+                if !lcc_ml::l2_normalize(&mut v) {
+                    v.clear();
+                }
+                vectors.push(v);
+            }
+            Ok(Box::new(WordsOutput { tag: enc.manifest().tag(), key, words, vectors }))
+        })
+        .name("Word list")
+        .priority(Priority::Interactive);
+        self.ml_submit(job).map_err(|e| bad("photo.aiKeywords", format!("could not start: {e}")))
+    }
+
+    /// The finished words job (`crate::ml`'s drain hands it here).
+    pub(crate) fn tags_words_finished(&mut self, outcome: Outcome<Output>) {
+        match outcome {
+            Outcome::Done(any) => match any.downcast::<WordsOutput>() {
+                Ok(out) => {
+                    let out = *out;
+                    self.ml.tags.words = Some(Words { tag: out.tag, key: out.key, words: out.words, vectors: out.vectors });
+                }
+                Err(_) => self.tags_words_failed("an answer of the wrong kind".into()),
+            },
+            Outcome::Failed(why) => self.tags_words_failed(why),
+            Outcome::Cancelled => self.tags_words_failed("cancelled".into()),
+        }
+    }
+
+    fn tags_words_failed(&mut self, why: String) {
+        if let Some(run) = self.ml.tags.run.as_mut() {
+            run.words_failed = Some(why);
+        }
+    }
+
+    /// Called on every drain: moves a run on (stopped by its ✕, waiting for its words or photos, or finished).
+    pub(crate) fn tags_progress(&mut self) {
+        let Some(run) = self.ml.tags.run.as_ref() else { return };
+        if run.cancel.load(Ordering::Relaxed) {
+            if let Some(q) = self.ml.queue.as_ref() {
+                q.cancel(WORDS_KEY);
+            }
+            let total = run.targets.len();
+            self.ml.tags.run = None;
+            self.tags_done(json!({"done": true, "cancelled": true, "total": total, "taggedCount": 0}));
+            return;
+        }
+        if let Some(why) = run.words_failed.clone() {
+            let total = run.targets.len();
+            self.ml.tags.run = None;
+            self.tags_done(
+                json!({"done": true, "ok": false, "total": total, "taggedCount": 0, "error": format!("the word list could not be read: {why}")}),
+            );
+            return;
+        }
+        let words_ready = self.ml.tags.words.as_ref().is_some_and(|w| w.tag == run.tag && w.key == run.key);
+        let pending = run.targets.iter().filter(|id| self.ml.in_flight.contains(id)).count();
+        let done = run.targets.len().saturating_sub(pending);
+        run.row.progress(done as u64, run.targets.len() as u64);
+        if !words_ready || pending > 0 {
+            return;
+        }
+        self.finish_tags_run();
+    }
+
+    fn finish_tags_run(&mut self) {
+        let Some(run) = self.ml.tags.run.take() else { return };
+        let Some(words) = self.ml.tags.words.as_ref() else { return };
+        let word_count = words.words.len();
+        let opts = run.settings.options();
+        let mut ops = Vec::new();
+        let mut photos = Vec::new();
+        let mut failed = Vec::new();
+        let mut changed = Vec::new();
+        for &id in &run.targets {
+            let Some(ph) = self.catalog.photo(id) else {
+                failed.push(json!({"id": id.0, "error": "the photo left the library"}));
+                continue;
+            };
+            let fp = crate::ml::photo_fingerprint(ph);
+            let Some(image) = self.ml.store.as_ref().and_then(|st| st.get(id.0, fp)) else {
+                failed.push(json!({"id": id.0, "error": "the photo could not be read"}));
+                continue;
+            };
+            let picks = tags::pick(image, &words.words, &words.vectors, &opts);
+            let keywords: Vec<String> = picks
+                .iter()
+                .map(|p| if run.settings.parent.is_empty() { p.word.clone() } else { format!("{}|{}", run.settings.parent, p.word) })
+                .collect();
+            let mut meta = ph.meta.clone();
+            let mut have: HashSet<String> = meta.keywords.iter().map(|k| k.to_lowercase()).collect();
+            let mut added = Vec::new();
+            for k in &keywords {
+                let k = lcc_catalog::keywords::clean(k);
+                if !k.is_empty() && have.insert(k.to_lowercase()) {
+                    meta.keywords.push(k.clone());
+                    added.push(k);
+                }
+            }
+            photos.push(json!({
+                "id": id.0,
+                "keywords": picks.iter().map(|p| json!({"keyword": p.word, "score": p.score, "z": p.z})).collect::<Vec<_>>(),
+                "added": added,
+            }));
+            if run.apply && !added.is_empty() {
+                ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+                changed.push(id);
+            }
+        }
+        let mut tagged = changed.len();
+        let mut error = None;
+        if !ops.is_empty()
+            && let Err(e) = self.commit(STEP, Op::Batch { ops })
+        {
+            log::warn!("ml: the AI keywords could not be saved: {e}");
+            error = Some(e.to_string());
+            changed.clear();
+            tagged = 0;
+        }
+        let mut written = Vec::new();
+        let mut file_errors = Vec::new();
+        if !changed.is_empty() && (run.write_files || self.xmp.auto_write) {
+            // written here, once, rather than again by auto-write after the command
+            self.skip_auto_write = true;
+            for &id in &changed {
+                match self.save_sidecar(id) {
+                    Ok(saved) => written.push(saved.path.display().to_string()),
+                    Err(e) => file_errors.push(json!({"id": id.0, "error": e.to_string()})),
+                }
+            }
+        }
+        let mut v = json!({
+            "done": true,
+            "checked": photos.len(),
+            "total": run.targets.len(),
+            "taggedCount": tagged,
+            "skipped": run.skipped,
+            "words": word_count,
+            "photos": photos,
+            "failed": failed,
+            "written": written,
+            "fileErrors": file_errors,
+        });
+        if let (Some(e), Some(o)) = (error, v.as_object_mut()) {
+            o.insert("ok".into(), json!(false));
+            o.insert("error".into(), json!(e));
+        }
+        drop(run.row);
+        self.tags_done(v);
+    }
+
+    fn tags_done(&mut self, v: Value) {
+        self.ml.tags.last = Some(v.clone());
+        self.ml.tags.done_unseen = Some(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_params_are_checked_and_cleaned() {
+        const C: &str = "test";
+        let s = apply_settings(
+            KeywordSettings::default(),
+            &json!({"extra": "red kite, |  , harbour seal\nkite", "banned": ["person"], "maxKeywords": 3, "parent": " AI "}),
+            C,
+        )
+        .unwrap();
+        assert_eq!(s.extra, vec!["red kite", "harbour seal", "kite"]);
+        assert_eq!(s.banned, vec!["person"]);
+        assert_eq!(s.max_keywords, 3);
+        assert_eq!(s.parent, "AI");
+        for bad in [
+            json!({"maxKeywords": 0}),
+            json!({"maxKeywords": 1000}),
+            json!({"minScore": 2}),
+            json!({"minZ": -1}),
+            json!({"extra": 5}),
+            json!({"extra": [1]}),
+            json!({"builtin": "yes"}),
+            json!({"parent": 3}),
+        ] {
+            assert!(apply_settings(KeywordSettings::default(), &bad, C).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn edited_settings_files_are_brought_back_in_range() {
+        let s = sanitized(KeywordSettings {
+            max_keywords: 0,
+            min_score: f32::NAN,
+            min_z: 99.0,
+            extra: vec!["  a  b ".into(), "A B".into()],
+            ..KeywordSettings::default()
+        });
+        assert_eq!(s.max_keywords, 1);
+        assert_eq!(s.min_score, tags::DEFAULT_MIN_SCORE);
+        assert_eq!(s.min_z, tags::DEFAULT_MIN_Z);
+        assert_eq!(s.extra, vec!["a b"]);
+        // junk on disk is ignored, not a crash
+        let d = std::env::temp_dir().join(format!("lc-aikw-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(settings_path(&d), b"{not json").unwrap();
+        assert_eq!(read_settings(&d), KeywordSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

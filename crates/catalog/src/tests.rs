@@ -696,6 +696,20 @@ fn people_from_named_face_regions() {
     );
     assert_eq!(names(Filter { people: vec!["Sam".into()], ..rated }), names(Filter { rating: 1, ..Default::default() }), "and so is its list (#213)");
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
+
+    // each person's newest capture time, for the People view's "Most Recent" sort (#1691): a partial one counts as
+    // the start of its period, and someone with no dated photo has none
+    c.apply(Op::SetCaptured { id: a, captured: Some("2019-06-01T10:00:00".into()) }).unwrap();
+    c.apply(Op::SetCaptured { id: d, captured: Some("2023".into()) }).unwrap();
+    let latest: Vec<(String, Option<String>)> = c.people().into_iter().map(|p| (p.name, p.latest)).collect();
+    assert_eq!(
+        latest,
+        vec![
+            ("Jane Doe".to_string(), Some("2019-06-01T10:00:00".to_string())),
+            ("John Roe".to_string(), Some("2023-01-01T00:00:00".to_string())),
+            ("Sam".to_string(), None),
+        ]
+    );
 }
 
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos

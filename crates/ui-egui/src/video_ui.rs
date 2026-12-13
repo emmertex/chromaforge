@@ -298,7 +298,7 @@ pub struct VideoFocus {
 /// module they were opened from, and a running slideshow covers the loupe: their keys (Return plays, ← / → turn pages)
 /// are theirs.
 fn loupe_clip(app: &LccApp) -> Option<PhotoId> {
-    if app.ui.view != crate::state::ViewMode::Detail || app.ui.module.is_placeholder() || app.ui.slideshow.is_some() {
+    if app.ui.view != crate::state::ViewMode::Detail || app.ui.module.is_placeholder() || crate::slideshow_show::full_screen_playing(app) {
         return None;
     }
     app.session.active().filter(|id| photo_is_video(app, *id))

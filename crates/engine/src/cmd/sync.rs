@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Synchronize Folder",
             [],
             None,
-            "{path, disk?: bool, scanned?: bool, importNew?: true, importDuplicates?: bool (with importNew, the files whose content a photo already has come in too, as photos of their own; default: the library's setting, library.preferences import.importDuplicates, off), relinkMoved?: true, removeMissing?: false, readMetadata?: false}: bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); acts on the last folder.scanChanges of the folder while it is current (the folder's photos unchanged), else scans again (or, with `scanned: true`, refuses); one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]], warnings?: [{path, code, photo?, fields?, profile?, mode?}] (only when there are some: what a new file's import or a sidecar read could not carry over whole, as library.import's `warnings`; code settingsUnreadable names, in `fields`, the saved develop settings of a sidecar that could not be read, `lc:settings` for all of it or `lc:settings.<key>` for each key: the rest of the sidecar was applied)}",
+            "{path, disk?: bool, scanned?: bool, importNew?: true, importDuplicates?: bool (with importNew, the files whose content a photo already has come in too, as photos of their own; default: the library's setting, library.preferences import.importDuplicates, off), relinkMoved?: true, removeMissing?: false, readMetadata?: bool (unset: read when library.xmpPreferences autoRead is on, skipping conflicts)}: bring a folder of the library up to date with the disk (see folder.scanChanges): import its new files in place, relink photos whose file was renamed or moved within it, move photos whose file is gone to Recently Deleted, read XMP sidecars saved by other apps (the sidecar wins); acts on the last folder.scanChanges of the folder while it is current (the folder's photos unchanged), else scans again (or, with `scanned: true`, refuses); one undo step, no file is touched → {imported, relinked, removed, read, failed: [[path, error]], conflicts? (auto-read only), warnings?: [{path, code, photo?, fields?, profile?, mode?}] (only when there are some: what a new file's import or a sidecar read could not carry over whole, as library.import's `warnings`; code settingsUnreadable names, in `fields`, the saved develop settings of a sidecar that could not be read, `lc:settings` for all of it or `lc:settings.<key>` for each key: the rest of the sidecar was applied)}",
             always,
             sync
         ),
@@ -115,10 +115,20 @@ fn sync(s: &mut Session, p: &Value) -> Result<Value> {
         None if bool_or(p, "scanned", false) => return Err(bad(C, format!("{path} changed since it was scanned: scan again"))),
         None => scan(s, &path, bool_or(p, "disk", false)).map_err(|e| bad(C, e.to_string()))?,
     };
+    // left unset, sidecars another app saved are read when the library auto-reads them
+    // (library.xmpPreferences autoRead): photos changed here too are conflicts, kept for the person
+    let auto_read: Vec<u64> =
+        if p.get("readMetadata").is_none() && s.xmp.auto_read { changes.metadata.iter().map(|m| m.id).collect() } else { Vec::new() };
     let r = synchronize(s, changes, choice)?;
     let mut out = json!({"imported": r.imported, "relinked": r.relinked, "removed": r.removed, "read": r.read, "failed": r.failed});
     if !r.warnings.is_empty() {
         out["warnings"] = serde_json::to_value(&r.warnings).unwrap_or_default();
+    }
+    if !auto_read.is_empty() {
+        let a = s.execute("photo.autoReadMetadata", &json!({"ids": auto_read}))?;
+        let n = a.get("read").and_then(Value::as_u64).unwrap_or(0);
+        out["read"] = json!(r.read.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)));
+        out["conflicts"] = a.get("conflicts").cloned().unwrap_or(json!([]));
     }
     Ok(out)
 }

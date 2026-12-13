@@ -67,6 +67,17 @@ fn a_full_disk_while_copying_leaves_the_older_store_and_says_what_to_do() {
     assert_eq!(r.upgraded_from, Some(11));
 }
 
+/// Issue #1588 (entry 11): a copy that doesn't read back as the original (a failing drive) is no
+/// backup: the upgrade is refused, nothing is left of the copy, and the library stays as it was.
+#[test]
+fn a_copy_that_reads_back_different_refuses_the_upgrade() {
+    let s = older_store("keep-spoiled", Some("11"));
+    let e = with_fault(Fault::Spoiled, || open(s.path())).err().expect("refused");
+    assert!(e.to_string().contains("doesn't match") && e.to_string().contains("left unchanged"), "{e}");
+    assert_eq!(stored_meta(s.path(), "version").as_deref(), Some("11"), "not upgraded");
+    assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "no copy left");
+}
+
 #[test]
 fn a_crash_while_copying_leaves_the_older_store_and_the_next_open_finishes() {
     let s = older_store("keep-crash", Some("11"));

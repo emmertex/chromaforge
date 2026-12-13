@@ -22,6 +22,7 @@ mod base64;
 mod headless;
 mod policy;
 mod server;
+mod slideshow;
 mod tools;
 
 pub use backend::{Backend, ProgressHook, Remote};

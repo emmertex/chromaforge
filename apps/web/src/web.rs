@@ -232,8 +232,6 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         save_list_file: None,
         pick_slideshow_templates: None,
         save_slideshow_template: None,
-        pick_print_templates: None,
-        save_print_template: None,
         write: Some(Box::new(download)),
         // a download is named by the browser: there is no folder of ours for a file to appear in
         write_new: None,

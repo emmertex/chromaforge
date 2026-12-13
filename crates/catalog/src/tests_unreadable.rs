@@ -115,7 +115,8 @@ fn optimise_after_an_upgrade_on_open_keeps_a_record_the_load_could_not_read() {
     assert_eq!((r.upgraded_from, r.unreadable), (Some(11), 1));
     j.optimize(&c).expect_err("refused while the store holds a record the load skipped");
     drop(j);
-    assert_eq!(stored(s.path(), PHOTOS, key).as_deref(), Some(DAMAGED), "the record is still in the store");
+    // (the upgrade gave it a checksum, of what it holds)
+    assert_eq!(stored(s.path(), PHOTOS, key).as_deref().map(crate::sealed::json_of), Some(DAMAGED), "the record is still in the store");
 }
 
 #[test]
@@ -249,12 +250,12 @@ fn the_counters_lie_past_the_ids_of_records_that_could_not_be_read() {
         let w = db.begin_write().unwrap();
         {
             let mut t = w.open_table(META).unwrap();
-            let head: serde_json::Value = serde_json::from_slice(t.get("head").unwrap().unwrap().value()).unwrap();
+            let head: serde_json::Value = serde_json::from_slice(crate::sealed::json_of(t.get("head").unwrap().unwrap().value())).unwrap();
             let mut head = head;
             for k in ["next_photo", "next_album", "next_stack"] {
                 head[k] = serde_json::json!(1);
             }
-            t.insert("head", serde_json::to_vec(&head).unwrap().as_slice()).unwrap();
+            t.insert("head", crate::sealed::seal("meta", b"head", &serde_json::to_vec(&head).unwrap()).as_slice()).unwrap();
         }
         w.commit().unwrap();
     }
@@ -298,13 +299,15 @@ fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
         let w = db.begin_write().unwrap();
         {
             let mut t = w.open_table(table).unwrap();
-            let mut rec: serde_json::Value = serde_json::from_slice(t.get(real).unwrap().unwrap().value()).unwrap();
+            let mut rec: serde_json::Value = serde_json::from_slice(crate::sealed::json_of(t.get(real).unwrap().unwrap().value())).unwrap();
             if let Some(name) = rec.get_mut("name") {
                 *name = serde_json::json!("Impostor");
             } else {
                 rec["photos"] = serde_json::json!([]);
             }
-            t.insert(real + 8, serde_json::to_vec(&rec).unwrap().as_slice()).unwrap();
+            // (sealed under the key it is filed under, so its checksum holds: what is wrong is the id it holds)
+            let name = redb::TableHandle::name(&table).to_string();
+            t.insert(real + 8, crate::sealed::seal(&name, &(real + 8).to_le_bytes(), &serde_json::to_vec(&rec).unwrap()).as_slice()).unwrap();
         }
         w.commit().unwrap();
     }

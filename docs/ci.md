@@ -61,4 +61,4 @@ Caches weights in `~/.cache/lcc-ci-models` (~450 MB) via `cargo run -p lcc-segme
 ## Dependency pins
 
 - `windows` pinned at **`0.62.2`** (`wgpu-hal` dx12 + `crates/gpumem`; `deny.toml` `[bans]` note). Update selectively (`cargo update -p <crate>`) and verify `cargo tree -i windows@0.62.2 --target x86_64-pc-windows-msvc` (avoid `gpu-allocator` falling back to `0.54`).
-- `rustls-webpki` `0.102.8` (via `rustls-rustcrypto 0.0.2-alpha` in `lcc-fetch`) awaits upstream `0.103` release.
+- `rustls-webpki` `0.102.8` (via `rustls-rustcrypto 0.0.2-alpha` in `lcc-net`) awaits upstream `0.103` release.

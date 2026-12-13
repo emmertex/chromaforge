@@ -137,6 +137,8 @@ fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
             pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
         );
     }
+    // a not-a-number sample becomes 0 under every process, as on the CPU (`wb_gain`); V13 has no floor's `max` to do it
+    c = select(c, vec3<f32>(0.0), vec3<bool>(is_nan(c.x), is_nan(c.y), is_nan(c.z)));
     if (pu(11u) != 0u) {
         c = max(c, vec3<f32>(0.0));
     }

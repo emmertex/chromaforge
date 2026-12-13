@@ -1,4 +1,0 @@
-## Import, export and formats
-
-- **Repeatable exports:** a photo's Subject, Background, sky, scene and depth selections are made from one picture of it, its preview-size decode, whichever render asks first. On one card, the same photo and settings now export to the same file in every run of the app (#1938). Before, the first render to ask decided them: the loupe's preview or the export's full-size picture, and one photo could export two ways (up to 80 levels apart on 2 % of its pixels). The loupe, previews and export still share one run of the models per photo.
-- **Two graphics cards, one result:** both cards of one maker now render the same pixels, so a photo renders the same on the second card as on the editing card, and matches the preview (Vulkan). Each card's shader compiler had chosen its own multiply-adds: on an RTX 5070 and an RTX 4070 SUPER, 60 of 60 photos differed, and an export using both cards gave different files from run to run (#1938).

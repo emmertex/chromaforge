@@ -8,6 +8,7 @@
 //! count too): `the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen` runs `measure_phone_viewer` in a child
 //! and checks its numbers. To read the table:
 //! `cargo test -p lcc-ui-egui --release measure_phone_viewer -- --ignored --nocapture --test-threads=1`.
+//! Both tests are `#[ignore]`d (the bounds are GPU-dependent): `cargo test -p lcc-ui-egui --lib -- --ignored tests_phone_viewer_memory`.
 
 use std::time::Duration;
 
@@ -167,7 +168,10 @@ fn print_table(out: &Value) {
 /// move to the next photo and the return to Fit each peak at no more than [`K_FIT`] screens' worth of float RGBA pixels in the
 /// renderer's pool, and a zoom to 1:1 at no more than [`K_ZOOM`] of them besides the photo's full-size upload, which
 /// the zoomed view's windows are cut from.
+///
+/// Opt-in: the bounds were measured on one GPU and a CI runner's driver can peak above them.
 #[test]
+#[ignore = "GPU-dependent bounds: run with `cargo test -p lcc-ui-egui --lib -- --ignored tests_phone_viewer_memory`"]
 fn the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen() {
     let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args(["--exact", "tests_phone_viewer_memory::measure_phone_viewer", "--ignored", "--nocapture", "--test-threads=1"])

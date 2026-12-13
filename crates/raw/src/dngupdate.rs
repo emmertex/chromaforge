@@ -53,6 +53,52 @@ pub struct Updated {
     pub appended_bytes: usize,
 }
 
+/// What an update changes in the camera's own Exif, beside the XMP (issue #1638 entry 9): a reader that takes Exif
+/// first (as this app's does) would otherwise bring back a location you cleared or a date you corrected.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExifEdits {
+    /// A new `DateTimeOriginal` (`YYYY:MM:DD HH:MM:SS`), written over the old one in place (both are 20 bytes). Left
+    /// as it is when `None`, or when the file has none of that size.
+    pub date_time_original: Option<String>,
+    pub gps: GpsEdit,
+}
+
+/// What an update does with the file's GPS directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GpsEdit {
+    /// Left as it is.
+    #[default]
+    Keep,
+    /// No longer referenced, and its bytes blanked (a cleared location must not stay readable in the file).
+    Remove,
+    /// A new GPS directory with this latitude and longitude (degrees) in place of the old one, whose bytes are
+    /// blanked; the old one's other fields (altitude, time) described the old place and go with it.
+    Set { latitude: f64, longitude: f64 },
+}
+
+/// What [`update_with_exif`] did to the Exif.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExifWritten {
+    pub date: bool,
+    pub gps: bool,
+}
+
+/// GPS `(degrees, minutes, seconds × 1000)` as three RATIONALs of `order`, for `v` within `limit`.
+fn gps_rationals(order: ByteOrder, v: f64, limit: f64) -> Result<Vec<u8>> {
+    if !v.is_finite() || v.abs() > limit {
+        return Err(RawError::Corrupt(format!("{v} is not a position on Earth")));
+    }
+    let millis = (v.abs() * 3_600_000.0).round() as u64;
+    let (deg, rest) = (millis / 3_600_000, millis % 3_600_000);
+    let (min, sec_millis) = (rest / 60_000, rest % 60_000);
+    let mut out = Vec::with_capacity(24);
+    for (num, den) in [(deg, 1u64), (min, 1), (sec_millis, 1000)] {
+        out.extend(long(order, u32::try_from(num).map_err(|_| too_large())?));
+        out.extend(long(order, u32::try_from(den).map_err(|_| too_large())?));
+    }
+    Ok(out)
+}
+
 fn unsupported(why: impl Into<String>) -> RawError {
     RawError::Unsupported(why.into())
 }
@@ -239,6 +285,7 @@ const BYTE: u16 = 1;
 const ASCII: u16 = 2;
 const SHORT: u16 = 3;
 const LONG: u16 = 4;
+const RATIONAL: u16 = 5;
 const LONG8: u16 = 16;
 const IFD8: u16 = 18;
 
@@ -591,6 +638,12 @@ impl Out {
 /// (baseline, 8-bit, sRGB). A preview of ours is dropped from the new `SubIFDs` list (its space
 /// reused when the new one fits); camera/other previews are kept.
 pub fn update(file: &[u8], jpeg: &[u8], xmp: &[u8]) -> Result<Updated> {
+    update_with_exif(file, jpeg, xmp, &ExifEdits::default()).map(|(u, _)| u)
+}
+
+/// [`update`], also making `exif`'s changes to the camera's Exif: its `DateTimeOriginal` rewritten in place, its GPS
+/// directory dropped or replaced (the old one's bytes blanked). Everything else the camera wrote stays byte for byte.
+pub fn update_with_exif(file: &[u8], jpeg: &[u8], xmp: &[u8], exif: &ExifEdits) -> Result<(Updated, ExifWritten)> {
     if jpeg.is_empty() || jpeg.len() > MAX_PREVIEW {
         return Err(RawError::Corrupt("the preview image is empty or too large".into()));
     }
@@ -600,14 +653,24 @@ pub fn update(file: &[u8], jpeg: &[u8], xmp: &[u8]) -> Result<Updated> {
     let frame = jpeg_frame(jpeg)?;
     let (tiff, head) = inspect(file)?;
     // in place where freed space allows; if it doesn't read back as intended, append everything
-    match build(file, jpeg, &frame, xmp, &tiff, &head, true) {
+    match build(file, jpeg, &frame, xmp, &tiff, &head, true, exif) {
         Ok(done) => Ok(done),
-        Err(_) => build(file, jpeg, &frame, xmp, &tiff, &head, false),
+        Err(_) => build(file, jpeg, &frame, xmp, &tiff, &head, false, exif),
     }
 }
 
 /// One rewrite; `reuse` allows writing into the space of what the update replaces.
-fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, head: &Head, reuse: bool) -> Result<Updated> {
+#[allow(clippy::too_many_arguments)]
+fn build(
+    file: &[u8],
+    jpeg: &[u8],
+    frame: &JpegFrame,
+    xmp: &[u8],
+    tiff: &Tiff,
+    head: &Head,
+    reuse: bool,
+    exif: &ExifEdits,
+) -> Result<(Updated, ExifWritten)> {
     let l = head.layout;
     let order = l.order;
     let first = tiff.ifds.first().ok_or_else(|| unsupported("it has no image directory"))?;
@@ -677,7 +740,21 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     let list_slot = if reuse { list_slot } else { None };
     let (name_slot, version_slot) = old_names.unwrap_or((None, None));
 
-    let guarded = protected(file, tiff, l);
+    let mut guarded = protected(file, tiff, l);
+    // the Exif this update changes is no longer guarded: the date's 20 bytes, and the old GPS directory with its values
+    let date = exif.date_time_original.as_deref().and_then(|d| {
+        let new: Vec<u8> = d.bytes().chain(std::iter::once(0)).collect();
+        let slot = first.exif.as_ref().and_then(|e| value_slot(file, e, t::DATE_TIME_ORIGINAL, l))?;
+        (new.len() == 20 && slot.1.checked_sub(slot.0) == Some(20) && d.is_ascii()).then_some((slot, new))
+    });
+    let old_gps: Vec<Span> = match (exif.gps, first.gps.as_ref()) {
+        (GpsEdit::Remove | GpsEdit::Set { .. }, Some(g)) => own_spans(file, g, l),
+        _ => Vec::new(),
+    };
+    if let Some((slot, _)) = &date {
+        guarded.retain(|s| s != slot);
+    }
+    guarded.retain(|s| !old_gps.contains(s));
     let mut out =
         Out { bytes: Vec::with_capacity(file.len() + jpeg.len() + xmp.len() + 4096), layout: l, original: file.len(), protected: guarded.clone() };
     out.bytes.extend_from_slice(file);
@@ -728,10 +805,37 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
 
     let xmp_entry = out.value(t::XMP, BYTE, xmp.len() as u64, xmp, xmp_slot)?;
 
+    if let Some((slot, new)) = &date
+        && let Some(dst) = out.bytes.get_mut(slot.0..slot.1)
+    {
+        dst.copy_from_slice(new);
+        out.protected.push(*slot);
+    }
+    let gps_entry = match exif.gps {
+        GpsEdit::Keep => None,
+        GpsEdit::Remove => None,
+        GpsEdit::Set { latitude, longitude } => {
+            let lat = gps_rationals(order, latitude, 90.0)?;
+            let lon = gps_rationals(order, longitude, 180.0)?;
+            let gps = vec![
+                entry(l, t::GPS_VERSION_ID, BYTE, 4, &[2, 3, 0, 0])?,
+                entry(l, t::GPS_LATITUDE_REF, ASCII, 2, if latitude < 0.0 { b"S\0" } else { b"N\0" })?,
+                out.value(t::GPS_LATITUDE, RATIONAL, 3, &lat, None)?,
+                entry(l, t::GPS_LONGITUDE_REF, ASCII, 2, if longitude < 0.0 { b"W\0" } else { b"E\0" })?,
+                out.value(t::GPS_LONGITUDE, RATIONAL, 3, &lon, None)?,
+            ];
+            let at = out.directory(gps, 0, None)?;
+            Some(out.offset_entry(t::GPS_IFD, at)?)
+        }
+    };
+
     // IFD0 again, naming both; other entries copied byte for byte
-    let mut entries: Vec<RawEntry> = head.entries.iter().copied().filter(|e| e.tag != t::SUB_IFDS && e.tag != t::XMP).collect();
+    let changes_gps = exif.gps != GpsEdit::Keep;
+    let mut entries: Vec<RawEntry> =
+        head.entries.iter().copied().filter(|e| e.tag != t::SUB_IFDS && e.tag != t::XMP && !(changes_gps && e.tag == t::GPS_IFD)).collect();
     entries.push(sub_entry);
     entries.push(xmp_entry);
+    entries.extend(gps_entry);
     let ifd0_at = out.directory(entries, head.next, ifd0_slot)?;
     let mut header_offset = Vec::with_capacity(8);
     l.put_offset(&mut header_offset, ifd0_at)?;
@@ -747,6 +851,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     for p in &ours {
         superseded.extend(own_spans(file, p, l));
     }
+    superseded.extend(old_gps.iter().copied());
     out.clear(&superseded);
 
     // the result must read back as built; nothing referenced may move
@@ -764,11 +869,31 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
                 && s.u64(t::STRIP_OFFSETS).and_then(|o| usize::try_from(o).ok()).and_then(|o| out.bytes.get(o..o.checked_add(jpeg.len())?))
                     == Some(jpeg)
         });
-    if !ok {
+    let date_ok = date.as_ref().is_none_or(|(_, new)| {
+        new_first
+            .exif
+            .as_ref()
+            .and_then(|e| e.string(t::DATE_TIME_ORIGINAL))
+            .is_some_and(|d| d.trim_end_matches('\0').as_bytes() == new.get(..19).unwrap_or_default())
+    });
+    let gps_ok = match exif.gps {
+        GpsEdit::Keep => new_first.gps.is_some() == first.gps.is_some(),
+        GpsEdit::Remove => new_first.gps.is_none() && !new_first.contains(t::GPS_IFD),
+        GpsEdit::Set { .. } => new_first.gps.as_ref().is_some_and(|g| g.contains(t::GPS_LATITUDE) && g.contains(t::GPS_LONGITUDE)),
+    };
+    if !ok || !date_ok || !gps_ok {
         return Err(RawError::Corrupt("the rewritten file did not read back as intended".into()));
     }
     let appended_bytes = out.bytes.len().saturating_sub(file.len());
-    Ok(Updated { bytes: out.bytes, replaced_previews: replaced, preview_size: (frame.width, frame.height), appended_bytes })
+    let written = ExifWritten {
+        date: date.is_some(),
+        gps: match exif.gps {
+            GpsEdit::Keep => false,
+            GpsEdit::Remove => first.gps.is_some(),
+            GpsEdit::Set { .. } => true,
+        },
+    };
+    Ok((Updated { bytes: out.bytes, replaced_previews: replaced, preview_size: (frame.width, frame.height), appended_bytes }, written))
 }
 
 #[cfg(test)]

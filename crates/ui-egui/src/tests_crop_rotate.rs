@@ -317,7 +317,7 @@ fn a_drag_from_just_inside_a_handle_resizes_not_moves() {
 #[test]
 fn transform_is_a_section_of_the_edit_panel() {
     let mut h = crop_tool();
-    assert!(!has(&h, "button:upright-auto"), "not in the crop tool");
+    assert!(has(&h, "button:upright-auto"), "in the crop tool too (issues #1603, #1684)");
 
     let r = h.request("engine.execute", json!({"command": "section.geometry", "params": {"solo": true}}), T);
     assert_eq!(r["ok"], true, "{r}");

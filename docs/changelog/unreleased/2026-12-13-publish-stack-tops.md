@@ -1,0 +1,2 @@
+## Library
+- **Publish only the top photo of each stack:** a new setting for each publish service, off by default. With it on, a photo under the top of its stack (the frames of a panorama, an HDR bracket, the original under a denoised copy) is left out of the service's published collections while its top is in the same collection; ones already published are taken off the service on the next publish.

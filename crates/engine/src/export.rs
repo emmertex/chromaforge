@@ -2233,12 +2233,17 @@ impl Embedded {
 
 /// The warning for a file `name` written without metadata the policy included (`meta`), for the formats that can't hold
 /// all of it: AVIF embeds Exif only, so what only XMP holds ([`lcc_meta::exif_leaves_out`]) is not in the file;
-/// OpenEXR holds none ([`lcc_meta::metadata_fields`], FX-188). `None` for other formats, or when nothing was left out.
+/// OpenEXR holds only its standard header attributes ([`lcc_meta::exr_leaves_out`], #1806). `None` for other formats,
+/// or when nothing was left out.
 fn metadata_left_out(o: &ExportOptions, meta: Option<&Metadata>, name: &str) -> Option<String> {
     let meta = meta?;
     let (left, format, keep) = match o.format {
         ExportFormat::Avif => (lcc_meta::exif_leaves_out(meta), "AVIF files hold no XMP metadata", "JPEG, TIFF, PNG, WebP or JPEG XL"),
-        ExportFormat::Exr => (lcc_meta::metadata_fields(meta), "OpenEXR files hold no metadata", "a 32-bit float TIFF (which keeps the HDR values)"),
+        ExportFormat::Exr => (
+            lcc_meta::exr_leaves_out(meta),
+            "OpenEXR files hold only owner, caption, capture date, GPS position and exposure",
+            "a 32-bit float TIFF (which keeps the HDR values)",
+        ),
         _ => return None,
     };
     (!left.is_empty()).then(|| format!("{name}: {format}, so it was written without its {}; export as {keep} to keep them", left.join(", ")))
@@ -2684,7 +2689,8 @@ fn encode_deep_with_alpha(
             let lin: Vec<f32> =
                 v.as_chunks::<3>().0.iter().flat_map(|p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2])).collect();
             let opts = lcc_codecs::ExrOptions { half: o.bit_depth != Some(32), primaries };
-            return lcc_codecs::encode_exr(w, h, 3, &lin, &opts).map_err(|e| e.to_string());
+            let header = meta_src.map(exr_metadata);
+            return lcc_codecs::encode_exr_with_metadata(w, h, 3, &lin, &opts, header.as_ref()).map_err(|e| e.to_string());
         }
         (ExportFormat::Avif, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
             lcc_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())
@@ -2695,6 +2701,26 @@ fn encode_deep_with_alpha(
         (f, _) => return Err(format!("{f:?} export is 8-bit only")),
     };
     r.map_err(|e| e.to_string())
+}
+
+/// The OpenEXR header attributes for `meta`: the part [`lcc_meta::exr_carries`] picks (#1806), the copyright notice
+/// (or the creator) as `owner`, the caption as `comments`, the capture time as local `capDate` and `utcOffset`
+/// (seconds, UTC = local + offset), the position, and the exposure time, f-number and ISO.
+fn exr_metadata(meta: &Metadata) -> lcc_codecs::ExrMetadata {
+    let m = lcc_meta::exr_carries(meta);
+    let date = m.capture_time.map(|t| format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second));
+    lcc_codecs::ExrMetadata {
+        owner: m.copyright.or(m.artist),
+        comments: m.caption,
+        capture_date: date,
+        utc_offset: m.capture_time.and_then(|t| t.offset_minutes).map(|o| -(f32::from(o) * 60.0)),
+        latitude: m.gps.map(|g| g.latitude as f32),
+        longitude: m.gps.map(|g| g.longitude as f32),
+        altitude: m.gps.and_then(|g| g.altitude).map(|a| a as f32),
+        exposure: m.exposure_time.map(|v| v as f32),
+        aperture: m.f_number.map(|v| v as f32),
+        iso_speed: m.iso.map(|v| v as f32),
+    }
 }
 
 /// Whether the export of `photo` under `o` leaves out its location (GPS and place names).
@@ -3000,6 +3026,13 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId],
     prepare_batch_guarded(session, ids, o, &guard)
 }
 
+/// [`prepare_batch`] of still images: a video clip gives its poster frame ([`prepare_still`]), not a movie (Email Photo's
+/// attachments, #1800).
+pub fn prepare_batch_stills(session: &mut crate::Session, ids: &[lcc_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
+    let guard = std::sync::Arc::new(session.original_guard());
+    ids.iter().enumerate().map(|(i, id)| prepare_as(session, *id, o, i + 1, guard.clone(), false)).collect()
+}
+
 /// [`prepare_batch`] against a `guard` the caller shares with other batches (a run of several presets prepares one batch
 /// per preset).
 pub(crate) fn prepare_batch_guarded(
@@ -3275,6 +3308,7 @@ fn render_pair(
     // SDR render leaves for the HDR one is never another export's to take meanwhile).
     let one_turn = hdr_job.is_some();
     let renders = || -> Result<(lcc_pipeline::Rendered, Option<DeepImage>, Option<String>), String> {
+        // (with two cards the wait is inside the render, after its plan: counted as "render")
         lap("waiting for the GPU", t);
         // (cancelled while it waited for its turn: give the turn back at once)
         check()?;
@@ -3318,17 +3352,10 @@ fn render_pair(
             }
         }
     } else if gpu && two_cards() {
-        // two cards: the photo waits for whichever has room and would finish it
-        // soonest, holding that card's turn for both its renditions (one card: as
-        // before, each render queues at the card after its plan)
-        match card_turn_waiting(src_px, out_px, &|| check().is_err() || lcc_gpu::shutting_down()) {
-            Some(_turn) => renders(),
-            // no GPU to wait for (the renders go to the processor by themselves), or cancelled
-            None => {
-                check()?;
-                renders()
-            }
-        }
+        // two cards: each render, once planned, waits for whichever has room and would
+        // finish it soonest (the plan is the processor's work: a card taken before it sat
+        // idle through it). A gain map's two renditions keep the first one's card.
+        lcc_gpu::card_after_plan(cards_now, one_turn, renders)
     } else if one_turn {
         lcc_gpu::in_one_turn(src_px, out_px, renders)
     } else {
@@ -4180,7 +4207,7 @@ fn sidecar_path(main: &str, ext: &str) -> String {
 /// `path` as folder (with its trailing separator), stem and extension. Both `/` and `\` separate
 /// folders, so a file and its sidecars get the same stem on every platform; a leading dot (a
 /// hidden file's) starts no extension (upstream #1415).
-fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
+pub(crate) fn split_file_name(path: &str) -> (&str, &str, Option<&str>) {
     let (folder, name) = path.split_at(path.rfind(['/', '\\']).map_or(0, |i| i + 1));
     let (stem, ext) = lcc_catalog::safe_file::split_extension(name);
     (folder, stem, ext)
@@ -4423,30 +4450,15 @@ fn cards_for(cards: ExportCards, helper_ready: bool) -> &'static [bool] {
 /// A photo's turn on a card with room now ([`export_cards`]); `None`: busy (or no GPU), the photo
 /// renders on the processor.
 fn card_turn_now(src_px: usize, out_px: usize) -> Option<lcc_gpu::BatchTurn> {
-    match cards_for(export_cards(), lcc_gpu::helper_ready()) {
+    match cards_now() {
         [] => lcc_gpu::try_batch_turn(src_px, out_px),
         only => only.iter().find_map(|h| lcc_gpu::try_batch_turn_on(*h, src_px, out_px)),
     }
 }
 
-/// [`card_turn_now`], waiting until the card has room. `None` when `stop()` says so (cancelled),
-/// or at once without a GPU to wait for. A second card lost while the photo waits for it stops
-/// being waited for: the card for editing takes the photo.
-fn card_turn_waiting(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> Option<lcc_gpu::BatchTurn> {
-    loop {
-        let only = cards_for(export_cards(), lcc_gpu::helper_ready());
-        if only.is_empty() {
-            return lcc_gpu::wait_batch_turn_any(src_px, out_px, stop);
-        }
-        if let Some(t) = only.iter().find_map(|h| lcc_gpu::try_batch_turn_on(*h, src_px, out_px)) {
-            return Some(t);
-        }
-        // (no GPU at all: the renders go to the processor by themselves)
-        if lcc_gpu::batch_cards() == 0 || stop() || lcc_gpu::shutting_down() {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    }
+/// The cards a photo of the export may take now ([`export_cards`], [`lcc_gpu::card_after_plan`]).
+fn cards_now() -> &'static [bool] {
+    cards_for(export_cards(), lcc_gpu::helper_ready())
 }
 
 static LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -6232,7 +6244,8 @@ mod tests {
         p.meta.keywords = vec!["Places|Lisbon".into(), "travel|Italy".into(), "draft".into()];
         let m = export_metadata(&p, &c, &ExportOptions::default()).unwrap();
         assert_eq!(m.keywords, ["Lisbon", "Italy", "travel"]);
-        assert_eq!(m.hierarchical_keywords, ["Places|Lisbon", "travel|Italy"]);
+        // `Places` is left out of export: it isn't a level of `Lisbon`'s path either (#1783)
+        assert_eq!(m.hierarchical_keywords, ["Lisbon", "travel|Italy"]);
         let jpg = encode_with_metadata(&test_image(), &ExportOptions::default(), Some(&m)).unwrap();
         let back = lcc_meta::extract(&jpg);
         assert_eq!((back.keywords, back.hierarchical_keywords), (m.keywords.clone(), m.hierarchical_keywords.clone()));

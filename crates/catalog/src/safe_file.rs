@@ -351,8 +351,52 @@ fn keep_mode(tmp: &Path, path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = (tmp, path);
+    keep_xattrs(tmp, path);
     Ok(())
 }
+
+/// How many extended attributes [`keep_xattrs`] copies, and the largest value it copies (a macOS resource fork can be
+/// large; one past this stays behind with a log line rather than be read whole into memory).
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+const MAX_XATTRS: usize = 256;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+const MAX_XATTR_BYTES: usize = 64 << 20;
+
+/// Copy `path`'s extended attributes (Finder tags and comments, quarantine, POSIX ACLs on Linux) to `tmp`, so the
+/// file that replaces it keeps them (issue #1638 entry 10). Best effort: one the system won't let this process set
+/// (a `security.` or `trusted.` one, an ACL a volume doesn't support) is left behind with a log line, never failing
+/// the save. macOS ACLs aren't extended attributes and aren't kept.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn keep_xattrs(tmp: &Path, path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let size = match rustix::fs::listxattr_query(path) {
+        Ok(0) | Err(_) => return,
+        Ok(n) => n.min(1 << 20),
+    };
+    let mut list = vec![0u8; size];
+    let Ok(n) = rustix::fs::listxattr(path, &mut list[..]) else {
+        log::warn!("the extended attributes of {} could not be listed, so the saved file goes without them", path.display());
+        return;
+    };
+    for name in list.get(..n).unwrap_or_default().split(|b| *b == 0).filter(|n| !n.is_empty()).take(MAX_XATTRS) {
+        let name = std::ffi::OsStr::from_bytes(name);
+        let copied = rustix::fs::getxattr_query(path, name).map_err(io::Error::from).and_then(|len| {
+            if len > MAX_XATTR_BYTES {
+                return Err(io::Error::other(format!("{len} bytes is more than this copies")));
+            }
+            let mut value = vec![0u8; len];
+            let got = rustix::fs::getxattr(path, name, &mut value[..])?;
+            rustix::fs::setxattr(tmp, name, value.get(..got).unwrap_or_default(), rustix::fs::XattrFlags::empty())?;
+            Ok(())
+        });
+        if let Err(e) = copied {
+            log::warn!("extended attribute {} of {} was not kept ({e})", name.to_string_lossy(), path.display());
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+fn keep_xattrs(_: &Path, _: &Path) {}
 
 /// Resolve symlink target for replacement (refuses dangling links, dirs, and non-regular files).
 fn replace_target(path: &Path) -> io::Result<PathBuf> {
@@ -1334,5 +1378,32 @@ mod mode_tests {
         assert_eq!(fs::read(&p).unwrap(), b"new");
         assert_eq!(fs::read(&link).unwrap(), b"old");
         assert_ne!(fs::metadata(&p).unwrap().ino(), fs::metadata(&link).unwrap().ino());
+    }
+
+    /// Issue #1638 entry 10: a replaced file keeps its extended attributes (a Finder tag, a comment), through a
+    /// sidecar save and an Update DNG's verified replace alike; a file without any gets none.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn a_replaced_file_keeps_its_extended_attributes() {
+        let d = lcc_testkit::TempDir::new("safe-file-xattr");
+        let p = file(&d, 0o644);
+        let (tag, comment) = ("user.app-test.tag", "user.app-test.comment");
+        if rustix::fs::setxattr(&p, tag, b"Red", rustix::fs::XattrFlags::empty()).is_err() {
+            lcc_testkit::skip!(System, "no user extended attributes on this volume");
+        }
+        rustix::fs::setxattr(&p, comment, &[0xffu8, 0, 1][..], rustix::fs::XattrFlags::empty()).unwrap();
+        let read = |p: &Path, name: &str| {
+            let mut buf = [0u8; 16];
+            rustix::fs::getxattr(p, name, &mut buf[..]).ok().map(|n| buf[..n].to_vec())
+        };
+        write_atomic(&p, b"new").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        assert_eq!((read(&p, tag), read(&p, comment)), (Some(b"Red".to_vec()), Some(vec![0xff, 0, 1])));
+        replace_verified(&p, b"newer").unwrap();
+        assert_eq!(read(&p, tag), Some(b"Red".to_vec()), "a verified replace keeps it too");
+        let plain = d.path().join("plain.xmp");
+        fs::write(&plain, b"old").unwrap();
+        write_atomic(&plain, b"new").unwrap();
+        assert_eq!(read(&plain, tag), None);
     }
 }

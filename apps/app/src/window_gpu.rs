@@ -997,7 +997,7 @@ mod tests {
         }
         let d = dir("probe-marker");
         let f = Files::new(Some(d.clone()));
-        choose(&f, false);
+        choose(&f, false, None);
         assert!(f.armed(), "the window-init marker must be written while the renderer is probed");
         let _ = std::fs::remove_dir_all(&d);
     }

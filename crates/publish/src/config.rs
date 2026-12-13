@@ -41,6 +41,10 @@ pub struct ServiceConfig {
     pub set: Option<AlbumId>,
     #[serde(default)]
     pub collections: Vec<CollectionConfig>,
+    /// Publish only the photo on top of each stack: the photos under it (the sources of a panorama, an HDR merge
+    /// or a denoised copy) stay off the service while the top is in the same collection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_tops_only: bool,
 }
 
 impl ServiceConfig {

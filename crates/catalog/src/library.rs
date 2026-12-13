@@ -23,6 +23,9 @@ use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub const SETTINGS_FILE: &str = "catalog-settings.json";
 pub const BACKUPS_DIR: &str = "backups";
+/// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
+/// restore hint go by (issue #1588, entry 5).
+pub const BEFORE_UPGRADE_PREFIX: &str = "before-v";
 
 fn ioe(e: std::io::Error) -> CatalogError {
     CatalogError::Io(e.to_string())
@@ -258,6 +261,7 @@ impl Journal {
         // the load did is protective: the id counters lie past every key in the store, unreadable records included.
         // What a repair WOULD change is found on a copy and reported.
         report.misfiled = db.misfiled();
+        report.checksum_failed = db.damaged();
         report.damage_found = catalog.damage_found();
         if db.counters_lifted() {
             report.damage_found.push(crate::RepairNote {
@@ -309,7 +313,20 @@ pub fn latest_backup(dir: &Path) -> Option<PathBuf> {
             Some(BackupFolder::BeforeUpgrade) => own_root,
             None => false,
         })
-        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+        // the newest by the time in its name: a pre-upgrade copy (`before-v…`) sorts by its own time, not after every
+        // scheduled backup, so months later the hint names last night's backup, not the copy from the upgrade
+        // (issue #1588, entry 5)
+        .max_by_key(|p| backup_time(p))
+}
+
+/// The time a backup folder's name states, with its `-N` suffix, for ordering (`None` sorts first).
+fn backup_time(folder: &Path) -> Option<(String, u32)> {
+    let name = folder.file_name()?.to_str()?;
+    let stamped = match name.strip_prefix(BEFORE_UPGRADE_PREFIX) {
+        Some(rest) => rest.split_once(' ')?.1,
+        None => name,
+    };
+    stamp_order(stamped).map(|(t, n)| (t.to_string(), n))
 }
 
 const MAX_BACKUP_SCAN: usize = 100_000;
@@ -329,7 +346,7 @@ pub(crate) fn backup_folder(folder: &Path, id: Option<&str>, own_root: bool) -> 
         return None;
     }
     let name = folder.file_name()?.to_str()?;
-    if let Some(rest) = name.strip_prefix("before-v") {
+    if let Some(rest) = name.strip_prefix(BEFORE_UPGRADE_PREFIX) {
         let (version, time) = rest.split_once(' ')?;
         let numbered = !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit());
         return (numbered && is_stamp(time)).then_some(BackupFolder::BeforeUpgrade);

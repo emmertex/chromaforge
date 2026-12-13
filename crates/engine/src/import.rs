@@ -1487,8 +1487,8 @@ pub fn browse_order(files: &mut [String], sort: &lcc_catalog::Sort) {
                 files.reverse();
             }
         }
-        // Quality: the files being browsed have no score yet (that is what a scan gives them)
-        SortKey::Rating | SortKey::Random | SortKey::Custom | SortKey::Quality => {}
+        // Quality, AI Aesthetic: the files being browsed have no score yet (that is what a scan gives them)
+        SortKey::Rating | SortKey::Random | SortKey::Custom | SortKey::Quality | SortKey::AiAesthetic => {}
     }
 }
 
@@ -2744,7 +2744,7 @@ fn is_jpeg_pair_name(name: &str) -> bool {
 /// Whether a file name is a raw file a companion JPEG can belong to (issue #1692): the raw
 /// extensions import discovers. A probe that read the file ([`MediaKind::Raw`]) says it more
 /// reliably; this is the name-only answer.
-fn is_raw_pair_name(name: &str) -> bool {
+pub(crate) fn is_raw_pair_name(name: &str) -> bool {
     matches!(
         Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
         Some(
@@ -3254,22 +3254,25 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     // their `afterImport` origins name it
     let failed_replacement: HashMap<String, String> = prepared.fell_back.iter().map(|f| (f.original.clone(), f.replacement.clone())).collect();
     // (one listing per folder for the sidecars: a card's folder holds thousands of files)
-    let mut xmp_in: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
     let mut origin_of = |path: &str, companion: Option<String>| {
         // the sidecars the import took: beside the file it found, not beside a replacement
         let src = Path::new(replaced.get(path).map_or(path, |r| r.original.as_str()));
-        let xmp = match src.parent() {
-            Some(dir) => xmp_in
-                .entry(dir.to_path_buf())
-                .or_insert_with(|| std::fs::read_dir(dir).map(crate::import_move::xmp_files).unwrap_or_default())
-                .clone(),
-            None => Vec::new(),
+        let sidecars = match (src.parent(), src.file_name()) {
+            (Some(dir), Some(name)) => {
+                let names = listed.entry(dir.to_path_buf()).or_insert_with(|| crate::sidecar_owner::list(dir).unwrap_or_default());
+                crate::sidecar_owner::sidecars_of(&name.to_string_lossy(), names, true)
+                    .into_iter()
+                    .map(|(n, _)| dir.join(n).to_string_lossy().into_owned())
+                    .collect()
+            }
+            _ => Vec::new(),
         };
         ImportOrigin {
             from: path.to_string(),
             replaced_from: replaced.get(path).map(|r| r.original.clone()),
             replacement_failed: failed_replacement.get(path).cloned(),
-            sidecars: crate::import_move::sidecars_among(src, xmp).into_iter().map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
+            sidecars,
             companion,
         }
     };
@@ -3699,22 +3702,27 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
     }
 }
 
-/// Move, after the commit: save the library, then remove each source whose destination is
-/// still intact. Nothing is removed when the library can't be saved.
+/// Move, after the commit: save the library and wait until the save is on disk, then remove each
+/// source whose destination is still intact. Nothing is removed when the library can't be saved.
 fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist() {
+    // `persist` hands the import's records to the catalog log, which natively writes them on a thread of
+    // its own: they are on disk only once it has synced. The card originals go only after that, or a
+    // crash or power cut in between would leave the card empty and the library without the photos
+    // (issue #1588, entry 7). A failed log write is saved by the next snapshot, but not yet: keep them.
+    let saved = s.persist().and_then(|()| s.flush_catalog());
+    if let Err(e) = saved {
         for p in placed {
             let reason = format!("the catalog could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
-    for p in placed {
+    for p in &placed {
         let from = p.src.to_string_lossy().to_string();
-        match crate::import_move::finish(&p) {
+        match crate::import_move::finish(p) {
             Ok(kept) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
@@ -3732,6 +3740,13 @@ fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: 
                 log::warn!("import: move {from}: {reason}");
                 report.kept.push(Kept { path: from, reason });
             }
+        }
+    }
+    // a shared stem sidecar kept for a photo that has since left too (issue #1588)
+    for sc in placed.iter().flat_map(|p| &p.sidecars) {
+        let path = sc.src.to_string_lossy();
+        if report.kept.iter().any(|k| k.path == path) && crate::import_move::finish_left_stem(sc) {
+            report.kept.retain(|k| k.path != path);
         }
     }
     if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {
@@ -3795,7 +3810,6 @@ impl Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,

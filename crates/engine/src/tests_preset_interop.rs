@@ -804,6 +804,17 @@ fn lightroom_export_settings_without_a_counterpart_are_named() {
         assert!(row.contains("person names") && row.contains("Remove Person Info"), "{row}");
     }
     assert!(named.iter().any(|r| r.contains("includeFaceTagsAsKeywords` = false")), "{named:?}");
+    // #1817: off fails closed, as an unreadable privacy value does: Remove Person Info is turned on
+    let person_info = |text: &str| crate::cmd::export_preset_files::lr_export_params(&lua(text)).0.get("removePersonInfo").cloned();
+    for (text, on) in [
+        (r#"format = "JPEG", includeFaceTagsAsKeywords = false"#, true),
+        (r#"format = "JPEG", includeFaceTagsInIptc = false"#, true),
+        (r#"format = "JPEG", includeFaceTagsAsKeywords = "maybe""#, true),
+        (r#"format = "JPEG", includeFaceTagsAsKeywords = true, includeFaceTagsInIptc = true"#, false),
+        (r#"format = "JPEG""#, false),
+    ] {
+        assert_eq!(person_info(text) == Some(json!(true)), on, "{text}");
+    }
 
     // a key spelled two ways is one row; the spelling is the file's; list entries without a name
     let twice = rows(r#"format = "JPEG", mystery = 1, LR_mystery = 2, export_Mystery = 3, "first", "second""#);

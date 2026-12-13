@@ -564,6 +564,7 @@ mod tests {
                     history: Vec::new(),
                     snapshots: Vec::new(),
                     caption: String::new(),
+                    rights: crate::lightroom_catalog::CatalogRights::default(),
                     original: lightroom_catalog::Original::Local,
                     as_shot_white: None,
                     capture_one: None,
@@ -679,7 +680,8 @@ mod tests {
         let prepared = prepared_for(&session, path, 5);
         commit_prepared(&mut session, prepared).unwrap();
         assert_eq!(session.catalog.photo(id).map(|photo| photo.develop.clone()), before);
-        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(5));
+        // without Update Existing the library's own rating stays too (issue #1591, entry 1)
+        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(4));
         assert_eq!(session.undo.len(), 3);
     }
 
@@ -719,6 +721,7 @@ mod tests {
                         )])],
                         snapshots: Vec::new(),
                         caption: String::new(),
+                        rights: crate::lightroom_catalog::CatalogRights::default(),
                         original: lightroom_catalog::Original::Local,
                         as_shot_white: None,
                         capture_one: None,
@@ -775,6 +778,7 @@ mod tests {
                 history: Vec::new(),
                 snapshots: Vec::new(),
                 caption: String::new(),
+                rights: crate::lightroom_catalog::CatalogRights::default(),
                 original: lightroom_catalog::Original::NotHere,
                 as_shot_white: None,
                 capture_one: None,

@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["vendor", "sdk"]
 
 [workspace.package]
-version = "26.50.1"
+version = "26.50.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -73,6 +73,7 @@ lcc-geo = { path = "crates/geo" }
 lcc-plugins = { path = "crates/plugins" }
 lcc-publish = { path = "crates/publish" }
 lcc-tether = { path = "crates/tether" }
+lcc-watch = { path = "crates/watch" }
 lcc-webgallery = { path = "crates/webgallery" }
 lcc-heif = { path = "crates/heif" }
 lcc-segment = { path = "crates/segment" }
@@ -86,8 +87,6 @@ lcc-print = { path = "crates/print" }
 lcc-psd = { path = "crates/psd" }
 lcc-actions = { path = "crates/actions" }
 lcc-book = { path = "crates/book" }
-lcc-geocode = { path = "crates/geocode" }
-lcc-slideshow = { path = "crates/slideshow" }
 lcc-classic-slideshow = { path = "crates/classic-slideshow" }
 lcc-ml = { path = "crates/ml" }
 lcc-testkit = { path = "crates/testkit" }
