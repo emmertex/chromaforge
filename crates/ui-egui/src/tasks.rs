@@ -251,7 +251,8 @@ fn died(app: &mut LccApp, ctx: &egui::Context, mut task: Task, message: String) 
         Some(step) => step(app, ctx, message),
         None => {
             let detail = message.strip_prefix(&format!("{} failed unexpectedly: ", task.label)).unwrap_or(&message);
-            app.toast_error(ctx, format!("{}: {detail}", crate::i18n::tr_format!("{} failed", task.label)));
+            let message = format!("{}: {detail}", crate::i18n::tr_format!("{} failed", task.label));
+            app.toast_error(ctx, message);
         }
     }
 }
