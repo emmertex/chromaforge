@@ -240,6 +240,8 @@ pub struct ModuleLayout {
     pub hidden: Vec<PanelId>,
 
     pub view: Option<ViewMode>,
+    /// F8 / the top bar's button folded the right column away (`right_collapsed`): per module, like `shown`
+    pub collapsed: bool,
 }
 
 impl Default for ModuleLayout {
@@ -254,6 +256,7 @@ impl Default for ModuleLayout {
             order: Vec::new(),
             hidden: Vec::new(),
             view: None,
+            collapsed: false,
         }
     }
 }
@@ -409,6 +412,12 @@ pub trait Module: Sync {
     fn keymap(&self) -> &'static [ModuleKey];
 
     fn own_sides(&self) -> bool {
+        false
+    }
+
+    /// The module has one side panel, not a left and a right one (Web, Export): the panel is the
+    /// right edge, and the left-panel key and Window item act on it too, so no key is a no-op there.
+    fn single_panel(&self) -> bool {
         false
     }
 
@@ -621,6 +630,7 @@ fn capture(app: &LccApp) -> ModuleLayout {
         order: u.panel_order.clone(),
         hidden: u.hidden_panels.clone(),
         view: (u.module == ModuleId::Library).then_some(u.view),
+        collapsed: u.right_collapsed,
     }
 }
 
@@ -630,6 +640,7 @@ fn apply(app: &mut LccApp, l: &ModuleLayout, full: bool) {
     u.filmstrip = l.shown.bottom;
     u.left_panel = l.shown.left;
     u.right_edge = l.shown.right;
+    u.right_collapsed = l.collapsed;
     u.auto_show = l.auto_show;
     u.auto_hide = l.auto_hide;
     u.toolbar = l.toolbar;
@@ -799,7 +810,7 @@ fn set_edge(app: &mut LccApp, e: Edge, on: bool) {
 fn edges_json(app: &LccApp) -> Value {
     json!({
         "module": app.ui.module,
-        "top": app.ui.module_bar, "bottom": app.ui.filmstrip, "left": app.ui.left_panel, "right": app.ui.right_edge,
+        "top": app.ui.module_bar, "bottom": app.ui.filmstrip, "left": app.ui.left_panel, "right": edge_shown(app, Edge::Right),
         "toolbar": app.ui.toolbar, "autoShow": app.ui.auto_show, "autoHide": app.ui.auto_hide, "solo": app.ui.single_panel,
     })
 }
@@ -995,6 +1006,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return switch(app, m);
     }
     if let Some(e) = id.strip_prefix("panel.").and_then(Edge::parse) {
+        let e = if e == Edge::Left && get(app.ui.module).single_panel() { Edge::Right } else { e };
         let on = bool_param(p, "show").unwrap_or(!edge_shown(app, e));
         set_edge(app, e, on);
         return Ok(edges_json(app));
@@ -1046,13 +1058,18 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Ok(edges_json(app));
             }
             let e = Edge::parse(name).ok_or_else(|| format!("unknown edge: {name}"))?;
+            let e = if e == Edge::Left && get(app.ui.module).single_panel() { Edge::Right } else { e };
             let on = bool_param(p, "show").unwrap_or(!edge_shown(app, e));
             set_edge(app, e, on);
             Ok(edges_json(app))
         }
         "panel.sides" => {
-            let on = bool_param(p, "show").unwrap_or(!(edge_shown(app, Edge::Left) || edge_shown(app, Edge::Right)));
-            set_edge(app, Edge::Left, on);
+            // a module with one panel has no left side: the right edge alone says whether it shows
+            let left = !get(app.ui.module).single_panel();
+            let on = bool_param(p, "show").unwrap_or(!((left && edge_shown(app, Edge::Left)) || edge_shown(app, Edge::Right)));
+            if left {
+                set_edge(app, Edge::Left, on);
+            }
             set_edge(app, Edge::Right, on);
             Ok(edges_json(app))
         }
@@ -1260,24 +1277,26 @@ pub fn right_group(app: &LccApp) -> Vec<PanelId> {
     out
 }
 
+/// Whether an edge of the current module is on screen: the one test every module's columns, the
+/// shell's and each module's own, ask (Tab, Shift+Tab, F5 to F8 and the Window ▸ Panels items all
+/// move the state it reads). It says nothing about whether the module has panels there: the shell
+/// checks that before it draws its own columns (`shell_column`).
 pub fn edge_visible(app: &LccApp, e: Edge) -> bool {
     if app.ui.screen_mode == ScreenMode::FullScreenHidePanels {
         return app.ui.peek.get(e);
     }
-    let m = get(app.ui.module);
-    let has = match e {
-        Edge::Left => !m.left_panels().is_empty(),
-        Edge::Right => !m.right_panels().is_empty(),
-        Edge::Top | Edge::Bottom => true,
-    };
-    has && (edge_shown(app, e) || app.ui.peek.get(e))
+    edge_shown(app, e) || app.ui.peek.get(e)
 }
 
-pub fn module_edge(app: &LccApp, e: Edge) -> bool {
-    if app.ui.screen_mode == ScreenMode::FullScreenHidePanels {
-        return app.ui.peek.get(e);
-    }
-    edge_shown(app, e) || app.ui.peek.get(e)
+/// Whether the shell draws the module's `e` column itself: the module lists panels there and
+/// doesn't draw its own sides.
+pub fn shell_column(m: &dyn Module, e: Edge) -> bool {
+    !m.own_sides()
+        && match e {
+            Edge::Left => !m.left_panels().is_empty(),
+            Edge::Right => !m.right_panels().is_empty(),
+            Edge::Top | Edge::Bottom => false,
+        }
 }
 
 pub fn auto_show(app: &mut LccApp, ctx: &egui::Context) {

@@ -15,14 +15,14 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
         module::module_bar(app, ui);
     }
     panels::library_problem::banner(app, ui);
-    if module::edge_visible(app, module::Edge::Right) && !m.own_sides() {
+    if module::edge_visible(app, module::Edge::Right) && module::shell_column(m, module::Edge::Right) {
         if app.ui.module == module::ModuleId::Library && app.ui.right == state::RightPanel::None {
             panels::classic::right_column(app, ui);
         } else if app.ui.right != state::RightPanel::None {
             right(app, ui);
         }
     }
-    if module::edge_visible(app, module::Edge::Left) && !m.own_sides() {
+    if module::edge_visible(app, module::Edge::Left) && module::shell_column(m, module::Edge::Left) {
         left(app, ui);
     }
     if app.ui.toolbar && app.ui.screen_mode != module::ScreenMode::FullScreenHidePanels {

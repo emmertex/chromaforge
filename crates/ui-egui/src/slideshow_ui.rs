@@ -1133,10 +1133,10 @@ pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     // (the show's keys and the full-screen show are the app's, any module: slideshow_show)
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 8));
-    if crate::module::module_edge(app, crate::module::Edge::Left) {
+    if crate::module::edge_visible(app, crate::module::Edge::Left) {
         let width = app.ui.left_width;
         // (leaving the right column its minimum, when there is one)
-        let reserve = if crate::module::module_edge(app, crate::module::Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
+        let reserve = if crate::module::edge_visible(app, crate::module::Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
         let drag = crate::panels::side_column(ui, true, "slideshow-left", frame, width, crate::state::LEFT_WIDTH, reserve, |ui| {
             egui::ScrollArea::vertical().id_salt("slideshow-left-scroll").show(ui, |ui| left_column(app, ui));
         });
@@ -1144,7 +1144,7 @@ pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
             app.ui.set_side_width(true, d);
         }
     }
-    if crate::module::module_edge(app, crate::module::Edge::Right) {
+    if crate::module::edge_visible(app, crate::module::Edge::Right) {
         let width = app.ui.right_width;
         let drag = crate::panels::side_column(ui, false, "slideshow-right", frame, width, crate::state::RIGHT_WIDTH, 0.0, |ui| {
             egui::ScrollArea::vertical().id_salt("slideshow-right-scroll").show(ui, |ui| right_column(app, ui));
