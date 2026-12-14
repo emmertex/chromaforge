@@ -281,7 +281,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - **Fit to My Ratings** / **Re-fit to My Ratings** fits it in the background to the open library's star ratings and rejects (at least 20 indexed; a **Cancel** button while it runs); **Reset to Captions** removes the fitted file. See [AI aesthetic score](../../ai/aesthetic/).
 
 ## Generative Fill
-- One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
+- **This computer (FLUX.2 klein)** first: **Enable** turns local generation on after download (off by default), and **Open AI Models** to download it (about
+  6.7 GB). It needs no key or consent.
+- One card per online image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See
   [Generative Remove](../../ai/generative-remove/).
 
@@ -297,6 +299,12 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 ## Connections
 - Immich servers (add with the server URL and an API key, **Test**, **Connect**) and where keys are kept (**System
   Keychain** or **Encrypted File**). See [Immich](../../sync/immich/#connect).
+- **External Control**: **Allow other apps to take control** (off by default) opens the [control channel](../../automate/control-channel/)
+  on the **Port** below it (19481 unless you change it; a free port is used when it is taken) every time the app starts, with
+  no command-line option. The line under it says which port is open. Turning it off, or changing the port, closes the
+  channel and the connections already using it. A port given with `--control` wins, and the setting is greyed out.
+  Any other program running as your user can control the app while this is on: the token in the settings folder is the
+  only gate, and the port listens on this computer only.
 
 ## Sync
 - This device's name, finding and pairing devices on your network, syncing the open catalog (the whole catalog or

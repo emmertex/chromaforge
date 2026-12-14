@@ -740,7 +740,9 @@ fn remove_spots_by_pointer_and_keyboard() {
     assert_eq!(spots(&h).len(), 1);
     assert_eq!((spots(&h)[0].feather, spots(&h)[0].opacity), (30.0, 80.0));
     assert_eq!(h.app.session.active_spot, Some(0));
-    // [ / ] resize the selected spot, Shift+[ / Shift+] feather it
+    // clicked, it is picked: [ / ] resize it, Shift+[ / Shift+] feather it
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "up", "x": 0.3, "y": 0.6}]));
+    assert_eq!((spots(&h).len(), h.app.session.picked_spot()), (1, Some(0)));
     let s0 = spots(&h)[0].size;
     h.request("ui.key", json!({"key": "]"}), T);
     assert!(spots(&h)[0].size > s0 * 1.1, "{} vs {s0}", spots(&h)[0].size);

@@ -229,7 +229,7 @@ fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryPro
     if paths.len() > MAX_CANDIDATES {
         return Vec::new();
     }
-    paths.sort_by_key(|path| path.to_lowercase());
+    paths.sort_by_cached_key(|path| lcc_catalog::names::name_key(path));
     let indices: std::collections::HashMap<String, usize> = paths.iter().enumerate().map(|(i, p)| (p.to_lowercase(), i)).collect();
     let mut use_count = vec![0usize; paths.len()];
     let mut pair_count: std::collections::HashMap<(usize, usize), usize> = Default::default();
@@ -302,7 +302,7 @@ fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryPro
             }
         }
         if members.len() >= 2 {
-            members.sort_by_key(|path| path.to_lowercase());
+            members.sort_by_cached_key(|path| lcc_catalog::names::name_key(path));
             let number = groups.len().saturating_add(1);
             groups.push(crate::state::KeywordCategoryProposal {
                 name: crate::i18n::tr_format!("Suggested Category {n}", n = number),
@@ -353,7 +353,7 @@ fn word_count_groups(tree: &[KeywordNode], filter: &str) -> Vec<(usize, Vec<Row>
     let mut groups: [Vec<Row>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     collect(tree, &filter, &mut groups);
     for group in &mut groups {
-        group.sort_by_cached_key(|row| (row.name.to_lowercase(), row.path.to_lowercase()));
+        group.sort_by_cached_key(|row| (lcc_catalog::names::name_key(&row.name), lcc_catalog::names::name_key(&row.path)));
     }
     groups.into_iter().enumerate().filter_map(|(i, rows)| (!rows.is_empty()).then_some((i + 1, rows))).collect()
 }

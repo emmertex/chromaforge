@@ -57,6 +57,7 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("shortcuts", "reference/settings#shortcuts"),
     ("controls", "reference/settings#controls"),
     ("connections", "sync/immich#connect"),
+    ("externalControl", "automate/control-channel"),
     ("sync", "sync/devices#setup"),
 ];
 

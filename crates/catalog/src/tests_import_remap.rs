@@ -401,8 +401,9 @@ fn the_leftover_totals_count_each_field_once() {
         layout_photos: 32,
         layouts: 64,
         merge_frames: 128,
+        stacks: 256,
     };
-    assert_eq!(dropped.total(), 255);
+    assert_eq!(dropped.total(), 511);
     assert_eq!(ImportDropped::default().total(), 0);
     assert!(dropped.any() && !ImportDropped::default().any());
 }

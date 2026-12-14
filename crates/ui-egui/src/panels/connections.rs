@@ -603,6 +603,37 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(r) = app.immich.result.clone() {
         result_box(app, ui, t, &r);
     }
+    external_control(app, ui, t);
+}
+
+/// Settings ▸ Connections ▸ External Control: the control port other programs find through its token file
+/// ([`crate::control_channel`]). Its text says who can use it; the status says which port is open.
+fn external_control(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    if app.services.control_listener.is_none() {
+        return;
+    }
+    super::settings::heading_help(ui, t, "External Control", "externalControl");
+    let by_command_line = app.control.by_command_line;
+    ui.add_enabled_ui(by_command_line.is_none(), |ui| {
+        super::settings::check(ui, "settings.externalControl", &mut app.ui.settings.external_control, "Allow other apps to take control");
+        row(ui, t, "Port", |ui| {
+            let r = ui.add(egui::DragValue::new(&mut app.ui.settings.external_control_port).range(1024..=65535).speed(0.0));
+            crate::access::label(&r, "Port");
+            register(ui.ctx(), "field:externalControlPort", r.rect);
+        });
+    });
+    let status = if let Some(port) = by_command_line {
+        crate::i18n::tr_format!("The control port was set on the command line ({port}); this setting is not used.", port = port)
+    } else if let Some(port) = app.control.listening {
+        crate::i18n::tr_format!("Listening on 127.0.0.1:{port}", port = port)
+    } else if let Some(e) = app.control.error.clone() {
+        crate::i18n::tr_format!("Could not open the control port: {e}", e = e)
+    } else {
+        crate::i18n::tr("Not listening").to_string()
+    };
+    let l = ui.label(RichText::new(status).size(11.0).color(t.text_dim));
+    register(ui.ctx(), "label:externalControlStatus", l.rect);
+    super::settings::hint(ui, t, "Any other program running as your user can control the app.");
 }
 
 fn cred_status(app: &mut LccApp, ctx: &egui::Context) -> Value {

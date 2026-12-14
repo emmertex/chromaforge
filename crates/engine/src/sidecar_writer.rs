@@ -177,8 +177,10 @@ impl Writer {
 
 impl Drop for Writer {
     /// The queued writes are still made while the process runs (the thread ends when the queue is empty). A write the
-    /// app quit before is lost: its photo is never recorded in step, so it shows as changed in the catalog (the grid
-    /// badge, the Metadata Status filter) until its sidecar is saved.
+    /// app quit before (this waits at most [`SHUTDOWN_LIMIT`]) is lost: its photo is never recorded in step. A photo
+    /// that already had a sidecar stamp shows as changed in the catalog (the grid badge, the Metadata Status filter)
+    /// until its sidecar is saved; one that never had a sidecar has no stamp, shows as unknown, and is not retried
+    /// after a restart until it is edited again (the in-memory unsaved list does not survive the quit).
     fn drop(&mut self) {
         self.shutdown(SHUTDOWN_LIMIT);
     }
@@ -200,7 +202,9 @@ fn run(shared: &Shared, activity: &crate::activity::Activity) {
                             activity.start(
                                 "sidecars",
                                 "Writing XMP sidecars",
-                                crate::activity::Cancel::MustFinish("XMP files are being written; closing the catalog waits for the queue"),
+                                crate::activity::Cancel::MustFinish(
+                                    "XMP files are being written; closing the catalog waits a few seconds for the queue",
+                                ),
                             )
                         });
                         guard.progress(s.batch_done, s.batch_total);

@@ -27,6 +27,7 @@ mod fuji;
 mod gpx;
 mod heif;
 mod iptc;
+mod jpeg_xmp_write;
 pub mod jxl;
 mod legacy;
 pub mod mrw;
@@ -43,6 +44,7 @@ pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
+pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{

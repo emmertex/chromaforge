@@ -64,6 +64,10 @@ fn generate_needs_consent_and_a_key_and_never_shows_the_key() {
     for v in [&r, &listing] {
         assert!(!v.to_string().contains(KEY), "the key is never returned: {v}");
     }
+    let local = listing["providers"].as_array().unwrap().iter().find(|p| p["local"] == true).unwrap();
+    assert_eq!(local["configured"], false);
+    assert_eq!(local["consented"], false);
+    assert!(s.genfill.credentials(lcc_genfill::cloud::Provider::Local).is_err());
     let openai = listing["providers"].as_array().unwrap().iter().find(|p| p["id"] == "openai").unwrap().clone();
     assert_eq!(
         (openai["consented"].clone(), openai["keySource"].clone(), openai["keyHint"].clone()),

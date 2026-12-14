@@ -125,6 +125,11 @@ pub struct FsStore {
     /// Async log writer thread (native; started on first append).
     #[cfg(not(target_arch = "wasm32"))]
     log: Option<crate::log_writer::LogWriter>,
+    /// The last progress of a log thread that stopped while appends were handed to it: until the log is cut back or
+    /// rewritten, [`Store::log_progress`] still reports it, as failed, so the journal acknowledges only what that
+    /// thread made durable (issue #1638 entry 4d).
+    #[cfg(not(target_arch = "wasm32"))]
+    stopped: Option<(String, LogProgress)>,
     /// Force format 3 JSON snapshots instead of v4 store.
     json_only: bool,
     /// The log whose creation was not made durable: its folder sync failed after creation, so the next append that
@@ -140,6 +145,8 @@ impl FsStore {
             appender: None,
             #[cfg(not(target_arch = "wasm32"))]
             log: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            stopped: None,
             json_only: false,
             unsynced_create: None,
         })
@@ -198,6 +205,40 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
     std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)
 }
 
+/// Stage what `fill` writes at `tmp` (a fresh file, never through a link at that name), flush it to disk, then rename it
+/// over `dest`; returns the length written. The copy of that sequence the catalog's own files share: the store's
+/// two writers and the log thread's rewrite ([`crate::log_writer`]) all come here, so what happens, and in which order
+/// (temp file synced BEFORE the rename: a rename that landed before its data would leave a zero-length or partial
+/// file after a power cut), is decided once for them. Not the only one: `safe_file::write_atomic` (settings, the
+/// library's state files, XMP) stages and renames with its own temp name, mode keeping and fault injection, and the
+/// optimise rewrite, the v3 migration and the backup folder's publish call `std::fs::rename` themselves, outside the
+/// order trace the durability tests read; folding those in changes their on-disk effects and is not done. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename
+/// included). The caller syncs the folder, and says whether a failure of that is reported ([`not_durable`]) or not.
+pub(crate) fn stage_and_publish(tmp: &Path, dest: &Path, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+    use std::io::Write;
+    let staged = (|| {
+        let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, create_staging(tmp)?), n: 0 };
+        fill(&mut w)?;
+        w.flush()?;
+        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
+        crate::safe_file::sync_staged(&f, tmp)?;
+        Ok(w.n)
+        // (the file is closed here, before the rename: Windows)
+    })();
+    let n = match staged {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = crate::safe_file::rename_into_place(tmp, dest) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(n)
+}
+
 /// Max bytes read into memory for one catalog file.
 const MAX_READ: u64 = 8 << 30;
 
@@ -219,7 +260,6 @@ impl Store for FsStore {
     }
 
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // (after the appends handed over before). The thread renames and syncs the folder with no word of a
@@ -230,19 +270,13 @@ impl Store for FsStore {
         if self.appender.as_ref().is_some_and(|(n, _)| n == name) {
             self.appender = None;
         }
-        let tmp = self.path(&format!("{name}.tmp"));
-        let mut f = create_staging(&tmp)?;
-        let written = (|| {
-            f.write_all(data)?;
-            sync_file(&f, false)
-        })();
-        // Close before rename (Windows).
-        drop(f);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+        #[cfg(not(target_arch = "wasm32"))]
+        let rewrites_stopped = self.stopped.as_ref().is_some_and(|(n, _)| n == name);
+        stage_and_publish(&self.path(&format!("{name}.tmp")), &self.path(name), &mut |w| w.write_all(data))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if rewrites_stopped {
+            self.stopped = None;
         }
-        std::fs::rename(&tmp, self.path(name))?;
         // published from here on: an error is no longer "the old file is intact"
         self.sync_dir_published()
     }
@@ -256,28 +290,11 @@ impl Store for FsStore {
     }
 
     fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        use std::io::Write;
         self.stop_log(name);
         if self.appender.as_ref().is_some_and(|(n, _)| n == name) {
             self.appender = None;
         }
-        let tmp = self.path(&format!("{name}.tmp"));
-        let written = (|| {
-            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, create_staging(&tmp)?), n: 0 };
-            fill(&mut w)?;
-            w.flush()?;
-            let f = w.inner.into_inner().map_err(|e| e.into_error())?;
-            sync_file(&f, false)?;
-            Ok(w.n)
-        })();
-        let n = match written {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        std::fs::rename(&tmp, self.path(name))?;
+        let n = stage_and_publish(&self.path(&format!("{name}.tmp")), &self.path(name), fill)?;
         self.sync_dir_published()?;
         Ok(n)
     }
@@ -295,19 +312,25 @@ impl Store for FsStore {
                 let len = f.metadata()?.len();
                 drop(f);
                 self.appender = None;
-                self.log = crate::log_writer::LogWriter::start(&self.dir, name, len);
+                // a stopped thread's appends are accounted for by the cut or rewrite that comes first
+                if self.stopped.is_none() {
+                    self.log = crate::log_writer::LogWriter::start(&self.dir, name, len);
+                }
             }
             if let Some(w) = self.log.as_ref() {
                 if w.append(data).is_ok() {
                     return Ok(());
                 }
-                // the thread is gone: what it was handed is in its last progress; write here from now on
-                let why = w.progress().failed;
-                self.log = None;
-                return Err(io::Error::other(match why {
+                // the thread is gone: what it was handed is in its last progress, kept (failed) for the journal to
+                // take in, so ops it never wrote aren't acknowledged; write here from now on
+                let last = w.progress();
+                let why = match &last.failed {
                     Some(why) => format!("the catalog log writer stopped: {why}"),
                     None => "the catalog log writer stopped".to_string(),
-                }));
+                };
+                self.stopped = Some((name.to_string(), LogProgress { durable_len: last.durable_len, failed: Some(why.clone()) }));
+                self.log = None;
+                return Err(io::Error::other(why));
             }
         }
         if self.appender.as_ref().is_none_or(|(n, _)| n != name) {
@@ -337,9 +360,19 @@ impl Store for FsStore {
         let Some(f) = crate::safe_file::open_regular(&self.path(name), std::fs::OpenOptions::new().write(true))? else {
             return Ok(());
         };
-        // never longer: a cut to a length past the end (a caller's count gone stale) must not pad the log with zeros
-        f.set_len(len.min(f.metadata()?.len()))?;
-        sync_file(&f, false)
+        // never longer: a cut to a length past the end (a caller's count gone stale after a published-but-unreported
+        // reset) must not pad the log with zeros; it is logged, not silent (issue #1638 entry 4c)
+        let now = f.metadata()?.len();
+        f.set_len(len.min(now))?;
+        sync_file(&f, false)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.stopped.as_ref().is_some_and(|(n, _)| n == name) {
+            self.stopped = None;
+        }
+        if len > now {
+            log::warn!("catalog: {}", short_log(name, len, now));
+        }
+        Ok(())
     }
 
     fn describe(&self) -> String {
@@ -356,12 +389,14 @@ impl Store for FsStore {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn background_writer(&self) -> Option<Box<dyn Store>> {
-        Some(Box::new(FsStore { dir: self.dir.clone(), appender: None, log: None, json_only: self.json_only, unsynced_create: None }))
+        Some(Box::new(FsStore { dir: self.dir.clone(), appender: None, log: None, stopped: None, json_only: self.json_only, unsynced_create: None }))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn log_progress(&self, name: &str) -> Option<LogProgress> {
-        self.log_for(name).map(crate::log_writer::LogWriter::progress)
+        self.log_for(name)
+            .map(crate::log_writer::LogWriter::progress)
+            .or_else(|| self.stopped.as_ref().filter(|(n, _)| n == name).map(|(_, p)| p.clone()))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -375,6 +410,14 @@ impl Store for FsStore {
     fn dir(&self) -> Option<&Path> {
         (!self.json_only).then_some(self.dir.as_path())
     }
+}
+
+/// A cut of `name` to `len` found it only `now` bytes long: what the caller counted past that isn't in the file.
+pub(crate) fn short_log(name: &str, len: u64, now: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("{name} is {now} bytes, shorter than the {len} the catalog counted: changes after that point are not in it"),
+    )
 }
 
 struct Counter<W> {
@@ -469,6 +512,59 @@ mod tests_sync_dir {
             std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp")).collect();
         v.sort();
         v
+    }
+
+    /// The durability order of the store's writes (issue #134): the temp file's data is flushed BEFORE the rename, the
+    /// folder after it. A kill after a rename that preceded the data flush leaves a zero-length or partial snapshot;
+    /// the sync counters can't see the order, [`trace`](crate::safe_file::trace) does. Covers both store writers and
+    /// the log thread's rewrite (which syncs the folder itself, and then the store does again where it is reported).
+    #[test]
+    fn a_store_write_syncs_the_file_then_renames_then_syncs_the_folder() {
+        use crate::safe_file::trace::{Step::*, under};
+        let atomic = [SyncTemp, Rename, SyncDir];
+        let dir = tmp("order-data");
+        let mut store = FsStore::open(&dir).unwrap();
+        store.write_atomic("catalog.snap", b"one").unwrap();
+        assert_eq!(under(&dir), atomic, "write_atomic");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = tmp("order-with");
+        let mut store = FsStore::open(&dir).unwrap();
+        store.write_atomic_with("catalog.snap", &mut |w| w.write_all(b"one")).unwrap();
+        assert_eq!(under(&dir), atomic, "write_atomic_with");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = tmp("order-log");
+            let mut store = FsStore::open(&dir).unwrap();
+            store.append("catalog.log", b"one\n").unwrap();
+            store.flush("catalog.log").unwrap();
+            let before = under(&dir).len();
+            store.write_atomic("catalog.log", b"").unwrap();
+            assert_eq!(
+                under(&dir).get(before..),
+                Some(&[SyncTemp, Rename, SyncDir, SyncDir][..]),
+                "the log thread's rewrite, then the store's own folder sync"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A rename that fails (here: the name is a folder with something in it) leaves the old content and no temp file,
+    /// on both writers; they used to leave `<name>.tmp` behind (only a failed write cleaned up).
+    #[test]
+    fn a_failed_rename_leaves_no_temp_file_behind() {
+        let dir = tmp("rename-fails");
+        let mut store = FsStore::open(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("a.snap")).unwrap();
+        std::fs::write(dir.join("a.snap").join("keep"), b"x").unwrap();
+        let e = store.write_atomic("a.snap", b"new").unwrap_err();
+        assert!(!published_not_durable(&e), "nothing was published: {e}");
+        assert!(store.write_atomic_with("a.snap", &mut |w| w.write_all(b"new")).is_err());
+        assert!(dir.join("a.snap").join("keep").is_file(), "the target is as it was");
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A directory that can't be synced is an error of the helper (the directory is gone: nothing to open).
@@ -598,6 +694,30 @@ mod tests_sync_dir {
         store.flush("x.log").unwrap();
         assert_eq!(std::fs::read(dir.join("x.log")).unwrap(), b"rec\nmore\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #1638 entry 4d: when the log thread is gone, its last progress is still reported, as failed, until the
+    /// log is cut back, so the journal acknowledges only what that thread wrote; then appends go on.
+    #[test]
+    fn a_stopped_log_thread_still_reports_what_it_wrote() {
+        let dir = tmp("stopped-thread");
+        let mut store = FsStore::open(&dir).unwrap();
+        store.append("s.log", b"a\n").unwrap();
+        store.flush("s.log").unwrap();
+        // the thread goes away (as when it panicked): its channel is closed
+        if let Some(w) = store.log.as_mut() {
+            w.close_for_test();
+        }
+        assert!(store.append("s.log", b"b\n").is_err(), "nothing takes the append");
+        let p = store.log_progress("s.log").expect("the stopped thread's progress is still reported");
+        assert_eq!(p.durable_len, 2);
+        assert!(p.failed.is_some_and(|f| f.contains("stopped")));
+        store.truncate("s.log", 2).unwrap();
+        assert!(store.log_progress("s.log").is_none(), "cut back: nothing more to report");
+        store.append("s.log", b"c\n").unwrap();
+        store.flush("s.log").unwrap();
+        assert_eq!(store.read("s.log").unwrap().unwrap(), b"a\nc\n");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A cut past the end leaves the file as is (as [`MemStore`]), on either write path: a caller whose byte count went

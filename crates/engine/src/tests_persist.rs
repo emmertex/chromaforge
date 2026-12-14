@@ -234,6 +234,8 @@ struct ThreadedLog {
     log_fails: Arc<AtomicBool>,
     /// Replacing the log (its reset after a snapshot) fails.
     reset_fails: Arc<AtomicBool>,
+    /// Writing a snapshot (any file but the log) fails.
+    snapshot_fails: Arc<AtomicBool>,
     /// (durable length of the log, why a write failed)
     progress: Arc<std::sync::Mutex<(u64, Option<String>)>>,
     /// A failed write the thread hasn't reported yet.
@@ -258,6 +260,8 @@ impl Store for ThreadedLog {
                 return Err(std::io::Error::other("share unavailable"));
             }
             *self.progress.lock().unwrap() = (data.len() as u64, None);
+        } else if self.snapshot_fails.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("share unavailable"));
         }
         self.files.write_atomic(name, data)
     }
@@ -336,6 +340,49 @@ fn a_change_a_durable_snapshot_saved_is_not_appended_again_when_the_log_reset_fa
     let p = s2.catalog.photo(id).unwrap();
     assert_eq!((p.rating, p.flag), (2, Flag::Pick));
     assert_eq!((r.replayed, r.failed), (1, 0), "only the change after the snapshot replays: {r:?}");
+}
+
+/// The user's last edit is handed to the log thread, whose write then fails: nothing runs a command after it, so only
+/// the frame loop (`persist_if_dirty`) can learn of it. It must say the change is unsaved while the snapshot that
+/// would save it fails too, and not by every frame (it backs off).
+#[test]
+fn a_log_write_that_fails_after_the_last_command_is_reported_by_the_frame_loop() {
+    let store = ThreadedLog::default();
+    let (mut s, _) = open_threaded(&store, true);
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    store.log_fails.store(true, Ordering::SeqCst);
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap(); // handed over; its write fails afterwards
+    store.log_fails.store(false, Ordering::SeqCst);
+    store.report_failure();
+    store.snapshot_fails.store(true, Ordering::SeqCst);
+    assert_eq!(s.unsaved(), None, "nothing has looked at the log thread yet");
+    s.persist_if_dirty();
+    let (n, why) = s.unsaved().expect("the lost change is reported as unsaved");
+    assert!(n >= 1 && !why.is_empty(), "{n} {why}");
+    // a second frame is within the pause: no new snapshot attempt, still unsaved
+    let lost = s.library.as_ref().unwrap().journal().lost();
+    s.persist_if_dirty();
+    assert_eq!((s.library.as_ref().unwrap().journal().lost(), s.unsaved().map(|u| u.0)), (lost, Some(n)));
+}
+
+/// The same failure with a working disk: the frame loop alone gets the lost change saved (a snapshot), with no
+/// further command, and the library reports nothing unsaved afterwards.
+#[test]
+fn the_frame_loop_saves_a_change_the_log_thread_failed_to_write() {
+    let store = ThreadedLog::default();
+    let (mut s, _) = open_threaded(&store, true);
+    let id = s.selection.active.unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    store.log_fails.store(true, Ordering::SeqCst);
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    store.log_fails.store(false, Ordering::SeqCst);
+    store.report_failure();
+    s.persist_if_dirty();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(s.library.as_ref().unwrap().journal().lost(), 0);
+    drop(s);
+    let (s2, _) = open_threaded(&store, true);
+    assert_eq!(s2.catalog.photo(id).unwrap().rating, 4, "the change reached the disk without another command");
 }
 
 /// A session saving in the background, its presets store, and the handle on that store.

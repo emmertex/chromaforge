@@ -158,15 +158,33 @@ fn the_marketplace_lists_installs_and_updates() {
     assert!(granted.is_empty(), "installing grants nothing: {granted:?}");
     assert!(has(&h, &format!("pluginEnabled:{TOOLS}")), "the new plug-in shows on the Installed tab");
 
+    // an update of an installed plug-in is the Installed tab's. The Marketplace tab draws no
+    // update control for it, no Refresh, and no automatic-update box
+    let installed_page = |h: &mut Headless| {
+        let r = h.request("engine.execute", json!({"command": "plugins.page", "params": {"id": TOOLS, "tab": "about", "open": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        finish(h);
+    };
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     open(&mut h, false, None);
     open(&mut h, true, Some(TOOLS));
     assert_eq!(version().as_deref(), Some("1.0.0"));
-    assert!(has(&h, "button:marketplaceUpdateAll") && has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "{:?}", h.painted_text());
-    assert!(h.click_as_user(&format!("button:marketplaceUpdate:{TOOLS}")));
+    for gone in ["button:marketplaceUpdateAll", "button:marketplaceRefresh", "marketplaceAutoUpdate"] {
+        assert!(!has(&h, gone), "{gone} isn't drawn: {:?}", h.painted_text());
+    }
+    for gone in [format!("button:marketplaceUpdate:{TOOLS}"), format!("marketplaceAuto:{TOOLS}"), format!("button:marketplaceInstall:{TOOLS}")] {
+        assert!(!has(&h, &gone), "{gone} isn't drawn on an installed plug-in's entry");
+    }
+    assert!(!shown(&h, "Update"), "no update label on the Marketplace tab: {:?}", h.painted_text());
+    // the Installed tab has them: Update, Update All, and the automatic-update box
+    installed_page(&mut h);
+    assert!(has(&h, "button:pluginUpdateAll") && has(&h, &format!("button:pluginUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(shown(&h, "Version 1.1.0 is available") && has(&h, &format!("pluginAutoUpdate:{TOOLS}")), "{:?}", h.painted_text());
+    assert!(h.click_as_user(&format!("button:pluginUpdate:{TOOLS}")));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")));
+    assert!(!has(&h, &format!("button:pluginUpdate:{TOOLS}")) && !has(&h, "button:pluginUpdateAll"));
 
     market.list(TOOLS, "1.2.0", "vetted", &plugin(TOOLS, "1.2.0"), json!({}));
     open(&mut h, false, None);
@@ -174,13 +192,23 @@ fn the_marketplace_lists_installs_and_updates() {
     h.settle(T);
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"), "off by default");
+    // Update All, from the Installed tab
     open(&mut h, true, Some(TOOLS));
-    assert!(h.click_as_user("marketplaceAutoUpdate"));
+    installed_page(&mut h);
+    assert!(h.click_as_user("button:pluginUpdateAll"));
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    market.list(TOOLS, "1.3.0", "vetted", &plugin(TOOLS, "1.3.0"), json!({}));
+    open(&mut h, false, None);
+    open(&mut h, true, Some(TOOLS));
+    installed_page(&mut h);
+    assert!(h.click_as_user(&format!("pluginAutoUpdate:{TOOLS}")));
+    h.settle(T);
     open(&mut h, false, None);
     window::look_again();
     h.settle(T);
     finish(&mut h);
-    assert_eq!(version().as_deref(), Some("1.2.0"), "{:?}", h.painted_text());
+    assert_eq!(version().as_deref(), Some("1.3.0"), "{:?}", h.painted_text());
 
     // Remove lives on the Installed tab
     open(&mut h, true, Some(TOOLS));
@@ -262,8 +290,12 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
     assert_eq!(tab(&h), "marketplace");
-    for w in ["button:marketplaceRefresh", "marketplaceCommunity", "marketplaceAutoUpdate", &format!("marketplaceEntry:{TOOLS}")] {
+    for w in ["marketplaceCommunity", &format!("marketplaceEntry:{TOOLS}")] {
         assert!(has(&h, w), "the Marketplace tab has {w}");
+    }
+    // the list is fetched when the window opens; neither tab draws a refresh control
+    for w in ["button:marketplaceRefresh", "marketplaceAutoUpdate", "button:marketplaceUpdateAll"] {
+        assert!(!has(&h, w), "the Marketplace tab has no {w}");
     }
     click(&mut h, "pluginsTab:installed");
     assert_eq!(tab(&h), "installed");
@@ -290,31 +322,26 @@ fn the_plug_in_manager_opens_on_installed_and_shows_the_marketplace_as_its_secon
 }
 
 #[test]
-fn the_marketplace_fetches_when_its_tab_is_first_shown_in_each_opening() {
+fn the_index_is_fetched_once_when_the_plug_in_manager_opens_whichever_tab_shows() {
     let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _restore = Restore;
     let (mut h, _market, counting) = served_app();
 
+    // the Installed tab shows updates from the index too, so opening fetches it
     exec(&mut h, "plugins.manager", json!({"open": true}));
-    for _ in 0..5 {
-        h.step();
-    }
-    assert_eq!(counting.fetches(), 0, "the Installed tab doesn't touch the network");
+    finish(&mut h);
+    assert_eq!(counting.fetches(), 1, "opening fetches the list");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "the first look at the Marketplace fetches its list");
     click(&mut h, "pluginsTab:installed");
     click(&mut h, "pluginsTab:marketplace");
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "once per opening");
+    assert_eq!(counting.fetches(), 1, "once per opening, with no refresh control on either tab");
 
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.manager", json!({"open": true}));
     finish(&mut h);
-    assert_eq!(counting.fetches(), 1, "reopened on Installed: no fetch yet");
-    click(&mut h, "pluginsTab:marketplace");
-    finish(&mut h);
-    assert_eq!(counting.fetches(), 2, "the next opening fetches again on its first Marketplace view");
+    assert_eq!(counting.fetches(), 2, "the next opening fetches again");
 }
 
 #[test]
@@ -355,15 +382,41 @@ fn installing_from_the_marketplace_shows_the_new_plug_in_on_installed_and_an_upd
     assert_eq!(tab(&h), "installed");
     assert!(has(&h, &format!("pluginEnabled:{LOOK}")));
 
-    // an update stays on the Marketplace
+    // an update is made on the Installed tab
     market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
     click(&mut h, "plugin-manager:close");
     exec(&mut h, "plugins.marketplace", json!({"open": true, "id": TOOLS}));
     finish(&mut h);
-    click(&mut h, &format!("button:marketplaceUpdate:{TOOLS}"));
+    assert!(!has(&h, &format!("button:marketplaceUpdate:{TOOLS}")), "no update button on the Marketplace tab");
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    assert!(!has(&h, "button:pluginRefresh") && !has(&h, "button:marketplaceRefresh"), "the Installed tab has no refresh control either");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
     finish(&mut h);
     assert_eq!(version().as_deref(), Some("1.1.0"));
-    assert_eq!(tab(&h), "marketplace", "an update leaves the tab where it is");
+    assert_eq!(tab(&h), "installed", "an update leaves the tab where it is");
+}
+
+/// An update from the index that can't be installed says why on the Installed tab, where it was asked for: the
+/// Marketplace tab's own message line isn't up to show it.
+#[test]
+fn an_index_update_that_fails_says_why_on_the_installed_tab() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, _) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    // the index names a file whose hash isn't the one served
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({"sha256": "0".repeat(64)}));
+    exec(&mut h, "plugins.page", json!({"id": TOOLS, "tab": "about", "open": true}));
+    finish(&mut h);
+    assert_eq!(tab(&h), "installed");
+    click(&mut h, &format!("button:pluginUpdate:{TOOLS}"));
+    finish(&mut h);
+    h.settle(T);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "nothing was installed");
+    assert!(shown(&h, "the downloaded file isn't the one the marketplace lists"), "it says why: {:?}", h.painted_text());
 }
 
 fn window_rect(h: &Headless) -> egui::Rect {
@@ -390,12 +443,19 @@ fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
     h.settle(T);
 }
 
-/// Footer sits at the window's bottom edge and inside it on both tabs; window size is stable frame to frame.
-fn footers_fit(h: &mut Headless, when: &str) {
+/// The window's default height and its minimum (`WINDOW_SIZE`, `MIN_SIZE` in `panels/plugins.rs`).
+const OPENS_HIGH: f32 = 640.0;
+const SMALLEST_HIGH: f32 = 420.0;
+
+/// Footer sits at the window's bottom edge and inside it on both tabs; window is `height` high and stays that size.
+/// An absolute height: a window that grows by itself has already reached the screen's height by the time a test looks,
+/// so "unchanged since" proves nothing.
+fn footers_fit(h: &mut Headless, when: &str, height: f32) {
     for t in ["installed", "marketplace"] {
         click(h, &format!("pluginsTab:{t}"));
         finish(h);
         let before = window_rect(h);
+        assert!((before.height() - height).abs() < 4.0, "{when}, {t}: the window is {height} high, not {}", before.height());
         for _ in 0..30 {
             h.step();
         }
@@ -414,17 +474,37 @@ fn the_plug_in_manager_opens_at_the_marketplace_width_and_resizes_both_ways() {
     exec(&mut h, "plugins.manager", json!({"open": true}));
     let start = window_rect(&h);
     assert!(start.width() >= 850.0, "it opens at the Marketplace's width or wider: {start:?}");
-    footers_fit(&mut h, "at first");
+    footers_fit(&mut h, "at first", OPENS_HIGH);
 
     let start = window_rect(&h);
     drag(&mut h, start.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(160.0, 140.0));
     let grown = window_rect(&h);
     assert!(grown.width() > start.width() + 100.0 && grown.height() > start.height() + 100.0, "{start:?} → {grown:?}");
-    footers_fit(&mut h, "made larger");
+    footers_fit(&mut h, "made larger", OPENS_HIGH + 140.0);
 
     drag(&mut h, grown.right_bottom() - egui::vec2(2.0, 2.0), egui::vec2(-1500.0, -1500.0));
     let small = window_rect(&h);
     assert!(small.width() >= 650.0 && small.width() < start.width(), "it stops at its minimum width: {small:?}");
     assert!(small.height() < start.height(), "and gets shorter: {small:?}");
-    footers_fit(&mut h, "at its smallest");
+    footers_fit(&mut h, "at its smallest", SMALLEST_HIGH);
+}
+
+#[test]
+fn the_installed_tab_doesnt_grow_by_itself_with_large_interface_text() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, _) = served_app();
+    // large text makes the hint under the list taller than the room the list's column once left for it
+    h.app.ui.settings.ui_font_size = crate::state::UiFontSize::Large;
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    for i in 0..60 {
+        h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(300.0 + (i % 7) as f32, 300.0 + (i % 5) as f32)));
+        h.step();
+    }
+    let size = window_rect(&h).size();
+    // the screen here is 1100 high: a window growing by itself ends up there
+    assert!(
+        (size.y - OPENS_HIGH).abs() < 10.0,
+        "the window stays about {OPENS_HIGH} high (large text adds a few pixels), not growing frame by frame: {size:?}"
+    );
 }

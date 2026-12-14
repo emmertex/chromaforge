@@ -4,6 +4,49 @@ pub mod limits;
 
 pub use limits::{available, effective_total};
 
+/// The memory this computer has (bytes), read once per process without native calls: physical RAM, held on Linux and
+/// Android to the memory limit of the process's cgroup when that is smaller (a container, a Flatpak, a systemd scope).
+/// `None`: the platform didn't say (or no platform, on the web).
+pub fn total_memory() -> Option<u64> {
+    // (read once: on macOS, FreeBSD and Windows it is a process to run)
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(read_total_memory)
+}
+
+fn read_total_memory() -> Option<u64> {
+    // (Android is not `target_os = "linux"`)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        effective_total()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let out = std::process::Command::new("/sbin/sysctl").args(["-n", "hw.physmem"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(windows)]
+    {
+        // (no native call: CIM through PowerShell, once per process)
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up from the desktop app
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
+    {
+        None
+    }
+}
+
 pub fn release_free_memory() -> usize {
     #[cfg(target_os = "macos")]
     {
@@ -56,6 +99,22 @@ pub fn lowest_thread_priority() -> bool {
     }
 }
 
+/// Nice 10 or higher on Linux/Android, lowest on Windows: for sync work built ahead of a request.
+pub fn background_thread_priority() -> bool {
+    #[cfg(windows)]
+    {
+        windows::lowest()
+    }
+    #[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
+    {
+        priority::lower()
+    }
+    #[cfg(not(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
+    {
+        false
+    }
+}
+
 pub fn free_disk_space(path: &std::path::Path) -> Option<u64> {
     let mut at = Some(path);
     while let Some(p) = at {
@@ -94,6 +153,41 @@ fn parse_df(text: &str) -> Option<u64> {
     let line = text.lines().nth(1)?;
     let kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
     kib.checked_mul(1024)
+}
+
+#[cfg(any(target_os = "android", all(target_os = "linux", target_env = "gnu")))]
+#[allow(unsafe_code)]
+mod priority {
+    use std::ffi::c_int;
+
+    const BACKGROUND_NICE: c_int = 10;
+    const PRIO_PROCESS: c_int = 0;
+
+    unsafe extern "C" {
+        fn getpriority(which: c_int, who: u32) -> c_int;
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
+    }
+
+    pub fn lower() -> bool {
+        // SAFETY: both calls take integers only. PRIO_PROCESS with who = 0 targets
+        // the calling thread on Linux and Android. A read of -1 (error or valid
+        // nice value) still leaves setpriority to report whether it succeeded.
+        unsafe { getpriority(PRIO_PROCESS, 0) >= BACKGROUND_NICE || setpriority(PRIO_PROCESS, 0, BACKGROUND_NICE) == 0 }
+    }
+
+    #[test]
+    fn already_idle_thread_stays_idle() {
+        std::thread::spawn(|| {
+            // SAFETY: same as above, confined to this disposable thread.
+            unsafe {
+                assert_eq!(setpriority(PRIO_PROCESS, 0, 19), 0);
+                assert!(super::background_thread_priority());
+                assert_eq!(getpriority(PRIO_PROCESS, 0), 19);
+            }
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -300,6 +394,11 @@ mod tests {
             assert_eq!(sum, 499_500);
             assert_eq!(changed, cfg!(windows));
             assert_eq!(again, cfg!(windows));
+        }
+        {
+            let (changed, sum) = std::thread::spawn(|| (super::background_thread_priority(), (0..1000u64).sum::<u64>())).join().unwrap();
+            assert_eq!(sum, 499_500);
+            assert_eq!(changed, cfg!(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))));
         }
     }
 

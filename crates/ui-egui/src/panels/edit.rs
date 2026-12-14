@@ -3298,12 +3298,17 @@ fn start_vignetting_calibration_create(app: &mut LccApp, ctx: &egui::Context, id
             }
         }
     };
-    if let Err(e) = crate::tasks::spawn(
+    if let Err(e) = crate::tasks::spawn_died(
         app,
         tr("Measuring the vignetting reference"),
         crate::tasks::Row::Show("vignettingCalibration", lcc_engine::activity::Cancel::Drop("measures; the UI thread keeps the map")),
         work,
         done,
+        // a worker that died never reaches `done`, the step that ends "creating": say why instead
+        |app, ctx, why| {
+            app.ui.vignetting_calibration_creating = None;
+            app.toast_error(ctx, why);
+        },
     ) {
         app.ui.vignetting_calibration_creating = None;
         app.toast_error(ctx, e);
@@ -3557,7 +3562,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
                 action = Some(serde_json::Value::Null);
             }
             let mut makers: Vec<&str> = db.lenses.iter().map(|l| l.maker.trim()).filter(|m| !m.is_empty()).collect();
-            makers.sort_unstable_by_key(|m| m.to_lowercase());
+            makers.sort_by_cached_key(|m| lcc_catalog::names::name_key(m));
             makers.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             for m in makers {
                 if ui.pick_label(make.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(m)), m).clicked() {
@@ -3579,7 +3584,7 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
                         .filter(|l| l.maker.trim().eq_ignore_ascii_case(mk))
                         .filter_map(|l| l.models.first().map(|m| m.trim()))
                         .collect();
-                    models.sort_unstable_by_key(|m| m.to_lowercase());
+                    models.sort_by_cached_key(|m| lcc_catalog::names::name_key(m));
                     models.dedup();
                     for m in models {
                         let on = picked.as_ref().is_some_and(|l| l.model.eq_ignore_ascii_case(m));

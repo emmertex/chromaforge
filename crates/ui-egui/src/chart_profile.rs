@@ -138,7 +138,8 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
         *view = View::default();
     }
     let (p, shown) = (path.clone(), file_name(&path));
-    crate::tasks::spawn(
+    let (died_path, died_slot) = (path.clone(), slot);
+    crate::tasks::spawn_died(
         app,
         PREPARING,
         crate::tasks::Row::Show("cameraProfile", lcc_engine::activity::Cancel::Drop("reads the photo and finds the chart; writes nothing")),
@@ -168,6 +169,14 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
                     }
                 }
                 Err(e) => shot.error = Some(e),
+            }
+        },
+        // a worker that died never reaches the step above: the shot says why instead of staying empty
+        move |app, _, why| {
+            if let Some(Some(shot)) = app.chart_profile.shots.get_mut(died_slot)
+                && shot.path == died_path
+            {
+                shot.error = Some(why);
             }
         },
     )?;

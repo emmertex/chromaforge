@@ -415,7 +415,7 @@ pub fn saved_books() -> Vec<String> {
             rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).map(str::to_string)).collect()
         })
         .unwrap_or_default();
-    v.sort_by_key(|s| s.to_lowercase());
+    v.sort_by_cached_key(|s| lcc_catalog::names::name_key(s));
     v
 }
 
@@ -1120,15 +1120,15 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
         filmstrip(ui, app, film);
     }
     // the right column leaves the left one its minimum
-    let left_min = if crate::module::module_edge(app, Edge::Left) { crate::state::LEFT_WIDTH.min } else { 0.0 };
-    if crate::module::module_edge(app, Edge::Right) {
+    let left_min = if crate::module::edge_visible(app, Edge::Left) { crate::state::LEFT_WIDTH.min } else { 0.0 };
+    if crate::module::edge_visible(app, Edge::Right) {
         let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
         ui.scope_builder(UiBuilder::new().max_rect(right), |ui| right_panels(ui, app, right));
         if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max) {
             app.ui.set_side_width(false, d);
         }
     }
-    if crate::module::module_edge(app, Edge::Left) {
+    if crate::module::edge_visible(app, Edge::Left) {
         let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| left_panels(ui, app, left));
         if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max) {

@@ -25,6 +25,8 @@
 
 pub mod accel;
 pub mod aesthetic;
+pub mod bart;
+pub mod caption;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod clip;
 pub mod device;

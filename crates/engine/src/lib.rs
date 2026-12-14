@@ -162,6 +162,7 @@ pub mod sidecar;
 mod sidecar_owner;
 #[cfg(not(target_arch = "wasm32"))]
 mod sidecar_writer;
+mod skip_record;
 pub mod slideshow_legacy;
 pub mod smart;
 pub mod smart_masks;
@@ -380,10 +381,12 @@ fn clock_minute(now: &str) -> &str {
 
 /// Whether a query can change membership without a catalog edit, including the smart albums it tests.
 fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
-    if filter.depends_on_now() {
-        return true;
-    }
-    let mut pending = filter.albums_tested();
+    filter.depends_on_now() || albums_depend_on_clock(catalog, filter.albums_tested())
+}
+
+/// Whether any of `albums` is a smart album whose rules use today's date, or test a smart album whose rules do.
+fn albums_depend_on_clock(catalog: &Catalog, albums: Vec<lcc_catalog::AlbumId>) -> bool {
+    let mut pending = albums;
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
@@ -456,6 +459,15 @@ pub struct Session {
     /// every photo (`ui.inspect` → `perf`): what tells a slow library from a slow edit.
     pub view_followed: u64,
     pub view_worked_out: u64,
+    /// Publish counts kept between asks ([`cmd::publish::counted`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_counts: cmd::publish::PublishCounts,
+    /// Each published collection's album and its service id, from `publish.json` ([`cmd::publish::is_published_collection`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_albums: std::collections::HashMap<lcc_catalog::AlbumId, String>,
+    /// The publish services that send only the top photo of each stack (`ServiceConfig::stack_tops_only`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) publish_stack_tops: std::collections::HashSet<String>,
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
@@ -497,6 +509,10 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
+    /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
+    /// when the command ends.
+    pub(crate) skip_auto_write_of: Vec<PhotoId>,
     /// The library's `people.json` (roles, appearance examples), loaded when first needed.
     pub(crate) people: people_smart::PeopleState,
     pub(crate) concepts: concepts_store::ConceptState,
@@ -563,6 +579,9 @@ pub struct Session {
     /// Reading the source colour of photos imported before it was read (`photo.readSourceColour`, `sourceColour.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) colour_scan: source_colour_scan::ColourScan,
+    /// Photos the background jobs failed for on their own account (an original that is away, a picture that can't be
+    /// decoded), remembered across launches so they are not tried at every start ([`skip_record`], issue #2236).
+    pub(crate) skips: skip_record::SkipRecord,
     /// Photo ▸ Enhance jobs on worker threads (`enhance.rawDetails`, `enhance.superResolution`, `enhance.pump`).
     pub(crate) enhance: enhance::EnhanceJobs,
     /// Copied develop settings for Paste: the copied photo's whole settings (JSON, portable: a flat-field
@@ -671,6 +690,9 @@ pub struct Session {
     pub segmenter: segment::Segmenter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// The spot last picked with `spot.select`; a spot just made is selected without being picked
+    /// ([`Session::picked_spot`]).
+    pub spot_picked: Option<usize>,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -762,6 +784,12 @@ pub struct Session {
     /// (a partial copy that went on growing, issue #1302) or is released by
     /// [`Session::auto_import_retry`] is.
     pub auto_import_tried: std::collections::HashMap<String, u64>,
+    /// Auto import: the tries made at files whose import didn't run or didn't finish
+    /// ([`Session::auto_import_retry`]): each wait is longer and the last gives up, so a batch that
+    /// always fails is not tried (and toasted) for ever.
+    pub auto_import_retries: lcc_watch::Retries<String>,
+    /// Auto import: the last listing stopped at a limit (said once when that changes, not every scan).
+    pub auto_import_limited: bool,
     /// Keyword sets (⌥1–⌥9 apply the current set's keywords), the one in use (`None` = Recent
     /// Keywords) and the recently added keywords, newest first.
     pub keyword_sets: Vec<cmd::keywords::KeywordSet>,
@@ -793,6 +821,8 @@ pub struct Session {
     pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
     /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
     pub cull_stack: Option<cmd::cull::CullStackRun>,
+    /// Pending Find Similar Photos results, consumed by the next UI pump.
+    pub similar: Option<cmd::cull::SimilarRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -880,6 +910,12 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The selected spot when the user picked it, to change it on purpose. A spot just painted stays
+    /// selected (Add grows it, Delete removes it), but the brush's settings are for the next stroke.
+    pub fn picked_spot(&self) -> Option<usize> {
+        self.active_spot.filter(|i| self.spot_picked == Some(*i))
+    }
+
     /// What the next Auto Import listing looks at (`None`: no active watched folder).
     pub fn auto_import_scope(&self) -> Option<cmd::library::AutoImportScope> {
         let folder = self.import_defaults.auto_active_folder()?.clone();
@@ -890,22 +926,42 @@ impl Session {
         })
     }
 
-    /// Auto Import handed `paths` to an import that never ran them (it failed to start or was
-    /// cancelled): those the library still doesn't have are tried again by the next scans.
-    pub fn auto_import_retry(&mut self, paths: &[String]) {
-        let known: std::collections::HashSet<&str> = self
-            .catalog
-            .photos()
-            .filter_map(|p| match &p.source {
-                lcc_catalog::Source::File { path } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        let missing: Vec<&String> = paths.iter().filter(|p| !known.contains(p.as_str())).collect();
-        for p in missing {
+    /// Auto Import handed `paths` to an import that never ran them for a reason that is no
+    /// failure (it was cancelled, or another import was running): those the library still doesn't
+    /// have are tried again by the next scans, at once and as often as it takes.
+    pub fn auto_import_release(&mut self, paths: &[String]) {
+        let known = cmd::library::known_paths(&self.catalog);
+        for p in paths.iter().filter(|p| !known.contains_key(p.as_str())) {
             self.auto_import_tried.remove(p);
             self.auto_import_settle.forget(p);
         }
+    }
+
+    /// Auto Import handed `paths` to an import that failed to run them (it failed to start or as a
+    /// whole) or left them undone (still being copied, a drive that stopped responding): those the
+    /// library still doesn't have are tried again by the next scans, the first retry at once, then
+    /// after a longer wait each time ([`lcc_watch::Retries`]). A file that fails
+    /// [`lcc_watch::MAX_ATTEMPTS`] times is given up on (it is tried again only once it changes, or
+    /// after a restart) and returned here, for the caller to say so.
+    pub fn auto_import_retry(&mut self, paths: &[String]) -> Vec<String> {
+        let known = cmd::library::known_paths(&self.catalog);
+        let mut gave_up = Vec::new();
+        for p in paths.iter().filter(|p| !known.contains_key(p.as_str())) {
+            match self.auto_import_retries.failed(p) {
+                lcc_watch::Retry::After(_) => {
+                    self.auto_import_tried.remove(p);
+                    self.auto_import_settle.forget(p);
+                }
+                lcc_watch::Retry::GaveUp => {
+                    log::warn!(
+                        "auto import: gave up on {p} after {} tries; it is tried again when it changes or the app restarts",
+                        lcc_watch::MAX_ATTEMPTS
+                    );
+                    gave_up.push(p.clone());
+                }
+            }
+        }
+        gave_up
     }
 
     pub fn library_generation(&self) -> u64 {
@@ -950,6 +1006,12 @@ impl Session {
             alternatives: None,
             view_followed: 0,
             view_worked_out: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_counts: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_albums: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            publish_stack_tops: Default::default(),
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
@@ -970,6 +1032,7 @@ impl Session {
             change_seq: 0,
             silent_changes: 0,
             skip_auto_write: false,
+            skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
             appearance: Default::default(),
@@ -1008,6 +1071,7 @@ impl Session {
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             colour_scan: Default::default(),
+            skips: Default::default(),
             enhance: Default::default(),
             clipboard: None,
             clipboard_dims: None,
@@ -1054,6 +1118,7 @@ impl Session {
             module_request: None,
             segmenter: segment::Segmenter::default(),
             active_spot: None,
+            spot_picked: None,
             library: None,
             library_identity: Arc::new(()),
             plugin_library: String::new(),
@@ -1092,6 +1157,8 @@ impl Session {
             target_album: None,
             auto_import_settle: Default::default(),
             auto_import_tried: Default::default(),
+            auto_import_retries: Default::default(),
+            auto_import_limited: false,
             keyword_sets: Vec::new(),
             keyword_set: None,
             recent_keywords: Vec::new(),
@@ -1105,6 +1172,7 @@ impl Session {
             quality_scan: None,
             cull_analyze: None,
             cull_stack: None,
+            similar: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
@@ -1214,8 +1282,9 @@ impl Session {
         }
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
+            let skip_photos = std::mem::take(&mut self.skip_auto_write_of);
             if r.is_ok() && !skip && self.xmp.auto_write && self.interaction.is_none() && self.pending_log.len() > log_start {
-                self.auto_write_sidecars_since(log_start);
+                self.auto_write_sidecars_since(log_start, &skip_photos);
             }
         }
         if self.depth == 0 {
@@ -3294,6 +3363,8 @@ mod tests_libops;
 #[cfg(test)]
 mod tests_library;
 #[cfg(test)]
+mod tests_library_state_files;
+#[cfg(test)]
 mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;
@@ -3427,6 +3498,8 @@ mod tests_vignetting_calibration_commands;
 mod tests_vignetting_calibration_portable;
 #[cfg(test)]
 mod tests_vignetting_calibration_render;
+#[cfg(test)]
+mod tests_wb_pick;
 /// The turn or flip that takes orientation `from` to `to` (`None` when they are the same): what the
 /// masks, on the oriented photo, must follow ([`lcc_pipeline::mask_space::turn`]).
 pub(crate) fn orientation_change(from: lcc_geom::Orientation, to: lcc_geom::Orientation) -> Option<lcc_geom::Orientation> {

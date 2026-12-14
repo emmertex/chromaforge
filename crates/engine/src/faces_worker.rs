@@ -199,6 +199,10 @@ pub(crate) struct Done {
     /// face cut by its box matches strangers far too often (issue #1616). Their `results` entry has no embedding;
     /// they are not failures.
     pub unaligned: Vec<Rect>,
+    /// The photo's picture could not be read (`Some`), and whether that was because its original is away: the
+    /// background scan leaves it out from then on, across launches, until the photo changes or its original is back
+    /// (issue #2236).
+    pub unreadable: Option<bool>,
 }
 
 fn overlap(a: &Rect, f: &Face) -> f32 {
@@ -225,13 +229,21 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
     let quick = quick && detect && !redetect && todo.is_empty();
     let fallback = |todo: Vec<Rect>| todo.into_iter().map(|r| (r, None, r)).collect::<Vec<_>>();
     let rects = todo.clone();
+    let original = match &job.origin {
+        lcc_catalog::Source::File { path } => Some(path.clone()),
+        lcc_catalog::Source::Demo { .. } => None,
+    };
     let run = catch_unwind(AssertUnwindSafe(|| {
         let from_preview = preview.and_then(|(path, load)| load(&path, EDGE)).filter(|img| img.width.max(img.height) >= MIN_PREVIEW_EDGE);
         let image = match from_preview {
             Some(img) => img,
             None => match job.run().rendered {
                 Ok(rendered) => rendered.image,
-                Err(_) => return (fallback(todo), None, false, Vec::new()),
+                Err(_) => {
+                    // the photo's own fault: say whether its original is away (looked at here, off the UI thread)
+                    let offline = original.as_deref().is_some_and(|p| !cfg!(target_arch = "wasm32") && !std::path::Path::new(p).exists());
+                    return (fallback(todo), None, false, Vec::new(), Some(offline));
+                }
             },
         };
         let (w, h) = (image.width, image.height);
@@ -310,10 +322,11 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
             if tag.ends_with(crate::faces_index::MIRROR_TAG) { embedder.embed_faces(&crops) } else { embedder.embed_batch(&crops) }.into_iter();
         let results: Vec<(Rect, Option<Vec<f32>>, Rect)> =
             faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().and_then(Result::ok)), view)).collect();
-        (results, new_faces, unlikely, unaligned)
+        (results, new_faces, unlikely, unaligned, None)
     }));
-    let (results, found, unlikely, unaligned) = run.unwrap_or_else(|_| (fallback(rects), None, false, Vec::new()));
-    Done { tag, epoch, id, content, results, detect_wanted: detect, redetect, replace_detections, found, unlikely, unaligned }
+    // (a panic is not taken for the photo's fault: it is tried again at the next launch)
+    let (results, found, unlikely, unaligned, unreadable) = run.unwrap_or_else(|_| (fallback(rects), None, false, Vec::new(), None));
+    Done { tag, epoch, id, content, results, detect_wanted: detect, redetect, replace_detections, found, unlikely, unaligned, unreadable }
 }
 
 type Job = (Arc<Embedder>, Prepared);

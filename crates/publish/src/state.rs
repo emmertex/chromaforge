@@ -72,11 +72,29 @@ pub fn links<'a>(cat: &'a Catalog, service: &str, album: AlbumId) -> impl Iterat
 /// Sort a collection's photos by publish state. A collection whose album is gone has only photos
 /// to remove. A smart collection's photos are the ones its rules match now.
 pub fn status(cat: &Catalog, service: &str, album: AlbumId) -> Status {
+    status_with(cat, service, album, false, &mut |p: &Photo| fingerprint(p))
+}
+
+/// [`status`] with the photos' fingerprints from `fingerprint_of` (a caller that keeps them between counts: a
+/// fingerprint is a hash of the photo's whole develop settings, the larger part of a count's time).
+///
+/// `stack_tops_only`: a photo under the top of its stack is left out of the collection while that top is in it too
+/// (and not deleted), so it is never sent, and one already sent is to remove.
+pub fn status_with(cat: &Catalog, service: &str, album: AlbumId, stack_tops_only: bool, fingerprint_of: &mut dyn FnMut(&Photo) -> String) -> Status {
     let acct = account_id(service, album);
     let mut st = Status::default();
     let members: Vec<PhotoId> = cat.album_photos(album);
+    let tops_in: BTreeSet<PhotoId> =
+        if stack_tops_only { members.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| !p.deleted)).collect() } else { BTreeSet::new() };
     let mut seen = BTreeSet::new();
     for id in members {
+        if stack_tops_only
+            && let Some(top) = cat.stack_of(id).and_then(|s| s.top())
+            && top != id
+            && tops_in.contains(&top)
+        {
+            continue;
+        }
         if !seen.insert(id) {
             continue;
         }
@@ -86,7 +104,7 @@ pub fn status(cat: &Catalog, service: &str, album: AlbumId) -> Status {
             (true, Some(_)) => st.to_remove.push(id),
             (true, None) => {}
             (false, None) => st.new.push(id),
-            (false, Some(l)) if l.remote_checksum.as_deref() == Some(fingerprint(p).as_str()) => st.published.push(id),
+            (false, Some(l)) if l.remote_checksum.as_deref() == Some(fingerprint_of(p).as_str()) => st.published.push(id),
             (false, Some(_)) => st.modified.push(id),
         }
     }

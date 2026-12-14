@@ -69,6 +69,9 @@ impl Module for ExportModule {
     fn right_panels(&self) -> &'static [PanelId] {
         &[]
     }
+    fn single_panel(&self) -> bool {
+        true
+    }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
         if crate::modern::on(app) {
@@ -99,6 +102,13 @@ impl Module for ExportModule {
             form.dir = d;
         }
 
+        if !crate::module::edge_visible(app, Edge::Right) {
+            let ids = targets(app);
+            preview(ui, app, &ids, area);
+            ui.allocate_rect(area, Sense::hover());
+            ui.data_mut(|d| d.insert_temp(form_id(), form));
+            return;
+        }
         let max_w = (area.width() * COLUMN_MAX_SHARE).max(COLUMN_MIN_W.min(area.width()));
         let mut col_w = ui.data_mut(|d| d.get_persisted::<f32>(width_id())).unwrap_or(COLUMN_DEFAULT_W);
         col_w = col_w.clamp(COLUMN_MIN_W.min(max_w), max_w);
@@ -136,7 +146,7 @@ impl Module for ExportModule {
                     limit_kb: &mut form.limit_kb,
                     dir: &mut form.dir,
                 };
-                crate::panels::dialogs::export_settings(app, ui, f, true);
+                crate::panels::dialogs::export_settings(app, ui, f, true, false);
             });
         });
 

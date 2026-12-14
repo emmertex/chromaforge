@@ -15,6 +15,7 @@ pub fn tooltip(p: &Pill) -> String {
     let depth = match p.depth {
         Depth::Full => tr("F: the full-quality image is here"),
         Depth::Preview => tr("P: a preview is here, good for developing; edits go back"),
+        Depth::Thumb => tr("T: a thumbnail is here, good for browsing; edits go back"),
         Depth::None => tr("N: no image is kept here"),
     };
     let status = match p.status {
@@ -79,6 +80,8 @@ mod tests {
         assert_eq!(pill(Location::Remote, Depth::Full, Status::RemoteAhead, false).text(), "RF ↓");
         assert_eq!(pill(Location::Local, Depth::Preview, Status::LocalAhead, false).text(), "LP ↑");
         assert_eq!(pill(Location::Equal, Depth::Full, Status::Synced, false).text(), "EF");
+        assert_eq!(pill(Location::Remote, Depth::Thumb, Status::Synced, false).text(), "RT");
+        assert!(tooltip(&pill(Location::Remote, Depth::Thumb, Status::Synced, false)).contains("T: a thumbnail is here"));
     }
 
     #[test]

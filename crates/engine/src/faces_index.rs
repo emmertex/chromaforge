@@ -839,8 +839,11 @@ pub(crate) struct FacesState {
     pub epoch: u64,
     /// Photos already searched for faces.
     pub scanned: Scanned,
-    /// Photos that could not be searched this session (unreadable files): left alone until the next launch.
+    /// Photos that could not be searched this session (unreadable files); across launches the session's
+    /// [`crate::skip_record`] keeps them out of the background scan (issue #2236).
     pub scan_failed: std::collections::HashSet<u64>,
+    /// The [`crate::skip_record::SkipRecord::generation`] the background scan's queue was made at.
+    pub skips_seen: Option<u64>,
     /// The scan's row in the activity stack, while photos are left.
     pub task: Option<crate::activity::TaskGuard>,
     /// A user-requested folder / selection maintenance scan, driven by `faces.pump`.
@@ -870,6 +873,7 @@ impl FacesState {
         self.prototypes.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
+        self.skips_seen = None;
         self.manifest = None;
         self.embedder = None;
         self.checked = None;

@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Keywords with AI",
             ["Metadata"],
             None,
-            "{ids?, skipTagged?: true, apply?: true, writeFiles?: false, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?: false, budgetMs?: 120000} → {done, checked, total, taggedCount, skipped, words, photos: [{id, keywords: [{keyword, score, z}], added: [keyword]}], failed: [{id, error}], written: [path], fileErrors: [{id, error}]} (or {done: false, queued, skipped} while it runs; {done, cancelled} when stopped): give the selected photos (or `ids`) keywords chosen on this machine by the active CLIP model: each word of the vocabulary (the built-in list of everyday subjects plus your own words, without banned ones; see ml.keywords.settings) is compared with the photo's search embedding, and the words that stand out are added to its keywords in one undoable \"AI Keywords\" step. Photos that already have keywords are skipped (`skipTagged: false` does them too). The keywords are written to the photos' XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlKeywords` row in the activity stack (its ✕ stops it, nothing is added) and finishes via `ml.pump` (`keywordsDone`); `wait: true` waits for the answer; `apply: false` only reports. The other fields override the saved settings for this run. Needs the CLIP model (Settings ▸ AI Models); not in the web build",
+            "{ids?, skipTagged?: true, apply?: true, writeFiles?: false, maxKeywords?, minScore?, minZ?, parent?, extra?, banned?, builtin?, wait?: false, budgetMs?: 120000} → {done, checked, total, taggedCount, skipped, words, photos: [{id, keywords: [{keyword, score, z}], added: [keyword]}], failed: [{id, error}], written: [path], fileErrors: [{id, error}], leftAsIs: [id]} (or {done: false, queued, skipped} while it runs; {done, cancelled} when stopped): give the selected photos (or `ids`) keywords chosen on this machine by the active CLIP model: each word of the vocabulary (the built-in list of everyday subjects plus your own words, without banned ones; see ml.keywords.settings) is compared with the photo's search embedding, and the words that stand out are added to its keywords in one undoable \"AI Keywords\" step. Photos that already have keywords are skipped (`skipTagged: false` does them too). The keywords are written to the photos' XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlKeywords` row in the activity stack (its ✕ stops it, nothing is added) and finishes via `ml.pump` (`keywordsDone`); `wait: true` waits for the answer; `apply: false` only reports. The other fields override the saved settings for this run. Needs the CLIP model (Settings ▸ AI Models); not in the web build",
             super::has_selection,
             |s, p| s.photo_ai_keywords(p)
         ),
@@ -203,6 +203,51 @@ pub fn specs() -> Vec<CommandSpec> {
             "{builtin?: bool, extra?: [word] | \"a, b\", banned?: [word] | \"a, b\", maxKeywords?: 1..50, minScore?: -1..1, minZ?: 0..10, parent?: keyword | null, reset?: false} → {builtin, builtinWords, extra, banned, maxKeywords, minScore, minZ, parent, words, running, last}: read or change what photo.aiKeywords uses, saved beside the AI models (`ai-keywords.json`): the built-in word list on or off, your own words, words never given, at most how many keywords a photo gets (default 8), the least CLIP similarity a word needs (default 0.20), how far above the photo's average similarity over all the words it must be in standard deviations (default 2.0), and a keyword to put the AI keywords inside (`AI` gives `AI|dog`; default none)",
             super::always,
             |s, p| s.ml_keywords_settings(p)
+        ),
+        cmd!(
+            "photo.aiCaption",
+            "Write Captions with AI",
+            ["Metadata"],
+            None,
+            "{ids?, detail?: short | detailed | paragraph (default detailed), overwrite?: false, apply?: true, writeFiles?: false, wait?: false, budgetMs?: 300000} → {done, checked, total, captionedCount, skipped, detail, device, photos: [{id, caption, applied}], failed: [{id, error}], written: [path], fileErrors: [{id, error}], leftAsIs: [id], ok?, error?} (or {done: false, queued, checked, skipped} while it runs; {done, cancelled} when stopped): write a caption for the selected photos (or `ids`) with Florence-2 through ONNX Runtime on this machine (graphics card when it can, else CPU), into each photo's Caption, as one undoable \"AI Captions\" step. Photos that already have a caption are skipped unless `overwrite`. Written to the XMP sidecars with `writeFiles: true` or when XMP auto-write is on. Runs in the background with a `mlCaptions` row in the activity stack (its ✕ stops it, nothing is written) and finishes via `ml.pump` (`captionsDone`); `wait: true` waits for the answer; `apply: false` only reports. Needs the caption model (ml.captions.download) and ONNX Runtime (desktop builds)",
+            super::has_selection,
+            |s, p| s.photo_ai_caption(p)
+        ),
+        cmd!(
+            query "ml.captions.enabled",
+            "Write Captions with AI",
+            [],
+            None,
+            "{enabled?: bool} → {installed, enabled}: enable or disable the downloaded caption model (off by default)",
+            super::always,
+            |s,p|s.ml_captions_enabled(p)
+        ),
+        cmd!(
+            query "ml.captions.status",
+            "AI Caption Model Status",
+            [],
+            None,
+            "{} → {modelId, installed, path, licence, url, attribution, sizeBytes, download: {state: running | done | failed | cancelled, bytes?, total?, error?} | null, onnxRuntime: {available, reason?}, running: {checked, total} | null, last}: whether the AI caption model (Florence-2-base-ft, MIT, about 275 MB) is installed, its download, and the last photo.aiCaption run",
+            super::always,
+            |s, p| s.ml_captions_status(p)
+        ),
+        cmd!(
+            query "ml.captions.download",
+            "Download AI Caption Model",
+            [],
+            None,
+            "{acknowledged: true, cancel?: false} → as ml.captions.status: download Florence-2-base-ft (Microsoft, MIT licence, about 275 MB) from Hugging Face at a pinned revision into the models folder, its graphs checked against pinned SHA-256 digests, with a row in the activity stack (its ✕ cancels). `acknowledged: true` says the licence was shown; `cancel: true` stops a running download",
+            super::always,
+            |s, p| s.ml_captions_download(p)
+        ),
+        cmd!(
+            query "ml.captions.remove",
+            "Remove AI Caption Model",
+            [],
+            None,
+            "{} → {removed}: delete the downloaded AI caption model",
+            super::always,
+            |s, p| s.ml_captions_remove(p)
         ),
         cmd!(
             query "ml.aesthetic.status",

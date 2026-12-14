@@ -359,13 +359,13 @@ impl crate::Session {
                 let (pid, prompt) = g.unwrap_or_default();
                 let pid = if pid.is_empty() { lcc_genfill::cloud::DEFAULT.info().id } else { pid };
                 let provider = lcc_genfill::cloud::Provider::from_id(pid).ok_or_else(|| format!("unknown provider `{pid}`"))?;
-                if !self.genfill.consented(provider.info().id) {
+                if !provider.is_local() && !self.genfill.consented(provider.info().id) {
                     return Err(format!("accept {}'s terms first (Settings ▸ Generative Fill)", provider.info().name));
                 }
                 if prompt.chars().count() > 1000 {
                     return Err("the prompt is too long (at most 1000 characters)".into());
                 }
-                let (key, _) = self.genfill.keys.get(provider).ok_or_else(|| lcc_genfill::cloud::GenError::NoKey.to_string())?;
+                let key = self.genfill.credentials(provider)?;
                 let endpoint = match &self.genfill.mock {
                     Some(m) => lcc_genfill::cloud::Endpoint::mock(m)?,
                     None => lcc_genfill::cloud::Endpoint::for_provider(provider),

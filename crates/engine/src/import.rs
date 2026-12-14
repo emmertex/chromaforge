@@ -380,6 +380,10 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// With a rename template: the number the next file would get for `{seq}`, the highest number
+    /// assigned plus one ([`Prepared::rename_next`]); left out when none was assigned.
+    #[serde(rename = "renameNext", skip_serializing_if = "Option::is_none")]
+    pub rename_next: Option<usize>,
     /// The camera profile each imported raw got, by profile: `{id ("" = the camera's default): {name, photos, bodies}}`.
     #[serde(rename = "cameraProfiles", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub camera_profiles: std::collections::BTreeMap<String, crate::profile_bodies::ProfileCount>,
@@ -1787,6 +1791,11 @@ pub struct Prepared {
     /// ([`ImportWarningCode::ReplacementFailed`]) and its `afterImport` origin names the
     /// replacement.
     pub fell_back: Vec<FellBack>,
+    /// The number the next file of the import gets for `{seq}` once this batch is planned: the highest
+    /// number the import has assigned so far, plus one. A duplicate or a file that was never planned
+    /// takes none; a file whose copy then failed keeps the number it was given. `None`: no number was
+    /// assigned (no rename template, or an import that adds in place), or the last number is used.
+    pub rename_next: Option<usize>,
     items: Vec<PreparedItem>,
 }
 
@@ -1890,6 +1899,7 @@ impl Prepared {
         self.replaced.extend(more.replaced);
         self.fallbacks.extend(more.fallbacks);
         self.fell_back.extend(more.fell_back);
+        self.rename_next = self.rename_next.max(more.rename_next);
         self.items.extend(more.items);
     }
 
@@ -1903,6 +1913,31 @@ impl Prepared {
                 crate::import_move::rollback(pl);
             }
         }
+    }
+
+    /// The files of the batch a watched folder should offer again when the library could not add
+    /// the batch (its commit or save failed): those that were ready to come in, a companion JPEG
+    /// of one, and those [`crate::cmd::library::retryable_files`] names in a report (still being
+    /// copied in, kept out by a drive that stopped responding or the stopped file reader). Not the
+    /// files that failed for their own reasons, were kept, or are duplicates: they would end the
+    /// same way again.
+    pub fn retry_if_not_added(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for it in &self.items {
+            match it {
+                PreparedItem::Ready(r) => out.push(r.path.clone()),
+                PreparedItem::Copying(path) | PreparedItem::Companion { path, .. } => out.push(path.clone()),
+                PreparedItem::Interrupted(i, _) if matches!(i.why, Interruption::VolumeNotResponding | Interruption::SchedulerStopped) => {
+                    out.push(i.path.clone());
+                }
+                PreparedItem::Interrupted(..)
+                | PreparedItem::Promote(_)
+                | PreparedItem::Duplicate { .. }
+                | PreparedItem::Failed(..)
+                | PreparedItem::Kept(_) => {}
+            }
+        }
+        out
     }
 
     /// Entries in the batch (after expanding folders).
@@ -2153,6 +2188,13 @@ impl ImportJob {
         &self.now
     }
 
+    /// The number the next file would get for `{seq}`: one above the highest assigned so far.
+    /// `None` while none has been assigned (no rename template, an import that adds in place, or only
+    /// duplicates so far) and once the last representable number is used.
+    pub(crate) fn rename_next(&self) -> Option<usize> {
+        self.seq.filter(|n| *n > self.opts.rename_start.max(1))
+    }
+
     /// What the library held when the import was set up, by path and by content: made once, with
     /// the first files (on the thread that prepares them), from the library as it was then. The
     /// snapshot comes back: the files the import is adding are ranked against it for the ownership
@@ -2303,6 +2345,7 @@ impl ImportJob {
             }
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        out.rename_next = self.rename_next();
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out
@@ -3239,6 +3282,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         scanned: prepared.scanned,
         skipped: prepared.skipped,
         skipped_by_plugin: prepared.plugin_skipped,
+        rename_next: prepared.rename_next,
         plugin_hooks: hooks,
         ..Default::default()
     };
@@ -3866,6 +3910,42 @@ mod tests_transfers;
 mod prepared_tests {
     use super::*;
 
+    /// A batch the library could not add: a watched folder offers again only the files that would
+    /// have come in or were held up from outside, never the ones that failed on their own, were
+    /// kept, or are duplicates.
+    #[test]
+    fn a_batch_not_added_names_only_the_files_worth_another_try() {
+        let interrupted =
+            |path: &str, why| PreparedItem::Interrupted(Box::new(Interrupted { path: path.into(), why, volume: None, folder: None }), "…".into());
+        let ready = ReadyFile {
+            path: "/w/ready.jpg".into(),
+            stored: "/w/ready.jpg".into(),
+            info: Default::default(),
+            sidecar: None,
+            placed: None,
+            promote: None,
+            dng_not_made: None,
+            companion: None,
+            companion_failed: None,
+            companion_from: None,
+        };
+        let batch = Prepared {
+            items: vec![
+                PreparedItem::Ready(Box::new(ready)),
+                PreparedItem::Copying("/w/copying.jpg".into()),
+                PreparedItem::Companion { path: "/w/ready-companion.jpg".into(), raw: CompanionOf::Batch("/w/ready.jpg".into()) },
+                interrupted("/w/drive.jpg", Interruption::VolumeNotResponding),
+                interrupted("/w/reader.jpg", Interruption::SchedulerStopped),
+                interrupted("/w/half-copied.jpg", Interruption::OutcomeUnknown),
+                PreparedItem::Failed("/w/broken.jpg".into(), "bad".into()),
+                PreparedItem::Duplicate { path: "/w/dup.jpg".into(), existing: None, reason: "content", hash: None },
+                PreparedItem::Kept(Kept { path: "/w/kept.jpg".into(), reason: "…".into() }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(batch.retry_if_not_added(), vec!["/w/ready.jpg", "/w/copying.jpg", "/w/ready-companion.jpg", "/w/drive.jpg", "/w/reader.jpg"]);
+    }
+
     /// The CLI's `calibrate` collects the extensions the profile fit reads
     /// ([`crate::camera_profiles::CALIBRATION_EXTENSIONS`]): each must be an import extension too, so
     /// a format the CLI calibrates can also be imported, and a typo cannot silently drop one (upstream #4284).
@@ -3962,6 +4042,7 @@ mod prepared_tests {
             replaced: Vec::new(),
             fallbacks: Vec::new(),
             fell_back: Vec::new(),
+            rename_next: None,
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
         };
         prepared.revalidate_add(&s);
@@ -3992,6 +4073,7 @@ mod prepared_tests {
             replaced: Vec::new(),
             fallbacks: Vec::new(),
             fell_back: Vec::new(),
+            rename_next: None,
             items: vec![
                 interrupted("/card/a.nef", Interruption::VolumeNotResponding, None),
                 interrupted("/card/b.nef", Interruption::OutcomeUnknown, Some("/lib/2026")),

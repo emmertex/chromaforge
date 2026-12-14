@@ -1,5 +1,5 @@
 //! Evicting untouched Local browse records (catalog-only; never touches disk/XMP).
-//! Evicted iff: `Photo::local` file record (not deleted/virtual copy), folder unbrowsed > `days`
+//! Evicted iff: `Photo::local` file record (not deleted/virtual copy), folder unbrowsed >= `days`
 //! (missing timestamp = stamp now, keep), `untouched_local()`, and unreferenced (albums, stacks,
 //! virtual copies, or caller `in_use`).
 //! Untouched = `local_baseline` matches `fingerprint()` (or legacy: all user fields empty/default,
@@ -82,39 +82,167 @@ impl Photo {
     }
 
     /// Legacy check (no baseline): all user fields empty/default; `nr_outliers` ignored (#4391).
+    ///
+    /// Every field of [`Photo`], [`crate::Meta`] and [`crate::VideoMeta`] is named below, so a field added to any of them
+    /// does not compile until it is put in one of two lists: what the user can set (checked), or what the file or the
+    /// import sets (ignored, with the reason). An allow-list of "the user fields I remember" is how a later field
+    /// (headline, named faces, a video trim) came to be evicted with its edit.
     fn looks_unedited(&self) -> bool {
-        let m = &self.meta;
         // Deferred: `import_defaults()` does camera lookup by name.
         let develop_as_imported = || {
             let mut defaults = self.import_defaults();
             defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
             *self.develop == defaults
         };
-        self.rating == 0
-            && self.flag == crate::Flag::None
-            && self.label.is_none()
-            && self.edited.is_none()
-            && self.history.is_empty()
-            && self.versions.is_empty()
+        let Photo {
+            // what the file and the import give it, or the catalog keeps for its own use (never a user's edit)
+            id: _,
+            source: _,
+            file_name: _,
+            kind: _,
+            format: _,
+            width: _,
+            height: _,
+            file_size: _,
+            captured: _,
+            captured_fallback: _,
+            imported: _,
+            duration: _,
+            as_shot_wb: _,
+            content_hash: _,
+            embedded_lens: _,
+            sha1: _,
+            xmp: _,
+            preview_only: _,
+            preview_checked: _,
+            local_baseline: _,
+            // the import's: the JPEG twin found beside a raw, the settings an import preset or user default gave it
+            // (`develop` is compared with them below)
+            companion_jpeg: _,
+            import_look: _,
+            import_state: _,
+            // what `untouched_local` has already ruled out (a deleted record, a virtual copy), or what an empty History
+            // makes meaningless
+            deleted: _,
+            local: _,
+            copy_of: _,
+            copy_name: _,
+            history_cursor: _,
+            develop: _,
+            // what the user sets
+            meta,
+            rating,
+            flag,
+            label,
+            edited,
+            versions,
+            history,
+            before,
+            exported,
+            merge_sources,
+            analysis,
+            cull_report,
+            plugin_fields,
+            video,
+        } = self;
+        let crate::Meta {
+            // read from the file at import
+            camera: _,
+            camera_make: _,
+            camera_model: _,
+            camera_serial: _,
+            lens_make: _,
+            lens: _,
+            focal_mm: _,
+            aperture: _,
+            shutter: _,
+            exposure_time: _,
+            iso: _,
+            flash: _,
+            exposure_bias: _,
+            lens_range: _,
+            country_code: _,
+            focus: _,
+            source_colour: _,
+            // what the user writes (an IPTC field the file already had counts as theirs too: the record is kept)
+            location,
+            city,
+            state,
+            country,
+            gps,
+            gps_removed,
+            title,
+            headline,
+            caption,
+            description_writer,
+            category,
+            supplemental_categories,
+            subject_code,
+            alt_text,
+            extended_description,
+            copyright,
+            copyright_status,
+            usage_terms,
+            copyright_url,
+            creator,
+            contact,
+            keywords,
+            regions,
+        } = meta;
+        // (a video's probe results are the file's; its trim and poster frame are the user's)
+        let video_untouched =
+            video.as_ref().is_none_or(|v| {
+                let crate::VideoMeta {
+                    duration: _,
+                    fps_num: _,
+                    fps_den: _,
+                    width: _,
+                    height: _,
+                    codec: _,
+                    has_audio: _,
+                    trim_in,
+                    trim_out,
+                    poster_time,
+                } = v;
+                *trim_in <= 0.0 && trim_out.is_none() && poster_time.is_none()
+            });
+        *rating == 0
+            && *flag == crate::Flag::None
+            && label.is_none()
+            && edited.is_none()
+            && history.is_empty()
+            && versions.is_empty()
+            && before.is_none()
+            && exported.is_none()
+            && merge_sources.is_none()
+            && plugin_fields.is_empty()
+            && video_untouched
             && develop_as_imported()
-            && self.analysis.is_none()
-            && self.cull_report.is_none()
-            && m.title.is_empty()
-            && m.caption.is_empty()
-            && m.alt_text.is_empty()
-            && m.extended_description.is_empty()
-            && m.keywords.is_empty()
-            && m.creator.is_empty()
-            && m.contact.is_empty()
-            && m.copyright.is_empty()
-            && m.copyright_status.is_unknown()
-            && m.usage_terms.is_empty()
-            && m.copyright_url.is_empty()
-            && m.location.is_empty()
-            && m.city.is_empty()
-            && m.state.is_empty()
-            && m.country.is_empty()
-            && m.gps.is_none()
+            && analysis.is_none()
+            && cull_report.is_none()
+            && title.is_empty()
+            && headline.is_empty()
+            && caption.is_empty()
+            && description_writer.is_empty()
+            && category.is_empty()
+            && supplemental_categories.is_empty()
+            && subject_code.is_empty()
+            && alt_text.is_empty()
+            && extended_description.is_empty()
+            && keywords.is_empty()
+            && creator.is_empty()
+            && contact.is_empty()
+            && copyright.is_empty()
+            && copyright_status.is_unknown()
+            && usage_terms.is_empty()
+            && copyright_url.is_empty()
+            && location.is_empty()
+            && city.is_empty()
+            && state.is_empty()
+            && country.is_empty()
+            && gps.is_none()
+            && gps_removed.is_none()
+            && regions.is_empty()
     }
 }
 
@@ -197,8 +325,12 @@ impl Catalog {
                 continue;
             };
             let recent = match (self.browsed.get(&folder), now_s) {
+                // never browsed: stamped with `now`, and kept (with no usable `now` there is no time to stamp: a folder given
+                // the invalid text would never become old)
                 (None, _) => {
-                    stamp.insert(folder.clone());
+                    if now_s.is_some() {
+                        stamp.insert(folder.clone());
+                    }
                     true
                 }
                 (Some(at), _) => !is_old(at, now_s, days, max_age),

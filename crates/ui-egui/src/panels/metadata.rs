@@ -763,6 +763,13 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     ui.add_space(10.0);
     #[cfg(not(target_arch = "wasm32"))]
     super::connections::metadata_rows(app, ui, p.id);
+    // where the photo is published: open each copy (an Immich page, a Hard Drive file)
+    #[cfg(not(target_arch = "wasm32"))]
+    for (i, d) in super::cells::destinations(app, ui.ctx(), p.id).iter().enumerate().filter(|(_, d)| d.url.is_some() || d.file.is_some()) {
+        if text_button(ui, &format!("openPublished-{i}"), &super::cells::destination_label(d), false).clicked() {
+            super::cells::open_destination(app, d);
+        }
+    }
     if text_button(ui, "allMetadata", crate::i18n::tr("All Metadata…"), false)
         .on_hover_text(crate::i18n::tr("Every EXIF, GPS and XMP field in the file"))
         .clicked()

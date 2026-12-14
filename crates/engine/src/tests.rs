@@ -1465,6 +1465,13 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     use lcc_catalog::{Photo, PhotoId, Source};
     use std::sync::{Arc, Mutex};
     let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!(
+        "similar-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let cache = || Arc::new(lcc_preview::PreviewCache::with_disk(1024, &dir, 1 << 20));
+    s.media.rendered = cache();
     for i in 1..=16u64 {
         let name = format!("sim{i}.jpg");
         s.catalog
@@ -1501,6 +1508,22 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     }
     s.execute("library.findSimilar", &json!({"id": 2})).unwrap();
     assert_eq!(seen.lock().unwrap().len(), 16, "signatures are cached: a second Find Similar decodes nothing");
+    let mut reopened = Session::new();
+    reopened.catalog = s.catalog.clone();
+    reopened.media.file_loader = s.media.file_loader.clone();
+    drop(s);
+    reopened.media.rendered = cache();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 16, "reopening the cache avoids every decode");
+    // An invalid disk entry should cost one decode, not poison matching.
+    let stamp = crate::media::content_key(reopened.catalog.photo(PhotoId(1)).unwrap());
+    let key = lcc_preview::Hasher128::new().str("find-similar-v1").str(&stamp).finish();
+    reopened.media.rendered.put_data(key, &[255; 256]);
+    reopened.signatures.clear();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 17);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in Lightroom,
@@ -2711,4 +2734,33 @@ fn create_version_and_copy_settings_take_the_photo_as_id() {
         assert!(s.execute(cmd, &json!({"id": 999_999})).is_err(), "{cmd}: a photo the library doesn't have is an error");
         assert!(s.execute(cmd, &json!({"id": "two"})).is_err(), "{cmd}: an id that isn't one is an error");
     }
+}
+
+#[test]
+fn find_similar_background_cancel_preserves_filter_and_success_matches_sync() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.filter.clone();
+    let params = json!({"id":id.0,"wait":false});
+    let pump = |s: &mut Session| {
+        let start = std::time::Instant::now();
+        loop {
+            let r = s.execute("library.findSimilar", &json!({"pump":true})).unwrap();
+            if r["active"] != true {
+                return r;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    assert_eq!(s.filter, before);
+    s.activity.cancel_all();
+    assert_eq!(pump(&mut s)["cancelled"], true);
+    assert_eq!(s.filter, before);
+    s.signatures.clear();
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    let found = pump(&mut s);
+    assert!(!s.filter.only.is_empty());
+    assert_eq!(found, s.execute("library.findSimilar", &params).unwrap());
 }

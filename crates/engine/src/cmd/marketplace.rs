@@ -4,7 +4,7 @@
 //! Marketplace.
 //!
 //! What is kept ([`lcc_plugins::marketplace::Store`], `marketplace.json` in the plug-ins folder):
-//! the user's choices (community entries shown, automatic updates) and the last index fetched.
+//! the user's choice (community entries shown) and the last index fetched. Automatic updates are one setting per plug-in, kept with its entry in `plugins.json` (`plugin.setAutoUpdate`).
 //!
 //! The network is only touched by [`refresh`] and [`download`], which hold no lock while they
 //! wait, so the UI runs them on a worker; [`install_downloaded`] needs the session and runs where
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::plugins::{Loaded, install_module, manager, signer_answer};
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::{Result, Session};
+use lcc_plugins::updates::Offer;
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
@@ -86,6 +87,57 @@ fn installed() -> BTreeMap<String, (String, Kind)> {
     out
 }
 
+/// Where an installed plug-in's update comes from: its own feed (`updateUrl`) when it has one,
+/// otherwise the marketplace index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Feed,
+    Index,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Feed => "feed",
+            Source::Index => "index",
+        }
+    }
+}
+
+/// What the manager knows about an installed plug-in's updates (no pixel filters: they have no
+/// feed and no automatic updates).
+#[derive(Clone, Debug)]
+struct PluginUpdates {
+    name: String,
+    version: String,
+    /// Its manifest names a feed and its file is stamped and signed by the pinned key.
+    has_feed: bool,
+    /// The update its feed's last check found.
+    offer: Option<Offer>,
+    auto: bool,
+}
+
+fn plugin_updates() -> BTreeMap<String, PluginUpdates> {
+    let mut out = BTreeMap::new();
+    if let Some(m) = manager().as_ref() {
+        for p in m.list() {
+            let man = p.plugin.manifest();
+            let has_feed = p.update_feed().is_ok();
+            out.insert(
+                man.id.clone(),
+                PluginUpdates {
+                    name: man.name.clone(),
+                    version: man.version.clone(),
+                    has_feed,
+                    offer: p.feed_offer().cloned(),
+                    auto: p.auto_update(),
+                },
+            );
+        }
+    }
+    out
+}
+
 fn features() -> Vec<String> {
     manager().as_ref().map(|m| m.features().to_vec()).unwrap_or_default()
 }
@@ -114,7 +166,13 @@ pub fn refresh() -> std::result::Result<(), String> {
 }
 
 /// One entry as `marketplace.list` gives it: the index's fields, and how it stands here.
-fn entry_info(e: &Entry, installed: &BTreeMap<String, (String, Kind)>, features: &[String], auto: bool, waiting: Option<&Waiting>) -> Value {
+fn entry_info(
+    e: &Entry,
+    installed: &BTreeMap<String, (String, Kind)>,
+    features: &[String],
+    plugin: Option<&PluginUpdates>,
+    waiting: Option<&Waiting>,
+) -> Value {
     let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
     let have = installed.get(&e.id);
     let missing = e.missing(features);
@@ -123,14 +181,31 @@ fn entry_info(e: &Entry, installed: &BTreeMap<String, (String, Kind)>, features:
         o.insert("installed".into(), json!(have.map(|(version, _)| version)));
         // an id the other kind of module holds here can't be installed over
         o.insert("conflict".into(), json!(have.is_some_and(|(_, kind)| *kind != e.kind)));
-        o.insert("update".into(), json!(have.is_some_and(|(version, kind)| *kind == e.kind && newer(&e.version, version))));
+        // the plug-in's own feed decides when it has one: the index's newer version is not offered over it
+        let source = update_source(e, have, plugin);
+        o.insert("update".into(), json!(source.is_some()));
+        o.insert("updateSource".into(), json!(source.map(Source::name)));
         o.insert("supported".into(), json!(supported));
         o.insert("installable".into(), json!(supported && missing.is_empty()));
         o.insert("missing".into(), json!(missing));
-        o.insert("autoUpdate".into(), json!(auto));
-        o.insert("waiting".into(), json!(waiting.filter(|w| w.version == e.version)));
+        o.insert("autoUpdate".into(), json!(plugin.is_some_and(|p| p.auto)));
+        let offered = plugin.filter(|p| p.has_feed).and_then(|p| p.offer.as_ref()).map_or(e.version.as_str(), |o| o.version.as_str());
+        o.insert("waiting".into(), json!(waiting.filter(|w| w.version == offered)));
     }
     v
+}
+
+/// Where entry `e`'s update would come from, if it has one: the installed plug-in's feed when it
+/// has one (and its last check found an update), else the index when it lists a newer version.
+fn update_source(e: &Entry, have: Option<&(String, Kind)>, plugin: Option<&PluginUpdates>) -> Option<Source> {
+    let (version, kind) = have?;
+    if *kind != e.kind {
+        return None;
+    }
+    match plugin {
+        Some(p) if p.has_feed => p.offer.as_ref().map(|_| Source::Feed),
+        _ => newer(&e.version, version).then_some(Source::Index),
+    }
 }
 
 fn list(_: &mut Session, p: &Value) -> Result<Value> {
@@ -139,7 +214,7 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 
 /// `marketplace.list`: the last index fetched, filtered. Fetches nothing.
 pub fn listing(p: &Value) -> Value {
-    let (installed, features) = (installed(), features());
+    let (installed, features, plugins) = (installed(), features(), plugin_updates());
     let query = str_param(p, "query").unwrap_or("");
     let only_installed = bool_or(p, "installed", false);
     let only_updates = bool_or(p, "updates", false);
@@ -152,7 +227,7 @@ pub fn listing(p: &Value) -> Value {
         let mut entries = Vec::new();
         for e in all {
             let have = installed.contains_key(&e.id);
-            let info = entry_info(e, &installed, &features, saved.auto_updates(&e.id), saved.waiting.get(&e.id));
+            let info = entry_info(e, &installed, &features, plugins.get(&e.id), saved.waiting.get(&e.id));
             let update = info["update"] == json!(true);
             updates = updates.saturating_add(usize::from(update));
             // what is installed is always listed: it can be updated and removed whatever the tier shown
@@ -165,11 +240,23 @@ pub fn listing(p: &Value) -> Value {
             }
             entries.push(info);
         }
+        // installed plug-ins whose feed offers an update and the index doesn't list at all: the
+        // marketplace window has no row for them, so they are named here for agents
+        let feed_only: Vec<Value> = plugins
+            .iter()
+            .filter(|(id, p)| p.has_feed && p.offer.is_some() && !all.iter().any(|e| &e.id == *id))
+            .filter_map(|(id, p)| {
+                let o = p.offer.as_ref()?;
+                Some(json!({"id": id, "name": p.name, "installed": p.version, "version": o.version, "updateSource": "feed", "autoUpdate": p.auto,
+                    "waiting": saved.waiting.get(id).filter(|w| w.version == o.version)}))
+            })
+            .collect();
+        updates = updates.saturating_add(feed_only.len());
         json!({
             "available": index_url().is_some(), "fetchedAt": saved.fetched_at, "generated": saved.index.as_ref().map(|i| i.generated.as_str()),
-            "error": saved.error, "community": saved.community, "autoUpdate": saved.auto_update, "platform": platform(),
+            "error": saved.error, "community": saved.community, "platform": platform(),
             "source": saved.index.as_ref().and_then(|i| i.source.clone()).or_else(|| Some(lcc_brand::PLUGINS_MARKETPLACE.to_string()).filter(|s| !s.is_empty())),
-            "entries": entries, "hiddenCommunity": hidden, "updates": updates, "total": all.len(),
+            "entries": entries, "feedOnly": feed_only, "hiddenCommunity": hidden, "updates": updates, "total": all.len(),
         })
     })
 }
@@ -188,33 +275,6 @@ fn set_community(_: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| bad(C, e))?;
     Ok(json!({"community": on}))
-}
-
-fn set_auto_update(_: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "marketplace.setAutoUpdate";
-    let Some(on) = p.get("on").and_then(Value::as_bool) else { return Err(bad(C, "missing `on`: true or false")) };
-    let id = str_param(p, "id");
-    with_store(|s| {
-        match id {
-            // one plug-in's own setting, kept only while it differs from the setting for all
-            Some(id) if on == s.saved.auto_update => {
-                s.saved.auto_update_for.remove(id);
-            }
-            Some(id) => {
-                if s.saved.auto_update_for.len() >= lcc_plugins::marketplace::MAX_ENTRIES && !s.saved.auto_update_for.contains_key(id) {
-                    return Err("too many plug-ins have a setting of their own".to_string());
-                }
-                s.saved.auto_update_for.insert(id.to_string(), on);
-            }
-            None => {
-                s.saved.auto_update = on;
-                s.saved.auto_update_for.clear();
-            }
-        }
-        s.save()
-    })
-    .map_err(|e| bad(C, e))?;
-    Ok(json!({"autoUpdate": with_store(|s| s.saved.auto_update), "id": id, "on": on}))
 }
 
 /// An entry's module, downloaded and checked against the entry's SHA-256.
@@ -382,30 +442,75 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     install_downloaded(s, &d, &InstallAs { signer, ..InstallAs::default() })
 }
 
-/// The ids of installed plug-ins the index offers a newer version of that can be installed here;
-/// with `auto`, only those set to update by themselves that the automatic pass hasn't already
-/// left for the user at that version.
-pub fn update_candidates(auto: bool) -> Vec<String> {
-    let (installed, features) = (installed(), features());
+/// The installed plug-ins that have an update this version can install, and where each comes
+/// from ([`Source`]): the plug-in's own feed when it has one, else the index. With `auto`, only
+/// those set to update by themselves that the automatic pass hasn't already left for the user at
+/// that version (pixel filters never update by themselves).
+pub fn update_candidates(auto: bool) -> Vec<(String, Source)> {
+    let (installed, features, plugins) = (installed(), features(), plugin_updates());
     with_store(|s| {
+        let waiting = |id: &str, version: &str| s.saved.waiting.get(id).is_some_and(|w| w.version == version);
+        let wanted = |id: &str, version: &str| !auto || (plugins.get(id).is_some_and(|p| p.auto) && !waiting(id, version));
+        let mut out = Vec::new();
+        for (id, p) in &plugins {
+            if let (true, Some(o)) = (p.has_feed, &p.offer)
+                && o.missing(&features).is_empty()
+                && wanted(id, &o.version)
+            {
+                out.push((id.clone(), Source::Feed));
+            }
+        }
         let all: &[Entry] = s.saved.index.as_ref().map(|i| i.entries.as_slice()).unwrap_or_default();
-        all.iter()
-            .filter(|e| installed.get(&e.id).is_some_and(|(version, kind)| *kind == e.kind && newer(&e.version, version)))
-            .filter(|e| e.supports(platform()) && e.missing(&features).is_empty())
-            .filter(|e| !auto || (s.saved.auto_updates(&e.id) && s.saved.waiting.get(&e.id).is_none_or(|w| w.version != e.version)))
-            .map(|e| e.id.clone())
-            .collect()
+        out.extend(
+            all.iter()
+                .filter(|e| installed.get(&e.id).is_some_and(|(version, kind)| *kind == e.kind && newer(&e.version, version)))
+                .filter(|e| !plugins.get(&e.id).is_some_and(|p| p.has_feed))
+                .filter(|e| e.supports(platform()) && e.missing(&features).is_empty())
+                .filter(|e| wanted(&e.id, &e.version))
+                .map(|e| (e.id.clone(), Source::Index)),
+        );
+        out
     })
 }
 
-/// Whether any installed plug-in is set to update by itself: only then does the app fetch the
-/// index without the marketplace being open.
+/// Fills in `plugin.list`'s `updates` of each installed plug-in or pixel filter (`plugins`: its
+/// rows) from the one source the Installed tab reads: its feed's offer when it has a feed, else the
+/// index's newer version; and the update the automatic pass left for the user. Call it after the
+/// manager's lock is released.
+pub fn annotate_updates(plugins: &mut [Value]) {
+    let features = features();
+    with_store(|s| {
+        let all: &[Entry] = s.saved.index.as_ref().map(|i| i.entries.as_slice()).unwrap_or_default();
+        for v in plugins {
+            let (Some(id), Some(version)) = (v["id"].as_str().map(str::to_string), v["version"].as_str().map(str::to_string)) else { continue };
+            let kind = if v["kind"] == json!("filter") { Kind::Filter } else { Kind::Plugin };
+            let mut up = match v.get("updates") {
+                Some(u) if u.is_object() => u.clone(),
+                _ => json!({"auto": false, "available": false, "reason": "pixel filters have no update feed"}),
+            };
+            if up["available"] == json!(true) {
+                if !up["offer"].is_null() {
+                    up["offer"]["source"] = json!("feed");
+                    up["source"] = json!("feed");
+                }
+            } else if let Some(e) = all.iter().find(|e| e.id == id && e.kind == kind && newer(&e.version, &version)) {
+                up["offer"] = json!({
+                    "version": e.version, "source": "index", "changelog": e.changelog, "notes": e.summary, "adds": [],
+                    "missing": e.missing(&features), "supported": e.supports(platform()),
+                });
+                up["source"] = json!("index");
+            }
+            let offered = up["offer"]["version"].as_str().map(str::to_string);
+            up["waiting"] = json!(s.saved.waiting.get(&id).filter(|w| Some(&w.version) == offered.as_ref()));
+            v["updates"] = up;
+        }
+    });
+}
+
+/// Whether any installed plug-in is set to update by itself: only then does the app look for
+/// updates without the Plug-in Manager being open.
 pub fn auto_update_wanted() -> bool {
-    if index_url().is_none() {
-        return false;
-    }
-    let installed = installed();
-    with_store(|s| installed.keys().any(|id| s.saved.auto_updates(id)))
+    index_url().is_some() && plugin_updates().values().any(|p| p.auto)
 }
 
 /// Whether the automatic pass should fetch the index again now (a day after the last fetch).
@@ -413,11 +518,11 @@ pub fn refresh_due() -> bool {
     with_store(|s| s.saved.refresh_due(chrono::Utc::now().timestamp()))
 }
 
-/// Records that the automatic pass left entry `e`'s update for the user, and why.
-pub fn set_waiting(e: &Entry, why: &str) {
+/// Records that the automatic pass left plug-in `id`'s update to `version` for the user, and why.
+pub fn set_waiting(id: &str, version: &str, why: &str, feed: bool) {
     with_store(|s| {
-        if s.saved.waiting.len() < lcc_plugins::marketplace::MAX_ENTRIES || s.saved.waiting.contains_key(&e.id) {
-            s.saved.waiting.insert(e.id.clone(), Waiting { version: e.version.clone(), why: lcc_plugins::marketplace::plain(why, 400) });
+        if s.saved.waiting.len() < lcc_plugins::marketplace::MAX_ENTRIES || s.saved.waiting.contains_key(id) {
+            s.saved.waiting.insert(id.to_string(), Waiting { version: version.to_string(), why: lcc_plugins::marketplace::plain(why, 400), feed });
         }
         if let Err(e) = s.save() {
             log::warn!("marketplace: {e}");
@@ -425,27 +530,108 @@ pub fn set_waiting(e: &Entry, why: &str) {
     });
 }
 
+/// An update fetched from the plug-in's own feed (the file is checked against the feed's SHA-256
+/// as it is installed).
+#[derive(Clone, Debug)]
+pub struct FeedDownload {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub from: String,
+    pub bytes: Vec<u8>,
+}
+
+/// An update's file, from wherever its source gets it.
+#[derive(Clone, Debug)]
+pub enum Fetched {
+    Index(Box<Download>),
+    Feed(FeedDownload),
+}
+
+impl Fetched {
+    pub fn id(&self) -> &str {
+        match self {
+            Fetched::Index(d) => &d.entry.id,
+            Fetched::Feed(d) => &d.id,
+        }
+    }
+}
+
+/// Downloads plug-in `id`'s update from `source` (holding no lock while it waits).
+pub fn download_from(id: &str, source: Source) -> std::result::Result<Fetched, String> {
+    match source {
+        Source::Index => download(id).map(|d| Fetched::Index(Box::new(d))),
+        Source::Feed => {
+            let (name, from, version) = {
+                let g = manager();
+                let m = g.as_ref().ok_or("no plug-ins are installed")?;
+                let offer = m.update_offer(id).map_err(|e| e.to_string())?;
+                let p = m.get(id).ok_or_else(|| format!("no plug-in {id:?} is installed"))?;
+                (p.plugin.manifest().name.clone(), p.plugin.manifest().version.clone(), offer.version)
+            };
+            let bytes = super::plugins::download_update(id).map_err(|e| e.to_string())?;
+            Ok(Fetched::Feed(FeedDownload { id: id.to_string(), name, version, from, bytes }))
+        }
+    }
+}
+
+/// Where plug-in `id`'s update would come from, when it has one this version can install.
+pub fn update_source_of(id: &str) -> Option<Source> {
+    update_candidates(false).into_iter().find(|(c, _)| c == id).map(|(_, s)| s)
+}
+
+/// Installs a feed update as the automatic pass or an Update All does (never asking: a file that
+/// asks for permission groups its feed didn't declare waits for the user) →
+/// `{installed: true, plugin, from}`, or `{installed: false, reason}`. `by_user` — the user's own
+/// Update All click, or the automatic pass, whose files are always signed by the pinned key and
+/// never ask for more than the installed version does — keeps the programs the user allowed even
+/// when the code changes; `false` (the control channel's Update All) installs as if no one clicked:
+/// an update whose code changes starts without the programs allowed before it.
+fn install_feed(s: &mut Session, d: &FeedDownload, auto: bool, by_user: bool) -> Result<Value> {
+    let r = super::plugins::install_update(s, &d.id, &d.bytes, false, by_user, auto)?;
+    if r["updated"] == json!(true) {
+        with_store(|st| {
+            if st.saved.waiting.remove(&d.id).is_some()
+                && let Err(e) = st.save()
+            {
+                log::warn!("marketplace: {e}");
+            }
+        });
+        return Ok(json!({"installed": true, "plugin": r["plugin"], "from": d.from}));
+    }
+    Ok(json!({"installed": false, "reason": r["reason"]}))
+}
+
 /// Installs the downloads of an update pass → `{updated: [{id, name, version, from}], waiting:
 /// [{id, name, version, why}]}`. With `auto`, an update that can't install unasked waits for the
-/// user ([`set_waiting`]) and isn't tried again until the index offers another version.
-pub fn install_updates(s: &mut Session, downloads: &[std::result::Result<Download, (String, String)>], auto: bool) -> Value {
+/// user ([`set_waiting`]) and isn't tried again until its source offers another version.
+/// `by_user` says whose it is: the user's own Update All click keeps the programs they allowed
+/// (for an index update, [`InstallAs::by_user`]; the automatic pass recomputes it there from the
+/// pinned key); anything else installs as if no one clicked.
+pub fn install_updates(s: &mut Session, downloads: &[std::result::Result<Fetched, (String, String)>], auto: bool, by_user: bool) -> Value {
     let (mut updated, mut waiting) = (Vec::new(), Vec::new());
     for d in downloads {
         match d {
-            Ok(d) => {
-                let e = &d.entry;
-                let how = InstallAs { auto, ..InstallAs::default() };
-                let r = install_downloaded(s, d, &how).map_err(|e| e.to_string()).and_then(|v| match v["installed"] == json!(true) {
+            Ok(f) => {
+                let (id, name, version, feed) = match f {
+                    Fetched::Index(d) => (d.entry.id.as_str(), d.entry.name.as_str(), d.entry.version.as_str(), false),
+                    Fetched::Feed(d) => (d.id.as_str(), d.name.as_str(), d.version.as_str(), true),
+                };
+                let installed = match f {
+                    Fetched::Index(d) => install_downloaded(s, d, &InstallAs { auto, by_user, ..InstallAs::default() }),
+                    Fetched::Feed(d) => install_feed(s, d, auto, by_user),
+                };
+                let r = installed.map_err(|e| e.to_string()).and_then(|v| match v["installed"] == json!(true) {
                     true => Ok(v),
                     false => Err(v["reason"].as_str().unwrap_or("it needs your answer").to_string()),
                 });
                 match r {
-                    Ok(v) => updated.push(json!({"id": e.id, "name": e.name, "version": e.version, "from": v["from"]})),
+                    Ok(v) => updated.push(json!({"id": id, "name": name, "version": version, "from": v["from"]})),
                     Err(why) => {
                         if auto {
-                            set_waiting(e, &why);
+                            set_waiting(id, version, &why, feed);
                         }
-                        waiting.push(json!({"id": e.id, "name": e.name, "version": e.version, "why": why}));
+                        waiting.push(json!({"id": id, "name": name, "version": version, "why": why}));
                     }
                 }
             }
@@ -457,14 +643,25 @@ pub fn install_updates(s: &mut Session, downloads: &[std::result::Result<Downloa
 }
 
 /// Downloads every update of [`update_candidates`], each one's failure kept with its id.
-pub fn download_updates(auto: bool) -> Vec<std::result::Result<Download, (String, String)>> {
-    update_candidates(auto).into_iter().map(|id| download(&id).map_err(|e| (id, e))).collect()
+pub fn download_updates(auto: bool) -> Vec<std::result::Result<Fetched, (String, String)>> {
+    update_candidates(auto).into_iter().map(|(id, source)| download_from(&id, source).map_err(|e| (id, e))).collect()
+}
+
+/// The feed checks that are due ([`super::plugins::check_updates`]: every plug-in with a feed,
+/// a day after its last check), stopping between feeds once `stopped()` says so. A failure is
+/// kept in the plug-in's own log, so it only says here.
+pub fn check_feeds_due(stopped: &dyn Fn() -> bool) {
+    if let Err(e) = super::plugins::check_updates_until(None, true, stopped) {
+        log::info!("plug-in update feeds: {e}");
+    }
 }
 
 fn update_all(s: &mut Session, _: &Value) -> Result<Value> {
     index_url().ok_or_else(|| bad("marketplace.updateAll", NONE))?;
     let downloads = download_updates(false);
-    Ok(install_updates(s, &downloads, false))
+    // no click behind it (the control channel, the CLI): an update starts without the programs
+    // allowed before it, as the index branch of an install always did
+    Ok(install_updates(s, &downloads, false, false))
 }
 
 fn auto_update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -473,21 +670,23 @@ fn auto_update(s: &mut Session, p: &Value) -> Result<Value> {
     let refreshed = bool_or(p, "refresh", true);
     if refreshed {
         refresh().map_err(|e| bad(C, e))?;
+        check_feeds_due(&|| false);
     }
     let downloads = download_updates(true);
-    let mut r = install_updates(s, &downloads, true);
+    // the automatic pass keeps what the user allowed: a feed file is always signed by the pinned
+    // key and refused ([`set_waiting`]) when it asks for more than the installed version does
+    let mut r = install_updates(s, &downloads, true, true);
     r["refreshed"] = json!(refreshed);
     Ok(r)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "marketplace.list", "Plug-in Marketplace", [], None, "{query?: words every one of which is in the name, id, author, summary, description or tags, community?: bool (default: the saved choice), installed?: bool = false (only what is installed), updates?: bool = false (only what has an update)}: the plug-ins and pixel filters the marketplace lists, from the index last fetched (it fetches nothing; marketplace.refresh does) → {available: this build has a marketplace, fetchedAt: seconds since 1970 | null (never), generated: when the index last changed, error: why the last fetch failed | null (the last good index stays), community: community entries are listed, autoUpdate, platform: macos|windows|linux|android, source: the marketplace's page, entries: [{id, name, version, kind: plugin|filter, tier: vetted (a maintainer read its source) | community (automatic checks only), summary, description, author, tags, platforms: where it can be installed, url, sha256, size, requires, permissions: the groups it may ask for as the index declares them, network, fs, programs, signer: the author key's fingerprint | null, license, homepage, repository, changelog, released, reviewedBy, reviewedOn, installed: the version installed | null, update: the listed version is above it, supported: on this platform, missing: host features this version lacks, installable, conflict: the other kind of module has this id here, autoUpdate: it updates by itself, waiting: {version, why} an update the automatic pass left for the user | null}], hiddenCommunity: matching community entries not listed, updates: how many installed entries have one, total}. Installed entries are listed whatever the tier shown", always, list),
+        cmd!(query "marketplace.list", "Plug-in Marketplace", [], None, "{query?: words every one of which is in the name, id, author, summary, description or tags, community?: bool (default: the saved choice), installed?: bool = false (only what is installed), updates?: bool = false (only what has an update)}: the plug-ins and pixel filters the marketplace lists, from the index last fetched (it fetches nothing; marketplace.refresh does) → {available: this build has a marketplace, fetchedAt: seconds since 1970 | null (never), generated: when the index last changed, error: why the last fetch failed | null (the last good index stays), community: community entries are listed, platform: macos|windows|linux|android, source: the marketplace's page, entries: [{id, name, version, kind: plugin|filter, tier: vetted (a maintainer read its source) | community (automatic checks only), summary, description, author, tags, platforms: where it can be installed, url, sha256, size, requires, permissions: the groups it may ask for as the index declares them, network, fs, programs, signer: the author key's fingerprint | null, license, homepage, repository, changelog, released, reviewedBy, reviewedOn, installed: the version installed | null, update: it has an update (its feed's when it has one, else a listed version above it), updateSource: feed | index | null, supported: on this platform, missing: host features this version lacks, installable, conflict: the other kind of module has this id here, autoUpdate: it updates by itself (plugin.setAutoUpdate), waiting: {version, why} an update the automatic pass left for the user | null}], feedOnly: [{id, name, installed, version, updateSource: feed, autoUpdate, waiting}]: installed plug-ins the index doesn't list whose own feed offers an update, hiddenCommunity: matching community entries not listed, updates: how many installed plug-ins and filters have an update (feedOnly counted), total}. Installed entries are listed whatever the tier shown", always, list),
         cmd!(query "marketplace.refresh", "Refresh Plug-in Marketplace", [], None, "{…marketplace.list's filters}: fetches the index now (https only, at most 8 MB) and keeps it; the index always says the newest release of each plug-in, and no version is pinned in the app. An index that can't be fetched or read is an error and the last good one stays. It waits for the network; the marketplace window runs it on a worker → as marketplace.list", always, refresh_cmd),
         cmd!(query "marketplace.setCommunity", "Show Community Plug-ins", [], None, "{on: bool}: lists community entries too (off by default: only vetted ones). Community entries passed automatic checks only; nobody vouches for what they do. Every plug-in, of either tier, runs in the sandbox with no permission the user didn't allow → {community}", always, set_community),
         cmd!(query "marketplace.install", "Install from Plug-in Marketplace", [], None, "{id, acceptSigner?: the file's signerKey or fingerprint, acceptUnsigned?: bool = false}: downloads the listed version of entry `id` and installs it, or updates the installed one to it, as plugin.install does: nothing is granted (a plug-in asks the user for each permission as it needs it), an update keeps what the user allowed and the version replaced for plugin.rollback. Refused, installing nothing: an id the index doesn't list, a platform the entry doesn't support, host features this version lacks, a file whose SHA-256 isn't the entry's, that is another plug-in, kind or version than listed, an invalid author signature, an older version than the installed one. A file not signed by the key pinned for the installed plug-in installs nothing and gives {installed: false, needs: \"signer\", reason, signer, pinned} until called again with acceptSigner or acceptUnsigned. It waits for the download (at most 5 minutes) → {installed: true, plugin, from: the version replaced | null}. Remove one with plugin.uninstall", always, install),
-        cmd!(query "marketplace.updateAll", "Update All Plug-ins", [], None, "{}: installs every update the index last fetched offers for installed plug-ins and pixel filters, each as marketplace.install does. One that needs an answer (another signer) or fails is left, with why → {updated: [{id, name, version, from}], waiting: [{id, name?, version?, why}]}", always, update_all),
-        cmd!(query "marketplace.setAutoUpdate", "Update Plug-ins Automatically", [], None, "{on: bool, id?}: turns automatic updates on or off for every installed plug-in, or for plug-in `id` alone (off by default). With it on for any installed plug-in, the app fetches the index when it starts and once a day while it runs, and installs an update by itself only when it is the file the index names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is; anything else waits for the user in the marketplace window (marketplace.list → waiting) → {autoUpdate, id, on}", always, set_auto_update),
-        cmd!(query "marketplace.autoUpdate", "Run Automatic Plug-in Updates", [], None, "{refresh?: bool = true}: what the app runs by itself when automatic updates are on: fetches the index, then installs the updates of plug-ins set to update automatically that may install unasked (marketplace.setAutoUpdate). Each one left is recorded with why and not tried again until the index offers another version → {refreshed, updated: [{id, name, version, from}], waiting: [{id, name?, version?, why}]}", always, auto_update),
+        cmd!(query "marketplace.updateAll", "Update All Plug-ins", [], None, "{}: installs every update found for installed plug-ins and pixel filters (the plug-in's own feed when it has one, as last checked; else the index last fetched), each as marketplace.install does but with no click behind it: an update whose code changes starts without the programs allowed before it, and a feed update never answers its question about permission groups the feed didn't declare (it waits). One that needs an answer (another signer) or fails is left, with why → {updated: [{id, name, version, from}], waiting: [{id, name?, version?, why}]}", always, update_all),
+        cmd!(query "marketplace.autoUpdate", "Run Automatic Plug-in Updates", [], None, "{refresh?: bool = true}: what the app runs by itself when automatic updates are on: fetches the index and checks the plug-in update feeds that are a day old, then installs the updates of plug-ins set to update automatically (plugin.setAutoUpdate) that may install unasked. Each one left is recorded with why and not tried again until its source offers another version → {refreshed, updated: [{id, name, version, from}], waiting: [{id, name?, version?, why}]}", always, auto_update),
     ]
 }

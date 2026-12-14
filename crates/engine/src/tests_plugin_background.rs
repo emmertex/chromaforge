@@ -18,6 +18,14 @@ fn temp_dir(tag: &str) -> PathBuf {
     d.canonicalize().unwrap()
 }
 
+/// A file written a minute ago: the watched-folder rule waits for a file to be left alone for
+/// `lcc_watch::QUIET` (against the real clock; these tests move the service's clock by hand).
+fn write_old(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+}
+
 /// A module that logs each request it gets, then sends `requests` to the host in turn and answers with the last reply.
 fn calls_module(manifest: &Value, requests: &[Value]) -> Vec<u8> {
     let manifest = manifest.to_string();
@@ -106,8 +114,8 @@ fn a_watched_folder_hands_its_new_files_to_the_plugin() {
     let t0 = Instant::now();
     let mut service = Service::default();
     service.plan(&plan_of("t.watch"), t0);
-    std::fs::write(dir.join("in").join("a.cr3"), b"raw bytes").unwrap();
-    std::fs::write(dir.join("in").join("a.xmp"), b"sidecar").unwrap();
+    write_old(&dir.join("in").join("a.cr3"), b"raw bytes");
+    write_old(&dir.join("in").join("a.xmp"), b"sidecar");
     let t1 = t0 + POLL_NOTIFIED;
     assert!(files(&service.due(t1)).is_empty(), "seen once");
     let due = service.due(t1 + SETTLE_GAP);
@@ -263,6 +271,80 @@ fn a_hook_stopped_as_its_call_begins_never_runs() {
     let log = log_of(&mut s, "t.late");
     assert!(log.contains(r#""hook":"timer""#), "the plug-in was left free, and the next hook runs: {log}");
     s.execute("plugin.uninstall", &json!({"id": "t.late"})).unwrap();
+}
+
+/// A call that can't run (here: the app is quitting) says so in the plug-in's own log, with how many files it held
+/// (they are not offered again), not only in the app's: a refused or never-started call leaves no other trace there.
+#[test]
+fn a_call_that_never_ran_is_said_in_the_plugins_log() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let mut s = Session::new();
+    reading_timer(&mut s, "t.nolog");
+    let to = BackgroundTo::of(&s);
+    s.activity.cancel_all_for(crate::activity::StopReason::Shutdown);
+    let due = |event| crate::plugin_background::Due {
+        plugin: "t.nolog".into(),
+        plugin_name: "Ticker".into(),
+        event,
+        busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let files = vec![(PathBuf::from("/in/a.cr3"), 1), (PathBuf::from("/in/b.cr3"), 2)];
+    crate::plugin_background::deliver_logged(&to, &due(Event::Watch { id: "in".into(), path: "/in".into(), files }));
+    crate::plugin_background::deliver_logged(&to, &due(Event::Timer { id: "tick".into() }));
+    let log = log_of(&mut s, "t.nolog");
+    let quitting = crate::cmd::plugin_programs::HOOK_QUITTING;
+    assert!(log.contains(&format!("watch \"in\": the call for 2 new files failed ({quitting}); they are not offered again")), "{log}");
+    assert!(log.contains(&format!("timer \"tick\": its call failed ({quitting})")), "{log}");
+    s.execute("plugin.uninstall", &json!({"id": "t.nolog"})).unwrap();
+}
+
+/// Settled files a watch still holds for its hook are not handed over when its plan changes (it looks afresh) or it
+/// stops; the plug-in's log says how many.
+#[test]
+fn files_held_for_a_changed_or_stopped_watch_are_said_in_the_log() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let dir = temp_dir("held");
+    let inn = dir.join("in").display().to_string();
+    let manifest = json!({"id": "t.held", "name": "Held", "version": "1.0.0", "requires": ["watch"], "hooks": {"watch": true},
+        "permissions": {"fs": [{"path": dir.display().to_string()}]}, "commands": [{"id": "go", "label": "Go"}]});
+    let start = json!({"method": "watch.start", "params": {"id": "in", "path": inn}});
+    install(&calls_module(&manifest, &[start]), json!({"fs": [{"path": dir.display().to_string()}]}));
+    let mut s = Session::new().with_fs();
+    s.execute("plugin.run", &json!({"plugin": "t.held", "command": "go"})).unwrap();
+    // one file in the hook's hands (never ended: busy), a second settled and held behind it
+    let hold = |service: &mut Service, t: Instant, name: &str| {
+        write_old(&dir.join("in").join(name), b"raw");
+        assert!(files(&service.due(t + POLL_NOTIFIED)).is_empty());
+        service.due(t + POLL_NOTIFIED + SETTLE_GAP)
+    };
+    let t0 = Instant::now();
+    let mut service = Service::default();
+    service.plan(&plan_of("t.held"), t0);
+    let first = hold(&mut service, t0, "a.cr3");
+    assert_eq!(files(&first), ["a.cr3"]);
+    let t1 = t0 + (POLL_NOTIFIED + SETTLE_GAP) * 2;
+    assert!(hold(&mut service, t1, "b.cr3").is_empty(), "the hook still runs: b is held");
+    assert!(!log_of(&mut s, "t.held").contains("waiting for its hook"));
+    // the plan changes: the watch looks afresh, and says what it dropped
+    let mut changed = plan_of("t.held");
+    changed[0].watches[0].patterns = vec!["*.cr3".into()];
+    service.plan(&changed, t1 + POLL_NOTIFIED * 2);
+    let log = log_of(&mut s, "t.held");
+    assert!(log.contains("watch \"in\" was changed: 1 new files that were waiting for its hook are not handed over"), "{log}");
+    // again held, then the watch stops
+    let first = hold(&mut service, t1 + POLL_NOTIFIED * 4, "c.cr3");
+    assert_eq!(files(&first), ["c.cr3"]);
+    let t2 = t1 + POLL_NOTIFIED * 8;
+    assert!(hold(&mut service, t2, "d.cr3").is_empty());
+    service.plan(&[], t2 + POLL_NOTIFIED * 4);
+    let log = log_of(&mut s, "t.held");
+    assert!(log.contains("watch \"in\" stopped: 1 new files that were waiting for its hook are not handed over"), "{log}");
+    s.execute("plugin.uninstall", &json!({"id": "t.held"})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The folder the service watches is the plug-in's to read: a watch is planned only while it is.
