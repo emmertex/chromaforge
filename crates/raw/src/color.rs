@@ -123,12 +123,14 @@ const DATA_SCALE_TOLERANCE_EV: f64 = 1e-3;
 /// Told by the tags alone: three samples per pixel without a mosaic, and a `BaselineExposure` that is log2 of the
 /// largest multiplier (relative to green, from `AsShotNeutral`). Any other baseline exposure keeps its usual meaning.
 pub fn data_scale_ev(raw: &RawImage) -> f64 {
-    if raw.format != crate::RawFormat::Dng || raw.cfa.is_some() || raw.cpp != 3 {
-        return 0.0;
-    }
-    let Some(neutral) = raw.color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) else { return 0.0 };
+    raw.linear_dng_color().map_or(0.0, data_scale_ev_of)
+}
+
+/// [`data_scale_ev`] from the colour tags of a file known to hold linear camera RGB ([`RawImage::linear_dng_color`]).
+pub fn data_scale_ev_of(color: &ColorData) -> f64 {
+    let Some(neutral) = color.as_shot_neutral.filter(|n| n.iter().all(|v| v.is_finite() && *v > 0.0)) else { return 0.0 };
     let largest = (neutral[1] / neutral.iter().copied().fold(f64::MAX, f64::min)).log2();
-    let baseline = raw.color.baseline_exposure;
+    let baseline = color.baseline_exposure;
     // (written so that a NaN is no match; a largest multiplier of 1 scales nothing)
     if largest > 0.0 && (baseline - largest).abs() <= DATA_SCALE_TOLERANCE_EV { baseline } else { 0.0 }
 }

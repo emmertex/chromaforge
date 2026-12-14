@@ -1049,6 +1049,9 @@ fn load_bytes_now(
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         // (whether the photo's Profile option can start from measured colour: decided before the colour is chosen)
         let colorimetric = crate::camera_preview::colorimetric_camera(&raw).is_some();
+        // (a linear DNG that takes its camera's profile can start from its own matrices instead)
+        let linear_profiled =
+            !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
         let t_colour = web_time::Instant::now();
@@ -1180,11 +1183,15 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lcc_raw::RawFormat::Dng || dcp))
-            .then(|| {
-                let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
-            });
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        // (one whose preview gave it its tone is on its own matrices already)
+        let colorimetric = colorimetric || (linear_profiled && !own_model);
+        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp)).then(|| {
+            let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
+            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
+        });
         // a fitted look's tone, else the tone a profile without a curve of its own keeps, else the file's (or profile's) curve
         let camera_tone =
             camera_look.as_ref().map(|p| p.tone).or(kept_tone).or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));

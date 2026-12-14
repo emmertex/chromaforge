@@ -2872,6 +2872,9 @@ impl LccApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            // which DNGs hold linear camera RGB (their cached pictures changed with an update) is read by a worker too
+            let repaint = ctx.clone();
+            lcc_engine::linear_dng::run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             // where each raw sits on its sensor (flat-field matching) is read from its header by a worker too
             let repaint = ctx.clone();
             self.session.vignetting_calibration_placements.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));

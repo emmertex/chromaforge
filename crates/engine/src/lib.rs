@@ -114,6 +114,7 @@ mod lightroom_print;
 pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
+pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;

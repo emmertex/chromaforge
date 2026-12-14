@@ -188,6 +188,11 @@ pub(crate) fn starting_colour_traced(
         if look.is_some() {
             trace.tone = ToneSource::DngToneFit;
         }
+        // linear camera RGB with neither a look in its tags nor a preview to take one from: the camera profile's
+        let profiled = || linear_dng_look(raw, &t, trace);
+        if let Some(look) = (look.is_none() && colour == CameraColour::Auto).then(profiled).flatten() {
+            return (xy, t, Some(look));
+        }
         let mut t = t;
         let extra = profile_default_exposure(raw, &t);
         if extra > 0.0 {
@@ -198,6 +203,31 @@ pub(crate) fn starting_colour_traced(
         return (xy, t, look);
     }
     (xy, t, look)
+}
+
+/// The camera profile that gives a linear (demosaiced) DNG its colour, told from its tags (`color`, of a file that
+/// [`RawImage::linear_dng_color`] says is one): colour matrices of a sensor and no look of any kind (no hue/saturation
+/// map, look table, tone curve or gain table map), shot on a model that has a profile (`model`: the Exif model, as a
+/// camera raw's profile is looked up). Its samples are the camera's own RGB, which is what the profile maps; plain matrices
+/// render them far paler than the camera's raws, which take the profile. `None` for a DNG with a look of its own and for
+/// rendered RGB. A file whose own preview gives it a look ([`fit_dng_tone`]) keeps that instead ([`starting_colour`]), which
+/// only a decode can tell.
+pub(crate) fn linear_dng_profile(color: &ColorData, model: Option<&str>) -> Option<std::sync::Arc<crate::camera_profiles::CameraProfile>> {
+    let plain = lcc_raw::color::has_matrix(color) && color.profile.is_empty() && !lcc_raw::color::is_rendered_rgb(color);
+    crate::camera_profiles::get(model.filter(|_| plain)?)
+}
+
+/// The look of a linear DNG that takes its camera's profile ([`linear_dng_profile`]): the profile's matrix in place of
+/// the file's and its hue/saturation table, with the profile's pooled tone, else the default raw one.
+fn linear_dng_look(raw: &RawImage, t: &CameraTransform, trace: &mut StartTrace) -> Option<CameraLook> {
+    let profile = linear_dng_profile(raw.linear_dng_color()?, raw.metadata.model.as_deref())?;
+    let matrix = profile.matrix().mul(&t.matrix.inverse()?);
+    let (tone, from) = match profile.tone {
+        Some(tone) => (tone, ToneSource::ProfilePooled),
+        None => (CameraTone::default_raw()?, ToneSource::Default),
+    };
+    (trace.colour, trace.tone) = (ColourSource::CameraProfile, from);
+    Some(CameraLook { matrix, tone, hue_sat: profile.hue_sat.clone() })
 }
 
 /// Largest exposure [`profile_default_exposure`] adds (EV).
@@ -235,7 +265,8 @@ pub(crate) enum ColourSource {
     /// The camera database's matrices of another provenance (measured spectral sensitivities, estimates).
     #[serde(rename_all = "camelCase")]
     Database { make: String, model: String, provenance: String },
-    /// No look fitted the camera JPEG: the colour of the camera profile for the model.
+    /// The colour of the camera profile for the model: no look fitted the camera JPEG, or the file is a linear DNG
+    /// without a look of its own ([`linear_dng_profile`]).
     CameraProfile,
     /// An ARW of a Sony body without matrices of its own: another Sony sensor's spectral matrices.
     #[serde(rename_all = "camelCase")]
