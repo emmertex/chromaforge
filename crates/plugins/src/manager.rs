@@ -46,7 +46,8 @@ pub struct Installed {
     seen_secrets: Arc<Mutex<Vec<String>>>,
     path: Option<PathBuf>,
     pin: Pin,
-    check_updates: bool,
+    /// The user turned automatic updates on for it (off by default).
+    auto_update: bool,
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
@@ -94,7 +95,7 @@ impl Installed {
             grant: self.grant.clone(),
             denied: self.denied.clone(),
             signer: self.pin.stored(),
-            check_updates: self.check_updates,
+            auto_update: self.auto_update,
             last_check: self.last_check.clone(),
             order: self.order,
             background: self.background(),
@@ -165,12 +166,24 @@ impl Installed {
         }
     }
 
-    /// Its update check as `plugin.list` gives it: whether the user turned it on, whether it can
-    /// have one (or why not), and the last result: the version offered, with the declared
-    /// permission groups it adds and the host features `features` lacks.
+    /// Whether automatic updates are on for it.
+    pub fn auto_update(&self) -> bool {
+        self.auto_update
+    }
+
+    /// The update its feed last offered, when it has a feed and the check was of the version
+    /// installed now.
+    pub fn feed_offer(&self) -> Option<&Offer> {
+        self.update_feed().ok()?;
+        self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version)?.offer.as_ref()
+    }
+
+    /// Its feed's last check as `plugin.list` gives it: whether it has a feed (or why not), and the
+    /// last result: the version offered, with the declared permission groups it adds and the host
+    /// features `features` lacks.
     pub fn updates_info(&self, features: &[String]) -> Value {
         let feed = self.update_feed();
-        let mut v = json!({"check": self.check_updates, "available": feed.is_ok(), "reason": feed.err()});
+        let mut v = json!({"auto": self.auto_update, "available": feed.is_ok(), "reason": feed.err()});
         let current = self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version);
         if let Some(c) = current {
             v["checkedAt"] = json!(c.at);
@@ -409,9 +422,10 @@ struct Entry {
     /// The pinned author key in standard base64 ([`Pin`]); none: unsigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signer: Option<String>,
-    /// The user turned its update check on.
-    #[serde(default, rename = "checkUpdates", skip_serializing_if = "std::ops::Not::not")]
-    check_updates: bool,
+    /// The user turned automatic updates on for it (off by default). The `checkUpdates` flag older
+    /// versions saved is read as an unknown field and dropped.
+    #[serde(default, rename = "autoUpdate", skip_serializing_if = "std::ops::Not::not")]
+    auto_update: bool,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Installed::order`]).
@@ -1067,7 +1081,7 @@ impl Manager {
             // not in plugins.json (copied in by hand): disabled, nothing granted
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
-            let (check_updates, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.check_updates, e.last_check.clone()));
+            let (auto_update, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.auto_update, e.last_check.clone()));
             // (0: installed before the order was kept, so before every plug-in that has one)
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
@@ -1092,7 +1106,7 @@ impl Manager {
                 seen_secrets: Arc::default(),
                 path: Some(f),
                 pin,
-                check_updates,
+                auto_update,
                 last_check,
                 order,
                 data_gone: Arc::new(AtomicBool::new(false)),
@@ -1371,12 +1385,12 @@ impl Manager {
             .or_else(|| self.kept.get(&id).map(|e| e.order))
             .filter(|o| *o > 0)
             .unwrap_or_else(|| self.next_order());
-        // the update check stays as the user set it; its last result only for the same version
-        let (check_updates, last_check) = self
+        // automatic updates stay as the user set them; the last check's result only for the same version
+        let (auto_update, last_check) = self
             .plugins
             .get(&id)
-            .map(|i| (i.check_updates, i.last_check.clone()))
-            .or_else(|| self.kept.get(&id).map(|e| (e.check_updates, e.last_check.clone())))
+            .map(|i| (i.auto_update, i.last_check.clone()))
+            .or_else(|| self.kept.get(&id).map(|e| (e.auto_update, e.last_check.clone())))
             .unwrap_or_default();
         let last_check = last_check.filter(|c| c.version == new);
         let grant = grant.unwrap_or_else(|| previous.clone()).intersect(&plugin.manifest().permissions);
@@ -1494,7 +1508,7 @@ impl Manager {
             seen_secrets,
             path,
             pin,
-            check_updates,
+            auto_update,
             last_check,
             order,
             data_gone: Arc::new(AtomicBool::new(false)),
@@ -1735,23 +1749,18 @@ impl Manager {
         self.fetcher.clone()
     }
 
-    /// Turns plug-in `id`'s update check on or off (off by default). Only a plug-in that can have
-    /// one ([`Installed::update_feed`]) can have it turned on.
-    pub fn set_update_check(&mut self, id: &str, on: bool) -> Result<()> {
+    /// Turns plug-in `id`'s automatic updates on or off (off by default).
+    pub fn set_auto_update(&mut self, id: &str, on: bool) -> Result<()> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
-        if on && let Err(why) = p.update_feed() {
-            return Err(Error::Update(format!("{} gets no update checks: {why}", p.plugin.manifest().name)));
-        }
-        if p.check_updates != on {
-            p.check_updates = on;
-            p.push_log(if on { "update check turned on".into() } else { "update check turned off".into() });
+        if p.auto_update != on {
+            p.auto_update = on;
+            p.push_log(if on { "automatic updates turned on".into() } else { "automatic updates turned off".into() });
         }
         self.save()
     }
 
-    /// The update checks to run: plug-in `id` whatever its setting and the age of its last
-    /// check (an error when it can't have one), or, with no `id`, every plug-in whose check the
-    /// user turned on; with `due_at` (now, in seconds since 1970) only those whose last check is
+    /// The update checks to run: plug-in `id` whatever the age of its last check (an error when
+    /// it can't have one), or, with no `id`, every plug-in that has a feed; with `due_at` (now, in seconds since 1970) only those whose last check is
     /// a day old or more (or from another version, or from the future).
     pub fn update_checks(&self, id: Option<&str>, due_at: Option<i64>) -> Result<Vec<UpdateCheck>> {
         let check = |p: &Installed, url: &str| UpdateCheck {
@@ -1768,7 +1777,7 @@ impl Manager {
             (None, _) | (_, None) => true,
             (Some(now), Some(c)) => c.version != p.plugin.manifest().version || c.at > now || now.saturating_sub(c.at) >= CHECK_INTERVAL_SECS,
         };
-        Ok(self.plugins.values().filter(|p| p.check_updates && due(p)).filter_map(|p| p.update_feed().ok().map(|url| check(p, url))).collect())
+        Ok(self.plugins.values().filter(|p| due(p)).filter_map(|p| p.update_feed().ok().map(|url| check(p, url))).collect())
     }
 
     /// Keeps the result of `check` made at `at` (seconds since 1970): the feed as fetched, or why
@@ -1780,12 +1789,16 @@ impl Manager {
         }
         let mut lines = Vec::new();
         let result = fetched.and_then(|feed| crate::updates::read_feed(&feed, &check.id, &check.version, &mut lines));
+        // a check that couldn't be made (no network, a feed that is down or unreadable) learned nothing: the update an
+        // earlier check of this version found stays on offer, with the error beside it. Only a feed that was read and
+        // no longer offers one takes it away.
+        let earlier = p.last_check.as_ref().filter(|c| c.version == check.version).and_then(|c| c.offer.clone());
         let (offer, error) = match result {
             Ok(offer) => (offer, None),
-            Err(e) => (None, Some(e)),
+            Err(e) => (earlier, Some(e)),
         };
         lines.extend(error.as_ref().map(|e| format!("update check failed: {e}")));
-        lines.extend(offer.as_ref().map(|o| format!("update check: version {} is available", o.version)));
+        lines.extend(offer.as_ref().filter(|_| error.is_none()).map(|o| format!("update check: version {} is available", o.version)));
         // a clean check leaves a record too; a feed entry that was ignored already has its own line
         if error.is_none() && offer.is_none() && lines.is_empty() {
             lines.push(format!("update check: up to date (version {})", check.version));
@@ -1823,6 +1836,13 @@ impl Manager {
     /// `accept_undeclared`, one whose manifest asks for permission groups the feed didn't declare
     /// ([`Error::Undeclared`]).
     pub fn install_update(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool) -> Result<&Installed> {
+        self.install_update_as(id, bytes, accept_undeclared, by_user, false)
+    }
+
+    /// [`Manager::install_update`], and with `auto` (the automatic pass) refused, installing
+    /// nothing, when the file asks for any permission, host, folder or program the installed
+    /// version doesn't: that update waits for the user.
+    pub fn install_update_as(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool, auto: bool) -> Result<&Installed> {
         use sha2::{Digest, Sha256};
         let offer = self.update_offer(id)?;
         let fail = |why: String| Err(Error::Update(why));
@@ -1855,6 +1875,9 @@ impl Manager {
             });
         }
         let had = &installed.plugin.manifest().permissions;
+        if auto && let Some(more) = seen.manifest.permissions.more_than(had) {
+            return fail(format!("version {} asks for more than the installed version does ({more})", seen.manifest.version));
+        }
         let requests: Vec<Request> = seen.manifest.permissions.requests().into_iter().filter(|r| !had.holds(r)).collect();
         let mut groups: Vec<String> = requests
             .iter()

@@ -45,7 +45,7 @@ pub const HOST_FEATURES: &[&str] = &[
     // `quickAction` on a command: a button in the quick settings bar that runs it
     "quickActions",
     // `updateUrl` in the manifest: the feed the Plug-in Manager checks for newer versions
-    // (`plugin.checkUpdates`, `plugin.update`), and `requires` in a feed entry
+    // (the Installed tab's update row), and `requires` in a feed entry
     "updates",
     // publish services: `comments` on `publish` and the `publish.comments` hook; every publish
     // request carries the user's service (`account: {id, name, settings}`) and the published

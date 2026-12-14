@@ -1907,6 +1907,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/plugins.rs::poll::Toast::sticky::<text>",
+   "class": "sticky"
+  },
+  {
    "key": "crates/ui-egui/src/panels/plugins.rs::job_ended::toast_error::{} {label}: {e}{note}",
    "class": "failure"
   },
