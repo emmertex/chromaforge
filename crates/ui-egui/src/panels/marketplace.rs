@@ -167,7 +167,7 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 enum Done {
     Refreshed(Result<(), String>),
     Downloaded { id: String, how: InstallAs, download: Result<Box<Download>, String> },
-    Updates { auto: bool, downloads: Vec<Result<market::Fetched, (String, String)>> },
+    Updates { auto: bool, by_user: bool, downloads: Vec<Result<market::Fetched, (String, String)>> },
 }
 
 struct Task {
@@ -247,9 +247,11 @@ pub(crate) fn take_message() -> Option<String> {
     Some(text)
 }
 
-/// The Installed tab's **Update All**: every update found, each from its own source.
+/// The Installed tab's **Update All**: every update found, each from its own source. The user's own
+/// click keeps the programs they allowed; one the control channel made does not.
 pub(crate) fn update_all(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
-    start(app, ctx, "Downloading plug-in updates", || Done::Updates { auto: false, downloads: market::download_updates(false) })
+    let by_user = !app.synthetic_frame;
+    start(app, ctx, "Downloading plug-in updates", move || Done::Updates { auto: false, by_user, downloads: market::download_updates(false) })
 }
 
 fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
@@ -259,7 +261,9 @@ fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
         }
         // the plug-ins' own feeds too, each a day after its last check
         market::check_feeds_due(&|| false);
-        Done::Updates { auto: true, downloads: market::download_updates(true) }
+        // the automatic pass keeps what the user allowed: a feed file is always signed by the
+        // pinned key and refused when it asks for more than the installed version does
+        Done::Updates { auto: true, by_user: true, downloads: market::download_updates(true) }
     })
 }
 
@@ -317,8 +321,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Ok(v) => s.ask = Some(SignerAsk { id, name: d.entry.name.clone(), reason: at(&v, "reason").as_str().unwrap_or_default().to_string() }),
             Err(e) => s.message = e.to_string(),
         },
-        Done::Updates { auto, downloads } => {
-            let r = market::install_updates(&mut app.session, &downloads, auto);
+        Done::Updates { auto, by_user, downloads } => {
+            let r = market::install_updates(&mut app.session, &downloads, auto, by_user);
             let updated = at(&r, "updated").as_array().map_or(0, Vec::len);
             match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
                 (0, ..) => {}
