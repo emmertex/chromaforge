@@ -74,11 +74,26 @@ pub enum Subsystem {
     Commit,
     /// Persisting the library after a command (persist, flush).
     Catalog,
+    /// Reading another app's catalog (Lightroom Classic, Capture One) before its import: one step per table.
+    Reader,
+    /// The UI thread's frames: each frame's logic and layout, and slow frames.
+    Ui,
+    /// Requests to the app's control server, from arrival to reply.
+    Control,
 }
 
 impl Subsystem {
     /// All subsystems, in [`Subsystem::index`] order.
-    pub const ALL: [Subsystem; 5] = [Subsystem::App, Subsystem::Import, Subsystem::Probe, Subsystem::Commit, Subsystem::Catalog];
+    pub const ALL: [Subsystem; 8] = [
+        Subsystem::App,
+        Subsystem::Import,
+        Subsystem::Probe,
+        Subsystem::Commit,
+        Subsystem::Catalog,
+        Subsystem::Reader,
+        Subsystem::Ui,
+        Subsystem::Control,
+    ];
     pub const COUNT: usize = Self::ALL.len();
 
     /// Position in [`Subsystem::ALL`]. Exhaustive match: a new variant fails to compile here.
@@ -89,6 +104,9 @@ impl Subsystem {
             Subsystem::Probe => 2,
             Subsystem::Commit => 3,
             Subsystem::Catalog => 4,
+            Subsystem::Reader => 5,
+            Subsystem::Ui => 6,
+            Subsystem::Control => 7,
         }
     }
 
@@ -99,6 +117,9 @@ impl Subsystem {
             Subsystem::Probe => "probe",
             Subsystem::Commit => "commit",
             Subsystem::Catalog => "catalog",
+            Subsystem::Reader => "reader",
+            Subsystem::Ui => "ui",
+            Subsystem::Control => "control",
         }
     }
 

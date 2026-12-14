@@ -108,6 +108,19 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((img.width(), img.height(), 1))
 }
 
+/// The container's Exif and XMP, read whole by `lcc-meta` (native builds; the web build has no `lcc-meta` and keeps
+/// jxl-oxide's boxes).
+#[cfg(not(target_arch = "wasm32"))]
+fn container_metadata(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    let boxed = lcc_meta::jxl::metadata(bytes);
+    (boxed.exif, boxed.xmp)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn container_metadata(_: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    (None, None)
+}
+
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut img = open(bytes, opts)?;
     let (w, h) = (img.width(), img.height());
@@ -151,11 +164,18 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     } else {
         meta.icc = icc;
     }
-    if let Ok(AuxBoxData::Data(ex)) = img.aux_boxes().first_exif() {
+    // The container's own boxes, read whole (plain or `brob`) by the same reader import uses: jxl-oxide's
+    // `xml ` box came back cut short for files our encoder writes (#1800). Its boxes stay the fallback.
+    (meta.exif, meta.xmp) = container_metadata(bytes);
+    if meta.exif.is_none()
+        && let Ok(AuxBoxData::Data(ex)) = img.aux_boxes().first_exif()
+    {
         // The box declares where the TIFF header starts inside its payload; skip any prefix before it.
         meta.exif = usize::try_from(ex.tiff_header_offset()).ok().and_then(|offset| ex.payload().get(offset..)).map(<[u8]>::to_vec);
     }
-    if let AuxBoxData::Data(x) = img.aux_boxes().first_xml() {
+    if meta.xmp.is_none()
+        && let AuxBoxData::Data(x) = img.aux_boxes().first_xml()
+    {
         meta.xmp = Some(String::from_utf8_lossy(x).trim_end_matches('\0').to_string());
     }
     let render = img.render_frame(0).map_err(err)?;

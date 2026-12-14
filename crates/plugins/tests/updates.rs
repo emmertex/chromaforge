@@ -176,20 +176,16 @@ fn only_stamped_signed_plugins_with_a_feed_get_update_checks() {
         let mut m = Manager::in_memory();
         install(&mut m, file);
         let info = updates(&m);
-        assert_eq!((info["check"].clone(), info["available"].clone()), (json!(false), json!(false)), "{what}: {info}");
+        assert_eq!((info["auto"].clone(), info["available"].clone()), (json!(false), json!(false)), "{what}: {info}");
         assert!(info["reason"].as_str().unwrap().contains(why), "{what}: {info}");
-        let e = m.set_update_check(ID, true).unwrap_err();
-        assert!(matches!(e, Error::Update(_)), "{what}: {e}");
         assert!(m.update_checks(Some(ID), None).is_err(), "{what}: not even on request");
         assert!(m.update_checks(None, None).unwrap().is_empty(), "{what}");
     }
     let mut m = Manager::in_memory();
     install(&mut m, &signed("1.0.0", 1));
     assert_eq!(updates(&m)["available"], json!(true));
-    assert_eq!(updates(&m)["check"], json!(false), "off by default");
-    assert!(m.update_checks(None, None).unwrap().is_empty(), "nothing is checked until the user turns it on");
-    assert_eq!(m.update_checks(Some(ID), None).unwrap().len(), 1, "on request, whatever the setting");
-    m.set_update_check(ID, true).unwrap();
+    assert_eq!(updates(&m)["auto"], json!(false), "automatic updates are off by default");
+    assert_eq!(m.update_checks(None, None).unwrap().len(), 1, "every plug-in with a feed is checked, with no setting of its own");
     assert_eq!(m.update_checks(None, None).unwrap()[0].url, FEED);
 }
 
@@ -204,7 +200,7 @@ fn a_check_stands_for_a_day_and_is_kept_across_a_restart() {
     let mut m = Manager::open(&dir).unwrap();
     m.set_fetcher(served.clone());
     install(&mut m, &signed("1.0.0", 1));
-    m.set_update_check(ID, true).unwrap();
+    m.set_auto_update(ID, true).unwrap();
     let now = 1_800_000_000;
     assert_eq!(run_checks(&mut m, None, Some(now), now), 1, "never checked: due");
     let info = updates(&m);
@@ -215,7 +211,7 @@ fn a_check_stands_for_a_day_and_is_kept_across_a_restart() {
     drop(m);
     let mut m = Manager::open(&dir).unwrap();
     m.set_fetcher(served.clone());
-    assert_eq!(updates(&m)["check"], json!(true), "the setting is kept");
+    assert_eq!(updates(&m)["auto"], json!(true), "the setting is kept");
     assert_eq!(updates(&m)["offer"]["version"], json!("1.1.0"), "and the result, shown as it was");
     assert_eq!(m.update_checks(None, Some(now + 60)).unwrap().len(), 0);
     assert_eq!(m.update_checks(None, Some(now + DAY)).unwrap().len(), 1, "a day old: due");
@@ -224,7 +220,18 @@ fn a_check_stands_for_a_day_and_is_kept_across_a_restart() {
     served.put(FEED, b"<html>".to_vec());
     run_checks(&mut m, Some(ID), None, now + DAY);
     let info = updates(&m);
-    assert!(info["error"].as_str().unwrap().contains("isn't JSON") && info["offer"].is_null(), "{info}");
+    assert!(info["error"].as_str().unwrap().contains("isn't JSON"), "{info}");
+    // a check that couldn't be made learned nothing, so the update found before stays on offer
+    assert_eq!(info["offer"]["version"], json!("1.1.0"), "{info}");
+    assert!(m.update_offer(ID).is_ok(), "and can still be installed");
+    // a feed that was read and offers nothing any more takes it away
+    served.put(FEED, feed("1.0.0", &signed("1.0.0", 1), json!([])));
+    run_checks(&mut m, Some(ID), None, now + DAY + 1);
+    let info = updates(&m);
+    assert!(info["error"].is_null() && info["offer"].is_null(), "{info}");
+    served.put(FEED, b"<html>".to_vec());
+    run_checks(&mut m, Some(ID), None, now + 2 * DAY);
+    assert!(updates(&m)["offer"].is_null(), "nothing was on offer to keep");
     assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.starts_with("update check failed")));
 }
 
@@ -237,7 +244,6 @@ fn an_update_installs_only_as_the_feed_and_the_pinned_key_say() {
     let mut m = Manager::open(&dir).unwrap();
     m.set_fetcher(served.clone());
     install(&mut m, &signed("1.0.0", 1));
-    m.set_update_check(ID, true).unwrap();
     assert!(matches!(m.update_offer(ID), Err(Error::Update(_))), "nothing found yet");
     let refused = |m: &mut Manager, offered: &[u8], file: &[u8]| {
         served.put(FEED, feed("1.1.0", offered, json!(["catalog"])));
@@ -266,7 +272,7 @@ fn an_update_installs_only_as_the_feed_and_the_pinned_key_say() {
     let installed = m.install_update(ID, &good, false, false).unwrap();
     assert_eq!(installed.plugin.manifest().version, "1.1.0");
     assert_eq!(m.previous_version(ID), Some("1.0.0"));
-    assert!(updates(&m)["offer"].is_null() && updates(&m)["check"] == json!(true), "{}", updates(&m));
+    assert!(updates(&m)["offer"].is_null() && updates(&m)["available"] == json!(true), "{}", updates(&m));
 }
 
 /// AC-6: a file asking for a permission group the feed didn't declare installs nothing and gives
@@ -365,7 +371,6 @@ fn each_check_that_runs_logs_one_line() {
     let mut m = Manager::in_memory();
     m.set_fetcher(served.clone());
     install(&mut m, &signed("1.0.0", 1));
-    m.set_update_check(ID, true).unwrap();
     let checks =
         |m: &Manager| m.get(ID).unwrap().log.iter().filter(|l| l.text.starts_with("update check")).map(|l| l.text.clone()).collect::<Vec<_>>();
     let before = checks(&m);
@@ -390,4 +395,53 @@ fn each_check_that_runs_logs_one_line() {
     let found = checks(&m);
     assert_eq!(found.len(), before.len() + 3, "{found:?}");
     assert_eq!(found.last().unwrap(), "update check: version 1.1.0 is available");
+}
+
+/// automatic updates are one boolean per installed plug-in, off by default, kept
+/// with its `plugins.json` entry across a restart; the `checkUpdates` flag older versions saved
+/// still loads, and nothing reads it.
+#[test]
+fn automatic_updates_are_one_setting_per_plugin_kept_with_its_entry() {
+    let dir = folder("auto");
+    let mut m = Manager::open(&dir).unwrap();
+    install(&mut m, &signed("1.0.0", 1));
+    assert_eq!(updates(&m)["auto"], json!(false), "off by default");
+    assert!(matches!(m.set_auto_update("nobody.here", true), Err(Error::NotFound(_))));
+    m.set_auto_update(ID, true).unwrap();
+    assert!(std::fs::read_to_string(dir.join("plugins.json")).unwrap().contains("\"autoUpdate\": true"));
+    drop(m);
+    let m = Manager::open(&dir).unwrap();
+    assert_eq!(updates(&m)["auto"], json!(true), "kept across a restart");
+    drop(m);
+    // an entry saved by an older version: its check flag is read as an unknown field and dropped
+    let old = std::fs::read_to_string(dir.join("plugins.json")).unwrap().replace("\"autoUpdate\": true", "\"checkUpdates\": true");
+    std::fs::write(dir.join("plugins.json"), old).unwrap();
+    let mut m = Manager::open(&dir).unwrap();
+    assert_eq!(updates(&m)["auto"], json!(false), "the old flag turns nothing on");
+    assert_eq!(m.update_checks(None, None).unwrap().len(), 1, "and every feed is checked all the same");
+    m.set_auto_update(ID, false).unwrap();
+    assert!(!std::fs::read_to_string(dir.join("plugins.json")).unwrap().contains("checkUpdates"), "dropped on the next save");
+}
+
+/// the automatic pass installs from a feed only a file that asks for nothing the
+/// installed version didn't; the user's own Update still can.
+#[test]
+fn an_automatic_feed_update_refuses_a_file_that_asks_for_more() {
+    let served = Arc::new(Served::default());
+    let mut m = Manager::in_memory();
+    m.set_fetcher(served.clone());
+    install(&mut m, &signed_with(manifest("1.0.0", json!({})), 1));
+    let more = signed("1.1.0", 1);
+    served.put(FEED, feed("1.1.0", &more, json!(["catalog"])));
+    run_checks(&mut m, Some(ID), None, 1);
+    let e = m.install_update_as(ID, &more, true, true, true).unwrap_err().to_string();
+    assert!(e.contains("asks for more"), "{e}");
+    assert_eq!(m.get(ID).unwrap().plugin.manifest().version, "1.0.0");
+    // the same permissions as installed: it installs
+    let mut m = Manager::in_memory();
+    m.set_fetcher(served.clone());
+    install(&mut m, &signed("1.0.0", 1));
+    run_checks(&mut m, Some(ID), None, 1);
+    m.install_update_as(ID, &more, false, true, true).unwrap();
+    assert_eq!(m.get(ID).unwrap().plugin.manifest().version, "1.1.0");
 }

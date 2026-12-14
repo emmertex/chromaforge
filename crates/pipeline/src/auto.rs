@@ -242,7 +242,14 @@ pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
     if wsum <= 0.0 {
         return (info.as_shot_temp, info.as_shot_tint);
     }
-    let avg = acc.map(|v| v / wsum);
+    neutral_wb(acc.map(|v| v / wsum), info)
+}
+
+/// The white balance (temperature, tint) that makes `rgb` (the source's linear Rec. 2020, before any white
+/// balance) neutral: what the White Balance Selector sets for the spot it samples, and what [`auto_wb`] sets for
+/// its weighted average of the photo. Any colour is used as it is: choosing the pixels is the caller's part.
+pub fn neutral_wb(rgb: [f64; 3], info: &SourceInfo) -> (f64, f64) {
+    let avg = rgb;
     // the white that makes `avg` neutral, through the same model the white balance renders with
     // (`local::wb_matrix_for`): the camera's own colour model, else a Bradford adaptation
     let camera = info.camera_color.as_deref().filter(|_| info.raw && !info.relative_wb);

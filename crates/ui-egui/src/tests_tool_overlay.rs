@@ -163,6 +163,8 @@ fn shift_h_and_the_command_cycle_the_tool_overlay() {
 #[test]
 fn view_menu_and_remove_panel_choose_the_tool_overlay() {
     let mut h = three_spots();
+    // (the picked spot's controls are what the panel shows; a spot just added is not picked)
+    exec(&mut h, "spot.select", json!({"index": 2}));
     exec(&mut h, "view.toolOverlay", json!({"mode": "never"}));
     let bar = crate::menubar::menu_bar(&h.app);
     let tools = &bar.iter().find(|(t, _)| t == "Tools").expect("Develop's Tools menu").1;
@@ -204,7 +206,7 @@ fn mask_pins_follow_the_tool_overlay_and_show_pins() {
     assert_eq!(h.app.session.active_mask, Some(2));
     let both = vec!["maskPin:1:0".to_string(), "maskPin:2:0".to_string()];
     hover(&mut h, false);
-    assert!(pins(&h, "maskPin:").is_empty(), "Auto: hidden with the pointer away");
+    assert_eq!(pins(&h, "maskPin:"), both, "Auto: mask pins stay with the pointer away");
     hover(&mut h, true);
     assert_eq!(pins(&h, "maskPin:"), both);
     exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
@@ -254,6 +256,8 @@ fn tool_overlay_is_saved_and_old_settings_open_in_auto() {
 fn esc_deselects_spot_without_leaving_remove_tool() {
     let mut h = three_spots();
     assert_eq!(h.app.session.active_spot, Some(2));
+    // (a spot the user picks arms its tool; one just added keeps the brush as it is)
+    exec(&mut h, "spot.select", json!({"index": 2}));
     assert_eq!(h.app.ui.right, RightPanel::Remove);
     assert_eq!(h.app.ui.tool, "heal", "the selected spot's tool is armed");
 
@@ -376,7 +380,104 @@ fn spot_pins_are_hidden_until_h_and_show_under_the_pointer() {
     assert_eq!(h.app.ui.right, RightPanel::Remove, "and the panel stays");
 }
 
-/// With a Remove spot selected a stroke adds to its selection; after + New (nothing selected) a stroke is a new spot.
+/// Where the screen shows the text `label`.
+fn text_at(h: &Headless, label: &str) -> Option<egui::Pos2> {
+    h.view.painted_shapes().iter().find_map(|s| match s {
+        egui::epaint::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.rect.center().to_vec2()),
+        _ => None,
+    })
+}
+
+fn pointer_at(h: &mut Headless, at: egui::Pos2) {
+    let r = h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn click_at(h: &mut Headless, at: egui::Pos2, button: &str) {
+    let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": button}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+fn menu_open(h: &Headless) -> bool {
+    egui::Popup::is_any_open(&h.view.ctx)
+}
+
+/// The demo photo with one spot at `x`, its pin right-clicked: the pin's menu is open. Pins shown (H) or hidden until
+/// the pointer is on the spot.
+fn spot_menu(x: f64, shown: bool) -> (Headless, egui::Pos2) {
+    let mut h = detail("panel.remove");
+    h.app.ui.spot_pins = shown;
+    exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, 0.4]], "size": 0.03}));
+    h.settle(Duration::from_secs(120));
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "move", "x": x, "y": 0.4}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let pin = h.app.widgets.iter().find(|(w, _)| w == "spotPin:0").map(|(_, r)| r.center()).expect("the spot's pin");
+    click_at(&mut h, pin, "right");
+    assert!(menu_open(&h), "a right-click on the pin opens its menu");
+    (h, pin)
+}
+
+/// A pin's right-click menu stays open while the pointer goes to it, off the pin and off the photo, and an item picked
+/// there does its job.
+#[test]
+fn a_spot_pins_menu_stays_open_until_an_item_is_picked() {
+    // hidden pins (the default), and shown pins by the right edge, where the menu hangs off the photo
+    for (x, shown) in [(0.5, false), (0.99, true)] {
+        let (mut h, pin) = spot_menu(x, shown);
+        let item = text_at(&h, "Delete (⌫)").expect("the menu's Delete");
+        let panel = h.app.right_panel_rect.expect("the Remove panel").center();
+        for at in [pin + egui::vec2(40.0, 30.0), panel, item] {
+            pointer_at(&mut h, at);
+            assert!(menu_open(&h), "pins shown {shown}: the menu closed with the pointer at {at:?}");
+        }
+        click_at(&mut h, item, "left");
+        assert!(!menu_open(&h), "pins shown {shown}: picking an item closes the menu");
+        let id = h.app.session.active().expect("active photo");
+        assert!(h.app.session.develop_of(id).unwrap_or_default().spots.is_empty(), "pins shown {shown}: Delete deleted the spot");
+    }
+}
+
+#[test]
+fn a_spot_pins_menu_closes_on_esc_and_on_a_click_elsewhere() {
+    let (mut h, pin) = spot_menu(0.5, false);
+    pointer_at(&mut h, pin + egui::vec2(40.0, 30.0));
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!menu_open(&h), "Esc closes it");
+
+    let (mut h, _) = spot_menu(0.5, false);
+    let panel = h.app.right_panel_rect.expect("the Remove panel").center();
+    click_at(&mut h, panel, "left");
+    assert!(!menu_open(&h), "a click elsewhere closes it");
+}
+
+/// A mask pin's menu holds the same way.
+#[test]
+fn a_mask_pins_menu_stays_open_with_the_pointer_away() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.4], "rx": 0.1, "ry": 0.1}));
+    h.settle(Duration::from_secs(120));
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "move", "x": 0.5, "y": 0.4}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let pin = h.app.widgets.iter().find(|(w, _)| w == "maskPin:1:0").map(|(_, r)| r.center()).expect("the mask's pin");
+    click_at(&mut h, pin, "right");
+    assert!(menu_open(&h), "a right-click on the pin opens its menu");
+    let panel = h.app.right_panel_rect.expect("the Masking panel").center();
+    pointer_at(&mut h, panel);
+    assert!(menu_open(&h), "still open with the pointer off the photo");
+}
+
+/// With Add latched a stroke adds to the selected Remove spot; after + New a stroke is a new spot.
 #[test]
 fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
     let mut h = detail("panel.remove");
@@ -391,11 +492,15 @@ fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
         assert_eq!(r["ok"], true, "{r}");
         h.settle(Duration::from_secs(120));
     };
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeSelAdd"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     stroke(&mut h, 0.6);
     let s = spots(&h);
     assert_eq!(s.len(), 1, "added to the selected spot");
     assert_eq!(s[0].selection.as_ref().map(|s| s.parts.len()), Some(2), "the painted stroke and the new one");
-    exec(&mut h, "spot.select", json!({"index": null}));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeNew"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     stroke(&mut h, 0.3);
     assert_eq!(spots(&h).len(), 2);
     // Clone makes a clone of every stroke, whichever selection tool was picked for Remove

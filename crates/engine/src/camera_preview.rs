@@ -614,6 +614,7 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
         baseline_exposure: t.baseline_exposure + k.log2(),
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
+        dng_baseline_exposure: None,
         baseline_sharpness: tags.baseline_sharpness,
         kelvin_presets: None,
         balanced_as_shot: None,

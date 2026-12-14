@@ -258,24 +258,33 @@ fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
         s.execute("marketplace.install", &json!({"id": i})).unwrap();
     }
     assert!(!marketplace::auto_update_wanted(), "off by default: the app fetches nothing by itself");
-    s.execute("marketplace.setAutoUpdate", &json!({"on": true})).unwrap();
-    s.execute("marketplace.setAutoUpdate", &json!({"on": false, "id": manual})).unwrap();
+    // one setting per installed plug-in (a pixel filter has none), off until turned on
+    s.execute("plugin.setAutoUpdate", &json!({"id": id, "on": true})).unwrap();
+    assert!(s.execute("plugin.setAutoUpdate", &json!({"id": look, "on": true})).unwrap_err().to_string().contains("pixel filter"));
     assert!(marketplace::auto_update_wanted());
 
-    // same permissions, same signer: installed unasked; the one switched off is left alone
+    // same permissions, same signer: installed unasked; the one never switched on, and the filter, are left alone
     m.list(id, "1.1.0", "plugin", "community", &signed(&plugin(id, "1.1.0", json!({"catalog": true})), 7).0, json!({"signer": fp}));
     m.list(look, "1.1", "filter", "community", &filter(look, "1.1"), json!({}));
     m.list(manual, "1.1.0", "plugin", "vetted", &plugin(manual, "1.1.0", json!({})), json!({}));
     let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
     let mut updated: Vec<&str> = r["updated"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
     updated.sort_unstable();
-    assert_eq!((updated, &r["waiting"]), (vec![id, look], &json!([])), "{r}");
-    assert_eq!(listed(&mut s, manual).unwrap()["version"], "1.0.0");
+    assert_eq!((updated, &r["waiting"]), (vec![id], &json!([])), "{r}");
+    assert_eq!(
+        (listed(&mut s, manual).unwrap()["version"].clone(), listed(&mut s, look).unwrap()["version"].clone()),
+        (json!("1.0.0"), json!("1.0"))
+    );
     let l = s.execute("marketplace.list", &json!({"community": true})).unwrap();
     assert_eq!(
         (&entry(&l, id).unwrap()["autoUpdate"], &entry(&l, manual).unwrap()["autoUpdate"], &entry(&l, manual).unwrap()["update"]),
         (&json!(true), &json!(false), &json!(true))
     );
+    // Update All takes what the pass left, the filter too
+    let r = s.execute("marketplace.updateAll", &json!({})).unwrap();
+    let mut updated: Vec<&str> = r["updated"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
+    updated.sort_unstable();
+    assert_eq!(updated, vec![look, manual], "{r}");
 
     // a version that asks for more waits for the user, once
     m.list(id, "1.2.0", "plugin", "community", &signed(&plugin(id, "1.2.0", json!({"catalog": true, "network": ["evil.example"]})), 7).0, json!({}));
@@ -297,8 +306,126 @@ fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
     let l = s.execute("marketplace.list", &json!({"community": true})).unwrap();
     assert_eq!((&entry(&l, id).unwrap()["installed"], &entry(&l, id).unwrap()["waiting"]), (&json!("1.3.0"), &Value::Null));
 
-    // turning it off for all forgets the per-plug-in choices
-    s.execute("marketplace.setAutoUpdate", &json!({"on": false})).unwrap();
+    // the setting is the plug-in's own: off again, nothing is wanted; the retired global command has no alias
+    s.execute("plugin.setAutoUpdate", &json!({"id": id, "on": false})).unwrap();
     assert!(!marketplace::auto_update_wanted());
-    assert!(s.execute("marketplace.setAutoUpdate", &json!({})).is_err() && s.execute("marketplace.setCommunity", &json!({"on": "yes"})).is_err());
+    assert!(s.execute("plugin.setAutoUpdate", &json!({"id": id})).is_err() && s.execute("marketplace.setCommunity", &json!({"on": "yes"})).is_err());
+    assert!(matches!(s.execute("marketplace.setAutoUpdate", &json!({"on": true})), Err(crate::EngineError::UnknownCommand(_))));
+    assert!(s.commands().iter().all(|c| c.id != "marketplace.setAutoUpdate"));
+}
+
+/// A signed, stamped plug-in `id` at `version` whose manifest names the feed `https://feed.test/<id>.json`,
+/// asking for `permissions`.
+fn feed_plugin(id: &str, version: &str, permissions: Value) -> Vec<u8> {
+    let m = json!({"id": id, "name": format!("Name of {id}"), "version": version, "requires": ["updates"],
+        "updateUrl": format!("https://feed.test/{id}.json"), "permissions": permissions});
+    signed(&std::fs::read(stamped_file(&format!("market-feed-{id}-{version}"), Some(&m), &m).path()).unwrap(), 7).0
+}
+
+/// Serves the feed of plug-in `id` offering `file` as `version`, declaring `declared` permission groups.
+fn serve_feed(m: &Market, id: &str, version: &str, file: &[u8], declared: Value) {
+    let url = format!("https://feed.test/{id}/{version}.wasm");
+    let entry = json!({"id": id, "version": version, "url": url, "sha256": lcc_plugins::marketplace::sha256_hex(file),
+        "permissions": declared, "notes": "Better."});
+    let mut served = m.served.0.lock().unwrap();
+    served.insert(format!("https://feed.test/{id}.json"), json!({"format": 1, "e": entry}).to_string().into_bytes());
+    served.insert(url, file.to_vec());
+}
+
+fn install_file(s: &mut Session, name: &str, bytes: &[u8]) {
+    let file = lcc_testkit::TempFile::new("lcc-engine-market-feed", name);
+    std::fs::write(&file, bytes).unwrap();
+    s.execute("plugin.install", &json!({"path": file.path()})).unwrap();
+}
+
+/// an installed plug-in's update comes from its own feed when it has one (the
+/// feed's offer, not the index's version), else from the index; one the index doesn't list keeps
+/// its feed. `plugin.list`, `marketplace.list` and `marketplace.updateAll` all see the same three.
+#[test]
+fn an_update_comes_from_the_feed_when_the_plugin_has_one_else_the_index() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let mut m = Market::new();
+    let (both, idx, solo) = ("test.market.both", "test.market.idxonly", "test.market.feedonly");
+    install_file(&mut s, "both.wasm", &feed_plugin(both, "1.0.0", json!({"catalog": true})));
+    install_file(&mut s, "solo.wasm", &feed_plugin(solo, "1.0.0", json!({"catalog": true})));
+    m.list(idx, "1.0.0", "plugin", "vetted", &plugin(idx, "1.0.0", json!({})), json!({}));
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    s.execute("marketplace.install", &json!({"id": idx})).unwrap();
+    // the index lists `both` at 1.5.0 and `idx` at 1.1.0; the feeds offer `both` and `solo` 2.0.0
+    m.list(both, "1.5.0", "plugin", "vetted", &feed_plugin(both, "1.5.0", json!({"catalog": true})), json!({}));
+    m.list(idx, "1.1.0", "plugin", "vetted", &plugin(idx, "1.1.0", json!({})), json!({}));
+    for id in [both, solo] {
+        serve_feed(&m, id, "2.0.0", &feed_plugin(id, "2.0.0", json!({"catalog": true})), json!(["catalog"]));
+    }
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    // before any feed was checked, the index's newer version is not offered over `both`'s feed
+    assert_eq!(marketplace::update_candidates(false), vec![(idx.to_string(), marketplace::Source::Index)]);
+    crate::cmd::plugins::check_updates(None, true).unwrap();
+    let mut found = marketplace::update_candidates(false);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        found,
+        vec![
+            (both.to_string(), marketplace::Source::Feed),
+            (solo.to_string(), marketplace::Source::Feed),
+            (idx.to_string(), marketplace::Source::Index)
+        ]
+    );
+    // the Installed tab and an agent read one source
+    let plugins = s.execute("plugin.list", &json!({})).unwrap();
+    let up = |id: &str| plugins["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["updates"].clone();
+    assert_eq!((up(both)["source"].clone(), up(both)["offer"]["version"].clone()), (json!("feed"), json!("2.0.0")), "{}", up(both));
+    assert_eq!((up(idx)["source"].clone(), up(idx)["offer"]["version"].clone()), (json!("index"), json!("1.1.0")), "{}", up(idx));
+    assert_eq!(up(solo)["source"], json!("feed"));
+    let l = s.execute("marketplace.list", &json!({})).unwrap();
+    assert_eq!((&entry(&l, both).unwrap()["update"], &entry(&l, both).unwrap()["updateSource"]), (&json!(true), &json!("feed")));
+    assert_eq!(entry(&l, idx).unwrap()["updateSource"], json!("index"));
+    assert_eq!(l["feedOnly"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![solo], "{l}");
+    assert_eq!(l["updates"], json!(3), "feed-only counts too: {l}");
+    let only = s.execute("marketplace.list", &json!({"updates": true})).unwrap();
+    assert_eq!(ids(&only), vec![both, idx], "{only}");
+    // Update All installs each from its own source: the feed's 2.0.0, not the index's 1.5.0
+    let r = s.execute("marketplace.updateAll", &json!({})).unwrap();
+    assert_eq!(r["waiting"], json!([]), "{r}");
+    assert_eq!(listed(&mut s, both).unwrap()["version"], "2.0.0");
+    assert_eq!(listed(&mut s, solo).unwrap()["version"], "2.0.0");
+    assert_eq!(listed(&mut s, idx).unwrap()["version"], "1.1.0");
+    assert!(marketplace::update_candidates(false).is_empty());
+    for id in [both, solo, idx] {
+        s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    }
+}
+
+/// the automatic pass installs a feed update only for a plug-in whose own box is on
+/// and only when the file asks for nothing new; one left for the user says why, once.
+#[test]
+fn the_automatic_pass_covers_feed_plugins_too() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let m = Market::new();
+    let (on, off) = ("test.market.feedauto", "test.market.feedmanual");
+    for id in [on, off] {
+        install_file(&mut s, &format!("{id}.wasm"), &feed_plugin(id, "1.0.0", json!({"catalog": true})));
+        serve_feed(&m, id, "1.1.0", &feed_plugin(id, "1.1.0", json!({"catalog": true})), json!(["catalog"]));
+    }
+    m.publish();
+    s.execute("plugin.setAutoUpdate", &json!({"id": on, "on": true})).unwrap();
+    assert!(marketplace::auto_update_wanted());
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![on], "{r}");
+    assert_eq!((listed(&mut s, on).unwrap()["version"].clone(), listed(&mut s, off).unwrap()["version"].clone()), (json!("1.1.0"), json!("1.0.0")));
+    // a version asking for more waits for the user, and isn't tried again
+    serve_feed(&m, on, "1.2.0", &feed_plugin(on, "1.2.0", json!({"catalog": true, "metadataWrite": true})), json!(["catalog", "metadataWrite"]));
+    crate::cmd::plugins::check_updates(Some(on), false).unwrap();
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([]), "{r}");
+    assert!(r["waiting"][0]["why"].as_str().unwrap().contains("asks for more"), "{r}");
+    assert_eq!(listed(&mut s, on).unwrap()["version"], "1.1.0");
+    let waiting = listed(&mut s, on).unwrap()["updates"]["waiting"].clone();
+    assert_eq!(waiting["version"], "1.2.0", "the Installed tab's page reads it: {waiting}");
+    assert_eq!(s.execute("marketplace.autoUpdate", &json!({})).unwrap()["waiting"], json!([]), "not tried again");
+    for id in [on, off] {
+        s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    }
 }

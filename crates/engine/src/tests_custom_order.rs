@@ -504,3 +504,36 @@ fn a_set_nested_too_deep_is_refused_and_leaves_nothing_behind() {
     assert_eq!(r["skipped"], 1);
     assert!(s.catalog.album_children(Some(AlbumId(id_of(r)))).is_empty(), "a set of only creations copies as an empty set");
 }
+
+/// Issue #2106: a collection put in order by hand opens in that order, whatever the sort was (the
+/// sort is the session's, so after an import or a restart it showed in capture-date order and the
+/// order looked lost). Leaving it puts the earlier sort back, unless a sort was chosen in between.
+#[test]
+fn a_hand_ordered_collection_opens_in_its_order_and_leaving_puts_the_sort_back() {
+    let mut s = Session::with_demo();
+    let (a, ids) = album(&mut s);
+    let rev: Vec<u64> = ids.iter().rev().copied().collect();
+    s.execute("album.setPhotoOrder", &json!({"album": a, "ids": rev})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    assert_eq!((s.sort.key, s.sort.ascending), (SortKey::Custom, true));
+    assert_eq!(shown(&mut s), rev);
+    // another hand-ordered collection keeps it; one without an order of its own puts the sort back
+    let plain = s.execute("album.create", &json!({"name": "Plain"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": plain, "ids": ids})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": plain})).unwrap();
+    assert_eq!((s.sort.key, s.sort.ascending), (SortKey::FileName, false));
+    // a sort chosen inside the collection stays when leaving
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    s.execute("library.sort", &json!({"key": "rating"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Rating);
+    // the sort chosen there wasn't Custom: opening it again shows its order again
+    s.execute("library.source", &json!({"kind": "album", "id": a})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    // Go Back goes through the same
+    s.execute("library.sourceBack", &json!({})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Rating);
+}

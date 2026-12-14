@@ -118,10 +118,10 @@ fn watch_preferences_are_checked_and_with_add_new_files_are_imported_at_once() {
     let p = s.execute("folder.watchPreferences", &json!({"poll": true, "intervalMinutes": 0, "newFiles": "add"})).unwrap();
     assert_eq!((p["poll"].as_bool(), p["intervalMinutes"].as_u64(), p["newFiles"].as_str()), (Some(true), Some(1), Some("add")));
     // hostile values are errors, never a panic, and change nothing
-    for bad in [json!({"newFiles": "maybe"}), json!({"intervalMinutes": -3}), json!({"intervalMinutes": "x"})] {
+    for bad in [json!({"newFiles": "maybe"}), json!({"intervalMinutes": -3}), json!({"intervalMinutes": "x"}), json!({"poll": "off"})] {
         assert!(s.execute("folder.watchPreferences", &bad).is_err(), "{bad}");
     }
-    assert_eq!(s.folder_watch.interval_minutes, 1);
+    assert_eq!((s.folder_watch.interval_minutes, s.folder_watch.poll), (1, true), "a bad `poll` is refused, not ignored");
     s.execute("folder.poll", &json!({})).unwrap();
     write_png(&dir.path("other/e.png"), 5);
     let r = s.execute("folder.poll", &json!({})).unwrap();

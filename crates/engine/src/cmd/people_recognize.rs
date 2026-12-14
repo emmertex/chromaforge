@@ -167,7 +167,6 @@ fn name_faces(s: &mut Session, faces: &[(PhotoId, FoundFace)], name: &str) -> Re
         return Ok(0);
     }
     s.commit(if named == 1 { "Name Face" } else { "Name Faces" }, Op::Batch { ops })?;
-    s.skip_auto_write = true;
     s.with_people(|st| examples.into_iter().for_each(|e| st.add_example(name, e))).map_err(crate::EngineError::Other)?;
     Ok(named)
 }

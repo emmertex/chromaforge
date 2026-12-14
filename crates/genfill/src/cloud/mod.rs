@@ -1,6 +1,6 @@
 //! Bring-your-own-key generative fill providers (`docs/generative-fill.md`): each provider's
-//! request/response shapes, costs, upload policies, and a client over [`lcc_fetch::http`]
-//! (pure-Rust TLS).
+//! request/response shapes, costs, upload policies, and a client over [`lcc_net`] (pure-Rust
+//! TLS).
 //!
 //! Nothing runs unattended: the engine calls [`generate`] only after the user clicked Generate and
 //! accepted the provider's terms in the consent dialog. Requests carry only the context crop and
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lcc_fetch::http::{self, HttpError, Limits, Url};
+use lcc_net::{Client, ClientConfig, Method, NetError, Stage, Url};
 use serde_json::{Value, json};
 
 use util::{Multipart, b64_decode, b64_encode, data_uri_bytes, png_decode_rgb, png_encode};
@@ -29,6 +29,8 @@ pub enum Provider {
     Stability,
     Bfl,
     Fal,
+    /// FLUX.2 [klein] 4B on this computer ([`crate::local`]): no key, no upload, no cost.
+    Local,
 }
 
 /// What a provider does with an upload, in plain words for the consent dialog.
@@ -75,7 +77,10 @@ pub struct Info {
     pub caveat: &'static str,
 }
 
-pub const ALL: [Provider; 4] = [Provider::OpenAi, Provider::Stability, Provider::Bfl, Provider::Fal];
+/// Every provider, this computer first.
+pub const ALL: [Provider; 5] = [Provider::Local, Provider::OpenAi, Provider::Stability, Provider::Bfl, Provider::Fal];
+/// The online services (a key, a consent, a price).
+pub const SERVICES: [Provider; 4] = [Provider::OpenAi, Provider::Stability, Provider::Bfl, Provider::Fal];
 
 impl Provider {
     pub fn from_id(id: &str) -> Option<Provider> {
@@ -88,7 +93,13 @@ impl Provider {
             Provider::Stability => &STABILITY,
             Provider::Bfl => &BFL,
             Provider::Fal => &FAL,
+            Provider::Local => &LOCAL,
         }
+    }
+
+    /// Runs on this computer: no key, no consent, nothing sent or paid for.
+    pub fn is_local(self) -> bool {
+        self == Provider::Local
     }
 
     fn base(self) -> &'static str {
@@ -97,6 +108,7 @@ impl Provider {
             Provider::Stability => "https://api.stability.ai",
             Provider::Bfl => "https://api.bfl.ai",
             Provider::Fal => "https://queue.fal.run",
+            Provider::Local => "http://127.0.0.1",
         }
     }
 
@@ -108,6 +120,7 @@ impl Provider {
             Provider::Stability => under("stability.ai"),
             Provider::Bfl => under("bfl.ai"),
             Provider::Fal => under("fal.run") || under("fal.media") || under("fal.ai"),
+            Provider::Local => false,
         }
     }
 }
@@ -116,6 +129,28 @@ impl Provider {
 /// 2026-12-09). `gpt-image-2` is deprecated (shutdown 2027-02-10, replacement this or `…-flare`); `gpt-image-1.5` shut
 /// down 2026-12-01.
 const OPENAI_MODEL: &str = "gpt-image-2.6-sunburst";
+
+/// FLUX.2 [klein] 4B through ONNX Runtime ([`crate::local`]).
+const LOCAL: Info = Info {
+    id: "local",
+    name: "This computer (FLUX.2 klein)",
+    fill_model: "FLUX.2 [klein] 4B",
+    remove_model: "FLUX.2 [klein] 4B",
+    edit_model: "FLUX.2 [klein] 4B",
+    max_side: 1024,
+    sizes: &[],
+    per_request: 1,
+    usd_per_image: 0.0,
+    key_url: "",
+    policy: Policy {
+        summary: "Runs on this computer: nothing is sent anywhere and nothing is paid for. The model (about 6.7 GB) is downloaded once, in Settings ▸ AI Models.",
+        url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+        trains_by_default: false,
+        checked: "2026-12-11",
+        provenance: "",
+    },
+    caveat: "Fast with a graphics card that has about 8 GB of memory; on the processor alone a fill takes minutes. Smaller and less exact than the online services.",
+};
 
 const OPENAI: Info = Info {
     id: "openai",
@@ -330,6 +365,8 @@ pub enum GenError {
     Network(String),
     /// Anything else the provider said.
     Provider(String),
+    /// Generating on this computer failed (the model is missing, can't load, ran out of memory…).
+    Local(String),
 }
 
 impl std::fmt::Display for GenError {
@@ -343,6 +380,7 @@ impl std::fmt::Display for GenError {
             GenError::Refused(e) => write!(f, "the provider declined to generate this: {e}"),
             GenError::Network(e) => write!(f, "could not reach the provider: {e}"),
             GenError::Provider(e) => write!(f, "the provider returned an error: {e}"),
+            GenError::Local(e) => write!(f, "{e}"),
         }
     }
 }
@@ -464,18 +502,16 @@ impl Control<'_> {
     }
 }
 
-impl Control<'_> {
-    fn limits(&self) -> Limits<'_> {
-        Limits { connect: Duration::from_secs(20), stall: self.stall, cancel: self.cancel }
-    }
-}
-
 /// Largest response read (base64 images of a few MP).
 const MAX_RESPONSE: usize = 96 * 1024 * 1024;
 
-fn net(e: HttpError, tries: u32) -> GenError {
+/// Largest request body sent (a generative-fill upload is a few MB).
+const MAX_REQUEST: usize = 64 * 1024 * 1024;
+
+fn net(e: NetError, tries: u32) -> GenError {
     match e {
-        HttpError::Cancelled => GenError::Cancelled,
+        NetError::Cancelled => GenError::Cancelled,
+        NetError::TooLarge(n) => GenError::Network(format!("the reply is over {} MB", n >> 20)),
         e if tries > 1 => GenError::Network(format!(
             "{e} (tried {tries} times, each on a new connection; if this keeps happening, a VPN, proxy or antivirus that inspects secure connections may be in the way)"
         )),
@@ -491,25 +527,63 @@ const READ_TRIES: u32 = 3;
 /// when it certainly never reached the provider (broke while sending, or the provider's TLS layer
 /// refused it), so it is never paid for twice.
 fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, ctl: &Control) -> Result<(u16, Vec<u8>), GenError> {
-    let limits = ctl.limits();
+    let verb = match method {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "DELETE" => Method::Delete,
+        _ => return Err(GenError::Network(format!("unsupported request method {method}"))),
+    };
+    if body.is_some_and(|b| b.len() > MAX_REQUEST) {
+        return Err(GenError::Network(format!("request body over {} MB", MAX_REQUEST >> 20)));
+    }
+    // no redirects: a provider's answer is read as it is
+    let client = Client::new(ClientConfig {
+        connect_timeout: Duration::from_secs(20),
+        stall_timeout: ctl.stall,
+        max_redirects: 0,
+        max_body: MAX_RESPONSE as u64,
+        ..ClientConfig::default()
+    })
+    .map_err(|e| net(e, 1))?;
+    lcc_net::with_cancel(ctl.cancel, |flag| call_with(&client, verb, url, headers, body, ctl, &flag))
+}
+
+fn call_with(
+    client: &Client,
+    method: Method,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    ctl: &Control,
+    flag: &std::sync::Arc<AtomicBool>,
+) -> Result<(u16, Vec<u8>), GenError> {
     let mut tries = 0u32;
     loop {
         tries += 1;
-        let once = || -> Result<(u16, Vec<u8>), (HttpError, http::Stage)> {
-            let mut r = http::request_staged(method, url, headers, body, &limits)?;
+        let once = || -> Result<(u16, Vec<u8>), (NetError, Stage)> {
+            let mut req = client.request(method, &url.to_string()).identity_encoding().cancel(flag.clone());
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            if let Some(b) = body {
+                // (the caller names the Content-Type in `headers`)
+                req = req.body("application/octet-stream", b.to_vec());
+            }
+            let r = req.send_staged()?;
             let status = r.status;
-            let bytes = r.read_to_end(MAX_RESPONSE, &limits).map_err(|e| (e, http::Stage::Receive))?;
+            let bytes = r.bytes().map_err(|e| (e, Stage::Receive))?;
             Ok((status, bytes))
         };
         let (e, stage) = match once() {
             Ok(r) => return Ok(r),
             Err(f) => f,
         };
-        let again = http::transient(&e) && if method == "GET" { tries < READ_TRIES } else { tries < 2 && http::not_delivered(&e, stage) };
+        let again = lcc_net::transient(&e) && if method == Method::Get { tries < READ_TRIES } else { tries < 2 && lcc_net::not_delivered(&e, stage) };
         if !again {
             return Err(net(e, tries));
         }
-        log::warn!("generative fill: {method} {} failed ({e}); trying again on a new connection", url.display());
+        log::warn!("generative fill: {} {} failed ({e}); trying again on a new connection", method.as_str(), url.display());
         // backoff before the next try, cancellable
         let until = Instant::now() + Duration::from_millis(400 * u64::from(tries));
         while Instant::now() < until {
@@ -613,11 +687,14 @@ fn openai_size(w: usize, h: usize) -> &'static str {
 
 /// Run one generation (module docs); results come back in the provider's sizes.
 pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
+    if p.is_local() {
+        return local(r, ctl);
+    }
     let key = key.trim();
     if key.is_empty() {
         return Err(GenError::NoKey);
     }
-    if r.width == 0 || r.height == 0 || r.rgb.len() != r.width * r.height * 3 || r.mask.len() != r.width * r.height {
+    if r.width == 0 || r.height == 0 || r.width.checked_mul(r.height) != Some(r.mask.len()) || r.mask.len().checked_mul(3) != Some(r.rgb.len()) {
         return Err(GenError::Provider("the crop and its mask differ in size".into()));
     }
     let text = r.prompt.trim();
@@ -642,6 +719,7 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
         Provider::Stability => (0..n).map(|i| stability(key, at, r, i, ctl)).collect(),
         Provider::Bfl => (0..n).map(|i| bfl(key, at, r, i, ctl, started)).collect(),
         Provider::Fal => fal(key, at, r, n, ctl, started),
+        Provider::Local => local(r, ctl),
     };
     out.map_err(|e| match e {
         GenError::Unauthorized(t) => GenError::Unauthorized(redact(&t, key)),
@@ -949,6 +1027,19 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
             FAL.fill_model,
             json!({"prompt": r.prompt.trim(), "image_url": img_uri, "mask_url": mask_uri, "num_images": n.min(FAL.per_request), "output_format": "png", "safety_tolerance": "2", "sync_mode": true, "seed": r.seed % 4_294_967_294}),
         )
+    }
+}
+
+/// [`Provider::Local`]: the model on this computer, where this build has it.
+fn local(r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
+    #[cfg(feature = "local")]
+    {
+        crate::local::generate(r, ctl.cancel, &|_, _| {})
+    }
+    #[cfg(not(feature = "local"))]
+    {
+        let _ = (r, ctl);
+        Err(GenError::Local("this build can't generate on this computer".into()))
     }
 }
 

@@ -893,16 +893,20 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
     let path = dir.to_string_lossy().to_string();
     let empty_start = files.is_empty();
     app.library_problem = Some(LibraryProblem { opening: true, pending_import: files, ..LibraryProblem::new(path.clone(), "") });
-    let started = crate::tasks::spawn(
+    let started = crate::tasks::spawn_with_handle(
         app,
         OPEN_LABEL,
-        // an activity row (TaskGuard) for the open's work off the interface's thread
-        crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("may upgrade the catalog's format on disk first")),
+        // an activity row (TaskGuard) for the open's work off the interface's thread, which says how far the read has
+        // come: the window above it can be left behind (another app in front), and the row stays (issue #2244)
+        ("library", lcc_engine::activity::Cancel::MustFinish("may upgrade the catalog's format on disk first"), lcc_engine::activity::Unit::Percent),
         // the catalog is read here too, off the interface's thread: on a large library that read
         // was a frame of seconds once the worker was done (#979)
-        move || {
-            lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
-            lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+        move |task| {
+            let open = move || {
+                lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
+                lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+            };
+            with_open_progress(&task, open)
         },
         move |app, _ctx, res: Result<lcc_engine::library::LoadedCatalog, String>| {
             if let Some(p) = app.library_problem.as_mut() {
@@ -934,6 +938,51 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
     {
         p.opening = false;
         p.error = e;
+    }
+}
+
+/// Run `open` (on the open's worker), keeping `task`'s row at how far the catalog's read has come
+/// ([`lcc_engine::library::open_progress`], or an upgrade's own progress) until it returns.
+fn with_open_progress<T>(task: &lcc_engine::activity::TaskHandle, open: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // (a thread that can't start leaves the row sweeping, as before)
+            let _ = std::thread::Builder::new().name("lc-open-progress".into()).spawn_scoped(scope, || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let fraction = match (lcc_engine::library::migration_progress(), lcc_engine::library::open_progress()) {
+                        (Some(m), _) => Some(m.fraction()),
+                        // (nothing measured: the row keeps what it last showed)
+                        (None, Some(o)) => o.measured().then(|| o.fraction()),
+                        (None, None) => None,
+                    };
+                    if let Some(f) = fraction.filter(|f| f.is_finite()) {
+                        task.progress((f.clamp(0.0, 1.0) * 1000.0).round() as u64, 1000);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+            // (set however `open` ends, a panic included: the scope waits for the thread above)
+            let _stop = StopOnDrop(&stop);
+            open()
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = task;
+        open()
+    }
+}
+
+/// Sets its flag when dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1024,7 +1073,9 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
 /// The window shown while the catalog opens on a worker thread ([`start_open`]): what would
 /// otherwise be a silent wait (a window that doesn't answer) while a format upgrade after an
 /// update makes its byte-verified copy, or a large store is read. An upgrade on the way moves
-/// the bar by its bytes copied; otherwise it sweeps until the library is there.
+/// the bar by its bytes copied; a read by the store's bytes and then its photo records, counted
+/// ([`opening_bar`]); before either it sweeps. The update's copy is mentioned only while one is
+/// made (issue #2244: every open of a large catalog said so).
 fn opening_window(ctx: &egui::Context, path: &str) {
     let t = Tokens::get(ctx);
     dim(ctx);
@@ -1045,32 +1096,59 @@ fn opening_window(ctx: &egui::Context, path: &str) {
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Opening your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is opening the catalog at")).color(t.text_label));
             ui.label(RichText::new(path).font(t.semibold(12.5)).color(t.text));
-            ui.label(
-                RichText::new(crate::i18n::tr(
+            // (the update's copy is said only while an update makes one: every other open is a read of the catalog)
+            let note = if progress.is_some() {
+                crate::i18n::tr(
                     "One moment. After an update, a copy of the catalog is kept and checked first; a large catalog takes a little \
                      while.",
-                ))
-                .color(t.text_dim),
-            );
-            let (frac, text) = match &progress {
-                Some(p) => (p.fraction(), crate::i18n::tr(p.phase.label()).to_string()),
-                None => {
-                    // nothing to measure yet: the bar sweeps back and forth so it is alive (the
-                    // window repaints while it is up, below)
-                    let x = (ctx.input(|i| i.time as f32) * 0.4).fract();
-                    (if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }, crate::i18n::tr("Starting…").to_string())
-                }
+                )
+            } else {
+                crate::i18n::tr("One moment: the catalog is being read. A large catalog takes a while, longer on an external or network drive.")
             };
-            let text = match &progress {
-                Some(p) if p.phase == lcc_engine::catalog::progress::MigrationPhase::Writing => {
-                    format!("{text}… {} / {}", p.done, p.total)
-                }
-                _ => format!("{text}…"),
-            };
+            ui.label(RichText::new(note).color(t.text_dim));
+            let (frac, text) = opening_bar(&progress, lcc_engine::library::open_progress().as_ref(), ctx.input(|i| i.time));
             let r = ui.add(egui::ProgressBar::new(frac).desired_width(440.0).text(RichText::new(text).font(t.font(11.5))));
             register(ui.ctx(), "progress:libraryOpening", r.rect);
         });
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+/// The opening window's bar (fraction, text): an upgrade's own progress, else how far the read of the catalog has come
+/// (its bytes, then its photo records, counted), else (nothing measured yet, `time` in seconds) a sweep: with what is read
+/// while the read has nothing to count (a store read in pieces before its photos, its tables after them).
+pub(crate) fn opening_bar(
+    migration: &Option<lcc_engine::catalog::progress::MigrationProgress>,
+    open: Option<&lcc_engine::catalog::progress::OpenProgress>,
+    time: f64,
+) -> (f32, String) {
+    use lcc_engine::catalog::progress::{MigrationPhase, OpenPhase};
+    let count = |n: u64| crate::panels::grid::group_digits(usize::try_from(n).unwrap_or(usize::MAX));
+    let sweep = || {
+        // the bar sweeps back and forth so it is alive (the window repaints while it is up)
+        let x = if time.is_finite() { (time * 0.4).rem_euclid(1.0) as f32 } else { 0.0 };
+        if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }
+    };
+    match (migration, open) {
+        (Some(p), _) => {
+            let label = crate::i18n::tr(p.phase.label());
+            let text =
+                if p.phase == MigrationPhase::Writing { format!("{label}… {} / {}", count(p.done), count(p.total)) } else { format!("{label}…") };
+            (p.fraction(), text)
+        }
+        (None, Some(o)) if !o.measured() => (sweep(), format!("{}…", crate::i18n::tr(o.phase.label()))),
+        (None, Some(o)) => {
+            let label = crate::i18n::tr(o.phase.label());
+            let text = match o.phase {
+                OpenPhase::Photos if o.total > 0 => format!("{label}… {} / {}", count(o.done), count(o.total)),
+                _ => {
+                    let pct = if o.total == 0 { 0.0 } else { (o.done as f64 / o.total as f64 * 100.0).clamp(0.0, 100.0) };
+                    format!("{label}… {pct:.0} %")
+                }
+            };
+            (o.fraction(), text)
+        }
+        (None, None) => (sweep(), crate::i18n::tr("Starting…").to_string()),
+    }
 }
 
 /// The blocking window (until a choice is made).

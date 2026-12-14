@@ -157,3 +157,67 @@ fn the_sync_collections_fit_a_phone_and_read_apart() {
     assert!(r.right() <= 400.0 + 0.5, "an album's choice is on screen: {r:?}");
     shot(&mut h, "sync-onboarding-collections");
 }
+
+/// Settings ▸ Sync on a phone: a paired device's address is typed, checked and saved to the pairings file; a bad
+/// one shows its error and saves nothing. This device's own addresses are listed with the port it remembered, each
+/// with a Copy button. The field takes the text as the soft keyboard sends it (`ui.text`).
+#[test]
+fn the_address_is_typed_checked_and_saved_and_this_devices_is_copyable() {
+    let dir = lcc_testkit::TempDir::new("lcc-sync-onboarding-address");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("peers.json");
+    lcc_engine::device_sync::testing::write_pairings_with_one_device(&path, "bb", "Desk");
+    let mut app = LccApp::new(lcc_engine::Session::with_demo().with_fs(), Services { png: None, ..Default::default() });
+    app.session.device_sync.store_path = Some(path.clone());
+    app.session.device_sync.port = Some(34000 + (std::process::id() % 2000) as u16);
+    let mut h = phone(app);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "sync".into() });
+    h.settle(SETTLE);
+    let saved = || lcc_engine::device_sync::testing::saved_port_and_address(&path);
+    let type_into = |h: &mut Headless, id: &str, text: &str| {
+        crate::settings_screen::reveal(h, id);
+        click(h, id);
+        let r = h.request("ui.key", json!({"key": "A", "cmd": true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        if text.is_empty() {
+            h.request("ui.key", json!({"key": "Backspace"}), T);
+        } else {
+            h.request("ui.text", json!({"text": text}), T);
+        }
+        let r = h.request("ui.key", json!({"key": "Enter"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+    };
+    let id = "field:syncAddress-bb";
+    crate::settings_screen::reveal(&mut h, id);
+    let r = rect(&h, id).unwrap_or_else(|| panic!("no {id}"));
+    assert!(r.right() <= 400.0 + 0.5 && r.width() > 60.0, "{id} fits the phone's screen: {r:?}");
+    // the port this device listens on was picked and remembered
+    let port = h.app.peer_sync.status_port().filter(|p| *p > 0).expect("the listening port is in the status");
+    assert_eq!(saved().0.map(u64::from), Some(port), "the port is saved for the next start");
+    // this device's addresses (none on a machine with no network) are listed with it, ready to copy
+    let addresses = h.app.peer_sync.addresses_in_status();
+    for a in addresses.iter().take(1) {
+        assert!(a.ends_with(&format!(":{port}")), "{a}");
+        let copy = format!("button:syncCopyAddress-{a}");
+        crate::settings_screen::reveal(&mut h, &copy);
+        click(&mut h, &copy);
+        assert_eq!(h.view.clipboard, *a, "Copy puts the address on the clipboard");
+    }
+    shot(&mut h, "sync-address-port");
+
+    // bad input: the error shows and nothing is saved
+    type_into(&mut h, "field:syncAddress-bb", "desk");
+    assert!(has(&h, "error:sync-address:bb"), "an address with no port is refused");
+    type_into(&mut h, "field:syncAddress-bb", "desk:70000");
+    assert!(has(&h, "error:sync-address:bb"), "a port past 65535 is refused");
+    assert_eq!(saved().1, None, "nothing was saved");
+
+    // good input is saved, normalised, and the errors go
+    type_into(&mut h, "field:syncAddress-bb", " desk.example.ts.net:4711 ");
+    assert!(!has(&h, "error:sync-address:bb"));
+    assert_eq!(saved(), (Some(port as u16), Some("desk.example.ts.net:4711".to_string())));
+    // emptied: no address, and the port stays
+    type_into(&mut h, "field:syncAddress-bb", "");
+    assert_eq!(saved(), (Some(port as u16), None));
+}

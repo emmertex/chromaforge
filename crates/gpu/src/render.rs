@@ -1470,6 +1470,7 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         let m = local::wb_matrix_for(info, s);
         let mut p = vec![m.is_some() as u32];
         p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        p.push(local::wb_floors(s.process.process()) as u32);
         let out = cx.gpu.buffer(n * 3);
         map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
@@ -2757,14 +2758,25 @@ fn mask_plane(
                     None
                 }
                 None => {
-                    // no kernel: evaluate on the CPU
-                    let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
-                    let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-                    let mut v = lcc_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
-                    if comp.invert {
-                        v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                    if let Some(auto) = lcc_pipeline::masks::auto_grid_alpha(&comp.shape, frame, w, h, plan.mattes.as_deref()) {
+                        // an AI selection: its grid is enlarged here, and the card snaps its edges to the photo's
+                        let coarse = cx.gpu.upload(&auto.coarse.data);
+                        let eps = lcc_pipeline::masks::AUTO_EDGE_EPS;
+                        let snapped = guided_cross(cx, &prep.log_l, &coarse, w, h, auto.sigma, eps, Combine::Mix(1.0));
+                        if auto.complement != comp.invert {
+                            cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, None, Some(&snapped)], groups1(n));
+                        }
+                        Some(snapped)
+                    } else {
+                        // no kernel: evaluate on the CPU
+                        let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
+                        let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
+                        let mut v = lcc_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
+                        if comp.invert {
+                            v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                        }
+                        Some(cx.gpu.upload(&v.data))
                     }
-                    Some(cx.gpu.upload(&v.data))
                 }
             };
             let cbuf = plane.as_ref().unwrap_or(comp_plane);

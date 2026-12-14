@@ -31,7 +31,7 @@ fn truth() -> (Model, Vec<[f32; 2]>) {
             [x, y]
         }))
         .collect();
-    (Model { cm: [cm1, cm2], fm: Some(fm), hsm: Some([t.clone(), t]), raw_baseline: 0.0 }, tone)
+    (Model { cm: [cm1, cm2], fm: Some(fm), hsm: Some([t.clone(), t]), raw_baseline: 0.0, dng_baseline: None }, tone)
 }
 
 fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
@@ -91,7 +91,8 @@ fn fit_recovers_a_known_profile() {
 
 /// Issue #1485: Lightroom renders a raw without colour tags (a CR2) as bright as the converted DNG of the same camera,
 /// whose `BaselineExposure` carries the converter's per-model baseline. Fitted on both kinds, the calibration carries
-/// that baseline for the raws; fitted on raws alone it can't tell it from the tone curve and carries none.
+/// that baseline for the raws; fitted on raws alone it can't tell it from the tone curve, carries none, and has
+/// converted DNGs drop their own instead (the tone holds it already).
 #[test]
 fn fit_finds_the_raw_baseline_from_dngs_and_raws() {
     let (model, tone) = truth();
@@ -114,12 +115,15 @@ fn fit_finds_the_raw_baseline_from_dngs_and_raws() {
     cal.validate().unwrap();
     let b = cal.camera.raw_baseline_exposure.expect("a raw baseline from a mixed set");
     assert!((b - BASELINE).abs() <= 0.05, "fitted {b}, want {BASELINE}");
+    assert_eq!(cal.camera.dng_baseline_exposure, None, "a mixed set's DNGs keep their own baseline");
     let e = &cal.evidence.looks[0];
     assert!(e.after.median < 1.5, "{e:?}");
     // raws only: no baseline
     let raws: Vec<PhotoSamples> = synthetic(&lr, &lut);
     let cal = fit(&raws, &FitOptions { contributor: Some("Test".into()), rounds: 1, ..Default::default() }).unwrap();
     assert_eq!(cal.camera.raw_baseline_exposure, None);
+    assert_eq!(cal.camera.dng_baseline_exposure, Some(0.0), "DNGs drop the baseline the tone holds already");
+    cal.validate().unwrap();
 }
 
 #[test]

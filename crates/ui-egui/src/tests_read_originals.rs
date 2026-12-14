@@ -70,6 +70,20 @@ fn unread_originals_are_read_in_the_background_and_an_offline_one_is_not_retried
     crate::read_originals::wake(&mut app);
     crate::read_originals::tick(&mut app);
     assert!(app.tasks.is_empty(), "an import's wake-up doesn't retry it either");
+
+    // issue #2236: nor does the next launch (the library is opened again: its reader starts afresh, and the record
+    // of the original that is away is read back from the library folder)
+    app.session.close_library().unwrap();
+    app.session.open_library(dir.0.join("lib"), false).unwrap();
+    let started = std::time::Instant::now();
+    while !app.ui.originals.settled() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the record was never read back");
+        crate::read_originals::tick(&mut app);
+        assert!(app.tasks.is_empty(), "the original that is away is not read again at every launch");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.ui.originals.tried(ids[2]), "left out because it was away when last tried");
+    assert!(app.session.catalog.photo(ids[2]).unwrap().content_hash.is_none());
 }
 
 #[test]

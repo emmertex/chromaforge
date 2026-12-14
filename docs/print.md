@@ -2,6 +2,29 @@
 
 UI: `crates/ui-egui/src/print_ui.rs`; backend: `crates/print`; layout: `crates/layout`. Outputs PDF, JPEG, IPP/IPPS (CUPS on Linux/macOS), or Windows Print Spooler (`lcc-winspool`, GDI).
 
+## One print path (#2065)
+
+The Print module is the only print implementation; the File ▸ Print dialog that came in with upstream merges (`crates/engine/src/print/`, `print_color.rs`, `print_pdf.rs`, the `print.set`/`print.cell.*`/`print.exportPdf`/`print.template.*` commands, `print_view.rs`) is gone.
+
+| Entry point | Does |
+|---|---|
+| `dialog.print` (File ▸ Print… / Printer…, Print ▸ Print…, ⌘P) | Outside the module: `module.print`. In it: `printui.print` (the Print button: printer or file per Print Job). |
+| `app.print` (Print to PDF) | `printui.print {destination: "pdf", path?}`; the module's own destination is left alone. |
+| `print.render` (headless, `crates/engine/src/creations.rs`) | Built-in layout template or layout JSON → JPEG/PNG pages or vector PDF. `dpi` is a positive number: JPEG/PNG refuse more than 2400 before rendering anything, a PDF clamps it to 36–1200. A multi-page JPEG/PNG gets `-001`, `-002`… before the extension (`creations::numbered_page_path`, the one numbering rule; the Print module's JPEG destination uses it with `-1` and a default `.jpg`) and every page file is checked against the originals before the first is written. `cropMarks` (PDF only) always applies: the call has no print settings, so the page is a Single Image. Reply `{pages: [...], warnings}`. |
+| `export.contactSheet` (headless; File ▸ More Exports ▸ Contact Sheet PDF…) | `ContactSheetOptions` (`paper` = any `lcc_print::job::PAPERS` key or customary name, `landscape`, `columns` 1–8, `rows` 1–10, `captions`) → Single Image / Contact Sheet `PrintSettings` (9 pt gutters, `{Filename}` photo info, 150 ppi) → `lcc_print::output::to_pdf`. Any other parameter is refused with a pointer to the module. |
+| `print.template.import` | Always fails: `.lcprint` files (the old dialog's templates) are unsupported; dropping one on the window says the same and imports nothing. |
+
+Saved dialog templates in a library's `prefs.json` (`printTemplates`, `printTemplateFolders`) are not used by the Print module, but are kept as read and written back unchanged (an older version still finds them). While the shared store (`Library Store/shared.json`) holds the settings, the lists of every library that joins it are merged into the store's by name: the same template once (names compared as written, a trailing number such as " 2" ignored), a name clash ignoring ASCII case kept as "name 2", folders once ignoring case, new ones after the existing ones in file order, at most 2000 entries per list (`store.mergeLibraries` and `store.gatherPresets` say how many were left out: `printEntriesLeftOut`; the library's own file keeps them until it keeps its own copy). The templates count among the presets a merge adds; the folders do not.
+
+Not carried over from the old dialog: Auto Layout (Picture Package packing covers part of it), New Page / editing the cells of a second Custom Package page (the Print module edits page 1; pages of an imported Lightroom Saved Print print but cannot be selected), Export Template to a file (templates live in `print.json`), the Page Grid overlay (Snap ▸ Grid draws its own grid on a Custom Package), *Managed by Printer (Adobe RGB)* (pick an ICC profile for a wide gamut), the 2×2, 3.5×5, 4×5 and 3×3 cell presets (cells can be sized by hand), and *pt* in the Units picker (`printui.guides {units: "pt"}` still takes it).
+
+## Layout features
+
+- **Papers:** `lcc_print::job::PAPERS` (US, ISO A, photo sizes and the Japanese L判, 2L判, KG判, はがき, 往復はがき, 六切, 四切, 名刺; `paper()` also takes the customary names).
+- **Crop Marks** (Single Image / Contact Sheet): trim marks around the page in PDF output.
+- **Cut Guides** (Picture and Custom Package, `options.cutGuides`: `off`, `lines`, `cropMarks`): graphic cells added by `PrintSettings::build` under every other cell, black (white on a dark page). Lines run along every photo edge across the page and show in the gaps; crop marks sit outside each photo corner. Preview, PDF and JPEG draw the same cells.
+- **Snap** (Guides panel, `printui.guides {snap: off|cells|grid, gridSize, unit?}`, persisted in `print.json`): Custom Package cells snap while dragged or resized to page edges, margins, centre lines, guides and other cells (`cells`, default) or to a grid every `gridSize` from the margins' top-left corner (`lcc_layout::snap::SnapTargets::grid`, at most 4,002 lines per axis: 4,000 steps, the first line and the far edge). The grid is drawn on a Custom Package while Guides are shown (and only when its lines are at least 4 pixels apart). `printui.guides {gridSize}` is in the panel's units, or in `unit` (`in`, `cm`, `mm`, `pt`) when given; the size must come to 1–720 pt. `printui.state` and `print.json` report and store it in points (`guides.gridSizeUnit: "pt"`), so send `{gridSize: <reported>, unit: "pt"}` to put it back. A call with any part refused changes none of its parts: a `gridSize` outside 1–720 pt (the limits hold in any `unit`, to a thousandth of a point), a flag (`show`, `rulers`, `margins`, `cells`, `bleed`, `dimensions`) that is not `true`/`false`, an unknown `units`, `snap` or `unit`, and a `unit` without a `gridSize` are refused; a key the command does not know is ignored. Without `unit`, a `gridSize` is in the call's `units`, else in the units the panel shows.
+
 ## Persistence (`Chromaforge/print.json`)
 
 Stores user templates, active print settings/template, chosen printer URI, CUPS server, `trustedCertificates`, `trustOnFirstUse`. Updated on `printui.*` commands or panel slider/control release. Damaged file is logged and ignored (resets to default template).

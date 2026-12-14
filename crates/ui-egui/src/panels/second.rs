@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use egui::{Color32, Rect, Sense, pos2, vec2};
-use lcc_catalog::{Catalog, Filter, Flag, Photo, PhotoId, RatingOp, Source};
-use serde::{Deserialize, Serialize};
+use lcc_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -14,135 +13,13 @@ const SLIDE_SECONDS: f64 = 4.0;
 /// Max photos the secondary grid draws ("Showing n of m" when more); Survey uses the main window's
 /// [`super::compare::SURVEY_MAX`].
 const MAX_TILES: usize = 200;
-/// Longest filter text kept, in characters.
-const MAX_FILTER_TEXT: usize = 200;
 const BAR_H: f32 = 30.0;
 const FILM_H: f32 = 84.0;
 
-/// Secondary window filter: search text, minimum rating, picks only. Narrows Grid, filmstrip and Slideshow (not
-/// Loupe/Compare/Survey); the catalog's own filter decides ([`SecondFilter::to_filter`]), so text matches as in grid.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct SecondFilter {
-    pub text: String,
-    pub rating: u8,
-    pub picks: bool,
-}
-
-impl SecondFilter {
-    fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.rating == 0 && !self.picks
-    }
-
-    /// Equivalent library filter: text as the search box reads it (every word against file name, title, caption,
-    /// keywords, camera, lens…, `rating:3`-style fields), rating or more, picks only.
-    pub fn to_filter(&self) -> Filter {
-        Filter {
-            text: self.text.trim().to_string(),
-            rating: self.rating,
-            rating_op: RatingOp::AtLeast,
-            flag: self.picks.then_some(Flag::Pick),
-            ..Default::default()
-        }
-    }
-}
-
-/// `second.filter {text?, rating?: 0..5, picks?: bool, clear?: bool}`. All values are checked before any applies (a
-/// refusal leaves the filter unchanged); `null` leaves a value alone. Result is the filter, `truncated: true` when the
-/// text exceeded [`MAX_FILTER_TEXT`] and was cut.
-pub fn set_filter(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
-    let clear = match given("clear") {
-        None => false,
-        Some(v) => v.as_bool().ok_or("second.filter: clear is true or false")?,
-    };
-    let text = match given("text") {
-        None => None,
-        Some(v) => Some(v.as_str().ok_or("second.filter: text is a string")?),
-    };
-    let rating = match given("rating") {
-        None => None,
-        Some(v) => Some(v.as_u64().filter(|r| *r <= 5).ok_or("second.filter: rating is 0..5")?),
-    };
-    let picks = match given("picks") {
-        None => None,
-        Some(v) => Some(v.as_bool().ok_or("second.filter: picks is true or false")?),
-    };
-    let mut f = if clear { SecondFilter::default() } else { app.ui.second_filter.clone() };
-    let mut truncated = false;
-    if let Some(t) = text {
-        f.text = t.chars().take(MAX_FILTER_TEXT).collect();
-        truncated = t.chars().nth(MAX_FILTER_TEXT).is_some();
-    }
-    if let Some(r) = rating {
-        f.rating = u8::try_from(r).unwrap_or(5);
-    }
-    if let Some(b) = picks {
-        f.picks = b;
-    }
-    app.ui.second_filter = f;
-    let mut out = json!(app.ui.second_filter);
-    if let (true, Value::Object(fields)) = (truncated, &mut out) {
-        fields.insert("truncated".into(), json!(true));
-    }
-    Ok(out)
-}
-
-/// A [`SecondFilter`] ready to test photos. The catalog filter also decides view membership (Recently Deleted, browsed
-/// folder); this window's list is already the view, so only text, rating and pick are asked.
-struct Matcher {
-    live: Filter,
-    deleted: Filter,
-}
-
-impl Matcher {
-    fn new(f: &SecondFilter) -> Self {
-        let live = f.to_filter();
-        Matcher { deleted: Filter { deleted: true, ..live.clone() }, live }
-    }
-
-    fn passes(&self, p: &Photo, cat: &Catalog) -> bool {
-        if p.deleted {
-            return self.deleted.matches(p, cat);
-        }
-        // a browsed photo (Folder view) only matches a filter that names its folder
-        if p.local
-            && let Source::File { path } = &p.source
-            && let Some((dir, _)) = path.rsplit_once(['/', '\\'])
-        {
-            return Filter { folder: Some(dir.to_string()), ..self.live.clone() }.matches(p, cat);
-        }
-        self.live.matches(p, cat)
-    }
-}
-
-/// Filter result for one generation of the visible photos.
-#[derive(Clone)]
-struct Passed {
-    generation: u64,
-    filter: SecondFilter,
-    ids: Arc<[PhotoId]>,
-}
-
-/// Visible photos passing the secondary filter, shared not copied (no filter: the library's own list). The answer is
-/// kept until the visible photos change (any catalog edit = new generation) or the filter does.
-pub fn passing(app: &mut LccApp, ctx: &egui::Context) -> Arc<[PhotoId]> {
-    let (generation, all) = app.session.visible_shared();
-    if app.ui.second_filter.is_empty() {
-        return all;
-    }
-    let key = egui::Id::new("second-window-passing");
-    if let Some(kept) = ctx.data(|d| d.get_temp::<Passed>(key))
-        && kept.generation == generation
-        && kept.filter == app.ui.second_filter
-    {
-        return kept.ids;
-    }
-    let matcher = Matcher::new(&app.ui.second_filter);
-    let cat = &app.session.catalog;
-    let ids: Arc<[PhotoId]> = all.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| matcher.passes(p, cat))).collect();
-    ctx.data_mut(|d| d.insert_temp(key, Passed { generation, filter: app.ui.second_filter.clone(), ids: ids.clone() }));
-    ids
+/// The photos the main window shows (its source and filters), shared not copied: Grid, the filmstrip and Slideshow
+/// list these, whichever module is on screen.
+fn passing(app: &mut LccApp) -> Arc<[PhotoId]> {
+    app.session.visible_shared().1
 }
 
 /// First `max` of `ids` (all when fewer): what the grid draws.
@@ -324,11 +201,7 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_H));
     area.min.y = bar.bottom();
     mode_bar(app, ui, bar);
-    if app.ui.second_mode == SecondMode::Grid {
-        let fb = Rect::from_min_size(pos2(full.left(), area.top()), vec2(full.width(), BAR_H));
-        area.min.y = fb.bottom();
-        filter_bar(app, ui, fb);
-    }
+    // filmstrip (not under the grid or the slideshow)
     let film_on = app.ui.second_filmstrip && !matches!(app.ui.second_mode, SecondMode::Grid | SecondMode::Slideshow);
     if film_on && film_fits(area.height()) {
         let film = Rect::from_min_max(pos2(full.left(), full.bottom() - FILM_H), full.max);
@@ -367,39 +240,9 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
     }
 }
 
-fn filter_bar(app: &mut LccApp, ui: &mut egui::Ui, fb: Rect) {
-    ui.painter().rect_filled(fb, 0.0, Color32::from_gray(32));
-    let mut f = app.ui.second_filter.clone();
-    let mut x = fb.left() + 8.0;
-    let r = Rect::from_min_size(pos2(x, fb.top() + 4.0), vec2(180.0, BAR_H - 8.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-        crate::text_field::TextField::singleline("field:secondFilterText", &mut f.text)
-            .hint(crate::i18n::tr("Search Photos"))
-            .width(r.width())
-            .show(ui);
-    });
-    x = r.right() + 12.0;
-    for n in 0..=5u8 {
-        let label = if n == 0 { crate::i18n::tr("Any").to_string() } else { format!("≥{}", "★".repeat(n as usize)) };
-        let w = 16.0 + ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(11.0), Color32::WHITE).size().x;
-        let r = Rect::from_min_size(pos2(x, fb.top() + 4.0), vec2(w, BAR_H - 8.0));
-        if ui.put(r, egui::Button::new(egui::RichText::new(label).size(11.0)).selected(f.rating == n)).clicked() {
-            f.rating = n;
-        }
-        register(ui.ctx(), format!("secondFilterRating:{n}"), r);
-        x = r.right() + 3.0;
-    }
-    let r = Rect::from_min_size(pos2(x + 10.0, fb.top() + 4.0), vec2(90.0, BAR_H - 8.0));
-    ui.put(r, egui::Checkbox::new(&mut f.picks, crate::i18n::tr("Picks only")));
-    register(ui.ctx(), "check:secondFilterPicks", r);
-    if f != app.ui.second_filter {
-        run(app, ui.ctx(), "second.filter", json!({"text": f.text, "rating": f.rating, "picks": f.picks}));
-    }
-}
-
 fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, film: Rect) {
     ui.painter().rect_filled(film, 0.0, Color32::from_gray(20));
-    let photos = passing(app, ui.ctx());
+    let photos = passing(app);
     let side = film.height() - 12.0;
     let active = app.session.active();
     // keep the active photo in view: strip starts so it sits near the middle (searched in the whole list)
@@ -455,11 +298,11 @@ fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
             Shown { photos, total }
         }
         SecondMode::Grid => {
-            let all = passing(app, ctx);
+            let all = passing(app);
             Shown { photos: first_of(&all, MAX_TILES).to_vec(), total: all.len() }
         }
         SecondMode::Slideshow => {
-            let all = passing(app, ctx);
+            let all = passing(app);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SLIDE_SECONDS / 4.0));
             let i = ((now / SLIDE_SECONDS) as usize) % all.len().max(1);
             one(all.get(i).copied())
@@ -571,157 +414,20 @@ mod tests {
         LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() })
     }
 
-    fn set(app: &mut LccApp, p: Value) -> Value {
-        set_filter(app, &p).unwrap_or_else(|e| panic!("{p}: {e}"))
-    }
-
     fn exec(app: &mut LccApp, command: &str, p: Value) {
         app.session.execute(command, &p).unwrap_or_else(|e| panic!("{command} {p}: {e}"));
-    }
-
-    /// What the library grid shows for filter `p`.
-    fn grid(app: &mut LccApp, p: Value) -> Vec<PhotoId> {
-        exec(app, "library.clearFilter", json!({}));
-        exec(app, "library.filter", p);
-        let shown = app.session.visible_cloned();
-        exec(app, "library.clearFilter", json!({}));
-        shown
     }
 
     fn ids(n: usize) -> Vec<PhotoId> {
         (0..n as u64).map(PhotoId).collect()
     }
 
-    /// Same query finds the same photos here as in the grid: text across title, keywords, camera etc. (not file name
-    /// alone), minimum rating, picks, and all three.
+    /// The second window lists the main window's own photo list, not a copy of it.
     #[test]
-    fn the_same_query_finds_the_same_photos_here_and_in_the_grid() {
+    fn the_second_windows_list_is_the_main_windows_own() {
         let mut app = app();
-        let ctx = egui::Context::default();
-        let all = app.session.visible_cloned();
-        assert!(all.len() >= 8, "the demo library has photos to tell apart");
-        let title = app.session.catalog.photo(all[2]).map(|p| p.meta.title.clone()).unwrap_or_default();
-        let camera = app.session.catalog.photo(all[3]).map(|p| p.meta.camera.clone()).unwrap_or_default();
-        let keyword = app.session.catalog.photo(all[4]).and_then(|p| p.meta.keywords.first().cloned()).unwrap_or_default();
-        assert!(!title.is_empty() && !camera.is_empty() && !keyword.is_empty());
-        let name = app.session.catalog.photo(all[1]).map(|p| p.file_name.clone()).unwrap_or_default();
-        let mut differing = 0;
-        for (text, rating, picks) in [
-            (title.as_str(), 0u8, false),
-            (camera.as_str(), 0, false),
-            (keyword.as_str(), 0, false),
-            (&name[..5], 0, false),
-            ("", 3, false),
-            ("", 0, true),
-            ("", 4, true),
-            (title.as_str(), 3, false),
-            ("  lc  ", 0, false),
-            ("rating:4", 0, false),
-            ("no photo has this word", 0, false),
-        ] {
-            exec(&mut app, "library.clearFilter", json!({}));
-            let (mut asked, mut want) = (json!({"clear": true, "text": text, "rating": rating, "picks": picks}), json!({"text": text}));
-            if rating > 0 {
-                want["rating"] = json!(rating);
-            }
-            if picks {
-                want["flag"] = json!("pick");
-            }
-            set(&mut app, asked.take());
-            let here = passing(&mut app, &ctx).to_vec();
-            let there = grid(&mut app, want.clone());
-            assert_eq!(here, there, "{text:?} rating {rating} picks {picks}: this window vs the grid");
-            if here.len() != all.len() {
-                differing += 1;
-            }
-        }
-        assert!(differing >= 8, "the queries tell photos apart, so the comparison means something");
-        // regression: the old file-name-only search found nothing for a title
-        set(&mut app, json!({"clear": true, "text": title}));
-        assert!(passing(&mut app, &ctx).contains(&all[2]));
-    }
-
-    /// Recently Deleted is its own view: a filter set here still lists the view's deleted photos, not none.
-    #[test]
-    fn a_filter_keeps_the_deleted_photos_of_the_recently_deleted_view() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let all = app.session.visible_cloned();
-        let doomed = all[1];
-        let title = app.session.catalog.photo(doomed).map(|p| p.meta.title.clone()).unwrap_or_default();
-        exec(&mut app, "photo.delete", json!({"ids": [doomed.0]}));
-        exec(&mut app, "library.source", json!({"kind": "recentlyDeleted"}));
-        assert_eq!(app.session.visible_cloned(), vec![doomed]);
-        set(&mut app, json!({"clear": true, "text": title}));
-        assert_eq!(passing(&mut app, &ctx).to_vec(), vec![doomed], "the deleted photo still passes its own query");
-        set(&mut app, json!({"text": "no photo has this word"}));
-        assert!(passing(&mut app, &ctx).is_empty());
-    }
-
-    /// Kept for one generation of visible photos and one filter, recomputed when either changes; no filter = the
-    /// library's own list, not a copy.
-    #[test]
-    fn the_filtered_list_is_shared_and_kept_until_the_photos_or_the_filter_change() {
-        let mut app = app();
-        let ctx = egui::Context::default();
         let own = app.session.visible_shared().1;
-        assert!(Arc::ptr_eq(&passing(&mut app, &ctx), &own), "no filter: the library's own list");
-        set(&mut app, json!({"rating": 3}));
-        let a = passing(&mut app, &ctx);
-        assert!(Arc::ptr_eq(&a, &passing(&mut app, &ctx)), "kept for the same photos and filter");
-        set(&mut app, json!({"rating": 4}));
-        let b = passing(&mut app, &ctx);
-        assert!(!Arc::ptr_eq(&a, &b) && a.len() > b.len(), "another filter: another answer");
-        // a catalog edit is a new generation: the photo now rated passes
-        let all = app.session.visible_cloned();
-        let low = all.iter().copied().find(|id| app.session.catalog.photo(*id).is_some_and(|p| p.rating < 4)).unwrap_or(all[0]);
-        exec(&mut app, "photo.rate", json!({"ids": [low.0], "rating": 5}));
-        let c = passing(&mut app, &ctx);
-        assert!(c.contains(&low) && c.len() == b.len() + 1, "{} then {}", b.len(), c.len());
-    }
-
-    /// `second.filter` checks every value before changing any (refusal leaves the filter as it was); wrong-kind value
-    /// refused, not ignored; `null` leaves a value alone; `clear` resets first.
-    #[test]
-    fn the_filter_command_is_all_or_nothing() {
-        let mut app = app();
-        set(&mut app, json!({"text": "abc", "rating": 2, "picks": true}));
-        let was = app.ui.second_filter.clone();
-        assert_eq!(was, SecondFilter { text: "abc".into(), rating: 2, picks: true });
-        for bad in [
-            json!({"text": "zzz", "rating": 9}),
-            json!({"clear": true, "text": "zzz", "rating": 6}),
-            json!({"picks": false, "rating": -1}),
-            json!({"text": 5}),
-            json!({"picks": "yes"}),
-            json!({"clear": 1, "text": "zzz"}),
-            json!({"text": "zzz", "rating": 2.5}),
-        ] {
-            assert!(set_filter(&mut app, &bad).is_err(), "{bad}");
-            assert_eq!(app.ui.second_filter, was, "{bad}: refused with the filter unchanged");
-        }
-        // rating edges
-        assert_eq!(set(&mut app, json!({"rating": 5}))["rating"], 5);
-        assert!(set_filter(&mut app, &json!({"rating": 6})).is_err());
-        assert_eq!(set(&mut app, json!({"rating": 0}))["rating"], 0);
-        // null leaves each alone; clear resets before the rest applies
-        let kept = set(&mut app, json!({"text": null, "rating": null, "picks": null, "clear": null}));
-        assert_eq!((kept["text"].as_str(), kept["picks"].as_bool()), (Some("abc"), Some(true)));
-        let cleared = set(&mut app, json!({"clear": true, "rating": 3}));
-        assert_eq!((cleared["text"].as_str(), cleared["rating"].as_u64(), cleared["picks"].as_bool()), (Some(""), Some(3), Some(false)));
-        set(&mut app, json!({"clear": true}));
-        assert_eq!(app.ui.second_filter, SecondFilter::default());
-    }
-
-    /// Text cut at 200 chars with `truncated`: 199 and 200 kept whole, 201 cut to 200.
-    #[test]
-    fn the_filter_text_is_cut_at_200_characters_and_says_so() {
-        let mut app = app();
-        for (n, kept, cut) in [(199, 199, false), (200, 200, false), (201, 200, true), (0, 0, false)] {
-            let r = set(&mut app, json!({"text": "é".repeat(n)}));
-            assert_eq!(r["text"].as_str().map(|t| t.chars().count()), Some(kept), "{n}");
-            assert_eq!(r.get("truncated").and_then(Value::as_bool).unwrap_or(false), cut, "{n}");
-        }
+        assert!(Arc::ptr_eq(&passing(&mut app), &own), "the library's own list");
     }
 
     /// Grid draws the first `MAX_TILES`, all below that: one below the cap, at it, one over.
@@ -853,43 +559,8 @@ mod tests {
         for (now, i) in [(0.0, 0usize), (SLIDE_SECONDS - 0.01, 0), (SLIDE_SECONDS, 1), (SLIDE_SECONDS * all.len() as f64, 0)] {
             assert_eq!(shown(&mut app, &ctx, now).photos, vec![all[i]], "t = {now}");
         }
-        set(&mut app, json!({"text": "no photo has this word"}));
-        assert!(shown(&mut app, &ctx, 12.0).photos.is_empty());
-    }
-
-    /// A browsed photo (Folder view: `local`, never in the library) passes by its own folder as in the grid; refused
-    /// when it fails the filter; a Windows path is cut at its `\\`.
-    #[test]
-    fn a_browsed_photo_passes_the_filter_by_its_own_folder() {
-        use lcc_catalog::{Op, Photo};
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let browse = |app: &mut LccApp, path: &str, rating: u8| {
-            let id = app.session.catalog.alloc_photo_id();
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
-            let mut p = Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
-            p.local = true;
-            p.rating = rating;
-            app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap_or_else(|e| panic!("{path}: {e}"));
-            id
-        };
-        let (good, poor, elsewhere) =
-            (browse(&mut app, "/pics/trip/a.jpg", 4), browse(&mut app, "/pics/trip/b.jpg", 1), browse(&mut app, "/pics/other/c.jpg", 5));
-        let (win_good, win_poor) = (browse(&mut app, "C:\\pics\\win\\w1.jpg", 5), browse(&mut app, "C:\\pics\\win\\w2.jpg", 0));
-        for (folder, all, passes) in [("/pics/trip", vec![good, poor], vec![good]), ("C:\\pics\\win", vec![win_good, win_poor], vec![win_good])] {
-            exec(&mut app, "library.clearFilter", json!({}));
-            exec(&mut app, "library.filter", json!({"folder": folder}));
-            let mut view = app.session.visible_cloned();
-            view.sort();
-            assert_eq!(view, all, "{folder}: the folder view holds the browsed photos (and not {elsewhere:?})");
-            set(&mut app, json!({"clear": true}));
-            assert_eq!(passing(&mut app, &ctx).len(), all.len(), "{folder}: no filter, all of them");
-            set(&mut app, json!({"rating": 3}));
-            assert_eq!(passing(&mut app, &ctx).to_vec(), passes, "{folder}: a browsed photo is tested by its own folder, not refused as out of view");
-            // the grid shows the same for that query in that folder
-            exec(&mut app, "library.filter", json!({"folder": folder, "rating": 3}));
-            assert_eq!(app.session.visible_cloned(), passes, "{folder}: the grid");
-        }
+        exec(&mut app, "library.filter", json!({"text": "no photo has this word"}));
+        assert!(shown(&mut app, &ctx, 12.0).photos.is_empty(), "nothing passes the main window's filter: no slide");
     }
 
     /// Second window's Compare follows the selection until the main window pins a pair; showing it writes nothing

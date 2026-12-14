@@ -133,6 +133,7 @@ const LIBRARY: &[&str] = &[
     "---",
     "dialog.cull",
     "dialog.qualityScan",
+    "photo.clearAnalysis",
     "---",
     "library.toggleFilters=Enable Filters",
     "@Filter by Preset",
@@ -202,6 +203,7 @@ const PHOTO: &[&str] = &[
     "@Set Rating",
     "@Set Color Label",
     "photo.resetExportStatus",
+    "publish.markToRepublish",
     "view.autoAdvance",
     "---",
     "@Set Keyword",
@@ -244,6 +246,9 @@ const METADATA: &[&str] = &[
     "file.importKeywords",
     "file.exportKeywords",
     "keyword.purgeUnused",
+    "---",
+    "photo.aiKeywords",
+    "photo.aiCaption",
 ];
 
 const VIEW: &[&str] = &[
@@ -290,6 +295,7 @@ const WINDOW: &[&str] = &[
     "view.slideshow=Impromptu Slideshow",
     "---",
     "@Panels",
+    "@Second Histogram",
     "@Screen Mode",
     "@Lights Out",
     "@Secondary Display",
@@ -543,7 +549,7 @@ const SLIDESHOW: &[&str] = &[
     "slideshow.exportJpeg",
     "slideshow.exportVideo",
     "---",
-    r#"ui.prompt{"title":"Add Text Overlay…","hint":"{Caption} · {Filename}","command":"slideshow.overlays","key":"addTextString"}=Add Text Overlay…"#,
+    r#"ui.prompt{"title":"Add Text Overlay…","hint":"{Caption} · {Filename}","command":"slideshow.addText","key":"text"}=Add Text Overlay…"#,
     "---",
     "photo.rotateLeft=Rotate Left (CCW)",
     "photo.rotateRight=Rotate Right (CW)",

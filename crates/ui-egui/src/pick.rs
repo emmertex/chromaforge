@@ -309,6 +309,24 @@ mod tests {
     }
 
     #[test]
+    fn export_screen_choose_button_puts_the_picked_folder_in_the_field() {
+        let (mut h, asked) = app_with_picker();
+        let t = Duration::from_secs(10);
+        h.app.run("dialog.export", json!({})).unwrap();
+        if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+            opts.destination_mode = lcc_engine::export::DestinationMode::SpecificFolder;
+        }
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "button:exportChooseFolder"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "the button asked the host's picker");
+        asked.lock().unwrap()[0].1.send(Ok(vec!["/pics/out".to_string()])).unwrap();
+        h.settle(SETTLE);
+        let Some(Dialog::Export { dir, .. }) = &h.app.ui.dialog else { panic!("the dialog stays open") };
+        assert_eq!(dir, "/pics/out", "the Folder field shows the chosen folder");
+    }
+
+    #[test]
     fn a_folder_answered_after_the_export_dialog_closed_is_dropped() {
         let (mut h, _asked) = app_with_picker();
         assert!(h.app.ui.dialog.is_none());

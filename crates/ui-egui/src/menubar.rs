@@ -193,6 +193,8 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "library.compact",
             "---",
             "app.renameLibrary",
+            "---",
+            "app.revealCatalog",
         ],
     ),
     (
@@ -289,7 +291,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.histogram",
             "view.histogram.mode",
             "view.histogram.scale",
-            "view.histogram.second",
+            "view.histogram.float",
             "---",
         ],
     ),
@@ -346,6 +348,8 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in a published collection, as in Lightroom
+        "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
         // what only one view or kind of photo can use shows only there, so the menus stay short
@@ -359,6 +363,16 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
 pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     match app.session.source {
         lcc_engine::LibrarySource::Album(a) => app.session.catalog.album(a).is_some_and(|a| !a.folder && !a.is_smart()),
+        _ => false,
+    }
+}
+
+/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    match app.session.source {
+        #[cfg(not(target_arch = "wasm32"))]
+        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
         _ => false,
     }
 }
@@ -403,6 +417,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.mirrorImage" => Some(u.settings.mirror_image),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(if crate::modern::on(app) { crate::modern::histogram_shown(app) } else { u.histogram }),
+        "view.histogram.float" => Some(u.histogram_floating),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.colorReadoutRgb" => Some(u.settings.color_readout == crate::color_readout::ColorReadout::Rgb),
@@ -478,6 +493,7 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "dialog.rename" => crate::i18n::tr("Rename Photo…").to_string(),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "app.revealCatalog" => crate::i18n::tr(crate::menus::catalog_reveal_label()).to_string(),
         // Classic names the module: "Develop Shortcuts"
         "module.help" => crate::i18n::tr_format!("{module} Shortcuts", module = crate::i18n::tr(app.ui.module.label())),
         _ => label.to_string(),
@@ -751,6 +767,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
                 ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
@@ -966,7 +983,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 v.push(MenuNode::Separator);
             }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();
             v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
             if any {
@@ -1641,8 +1658,8 @@ mod tests {
     /// third level.
     #[test]
     fn menus_stay_short_and_two_levels_deep() {
-        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's seven with the Image Quality Scanner)
-        const MAX_ROWS: usize = 39;
+        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's eight with the Image Quality Scanner and Clear Analysis Results)
+        const MAX_ROWS: usize = 40;
         let mut a = app();
         let check = |a: &LccApp| {
             for (title, items) in menu_bar(a) {

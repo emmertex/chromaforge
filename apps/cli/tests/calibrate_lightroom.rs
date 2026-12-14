@@ -54,6 +54,7 @@ fn xiaomi() -> lcc_camdb::calibration::Calibration {
             forward_matrix: [fm, fm],
             hue_sat_map: None,
             raw_baseline_exposure: None,
+            dng_baseline_exposure: None,
         },
         looks: vec![lcc_camdb::calibration::Look {
             name: "Camera Standard".into(),

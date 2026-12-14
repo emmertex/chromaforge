@@ -47,7 +47,7 @@ fn available(app: &LccApp) -> bool {
         && app.ui.view == ViewMode::Detail
         && app.session.active().is_some()
         && app.ui.dialog.is_none()
-        && app.ui.slideshow.is_none()
+        && !crate::slideshow_show::full_screen_playing(app)
 }
 
 pub(crate) fn intercept(app: &mut LccApp, ctx: &egui::Context) {

@@ -13,8 +13,11 @@
 //! Files live in [`Store`]s: a directory ([`FsStore`]) natively, or any implementation via [`Session::open_library_in`]
 //! (the browser build uses OPFS or IndexedDB).
 //!
-//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning: a crash loses at most
-//! the command in flight. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
+//! Every top-level [`Session::execute`] persists the ops it produced: with `wait_for_catalog_log` set (the control
+//! channel, the CLI) they are fsynced before it returns, so a crash loses at most the command in flight. Without it
+//! (the UI) `execute` returns once the log thread has the bytes, so a crash or power cut can lose what is still queued
+//! there; a failed write is learned at the next command or frame ([`Session::persist_if_dirty`]) and saved by a
+//! snapshot. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
 //! queued, every later save retries the queue ([`Session::unsaved`] reports it meanwhile). The log is compacted into a
 //! snapshot when it grows (see [`lcc_catalog::SnapshotPolicy`]; worker thread on native, see [`lcc_catalog::journal`])
 //! and on [`Session::close_library`].
@@ -34,6 +37,12 @@ use crate::{EngineError, LibrarySource, Result, Selection, Session};
 /// [`migrate_library`] runs on a worker thread.
 pub fn migration_progress() -> Option<lcc_catalog::progress::MigrationProgress> {
     lcc_catalog::progress::migration()
+}
+
+/// How far the catalog being opened has come while its store is read (bytes, then photo records),
+/// if one is being read: what frontends show while a library opens on a worker thread.
+pub fn open_progress() -> Option<lcc_catalog::progress::OpenProgress> {
+    lcc_catalog::progress::opening()
 }
 
 /// Whether opening the library in `dir` first upgrades its catalog (a one-time step that takes
@@ -390,6 +399,16 @@ impl Library {
         self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
     }
 
+    /// Take in what the catalog's log thread made durable since, and keep a write it failed as the library's unsaved
+    /// error (the ops it lost count in [`Journal::lost`] until a snapshot saves them). Natively an append only hands
+    /// its bytes over, so this is where a full disk or a dropped share is learned.
+    fn poll_log(&mut self) {
+        if let Err(e) = self.journal.check_log() {
+            self.last_error = Some(e.to_string());
+            self.unsaved_error = Some(e.to_string());
+        }
+    }
+
     /// A small file of the library's own (`people.json`): `None` when missing.
     pub(crate) fn read_file(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.files.read(name)
@@ -447,9 +466,6 @@ struct PrefsFile {
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     export_presets: Vec<crate::export::ExportPreset>,
-    print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// Print Template Browser folders, empty ones included.
-    print_template_folders: Vec<String>,
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
@@ -497,12 +513,10 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    slideshow: crate::slideshow::PlaybackSettings,
-    slide_layout: crate::slide::SlideSettings,
-    /// Slideshow overlays.
-    slide_overlays: crate::slide_overlay::OverlaySettings,
-    /// Slideshow intro and ending screens.
-    slide_titles: crate::slide_title::TitleSettings,
+    /// The retired slideshow settings and print dialog templates, kept as read ([`crate::slideshow_legacy`]); never
+    /// made anew.
+    #[serde(flatten)]
+    legacy: crate::slideshow_legacy::LegacyStored,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
     /// Folder polling (issue #123).
@@ -514,6 +528,14 @@ struct PrefsFile {
     /// What dialogs remember (while the library keeps its own; else in the app store).
     #[serde(skip_serializing_if = "crate::app_store::DialogMemory::is_default", deserialize_with = "crate::app_store::lenient_dialogs")]
     dialogs: crate::app_store::DialogMemory,
+}
+
+impl Library {
+    /// The retired slideshow and print-dialog values this library's own `prefs.json` held when it was opened, as read
+    /// (while the app store holds them they are written back unchanged): [`Session::legacy_slideshow_sources`].
+    pub(crate) fn frozen_legacy(&self) -> crate::slideshow_legacy::LegacyStored {
+        crate::slideshow_legacy::LegacyStored::from_keys(&self.frozen)
+    }
 }
 
 /// The keys of `store`'s prefs.json the app store holds, as they are on disk.
@@ -859,6 +881,7 @@ impl Session {
         self.settle_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
+        self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
         // a damaged catalog-settings.json is set aside here, before anything else reads it, so
         // the user is told (the defaults of a new library, backups on, stand in)
         #[cfg(not(target_arch = "wasm32"))]
@@ -877,6 +900,8 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
         self.ml.library_changed();
+        // (written for the old library; the new one's is loaded at its first use)
+        self.skips.library_changed();
         let mut stages = OpenStages::start();
         let (mut journal, mut catalog, report) = match loaded {
             Some(l) => l,
@@ -946,9 +971,6 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
-        self.print_templates = prefs.print_templates;
-        self.print_template_folders = prefs.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
@@ -1027,10 +1049,7 @@ impl Session {
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        self.slideshow = prefs.slideshow.sanitized();
-        self.slide_layout = prefs.slide_layout.sanitized();
-        self.slide_overlays = prefs.slide_overlays.sanitized();
-        self.slide_titles = prefs.slide_titles.sanitized();
+        self.set_legacy_stored(prefs.legacy.clone());
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -1306,12 +1325,9 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
-        if self.pending_log.is_empty()
-            && let Err(e) = lib.journal.check_log()
-        {
-            // a log write on its thread failed: the snapshot below saves what it lost
-            lib.last_error = Some(e.to_string());
-            lib.unsaved_error = Some(e.to_string());
+        if self.pending_log.is_empty() {
+            // a log write on its thread may have failed: the snapshot below saves what it lost
+            lib.poll_log();
         }
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
@@ -1418,10 +1434,34 @@ impl Session {
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
+        // A log write that failed on the log thread after the last command is learned here, not only by the next
+        // command (after the user's last edit nothing else would poll it).
+        if !backing_off
+            && self.pending_log.is_empty()
+            && let Some(lib) = self.library.as_mut()
+        {
+            lib.poll_log();
+        }
+        // ops a failed log write lost wait for a snapshot (written by `persist`)
+        let log_lost = self.library.as_ref().is_some_and(|l| l.journal.lost() > 0);
         // (also when a background save has news: a failure must be seen without waiting for a command)
         let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some()) || self.presets_save_outcome_ready();
-        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved) && !backing_off {
+        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_lost) && !backing_off {
+            // (the pause of an earlier failed attempt at saving lost ops is over: a success must clear the error)
+            if log_lost
+                && self.pending_log.is_empty()
+                && let Some(lib) = self.library.as_mut().filter(|l| l.presets_error.is_none())
+            {
+                lib.retry_at = None;
+            }
             let _ = self.persist();
+            // lost ops the snapshot could not save: retry after a pause, not on every frame (a snapshot of the whole
+            // catalog)
+            if let Some(lib) = self.library.as_mut()
+                && lib.journal.lost() > 0
+            {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
@@ -1448,9 +1488,11 @@ impl Session {
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
     pub fn unsaved(&self) -> Option<(usize, &str)> {
         let lib = self.library.as_ref()?;
-        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        // ops a failed log write lost count too, until a snapshot saves them: their queue was already cleared
+        let lost = usize::try_from(lib.journal.lost()).unwrap_or(usize::MAX);
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty() || lost > 0);
         let presets = lib.presets_error.as_deref();
-        let n = ops.map_or(0, |_| self.pending_log.len()) + usize::from(presets.is_some());
+        let n = ops.map_or(0, |_| self.pending_log.len().saturating_add(lost)).saturating_add(usize::from(presets.is_some()));
         ops.or(presets).map(|why| (n, why))
     }
 
@@ -1470,6 +1512,8 @@ impl Session {
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();
+        // and what the background jobs learned they can't do (issue #2236)
+        self.skips.save();
         // the device-sync replica of this catalogue is written now, not on the next tick
         #[cfg(not(target_arch = "wasm32"))]
         crate::device_sync::flush(self);
@@ -1631,8 +1675,6 @@ impl Session {
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),
@@ -1658,10 +1700,7 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow: self.slideshow.clone(),
-            slide_layout: self.slide_layout.clone(),
-            slide_overlays: self.slide_overlays.clone(),
-            slide_titles: self.slide_titles.clone(),
+            legacy: self.legacy_stored(),
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),
@@ -2025,6 +2064,25 @@ fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<Stri
 /// delete them). The likely cause is a version of the app that wrote something this one can't read.
 fn unreadable_notice(report: &LoadReport) -> Option<String> {
     let n = report.unreadable;
+    // records that failed their checksum were damaged on disk (or by a copy): no other version of the app reads them
+    if report.checksum_failed > 0 {
+        let d = report.checksum_failed;
+        let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
+        let damaged = if d == n {
+            if d == 1 { "It failed its checksum".to_string() } else { "They failed their checksums".to_string() }
+        } else {
+            format!("{d} of them failed {} checksum{}", if d == 1 { "its" } else { "their" }, if d == 1 { "" } else { "s" })
+        };
+        return Some(format!(
+            "{what} in this library's catalog could not be read, so the photos, collections or other items {} are left out \
+             of what the library shows. {damaged}: the catalog file was damaged on disk, so what {} would be wrong. \
+             Nothing was repaired or deleted, and the catalog is not optimised while this lasts. Restore the catalog \
+             from a backup (and check the disk it is on); importing from this library into a new one also brings across \
+             everything that can still be read.",
+            if n == 1 { "it holds" } else { "they hold" },
+            if d == 1 { "it holds" } else { "they hold" },
+        ));
+    }
     (n > 0).then(|| {
         let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
         format!(
@@ -2116,6 +2174,18 @@ mod resolve_tests {
         assert!(one.starts_with("1 record ") && one.contains("not optimised") && one.contains("backup"), "{one}");
         let many = unreadable_notice(&r(12)).unwrap();
         assert!(many.starts_with("12 records ") && many.contains("delete them"), "{many}");
+    }
+
+    /// Issue #1903: records that failed their checksum are said as damage on disk (not another version of the app), with
+    /// the way out: a backup, or importing what can still be read.
+    #[test]
+    fn records_that_failed_their_checksum_are_said_as_damage_on_disk() {
+        let r = |unreadable, checksum_failed| LoadReport { unreadable, checksum_failed, ..Default::default() };
+        let one = unreadable_notice(&r(1, 1)).unwrap();
+        assert!(one.starts_with("1 record ") && one.contains("It failed its checksum") && one.contains("damaged on disk"), "{one}");
+        assert!(one.contains("backup") && one.contains("importing") && !one.contains("another version"), "{one}");
+        let some = unreadable_notice(&r(5, 2)).unwrap();
+        assert!(some.starts_with("5 records ") && some.contains("2 of them failed their checksums"), "{some}");
     }
 
     /// `--library <dir>/catalog.snap` failed with the OS's "File exists" (creating a folder over

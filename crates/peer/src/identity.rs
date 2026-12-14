@@ -13,6 +13,61 @@ use crate::{Error, Result};
 /// Max device name length in chars.
 pub const MAX_NAME: usize = 64;
 
+/// Why a typed address or port isn't usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressProblem {
+    /// There is no `host:port` shape (no port, or an IPv6 address without brackets).
+    Shape,
+    /// The host is empty or isn't a name or an IP address.
+    Host,
+    /// The port isn't a number from 1 to 65535.
+    Port,
+}
+
+impl std::fmt::Display for AddressProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AddressProblem::Shape => "the address must look like host:port",
+            AddressProblem::Host => "the host must be a name or an IP address",
+            AddressProblem::Port => "the port must be a number from 1 to 65535",
+        })
+    }
+}
+
+fn port_number(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u16>().ok()).flatten().filter(|p| *p != 0)
+}
+
+/// A `host:port` typed by hand, in the form that is stored: the host a name or an IP address (an IPv6 one in
+/// brackets), the port 1 to 65535. Empty means no address (`None`).
+pub fn parse_address(text: &str) -> std::result::Result<Option<String>, AddressProblem> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let (host, port) = if let Some(rest) = t.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']').ok_or(AddressProblem::Shape)?;
+        let port = after.strip_prefix(':').ok_or(AddressProblem::Shape)?;
+        v6.parse::<std::net::Ipv6Addr>().map_err(|_| AddressProblem::Host)?;
+        (format!("[{v6}]"), port)
+    } else {
+        let (host, port) = t.rsplit_once(':').ok_or(AddressProblem::Shape)?;
+        if host.contains(':') {
+            return Err(AddressProblem::Shape);
+        }
+        let name = host.len() <= 253
+            && !host.is_empty()
+            && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            && !host.starts_with('-');
+        if !name {
+            return Err(AddressProblem::Host);
+        }
+        (host.to_string(), port)
+    };
+    let port = port_number(port).ok_or(AddressProblem::Port)?;
+    Ok(Some(format!("{host}:{port}")))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
@@ -89,6 +144,10 @@ pub struct Peer {
     pub public_key: String,
     /// Unix seconds.
     pub paired_at: u64,
+    /// Where to reach it when mDNS can't (a VPN such as Tailscale): "host:port", the host a name or
+    /// an IP. Optional; set by editing `peers.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +156,10 @@ pub struct Store {
     pub identity: Identity,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    /// The TCP port the listener was on last time, bound again at the next start (so a paired device can
+    /// keep a manual [`Peer::address`] for this one). Picked and saved by the service on a first run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
 const MAX_FILE: u64 = 1 << 20;
@@ -166,7 +229,7 @@ impl Store {
     }
 
     fn create(path: &Path, name: &str) -> Result<Store> {
-        let store = Store { identity: Identity::generate(name)?, peers: Vec::new() };
+        let store = Store { identity: Identity::generate(name)?, peers: Vec::new(), listen_port: None };
         store.save(path)?;
         Ok(store)
     }
@@ -269,6 +332,17 @@ impl Store {
         }
     }
 
+    /// Sets (or clears) the address of a paired device; returns `false` if it isn't paired.
+    pub fn set_address(&mut self, device_id: &str, address: Option<String>) -> bool {
+        match self.peers.iter_mut().find(|p| p.device_id == device_id) {
+            Some(p) => {
+                p.address = address;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn peer(&self, device_id: &str) -> Option<&Peer> {
         self.peers.iter().find(|p| p.device_id == device_id)
     }
@@ -308,12 +382,47 @@ mod tests {
         let path = dir.join("peers.json");
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Store::load_or_create(&path, "Tablet").unwrap();
-        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1 });
+        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1, address: None });
         s.save(&path).unwrap();
         let again = Store::load_or_create(&path, "Other").unwrap();
         assert_eq!(again.identity.device_id, s.identity.device_id);
         assert_eq!(again.peers, s.peers);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_addresses_and_ports_are_checked() {
+        use AddressProblem::*;
+        assert_eq!(parse_address("  "), Ok(None));
+        for (typed, stored) in [
+            ("desk.tail1234.ts.net:4711", "desk.tail1234.ts.net:4711"),
+            (" 100.64.0.7:1 ", "100.64.0.7:1"),
+            ("localhost:65535", "localhost:65535"),
+            ("[fd7a:115c::1]:8080", "[fd7a:115c::1]:8080"),
+            ("host:0042", "host:42"),
+        ] {
+            assert_eq!(parse_address(typed), Ok(Some(stored.to_string())), "{typed}");
+        }
+        for (typed, why) in [
+            ("desk", Shape),
+            ("fd7a::1:4711", Shape),
+            ("[fd7a::1]", Shape),
+            ("[fd7a::1:80", Shape),
+            (":4711", Host),
+            ("de sk:4711", Host),
+            ("-x:80", Host),
+            ("a..b:80", Host),
+            ("[nope]:80", Host),
+            ("desk:", Port),
+            ("desk:0", Port),
+            ("desk:65536", Port),
+            ("desk:-1", Port),
+            ("desk:+80", Port),
+            ("desk:http", Port),
+        ] {
+            assert_eq!(parse_address(typed), Err(why), "{typed}");
+        }
+        assert_eq!(parse_address(&format!("{}:80", "a".repeat(300))), Err(Host));
     }
 
     #[test]
@@ -338,7 +447,7 @@ mod tests {
     }
 
     fn peer(id: &str, name: &str, paired_at: u64) -> Peer {
-        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at }
+        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at, address: None }
     }
 
     /// A store that can't be used is moved aside and replaced, whatever is in it; one that is
@@ -395,7 +504,7 @@ mod tests {
         assert!(on_disk.peer("aa").is_none() && on_disk.peer("bb").is_some());
 
         // another identity's file, or junk, is not merged (and is no error)
-        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)] };
+        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)], listen_port: None };
         stranger.save_merged(&path, None).unwrap();
         assert!(stranger.peer("bb").is_none());
         std::fs::write(&path, b"{ not json").unwrap();
@@ -436,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_name_shared_with_another_device_is_reported() {
-        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)] };
+        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)], listen_port: None };
         assert!(!s.name_collides(&[]));
         assert!(s.name_collides(&["  desk".to_string()]));
         s.peers.push(peer("bb", "DESK", 2));

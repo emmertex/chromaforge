@@ -48,6 +48,7 @@ pub mod navigator;
 pub mod notices;
 pub mod notifications;
 pub mod pane_size;
+pub mod path_tool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod peer_sync;
 pub mod people;
@@ -75,11 +76,6 @@ pub mod settings_develop;
 pub mod settings_external;
 pub mod settings_folders;
 pub mod settings_profiles;
-pub mod slide_layout;
-pub mod slide_overlays;
-pub mod slide_templates;
-pub mod slide_titles;
-pub mod slideshow;
 pub mod strip;
 pub mod suggested;
 pub mod surface_osd;
@@ -245,7 +241,7 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     let fade = ((a.until - now) / 0.25).clamp(0.0, 1.0) as f32;
     let m = app.ui.settings.messages.clone();
     let look = crate::toast::look(&t, crate::ToastKind::Action, fade, &m);
-    let top = m.from_top(app.ui.slideshow.is_some());
+    let top = m.from_top(crate::slideshow_show::full_screen_playing(app));
     let gap = m.edge_gap();
     let (pivot, anchor) = if top {
         (egui::Align2::CENTER_TOP, pos2(canvas.center().x, canvas.top() + gap))

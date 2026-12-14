@@ -100,6 +100,9 @@ impl Module for WebModule {
     fn right_panels(&self) -> &'static [PanelId] {
         &[]
     }
+    fn single_panel(&self) -> bool {
+        true
+    }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
         let t = Tokens::get(ui.ctx());
@@ -125,6 +128,12 @@ impl Module for WebModule {
         if !st.loaded {
             refresh_lists(app, &mut st);
             st.loaded = true;
+        }
+        if !crate::module::edge_visible(app, Edge::Right) {
+            preview(ui, app, &st.settings, area);
+            ui.allocate_rect(area, Sense::hover());
+            store(ui.ctx(), st);
+            return;
         }
         let mut preview_rect = area;
         let (col_rect, col_max) = crate::panels::side_rect(&mut preview_rect, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);

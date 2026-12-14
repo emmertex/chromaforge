@@ -25,6 +25,8 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
     // every fourth photo is unscanned; the scores tie in places and differ by less than a thousandth in others
     p.analysis = (!i.is_multiple_of(4)).then(|| Analysis {
         quality: Some(QualityScan { score: ((i * 7919) % 500) as f32 / 5.0 + (i % 3) as f32 * 0.0004, ..Default::default() }),
+        // and every fifth of those has no AI aesthetic score; the others tie in places
+        ai_aesthetic: (!i.is_multiple_of(5)).then(|| 1.0 + ((i * 31) % 90) as f32 / 10.0),
         ..Default::default()
     });
     p
@@ -40,6 +42,7 @@ fn sorts() -> Vec<Sort> {
         SortKey::FileSize,
         SortKey::Random,
         SortKey::Quality,
+        SortKey::AiAesthetic,
         SortKey::Custom,
     ];
     keys.iter().flat_map(|k| [true, false].map(|asc| Sort { key: *k, ascending: asc, seed: 7, ..Default::default() })).collect()

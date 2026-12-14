@@ -592,7 +592,7 @@ pub fn phone_sheet(ctx: &egui::Context, dialog: &crate::state::Dialog) -> bool {
     use crate::state::Dialog;
     let size = ctx.content_rect().size();
     let phone = size.x < 600.0 || (cfg!(target_os = "android") && size.x.min(size.y) < 600.0);
-    phone && !matches!(dialog, Dialog::Settings { .. } | Dialog::Import { .. } | Dialog::Export { .. } | Dialog::Print)
+    phone && !matches!(dialog, Dialog::Settings { .. } | Dialog::Import { .. } | Dialog::Export { .. })
 }
 
 pub fn grab_handle(ui: &mut Ui) -> bool {

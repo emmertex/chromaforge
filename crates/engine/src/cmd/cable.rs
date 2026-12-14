@@ -72,6 +72,7 @@ fn add_spots(s: &mut Session, id: PhotoId, spots: Vec<Spot>, label: &str) -> Res
     }
     s.set_develop(id, d, label)?;
     s.active_spot = Some(n - 1);
+    s.spot_picked = None;
     Ok(n - first)
 }
 

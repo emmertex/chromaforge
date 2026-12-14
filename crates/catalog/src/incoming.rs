@@ -1,7 +1,9 @@
 //! Detecting files still being copied (#123):
 //! 1. `temp_name`: hidden/temp filenames (`.part`, `.crdownload`, etc.).
 //! 2. `writer_active`: macOS/BSD `O_SHLOCK | O_NONBLOCK` (`EAGAIN`) or Windows deny-write sharing violation.
-//! 3. `declared_end_past`: TIFF IFD strip/tile/JPEG end > `file_len`, only within `SETTLE` of mtime.
+//! 3. `declared_end_past`: TIFF IFD strip/tile/JPEG end > `file_len`. It takes no clock: the caller
+//!    combines it with [`recently_modified`] (a short file that has not changed for `SETTLE` is
+//!    corrupt, not being copied).
 //!
 //! Sources: issue #123 (SMB shared-lock open); TIFF 6.0 spec (IFD, StripOffsets/TileOffsets, SubIFDs).
 
@@ -70,7 +72,13 @@ pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// True if mtime is within `SETTLE` or in the future (skewed NAS clock); `false` if unavailable.
 pub fn recently_modified(path: &Path) -> bool {
     let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
-    std::time::SystemTime::now().duration_since(t).map_or(true, |age| age < SETTLE)
+    modified_recently(std::time::SystemTime::now(), t)
+}
+
+/// `modified` is recent at `now` when its age is strictly under `SETTLE` (exactly `SETTLE` old is
+/// settled) or when it lies in the future (a skewed NAS clock: it cannot be called settled).
+fn modified_recently(now: std::time::SystemTime, modified: std::time::SystemTime) -> bool {
+    now.duration_since(modified).map_or(true, |age| age < SETTLE)
 }
 
 /// Classic TIFF 32-bit offset/count limit (4 GiB).
@@ -86,6 +94,17 @@ pub fn declared_end_past(head: &[u8], file_len: u64) -> bool {
 
 /// Largest offset + byte_count across strips, tiles, and JPEG thumbnail in IFD0 chain + SubIFDs.
 pub fn declared_end(head: &[u8]) -> Option<u64> {
+    declared_end_walk(head).0
+}
+
+/// [`declared_end`] plus the longest the IFD work queue ever got (a hostile file must not grow it
+/// past about `MAX_IFDS`; pinned by a test).
+fn declared_end_walk(head: &[u8]) -> (Option<u64>, usize) {
+    let mut peak = 0;
+    (walk(head, &mut peak), peak)
+}
+
+fn walk(head: &[u8], peak: &mut usize) -> Option<u64> {
     let le = match head.get(0..2)? {
         b"II" => true,
         b"MM" => false,
@@ -103,6 +122,7 @@ pub fn declared_end(head: &[u8]) -> Option<u64> {
     let mut seen = std::collections::HashSet::new();
     let mut end: Option<u64> = None;
     while let Some(ifd) = queue.pop() {
+        *peak = (*peak).max(queue.len() + 1);
         if ifd == 0 || seen.len() >= MAX_IFDS || !seen.insert(ifd) {
             continue;
         }
@@ -112,7 +132,15 @@ pub fn declared_end(head: &[u8]) -> Option<u64> {
         let mut raw_data_offset = None;
         for i in 0..usize::from(n).min(MAX_ENTRIES) {
             let Some(e) = i.checked_mul(12).and_then(|o| o.checked_add(at)).and_then(|o| o.checked_add(2)) else { break };
-            let (Some(tag), Some(vals)) = (r.u16(e), r.values(e)) else { continue };
+            let Some(tag) = r.u16(e) else { continue };
+            // (only the tags used below are decoded; the queue itself never holds more than MAX_IFDS SubIFDs)
+            let cap = match tag {
+                0x0111 | 0x0117 | 0x0144 | 0x0145 | 0x0201 | 0x0202 => MAX_VALUES,
+                0x014a => MAX_IFDS,
+                0x0118 if panasonic => 1,
+                _ => continue,
+            };
+            let Some(vals) = r.values(e, cap) else { continue };
             match tag {
                 0x0111 => tags[0].0 = vals,
                 0x0117 => tags[0].1 = vals,
@@ -120,7 +148,7 @@ pub fn declared_end(head: &[u8]) -> Option<u64> {
                 0x0145 => tags[1].1 = vals,
                 0x0201 => tags[2].0 = vals,
                 0x0202 => tags[2].1 = vals,
-                0x014a => queue.extend(vals),
+                0x014a => queue.extend(vals.into_iter().take(MAX_IFDS.saturating_sub(queue.len()))),
                 0x0118 if panasonic => raw_data_offset = vals.first().copied(),
                 _ => {}
             }
@@ -162,15 +190,17 @@ impl Reader<'_> {
     }
 
     /// SHORT / LONG / IFD values of entry `e`.
-    fn values(&self, e: usize) -> Option<Vec<u64>> {
+    fn values(&self, e: usize, cap: usize) -> Option<Vec<u64>> {
         let ty = self.u16(e.checked_add(2)?)?;
-        let count = usize::try_from(self.u32(e.checked_add(4)?)?).ok()?.min(MAX_VALUES);
+        let declared = usize::try_from(self.u32(e.checked_add(4)?)?).ok()?;
+        let count = declared.min(cap);
         let size = match ty {
             3 => 2,
             4 | 13 => 4,
             _ => return None,
         };
-        let inline = count.checked_mul(size)? <= 4;
+        // (inline-or-offset follows the declared count, not the capped one)
+        let inline = declared.saturating_mul(size) <= 4;
         let base = if inline { e.checked_add(8)? } else { usize::try_from(self.u32(e.checked_add(8)?)?).ok()? };
         (0..count)
             .map(|i| {

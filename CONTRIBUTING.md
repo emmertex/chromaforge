@@ -6,7 +6,7 @@ Rules: [`AGENTS.md`](AGENTS.md). Discord: [server](https://discord.gg/c3dfYATzsQ
 - **Sources:** [`docs/gaps.md`](docs/gaps.md) (`B` = beta blocker), [`docs/parity-checklist.md`](docs/parity-checklist.md), or GitHub issues.
 - **Unclaimed:** check issue comments and open PRs (issue # / checklist id).
 - **Claim:** comment on issue (or open one with what's wrong/missing and how you know); update if stopping. Checklist rows without an issue go in the PR title.
-- **Upstream:** never copy upstream code/PRs/patches/merges (ideas/behaviour only, rewrite original). Adopted code: `GPL-3.0`-compatible or `Apache-2.0`; `MIT` only as isolated module/plugin ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
+- **Upstream:** never copy upstream code/PRs/patches/merges (ideas/behaviour only, rewrite original). Adopted code: any `GPL-3.0`-compatible licence (incl. `Apache-2.0`, `MIT`, BSD), notice kept in file + `NOTICE`; no CLA or copyright assignment ([`docs/upstream-pr-intake.md`](docs/upstream-pr-intake.md)).
 
 ## Pull Requests
 - **Branch:** from a fork off latest `staging` → target `staging` (never `main`; `staging`/`main`/`release` are permanent, never PR heads). Re-merge `staging` + re-run checks before pushing.

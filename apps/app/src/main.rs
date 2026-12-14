@@ -218,6 +218,8 @@ impl eframe::App for App {
         self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // the control port's token file doesn't outlive a clean quit
+        lcc_ui_egui::control_channel::shutdown(&mut self.0);
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
         // and with the catalog (every quit comes here: menu, system, closed window)
@@ -273,6 +275,16 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(test)]
 fn window_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     window_gpu::base_options()
+}
+
+/// The window renderer Settings ▸ Performance ▸ Graphics interface puts first (issue #1736: the
+/// choice used to apply to GPU rendering only, and the window stayed on DirectX 12); `None` for
+/// Automatic.
+fn window_preference(choice: lcc_ui_egui::state::GpuBackend) -> Option<lcc_engine::gpu::backend::WindowRenderer> {
+    match choice {
+        lcc_ui_egui::state::GpuBackend::Auto => None,
+        other => lcc_engine::gpu::backend::WindowRenderer::parse(other.name()),
+    }
 }
 
 /// Where the window's renderer files live (`window_gpu::Files`): nothing for `--memory` sessions
@@ -1096,24 +1108,6 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         }),
-        pick_print_templates: picker!(|| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Import Print Templates"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
-        }),
-        save_print_template: picker!(|name: &str| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Export Print Template"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .set_file_name(name)
-                .save_file()
-                .map(|p| p.to_string_lossy().to_string())
-        }),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
         write_shared: Some(std::sync::Arc::new(lcc_engine::export::write_file)),
         write: Some(Box::new(lcc_engine::export::write_file)),
@@ -1146,6 +1140,7 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .map(|p| p.to_string_lossy().to_string())
         })),
         surface_listener: None,
+        control_listener: None,
         surface_plugin: logi_plugin::installer(),
     }
 }
@@ -1217,7 +1212,7 @@ fn unopened_session() -> Session {
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there.
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread.
     s.apple_photos_background = true;
@@ -1225,8 +1220,8 @@ fn unopened_session() -> Session {
     s
 }
 
-/// The library session with the folders face models (`<config>/models`) and slideshow templates
-/// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
+/// The library session with the folders face models (`<config>/models`) and the retired slideshow
+/// templates (`<config>/slideshow-templates`, brought into the Slideshow module once) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: bool) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
@@ -1238,7 +1233,7 @@ fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: b
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread
@@ -1460,6 +1455,71 @@ fn control_token(supplied: Option<String>) -> Result<String, String> {
     let mut bytes = [0u8; control_auth::TOKEN_HEX_LEN / 2];
     getrandom::fill(&mut bytes).map_err(|e| format!("no random source for the control token: {e}"))?;
     Ok(control_auth::encode(&bytes))
+}
+
+/// The control channel Settings ▸ Connections ▸ External Control keeps open: the server and the token file it wrote.
+struct ExternalControl {
+    control: control_server::Control,
+    token_file: Option<std::path::PathBuf>,
+}
+
+impl ExternalControl {
+    /// Open the channel on `port`, or on a free one when that is taken, with a fresh token for this run, stored where
+    /// clients look ([`control_auth::token_file`]).
+    fn start(port: u16, tx: &std::sync::mpsc::Sender<lcc_ui_egui::ControlRequest>, ctx: &egui::Context) -> Result<Self, String> {
+        Self::start_with(port, tx, ctx, control_auth::token_file)
+    }
+
+    /// [`Self::start`] with the token file's place given (a test's own folder).
+    fn start_with(
+        port: u16,
+        tx: &std::sync::mpsc::Sender<lcc_ui_egui::ControlRequest>,
+        ctx: &egui::Context,
+        place: impl Fn(u16) -> Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let token = control_token(None)?;
+        // The asked-for port is tried a few times before a free one is taken: a port just released by a stop can stay
+        // bound for a moment (Windows binds without address reuse while connections drain).
+        let attempts = [port, port, port, port, 0];
+        for (n, try_port) in attempts.into_iter().enumerate() {
+            if n > 0 && try_port != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let mut stored: Option<Result<std::path::PathBuf, String>> = None;
+            // the token is stored only once the port is ours
+            let publish = |bound: u16, token: &str| {
+                stored = Some(match place(bound) {
+                    Some(path) => control_auth::write_token_file(&path, token).map(|()| path),
+                    None => Err("there is no settings folder to keep the control token in".to_string()),
+                });
+            };
+            let Some(control) = control_server::start(try_port, token.clone(), tx.clone(), ctx.clone(), publish) else { continue };
+            return match stored {
+                Some(Ok(path)) => {
+                    log::info!("control token for port {}: {}", control.port, path.display());
+                    Ok(Self { control, token_file: Some(path) })
+                }
+                // a channel nobody can find is no use: close it and say why
+                Some(Err(e)) => {
+                    control.stop();
+                    Err(format!("could not store the control token: {e}"))
+                }
+                None => {
+                    control.stop();
+                    Err("the control token was not stored".to_string())
+                }
+            };
+        }
+        Err(format!("the control port {port} is taken and no other port could be opened"))
+    }
+
+    /// Close the listener and every connection, and remove the token file with it.
+    fn stop(self) {
+        self.control.stop();
+        if let Some(path) = self.token_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Write the token where clients on this machine find it ([`control_auth::token_file`]).
@@ -1755,7 +1815,7 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window);
+        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
@@ -1939,13 +1999,27 @@ fn run() -> eframe::Result {
                     match control_token(control_token_arg) {
                         Ok(token) => {
                             // bind first: the token file is written only once the port is ours
-                            let publish = |token: &str| publish_control_token(port, token, supplied);
-                            control_started = control_server::start(port, token, control_tx.clone(), cc.egui_ctx.clone(), publish);
+                            let publish = |bound: u16, token: &str| publish_control_token(bound, token, supplied);
+                            control_started = control_server::start(port, token, control_tx.clone(), cc.egui_ctx.clone(), publish).is_some();
                         }
                         Err(e) => log::error!("no control server: {e}"),
                     }
                 }
                 app = if control_started { app.with_control(control_rx) } else { app.with_requests(control_rx) };
+                // a port from the command line or the environment (when it opened) wins over Settings ▸ Connections ▸ External Control
+                app.control.by_command_line = control_port.filter(|_| control_started);
+                let mut external: Option<ExternalControl> = None;
+                let (external_tx, external_ctx) = (control_tx.clone(), cc.egui_ctx.clone());
+                app.services.control_listener = Some(Box::new(move |port: Option<u16>| {
+                    if let Some(running) = external.take() {
+                        running.stop();
+                    }
+                    let Some(port) = port else { return Ok(0) };
+                    let running = ExternalControl::start(port, &external_tx, &external_ctx)?;
+                    let bound = running.control.port;
+                    external = Some(running);
+                    Ok(bound)
+                }));
                 let listener_ctx = cc.egui_ctx.clone();
                 let mut running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
                 app.services.surface_listener = Some(Box::new(move |port: Option<u16>| {
@@ -2104,6 +2178,201 @@ mod tests {
         let paths: Vec<_> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
         assert_eq!(paths, [std::path::PathBuf::from("/tmp/a b.arw"), std::path::PathBuf::from("/tmp/c.heic")]);
         assert_eq!(opened_as_dropped(Vec::new()).count(), 0);
+    }
+
+    /// The channel the setting opens is found by the file `control-token-<port>` in the settings folder, holding only the
+    /// token, readable by the user alone; the token opens a session; stopping removes the file and closes the port.
+    #[test]
+    fn the_setting_opens_a_port_found_through_its_token_file_and_a_stop_removes_it() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = |port: u16| Some(dir.join(format!("control-token-{port}")));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let running = ExternalControl::start_with(0, &tx, &egui::Context::default(), place).expect("a free port opens");
+        let port = running.control.port;
+        let file = dir.join(format!("control-token-{port}"));
+        let text = std::fs::read_to_string(&file).expect("the discovery file is written");
+        let token = text.trim_end_matches('\n').to_string();
+        assert_eq!(token.len(), control_auth::TOKEN_HEX_LEN, "the token is the file's only content: {text:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "only the user may read the token");
+        }
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        writeln!(c, "{}", control_auth::auth_request(serde_json::json!(1), &token)).unwrap();
+        let mut reply = String::new();
+        BufReader::new(c).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"authenticated\":true"), "the token authenticates a client: {reply}");
+        running.stop();
+        assert!(!file.exists(), "a stop removes the token file");
+        let t0 = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the port stays open after a stop");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A taken port falls back to a free one, and a place for the token that can't be had closes the channel again.
+    #[test]
+    fn a_taken_port_uses_a_free_one_and_a_token_that_cannot_be_stored_is_an_error() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = ExternalControl::start_with(taken, &tx, &ctx, |p| Some(dir.join(format!("control-token-{p}")))).expect("falls back");
+        assert_ne!(running.control.port, taken, "a taken port is not reused");
+        running.stop();
+        let e = ExternalControl::start_with(0, &tx, &ctx, |_| None).err().expect("no folder, no channel");
+        assert!(e.contains("settings folder"), "it says what is missing: {e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opening another library inside the running app leaves the channel as it was: the same port, the same token file,
+    /// the same connection (it now answers for the new library), and a new connection with the token still gets in.
+    #[test]
+    fn switching_the_open_library_leaves_the_port_and_token_working() {
+        use lcc_ui_egui::headless::Headless;
+        use std::io::{BufRead, BufReader, Write};
+        let root = std::env::temp_dir().join(format!("lcc-external-control-switch-{}", std::process::id()));
+        let (a, b, cfg) = (root.join("a"), root.join("b"), root.join("cfg"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        let services = lcc_ui_egui::Services { png: None, ..Default::default() };
+        let mut h = Headless::new(lcc_ui_egui::LccApp::new(lcc_engine::Session::new().with_fs(), services), [1300.0, 900.0], 1.0);
+        h.app.run("app.openLibrary", serde_json::json!({"path": a.to_string_lossy()})).unwrap();
+        h.step();
+        let running =
+            ExternalControl::start_with(0, &h.control_sender(), &egui::Context::default(), |p| Some(cfg.join(format!("control-token-{p}"))))
+                .expect("opens");
+        let port = running.control.port;
+        let file = cfg.join(format!("control-token-{port}"));
+        let token_before = std::fs::read_to_string(&file).unwrap();
+        let token = token_before.trim().to_string();
+        let b_path = b.to_string_lossy().to_string();
+        let client = std::thread::spawn(move || {
+            let connect = || {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                c.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+                writeln!(c, "{}", control_auth::auth_request(serde_json::json!(0), &token)).unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                assert!(line.contains("\"authenticated\":true"), "{line}");
+                (c, r)
+            };
+            let ask = |c: &mut std::net::TcpStream, r: &mut BufReader<std::net::TcpStream>, id: u64, command: &str, params: serde_json::Value| {
+                writeln!(c, "{}", serde_json::json!({"id": id, "method": "engine.execute", "params": {"command": command, "params": params}}))
+                    .unwrap();
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                serde_json::from_str::<serde_json::Value>(line.trim()).unwrap()
+            };
+            let (mut c, mut r) = connect();
+            let before = ask(&mut c, &mut r, 1, "library.info", serde_json::json!({}));
+            assert_eq!(before["ok"], true, "{before}");
+            let opened = ask(&mut c, &mut r, 2, "app.openLibrary", serde_json::json!({"path": b_path}));
+            assert_eq!(opened["ok"], true, "{opened}");
+            // the switch may finish on a worker: ask until the connection answers for the new library
+            let t0 = std::time::Instant::now();
+            let after = loop {
+                let v = ask(&mut c, &mut r, 3, "library.info", serde_json::json!({}));
+                if v["result"]["path"].as_str().is_some_and(|p| p.ends_with("/b") || p.ends_with("\\b")) {
+                    break v;
+                }
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30), "still on the old library: {v}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            assert_ne!(before["result"]["path"], after["result"]["path"], "the same connection now reports the new library");
+            let (mut c2, mut r2) = connect();
+            assert_eq!(ask(&mut c2, &mut r2, 4, "library.info", serde_json::json!({}))["ok"], true, "a new connection with the same token works");
+        });
+        let t0 = std::time::Instant::now();
+        while !client.is_finished() {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(t0.elapsed() < std::time::Duration::from_secs(90), "the client did not finish");
+        }
+        client.join().unwrap();
+        assert_eq!(running.control.port, port, "the port did not move");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), token_before, "the token file was not rewritten or re-keyed");
+        running.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Env var that makes [`a_killed_app_leaves_its_token_file_and_a_dead_port`]'s child hold a control port.
+    const HOLD_DIR: &str = "LCC_TEST_HOLD_CONTROL_DIR";
+
+    /// The child of [`a_killed_app_leaves_its_token_file_and_a_dead_port`]: opens the channel, says which port, and
+    /// waits to be killed. A plain run of the tests does nothing here.
+    #[test]
+    fn child_that_holds_a_control_port_until_killed() {
+        use std::io::Write;
+        let Some(dir) = std::env::var_os(HOLD_DIR).map(std::path::PathBuf::from) else { return };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let running = ExternalControl::start_with(0, &tx, &egui::Context::default(), |p| Some(dir.join(format!("control-token-{p}")))).unwrap();
+        let mut out = std::io::stdout();
+        writeln!(out, "HOLDING {}", running.control.port).unwrap();
+        out.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+
+    /// A process killed without a clean quit leaves its token file behind, and a client can tell the port is dead:
+    /// connecting is refused (the file alone says nothing, which is why consumers probe the port).
+    #[test]
+    fn a_killed_app_leaves_its_token_file_and_a_dead_port() {
+        use std::io::{BufRead, BufReader};
+        if std::env::var_os(HOLD_DIR).is_some() {
+            return; // inside the child
+        }
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::child_that_holds_a_control_port_until_killed", "--nocapture", "--test-threads=1"])
+            .env(HOLD_DIR, &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        /// Ends the child however the test ends, so a failed assertion leaves no process behind.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let stdout = child.stdout.take().unwrap();
+        let mut child = Reap(child);
+        // read on a thread, so a child that hangs before it reports fails the test instead of hanging it
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                // (libtest has written "test <name> ... " on the same line before the child's own text)
+                if let Some((_, p)) = line.split_once("HOLDING ") {
+                    let _ = said.send(p.trim().parse::<u16>());
+                    return;
+                }
+            }
+        });
+        let port: u16 = heard.recv_timeout(std::time::Duration::from_secs(60)).expect("the child did not open a port in time").unwrap();
+        let file = dir.join(format!("control-token-{port}"));
+        assert!(file.is_file(), "the live app's token file is there");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "and its port answers");
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(file.is_file(), "a killed app can't tidy up: the file stays");
+        let t0 = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the port of a killed app still answers");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn os(args: &[&str]) -> Vec<std::ffi::OsString> {

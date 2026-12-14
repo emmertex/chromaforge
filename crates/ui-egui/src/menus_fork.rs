@@ -25,6 +25,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
         .chain(GRADING_COMMANDS)
+        .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
         .chain(crate::quick_bar::COMMANDS)
@@ -34,9 +35,16 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
 
+/// The Publish button of a published collection on screen (`panels::publish::now`).
+const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), ("dialog.publishService", "Publish Service Settings…", None, "")];
+
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
-const WINDOW_COMMANDS: &[UiCommand] = &[("app.backgroundClicks", "Click Through", None, ""), ("view.masksDetached", "Detach Mask List", None, "")];
+const WINDOW_COMMANDS: &[UiCommand] = &[
+    ("app.backgroundClicks", "Click Through", None, ""),
+    ("view.masksDetached", "Detach Mask List", None, ""),
+    ("app.externalControl", "External Control", None, ""),
+];
 
 const EDIT_SECTIONS: &[UiCommand] = &[
     ("section.levels", "Levels", None, "Window>Edit Sections"),
@@ -71,6 +79,19 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     }
     if let Some(r) = crate::module::run(app, id, p) {
         return Some(r);
+    }
+    // `{service?}` (an id or name): Edit Settings… for that service; none: Set Up Publish Service…
+    if id == "dialog.publishService" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::open_dialog_for(app, p));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
+    }
+    if id == "publish.now" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::now(app));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
     }
     if let Some(r) = crate::catalog_ui::run(app, id, p) {
         return Some(r);
@@ -176,6 +197,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             }
             Ok(json!({"accept": app.ui.settings.accept_background_clicks}))
         }
+        "app.externalControl" => crate::control_channel::command(app, p),
         "view.masksDetached" => {
             match p.get("on") {
                 None | Some(Value::Null) => app.ui.settings.masks_detached = !app.ui.settings.masks_detached,
@@ -328,6 +350,14 @@ pub(crate) fn updates_disabled_by_env() -> bool {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn publish_now_enabled(app: &LccApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::panels::publish::now_enabled(app);
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
 pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if crate::lrc_menus::is_coming_soon(id) {
         return Some(false);
@@ -346,6 +376,9 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| crate::comments_ui::enabled(app, id))
         .or_else(|| crate::face_menu::enabled(app, id))
         .or_else(|| crate::video_ui::enabled(app, id))
+        .or_else(|| (id == "publish.now").then(|| publish_now_enabled(app)))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
+        // only where the host can open a control port
+        .or_else(|| (id == "app.externalControl").then(|| app.services.control_listener.is_some()))
 }

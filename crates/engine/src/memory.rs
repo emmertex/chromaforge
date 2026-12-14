@@ -95,38 +95,7 @@ pub(crate) fn total_ram() -> Option<usize> {
 }
 
 fn read_total_ram() -> Option<usize> {
-    // (Android is not `target_os = "linux"`: its memory was "unknown" and the automatic budget the
-    // 1.5 GiB of an unknown computer, 1,536 MB on a 7 GB phone)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        lcc_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        let out = std::process::Command::new("/sbin/sysctl").args(["-n", "hw.physmem"]).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(windows)]
-    {
-        // (no native call: CIM through PowerShell, once per process)
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes up from the desktop app
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
-    {
-        None
-    }
+    lcc_sysmem::total_memory().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
@@ -211,8 +180,8 @@ pub struct Shares {
     pub kept_thumbs: usize,
 }
 
-/// An RGBA tile of the zoomed view (1024 × 1024 px), for [`Shares::max_tiles`].
-pub const TILE_BYTES: usize = 4 << 20;
+/// An RGBA tile of the zoomed view (256 × 256 px), for [`Shares::max_tiles`].
+pub const TILE_BYTES: usize = 256 << 10;
 /// One grid thumbnail's texture, about (what a 512 px cell holds, a little less).
 const THUMB_BYTES: usize = 700 << 10;
 /// What a render worker may count on of the budget on a phone (a window's float planes and its stages).
@@ -227,7 +196,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
             stage_cache: budget / 4,
             stage_hard_factor: 4,
             tiles: 384 << 20,
-            max_tiles: 64,
+            max_tiles: 512,
             workers: 6,
             kept_thumbs: 600,
         };
@@ -239,7 +208,7 @@ pub fn shares(budget: usize, compact: bool) -> Shares {
         stage_cache: eighth.clamp(64 << 20, 1 << 30),
         stage_hard_factor: 2,
         tiles,
-        max_tiles: (tiles / TILE_BYTES).clamp(6, 64),
+        max_tiles: (tiles / TILE_BYTES).clamp(96, 512),
         workers: (budget / WORKER_BYTES).clamp(2, 6),
         kept_thumbs: (eighth / THUMB_BYTES).clamp(96, 600),
     }
@@ -885,6 +854,41 @@ pub fn trim_now() {
     release();
 }
 
+static TRIMMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`trim_now`] on a thread of its own, for callers that must not wait (Android's `onTrimMemory` arrives on the
+/// activity's UI thread, and the allocator's purge can take a while). A trim already running covers this one: it is
+/// skipped. Returns whether a trim was started.
+pub fn trim_in_background() -> bool {
+    run_exclusive_in_background(&TRIMMING, "memory-trim", trim_now)
+}
+
+/// Run `job` on a new thread unless `busy` says one is running already (then `false`); `busy` clears when it ends,
+/// panic or not, and when the thread could not be started.
+fn run_exclusive_in_background(busy: &'static std::sync::atomic::AtomicBool, name: &str, job: impl FnOnce() + Send + 'static) -> bool {
+    if busy.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    struct Clear(&'static std::sync::atomic::AtomicBool);
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let guard = Clear(busy);
+    match std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _guard = guard;
+        job();
+    }) {
+        Ok(_) => true,
+        Err(e) => {
+            // (the closure, and the guard in it, is dropped: `busy` is clear again)
+            log::warn!("could not start the memory trim: {e}");
+            false
+        }
+    }
+}
+
 thread_local! {
     /// This thread keeps freed memory for its next photo ([`holding_freed_memory`]).
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -959,6 +963,27 @@ impl crate::Session {
 mod tests {
     use super::*;
 
+    /// A second job is skipped while the first runs, and runs once the first has ended.
+    #[test]
+    fn a_background_job_is_skipped_while_one_is_running() {
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        assert!(run_exclusive_in_background(&BUSY, "test-job", move || {
+            let _ = started_tx.send(());
+            let _ = held.recv();
+        }));
+        started.recv_timeout(std::time::Duration::from_secs(10)).expect("the job started");
+        assert!(!run_exclusive_in_background(&BUSY, "test-job", || {}), "skipped while the first runs");
+        drop(release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while BUSY.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "the job ended");
+            std::thread::yield_now();
+        }
+        assert!(run_exclusive_in_background(&BUSY, "test-job", || {}), "runs again once the first ended");
+    }
+
     /// A phone's limits scale with its RAM (3 to 16 GB), and what they add up to stays near a fifth of it; a
     /// computer's are the old caps. Prints the table (`cargo test -p lcc-engine the_limits_follow -- --nocapture`).
     #[test]
@@ -1008,10 +1033,10 @@ mod tests {
             let s = shares(b, false);
             assert_eq!(
                 (s.gpu_pool, s.stage_cache, s.stage_hard_factor, s.tiles, s.max_tiles, s.workers, s.kept_thumbs),
-                ((b / 8) as u64, b / 4, 4, 384 << 20, 64, 6, 600)
+                ((b / 8) as u64, b / 4, 4, 384 << 20, 512, 6, 600)
             );
             println!(
-                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (64) | workers 6",
+                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (512) | workers 6",
                 mb(b as u64),
                 mb(s.gpu_pool),
                 mb(s.stage_cache as u64),

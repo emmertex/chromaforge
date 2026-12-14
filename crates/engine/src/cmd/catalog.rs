@@ -174,6 +174,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     out["changedMetadata"] = json!(plan.changed.iter().filter(|c| c.metadata_differ).count());
     // what did not come across, as the numbers a window says (the detail is in `read` and `dropped`)
     out["readLeftOut"] = json!(plan.read.left_out());
+    out["readDamaged"] = json!(plan.read.damaged_records);
     out["readEventsFailed"] = json!(plan.read.events_failed());
     out["droppedTotal"] = json!(plan.dropped.total());
     if bool_or(p, "preview", false) {
@@ -221,7 +222,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export as Catalog",
             [],
             None,
-            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/ → {entry, photos, albums, stacks, originalsCopied, originalsFailed}",
+            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/, each raw's companion JPEG beside the raw's copy → {entry, photos, albums, stacks, originalsCopied, companionsCopied: companion JPEGs copied, originalsFailed: [[path, reason]] (a companion that couldn't be copied is listed here too)}; an Originals folder that can't be flushed to disk is an error",
             always,
             export
         ),
@@ -230,7 +231,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import from Another Catalog",
             [],
             None,
-            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers}",
+            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers, readDamaged: of readLeftOut, the records that failed their checksum}",
             always,
             import
         ),

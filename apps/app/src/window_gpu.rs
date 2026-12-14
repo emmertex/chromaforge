@@ -14,12 +14,14 @@
 //!   whose start hangs without dying still holds it: end it to clear the way.
 //! - The renderer that worked is remembered (`<config>/window-renderer-2`, Windows only; the `-2`
 //!   drops the DX12 that 26.45.4 remembered, so Vulkan is tried again: issue #934) and tried
-//!   first next time. `<PREFIX>_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one.
+//!   first next time. `<PREFIX>_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one;
+//!   Settings ▸ Performance ▸ Graphics interface puts DX12 or Vulkan first (issue #1736).
 //! - **A device lost while running (issue #1194):** egui-wgpu skips a frame it cannot draw instead
 //!   of panicking (#1098), so a window whose device is gone would skip every frame forever. The
 //!   window's frames are watched ([`LossWatch`]): a long unbroken run of failed frames — shorter
 //!   after the GPU reported a lost device — means the device is gone for good. The renderer is then
-//!   recorded as lost (`<config>/window-lost`, kept: every later start tries it last), the library
+//!   recorded as lost (`<config>/window-lost`: later starts try it last for a week or until the
+//!   next version, issue #1736), the library
 //!   and settings are saved, the user is told in a native message box, and the app ends. eframe
 //!   cannot rebuild a window's device in place (its painter, egui's textures and the GPU renderer's
 //!   textures all live on the one device).
@@ -70,14 +72,41 @@ impl Files {
     fn lost(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-lost"))
     }
-    /// The renderer whose device was lost while running (kept across starts).
+    /// The renderer whose device was lost while running, while that record is current (see
+    /// [`lost_record`]). A stale record is deleted with the remembered renderer, which may only be
+    /// the fallback the loss forced (issue #1736), so the platform order applies again.
     pub fn lost_renderer(&self) -> Option<WindowRenderer> {
-        Self::read(self.lost())
+        let p = self.lost()?;
+        let text = read_capped(&p)?;
+        match lost_record(&text, env!("CARGO_PKG_VERSION"), chrono::Utc::now().timestamp()) {
+            LostRecord::Current(r) => Some(r),
+            LostRecord::Stale(r) => {
+                log::info!("window: the {} renderer's lost device is old news; trying the usual order again", r.name());
+                let _ = std::fs::remove_file(p);
+                if let Some(m) = self.remembered() {
+                    let _ = std::fs::remove_file(m);
+                }
+                None
+            }
+            LostRecord::Unreadable => None,
+        }
     }
-    /// The window's device was lost for good with `r`: tried last from now on, and no longer the
-    /// remembered one.
+    /// The window's device was lost for good with `r`: tried last until the record goes stale, and
+    /// no longer the remembered one.
     pub fn record_lost(&self, r: WindowRenderer) {
-        Self::write(self.lost(), r);
+        if let Some(p) = self.lost() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let text = format!("{}\n{}\n{}\n", r.name(), env!("CARGO_PKG_VERSION"), chrono::Utc::now().timestamp());
+            let written = std::fs::File::create(&p).and_then(|mut f| {
+                std::io::Write::write_all(&mut f, text.as_bytes())?;
+                f.sync_all()
+            });
+            if let Err(e) = written {
+                log::warn!("window: could not write {}: {e}", p.display());
+            }
+        }
         if let Some(p) = self.remembered()
             && Self::read(Some(p.clone())) == Some(r)
         {
@@ -173,7 +202,9 @@ impl Files {
             Self::clear(&f, self.marker());
             let _ = f.unlock();
         }
-        if cfg!(windows) {
+        // a renderer started only because another lost its device is not remembered: once that
+        // record goes stale the usual order applies again (issue #1736)
+        if cfg!(windows) && self.lost_renderer().is_none_or(|l| l == r) {
             Self::write(self.remembered(), r);
         }
     }
@@ -190,14 +221,53 @@ impl Files {
     }
 }
 
-/// The renderer for this start: see the module docs.
-pub fn choose(files: &Files, compose_window: bool) -> Chosen {
+/// How long a lost device keeps its renderer last (issue #1736: a GPU reset caused by other work,
+/// such as face recognition, says little about the window's renderer); a new version also retries it.
+const LOST_FOR_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// What `<config>/window-lost` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LostRecord {
+    /// Lost with this version, less than [`LOST_FOR_SECS`] ago: tried last.
+    Current(WindowRenderer),
+    /// Lost with another version (or one that wrote no version), or long ago: tried again.
+    Stale(WindowRenderer),
+    Unreadable,
+}
+
+/// Reads a lost record (`name`, `version`, `unix seconds`, one per line) at `now`. The file is
+/// not trusted: anything that doesn't parse names no renderer; a time in the future counts as now.
+fn lost_record(text: &str, version: &str, now: i64) -> LostRecord {
+    let mut lines = text.lines().map(str::trim);
+    let Some(r) = lines.next().and_then(WindowRenderer::parse) else { return LostRecord::Unreadable };
+    let same_version = lines.next() == Some(version);
+    let at = lines.next().and_then(|t| t.parse::<i64>().ok());
+    match at {
+        Some(at) if same_version && now.saturating_sub(at) < LOST_FOR_SECS => LostRecord::Current(r),
+        _ => LostRecord::Stale(r),
+    }
+}
+
+/// A small settings file as text (at most [`MARKER_MAX`] bytes; the file is not trusted).
+fn read_capped(p: &std::path::Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(p).ok()?.take(MARKER_MAX).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The renderer for this start: see the module docs. `preferred` is Settings ▸ Performance ▸
+/// Graphics interface (issue #1736): first unless the environment forces another or the last start
+/// died in it, and never moved last by a lost device.
+pub fn choose(files: &Files, compose_window: bool, preferred: Option<WindowRenderer>) -> Chosen {
     let forced = backend::forced_window_renderer(lcc_brand::env("GPU_BACKEND").as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
     let failed = files.take_failed();
+    // before the remembered renderer is read: a stale lost record deletes it
+    let lost = files.lost_renderer();
     let remembered = if cfg!(windows) { Files::read(files.remembered()) } else { None };
     let compiled = wgpu::Instance::enabled_backend_features();
     let os = backend::this_platform();
-    let order = demote_lost(backend::window_renderer_order(forced, remembered, failed, os, compiled, true), forced, files.lost_renderer());
+    let order = backend::window_renderer_order(forced, remembered, failed, os, compiled, true);
+    let order = prefer(demote_lost(order, forced.or(preferred), lost), forced, preferred, failed);
     let mut problems = Vec::new();
     let chosen = if cfg!(windows) {
         pick_probed(files, &order, &mut problems, compose_window)
@@ -227,7 +297,26 @@ pub fn choose(files: &Files, compose_window: bool) -> Chosen {
     Chosen { renderer, wgpu_options, which, notice }
 }
 
-/// A renderer whose device was lost while running goes last (unless the environment forces it).
+/// The renderer chosen in Settings goes first, unless the environment forces one or the last
+/// start died in it (then the fallback chain takes over, as for the remembered renderer).
+fn prefer(
+    mut order: Vec<WindowRenderer>,
+    forced: Option<WindowRenderer>,
+    preferred: Option<WindowRenderer>,
+    failed: Option<WindowRenderer>,
+) -> Vec<WindowRenderer> {
+    if forced.is_none()
+        && let Some(p) = preferred.filter(|p| Some(*p) != failed)
+        && let Some(i) = order.iter().position(|r| *r == p)
+    {
+        let r = order.remove(i);
+        order.insert(0, r);
+    }
+    order
+}
+
+/// A renderer whose device was lost while running goes last (unless the environment or the
+/// Settings choice names it).
 fn demote_lost(mut order: Vec<WindowRenderer>, forced: Option<WindowRenderer>, lost: Option<WindowRenderer>) -> Vec<WindowRenderer> {
     if let Some(l) = lost.filter(|l| Some(*l) != forced)
         && let Some(i) = order.iter().position(|r| *r == l)
@@ -751,6 +840,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #1736: a lost device moves its renderer last for a week, or until the next version; then
+    /// it, and the fallback remembered meanwhile, are forgotten and the platform order is back.
+    /// The file is not trusted.
+    #[test]
+    fn a_lost_record_goes_stale() {
+        let (vk, dx) = (WindowRenderer::Wgpu(Backends::VULKAN), WindowRenderer::Wgpu(Backends::DX12));
+        let now = 1_800_000_000;
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000\n", "1.2", now), LostRecord::Current(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.2", now + LOST_FOR_SECS - 1), LostRecord::Current(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.2", now + LOST_FOR_SECS), LostRecord::Stale(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.3", now), LostRecord::Stale(vk), "a new version");
+        assert_eq!(lost_record("vulkan\n", "1.2", now), LostRecord::Stale(vk), "written before #1736");
+        assert_eq!(lost_record("vulkan\n1.2\n99999999999999999999999", "1.2", now), LostRecord::Stale(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n9223372036854775807", "1.2", i64::MIN), LostRecord::Current(vk), "no overflow");
+        for junk in ["", "\n", "nonsense\n1.2\n1", "auto"] {
+            assert_eq!(lost_record(junk, "1.2", now), LostRecord::Unreadable, "{junk:?}");
+        }
+
+        let d = dir("stale");
+        let f = Files::new(Some(d.clone()));
+        f.record_lost(vk);
+        assert_eq!(f.lost_renderer(), Some(vk), "written now, with this version");
+        // the old one-line record and the DX12 remembered while it was current
+        std::fs::write(d.join("window-lost"), "vulkan\n").unwrap();
+        std::fs::write(d.join("window-renderer-2"), "dx12\n").unwrap();
+        assert_eq!(f.lost_renderer(), None);
+        assert!(!d.join("window-lost").exists() && !d.join("window-renderer-2").exists());
+        // while a record is current, the fallback that starts is not remembered
+        f.record_lost(vk);
+        f.started(dx);
+        assert_eq!(Files::read(f.remembered()), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #1736: the Settings choice goes first and is never moved last by a lost device; the
+    /// environment and a start that died in it still win.
+    #[test]
+    fn the_settings_choice_goes_first() {
+        let (vk, dx, gl) = (WindowRenderer::Wgpu(Backends::VULKAN), WindowRenderer::Wgpu(Backends::DX12), WindowRenderer::Wgpu(Backends::GL));
+        let order = vec![vk, dx, gl, WindowRenderer::Glow];
+        assert_eq!(prefer(order.clone(), None, Some(dx), None), vec![dx, vk, gl, WindowRenderer::Glow]);
+        assert_eq!(prefer(order.clone(), None, None, None), order);
+        assert_eq!(prefer(order.clone(), Some(vk), Some(dx), None), order, "the environment wins");
+        assert_eq!(prefer(order.clone(), None, Some(dx), Some(dx)), order, "the last start died in it");
+        assert_eq!(prefer(vec![vk, gl], None, Some(dx), None), vec![vk, gl], "not compiled in");
+        let demoted = demote_lost(order.clone(), Some(vk), Some(vk));
+        assert_eq!(prefer(demoted, None, Some(vk), None), order, "chosen, so not moved last");
+    }
+
     /// The window keeps eframe's low-latency surface: one frame queued (two Metal drawables), not
     /// the high-throughput `WgpuConfiguration::default()`, which held input a frame longer. The
     /// probed (Windows) and forced-backend configurations are built on the same options.
@@ -764,7 +902,7 @@ mod tests {
         assert_ne!(surface, WgpuConfiguration::default().surface, "egui-wgpu's own default is the high-throughput one");
         // what `main` hands eframe (on Windows `choose` probes the adapters first; not here)
         if !cfg!(windows) {
-            assert_eq!(choose(&Files::new(None), false).wgpu_options.surface, surface);
+            assert_eq!(choose(&Files::new(None), false, None).wgpu_options.surface, surface);
         }
     }
 
@@ -859,7 +997,7 @@ mod tests {
         }
         let d = dir("probe-marker");
         let f = Files::new(Some(d.clone()));
-        choose(&f, false);
+        choose(&f, false, None);
         assert!(f.armed(), "the window-init marker must be written while the renderer is probed");
         let _ = std::fs::remove_dir_all(&d);
     }

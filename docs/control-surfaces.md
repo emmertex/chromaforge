@@ -10,7 +10,8 @@ Code: `crates/surface` (`lcc-surface`, L2), `crates/ui-egui/src/surface.rs`, `pa
 
 - **Connection**: Settings ▸ Controls ▸ *Use control surfaces* opens `127.0.0.1:7981` (off by default). Pairing displays a 6-digit code in Settings ▸ Controls and device; *Approve* issues token; *Forget* revokes.
 - **Dials**: ticks coalesced every `flushMs` (16 ms) with quadratic acceleration (`lcc_surface::motion`). Single undo step per turn: ends after `gestureEndMs` (800 ms), switching dial, key command, or photo change. Dial press resets value (or runs `dial.press`).
-- **Apply to Selected**: applies turn across all selected photos in one undo step.
+- **Apply to Selected**: applies turn across all selected photos in one undo step, each moving from its own value.
+- **Auto Sync**: a turn gives every selected photo the same value as the active one, as a slider drag does (it takes over from Apply to Selected).
 - **Keys & modifiers**: commands, page/profile switches, hold modifiers (*fine* ¼×, *coarse* 4×), adjustment dial toggles (bound to value → focus on dial). Key LEDs distinguish `focus`, `held`, `on`; one-shot keys never light.
 - **Erase while held**: `cmd:brush.erase` with `{on}` (pressed=true, released=false; omitted toggles).
 - **Destructive key hold**: Delete, Delete Permanently, Clear History, Delete All Masks, Reset, delete version/preset require **0.7 s** hold (`Hold the key: …` in OSD; built-ins omit Delete).

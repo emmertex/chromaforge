@@ -26,9 +26,11 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 | BiRefNet_lite | Subject and Background | about 178 MB | MIT | in the dialog |
 | EoMT scene | Sky, Water, Vegetation, People | 96 MB | MIT (trained on COCO, CC BY 4.0) | in the dialog |
 | MediaPipe people and face | People parts, Skin, Blemishes, Teeth, Detect Faces, eye focus | 16 MB, 5 MB | Apache-2.0 | in the dialog |
-| CLIP ViT-B/32 | AI search, Auto orient | see dialog | MIT | Settings ▸ AI Models |
+| CLIP ViT-B/32 | AI search, Auto orient, AI keywords | see dialog | MIT | Settings ▸ AI Models |
+| Florence-2-base-ft | AI captions (desktop) | about 275 MB | MIT | asked on the first **Write Captions with AI** |
 | Face recognition (AuraFace, SFace) | name suggestions | 39 to 261 MB | see dialog | Settings ▸ Faces |
 | Real-ESRGAN General v3 | AI Super Resolution, AI Sharpen | about 5 MB | BSD-3-Clause | see [Super resolution](../super-resolution/) |
+| FLUX.2 klein 4B | Generative Fill on this computer ([Generative remove](../generative-remove/)) | about 6.7 GB | Apache-2.0 | Settings ▸ AI Models |
 
 <Aside type="caution" title="SAM 3 has no default download address yet">
 Meta's model is gated, so Chromaforge cannot host it by default. Put `model.safetensors`, `vocab.json` and `merges.txt` from Meta's `facebook/sam3` in the model folder, or set a download mirror. Object masks work without it through SAM 2.1; Describe needs SAM 3. Follow the steps below to request access and install it.
@@ -198,6 +200,7 @@ Write-Host "SAM 3 installed successfully in $Dest"
 
 - **GPU** is used where it gives the same result faster: Metal on macOS for SAM 3, wgpu (Vulkan, DirectX 12, Metal) for denoise, search, face, Subject (BiRefNet_lite) and scene (EoMT) models. Elsewhere SAM runs on the CPU.
 - **ONNX Runtime**: the Windows, Linux (x86-64 and ARM64) and Apple silicon downloads include ONNX Runtime with its WebGPU plug-in. AI Denoise and AI Super Resolution use it first on the graphics card AI work goes to (DirectX 12 on Windows, Vulkan on Linux, Core ML or Metal on a Mac, or CUDA on an NVIDIA card that has it installed), then the built-in GPU code, then the CPU. Each is checked against the CPU result before it is used. Settings ▸ **AI Denoise** shows which one runs, for example "ONNX Runtime (WebGPU)". On Linux, WebGPU needs the Vulkan loader (`libvulkan1` or `vulkan-loader`).
+- **TensorRT (optional, NVIDIA):** the app never bundles TensorRT. To use it, install a TensorRT-enabled ONNX Runtime and its NVIDIA CUDA/TensorRT dependencies separately, then in Settings ▸ **Performance** choose the library or its bundle folder under **External ONNX Runtime library or bundle folder** and use **Check Runtime & NVIDIA**. **ONNX inference engine** (Settings ▸ **Performance**) can prefer TensorRT, and face-recognition ONNX models can opt into it from Settings ▸ **Faces**; each is checked against the reference result before use, with a cached FP16 engine and an automatic fallback when anything is unsupported. Face detection and FaceMesh stay on TFLite. Selecting a library after the app started needs a restart.
 - Settings ▸ **AI Denoise** ▸ Speed: Automatic, Graphics card or Processor. Settings ▸ **AI Models** and **Performance**: choose the device for search (Automatic, a named card, or CPU). Settings ▸ **Faces**: choose **Face models device** (Automatic, CPU, or a specific card) and **GPU precision** (Automatic, FP16, or FP32).
 - A GPU error falls back to the CPU for that job; the reason is shown.
 - SAM 3 is large: it uses several GB of memory and is unloaded after 10 idle minutes.
