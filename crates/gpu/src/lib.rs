@@ -303,6 +303,104 @@ pub fn wait_batch_turn_any(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool
     }
 }
 
+/// The cards a batch photo may take a turn on now, in order (`true`: the second card); empty:
+/// either, whichever would finish it soonest. Asked again while the photo waits, so a second card
+/// lost meanwhile stops being waited for.
+pub type CardsNow = fn() -> &'static [bool];
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The photo this thread renders takes its card after each plan ([`card_after_plan`]).
+    static AFTER_PLAN: std::cell::RefCell<Option<AfterPlan>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AfterPlan {
+    cards: CardsNow,
+    /// Hold the first turn until the scope ends.
+    same_card: bool,
+    /// That turn: given back when the scope is dropped.
+    _held: Option<BatchTurn>,
+}
+
+/// Run `f`, the renders of one batch photo (inside [`as_batch`]), with each render taking its
+/// card's turn only once it is planned. The plan is the processor's part (AI mask analysis, the
+/// tone analyses): a turn taken before it holds the card idle while the processor works, and the
+/// other photos queue behind it. With `same_card` the first turn is held until `f` returns, for an
+/// export's SDR and HDR renditions, which share a card and the stages left there.
+pub fn card_after_plan<R>(cards: CardsNow, same_card: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        /// Puts the thread's earlier state back, and gives a held turn back, however `f` ends.
+        struct Restore(Option<AfterPlan>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let was = self.0.take();
+                // (the scope's turn is dropped here, after the borrow has ended)
+                let scope = AFTER_PLAN.try_with(|c| c.try_borrow_mut().ok().map(|mut c| std::mem::replace(&mut *c, was)));
+                drop(scope);
+            }
+        }
+        let scope = AfterPlan { cards, same_card, _held: None };
+        let _restore = Restore(AFTER_PLAN.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.replace(scope))));
+        f()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cards, same_card);
+        f()
+    }
+}
+
+/// Whether the render starting on this thread takes its card after its plan.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_card_after_plan() -> bool {
+    gate::is_batch() && !gate::in_turn() && batch_cards() > 0 && AFTER_PLAN.with(|c| c.try_borrow().is_ok_and(|c| c.is_some()))
+}
+
+/// Inside [`card_after_plan`], with the render planned: wait for a card with room. The turn
+/// returned is the caller's to hold while it renders; `None` when the scope holds it (`same_card`),
+/// or there is nothing to take (no card, the app closing).
+#[cfg(not(target_arch = "wasm32"))]
+fn take_card(src_px: usize, out_px: usize) -> Option<BatchTurn> {
+    let (cards, same_card) = AFTER_PLAN.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|a| (a.cards, a.same_card))))?;
+    let start = std::time::Instant::now();
+    let turn = wait_batch_turn_among(cards, src_px, out_px, &shutting_down)?;
+    if render::profiling() {
+        eprintln!("  gpu: waited {:.0} ms for a card", start.elapsed().as_secs_f64() * 1000.0);
+    }
+    if !same_card {
+        return Some(turn);
+    }
+    AFTER_PLAN.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut()
+            && let Some(a) = c.as_mut()
+        {
+            a._held = Some(turn);
+        }
+    });
+    None
+}
+
+/// [`wait_batch_turn_any`], on the cards `cards` allows.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_batch_turn_among(cards: CardsNow, src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> Option<BatchTurn> {
+    loop {
+        let only = cards();
+        if only.is_empty() {
+            return wait_batch_turn_any(src_px, out_px, stop);
+        }
+        if let Some(t) = only.iter().find_map(|h| try_batch_turn_on(*h, src_px, out_px)) {
+            return Some(t);
+        }
+        // (no GPU at all: the render goes to the processor by itself)
+        if batch_cards() == 0 || stop() || shutting_down() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 /// How many cards take batch work now: the editing card (when the GPU is used: its device made,
 /// or not tried yet) and the second card when it is ready. 0 without a GPU. Never blocks.
 pub fn batch_cards() -> usize {
@@ -1814,6 +1912,16 @@ fn try_render_with(
     )
 }
 
+/// Pixels of the frame a render of `req` draws: its window's, else the whole plan's `w` × `h` (the
+/// plan's own size, lens and all, not a second sizing of it).
+#[cfg(not(target_arch = "wasm32"))]
+fn frame_px(req: &RenderRequest, w: usize, h: usize) -> usize {
+    match req.window {
+        Some(win) => win.w.saturating_mul(win.h),
+        None => w.saturating_mul(h),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_render_inner(
     src: &Arc<Rgb32f>,
@@ -1844,6 +1952,10 @@ fn try_render_inner(
             return Err(Fallback::NotTried);
         }
         let s = &*lcc_pipeline::settings_for(s, req);
+        // A batch photo that takes its card after its plan (`card_after_plan`) is planned here,
+        // then waits for a card with room, before one is chosen.
+        let planned = takes_card_after_plan().then(|| lcc_pipeline::plan(src, info, s, req));
+        let _card = planned.as_ref().and_then(|p| take_card(src.width.saturating_mul(src.height), frame_px(req, p.w, p.h)));
         // in flight until this returns; not tried once the process is ending (issue #620). Batch
         // work goes to the second card when there is one (inside a turn: the turn's card)
         let on_helper = if gate::in_turn() { gate::uses_helper() } else { batch_helper().is_some() };
@@ -1855,14 +1967,13 @@ fn try_render_inner(
         // The plan (Upright, the masks' tone ranges, red eye, the settings resolved) is the
         // CPU's work: made before the turn, so an export waiting for the GPU never holds it with
         // the processor's part of its render.
-        let plan = lcc_pipeline::plan(src, info, s, req);
+        let plan = match planned {
+            Some(p) => p,
+            None => lcc_pipeline::plan(src, info, s, req),
+        };
         // An export's turn at the GPU (see `gate.rs`): it waits while other exports use the card's
         // memory, while a view renders and while the window asked for room. Views never wait.
-        let out_px = match req.window {
-            Some(w) => w.w.saturating_mul(w.h),
-            // (the plan's own size: the frame the render draws, lens and all, not a second sizing of it)
-            None => plan.w.saturating_mul(plan.h),
-        };
+        let out_px = frame_px(req, plan.w, plan.h);
         let vram = gpu.vram.unwrap_or(gpu.max_buffer);
         let enter = || gate::enter(gate::job_bytes(src.width.saturating_mul(src.height), out_px), vram, &shutting_down);
         let _turn = if on_helper { gate::on_helper(enter) } else { enter() }.ok_or(Fallback::NotTried)?;

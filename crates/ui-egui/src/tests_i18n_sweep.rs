@@ -53,7 +53,6 @@ fn screens() -> Vec<(String, Vec<(&'static str, serde_json::Value)>)> {
         "dialog.profileManager",
         "dialog.labelNames",
         "dialog.editInPresets",
-        "dialog.slideshowExport",
         "dialog.autoStack",
         "plugins.manager",
         "plugins.marketplace",
@@ -78,8 +77,6 @@ const RIGHT_CLICK: &str = "rightClick";
 const SHOW_PRESETS: &str = "showPresets";
 
 const NOT_UI_TEXT: &[(&str, &str)] = &[
-    ("Home", "a key name in the Shortcuts list"),
-    ("End", "a key name in the Shortcuts list"),
     ("Mountains", "an album name in the demo library"),
     ("Default", "the name of the control-surface profile the settings created"),
     ("User Presets", "the default user preset group, shown by its stored name"),
@@ -132,6 +129,10 @@ fn untranslated(h: &mut Headless, language: Locale) -> BTreeMap<String, Vec<Stri
         }
         for text in h.painted_text() {
             let text = text.trim();
+            // The shortcut reference also lists fixed keys (Home, End) absent from the editable keymap.
+            if matches!(screen.as_str(), "Settings shortcuts" | "app.shortcuts") && crate::shortcuts::parse(text).is_some() {
+                continue;
+            }
             let shown = language.tr(text) != text && !translations.contains(text);
             if shown && !NOT_UI_TEXT.iter().any(|(t, _)| *t == text) {
                 let screens = found.entry(text.to_string()).or_default();

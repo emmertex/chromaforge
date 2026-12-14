@@ -117,8 +117,16 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     }
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let open = gate.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed_in = armed.clone();
     let loader: FileLoader = Arc::new(move |path, _, _| {
         if path.contains("0002") {
+            // until the test selects the second photo, a thumbnail or a preview of it that the
+            // first frame asks for is simply missing: waiting at the gate for it holds the frame
+            // that is on screen, and the settle below would run to its timeout
+            if !armed_in.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("{path}: not decoded yet"));
+            }
             let (lock, cv) = &*open;
             let mut go = lock.lock().unwrap();
             while !*go {
@@ -142,6 +150,7 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     h.settle(SETTLE);
     assert!(shown(&h));
     let below = rect_of(&h, "slider:light.exposure").expect("the Exposure slider");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     select(&mut h, 2);
     for _ in 0..5 {
         h.step();
@@ -157,4 +166,26 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     h.settle(SETTLE);
     assert!(shown(&h), "offered once the decode reports");
     assert_eq!(rect_of(&h, "slider:light.exposure"), Some(below));
+}
+
+#[test]
+fn contrast_mode_switch_never_covers_its_label() {
+    use crate::theme::UiFontSize;
+    let (mut h, _) = edit_panel(false);
+    for compact in [false, true] {
+        for size in UiFontSize::ALL {
+            for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default, crate::state::RIGHT_WIDTH.max] {
+                h.app.ui.settings.compact_layout = compact;
+                h.app.ui.settings.ui_font_size = size;
+                h.app.ui.right_width = width;
+                h.settle(SETTLE);
+                let case = format!("compact {compact}, font {size:?}, panel {width}");
+                let label = rect_of(&h, "label:contrastMode").unwrap_or_else(|| panic!("no label: {case}"));
+                for key in ["luminance", "rgb"] {
+                    let button = rect_of(&h, &format!("button:contrastMode-{key}")).unwrap_or_else(|| panic!("no {key}: {case}"));
+                    assert!(!button.intersects(label.shrink(0.5)), "{key} {button:?} covers the label {label:?}: {case}");
+                }
+            }
+        }
+    }
 }

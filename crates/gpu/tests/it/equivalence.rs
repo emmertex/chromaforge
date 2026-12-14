@@ -514,6 +514,43 @@ fn joint_colour_noise_reduction_matches() {
     assert_eq!(texels.len(), 4 * win.w * win.h, "four texel values per pixel of the window");
 }
 
+/// Issue #1718: from V13 the white balance keeps negative values (`local::wb_floors`); the device's `wb_k` floors at zero
+/// only for V1–V12, as the CPU does. A dark frame under zero-mean noise (half its samples negative) renders the same on
+/// both, as shot and warmed (a white-balance matrix), with the raw import defaults and with no noise reduction.
+#[test]
+fn dark_noise_with_negative_values_matches() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (320usize, 240usize);
+    let noise = |x: usize, y: usize, c: usize| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (c as u32 + 1).wrapping_mul(83492791);
+        let n = n.wrapping_mul(2654435761).rotate_left(13).wrapping_mul(2246822519);
+        // a triangular, zero-mean sample in -1..1
+        let a = (n >> 16) as f32 / 65536.0;
+        let b = (n & 0xFFFF) as f32 / 65536.0;
+        a + b - 1.0
+    };
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let level = 0.002 + 0.03 * x as f32 / w as f32;
+        let sigma = [0.04, 0.016, 0.05];
+        std::array::from_fn(|c| level + sigma[c] * noise(x, y, c))
+    }));
+    assert!(src.data.iter().flatten().any(|v| *v < 0.0));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    for p in [Process::V12, Process::V13] {
+        for (name, nr, warm) in [("raw defaults", 25.0, false), ("raw defaults, warmed", 25.0, true), ("no NR", 0.0, false)] {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.detail.nr_color = nr;
+            if warm {
+                s.wb.mode = lcc_develop::WbMode::Custom;
+                s.wb.temp = 8000.0;
+            }
+            check(&format!("dark noise {name} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
+        }
+    }
+}
+
 /// A render big enough for the per-pixel stage to run in several bands of rows (and the render
 /// in many submissions), with grain (position-dependent) and masks.
 #[test]

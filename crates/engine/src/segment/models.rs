@@ -212,6 +212,9 @@ impl Segmenter {
     /// Whether openly licensed model `key` is installed.
     pub fn open_model_installed(&self, key: &str) -> bool {
         match (reg::by_key(key), self.open_model_dir(key)) {
+            // The FLUX tokenizer comes from a different folder. A failed last file must leave Download available.
+            #[cfg(feature = "sam")]
+            (Some(m), Some(dir)) if key == "flux2-klein" => m.installed_in(&dir) && m.missing_companions(&dir).is_empty(),
             (Some(m), Some(dir)) => m.installed_in(&dir),
             _ => false,
         }
@@ -306,6 +309,8 @@ impl Segmenter {
             ai::set_model_file(ai::Kind::MiGan, file("migan", "migan.onnx", pinned_size(reg::MIGAN_FILES)));
             ai::set_model_file(ai::Kind::Lama, file("lama", "lama_fp32.onnx", pinned_size(reg::LAMA_FILES)));
             ai::set_choice(if self.fill_model == FillModel::Lama { ai::Choice::Lama } else { ai::Choice::MiGan });
+            // Generative Fill on this computer (FLUX.2 klein) reads its folder when a fill runs
+            lcc_genfill::local::set_model_dir(self.open_model_dir("flux2-klein"));
         }
     }
 

@@ -92,6 +92,25 @@ pub fn start(app: &mut LccApp) {
     app.folder_poll.task = Some(PollTask { rx, cancel, library, scanning: 0, found: Vec::new(), scope: Default::default(), guard });
 }
 
+/// Before the command `id` renames, moves or removes a folder on disk (Move Folder, Rename Folder,
+/// Delete Folder, or an Undo / Redo of one): the OS change notifications let go of the library's
+/// folders, as Windows refuses to rename a folder while one inside it is watched (issue #2000). The
+/// next [`tick`] watches the folders again.
+pub fn let_go_for(app: &mut LccApp, id: &str) {
+    let moves = match id {
+        "folder.move" | "folder.rename" | "folder.delete" => true,
+        "edit.undo" => app.session.undo.last().is_some_and(|e| e.folder.is_some()),
+        "edit.redo" => app.session.redo.last().is_some_and(|e| e.folder.is_some()),
+        _ => false,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if moves {
+        app.folder_poll.os = None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = moves;
+}
+
 pub fn tick(app: &mut LccApp, ctx: &egui::Context, came_forward: bool) {
     collect(app, ctx);
     add_waiting(app, ctx);

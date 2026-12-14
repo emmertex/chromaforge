@@ -956,3 +956,105 @@ fn lock_filters_and_per_source_filters() {
     assert_eq!(s.filter.text, "trip-filter");
     assert_eq!(s.filter.library_folder, None);
 }
+
+/// The Folders row for `path` (by folder key): its photo count, when it is listed.
+fn listed(s: &Session, path: &str) -> Option<usize> {
+    fn find(nodes: &[lcc_catalog::FolderNode], key: &str) -> Option<usize> {
+        nodes.iter().find_map(|n| if lcc_catalog::query::folder_key(&n.path) == key { Some(n.count) } else { find(&n.children, key) })
+    }
+    find(&s.catalog.folder_tree(), &lcc_catalog::query::folder_key(path))
+}
+
+#[test]
+fn a_folder_made_in_the_app_is_listed_while_empty_and_undo_takes_the_row_away() {
+    // issue #2000: the folder was made on disk but never showed in Folders
+    let dir = Scratch::new("create-listed");
+    std::fs::create_dir_all(dir.0.join("trip")).unwrap();
+    let mut s = Session::new();
+    add_file(&mut s, &dir.path("trip/a.jpg"), "A");
+    let r = s.execute("folder.create", &json!({"parent": dir.path("trip"), "name": "Selects"})).unwrap();
+    let made = r["path"].as_str().unwrap().to_string();
+    assert_eq!(listed(&s, &made), Some(0), "listed at once, with no photos");
+    assert_eq!(listed(&s, &dir.path("trip")), Some(1), "the folder it is in keeps its count");
+    let rows = s.execute("library.folders", &json!({})).unwrap().to_string();
+    assert!(rows.contains("Selects"), "agents see it too: {rows}");
+    // it can be chosen, and shows nothing
+    assert_eq!(source_folder(&mut s, &made)["count"], 0);
+    assert_eq!(s.source, LibrarySource::LibraryFolder, "an empty folder made in the app stays chosen");
+    assert!(s.visible_cloned().is_empty());
+    // undo goes back from the folder chosen, then takes the folder away
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!dir.0.join("trip/Selects").exists());
+    assert_eq!(listed(&s, &made), None, "undo takes the row away with the folder");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(listed(&s, &made), Some(0), "redo brings both back");
+}
+
+#[test]
+fn a_moved_or_renamed_folder_takes_the_empty_folders_made_in_it_along() {
+    let dir = Scratch::new("create-follow");
+    for d in ["trip", "archive"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    let mut s = Session::new();
+    let a = add_file(&mut s, &dir.path("trip/a.jpg"), "A");
+    add_file(&mut s, &dir.path("archive/z.jpg"), "Z");
+    s.execute("folder.create", &json!({"parent": dir.path("trip"), "name": "Selects"})).unwrap();
+    s.execute("folder.move", &json!({"path": dir.path("trip"), "into": dir.path("archive")})).unwrap();
+    assert!(dir.0.join("archive/trip/Selects").is_dir());
+    assert_eq!(file_of(&s, a), dir.path("archive/trip/a.jpg"));
+    assert_eq!(listed(&s, &dir.path("archive/trip/Selects")), Some(0), "the empty folder moved along");
+    assert_eq!(listed(&s, &dir.path("trip/Selects")), None, "and is no longer listed where it was");
+    s.execute("folder.rename", &json!({"path": dir.path("archive/trip/Selects"), "name": "Picks"})).unwrap();
+    assert_eq!(listed(&s, &dir.path("archive/trip/Picks")), Some(0), "an empty folder can be renamed");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.0.join("trip/Selects").is_dir());
+    assert_eq!(listed(&s, &dir.path("trip/Selects")), Some(0), "undo puts the row back where it was");
+    assert_eq!(listed(&s, &dir.path("archive/trip/Selects")), None);
+}
+
+#[test]
+fn an_empty_folder_made_in_the_app_can_be_moved_into_another() {
+    let dir = Scratch::new("move-empty");
+    for d in ["trip", "home"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    let mut s = Session::new();
+    add_file(&mut s, &dir.path("trip/a.jpg"), "A");
+    add_file(&mut s, &dir.path("home/b.jpg"), "B");
+    let made = s.execute("folder.create", &json!({"parent": dir.path("trip"), "name": "Selects"})).unwrap()["path"].as_str().unwrap().to_string();
+    let r = s.execute("folder.move", &json!({"path": made, "into": dir.path("home")})).unwrap();
+    assert_eq!(r["relinked"], 0);
+    assert!(dir.0.join("home/Selects").is_dir());
+    assert_eq!(listed(&s, &dir.path("home/Selects")), Some(0));
+    assert_eq!(listed(&s, &made), None);
+    // a folder never moves into itself or one inside it
+    assert!(s.execute("folder.move", &json!({"path": dir.path("home"), "into": dir.path("home/Selects")})).is_err());
+    assert!(dir.0.join("home/b.jpg").is_file());
+}
+
+#[test]
+fn removing_or_deleting_an_empty_folder_made_in_the_app_takes_its_row_away() {
+    let dir = Scratch::new("create-remove");
+    std::fs::create_dir_all(dir.0.join("trip")).unwrap();
+    let mut s = Session::new();
+    add_file(&mut s, &dir.path("trip/a.jpg"), "A");
+    let one = s.execute("folder.create", &json!({"parent": dir.path("trip"), "name": "One"})).unwrap()["path"].as_str().unwrap().to_string();
+    let r = s.execute("library.removeFolder", &json!({"path": one})).unwrap();
+    assert_eq!(r["removed"], 0, "no photo was in it");
+    assert_eq!(listed(&s, &one), None);
+    assert!(dir.0.join("trip/One").is_dir(), "no file is touched");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(listed(&s, &one), Some(0), "undo lists it again");
+    let two = s.execute("folder.create", &json!({"parent": dir.path("trip"), "name": "Two"})).unwrap()["path"].as_str().unwrap().to_string();
+    s.execute("folder.delete", &json!({"path": two})).unwrap();
+    assert!(!dir.0.join("trip/Two").exists());
+    assert_eq!(listed(&s, &two), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(listed(&s, &two), Some(0), "undo makes it and lists it again");
+    // removing the folder they are in takes the photos and the empty folders out together
+    s.execute("library.removeFolder", &json!({"path": dir.path("trip")})).unwrap();
+    assert_eq!((listed(&s, &one), listed(&s, &two), listed(&s, &dir.path("trip"))), (None, None, None));
+}

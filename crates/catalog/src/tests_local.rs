@@ -334,3 +334,132 @@ fn local_records_of_files_leave_out_library_photos_and_recently_deleted_ones() {
     assert_eq!(c.local_records_of(&paths("trip", &[1, 2])), LocalRecords::default());
     assert_eq!(c.local_records_of(&HashSet::new()), LocalRecords::default());
 }
+
+// ---- records with no baseline: every kind of user edit keeps them (#014)
+
+/// A Local record with no baseline (a catalog from before baselines, or a device-sync record), nothing edited.
+fn legacy(path: &str) -> Photo {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: path.into() }, "L.JPG", "JPEG", 6, 4, OLD);
+    p.local = true;
+    p
+}
+
+#[test]
+fn every_kind_of_user_edit_keeps_a_record_that_has_no_baseline() {
+    assert!(legacy("/pics/a/L.JPG").untouched_local(), "nothing edited: untouched");
+    type Edit = fn(&mut Photo);
+    let edits: Vec<(&str, Edit)> = vec![
+        ("headline", |p| p.meta.headline = "H".into()),
+        ("caption writer", |p| p.meta.description_writer = "W".into()),
+        ("category", |p| p.meta.category = "NEW".into()),
+        ("supplemental categories", |p| p.meta.supplemental_categories.push("S".into())),
+        ("subject code", |p| p.meta.subject_code.push("01000000".into())),
+        ("named faces", |p| {
+            let r = lcc_meta::Region { rect: Default::default(), kind: lcc_meta::RegionKind::Face, name: Some("Ann".into()), description: None };
+            p.meta.regions.push(r)
+        }),
+        ("a cleared position", |p| p.meta.gps_removed = Some((1.0, 2.0))),
+        ("alt text", |p| p.meta.alt_text = "A".into()),
+        ("long description", |p| p.meta.extended_description = "D".into()),
+        ("usage terms", |p| p.meta.usage_terms = "U".into()),
+        ("before view", |p| p.before = Some(Arc::new(DevelopSettings::default()))),
+        ("export status", |p| p.exported = Some(NOW.into())),
+        ("merge sources", |p| p.merge_sources = Some(Default::default())),
+        ("plugin fields", |p| drop(p.plugin_fields.insert("x".into(), serde_json::json!(1)))),
+        ("a trim start", |p| p.video = Some(video(|v| v.trim_in = 1.5))),
+        ("a trim end", |p| p.video = Some(video(|v| v.trim_out = Some(2.0)))),
+        ("a poster frame", |p| p.video = Some(video(|v| v.poster_time = Some(0.5)))),
+    ];
+    for (what, edit) in edits {
+        let mut p = legacy("/pics/a/L.JPG");
+        edit(&mut p);
+        assert!(!p.untouched_local(), "{what}: an edit on a record with no baseline is kept");
+    }
+    // a clip nobody trimmed is as imported
+    let mut clip = legacy("/pics/a/L.MP4");
+    clip.video = Some(video(|_| {}));
+    assert!(clip.untouched_local(), "a probed, untrimmed clip");
+    // what the file says is not an edit
+    let mut p = legacy("/pics/a/L.JPG");
+    p.meta.camera = "Cam".into();
+    p.meta.lens = "Lens".into();
+    p.meta.iso = Some(100);
+    p.meta.country_code = "NO".into();
+    p.companion_jpeg = Some("/pics/a/L.JPG".into());
+    assert!(p.untouched_local(), "import-read fields don't count");
+}
+
+fn video(f: impl FnOnce(&mut VideoMeta)) -> VideoMeta {
+    let mut v = VideoMeta {
+        duration: 10.0,
+        fps_num: 25,
+        fps_den: 1,
+        width: 1920,
+        height: 1080,
+        codec: "h264".into(),
+        has_audio: true,
+        trim_in: 0.0,
+        trim_out: None,
+        poster_time: None,
+    };
+    f(&mut v);
+    v
+}
+
+// ---- the age boundary and unusable times (#207, #076)
+
+#[test]
+fn a_folder_browsed_exactly_the_days_ago_is_old_and_one_second_less_is_not() {
+    for (browsed_at, evicted) in [
+        ("2026-09-05T10:00:00", true),  // exactly 30 days before NOW
+        ("2026-09-05T10:00:01", false), // one second short of it
+        ("2026-09-05T09:59:59", true),  // one second past it
+    ] {
+        let mut c = Catalog::new();
+        let id = local(&mut c, "old", 1);
+        browsed(&mut c, "old", browsed_at);
+        assert_eq!(plan(&c, 30).evict == vec![id], evicted, "browsed {browsed_at}");
+    }
+    // and a time that isn't one is never old
+    let mut c = Catalog::new();
+    local(&mut c, "old", 1);
+    browsed(&mut c, "old", "last tuesday");
+    assert!(plan(&c, 30).evict.is_empty());
+}
+
+#[test]
+fn an_unusable_now_evicts_nothing_and_stamps_nothing() {
+    let mut c = Catalog::new();
+    local(&mut c, "never", 1);
+    local(&mut c, "old", 2);
+    browsed(&mut c, "old", OLD);
+    for now in ["", "yesterday"] {
+        let p = c.forget_local_plan(now, 30, &|_| false);
+        assert!(p.evict.is_empty() && p.stamp.is_empty(), "{now:?}: {p:?}");
+        assert!(p.ops().iter().all(|op| !matches!(op, Op::SetBrowsed { at: Some(_), .. })), "{now:?}: no folder gets an unparsable time");
+    }
+    // a good `now` stamps the folder never browsed
+    assert_eq!(c.forget_local_plan(NOW, 30, &|_| false).stamp, vec!["/pics/never".to_string()]);
+}
+
+// ---- many candidates are checked in parallel with the same result (#208)
+
+#[test]
+fn a_large_set_is_judged_the_same_as_a_small_one() {
+    for n in [255usize, 256, 257, 1000] {
+        let mut c = Catalog::new();
+        let ids: Vec<PhotoId> = (0..n).map(|i| local(&mut c, "old", u32::try_from(i).unwrap())).collect();
+        browsed(&mut c, "old", OLD);
+        // every seventh is edited, across chunk boundaries
+        let touched: HashSet<PhotoId> = ids.iter().copied().step_by(7).collect();
+        for id in &touched {
+            c.apply(Op::SetRating { id: *id, rating: 4 }).unwrap();
+        }
+        let expect: Vec<PhotoId> = ids.iter().copied().filter(|id| c.photo(*id).unwrap().untouched_local()).collect();
+        assert_eq!(expect.len(), n - touched.len());
+        let p = plan(&c, 30);
+        assert_eq!(p.evict, expect, "{n} photos: the plan");
+        assert_eq!(c.forgettable_local(&ids), expect, "{n} photos: forgettable_local");
+        assert_eq!(p.kept_touched, touched.len(), "{n} photos");
+    }
+}

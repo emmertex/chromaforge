@@ -59,6 +59,7 @@ pub mod manage;
 pub mod map;
 pub mod mask_effect_files;
 pub mod mask_effects;
+mod mask_path;
 mod masks;
 pub(crate) mod match_look;
 mod merge;
@@ -165,7 +166,7 @@ pub mod plugins {
 mod prefs;
 mod preset_files;
 pub mod previews;
-mod print;
+pub mod print;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 mod query;
@@ -174,7 +175,6 @@ pub mod read_originals;
 pub mod recheck;
 pub mod reload;
 pub mod sensor;
-mod slideshow;
 pub(crate) mod source;
 mod store;
 mod sync;
@@ -185,7 +185,7 @@ pub mod update;
 pub mod video;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod web;
-mod xmp;
+pub(crate) mod xmp;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -314,6 +314,7 @@ macro_rules! cmd {
     };
 }
 pub(crate) use cmd;
+pub use develop::{WbProbe, wb_probe, with_picked_wb};
 pub use masks::SPOT_SIZE;
 
 pub fn command_specs() -> &'static [CommandSpec] {
@@ -333,6 +334,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(levels::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(mask_path::specs());
         v.extend(retouch::specs());
         v.extend(retouch::retouch_specs());
         v.extend(lens_blur::specs());
@@ -373,7 +375,6 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(device_sync::specs());
         v.extend(preset_files::specs());
         v.extend(prefs::specs());
-        v.extend(slideshow::specs());
         v.extend(export::specs());
         v.extend(crate::creations::specs());
         v.extend(print::specs());
@@ -663,6 +664,23 @@ pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) 
 
 pub(crate) fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
+}
+/// Flag parameter: absent/null is `None` (unset, as [`str_opt`]'s and [`f64_opt`]'s are); a supplied non-bool (`"true"`, `1`) is
+/// an error, never the default: [`bool_or`] would take it for "not given" and the command would run on something else than
+/// was asked.
+pub(crate) fn bool_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be true or false, got {v}"))),
+    }
+}
+/// Refuse a parameter `p` carries that `cmd` has no use for: a misspelt key is an error, not an option left at its default.
+pub(crate) fn only_keys(p: &Value, cmd: &str, known: &[&str]) -> Result<()> {
+    if let Some(unknown) = p.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+        return Err(bad(cmd, format!("unknown parameter `{unknown}` (one of {})", known.join(", "))));
+    }
+    Ok(())
 }
 pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)

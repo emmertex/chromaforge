@@ -316,7 +316,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Folder on Disk",
             [],
             None,
-            "{parent, name}: create a folder on disk inside `parent` (refused if the name is taken); one undo step (undo removes it again while it is empty) → {path}",
+            "{parent, name}: create a folder on disk inside `parent` (refused if the name is taken); library.folders lists it from then on, also while no photo is in it; one undo step (undo removes it again while it is empty) → {path}",
             always,
             create_folder
         ),
@@ -382,13 +382,46 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
         if tmp.exists() {
             return Err(format!("{} already exists", tmp.display()));
         }
-        std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
-        return std::fs::rename(&tmp, dst).map_err(|e| {
-            let _ = std::fs::rename(&tmp, src);
-            format!("{from} → {to}: {e}")
+        rename_dir(src, &tmp).map_err(|e| said(from, to, &e))?;
+        return rename_dir(&tmp, dst).map_err(|e| {
+            let _ = rename_dir(&tmp, src);
+            said(from, to, &e)
         });
     }
-    std::fs::rename(src, dst).map_err(|e| format!("{from} → {to}: {e}"))
+    rename_dir(src, dst).map_err(|e| said(from, to, &e))
+}
+
+/// `std::fs::rename` for a folder. On Windows a folder can't be renamed while something holds a
+/// folder or file inside it open (issue #2000): the app's own change notifications, which let go a
+/// moment after they are stopped, a virus scanner or the indexer looking at a new file. Those pass,
+/// so a refusal is tried again for a little while before it is reported.
+fn rename_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = if cfg!(windows) { 20 } else { 1 };
+    let mut tried = 1;
+    loop {
+        match std::fs::rename(src, dst) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tried < TRIES => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// What a folder rename that failed says: what to do about it where that is known.
+fn said(from: &str, to: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::CrossesDevices => {
+            format!(
+                "{from} → {to}: a folder can't be moved to another disk yet; move its photos instead (select them, then Move Selected Photos Here)"
+            )
+        }
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => {
+            format!("{from} → {to}: a file or folder in it is open in another program; close it and try again ({e})")
+        }
+        _ => format!("{from} → {to}: {e}"),
+    }
 }
 
 /// Do an undo step's folder change on disk: rename `from` → `to`; with `to` empty, remove the
@@ -443,7 +476,8 @@ pub(crate) fn child_path(parent: &str, name: &str, sep: char) -> String {
     }
 }
 
-/// `folder.create`: a new folder on disk inside `parent`; undo removes it while it is empty.
+/// `folder.create`: a new folder on disk inside `parent`, listed in Folders while it is still empty;
+/// undo removes it while it is empty.
 fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "folder.create";
     let parent = str_param(p, "parent").map(without_trailing_separators).filter(|x| !x.is_empty()).ok_or_else(|| bad(C, "missing parent"))?;
@@ -460,7 +494,9 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     folder_on_disk("", &path).map_err(|e| bad(C, e))?;
     let undo = crate::FolderMove { from: path.clone(), to: String::new() };
-    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
+    // listed in Folders at once, before a photo is in it (issue #2000); Undo takes the row away too
+    let ops = s.catalog.folder_keep_op(&path).into_iter().collect();
+    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops }, undo) {
         let _ = remove_empty_folder(&path);
         return Err(e);
     }

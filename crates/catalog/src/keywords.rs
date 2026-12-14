@@ -473,8 +473,8 @@ impl Catalog {
     }
 
     /// What exported files carry for a photo with these keywords (Lightroom Classic's keyword tag
-    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere; otherwise its name
-    /// and full path, the keywords containing it that are exported themselves (unless "export
+    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere, not even as a level of
+    /// another keyword's path; otherwise its name and its path (the levels that are exported), the keywords containing it that are exported themselves (unless "export
     /// containing keywords" is off) and synonyms (unless "export synonyms" is off). Each name once,
     /// whatever its case.
     pub fn export_keywords(&self, keywords: &[String]) -> ExportKeywords {
@@ -515,6 +515,17 @@ impl Catalog {
                 }
             };
             names(levels.len().saturating_sub(1), me);
+            // the containing keywords that go out: a keyword left out of export goes nowhere, also not as a level of
+            // another keyword's hierarchical path (`Places|Lisbon` with `Places` left out is written `Lisbon`, #1783)
+            let mut kept: Vec<&str> = Vec::with_capacity(levels.len());
+            for at in 0..levels.len().saturating_sub(1) {
+                let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
+                if !left_out(info(&parent))
+                    && let Some(name) = levels.get(at)
+                {
+                    kept.push(name);
+                }
+            }
             if me.export_containing {
                 for at in (0..levels.len().saturating_sub(1)).rev() {
                     let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
@@ -524,7 +535,10 @@ impl Catalog {
                     }
                 }
             }
-            push(&mut out.hierarchical, &mut paths_seen, &path);
+            if let Some(leaf) = levels.last() {
+                kept.push(leaf);
+            }
+            push(&mut out.hierarchical, &mut paths_seen, &kept.join("|"));
         }
         out
     }
@@ -1114,7 +1128,7 @@ mod tests {
         }
         fn build(at: Option<String>, levels: &HashMap<String, Level>, kids: &mut HashMap<Option<String>, Vec<String>>) -> Vec<KeywordNode> {
             let Some(mut list) = kids.remove(&at) else { return Vec::new() };
-            list.sort_by_key(|l| levels[l].name.to_lowercase());
+            list.sort_by_cached_key(|l| crate::names::name_key(&levels[l].name));
             list.into_iter()
                 .map(|l| {
                     let lv = &levels[&l];
@@ -1224,7 +1238,7 @@ mod tests {
 
     fn listed(c: &Catalog) -> Vec<(String, KeywordInfo)> {
         let mut v: Vec<(String, KeywordInfo)> = c.listed_keywords().map(|k| (k.path.clone(), k.info.clone())).collect();
-        v.sort_by_key(|(p, _)| p.to_lowercase());
+        v.sort_by_cached_key(|(p, _)| crate::names::name_key(p));
         v
     }
 
@@ -1624,7 +1638,8 @@ mod tests {
     }
 
     /// A keyword not included on export is left out, path and all; a parent left out (a keyword that
-    /// only organizes others) isn't exported as a containing keyword, but its children are.
+    /// only organizes others) isn't exported as a containing keyword, nor as a level of its children's
+    /// paths (#1783), but its children are.
     #[test]
     fn keywords_left_out_of_export_stay_out() {
         let mut c = Catalog::new();
@@ -1633,7 +1648,13 @@ mod tests {
         c.apply(Op::SetKeyword { path: "draft".into(), info: Some(out) }).unwrap();
         let (flat, paths) = exported(&c, &["Places|Lisbon", "draft"]);
         assert_eq!(flat, ["Lisbon"]);
-        assert_eq!(paths, ["Places|Lisbon"]);
+        assert_eq!(paths, ["Lisbon"]);
+        // a level in the middle leaves the path; the ones around it stay
+        c.apply(Op::SetKeyword { path: "travel|Italy".into(), info: Some(KeywordInfo { include_on_export: false, ..KeywordInfo::default() }) })
+            .unwrap();
+        let (flat, paths) = exported(&c, &["travel|Italy|Rome"]);
+        assert_eq!(flat, ["Rome", "travel"]);
+        assert_eq!(paths, ["travel|Rome"]);
     }
 
     /// Without "export containing keywords" only the keyword's own name goes out flat; synonyms go
@@ -2138,7 +2159,7 @@ impl KeywordIndex {
     /// first and then the photos in order, so a level's name and path are as first written.
     pub(crate) fn tree(&self, cat: &Catalog) -> Vec<KeywordNode> {
         // every keyword level (`travel`, `travel|italy`…), one per lower-case path; `seen` is the
-        // last photo counted (photo numbers start at 1), `sort` the name in lower case
+        // last photo counted (photo numbers start at 1), `sort` the name's list order key (`names::sort_key`)
         struct Level {
             name: String,
             sort: String,
@@ -2166,8 +2187,7 @@ impl KeywordIndex {
                     lower.push(SEP);
                 }
                 path.push_str(part);
-                let sort = part.to_lowercase();
-                lower.push_str(&sort);
+                lower.push_str(&part.to_lowercase());
                 let i = match by_lower.get(&lower) {
                     Some(&i) => i,
                     None => {
@@ -2176,7 +2196,7 @@ impl KeywordIndex {
                             Some(k) => k.push(i),
                             None => roots.push(i),
                         }
-                        levels.push(Level { name: part.to_string(), sort, path: path.clone(), count: 0, seen: 0 });
+                        levels.push(Level { name: part.to_string(), sort: crate::names::sort_key(part), path: path.clone(), count: 0, seen: 0 });
                         kids.push(Vec::new());
                         by_lower.insert(lower.clone(), i);
                         i
@@ -2210,7 +2230,7 @@ impl KeywordIndex {
         }
         // (recursion as deep as MAX_TREE_LEVELS)
         fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
-            list.sort_by(|&a, &b| levels.get(a).map(|l| &l.sort).cmp(&levels.get(b).map(|l| &l.sort)));
+            list.sort_by(|&a, &b| levels.get(a).map(|l| (&l.sort, &l.name)).cmp(&levels.get(b).map(|l| (&l.sort, &l.name))));
             list.into_iter()
                 .filter_map(|i| {
                     let lv = levels.get(i)?;

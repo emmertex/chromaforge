@@ -128,15 +128,12 @@ fn the_manager_checks_on_open_shows_the_update_and_asks_before_undeclared_groups
     };
 
     page(&mut h, true);
-    assert!(has(&h, &format!("pluginUpdateCheck:{ID}")), "a signed, stamped plug-in with a feed has the box");
-    finish(&mut h);
-    assert!(!shown(&h, "Version 2.0.0 is available"), "{:?}", h.painted_text());
-
-    let r = h.request("engine.execute", json!({"command": "plugin.setUpdateCheck", "params": {"id": ID, "on": true}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    let _ = h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": false}}), T);
-    h.settle(T);
-    page(&mut h, true);
+    // no check box and no Check Now for a stamped, signed plug-in with a feed; the box that is there
+    // is the automatic update one
+    assert!(!has(&h, &format!("pluginUpdateCheck:{ID}")) && !has(&h, &format!("button:pluginCheckUpdates:{ID}")));
+    assert!(!shown(&h, "Check for updates") && !shown(&h, "Check Now"), "{:?}", h.painted_text());
+    assert!(has(&h, &format!("pluginAutoUpdate:{ID}")));
+    // opening the window checked its feed with no setting of its own
     finish(&mut h);
     assert!(shown(&h, "Version 2.0.0 is available"), "{:?}", h.painted_text());
     assert!(shown(&h, "Writes <b>captions</b> now."), "the feed's note: {:?}", h.painted_text());
@@ -187,10 +184,7 @@ fn the_page_says_when_the_last_check_ran() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(T);
     let last = |h: &Headless| h.painted_text().into_iter().find(|t| t.starts_with("Last checked"));
-    assert!(has(&h, &format!("button:pluginCheckUpdates:{ID}")));
-    assert_eq!(last(&h), None, "never checked: no line");
-
-    assert!(h.click_as_user(&format!("button:pluginCheckUpdates:{ID}")));
+    // opening the window checked it: nothing to press
     finish(&mut h);
     assert_eq!(last(&h).as_deref(), Some("Last checked just now"), "{:?}", h.painted_text());
 

@@ -120,6 +120,20 @@ clone_probe() {
   rm -f "$probe"
   CP_CLONE=(-c)
 }
+# Linux and FreeBSD: --reflink=auto where this cp accepts it (GNU coreutils), so a copy shares blocks on a
+# filesystem that can clone. macOS is left to clone_probe. Usage: reflink_probe DST_DIR
+reflink_probe() {
+  local dst="$1" probe
+  [[ "$(uname -s)" = Darwin ]] && return 0
+  CP_CLONE=()
+  mkdir -p "$dst" || return 0
+  probe="$dst/.reflink-probe.$$"
+  printf 'x' 2>/dev/null >"$probe" || return 0
+  if cp --reflink=auto "$probe" "$probe.copy" 2>/dev/null; then
+    CP_CLONE=(--reflink=auto)
+  fi
+  rm -f "$probe" "$probe.copy"
+}
 copy_docs() {
   local dest="$1" f
   for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE COPYRIGHT NOTICE; do

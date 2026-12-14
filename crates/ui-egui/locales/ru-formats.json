@@ -367,5 +367,7 @@
   "Both charts are set to {light}; set the second to {other}.": "Для обеих мишеней выбрано «{light}»; для второй выберите «{other}».",
   "Used by {n} photos; they will update.": "Используется в {n} снимках; они обновятся.",
   "These charts come from two different camera bodies ({x}, {y})": "Эти мишени сняты двумя разными тушками ({x}, {y})",
-  "Finding “{text}”…": "Ищу «{text}»…"
+  "Finding “{text}”…": "Ищу «{text}»…",
+  "Detected NVIDIA adapter: {name} · {platform}": "Обнаружен адаптер NVIDIA: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "Адаптер NVIDIA не обнаружен · {platform}"
 }

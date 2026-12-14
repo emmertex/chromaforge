@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::journal::LOG;
-use crate::log_writer::{FAIL_REPLACES, FAIL_WRITES};
+use crate::log_writer::{FAIL_REPLACES, FAIL_SYNCS, FAIL_WRITES};
 use crate::*;
 
 struct Dir(PathBuf);
@@ -23,6 +23,7 @@ impl Drop for Dir {
     fn drop(&mut self) {
         FAIL_WRITES.lock().unwrap().retain(|p| !p.starts_with(&self.0));
         FAIL_REPLACES.lock().unwrap().retain(|p| !p.starts_with(&self.0));
+        FAIL_SYNCS.lock().unwrap().retain(|p| !p.starts_with(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -132,7 +133,41 @@ fn a_crash_mid_write_loses_at_most_the_unacknowledged_tail() {
     assert!(report.damaged.is_none(), "a torn tail is not damage");
     assert!(j2.seq() >= acked, "acknowledged ops are back: {} < {acked}", j2.seq());
     assert!(j2.seq() <= j.seq());
-    assert!(rating(&c2, id) >= 2);
+    // the rating is the one the recovered op count says: 2 at the acknowledged op, then 3, 4, 5, 3, ... one per op
+    let after_ack = j2.seq() - acked;
+    let want = if after_ack == 0 { 2 } else { 3 + ((after_ack - 1) % 3) as u8 };
+    assert_eq!(rating(&c2, id), want, "{after_ack} ops past the acknowledged one");
+}
+
+/// The central promise: an append is acknowledged ([`LogProgress::durable_len`]) only once its fsync has succeeded.
+/// The crash tests above copy the folder while the page cache is warm, so they pass whether or not anything is ever
+/// synced; a drive that takes the bytes and then fails the flush tells the difference. Verified to fail when the sync is
+/// left out (the bytes would be acknowledged all the same) or acknowledged before it.
+#[test]
+fn an_append_is_acknowledged_only_once_its_fsync_has_succeeded() {
+    let d = Dir::new("fsync-ack");
+    let mut store = FsStore::open(&d.0).unwrap();
+    store.append(LOG, b"one\n").unwrap();
+    store.flush(LOG).unwrap();
+    let ok = store.log_progress(LOG).unwrap();
+    assert_eq!((ok.durable_len, ok.failed), (4, None), "synced and acknowledged");
+    FAIL_SYNCS.lock().unwrap().push(d.0.join(LOG));
+    store.append(LOG, b"two\n").unwrap();
+    store.flush(LOG).unwrap();
+    let p = store.log_progress(LOG).unwrap();
+    assert_eq!(p.durable_len, 4, "the bytes reached the file but were never flushed: not acknowledged");
+    assert!(p.failed.as_deref().is_some_and(|f| f.contains("flush")), "{p:?}");
+    // nothing after a failed flush is acknowledged either (no gap), until the log is cut back
+    store.append(LOG, b"three\n").unwrap();
+    store.flush(LOG).unwrap();
+    assert_eq!(store.log_progress(LOG).unwrap().durable_len, 4);
+    FAIL_SYNCS.lock().unwrap().retain(|p| !p.starts_with(&d.0));
+    store.truncate(LOG, 4).unwrap();
+    store.append(LOG, b"four\n").unwrap();
+    store.flush(LOG).unwrap();
+    let after = store.log_progress(LOG).unwrap();
+    assert_eq!((after.durable_len, after.failed), (9, None), "acknowledged again once it can be flushed");
+    assert_eq!(std::fs::read(d.0.join(LOG)).unwrap(), b"one\nfour\n");
 }
 
 #[test]

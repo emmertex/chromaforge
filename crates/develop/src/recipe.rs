@@ -86,6 +86,7 @@ pub fn shape_name(shape: &MaskShape) -> String {
         MaskShape::Brush { .. } => "Brush".into(),
         MaskShape::Linear { .. } => "Linear Gradient".into(),
         MaskShape::Radial { .. } => "Radial Gradient".into(),
+        MaskShape::Path { .. } => "Path".into(),
         MaskShape::ColorRange { .. } => "Color Range".into(),
         MaskShape::LuminanceRange { .. } => "Luminance Range".into(),
         MaskShape::DepthRange { .. } => "Depth Range".into(),

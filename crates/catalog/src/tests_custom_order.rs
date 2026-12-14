@@ -236,7 +236,10 @@ fn a_folder_keeps_its_label_and_its_order_in_one_record() {
     let (mut c, ids, _) = folder_setup();
     c.apply(c.folder_label_op("/p/a", Some(ColorLabel::Red))).unwrap();
     let inv = c.apply(c.folder_photo_order_op("/p/a", vec![ids[1], ids[0]])).unwrap();
-    assert_eq!(c.folder_record("/p/a").unwrap().clone(), FolderRecord { label: Some(ColorLabel::Red), photo_order: vec![ids[1], ids[0]] });
+    assert_eq!(
+        c.folder_record("/p/a").unwrap().clone(),
+        FolderRecord { label: Some(ColorLabel::Red), photo_order: vec![ids[1], ids[0]], kept: None }
+    );
     // a label change leaves the order alone
     c.apply(c.folder_label_op("/p/a", Some(ColorLabel::Blue))).unwrap();
     assert_eq!(c.folder_record("/p/a").unwrap().photo_order, vec![ids[1], ids[0]]);
@@ -247,7 +250,7 @@ fn a_folder_keeps_its_label_and_its_order_in_one_record() {
     assert!(c.folder_record("/p/a").is_none());
     // undoing the order gives back the record there was before it
     c.apply(inv).unwrap();
-    assert_eq!(c.folder_record("/p/a").unwrap().clone(), FolderRecord { label: Some(ColorLabel::Red), photo_order: vec![] });
+    assert_eq!(c.folder_record("/p/a").unwrap().clone(), FolderRecord { label: Some(ColorLabel::Red), photo_order: vec![], kept: None });
 }
 
 #[test]
@@ -265,7 +268,7 @@ fn a_folder_order_needs_a_folder_and_reads_past_strangers() {
     }
     // a record written by hand, with repeats and ids of photos the folder doesn't hold: read, only
     // what is the folder's own counts, and nothing is repeated
-    let record = FolderRecord { label: None, photo_order: vec![ids[3], PhotoId(999_999), ids[0], ids[3]] };
+    let record = FolderRecord { label: None, photo_order: vec![ids[3], PhotoId(999_999), ids[0], ids[3]], kept: None };
     c.apply(Op::SetFolderRecord { folder: "/p/a".into(), record: Some(record) }).unwrap();
     assert_eq!(c.folder_photo_order("/p/a"), vec![ids[3], ids[0], ids[1], ids[2]]);
     assert_eq!(c.query(&folder("/p/a", true), &custom()), vec![ids[3], ids[0], ids[1], ids[2]]);

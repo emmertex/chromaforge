@@ -148,6 +148,35 @@ fn odd_paths_get_a_key() {
     assert_eq!(id("/../../srv/a", &Mounts::from_points(["/", "/srv"], false)), "/srv");
 }
 
+/// A volume mounted in a folder of a drive or share (a Windows mounted folder, `D:\Cards\A`) is
+/// its own volume: the deepest such folder holding the path, by whole names, in any spelling of
+/// the drive (case, separators, verbatim prefix); the rest of the drive, another drive with the
+/// same folder, and a name that merely starts the same stay on the drive. A drive alone, and a
+/// bare server, add no mount point.
+#[test]
+fn a_volume_mounted_in_a_drive_folder_is_its_own_volume() {
+    let m = Mounts::from_points(["/", r"D:\Cards\A", "d:/cards/a/inner", r"D:\Cards\B", "//Server/Share/sub", "E:", "//server/"], true);
+    assert_eq!(m.len(), 5, "/, three folders of D:, one of a share");
+    assert_eq!(m.skipped(), 1, "the bare server");
+    assert_eq!(id(r"D:\Cards\A\DCIM\a.nef", &m), "d:/cards/a");
+    assert_eq!(volume_key(r"D:\Cards\A\DCIM\a.nef", &m).name(), "D:/Cards/A");
+    assert_eq!(volume_key(r"\\?\d:\CARDS\a\x.jpg", &m), volume_key("D:/Cards/A/y.jpg", &m));
+    assert_eq!(id("D:/Cards/A/Inner/x.jpg", &m), "d:/cards/a/inner", "the deepest");
+    assert_eq!(id("D:/Cards/B/x.jpg", &m), "d:/cards/b");
+    assert_ne!(volume_key("D:/Cards/A/x", &m), volume_key("D:/Cards/B/x", &m));
+    for (path, want) in
+        [("D:/Cards/x.jpg", "d:"), ("D:/Cards/AB/x.jpg", "d:"), ("C:/Cards/A/x.jpg", "c:"), ("E:/x.jpg", "e:"), ("D:/Cards/A/../B2/x", "d:")]
+    {
+        assert_eq!(id(path, &m), want, "{path}");
+    }
+    assert_eq!(id(r"\\?\UNC\server\share\Sub\x.jpg", &m), "//server/share/sub");
+    assert_eq!(id("//server/share/other/x.jpg", &m), "//server/share");
+    // case kept where the list does not fold it
+    let exact = Mounts::from_points([r"D:\Cards\A"], false);
+    assert_eq!(id("D:/Cards/A/x", &exact), "d:/Cards/A");
+    assert_eq!(id("D:/cards/a/x", &exact), "d:");
+}
+
 /// `Mounts::none()` reads nothing and decides by `place()`.
 #[test]
 fn none_is_unread() {
@@ -206,6 +235,7 @@ fn volume_keys_key_each_file_as_volume_key_does() {
         Mounts::from_points(["/", "/a", "/srv/nas"], false),
         Mounts::from_volume_entries(["card", "Photo"], ["Macintosh HD"]),
         Mounts::from_points(["/", "/Volumes/Photo"], true),
+        Mounts::from_points(["/", "D:\\Cards\\A", "//server/share/x"], true),
         case_sensitive_none(),
         Mounts::none(),
     ];
@@ -224,6 +254,8 @@ fn volume_keys_key_each_file_as_volume_key_does() {
         "/run/media/me/usb/x.jpg",
         "D:\\photos\\x.jpg",
         "d:/x.jpg",
+        "D:\\Cards\\A\\x.jpg",
+        "d:/cards/a/b/x.jpg",
         "C:x.jpg",
         "\\\\?\\UNC\\Server\\Share\\x.jpg",
         "//server/share/x.jpg",
@@ -243,7 +275,7 @@ fn volume_keys_key_each_file_as_volume_key_does() {
                 assert_eq!((got.id(), got.name()), (want.id(), want.name()), "{p}");
             }
         }
-        for dir in ["/a", "/srv/nas", "/Volumes/Photo", "/Volumes/Macintosh HD", "/a/b"] {
+        for dir in ["/a", "/srv/nas", "/Volumes/Photo", "/Volumes/Macintosh HD", "/a/b", "D:\\Cards\\A", "//server/share/x"] {
             let (got, want) = (keys.folder(dir), volume_key(dir, &m));
             assert_eq!((got.id(), got.name()), (want.id(), want.name()), "{dir}");
         }

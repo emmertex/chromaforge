@@ -1,6 +1,6 @@
 //! Plug-in Manager's Marketplace tab (File ▸ Plug-ins ▸ Plug-in Marketplace…): listed plug-ins and pixel filters,
-//! search + tier filter, platforms and requested permissions per entry, Install/Update/automatic updates. An
-//! installed entry's page links to the Installed tab (removal).
+//! search + tier filter, platforms and requested permissions per entry, Install. An installed entry's page links to the
+//! Installed tab (update, automatic updates, removal): no update control is drawn here.
 //!
 //! The window is the Plug-in Manager's ([`super::plugins`]): it draws this tab with [`begin`], [`body_ui`] and
 //! [`finish`]; state here outlives it. List = engine's `marketplace.list`, refetched the first time the tab shows in
@@ -167,7 +167,7 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 enum Done {
     Refreshed(Result<(), String>),
     Downloaded { id: String, how: InstallAs, download: Result<Box<Download>, String> },
-    Updates { auto: bool, downloads: Vec<Result<Download, (String, String)>> },
+    Updates { auto: bool, by_user: bool, downloads: Vec<Result<market::Fetched, (String, String)>> },
 }
 
 struct Task {
@@ -229,13 +229,41 @@ fn start_install(app: &mut LccApp, ctx: &egui::Context, id: String, how: Install
     })
 }
 
+/// The Installed tab's **Update** for a plug-in or filter whose update comes from the index.
+pub(crate) fn update_one(app: &mut LccApp, ctx: &egui::Context, id: &str) -> Result<(), String> {
+    let how = InstallAs { by_user: !app.synthetic_frame, ..InstallAs::default() };
+    start_install(app, ctx, id.to_string(), how)
+}
+
+/// What a download or install said, when the Marketplace tab isn't up to show it: the Installed tab's Update
+/// (from the index) and Update All end here, so the Plug-in Manager shows it as a notice.
+pub(crate) fn take_message() -> Option<String> {
+    let mut s = state();
+    if s.message.is_empty() {
+        return None;
+    }
+    let text = std::mem::take(&mut s.message);
+    set_state(s);
+    Some(text)
+}
+
+/// The Installed tab's **Update All**: every update found, each from its own source. The user's own
+/// click keeps the programs they allowed; one the control channel made does not.
+pub(crate) fn update_all(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    let by_user = !app.synthetic_frame;
+    start(app, ctx, "Downloading plug-in updates", move || Done::Updates { auto: false, by_user, downloads: market::download_updates(false) })
+}
+
 fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
     start(app, ctx, "Checking plug-ins for updates", || {
         if let Err(e) = market::refresh() {
             log::info!("marketplace: the automatic update pass fetched nothing: {e}");
-            return Done::Updates { auto: true, downloads: Vec::new() };
         }
-        Done::Updates { auto: true, downloads: market::download_updates(true) }
+        // the plug-ins' own feeds too, each a day after its last check
+        market::check_feeds_due(&|| false);
+        // the automatic pass keeps what the user allowed: a feed file is always signed by the
+        // pinned key and refused when it asks for more than the installed version does
+        Done::Updates { auto: true, by_user: true, downloads: market::download_updates(true) }
     })
 }
 
@@ -293,8 +321,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Ok(v) => s.ask = Some(SignerAsk { id, name: d.entry.name.clone(), reason: at(&v, "reason").as_str().unwrap_or_default().to_string() }),
             Err(e) => s.message = e.to_string(),
         },
-        Done::Updates { auto, downloads } => {
-            let r = market::install_updates(&mut app.session, &downloads, auto);
+        Done::Updates { auto, by_user, downloads } => {
+            let r = market::install_updates(&mut app.session, &downloads, auto, by_user);
             let updated = at(&r, "updated").as_array().map_or(0, Vec::len);
             match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
                 (0, ..) => {}
@@ -338,14 +366,14 @@ pub(crate) enum Then {
 pub(crate) fn begin(showing: bool) -> View {
     let mut s = state();
     let mut actions = Vec::new();
-    let list = showing.then(|| {
-        if !s.fetched_open {
-            // every opening refetches: nothing pinned
-            s.fetched_open = true;
-            if live() {
-                actions.push(("market.refresh", Value::Null));
-            }
+    if !s.fetched_open {
+        // every opening refetches (whichever tab shows: the Installed tab's updates come from it too): nothing pinned
+        s.fetched_open = true;
+        if live() {
+            actions.push(("market.refresh", Value::Null));
         }
+    }
+    let list = showing.then(|| {
         let list = market::listing(&json!({"query": s.query}));
         let entries = at(&list, "entries").as_array().map(Vec::as_slice).unwrap_or_default();
         if !entries.iter().any(|e| s.selected.as_deref() == at(e, "id").as_str()) {
@@ -373,7 +401,6 @@ pub(crate) fn closed() {
 
 /// Tab contents under the Plug-in Manager's header/tab strip; list and page fill the height down to the footer.
 pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
-    use crate::button::{Button, Kind};
     let Some(list) = v.list.as_ref() else { return };
     let (s, actions) = (&mut v.s, &mut v.actions);
     if !is(list, "available") {
@@ -386,15 +413,6 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
     ui.horizontal(|ui| {
         let field = crate::text_field::TextField::singleline("marketplaceSearch", &mut s.query).hint(tr("Search plug-ins")).width(LIST_W - 8.0);
         field.show(ui);
-        let updates = at(list, "updates").as_u64().unwrap_or(0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if Button::new("Refresh").busy(busy).enabled(!busy).widget("button:marketplaceRefresh").show(ui).clicked() {
-                actions.push(("market.refresh", Value::Null));
-            }
-            if updates > 0 && Button::new("Update All").kind(Kind::Primary).enabled(!busy).widget("button:marketplaceUpdateAll").show(ui).clicked() {
-                actions.push(("market.updateAll", Value::Null));
-            }
-        });
     });
     ui.horizontal_wrapped(|ui| {
         let mut community = at(list, "community").as_bool().unwrap_or(false);
@@ -402,13 +420,6 @@ pub(crate) fn body_ui(ui: &mut egui::Ui, v: &mut View) {
         crate::widgets::register(ui.ctx(), "marketplaceCommunity", c.rect);
         if c.changed() {
             actions.push(("marketplace.setCommunity", json!({"on": community})));
-        }
-        ui.add_space(12.0);
-        let mut auto = at(list, "autoUpdate").as_bool().unwrap_or(false);
-        let a = ui.checkbox(&mut auto, tr("Update installed plug-ins automatically"));
-        crate::widgets::register(ui.ctx(), "marketplaceAutoUpdate", a.rect);
-        if a.changed() {
-            actions.push(("marketplace.setAutoUpdate", json!({"on": auto})));
         }
     });
     if is(list, "community") {
@@ -470,9 +481,6 @@ pub(crate) fn finish(app: &mut LccApp, ctx: &egui::Context, v: View) -> Option<T
                     InstallAs { by_user: !app.synthetic_frame, any_signer: is(&p, "anySigner") && !app.synthetic_frame, ..InstallAs::default() };
                 start_install(app, ctx, at(&p, "id").as_str().unwrap_or("").to_string(), how)
             }
-            "market.updateAll" => {
-                start(app, ctx, "Downloading plug-in updates", || Done::Updates { auto: false, downloads: market::download_updates(false) })
-            }
             "market.openInstalled" => {
                 then = at(&p, "id").as_str().map(|id| Then::OpenInstalled(id.to_string()));
                 Ok(())
@@ -492,7 +500,7 @@ fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option
     if entries.is_empty() {
         ui.add_space(8.0);
         let text = if at(list, "fetchedAt").is_null() {
-            if busy { tr("Fetching the list…") } else { tr("The list hasn't been fetched yet. Press Refresh.") }
+            if busy { tr("Fetching the list…") } else { tr("The list hasn't been fetched yet.") }
         } else if at(list, "total").as_u64() == Some(0) {
             tr("The marketplace lists nothing yet.")
         } else {
@@ -513,9 +521,7 @@ fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option
 }
 
 fn status(e: &Value) -> Option<&'static str> {
-    if is(e, "update") {
-        Some(tr("Update"))
-    } else if !at(e, "installed").is_null() {
+    if !at(e, "installed").is_null() {
         Some(tr("Installed"))
     } else if !is(e, "supported") {
         Some(tr("Not for this system"))
@@ -555,7 +561,7 @@ fn entry_row(ui: &mut egui::Ui, e: &Value, selected: bool) -> bool {
     paint_tier(ui.painter(), egui::pos2(icon.right() - 1.0, icon.bottom() - 1.0), vetted, &t);
     let left = icon.right() + 10.0;
     let right_text = status(e).unwrap_or_else(|| at(e, "version").as_str().unwrap_or(""));
-    let right_color = if is(e, "update") { t.accent } else { t.text_dim };
+    let right_color = t.text_dim;
     let right = ui.painter().text(
         egui::pos2(rect.right() - 6.0, rect.top() + 13.0),
         egui::Align2::RIGHT_CENTER,
@@ -663,55 +669,21 @@ fn page_ui(ui: &mut egui::Ui, e: &Value, platform: &str, busy: bool, actions: &m
     };
     ui.label(egui::RichText::new(reviewed).color(if vetted { t.text_label } else { ui.visuals().warn_fg_color }));
     ui.add_space(6.0);
-    if let Some(w) = at(e, "waiting").as_object() {
-        let why = w.get("why").and_then(Value::as_str).unwrap_or("");
-        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Not updated automatically: {reason}", reason = why));
-    }
     if is(e, "conflict") {
         ui.colored_label(ui.visuals().warn_fg_color, tr("Another kind of module with this id is installed. Remove it in the Plug-in Manager first."));
     }
     ui.horizontal_wrapped(|ui| {
         let can = is(e, "installable") && !is(e, "conflict") && !busy;
-        match (installed, is(e, "update")) {
-            (None, _) => {
-                if Button::new("Install")
-                    .kind(Kind::Primary)
-                    .enabled(can)
-                    .busy(busy)
-                    .widget(format!("button:marketplaceInstall:{id}"))
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(("market.install", json!({"id": id})));
-                }
-            }
-            (Some(_), true) => {
-                if Button::new("Update")
-                    .kind(Kind::Primary)
-                    .enabled(can)
-                    .busy(busy)
-                    .widget(format!("button:marketplaceUpdate:{id}"))
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(("market.install", json!({"id": id})));
-                }
-            }
-            (Some(_), false) => {}
+        // an installed entry's update, automatic updates and removal are on its Installed-tab page
+        if installed.is_none()
+            && Button::new("Install").kind(Kind::Primary).enabled(can).busy(busy).widget(format!("button:marketplaceInstall:{id}")).show(ui).clicked()
+        {
+            actions.push(("market.install", json!({"id": id})));
         }
-        // version, Remove etc. are on its Installed-tab page
         if installed.is_some() && Button::new("Open installed plug-in").widget(format!("button:marketplaceOpenInstalled:{id}")).show(ui).clicked() {
             actions.push(("market.openInstalled", json!({"id": id})));
         }
     });
-    if installed.is_some() {
-        let mut auto = at(e, "autoUpdate").as_bool().unwrap_or(false);
-        let r = ui.checkbox(&mut auto, tr("Update this one automatically"));
-        crate::widgets::register(ui.ctx(), format!("marketplaceAuto:{id}"), r.rect);
-        if r.changed() {
-            actions.push(("marketplace.setAutoUpdate", json!({"id": id, "on": auto})));
-        }
-    }
     ui.add_space(8.0);
     let description = match text("description") {
         "" => text("summary"),

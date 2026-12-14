@@ -24,7 +24,7 @@ fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
 }
 
 /// FS half of `library.autoImportScan` (called on worker thread).
-pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
+pub fn list_auto_import_folder(folder: &str) -> std::result::Result<AutoImportListing, String> {
     AutoImportScope { folder: folder.to_string(), subfolders: false, skip: None }.list()
 }
 
@@ -36,11 +36,29 @@ pub struct AutoImportScope {
     pub skip: Option<std::path::PathBuf>,
 }
 
+/// What an Auto Import listing found: each file with the size and modification time the watched-folder
+/// rule settles it by (read once, with the listing), and whether the listing stopped at a limit (there
+/// may be more files, which are not looked at until earlier entries leave the folder).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoImportListing {
+    pub files: Vec<(String, lcc_watch::Sig)>,
+    pub truncated: bool,
+}
+
+impl AutoImportListing {
+    /// The `library.autoImportScan` params that hand this listing to the command (`listing`,
+    /// `scanLimited`, and `start`: whether the command imports, or returns the import for the caller to run).
+    pub fn params(&self, start: bool) -> Value {
+        json!({"listing": crate::walk::listing_value(&self.files), "scanLimited": self.truncated, "start": start})
+    }
+}
+
 impl AutoImportScope {
     /// Bounded walk: skips hidden entries and library dir, follows folder links once, skips unreadable subfolders.
-    pub fn list(&self) -> std::result::Result<Vec<(String, u64)>, String> {
+    pub fn list(&self) -> std::result::Result<AutoImportListing, String> {
         if !self.subfolders {
-            return list_top_level(&self.folder);
+            let (files, truncated) = list_top_level_capped(&self.folder, crate::import::AUTO_IMPORT_ENTRIES)?;
+            return Ok(AutoImportListing { files, truncated });
         }
         let root = std::path::Path::new(&self.folder);
         // the watched folder itself must be readable, as without subfolders
@@ -48,40 +66,75 @@ impl AutoImportScope {
         let limits = crate::walk::Limits { max_depth: crate::import::AUTO_IMPORT_DEPTH, max_entries: crate::import::AUTO_IMPORT_ENTRIES };
         let keep = |f: &std::path::Path| f.parent() == Some(root) || crate::import::is_supported(f);
         let w = crate::walk::files_in(root, self.skip.as_deref(), limits, keep);
-        if w.truncated {
-            log::warn!(
-                "auto import: stopped looking in {} after {} entries (limits: {} entries, {} folder levels)",
-                self.folder,
-                w.entries,
-                limits.max_entries,
-                limits.max_depth
-            );
-        }
-        Ok(w.files
+        let files = w
+            .files
             .into_iter()
             .filter_map(|p| {
-                // through a link: its target's type and size
+                // through a link: its target's type, size and time
                 let m = std::fs::metadata(&p).ok()?;
-                m.is_file().then(|| (p.to_string_lossy().to_string(), m.len()))
+                m.is_file().then(|| (p.to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
             })
-            .collect())
+            .collect();
+        Ok(AutoImportListing { files, truncated: w.truncated })
     }
 }
 
-fn list_top_level(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
+/// The watched folder's own files, reading at most `max_entries` directory entries (as the walk does
+/// below the top: a folder of millions of entries can't grow the listing without bound); whether it
+/// stopped there. The entries past the limit are not looked at until earlier ones leave the folder.
+/// Hidden entries are left out by [`crate::walk::is_hidden_listed`], the rule tethered capture's
+/// listing uses too.
+pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::result::Result<(Vec<(String, lcc_watch::Sig)>, bool), String> {
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
-    Ok(rd
-        .flatten()
+    let mut entries = rd.flatten();
+    let files: Vec<(String, lcc_watch::Sig)> = entries
+        .by_ref()
+        .take(max_entries)
         .filter_map(|e| {
-            let path = e.path();
-            // through a link: its target's type and size
-            let m = std::fs::metadata(&path).ok()?;
-            // but a link's own hidden attribute, not its target's, as in a folder walk
-            let hidden =
-                if e.file_type().is_ok_and(|t| t.is_symlink()) { crate::walk::is_hidden_entry(&e) } else { crate::walk::is_hidden_with(&path, &m) };
-            (m.is_file() && !hidden).then(|| (path.to_string_lossy().to_string(), m.len()))
+            // through a link: its target's type, size and time
+            let m = std::fs::metadata(e.path()).ok()?;
+            (m.is_file() && !crate::walk::is_hidden_listed(&e, &m))
+                .then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
-        .collect())
+        .collect();
+    Ok((files, entries.next().is_some()))
+}
+
+/// The library's photos by the path of the file they came from (a copy's source is not among them:
+/// the photo's file is the copy), as photo ids.
+pub(crate) fn known_paths(catalog: &lcc_catalog::Catalog) -> std::collections::HashMap<String, u64> {
+    catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            lcc_catalog::Source::File { path } => Some((path.clone(), p.id.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The parts of a `library.import` report besides what got in that both watched-folder hosts (Auto
+/// Import's scan, tethered capture's) pass on to their caller under the report's own names.
+pub(crate) const WATCHED_REPORT_KEYS: [&str; 6] = ["warnings", "failed", "duplicates", "interrupted", "still_copying", "skippedByPlugin"];
+
+/// The files of a `library.import` report that didn't get in for a reason outside the file, so a
+/// later look should offer them again (both watched-folder hosts, Auto Import and tethered capture,
+/// read the report with this one function): those still being copied in, and those a drive that
+/// stopped responding or the app's stopped file reader kept out (nothing was done to them). A file
+/// whose copy was left unfinished is not among them (it may have landed; importing it again could copy it
+/// twice), nor are the files that failed for their own reasons (they would fail again).
+pub fn retryable_files(report: &Value) -> Vec<String> {
+    use crate::import::Interruption;
+    let strings = |k: &str| -> Vec<String> {
+        report.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+    };
+    let mut out = strings("still_copying");
+    for i in report.get("interrupted").and_then(Value::as_array).into_iter().flatten() {
+        let why = i.get("why").and_then(|w| serde_json::from_value::<Interruption>(w.clone()).ok());
+        if let (Some(path), Some(Interruption::VolumeNotResponding | Interruption::SchedulerStopped)) = (i.get("path").and_then(Value::as_str), why) {
+            out.push(path.to_string());
+        }
+    }
+    out
 }
 
 pub struct ImportRequest {
@@ -283,10 +336,7 @@ fn saved_order(s: &Session, t: &CustomOrderSource) -> Vec<PhotoId> {
 
 /// Whether `t` has a Custom Order of its own yet: one set by hand.
 fn has_own_order(s: &Session, t: &CustomOrderSource) -> bool {
-    match t {
-        CustomOrderSource::Album(a) => s.catalog.album(*a).is_some_and(|al| !al.photo_order.is_empty()),
-        CustomOrderSource::Folder(path) => s.catalog.folder_record(path).is_some_and(|r| !r.photo_order.is_empty()),
-    }
+    s.has_own_custom_order(t)
 }
 
 /// The op that gives `t` the Custom Order `order`.
@@ -693,16 +743,10 @@ pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: boo
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
-    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
-    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
-    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
-    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
-    if photos.is_empty() && !clips.is_empty() {
-        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
-    }
+    // a clip turns like a photo: its frames are framed through the stored turn ([`lcc_pipeline::grade::video_framing`])
     let mut ops = Vec::new();
-    for id in photos {
+    for id in targets {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -710,11 +754,7 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    let mut out = json!({"changed": n});
-    if !clips.is_empty() {
-        out["skippedClips"] = json!(clips.len());
-    }
-    Ok(out)
+    Ok(json!({"changed": n}))
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -988,7 +1028,8 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
             let ids = s.catalog.query(&f, &Sort::default());
-            if ids.is_empty() {
+            // (a folder made in the app is listed, and chosen, before a photo is in it: issue #2000)
+            if ids.is_empty() && !s.catalog.folder_kept_within(path) {
                 return Err(bad("library.source", format!("{path}: no photo in the catalog was imported from it")));
             }
             if covers_other_disks(s, path, &ids) {
@@ -1002,6 +1043,7 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad("library.source", format!("unknown source `{other}`"))),
     };
     s.switch_source_filter(left.0, left.1);
+    s.follow_custom_order();
     s.keep_active_in_view();
     Ok(json!({"count": s.visible().len()}))
 }
@@ -1292,13 +1334,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
                 let ids = s.catalog.query(&f, &Sort::default());
-                if ids.is_empty() {
+                // folders made in the app are listed without photos (issue #2000): they go too
+                let unkeep = s.catalog.folder_unkeep_ops(path);
+                if ids.is_empty() && unkeep.is_empty() {
                     return Err(bad(C, format!("{path}: no photo in the catalog was imported from it")));
                 }
                 if covers_other_disks(s, path, &ids) && !bool_or(p, "disk", false) {
                     return Err(bad(C, format!("{path} holds whole disks: pass `disk: true` to remove everything on them")));
                 }
-                mark_deleted(s, &ids, "Remove Folder from Catalog")?;
+                let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
+                ops.extend(s.catalog.remove_from_stacks_ops(&ids));
+                ops.extend(unkeep);
+                s.commit("Remove Folder from Catalog", Op::Batch { ops })?;
                 if s.filter.library_folder.as_deref().is_some_and(|c| lcc_catalog::query::folder_within(c, path)) {
                     s.filter.library_folder = None;
                 }
@@ -1339,7 +1386,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // taking a label off always works, also once the folder's photos are gone
                 let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-                if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() {
+                if label.is_some() && s.catalog.query(&f, &Sort::default()).is_empty() && !s.catalog.folder_kept_within(path) {
                     return Err(bad(C, format!("{path}: no photo in the catalog was imported from it")));
                 }
                 if label.is_none() && s.catalog.folder_record(path).is_none() {
@@ -1434,7 +1481,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending)|aiAesthetic (the AI aesthetic score, `ml.aesthetic.*`; unscored photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -1471,6 +1518,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     seed = next_seed(seed, &(s.clock)());
                 }
                 s.sort = Sort { key, ascending, group, seed };
+                // a sort chosen here stays when the view moves on
+                s.sort_before_custom = None;
                 ok()
             }
         ),
@@ -1527,6 +1576,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     prev => next_seed(prev, &(s.clock)()),
                 };
                 s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.sort_before_custom = None;
                 ok()
             }
         ),
@@ -1989,7 +2039,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Left",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+["),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, false)
             )
@@ -2001,7 +2051,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Rotate Right",
                 ["Photo", "Rotate & Flip"],
                 Some("Cmd+]"),
-                "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+                "{ids?} → {changed}: turn the selected photos and video clips (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A clip's frames turn in the loupe, playback, Capture Frame and export",
                 has_selection,
                 |s, p| rotate(s, p, true)
             )
@@ -2023,7 +2073,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Face Box",
             [],
             None,
-            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo in the catalog; undoable. The XMP sidecar is never rewritten for this, even with auto-write on, so reading the metadata from the file brings the region back",
+            "{id?, index}: remove one face / pet region (by its position in the photo's regions) from the photo; undoable. Like every face edit but Detect Faces' own boxes, the change goes to the XMP sidecar with the photo's other metadata (auto-write or Save Metadata to File), issue #1799",
             always,
             |s, p| {
                 let id = s.photo_or_active(p, "photo.removeRegion")?;
@@ -2038,7 +2088,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let gone = meta.regions.remove(index);
                 s.commit("Remove Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"removed": gone.name}))
             }
         ),
@@ -2047,7 +2096,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}}: set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -2072,7 +2121,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
                 region.rect = lcc_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),
@@ -2081,7 +2129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Face Region",
             [],
             None,
-            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo in the catalog (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, rect: {x0, y0, x1, y1}, name?, kind?: \"face\"|\"pet\"} → {index, rect}: add a hand-drawn face (or pet) region, the same kind the detector writes, to the photo (box normalized in the photo's upright frame, inside 0..1, at least 0.5 % each way; `name` makes it a named face); undoable. Like photo.removeRegion it reaches the XMP sidecar with the photo's other metadata",
             always,
             |s, p| {
                 const C: &str = "photo.addRegion";
@@ -2115,7 +2163,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let index = meta.regions.len();
                 meta.regions.push(lcc_meta::Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind, name, description: None });
                 s.commit("Add Face Region", Op::SetMeta { id, meta: Box::new(meta) })?;
-                s.skip_auto_write = true;
                 Ok(json!({"index": index, "rect": {"x0": x0, "y0": y0, "x1": x1, "y1": y1}}))
             }
         ),
@@ -2221,7 +2268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Rejected Photos",
             ["Photo", "File"],
             None,
-            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does, and needs confirm: true → {deleted, files}",
+            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does, and needs confirm: true → {deleted, files} (recycle: also Delete from Disk's trashed, kept, failed, cancelled and message)",
             always,
             |s, p| {
                 let files = str_param(p, "files").unwrap_or("keep");
@@ -2241,10 +2288,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = rejected.len();
                 if files == "recycle" {
                     let confirm = bool_or(p, "confirm", false);
-                    s.execute("photo.deleteFromDisk", &json!({"ids": rejected, "confirm": confirm}))?;
-                } else {
-                    s.execute("photo.delete", &json!({"ids": rejected}))?;
+                    // the photos whose file stayed are not deleted: report what Delete from Disk did (issue #1588)
+                    let mut r = s.execute("photo.deleteFromDisk", &json!({"ids": rejected, "confirm": confirm}))?;
+                    r["files"] = json!(files);
+                    return Ok(r);
                 }
+                s.execute("photo.delete", &json!({"ids": rejected}))?;
                 Ok(json!({"deleted": n, "files": files}))
             }
         ),
@@ -2896,50 +2945,69 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait for the next scan) → {imported, folder, warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size, modified?]] (the folder as listed by the caller, e.g. on a worker thread: sizes, and modification times in nanoseconds since 1970, which a file without settles by size alone), scanLimited?: bool (the caller's listing stopped at a limit), start?: bool (false: return the `library.import` params as `import` instead of importing)}: add the watched folder's new photos (files the library doesn't have yet; partial / still-copying files wait: a file is added once two scans find the same size and modification time and it has been left alone for 2 seconds) → {imported, folder, scanLimited: bool (the listing stopped at its limit: files past it are not looked at until earlier ones leave the folder), warnings?: [{path, code, profile?, mode?, fields?}], failed?, duplicates?, interrupted?, still_copying?, skippedByPlugin? (as library.import), gaveUp?: [path] (files tried again and again whose import never ran: left alone until they change), import?}",
             always,
             |s, p| {
                 let Some(folder) = s.import_defaults.auto_active_folder().cloned() else { return Ok(json!({"imported": [], "folder": null})) };
                 let scope = s.auto_import_scope();
                 // only files that stopped growing: a file still being written is left for later
-                let known: std::collections::HashSet<String> = s
-                    .catalog
-                    .photos()
-                    .filter_map(|p| match &p.source {
-                        lcc_catalog::Source::File { path } => Some(path.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                // the folder's files and sizes: listed here, or already listed on a worker thread (the app)
-                let listing: Vec<(String, u64)> = match p.get("listing").and_then(Value::as_array) {
-                    Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))).collect(),
-                    None => match &scope {
-                        Some(sc) => sc.list(),
-                        None => list_auto_import_folder(&folder),
+                let known = known_paths(&s.catalog);
+                // the folder's files, sizes and times: listed here, or already listed on a worker thread (the app)
+                let (listing, limited) = match crate::walk::parse_listing(p.get("listing")) {
+                    Some(l) => (l, bool_or(p, "scanLimited", false)),
+                    None => {
+                        let l = match &scope {
+                            Some(sc) => sc.list(),
+                            None => list_auto_import_folder(&folder),
+                        }
+                        .map_err(|e| bad("library.autoImportScan", e))?;
+                        (l.files, l.truncated)
                     }
-                    .map_err(|e| bad("library.autoImportScan", e))?,
                 };
-                let mut fresh = Vec::new();
-                for (ps, size) in listing {
-                    if known.contains(&ps) {
-                        continue;
-                    }
-                    // each file is tried once at a size and modification time (a non-photo isn't
-                    // retried every scan); one that changed since (a partial copy that went on, #1302,
-                    // or one preallocated at its final size and filled in later) is tried again
-                    if s.auto_import_tried.get(&ps) == Some(&tried_stamp(&ps, size)) {
-                        continue;
-                    }
-                    let seen = s.auto_import_seen.insert(ps.clone(), size);
-                    if size > 0 && seen == Some(size) {
-                        fresh.push((ps, size));
+                // said once when it changes, not every scan
+                if limited != s.auto_import_limited {
+                    s.auto_import_limited = limited;
+                    if limited {
+                        log::warn!(
+                            "auto import: stopped looking in {folder} at the limit: photos past it wait until earlier entries leave the folder"
+                        );
+                    } else {
+                        log::info!("auto import: the watched folder is within the listing limit again: {folder}");
                     }
                 }
+                // each file is tried once at a size and modification time (a non-photo isn't
+                // retried every scan); one that changed since (a partial copy that went on, #1302,
+                // or one preallocated at its final size and filled in later) is tried again. The
+                // watched-folder rule settles by that same size and time, and waits until the file
+                // has been left alone for `lcc_watch::QUIET`.
+                let now = std::time::SystemTime::now();
+                let mut candidates: Vec<(String, lcc_watch::Sig)> = Vec::new();
+                for (ps, sig) in listing {
+                    if known.contains_key(&ps) {
+                        // (it got in: its tries are over)
+                        s.auto_import_retries.clear(&ps);
+                        continue;
+                    }
+                    match s.auto_import_tried.get(&ps) {
+                        Some(t) if *t == tried_stamp(&sig) => {}
+                        tried => {
+                            // a file that changed since it was tried starts over, whatever its tries came to
+                            if tried.is_some() {
+                                s.auto_import_retries.clear(&ps);
+                            }
+                            // (one waiting for its next try is not looked at until it is due)
+                            if s.auto_import_retries.due(&ps, now) {
+                                candidates.push((ps, sig));
+                            }
+                        }
+                    }
+                }
+                let fresh = s.auto_import_settle.look(candidates);
                 if fresh.is_empty() {
-                    return Ok(json!({"imported": [], "folder": folder}));
+                    return Ok(json!({"imported": [], "folder": folder, "scanLimited": limited}));
                 }
-                for (f, size) in &fresh {
-                    s.auto_import_tried.insert(f.clone(), tried_stamp(f, *size));
+                for (f, sig) in &fresh {
+                    s.auto_import_tried.insert(f.clone(), tried_stamp(sig));
                 }
                 let fresh: Vec<String> = fresh.into_iter().map(|(f, _)| f).collect();
                 let mode = if s.import_defaults.auto_copy { "copy" } else { "add" };
@@ -2975,17 +3043,35 @@ pub fn specs() -> Vec<CommandSpec> {
                 let r = s.execute("library.import", &params);
                 // arriving photos don't take over the selection
                 s.selection = sel;
-                // an import that failed as a whole: its files are tried again by the next scans
+                // an import that failed as a whole: its files are tried again by the next scans, a
+                // few times (then given up on, and said)
                 let r = match r {
                     Ok(r) => r,
                     Err(e) => {
-                        s.auto_import_retry(&fresh);
-                        return Err(e);
+                        let gave_up = s.auto_import_retry(&fresh);
+                        return Err(if gave_up.is_empty() {
+                            e
+                        } else {
+                            crate::EngineError::Other(format!(
+                                "{e} (given up on {} files after {} tries: they are tried again when they change or the app restarts)",
+                                gave_up.len(),
+                                lcc_watch::MAX_ATTEMPTS
+                            ))
+                        });
                     }
                 };
-                let mut result = json!({"imported": r["imported"], "folder": folder});
-                if let Some(warnings) = r.get("warnings") {
-                    result["warnings"] = warnings.clone();
+                let mut result = json!({"imported": r["imported"], "folder": folder, "scanLimited": limited});
+                // (a file that failed for its own reasons or was a duplicate is not tried again until it
+                // changes; one that was still being copied, or that a drive that stopped responding kept
+                // out, is offered again)
+                for key in WATCHED_REPORT_KEYS {
+                    if let Some(v) = r.get(key) {
+                        result[key] = v.clone();
+                    }
+                }
+                let gave_up = s.auto_import_retry(&retryable_files(&r));
+                if !gave_up.is_empty() {
+                    result["gaveUp"] = json!(gave_up);
                 }
                 Ok(result)
             }
@@ -3103,7 +3189,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone; skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -3718,17 +3804,12 @@ mod source_history_tests;
 mod advanced_search_tests;
 
 /// What Auto Import remembers of a file it tried: its size and modification time folded into one
-/// number (the size alone where the time can't be read), so a file rewritten at the same size
+/// number (the size alone where the time is unknown), so a file rewritten at the same size
 /// (a copier that preallocates the final size, then fills it in) is tried again.
-pub(crate) fn tried_stamp(path: &str, size: u64) -> u64 {
-    let mtime = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    match mtime {
-        Some(t) => size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        None => size,
+pub(crate) fn tried_stamp(sig: &lcc_watch::Sig) -> u64 {
+    match sig.modified {
+        Some(t) => sig.size ^ t.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        None => sig.size,
     }
 }
 

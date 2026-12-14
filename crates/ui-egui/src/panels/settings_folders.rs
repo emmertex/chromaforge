@@ -141,6 +141,8 @@ pub fn export_folder(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     app.session.last_export = Some(Value::Object(last));
     app.session.save_prefs().map_err(|e| format!("export folder not saved: {e}"))?;
     let effective = dir.unwrap_or_else(crate::control::default_export_dir);
+    // the Export module keeps its settings while the app runs: its Folder row follows (#1881)
+    app.ui.export_module_folder = Some(effective.clone());
     Ok(json!({"dir": effective}))
 }
 

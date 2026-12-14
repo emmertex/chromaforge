@@ -1,0 +1,2 @@
+### Let other apps control Chromaforge, without a command-line option
+- **Settings ▸ Connections ▸ External Control** has a new switch, **Allow other apps to take control** (off by default). When it is on, the app opens its control port on every start, on the port you choose (19481 unless changed), and keeps the token in the settings folder where other programs, such as a Lightroom Classic plug-in, find it. Turning it off closes the port and the connections already open, and a clean quit removes the token file. A port given with `--control` still wins.

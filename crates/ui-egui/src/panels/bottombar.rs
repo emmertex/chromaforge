@@ -147,6 +147,7 @@ fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
         Random => "Random",
         Custom => "Custom Order",
         Quality => "Quality",
+        AiAesthetic => "AI Aesthetic",
     }
 }
 
@@ -457,6 +458,7 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
         ("Quality", Quality, "quality"),
+        ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
     ] {
         if ui.pick_label(cur.key == key, crate::i18n::tr(label)).clicked() {
             let _ = app.run("library.sort", json!({"key": k}));

@@ -254,8 +254,10 @@ fn screen_modes_and_lights_out() {
     assert_eq!(img.pixels.first().map(|c| (c.r(), c.g(), c.b())), Some((0, 0, 0)));
 }
 
+/// The secondary window's own controls (here in egui's embedded window, as on the web): the mode
+/// switcher and the filmstrip under the loupe; clicks select photos. It has no filter of its own.
 #[test]
-fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
+fn secondary_window_has_its_own_switcher_and_filmstrip() {
     let mut h = demo();
 
     let id = h.app.session.visible_cloned()[1];
@@ -267,6 +269,13 @@ fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
         run(&mut h, m, json!({}));
         h.step();
         assert!(has_widget(&h, "view:secondWindow"), "{m}");
+        assert!(
+            !h.app
+                .widgets
+                .iter()
+                .any(|(w, _)| w.starts_with("field:secondFilter") || w.starts_with("secondFilterRating:") || w.starts_with("check:secondFilter")),
+            "the secondary window has no filter bar of its own ({m})"
+        );
     }
 
     run(&mut h, "second.grid", json!({}));
@@ -274,36 +283,80 @@ fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
     for m in ["grid", "loupe", "live", "locked", "compare", "survey", "slideshow"] {
         assert!(has_widget(&h, &format!("secondMode:{m}")), "{m}");
     }
-    assert!(has_widget(&h, "field:secondFilterText") && has_widget(&h, "secondFilterRating:3"));
-
-    let all = h.app.session.visible_cloned();
-    let star = all[2];
-    run(&mut h, "photo.rate", json!({"ids": [star.0], "rating": 5}));
-    let r = h.request("ui.clickWidget", json!({"id": "secondFilterRating:5"}), T);
+    // a tile click selects; the switcher's Normal button goes to the loupe with a filmstrip
+    let pick = h.app.session.visible_cloned()[2];
+    let r = h.request("ui.clickWidget", json!({"id": format!("secondTile:{}", pick.0)}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    h.step();
-    assert_eq!(h.app.ui.second_filter.rating, 5);
-    assert!(has_widget(&h, &format!("secondTile:{}", star.0)));
-    assert!(!has_widget(&h, &format!("secondTile:{}", all[0].0)), "filtered out");
-
-    let r = h.request("ui.clickWidget", json!({"id": format!("secondTile:{}", star.0)}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    assert_eq!(h.app.session.active(), Some(star));
+    assert_eq!(h.app.session.active(), Some(pick));
     let r = h.request("ui.clickWidget", json!({"id": "secondMode:loupe"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
     assert_eq!(h.app.ui.second_mode, crate::module::SecondMode::Loupe);
-    assert!(has_widget(&h, &format!("secondFilm:{}", star.0)));
+    assert!(has_widget(&h, &format!("secondFilm:{}", pick.0)));
     run(&mut h, "second.filmstrip", json!({"show": false}));
-    assert!(!has_widget(&h, &format!("secondFilm:{}", star.0)));
+    assert!(!has_widget(&h, &format!("secondFilm:{}", pick.0)));
+    // the old filter command is gone: an error, not a panic
+    let r = h.request("engine.execute", json!({"command": "second.filter", "params": {"rating": 3}}), T);
+    assert_eq!(r["ok"], false, "second.filter should be an unknown command: {r}");
+    h.step();
+    assert!(has_widget(&h, "view:secondWindow"), "the window survives the bad command");
+}
 
-    let r = h.request("engine.execute", json!({"command": "second.filter", "params": {"rating": 9}}), T);
-    assert_eq!(r["ok"], false, "{r}");
-    run(&mut h, "second.filter", json!({"clear": true}));
-    assert_eq!(h.app.ui.second_filter, crate::panels::second::SecondFilter::default());
+/// The tiles the secondary Grid draws, in order.
+fn second_tiles(h: &Headless) -> Vec<String> {
+    h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("secondTile:").map(str::to_string)).collect()
+}
+
+/// The secondary Grid shows the photos the main window's filter passes, whichever module set it,
+/// and a module switch on its own changes nothing in it (Lightroom Classic's Secondary Display has
+/// no filters of its own).
+#[test]
+fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
+    let mut h = demo();
+    run(&mut h, "second.grid", json!({}));
+    h.step();
+    let everything = second_tiles(&h);
+    assert!(everything.len() > 2, "the demo library fills the secondary grid: {everything:?}");
+    // the main window's rating filter narrows the secondary grid to what the main window shows
+    let star = h.app.session.visible_cloned()[2];
+    run(&mut h, "photo.rate", json!({"ids": [star.0], "rating": 5}));
+    run(&mut h, "library.filter", json!({"rating": 5}));
+    h.step();
+    let shown: Vec<String> = h.app.session.visible_cloned().iter().map(|p| p.0.to_string()).collect();
+    assert!(shown.contains(&star.0.to_string()) && shown.len() < everything.len(), "the filter narrows the main window: {shown:?}");
+    assert_eq!(second_tiles(&h), shown, "the secondary grid follows the main window's filter");
+    // a module switch alone changes nothing in the secondary window
+    for m in ["module.develop", "module.map", "module.book", "module.slideshow", "module.print", "module.web", "module.library"] {
+        run(&mut h, m, json!({}));
+        h.step();
+        assert_eq!(second_tiles(&h), shown, "after {m}, the secondary grid is unchanged");
+    }
+    // a filter change made outside Library shows there too
+    run(&mut h, "module.develop", json!({}));
+    run(&mut h, "library.clearFilter", json!({}));
+    h.step();
+    assert_eq!(second_tiles(&h), everything, "clearing the filter in Develop brings every photo back");
+    // nothing passes the main window's filter: the secondary grid is empty
+    run(&mut h, "library.filter", json!({"text": "no-such-photo-anywhere"}));
+    h.step();
+    assert!(second_tiles(&h).is_empty(), "nothing passes the main window's filter");
+    assert!(has_widget(&h, "view:secondWindow"));
+}
+
+/// A `ui.json` written before the secondary window lost its filter still loads: the old
+/// `secondFilter` value is dropped and every other setting kept.
+#[test]
+fn an_old_secondary_filter_in_saved_settings_is_dropped_on_load() {
+    let mut v = serde_json::to_value(crate::UiState::default()).unwrap();
+    assert!(v.get("secondFilter").is_none(), "the secondary filter is no longer saved");
+    v["secondFilter"] = json!({"text": "IMG", "rating": 3, "picks": true});
+    v["secondFilmstrip"] = json!(false);
+    v["secondMode"] = serde_json::to_value(crate::module::SecondMode::Survey).unwrap();
+    let back: crate::UiState = serde_json::from_value(v).unwrap();
+    assert!(!back.second_filmstrip, "the other secondary settings survive");
+    assert_eq!(back.second_mode, crate::module::SecondMode::Survey);
 }
 
 #[test]
@@ -456,30 +509,87 @@ fn export_module_previews_and_resizes() {
     assert!(width(&h) < before, "dragging the edge right narrows the column");
 }
 
+/// Export leaves you where you were. From Develop with four photos selected, Ctrl+Shift+E opens the
+/// Export dialog over Develop, and cancelling or exporting keeps the module, all four photos and the
+/// same one on screen. The Export and Print modules keep the selection too.
 #[test]
-fn export_and_print_from_develop_take_the_open_photo() {
+fn export_from_develop_keeps_the_module_and_the_selection() {
+    crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
     let mut h = demo();
-    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
-    run(&mut h, "library.select", json!({"ids": ids.clone()}));
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let w = written.clone();
+    h.app.services.write_shared = Some(std::sync::Arc::new(move |p: &str, _: &[u8]| {
+        w.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
     run(&mut h, "module.develop", json!({}));
+    run(&mut h, "library.select", json!({"ids": ids, "active": ids[1]}));
+    let selection = |h: &Headless| (h.app.session.selection.ids.clone(), h.app.session.selection.active);
+    let before = selection(&h);
+    assert_eq!((before.0.len(), before.1.map(|p| p.0)), (4, Some(ids[1])));
+    let in_develop = |h: &Headless, after: &str| {
+        assert_eq!((h.app.ui.module, h.app.ui.view), (ModuleId::Develop, ViewMode::Detail), "{after}");
+    };
+    let press = |h: &mut Headless, params: serde_json::Value| {
+        let r = h.request("ui.key", params, T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    let export_chord = json!({"key": "E", "cmd": true, "shift": true});
+    let export_open = |h: &Headless| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. }));
+    let finish_export = |h: &mut Headless| {
+        let t0 = std::time::Instant::now();
+        while h.app.export.is_some() && t0.elapsed() < SETTLE {
+            h.step();
+        }
+        assert!(h.app.export.is_none(), "the export finished");
+    };
 
-    run(&mut h, "library.select", json!({"ids": ids.clone(), "active": ids[1]}));
-    assert_eq!(h.app.session.selection.ids.len(), 2);
-    run(&mut h, "module.export", json!({}));
-    assert_eq!(h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(), vec![ids[1]], "the open photo is what exports");
-    run(&mut h, "module.develop", json!({}));
-    run(&mut h, "module.print", json!({}));
-    assert_eq!(h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(), vec![ids[1]], "the open photo is what prints");
+    // Ctrl+Shift+E, then Esc
+    press(&mut h, export_chord.clone());
+    assert!(export_open(&h), "Ctrl+Shift+E opens the Export dialog: {:?}", h.app.ui.dialog);
+    in_develop(&h, "opening Export");
+    assert_eq!(selection(&h), before, "opening Export");
+    press(&mut h, json!({"key": "Escape"}));
+    assert!(h.app.ui.dialog.is_none(), "Esc closes the dialog");
+    in_develop(&h, "cancelling Export");
+    assert_eq!(selection(&h), before, "cancelling Export");
 
-    run(&mut h, "module.library", json!({}));
-    run(&mut h, "library.select", json!({"ids": ids.clone()}));
-    run(&mut h, "module.print", json!({}));
-    assert_eq!(h.app.session.selection.ids.len(), 2, "a Library selection prints as it is");
+    // Ctrl+Shift+E, then export: all four are written
+    press(&mut h, export_chord);
+    if let Some(crate::state::Dialog::Export { opts, full_size, resize, dir, .. }) = &mut h.app.ui.dialog {
+        opts.destination_mode = lcc_engine::export::DestinationMode::SpecificFolder;
+        *full_size = false;
+        *resize = lcc_engine::export::Resize::long_edge(64);
+        *dir = "/lc-keep-selection".into();
+    }
+    h.step();
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    finish_export(&mut h);
+    assert_eq!(written.lock().unwrap().len(), 4, "every selected photo exports");
+    in_develop(&h, "a finished export");
+    assert_eq!(selection(&h), before, "a finished export");
 
-    run(&mut h, "file.export", json!({}));
-    h.settle(SETTLE);
-    assert_eq!(h.app.ui.module, ModuleId::Export);
-    assert!(h.app.ui.dialog.is_none(), "File ▸ Export… opens the module, not the dialog");
+    // the other ways out of Develop that act on the selection
+    h.app.run("app.exportPrevious", json!({})).unwrap();
+    finish_export(&mut h);
+    in_develop(&h, "Export with Previous");
+    assert_eq!(selection(&h), before, "Export with Previous");
+    press(&mut h, json!({"key": "F2"}));
+    assert!(h.app.ui.dialog.is_some(), "F2 opens Rename");
+    in_develop(&h, "opening Rename");
+    assert_eq!(selection(&h), before, "opening Rename");
+    press(&mut h, json!({"key": "Escape"}));
+    in_develop(&h, "closing Rename");
+    assert_eq!(selection(&h), before, "closing Rename");
+    for module in ["module.export", "module.print"] {
+        run(&mut h, module, json!({}));
+        assert_eq!(selection(&h), before, "{module}");
+        run(&mut h, "module.develop", json!({}));
+        assert_eq!(selection(&h), before, "back from {module}");
+    }
 }
 
 #[test]

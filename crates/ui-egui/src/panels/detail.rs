@@ -23,7 +23,7 @@ pub(crate) fn stand_in_shows(app: &LccApp, id: PhotoId, slot: Slot) -> bool {
     slot != Slot::Before || app.session.catalog.photo(id).is_some_and(|ph| *ph.develop == app.session.before_settings(ph))
 }
 
-/// A clip's whole decoded frame drawn into `r` through the loupe's [`Frame`]: the crop, its
+/// A clip's whole decoded frame drawn into `r` through the loupe's [`Frame`]: the quarter turns, the crop, its
 /// straighten angle and the flips pick the part of the texture that shows (the uncropped frame
 /// while the Crop tool is open). Lens corrections and perspective (Upright, Transform) bend the
 /// mapping, so a warped frame is drawn as a grid of [`VIDEO_MESH_CELLS`]² cells, each corner
@@ -32,15 +32,17 @@ fn video_frame_mesh(tex: egui::TextureId, r: Rect, frame: &Frame) -> egui::Shape
     let (w, h) = ((r.width().round() as usize).max(1), (r.height().round() as usize).max(1));
     let to_uv = frame.out_to_norm(w, h);
     let (ow, oh) = (frame.ow.max(1.0), frame.oh.max(1.0));
+    // output → the turned photo (through the warp) → the decoded frame, which is never turned itself
     let uv_of = |x: f64, y: f64| -> Point {
         let n = to_uv.apply(Point::new(x, y));
-        match &frame.warp {
+        let on_photo = match &frame.warp {
             Some(warp) => {
                 let s = warp.to_source(Point::new(n.x * ow, n.y * oh), 1);
                 if s.x.is_finite() && s.y.is_finite() { Point::new(s.x / ow, s.y / oh) } else { n }
             }
             None => n,
-        }
+        };
+        frame.photo_to_source(on_photo)
     };
     let cells = if frame.warp.is_some() { VIDEO_MESH_CELLS } else { 1 };
     let mut mesh = egui::epaint::Mesh::with_texture(tex);
@@ -478,6 +480,90 @@ fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
         .fold(egui::Vec2::ZERO, |acc, d| acc + d)
 }
 
+/// Net vertical scroll of Shift+wheel events, as (notches of a notched mouse wheel, points of a
+/// trackpad). Some systems (macOS) turn Shift+wheel into a sideways scroll, so a sideways delta
+/// counts when there is no vertical one. ⌥ / Alt may be held too: it picks the eraser.
+fn shift_wheel(events: &[egui::Event]) -> (f32, f32) {
+    let (mut notches, mut points) = (0.0_f32, 0.0_f32);
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e
+            && (*modifiers == egui::Modifiers::SHIFT || *modifiers == egui::Modifiers::SHIFT | egui::Modifiers::ALT)
+            && delta.is_finite()
+        {
+            let d = if delta.y != 0.0 { delta.y } else { delta.x };
+            match unit {
+                egui::MouseWheelUnit::Point => points += d,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => notches += d,
+            }
+        }
+    }
+    (notches, points)
+}
+
+/// Net vertical scroll of Alt+wheel events, as (notches of a notched mouse wheel, points of a
+/// trackpad).
+fn alt_wheel(events: &[egui::Event]) -> (f32, f32) {
+    let (mut notches, mut points) = (0.0_f32, 0.0_f32);
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e
+            && *modifiers == egui::Modifiers::ALT
+            && delta.y.is_finite()
+        {
+            match unit {
+                egui::MouseWheelUnit::Point => points += delta.y,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => notches += delta.y,
+            }
+        }
+    }
+    (notches, points)
+}
+
+/// Feather change (on its 0–100 scale) per Shift+wheel notch, or per
+/// [`crate::theme::WHEEL_LINE_POINTS`] of Shift+trackpad scroll.
+const FEATHER_PER_NOTCH: f32 = 5.0;
+
+/// Shift+wheel over the photo softens or hardens the edge of what is in hand (#2064, as in
+/// Lightroom Classic): the Masking, Remove or Lens Blur brush's Feather, else the selected mask's
+/// radial gradient's Feather. Whether it took the scroll.
+fn shift_wheel_feather(app: &mut LccApp, ui: &egui::Ui, is_brush: bool) -> bool {
+    let (notches, points) = ui.input(|i| shift_wheel(&i.events));
+    if notches == 0.0 && points == 0.0 {
+        return false;
+    }
+    // (as the plain wheel resizes the brush: a trackpad's natural scroll up is a negative delta)
+    let invert = if app.ui.settings.invert_brush_resize { -1.0 } else { 1.0 };
+    let step = ((notches - points / crate::theme::WHEEL_LINE_POINTS) * invert * FEATHER_PER_NOTCH).clamp(-100.0, 100.0);
+    if !step.is_finite() || step == 0.0 {
+        return false;
+    }
+    if is_brush {
+        crate::menus::adjust_brush(app, 1.0, step);
+    } else if app.ui.right == RightPanel::Masking
+        && let Some((mask, comp, shape)) = selected_radial(app)
+    {
+        let MaskShape::Radial { center, rx, ry, angle, feather, invert } = shape else { return false };
+        let feather = (feather + f64::from(step)).clamp(0.0, 100.0);
+        let shape = MaskShape::Radial { center, rx, ry, angle, feather, invert };
+        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": shape}));
+    } else {
+        return false;
+    }
+    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// The selected mask's radial gradient: its active component when that is one, else its first.
+fn selected_radial(app: &LccApp) -> Option<(u32, usize, MaskShape)> {
+    let mask = app.session.active_mask?;
+    let d = app.session.develop_of(app.session.active()?)?;
+    let m = d.masks.iter().find(|m| m.id == mask)?;
+    let is_radial = |c: &lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Radial { .. });
+    let comp =
+        app.ui.active_mask_component.filter(|ci| m.components.get(*ci).is_some_and(is_radial)).or_else(|| m.components.iter().position(is_radial))?;
+    Some((mask, comp, m.components.get(comp)?.shape.clone()))
+}
+
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 /// Brush resize per wheel notch (or [`crate::theme::WHEEL_LINE_POINTS`] of trackpad scroll), as
 /// a log-scale step: about +25 % per notch.
@@ -523,12 +609,24 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
     let space_held = ui.input(|i| i.key_down(egui::Key::Space)) || app.space_hand.is_some();
     let cmd_or_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
+    // Shift+wheel: the brush's or the selected radial gradient's Feather, not a sideways pan (#2064)
+    if !space_held && shift_wheel_feather(app, ui, is_brush) {
+        return false;
+    }
+
     // With the Masking or Remove brush active, a plain wheel notch or two-finger trackpad scroll
     // resizes the brush (like `[` / `]`) instead of zooming or panning (Preferences → Interface).
     // Holding Space lends the hand tool back so the scroll gesture moves the frame around instead;
     // Ctrl/Cmd+wheel still zooms.
     if app.ui.settings.wheel_resizes_brush && is_brush && !cmd_or_ctrl && !space_held {
         let invert = if app.ui.settings.invert_brush_resize { -1.0 } else { 1.0 };
+        // ⌥ / Alt turns the Masking brush into the eraser, and the wheel still resizes it: the
+        // eraser's size
+        let (alt_notches, alt_points) = if app.ui.tool == "brush" { ui.input(|i| alt_wheel(&i.events)) } else { (0.0, 0.0) };
+        if alt_notches != 0.0 || alt_points != 0.0 {
+            app.ui.brush_alt = true;
+        }
+        let (notches, scrolled) = (notches + alt_notches, trackpad_delta.y + alt_points);
         if notches != 0.0 {
             let step = notches * invert;
             crate::menus::adjust_brush(app, (step * BRUSH_PER_NOTCH).exp().clamp(0.25, 4.0), 0.0);
@@ -538,12 +636,12 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
             // shown instead of flickering to the pointer while it resizes (#867).
             return false;
         }
-        if trackpad_delta.y != 0.0 {
+        if scrolled != 0.0 {
             // Trackpad natural scroll up generates negative delta.y; negate so scrolling up
             // grows the brush (matching Lightroom Classic and mouse wheel forward, issue #1257).
             // Scales with the scroll distance, so a trackpad's many small deltas and a wheel's line
             // add up to the same growth per distance scrolled (#867).
-            let step = -trackpad_delta.y * invert;
+            let step = -scrolled * invert;
             let k = (step * (BRUSH_PER_NOTCH / crate::theme::WHEEL_LINE_POINTS)).exp().clamp(0.25, 4.0);
             crate::menus::adjust_brush(app, k, 0.0);
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
@@ -740,8 +838,14 @@ pub(crate) struct WindowCtx {
     pub(crate) texture_side: usize,
     pub(crate) crop_tool: bool,
     pub(crate) interacting: bool,
+    /// An interaction is open but the photo has held still for a moment (a slider held, not
+    /// moved): the view refines to full quality ([`crate::region::StillRefine`]).
+    pub(crate) still: bool,
     /// Hash of the photo's develop settings.
     pub(crate) look: u64,
+    /// Hash of everything in the look but the spots: while it stands, a retouch keeps the sharp
+    /// pixels on screen until the new ones land (`sharp_hold`). `None`: a view with no spot tools.
+    pub(crate) spot_base: Option<u64>,
     /// A pinch or two-finger scroll is running: keep the tiles there are.
     pub(crate) holding: bool,
     /// What the whole-frame render shows over the photo (a mask, a range…): the tiles show it too.
@@ -828,7 +932,6 @@ pub(crate) fn wait_budget(frame: f32, drafting: bool) -> std::time::Duration {
     // (a frame time that is not a number waits for nothing)
     std::time::Duration::try_from_secs_f32(frame * share).unwrap_or_default()
 }
-const TILE_RING_PRIORITY: u32 = 70;
 
 /// What of a `full` frame drawn in `rect` (points) is inside `visible`, in frame pixels.
 fn visible_px(full: (usize, usize), rect: Rect, visible: Rect) -> (f32, f32, f32, f32) {
@@ -842,15 +945,18 @@ fn visible_px(full: (usize, usize), rect: Rect, visible: Rect) -> (f32, f32, f32
     )
 }
 
-/// Ask for the tiles of `v` that are on screen (and a ring around them), nearest the centre first;
-/// put a 1:1 preview's part in place of each until it is rendered. `None`: no tiles are wanted (or
+/// Ask for the part of `v` that is on screen, as tiles; put a 1:1 preview's part in place of each
+/// until it is rendered. Nothing off screen is asked for. `None`: no tiles are wanted (or
 /// possible) for this view. `wanted` collects the slots asked for; `prev` is the view of the
 /// last frame (kept while a pinch or scroll runs).
 ///
-/// While a slider drags, the tiles are not drafted one by one (each its own job with no stage
-/// cache: every tick redid every stage once per tile, 10-15x slower than one window): the window
-/// on screen is drafted as one job in the pane's [`Slot::Window`], whose stage cache the drag
-/// reuses, and is drawn over the tiles until the tiles of the final look arrive.
+/// With nothing on screen rendered for the look (an edit, a zoom, a jump), the part on screen is
+/// one window in the pane's [`Slot::Window`], cut into tiles when it arrives. After a pan only the
+/// tiles that came into view are rendered, as one or two rectangles. (A render per tile redid the
+/// context around each, several times the pixels of the view.)
+///
+/// While a slider drags, the window on screen is drafted in the same slot, whose stage cache the
+/// drag reuses, and is drawn over the tiles until the final look arrives.
 pub(crate) fn request_window(
     app: &mut LccApp,
     c: &WindowCtx,
@@ -869,43 +975,61 @@ pub(crate) fn request_window(
         if c.aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / c.aspect) } else { (frame_edge as f32 * c.aspect, frame_edge as f32) };
     let full = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
     let side = crate::region::tile_side(c.texture_side);
-    // (a ring of tiles around the view is prepared for a pan, but not drafted in a slider drag)
-    let tiles = crate::region::tiles_for(full, side, visible_px(full, v.target, v.visible), if c.interacting { 0 } else { 1 });
-    if !tiles.iter().any(|t| t.1) {
+    let tiles = crate::region::tiles_for(full, side, visible_px(full, v.target, v.visible), 0);
+    if tiles.is_empty() {
         return None;
     }
     // the look every tile of this view shares: the key of a job for a fixed window (photo, side,
     // frame size, settings, overlay, proof and quality all go into it)
-    let job_for = |app: &mut LccApp, win: lcc_engine::pipeline::PixelWindow| {
+    // whether the pictures asked for are drafts: a slider is moving
+    let drafting = c.interacting && !c.still && adjust_drafts(app);
+    let job_for = |app: &mut LccApp, frame: (usize, usize), win: lcc_engine::pipeline::PixelWindow| {
         let job = if v.before {
-            app.session.region_job_before(c.id, full.0, full.1, win, !c.crop_tool)
+            app.session.region_job_before(c.id, frame.0, frame.1, win, !c.crop_tool)
         } else {
-            app.session.region_job(c.id, full.0, full.1, win, !c.crop_tool)
+            app.session.region_job(c.id, frame.0, frame.1, win, !c.crop_tool)
         }?;
-        let job = if c.interacting && adjust_drafts(app) { job.draft() } else { job };
+        let job = if drafting { job.draft() } else { job };
         let job = if v.before { job } else { job.with_hidden_grading(app.ui.grading_hidden_for(c.id)) };
         let (overlay, proof) = if v.before { (lcc_pipeline::Overlay::None, None) } else { (c.overlay, c.proof) };
         Some(job.with_overlay(overlay).with_proof(proof))
     };
     let probe = lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: 1, h: 1 };
-    let Some(look) = job_for(app, probe).map(|j| j.key) else {
+    let Some(look) = job_for(app, full, probe).map(|j| j.key) else {
         app.window_refused = Some((c.id, c.look, frame_edge));
         return None;
     };
     if c.interacting {
-        let window = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), crate::region::max_span(c.texture_side))?;
-        let Some(job) = job_for(app, window) else {
+        let span = crate::region::max_span(c.texture_side);
+        let window = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), span)?;
+        // A big window drafts in a smaller frame, so the picture follows the slider; the same
+        // look with less detail until it rests. (A mask being moved stays sharp: `SHARP_DRAG`.)
+        let sharp = app.session.interaction.as_ref().is_some_and(|i| i.label == crate::region::SHARP_DRAG);
+        let small = (drafting && !sharp)
+            .then(|| crate::region::draft_frame(full, window.w.saturating_mul(window.h)))
+            .filter(|&frame| frame != full)
+            .and_then(|frame| Some((frame, crate::region::window_for(frame.0, frame.1, visible_px(frame, v.target, v.visible), span)?)));
+        let (frame, rendered) = small.unwrap_or((full, window));
+        let Some(job) = job_for(app, frame, rendered) else {
             app.window_refused = Some((c.id, c.look, frame_edge));
             return None;
         };
         // (an HDR window drawn in its place, or on its way, needs no 8-bit draft as well)
         if matches!(hdr_window(app, c, v, full), HdrPane::Sdr) {
             let full_quality = job.request.quality == lcc_pipeline::Quality::Full;
-            let geom = crate::render::WindowGeom { photo: c.id, full, window, look: c.look, full_quality };
+            // a slider held still: its full-quality window is also kept as tiles, so letting go
+            // renders nothing again
+            let tiles = (c.still && full_quality && frame == full && !app.ui.settings.high_quality_adjustment_previews).then_some((look, side));
+            let geom = crate::render::WindowGeom { photo: c.id, full: frame, window: rendered, look: c.look, key: look, full_quality, tiles };
             app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY);
         }
         wanted.push(Slot::Window(v.pane));
         return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
+    }
+    // a spot added, moved or deleted: what is on screen stays sharp under the new render of it
+    // (`draw_held`); the rest follows the new look, whose window then feeds the tiles
+    if let Some(base) = c.spot_base.filter(|_| v.pane == crate::render::PANE_AFTER) {
+        app.sharp_hold.note(c.id, full, base, crate::sharp_hold::Look { settings: c.look, tiles: look });
     }
     // the original is decoded once: until it is held, one tile at a time asks for it (each worker
     // would decode its own copy), the After side first
@@ -918,93 +1042,168 @@ pub(crate) fn request_window(
         1
     };
     // the part of the frame on screen: the tiles that cover it
-    let mut cover: Option<(usize, usize, usize, usize)> = None;
-    for rect in tiles.iter().filter(|t| t.1).filter_map(|t| crate::region::tile_rect(full, side, t.0)) {
-        let (x1, y1) = (rect.x + rect.w, rect.y + rect.h);
-        cover = Some(cover.map_or((rect.x, rect.y, x1, y1), |(a, b, cc, d)| (a.min(rect.x), b.min(rect.y), cc.max(x1), d.max(y1))));
-    }
-    let (x0, y0, x1, y1) = cover?;
-    let window = lcc_engine::pipeline::PixelWindow { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    let ids: Vec<crate::region::TileId> = tiles.iter().map(|t| t.0).collect();
+    let window = crate::region::bounds(full, side, &ids)?;
     // an HDR edit shown in HDR: its HDR window (or the whole frame's HDR until it comes) is what
     // shows, so no 8-bit tiles are rendered beside it (they would only hold it up)
     let sdr = matches!(hdr_window(app, c, v, full), HdrPane::Sdr);
     if !sdr {
         budget = 0;
     }
-    // After an edit here (a slider let go, a preset): the part on screen once more as one window
-    // at full quality, in the pane's own slot, whose stage cache the drag kept warm, in place of a
-    // render for each tile on screen, each from the original with no stage cache (a release took
-    // 0.2-4.9 s). A high quality drag's last update is that window already. The ring of tiles
-    // around it is still prepared for a pan, and a pan past the window tiles as before.
-    let vis = visible_px(full, v.target, v.visible);
-    let mut window_stands_in = false;
-    if sdr && let Some((_, g)) = app.renderer.window_texture(v.pane).filter(|(_, g)| g.photo == c.id && g.full == full) {
-        let covers = |w: lcc_engine::pipeline::PixelWindow| {
-            w.x as f32 <= vis.0.max(0.0)
-                && w.y as f32 <= vis.1.max(0.0)
-                && (w.x + w.w) as f32 >= vis.2.min(full.0 as f32)
-                && (w.y + w.h) as f32 >= vis.3.min(full.1 as f32)
-        };
-        if g.look == c.look && g.full_quality && covers(g.window) {
-            window_stands_in = true;
-        } else if (g.look != c.look || !g.full_quality)
-            && let Some(window) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
-            && let Some(job) = job_for(app, window)
-        {
-            let geom = crate::render::WindowGeom { photo: c.id, full, window, look: c.look, full_quality: true };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
-            // (the tiles on screen wait for it; if it fails, they render)
-            window_stands_in = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_none();
-        }
-        wanted.push(Slot::Window(v.pane));
-    }
+    let key_of = |tile| crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look };
     let placeholder = c
         .full_preview
         .as_ref()
         .filter(|p| budget > 0 && !v.before && c.overlay == lcc_pipeline::Overlay::None && c.proof.is_none() && (p.width, p.height) == full);
-    for &(tile, on_screen) in &tiles {
-        let Some(rect) = crate::region::tile_rect(full, side, tile) else { continue };
-        let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look };
-        if on_screen
-            && let Some(p) = placeholder
-            && !c.interacting
-            && let Some(part) = crate::region::crop_tile(p, lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: p.width, h: p.height }, rect)
+    if let Some(p) = placeholder {
+        for &tile in &ids {
+            let key = key_of(tile);
+            if !app.renderer.tiles.contains(&key)
+                && let Some(rect) = crate::region::tile_rect(full, side, tile)
+                && let Some(part) = crate::region::crop_tile(p, lcc_engine::pipeline::PixelWindow { x: 0, y: 0, w: p.width, h: p.height }, rect)
+            {
+                app.renderer.tile_placeholder(ctx, key, &part);
+            }
+        }
+    }
+    // What is not there yet: no tile, and not in the pane's window render of this look (a high
+    // quality drag's last update is one), whether it has arrived or is on its way
+    let held = |g: crate::render::WindowGeom| {
+        (g.photo == c.id && g.full == full && g.key == look && g.full_quality).then(|| crate::region::accurate_part(full, g.window)).flatten()
+    };
+    let arrived = app.renderer.window_texture(v.pane).and_then(|(_, g)| held(g));
+    let coming = app.renderer.pending_window(v.pane).and_then(held);
+    let missing: Vec<crate::region::TileId> = ids
+        .iter()
+        .copied()
+        .filter(|&tile| !app.renderer.tiles.has_render(&key_of(tile)))
+        .filter(|&tile| crate::region::tile_rect(full, side, tile).is_some_and(|r| !arrived.is_some_and(|a| crate::region::holds(a, r))))
+        .collect();
+    if missing.is_empty() {
+        return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
+    }
+    // Nothing on screen is there with this look: the part on screen as one window at full quality,
+    // in the pane's own slot, whose stage cache a drag has kept warm
+    let window_failed = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_some();
+    if missing.len() == ids.len() && sdr && !window_failed {
+        let vis = visible_px(full, v.target, v.visible);
+        if budget > 0
+            && let Some(win) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
+            && crate::region::accurate_part(full, win)
+                .is_some_and(|a| missing.iter().any(|&t| crate::region::tile_rect(full, side, t).is_some_and(|r| crate::region::holds(a, r))))
         {
-            app.renderer.tile_placeholder(ctx, key, &part);
+            let Some(job) = job_for(app, full, win) else {
+                app.window_refused = Some((c.id, c.look, frame_edge));
+                return None;
+            };
+            let geom =
+                crate::render::WindowGeom { photo: c.id, full, window: win, look: c.look, key: look, full_quality: true, tiles: Some((look, side)) };
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
+            wanted.push(Slot::Window(v.pane));
+            return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
         }
-        if app.renderer.tiles.has_render(&key) {
+    }
+    if coming.is_some() {
+        wanted.push(Slot::Window(v.pane));
+    }
+    // A pan: only the tiles that came into view, those the window or an earlier render on its way
+    // doesn't bring
+    let mut new = Vec::new();
+    for tile in missing {
+        if crate::region::tile_rect(full, side, tile).is_some_and(|r| coming.is_some_and(|a| crate::region::holds(a, r))) {
             continue;
         }
-        let slot = Slot::Tile { pane: v.pane, col: tile.col, row: tile.row };
-        if budget == 0 || (on_screen && window_stands_in) {
-            continue;
+        match app.renderer.tile_slot(&key_of(tile)) {
+            Some(slot) => wanted.push(slot),
+            None => new.push(tile),
         }
-        let window = crate::region::tile_render_window(full, rect);
-        // refused: what the tile reads (a spot's source, an Auto Mask stroke) is too far for one
+    }
+    for batch in crate::region::batches(&new) {
+        if budget == 0 {
+            break;
+        }
+        let Some(area) = crate::region::bounds(full, side, &batch) else { continue };
+        let render = crate::region::tile_render_window(full, area);
+        // refused: what these tiles read (a spot's source, an Auto Mask stroke) is too far for one
         // render, so the whole frame is rendered at the drawn size instead (see `region::plan`)
-        let Some(job) = job_for(app, window) else {
+        let Some(job) = job_for(app, full, render) else {
             app.window_refused = Some((c.id, c.look, frame_edge));
             return None;
         };
-        budget -= 1;
-        wanted.push(slot);
-        app.renderer.request_tile(key, job, window, rect, if on_screen { TILE_PRIORITY } else { TILE_RING_PRIORITY });
+        let cut = batch.iter().filter_map(|&t| Some((key_of(t), crate::region::tile_rect(full, side, t)?))).collect();
+        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY) {
+            budget -= 1;
+            wanted.push(slot);
+        }
     }
     Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side })
 }
 
+/// Whether `w` holds all of `vis` (frame pixels, from [`visible_px`]) that is inside the `full` frame.
+fn covers(full: (usize, usize), vis: (f32, f32, f32, f32), w: lcc_engine::pipeline::PixelWindow) -> bool {
+    w.x as f32 <= vis.0.max(0.0)
+        && w.y as f32 <= vis.1.max(0.0)
+        && (w.x + w.w) as f32 >= vis.2.min(full.0 as f32)
+        && (w.y + w.h) as f32 >= vis.3.min(full.1 as f32)
+}
+
+/// Where the frame's pixels `w` go when the `full` frame is drawn in `img`.
+fn place_in(img: Rect, full: (usize, usize), w: lcc_engine::pipeline::PixelWindow) -> Rect {
+    let (fw, fh) = (full.0 as f32, full.1 as f32);
+    let at = img.min + vec2(w.x as f32 / fw * img.width(), w.y as f32 / fh * img.height());
+    Rect::from_min_size(at, vec2(w.w as f32 / fw * img.width(), w.h as f32 / fh * img.height()))
+}
+
+/// After a retouch, under whatever of the new look has been rendered: the sharp pixels from before
+/// it, the newest on top. They differ from the new ones only where the spot is (`sharp_hold`).
+fn draw_held(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView, view: &crate::region::RegionView) {
+    let full = view.full;
+    let vis = visible_px(full, v.img, v.visible);
+    let shown = app.renderer.window_texture(v.pane).filter(|(_, g)| g.photo == c.id && g.full == full);
+    // the new window covers the view: nothing from before shows
+    if shown.is_some_and(|(_, g)| g.look == c.look && covers(full, vis, g.window)) {
+        return;
+    }
+    let old_window = shown.and_then(|(tex, g)| Some((app.sharp_hold.earlier_rank(g.look)?, tex.id(), g.window)));
+    let mut old_tiles = Vec::new();
+    for (tile, _) in crate::region::tiles_for(full, view.tile, vis, 0) {
+        let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look: view.settings };
+        if app.renderer.tiles.has_render(&key) {
+            continue;
+        }
+        let newest = app
+            .sharp_hold
+            .earlier()
+            .map(|(rank, l)| (rank, crate::region::TileKey { look: l.tiles, ..key }))
+            .find(|(_, k)| app.renderer.tiles.has_render(k));
+        old_tiles.extend(newest);
+    }
+    let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let window_rank = old_window.map(|w| w.0);
+    let (under, over): (Vec<_>, Vec<_>) = old_tiles.into_iter().partition(|(rank, _)| window_rank.is_some_and(|w| *rank <= w));
+    let mut draw_tiles = |list: &[(usize, crate::region::TileKey)]| {
+        for (_, key) in list {
+            let Some(rect) = crate::region::tile_rect(full, view.tile, key.tile) else { continue };
+            let Some(tex) = app.renderer.tiles.draw(key, false) else { continue };
+            p.image(tex.id(), place_in(v.img, full, rect), all, Color32::WHITE);
+        }
+    };
+    draw_tiles(&under);
+    if let Some((_, tex, window)) = old_window {
+        p.image(tex, place_in(v.img, full, window), all, Color32::WHITE);
+    }
+    draw_tiles(&over);
+}
+
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
 /// or (in a drag) the newest of its place, or its part of the 1:1 preview. The pane's drag window
-/// goes under them while it shows the current settings, and alone while a slider drags. An HDR
+/// goes under them while it shows the current settings, and alone while a slider drags; a drag's
+/// smaller draft is magnified to its place, and stays until the sharp pixels are there. An HDR
 /// edit on an HDR display draws its HDR window ([`hdr_window`]) instead, and nothing while that
 /// is on its way: the whole frame's HDR render under it shows, softer but just as bright.
 pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView, view: &crate::region::RegionView) {
     let full = view.full;
-    let (fw, fh) = (full.0 as f32, full.1 as f32);
-    let place = |w: lcc_engine::pipeline::PixelWindow| {
-        let at = v.img.min + vec2(w.x as f32 / fw * v.img.width(), w.y as f32 / fh * v.img.height());
-        Rect::from_min_size(at, vec2(w.w as f32 / fw * v.img.width(), w.h as f32 / fh * v.img.height()))
-    };
+    let place = |w| place_in(v.img, full, w);
     if view.photo == c.id {
         match hdr_window(app, c, v, full) {
             // (an older window, while the new one renders, where it belongs: after a pan only the
@@ -1016,14 +1215,17 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
             HdrPane::Pending => return,
             HdrPane::Sdr => {}
         }
+        if v.pane == crate::render::PANE_AFTER && !c.interacting && app.sharp_hold.is_for(c.id, full) {
+            draw_held(p, app, c, v, view);
+        }
     }
     let mut drag_drawn = false;
     if let Some((tex, g)) = app.renderer.window_texture(v.pane)
         && g.photo == c.id
-        && g.full == full
+        && (g.full == full || !g.full_quality)
         && (c.interacting || g.look == c.look)
     {
-        p.image(tex.id(), place(g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(tex.id(), place_in(v.img, g.full, g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         drag_drawn = true;
     }
     if drag_drawn && c.interacting {
@@ -1195,6 +1397,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let before_img = in_pane(before_area, img_rect);
     let before_target = in_pane(before_area, target_rect);
     app.image_rect = Some(img_rect);
+    #[cfg(not(target_arch = "wasm32"))]
+    sync_view(app, ui, id, (canvas, main_area, areas.len() > 1), display_aspect, native);
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let brush_released = if right == RightPanel::Masking && !navigating && resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         let early_map = crop_view.as_ref().map_or_else(|| CanvasMap::new(&frame, img_rect), |v| v.map.clone());
@@ -1540,8 +1744,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
         super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
     }
-    // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
-    if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
+    // until the loupe has this photo: show its cached render / embedded preview / a thumbnail. In the
+    // Crop tool also while all it has is the render of the cropped photo (a crop that came from a sync
+    // or a preset has no picture of the whole photo yet): a quick one fills in around the crop
+    if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id || (crop_tool && holds_part_of(t, view_place)))
         && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
         // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
@@ -1591,13 +1797,23 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         app.full_preview_loaded = Some((id, look));
         app.session.full_preview_in_memory(id, load)
     });
+    // (what makes the pictures differ besides the spots: the settings, and what is drawn over them)
+    let spot_base = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        app.sharp_hold.base_of(look, &d).hash(&mut h);
+        format!("{overlay:?}{:?}{:?}", app.ui.soft_proof.then_some(app.ui.proof), app.ui.grading_hidden_for(id)).hash(&mut h);
+        h.finish()
+    };
     let window_ctx = WindowCtx {
         id,
+        spot_base: Some(spot_base),
         frame_edge,
         aspect,
         texture_side,
         crop_tool,
         interacting,
+        still: interacting && !changing,
         look,
         holding: navigating || app.size_hold.holding(now),
         overlay,
@@ -1703,6 +1919,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             mine(Slot::Preview).filter(truthful).filter(|_| stand_in).map(|t| (t, t.quick.map(quick_name).unwrap_or("preview"))),
             app.renderer.thumb(id).filter(truthful).filter(|_| stand_in).map(|t| (t, "thumb")),
         ];
+        // the Crop tool's layout, when this view is the one it lays out: the whole photo
+        let whole = crop_view.as_ref().filter(|_| r == img_rect);
         // each picture's corners on the view, when it says where it lies (`Some(None)`: drawn as it
         // is; `None`: it can't be drawn for this view)
         let quad_of = |t: &crate::render::Tex, own: bool| -> Option<Option<[Pos2; 4]>> {
@@ -1715,25 +1933,48 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if !own && !have.look.close_to(&want.look) {
                 return None;
             }
-            // another warp (an Optics drag) can't be mapped: the view's own render is drawn as it is
-            // until the new one lands, never a black loupe; a stand-in is left out
-            let Some(uv) = lcc_engine::placement::stand_in_uv(&have, &want) else {
-                return own.then_some(None);
+            let uv = match lcc_engine::placement::stand_in_uv(&have, &want) {
+                Some(uv) => uv,
+                // another warp (an Optics drag) can't be mapped: a stand-in is left out
+                None if !own => return None,
+                // the view's own render is drawn as it is until the new one lands, never a black
+                // loupe. In the Crop tool, the loupe's render of the cropped photo (a lens or
+                // Transform setting synced along with the crop) goes where its crop lies, near
+                // enough: as it is, it would be stretched over the whole photo
+                None => {
+                    let near = lcc_engine::placement::Placement { warp: want.warp, ..have };
+                    match whole.and_then(|_| lcc_engine::placement::stand_in_uv(&near, &want)) {
+                        Some(uv) => uv,
+                        None => return Some(None),
+                    }
+                }
             };
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
+            stand_in_quad(whole, r, &uv).map(Some)
         };
-        // the first picture that fills the view (as it is, or cut to the crop); else the first that
-        // fills part of it, where it lies
         let view = r.intersect(clip);
-        let pick = candidates
-            .iter()
-            .flatten()
-            .find_map(|(t, w)| quad_of(t, *w == "render").filter(|q| q.is_none_or(|q| quad_covers(&q, view))).map(|q| (*t, *w, q)))
-            .or_else(|| candidates.iter().flatten().find_map(|(t, w)| quad_of(t, *w == "render").map(|q| (*t, *w, q))));
-        let Some((tex, what, quad)) = pick else { return "none" };
+        let found: Vec<(&crate::render::Tex, &'static str, Option<[Pos2; 4]>)> =
+            candidates.iter().flatten().filter_map(|(t, w)| quad_of(t, *w == "render").map(|q| (*t, *w, q))).collect();
+        let fills = |q: &Option<[Pos2; 4]>| q.is_none_or(|q| quad_covers(&q, view));
+        // the first picture that fills the view (as it is, or cut to the crop)
+        let filling = found.iter().find(|f| fills(&f.2)).copied();
+        // The Crop tool shows more than the loupe did, so the picture on screen as it opens no longer
+        // fills the view. It stays, where it lies on the photo (the view's own render, else one with
+        // the photo's current look), and a picture that does fill the view only goes under it: in its
+        // place, a thumbnail from before a sync turned the photo back to its old look
+        let current = |t: &crate::render::Tex| t.placement.filter(|_| placed(t)).zip(view_place).is_some_and(|(have, want)| have.look == want.look);
+        let kept = whole.and_then(|_| found.iter().find(|f| f.1 == "render").or_else(|| found.iter().find(|f| current(f.0)))).copied();
+        // else the first that fills the view; else the first that fills part of it, where it lies
+        let Some((tex, what, quad)) = kept.or(filling).or_else(|| found.first().copied()) else { return "none" };
+        if let (Some(v), Some((under, _, at))) = (whole, filling.filter(|_| !fills(&quad))) {
+            let shape = match at {
+                Some(at) => egui::Shape::mesh(placed_mesh(under.id(), &at)),
+                None => crop_view_mesh(under.id(), v),
+            };
+            p.with_clip_rect(view).add(shape);
+        }
         if let Some(quad) = quad {
             p.with_clip_rect(view).add(placed_mesh(tex.id(), &quad));
             drawn.set(Some(LoupeDrawn { quad, rect: view, placed: true, known: true }));
@@ -1963,7 +2204,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
         // while the name box is open and recognition is not set up, the box offers the next step
         let setup = if app.ui.name_edit.is_some() { super::faces::setup(app, ui.ctx()) } else { super::faces::Setup::Running };
-        match region_overlay(ui, &p, &map, &photo, d.orientation, hints.as_deref(), &people, &mut app.ui.name_edit, setup) {
+        // zoomed in, a drag on a box pans the photo as everywhere else; at Fit it moves the box
+        let movable = img_rect.width() <= canvas.width() + 1.0 && img_rect.height() <= canvas.height() + 1.0;
+        match region_overlay(ui, &p, &map, &photo, d.orientation, hints.as_deref(), &people, &mut app.ui.name_edit, setup, movable) {
             Some(RegionEdit::Focus(index)) => app.ui.face_focus = Some((id.0, index)),
             Some(RegionEdit::SetUp) => {
                 app.ui.name_edit = None;
@@ -1980,6 +2223,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
             }
             None => {}
+        }
+        if app.ui.module == crate::module::ModuleId::Library && !fullscreen && !browsing {
+            let below = if photo.preview_only.is_some() { 34.0 } else { 0.0 };
+            add_face_pill(app, ui, canvas, img_rect, below);
         }
     }
     if app.ui.settings.focus_point && !crop_tool {
@@ -2112,6 +2359,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
         preview_only_pill(ui, canvas, why, top);
     }
+    // (device sync isn't in the web build)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(state) = app.session.sync_preview_state(id).filter(|_| !fullscreen) {
+        // (below the preview-only pill when both show)
+        let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { 12.0 };
+        thumbnail_pill(ui, canvas, state, top + if photo.preview_only.is_some() { 32.0 } else { 0.0 });
+    }
     crate::widgets::context_menu(&resp, |ui| {
         // Masking: a pin right-clicked opens its mask's menu; elsewhere the selected AI mask can be
         // updated from here too
@@ -2185,7 +2439,8 @@ fn info_overlay(app: &LccApp, p: &egui::Painter, canvas: Rect, photo: &lcc_catal
     let Some(lines) = info_overlay_lines(app, photo) else { return };
     let t = Tokens::get(p.ctx());
     let mut y = pill.map_or(canvas.top() + info_overlay_top(app, &t), |r| r.bottom() + INFO_OVERLAY_BELOW_PILL);
-    let start_y = pill.map_or(canvas.top(), |r| r.bottom() + 2.0);
+    // (the registered box starts at the canvas' top, or below what floats there)
+    let start_y = pill.map_or(canvas.top() + info_overlay_top(app, &t) - INFO_OVERLAY_TOP, |r| r.bottom() + 2.0);
     for (i, l) in lines.iter().enumerate() {
         // laid out uncoloured: `galley` only fills placeholder text with its colour, so a white
         // layout made the shadow a second white copy (#1690)
@@ -2224,10 +2479,19 @@ fn info_overlay_extent(app: &LccApp, p: &egui::Painter, photo: &lcc_catalog::Pho
 }
 
 /// Where the info overlay's text starts below the canvas' top: the full-screen preview has no top
-/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460).
+/// bar, so on macOS it starts below the window controls that sit over the photo there (#2460); in the Modern
+/// layout, below its floating buttons.
 fn info_overlay_top(app: &LccApp, t: &Tokens) -> f32 {
     let controls = app.ui.fullscreen && app.integrated_titlebar && !app.window_is_fullscreen;
-    if controls { t.top_bar_h } else { INFO_OVERLAY_TOP }
+    if controls {
+        t.top_bar_h
+    } else if crate::modern::on(app) && !app.ui.fullscreen {
+        // the Modern layout's menu button and Library/Develop switch float over the canvas' top (as the
+        // pills below them are placed)
+        crate::modern::chrome_top(app)
+    } else {
+        INFO_OVERLAY_TOP
+    }
 }
 
 /// The info overlay's lines for `photo`, or `None` when it is off.
@@ -2345,11 +2609,50 @@ fn draw_face_overlay(
     }
 }
 
+/// With face boxes shown in the Library's loupe, a pill at the top of the photo adds a face the scan missed (issue
+/// #1998): a click turns Photo ▸ People ▸ Draw Face Regions on, and while it is on the pill says how to draw and a
+/// click on it leaves the mode (widget `loupe:addFace`). Styled as the filter pill.
+fn add_face_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, over: Rect, below: f32) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let on = app.ui.draw_faces;
+    let text = if on { crate::i18n::tr("Drag around a face to add it · Esc when done") } else { crate::i18n::tr("Add face") };
+    let g = p.layout_no_wrap(text.to_string(), t.font(12.0), Color32::from_gray(225));
+    let lead = if on { 10.0 } else { 24.0 };
+    let tail = if on { 24.0 } else { 10.0 };
+    let size = vec2(g.size().x + lead + tail, FILTER_PILL_HEIGHT);
+    let over = if over.is_positive() { over.intersect(canvas) } else { canvas };
+    let top = if crate::modern::on(app) { crate::modern::chrome_top(app) } else { FILTER_PILL_INSET + 6.0 };
+    let r = Rect::from_min_size(pos2(over.center().x - size.x / 2.0, canvas.top() + top + below), size);
+    let resp = ui.interact(r, egui::Id::new("loupe-add-face-pill"), Sense::click());
+    crate::widgets::announce(&resp, text);
+    register(ui.ctx(), "loupe:addFace", r);
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(if resp.hovered() { 225 } else { 185 }));
+    let ink = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(200) };
+    if on {
+        // a × to leave the mode, as the filter pill clears its filters
+        let (c, m) = (pos2(r.right() - 13.0, r.center().y), 3.0);
+        p.line_segment([c - vec2(m, m), c + vec2(m, m)], Stroke::new(1.3, ink));
+        p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], Stroke::new(1.3, ink));
+    } else {
+        let (c, m) = (pos2(r.left() + 13.0, r.center().y), 4.0);
+        p.line_segment([c - vec2(m, 0.0), c + vec2(m, 0.0)], Stroke::new(1.4, ink));
+        p.line_segment([c - vec2(0.0, m), c + vec2(0.0, m)], Stroke::new(1.4, ink));
+    }
+    p.galley(pos2(r.left() + lead, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    let tip = if on { crate::i18n::tr("Click to stop adding faces") } else { crate::i18n::tr("Draw a box around a face the scan missed") };
+    if resp.on_hover_text(tip).clicked()
+        && let Err(e) = app.run(crate::face_menu::DRAW_REGIONS, json!({"on": !on}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
 /// What the user did to a face box this frame.
 enum RegionEdit {
     /// The × was clicked.
     Remove(usize),
-    /// A handle drag ended: the region's new box (normalized, upright frame).
+    /// A handle or move drag ended: the region's new box (normalized, upright frame).
     Resize(usize, lcc_geom::Rect),
     /// A name was typed or picked for the face.
     Name(usize, String),
@@ -2386,6 +2689,7 @@ fn region_overlay(
     people: &[String],
     editing: &mut Option<crate::state::NameEdit>,
     setup: super::faces::Setup,
+    movable: bool,
 ) -> Option<RegionEdit> {
     let t = Tokens::get(p.ctx());
     let clip = p.clip_rect();
@@ -2403,6 +2707,32 @@ fn region_overlay(
         p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
         p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
         if dragging.is_some() || (live.is_none() && pointer.is_some_and(|h| rect.expand(8.0).contains(h))) {
+            // a drag inside the box moves it (under the handles and the ×, which are hit first)
+            let inner = rect.shrink(7.0);
+            if movable && inner.is_positive() {
+                let resp = ui.interact(inner, egui::Id::new(("region-move", index)), Sense::drag());
+                crate::widgets::announce(&resp, crate::i18n::tr("Drag to move this face box"));
+                register(ui.ctx(), format!("regionMove:{index}"), inner);
+                if resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if resp.dragged() {
+                    let shift = resp.drag_delta();
+                    let (a, b) = (map.norm(rect.min + shift), map.norm(rect.max + shift));
+                    if let Some(shown) = moved_within(lcc_geom::Rect { x0: a.x.min(b.x), y0: a.y.min(b.y), x1: a.x.max(b.x), y1: a.y.max(b.y) }) {
+                        ui.data_mut(|d| d.insert_temp(drag_key, (index, orient.inverse().map_norm_rect(shown))));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if resp.drag_stopped() {
+                    if let Some((i, new)) = ui.data(|d| d.get_temp::<(usize, lcc_geom::Rect)>(drag_key)) {
+                        edit = Some(RegionEdit::Resize(i, new));
+                    }
+                    ui.data_mut(|d| d.remove_temp::<(usize, lcc_geom::Rect)>(drag_key));
+                }
+            }
             for (h, (fx, fy, cursor)) in REGION_HANDLES.iter().enumerate() {
                 let c = pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height());
                 let resp = ui.interact(Rect::from_center_size(c, vec2(14.0, 14.0)), egui::Id::new(("region-handle", index, h)), Sense::drag());
@@ -2524,6 +2854,19 @@ fn region_overlay(
     edit.or(focus.map(RegionEdit::Focus))
 }
 
+/// A moved box (normalized), slid back inside the photo where the move took it past an edge; its size is kept.
+/// `None` for a box with no size or not a number.
+fn moved_within(r: lcc_geom::Rect) -> Option<lcc_geom::Rect> {
+    let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (w, h) = (w.min(1.0), h.min(1.0));
+    let x0 = r.x0.clamp(0.0, 1.0 - w);
+    let y0 = r.y0.clamp(0.0, 1.0 - h);
+    Some(lcc_geom::Rect { x0, y0, x1: x0 + w, y1: y0 + h })
+}
+
 /// The filter pill's inset from the canvas' top-left corner and its height (the same inset from
 /// the left as from the top, so the pill sits in the corner, #1645).
 const FILTER_PILL_INSET: f32 = 3.0;
@@ -2637,6 +2980,32 @@ fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str, top: f32) {
     p.galley(pos2(r.left() + 29.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
     register(ui.ctx(), "notice:previewOnly:loupe", r);
     ui.interact(r, egui::Id::new("preview-only-pill"), Sense::hover()).on_hover_text(crate::widgets::preview_only_explanation(reason));
+}
+
+/// The words of the badge on a photo that is only a thumbnail on this device ([`thumbnail_pill`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn thumbnail_text(state: lcc_engine::device_sync::PreviewFetch) -> &'static str {
+    use lcc_engine::device_sync::PreviewFetch;
+    match state {
+        PreviewFetch::Thumbnail => crate::i18n::tr("Thumbnail"),
+        PreviewFetch::Fetching => crate::i18n::tr("Fetching preview…"),
+        PreviewFetch::Offline => crate::i18n::tr("Offline: editing thumbnail"),
+    }
+}
+
+/// A small pill at the canvas' top centre while the photo on screen is only a thumbnail on this device (device
+/// sync): says so, and whether its smart preview is on the way. Edits made meanwhile are kept and sync back as
+/// usual, and it goes once the preview is here (registered as `notice:syncThumbnail:loupe`).
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbnail_pill(ui: &egui::Ui, canvas: Rect, state: lcc_engine::device_sync::PreviewFetch, top: f32) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let g = p.layout_no_wrap(thumbnail_text(state).to_string(), t.font(12.0), Color32::from_gray(225));
+    let size = vec2(g.size().x + 20.0, 20.0);
+    let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top().max(ui.ctx().content_rect().top()) + top), size);
+    p.rect_filled(r, 10.0, Color32::from_black_alpha(150));
+    p.galley(pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+    register(ui.ctx(), "notice:syncThumbnail:loupe", r);
 }
 
 /// One line of the info overlay for `photo`; `None` when the field is None or the photo has
@@ -3095,6 +3464,16 @@ pub struct LoupeDrawn {
     pub known: bool,
 }
 
+/// Whether `t` holds only part of what the view asks for (`want`): the loupe's render of the cropped
+/// photo while the Crop tool shows the whole one.
+fn holds_part_of(t: &crate::render::Tex, want: Option<lcc_engine::placement::Placement>) -> bool {
+    t.placement.zip(want).is_some_and(|(have, want)| {
+        // (by where the two lie, whatever their warp)
+        let have = lcc_engine::placement::Placement { warp: want.warp, ..have };
+        lcc_engine::placement::stand_in_uv(&have, &want).is_some_and(|uv| !lcc_engine::placement::covers(&uv, 0.004))
+    })
+}
+
 /// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
 /// picture ([`lcc_engine::placement::stand_in_uv`]). The Crop tool (`crop_view`) asks for the whole photo,
 /// laid out turned as the tool holds it: a picture of the cropped photo (the loupe's render from before the
@@ -3517,6 +3896,29 @@ fn general_cursor(app: &LccApp, ui: &egui::Ui, resp: &egui::Response, img: Rect,
     ui.ctx().set_cursor_icon(cursor);
 }
 
+/// The White Balance Selector over the photo at `(x, y)` (normalised): what a click there would set, kept in
+/// [`LccApp::wb_hover`] for the Navigator's preview. Read again only when the spot, the sample size or the photo
+/// changes (the pointer at rest costs nothing); off the photo there is nothing to preview.
+fn wb_hover(app: &mut LccApp, x: f64, y: f64) {
+    let Some(photo) = app.session.selection.active else {
+        app.wb_hover = None;
+        return;
+    };
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        app.wb_hover = None;
+        return;
+    }
+    let (at, sample) = ((x as f32, y as f32), app.ui.wb_sample);
+    if app.wb_hover.is_some_and(|h| h.photo == photo && h.at == at && h.sample == sample) {
+        return;
+    }
+    let white = match lcc_engine::cmd::wb_probe(&mut app.session, photo, x, y, Some(f64::from(sample))) {
+        Ok(lcc_engine::cmd::WbProbe::White { temp, tint }) => Some((temp, tint)),
+        _ => None,
+    };
+    app.wb_hover = Some(crate::WbHover { photo, at, sample, white });
+}
+
 fn general_interaction(
     app: &mut LccApp,
     ui: &mut egui::Ui,
@@ -3543,6 +3945,10 @@ fn general_interaction(
             }
         } else if let Some(q) = resp.hover_pos() {
             wb_loupe(app, ui, q, img, canvas);
+            let n = map.norm(q);
+            wb_hover(app, n.x, n.y);
+        } else {
+            app.wb_hover = None;
         }
         return;
     }
@@ -3708,6 +4114,29 @@ fn wb_loupe(app: &LccApp, ui: &egui::Ui, q: Pos2, img: Rect, canvas: Rect) {
         p.rect_filled(band, 3.0, Color32::from_black_alpha(200));
         p.text(band.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), Color32::from_gray(230));
         register(ui.ctx(), "canvas:wbLoupeReadout", band);
+    }
+}
+
+/// Device sync: photo `id`, on screen, asks for its smart preview when this device holds only its thumbnail, once it
+/// has been on screen for Settings ▸ Sync's delay, or at once when it is zoomed in: shown bigger than its view, part
+/// of it cut off (what also keeps a one-finger swipe from moving on, `modern_swipe`). One swiped past is never
+/// downloaded. `views` is the photo's pane, the area it is laid out in and whether that is one of two (Before and
+/// After side by side or stacked, where the area is the view).
+///
+/// The zoom level alone doesn't say zoomed in: Lock Zoom Position carries it to every photo, and a percentage a
+/// little over the fit size (a pinch let go of just short of Fit) still shows the whole photo inside the pane's
+/// margin, so a swipe moves on and every photo flicked past counted as zoomed in and was downloaded at once. Map
+/// lookups; a frame is drawn when the delay ends.
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_view(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, views: (Rect, Rect, bool), aspect: f32, native: [usize; 2]) {
+    let (pane, area, split) = views;
+    let ppp = ui.ctx().pixels_per_point();
+    let shown = fit_rect(area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
+    let zoomed_in = zoomed(shown, if split { area } else { pane });
+    let after = std::time::Duration::from_secs(u64::from(app.ui.settings.sync_preview_after_s));
+    let now = ui.input(|i| i.time);
+    if let Some(wait) = app.session.sync_view(id, zoomed_in, after, now) {
+        ui.ctx().request_repaint_after(wait);
     }
 }
 
@@ -4421,6 +4850,7 @@ pub(crate) fn component_pin(shape: &MaskShape) -> Option<Point> {
         MaskShape::Radial { center, .. } => Some(*center),
         MaskShape::Linear { start, end } => Some(Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0)),
         MaskShape::Brush { strokes } => strokes.iter().find(|s| !s.erase).and_then(|s| s.points.first()).copied(),
+        MaskShape::Path { nodes, .. } => super::path_tool::pin(nodes),
         MaskShape::Object { hint, seg, .. } => hint.first().copied().or_else(|| seg.as_ref().and_then(seg_center)),
         MaskShape::Prompt { seg, .. } => seg.as_ref().and_then(seg_center),
         _ => None,
@@ -4607,6 +5037,11 @@ fn moved_shape(shape: &MaskShape, handle: u8, dn: Point, at: Point, map: &Canvas
                 st.points.iter_mut().for_each(|p| *p = mv(*p));
             }
             MaskShape::Brush { strokes }
+        }
+        // (its pin: the whole outline moves; handles are offsets and move with their anchors)
+        MaskShape::Path { mut nodes, feather, grow, density } => {
+            nodes.iter_mut().for_each(|n| n.at = mv(n.at));
+            MaskShape::Path { nodes, feather, grow, density }
         }
         s => s,
     }
@@ -4822,8 +5257,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     let p = &painter;
     // (mask, component, handle, screen position) of everything that can be grabbed
     let mut grips: Vec<(u32, usize, u8, Pos2)> = Vec::new();
-    // pins follow Show Pins and the Tool Overlay mode (Shift+H); Auto hides them while brushing
-    let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
+    // A mask's controls (pins, lines, handles) stay on the photo wherever the pointer is: only the tinted overlay comes
+    // and goes with it. Pins follow Show Pins and the Tool Overlay mode (Shift+H); Auto hides them while brushing.
+    let mode = app.ui.tool_overlay;
     let mut pins = p.clone();
     if mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         pins.set_invisible();
@@ -4835,10 +5271,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // Ctrl+Shift+O (`mask_overlay_all`) shows every live mask's region; outline each one
         // too, not just the selected mask. Handles and the rotation grip stay on the selected
         // mask so nothing else becomes draggable.
-        // The selected mask's outline, handles and guides are tools: they follow Show Pins and Tool Overlay as its pins do
-        // (hidden is not drawn, and not grabbable).
-        let tools = sel && app.ui.mask_pins && mode.shows(true, live);
-        let show_outline = tools || outlined_in_all_masks_view(app, m);
+        let show_outline = sel || outlined_in_all_masks_view(app, m);
         let stroke_a: u8 = if sel { 230 } else { 170 };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {
@@ -4854,7 +5287,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         .collect();
                     p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
 
-                    if tools {
+                    if sel {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
@@ -4890,6 +5323,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         grips.push((m.id, ci, 5, rot_q));
                     }
                 }
+                MaskShape::Path { .. } if show_outline => super::path_tool::draw(ui, p, map, m.id, ci, &c.shape, sel, stroke_a),
                 MaskShape::Linear { start, end } if show_outline => {
                     let (a, b) = (map.screen(*start), map.screen(*end));
                     let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
@@ -4900,7 +5334,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
                         }
                     }
-                    if tools {
+                    if sel {
                         for (i, q) in [a, b].iter().enumerate() {
                             p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
@@ -4913,7 +5347,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             let pin_allowed = sel || app.ui.mask_unselected_pins;
             if app.ui.mask_pins
                 && pin_allowed
-                && mode.shows(sel, live)
+                && mode.shows(sel, true)
                 && let Some(at) = component_pin(&c.shape)
             {
                 let q = map.screen(at);
@@ -4968,7 +5402,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((mid, ci)) = pin_press
         && Some(mid) != active
         && app.ui.tool != "brush"
-        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "colorRange" | "lumRange"))
+        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "path" | "lasso" | "colorRange" | "lumRange"))
     {
         let _ = app.run("mask.select", json!({"id": mid}));
         app.ui.active_mask_component = Some(ci);
@@ -5079,6 +5513,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             crate::eyedropper::show(ui.ctx(), q);
         }
         super::range_pick::luminance_tool(app, ui, resp, map, p);
+        return;
+    }
+    // the Path and Lasso tools: anchors placed and dragged, or an outline traced (a press on a pin still moves its mask)
+    if matches!(app.ui.tool.as_str(), "path" | "lasso") && !pin_press && !matches!(app.gesture, Some(Gesture::MaskHandle { .. })) {
+        super::path_tool::interact(app, ui, resp, map, d, p);
         return;
     }
     // Object tool: a click includes what's under it, ⌥-click leaves it out. A click on another
@@ -5249,7 +5688,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
         let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
-        let live = !app.ui.brush_auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
+        let live = !set.auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
         // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
             && resp.dragged()
@@ -5438,7 +5877,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
 
 /// Whether the press of `resp`'s click or drag was on the photo, not on the grey around it: a mask
 /// tool starts nothing there.
-fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+pub(super) fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
     ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
 }
 
@@ -5579,9 +6018,9 @@ pub(crate) fn brush_params(
     let values = |erase: bool| {
         let s = app.ui.brush_set(erase);
         let size = f64::from(crate::state::brush_core_points(s.size)) / long.max(1.0);
-        json!({"size": size, "feather": s.feather, "flow": s.flow, "density": s.density})
+        json!({"size": size, "feather": s.feather, "flow": s.flow, "density": s.density, "autoMask": s.auto_mask})
     };
-    let mut params = json!({"autoMask": app.ui.brush_auto_mask, "autoRange": app.ui.brush_auto_range, "connect": connect});
+    let mut params = json!({"autoRange": app.ui.brush_auto_range, "connect": connect});
     let merge = |into: &mut serde_json::Value, from: serde_json::Value| {
         if let (Some(o), serde_json::Value::Object(f)) = (into.as_object_mut(), from) {
             o.extend(f);
@@ -5839,7 +6278,7 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
     (l / x.max(1e-9), l / y.max(1e-9))
 }
 
-/// Auto's condition for the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
+/// Auto's condition for the Remove spots under the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
 /// being dragged, or (Remove) the Size or Feather slider that shapes the spots' outlines is being dragged. The
 /// pointer on the rest of the Remove panel hides them, so the result of a setting can be judged.
 fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
@@ -5961,9 +6400,39 @@ fn smooth_step(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Most points one stroke being painted keeps adding gap fill to.
+const MAX_STROKE_POINTS: usize = 4096;
+
 /// Extracts the 0.5 alpha isoline (unified outer perimeter) from an 8-bit alpha buffer
 /// generated by rasterizing a brush stroke with the given radius and feather.
 fn extract_stroke_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> {
+    outline(pts, r, feather, true)
+}
+
+/// The outline of separate dabs of radius `r`: the union of their discs. Each group of touching dabs is outlined on
+/// its own, so dots far apart keep their shape.
+fn extract_dab_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> {
+    let mut left: Vec<Pos2> = pts.to_vec();
+    let mut loops = Vec::new();
+    while let Some(seed) = left.pop() {
+        let mut group = vec![seed];
+        let mut next = 0;
+        while let Some(&at) = group.get(next) {
+            next += 1;
+            left.retain(|q| {
+                let touches = q.distance(at) < 2.0 * r;
+                if touches {
+                    group.push(*q);
+                }
+                !touches
+            });
+        }
+        loops.extend(outline(&group, r, feather, false));
+    }
+    loops
+}
+
+fn outline(pts: &[Pos2], r: f32, feather: f64, joined: bool) -> Vec<Vec<Pos2>> {
     if pts.is_empty() || r <= 0.5 || !r.is_finite() {
         return Vec::new();
     }
@@ -6021,9 +6490,10 @@ fn extract_stroke_contour(pts: &[Pos2], r: f32, feather: f64) -> Vec<Vec<Pos2>> 
     // Offscreen 8-bit alpha buffer
     let mut buf = vec![0u8; cols * rows];
 
-    // Rasterize each line segment into the buffer (boolean union / max blend)
-    for w in pts.windows(2) {
-        let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else { continue };
+    // Rasterize each line segment (or each dab on its own) into the buffer (boolean union / max blend)
+    let segments: Vec<(Pos2, Pos2)> =
+        if joined { pts.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?))).collect() } else { pts.iter().map(|p| (*p, *p)).collect() };
+    for (a, b) in segments {
         let seg_min_x = a.x.min(b.x) - r;
         let seg_max_x = a.x.max(b.x) + r;
         let seg_min_y = a.y.min(b.y) - r;
@@ -6252,10 +6722,17 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
         .map(|h| pressed_at.unwrap_or(h))
         .and_then(|h| spot_at(d, map, long, h));
+    // A pin's right-click menu belongs to the pin, and egui closes a menu the first frame its owner isn't drawn: the
+    // spot whose menu is open keeps its pins wherever the pointer goes.
+    // (per photo: a menu left from one photo holds nothing on another)
+    let menu_key = egui::Id::new(("spot-pin-menu", app.session.active()));
+    let menu_of: Option<usize> = ui.data(|d| d.get_temp(menu_key));
+    let mut menu_open = None;
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;
         let sel = Some(i) == active;
-        let hot = hot == Some(i);
+        let held = menu_of == Some(i);
+        let hot = hot == Some(i) || held;
         if !(pins_on && mode.shows(sel, live)) && !hot {
             continue;
         }
@@ -6301,7 +6778,12 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             {
                 return cached_loops;
             }
-            let fresh = extract_stroke_contour(&screen_pts, r, s.feather);
+            // a selection's dabs are an area, in no order: no line runs from one to the next
+            let fresh = if s.selection.is_some() {
+                extract_dab_contour(&screen_pts, r, s.feather)
+            } else {
+                extract_stroke_contour(&screen_pts, r, s.feather)
+            };
             d.insert_temp(cache_id, (key_hash, fresh.clone()));
             fresh
         });
@@ -6336,9 +6818,9 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             grips.push((i, true, sq, r));
             let src_rect = Rect::from_center_size(sq, vec2(20.0, 20.0));
             let src_resp = ui.interact(src_rect, ui.id().with(("spotSourceGrip", i)), egui::Sense::click());
-            src_resp.context_menu(|ui| {
-                spot_context_menu(app, ui, i);
-            });
+            if src_resp.context_menu(|ui| spot_context_menu(app, ui, i)).is_some() {
+                menu_open = Some(i);
+            }
         }
         // Remove Dust's spots: an amber (known dust) or yellow (this photo alone) pin
         let dust = s.auto.filter(|_| !sel).map(|a| if a.confirmed { Color32::from_rgb(255, 166, 0) } else { Color32::from_rgb(240, 214, 80) });
@@ -6347,22 +6829,31 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         grips.push((i, false, tq, r));
         let pin_rect = Rect::from_center_size(tq, vec2(20.0, 20.0));
         let pin_resp = ui.interact(pin_rect, ui.id().with(("spotPinGrip", i)), egui::Sense::click());
-        if pin_resp.clicked() && Some(i) != active {
+        if pin_resp.clicked() && app.session.picked_spot() != Some(i) {
             let _ = app.run("spot.select", json!({"index": i}));
         }
-        pin_resp.context_menu(|ui| {
-            if Some(i) != app.session.active_spot {
+        let menu = pin_resp.context_menu(|ui| {
+            if app.session.picked_spot() != Some(i) {
                 let _ = app.run("spot.select", json!({"index": i}));
             }
             spot_context_menu(app, ui, i);
         });
+        if menu.is_some() {
+            menu_open = Some(i);
+        }
     }
+    ui.data_mut(|d| match menu_open {
+        Some(i) => {
+            d.insert_temp(menu_key, i);
+        }
+        None => d.remove::<usize>(menu_key),
+    });
     if spot_keys(app, ui, map, d, &grips) {
         return;
     }
     let r = (app.ui.remove_size as f64 * long) as f32;
     // a stroke that takes away starts inside the selection: only a pin grabs then
-    let carving = app.ui.remove_sel_subtract && selection_target(app, d).is_some();
+    let carving = app.ui.remove_sel_refine && app.ui.remove_sel_subtract && selection_target(app, d).is_some();
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
         let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
@@ -6435,14 +6926,14 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if resp.secondary_clicked()
         && let Some((spot, ..)) = press.and_then(hit)
-        && Some(spot) != active
+        && app.session.picked_spot() != Some(spot)
     {
         let _ = app.run("spot.select", json!({"index": spot}));
     }
     if resp.drag_started()
         && let Some((spot, source, ..)) = press.and_then(hit)
     {
-        if Some(spot) != active {
+        if app.session.picked_spot() != Some(spot) {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         // the drag is drawn as it goes and applied once on release: one undo step, the fill worked out once
@@ -6486,8 +6977,20 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         && (resp.drag_started() || resp.dragged() || resp.clicked())
     {
         let n = map.norm(q);
+        // only a drag already under way carries its stroke on: a click, or a new drag, starts one of its own
+        let carries_on = resp.dragged() && !resp.drag_started();
         match &mut app.gesture {
-            Some(Gesture::Spot { points }) => points.push(n),
+            Some(Gesture::Spot { points }) if carries_on => {
+                // a quick drag jumps far between frames and the render stamps a dab at each point: fill the gap
+                if let Some(&last) = points.last() {
+                    let from = map.screen(last);
+                    let steps = (from.distance(q) / (r * 0.5).max(1.0)).ceil() as usize;
+                    if points.len() < MAX_STROKE_POINTS {
+                        points.extend((1..steps.min(256)).map(|k| map.norm(from + (q - from) * (k as f32 / steps as f32))));
+                    }
+                }
+                points.push(n);
+            }
             _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
         }
     }
@@ -6497,7 +7000,10 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let loops = extract_stroke_contour(&screen_pts, r, app.ui.remove_feather as f64);
         draw_unified_outline(&p, &loops, egui::Vec2::ZERO, true);
     }
-    if (resp.drag_stopped() || resp.clicked())
+    // (a release on a frame the tool never saw, the view zooming, ends the stroke all the same: left open, the next
+    // click would be drawn into it)
+    let let_go = matches!(app.gesture, Some(Gesture::Spot { .. })) && !ui.input(|i| i.pointer.any_down());
+    if (resp.drag_stopped() || resp.clicked() || let_go)
         && let Some(Gesture::Spot { points }) = app.gesture.take()
     {
         let mode = match app.ui.tool.as_str() {
@@ -6515,13 +7021,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             }
             return;
         }
-        // The selection row's tool takes the stroke or click: Object and Colour key always select; the brush adds to
-        // (or subtracts from) the selected spot, and starts a new spot when none is selected (+ New). Heal and Clone
-        // make a spot of every stroke.
-        let target = selection_target(app, d);
-        let tool = app.ui.remove_sel_tool.clone().or_else(|| target.map(|_| "brush".to_string()));
-        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate") || target.is_some()) {
+        // With + New latched every click or stroke is a spot of its own; with Add or Subtract the brush works on the
+        // selected spot. Object and Colour key always select. Heal and Clone make a spot of every stroke.
+        let target = selection_target(app, d).filter(|_| app.ui.remove_sel_refine);
+        let picked = app.ui.remove_sel_tool.clone().filter(|t| t != "brush");
+        let tool = picked.or_else(|| target.map(|_| "brush".to_string()));
+        if let Some(tool) = tool.filter(|_| matches!(mode, "remove" | "fill" | "generate")) {
             let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
+            if target.is_none() && app.session.active_spot.is_some() {
+                let _ = app.run("spot.select", json!({"index": null}));
+            }
             let first = pts.first().copied().unwrap_or([0.5, 0.5]);
             let mut params = match tool.as_str() {
                 "brush" => json!({"kind": "brush", "op": op, "points": pts, "size": app.ui.remove_size}),
@@ -6562,7 +7071,7 @@ fn spot_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let size = d.spots.get(spot).map(|s| s.size).unwrap_or_default();
         let value = format!("{}, {} {:.0}%", crate::canvas_keys::position_text(at.x, at.y), crate::i18n::tr("size"), size * 100.0);
         let keys = crate::canvas_keys::handle(ui, &format!("spot:{spot}:{}", if source { "source" } else { "target" }), &name, value, q);
-        if (keys.activated || keys.delta.is_some()) && app.session.active_spot != Some(spot) {
+        if (keys.activated || keys.delta.is_some()) && app.session.picked_spot() != Some(spot) {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         if let Some((dx, dy)) = keys.delta {
@@ -7447,6 +7956,19 @@ fn straighten_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response
 
 #[cfg(test)]
 mod tests {
+    /// A face box moved past an edge slides back inside the photo with its size kept; a box with no size or
+    /// not a number is no box (issue #1998).
+    #[test]
+    fn a_moved_face_box_stays_inside_the_photo() {
+        use super::moved_within;
+        let r = moved_within(lcc_geom::Rect { x0: 0.9, y0: -0.2, x1: 1.2, y1: 0.1 }).unwrap();
+        assert!((r.x0 - 0.7).abs() < 1e-9 && r.x1 <= 1.0 && r.y0 == 0.0 && (r.y1 - 0.3).abs() < 1e-9, "{r:?}");
+        assert!(moved_within(lcc_geom::Rect { x0: 0.5, y0: 0.5, x1: f64::NAN, y1: 0.6 }).is_none());
+        assert!(moved_within(lcc_geom::Rect { x0: 0.5, y0: 0.5, x1: 0.5, y1: 0.6 }).is_none());
+        let huge = moved_within(lcc_geom::Rect { x0: -1.0, y0: -1.0, x1: 2.0, y1: 2.0 }).unwrap();
+        assert!(huge.x0 == 0.0 && huge.x1 == 1.0 && huge.y0 == 0.0 && huge.y1 == 1.0, "{huge:?}");
+    }
+
     /// A mask on the photo (`Mask::on_photo`) is placed through the frame's warp: a point taken
     /// from the screen lands back where it was, and on the photo it is not the corrected-frame
     /// point (the warp moves it).
@@ -7481,6 +8003,21 @@ mod tests {
         assert_eq!(prefetch_at_once(true, big, screen), 2);
         assert_eq!(prefetch_at_once(true, 0, screen), 1, "at least one: the swipe stays instant");
         assert_eq!(prefetch_at_once(true, u64::MAX, (usize::MAX, usize::MAX)), 1);
+    }
+
+    #[test]
+    fn separate_dabs_are_outlined_as_separate_circles() {
+        // two dots a long way apart: two rings of the brush's size, nothing between them
+        let loops = super::extract_dab_contour(&[Pos2::new(100.0, 100.0), Pos2::new(2600.0, 900.0)], 8.0, 20.0);
+        assert_eq!(loops.len(), 2, "{}", loops.len());
+        for ring in &loops {
+            let c = if ring.first().is_some_and(|p| p.x < 1000.0) { Pos2::new(100.0, 100.0) } else { Pos2::new(2600.0, 900.0) };
+            assert!(ring.iter().all(|p| p.distance(c) < 9.5), "no wider than the brush");
+        }
+        // as one painted stroke, the same two points are one shape
+        assert!(super::extract_stroke_contour(&[Pos2::new(100.0, 100.0), Pos2::new(300.0, 100.0)], 8.0, 20.0).len() == 1);
+        assert!(super::extract_dab_contour(&[], 8.0, 20.0).is_empty());
+        assert!(super::extract_dab_contour(&[Pos2::new(f32::NAN, 1.0)], 8.0, 20.0).is_empty());
     }
 
     #[test]
@@ -7813,7 +8350,6 @@ mod tests {
             view_cache: None,
             stages: None,
             display: None,
-            slide: None,
             preview_cut: None,
         };
         let k1 = super::hdr_view_job(base.clone(), Some(2.0)).key;
@@ -7851,6 +8387,19 @@ mod wheel_zoom_tests {
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Line, 1.0, m)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, 40.0, egui::Modifiers::CTRL)]), egui::Vec2::ZERO);
         assert_eq!(trackpad_scroll_delta(&[wheel(egui::MouseWheelUnit::Point, f32::NAN, m)]), egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn shift_wheel_reads_shifted_events_only_and_skips_hostile_deltas() {
+        let s = egui::Modifiers::SHIFT;
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, s), wheel(egui::MouseWheelUnit::Point, -30.0, s)]), (1.0, -30.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::NONE)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::SHIFT | egui::Modifiers::CTRL)]), (0.0, 0.0));
+        assert_eq!(shift_wheel(&[wheel(egui::MouseWheelUnit::Line, f32::NAN, s), wheel(egui::MouseWheelUnit::Point, f32::INFINITY, s)]), (0.0, 0.0));
+        // macOS: Shift turns the wheel sideways
+        let sideways =
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(2.0, 0.0), phase: egui::TouchPhase::Move, modifiers: s };
+        assert_eq!(shift_wheel(&[sideways]), (2.0, 0.0));
     }
 }
 
@@ -8287,5 +8836,18 @@ mod mask_guide_tests {
             let guide: Vec<Pos2> = linear_guide(&m, start, end, at).concat();
             assert!(guide.iter().filter(|g| m.rect.expand(-2.0).contains(**g)).count() > 2, "{at:?}: the guide crosses the canvas");
         }
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_badge_tests {
+    use lcc_engine::device_sync::PreviewFetch;
+
+    /// Each state of a thumbnail-only photo has its own words, none empty (the editor's badge).
+    #[test]
+    fn each_preview_state_has_its_own_badge_text() {
+        let texts = [PreviewFetch::Thumbnail, PreviewFetch::Fetching, PreviewFetch::Offline].map(super::thumbnail_text);
+        assert!(texts.iter().all(|t| !t.is_empty()));
+        assert_eq!(texts.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{texts:?}");
     }
 }

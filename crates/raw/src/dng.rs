@@ -282,6 +282,7 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
             + get(t::BASELINE_EXPOSURE_OFFSET).and_then(first_finite).unwrap_or(0.0),
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
+        dng_baseline_exposure: None,
         passthrough: {
             let mut kept: Vec<(u16, lcc_tiff::Value)> =
                 PASSTHROUGH_TAGS.iter().filter_map(|&tag| raw.get(tag).or_else(|| ifd0.get(tag)).map(|e| (tag, e.value.clone()))).collect();

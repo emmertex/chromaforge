@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, RemoveSelection, SelOp, Spot, SpotMode};
+use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, RemoveSelection, SelOp, SelStroke, Spot, SpotMode};
 use lcc_geom::Point;
 use serde_json::{Value, json};
 
@@ -14,6 +14,8 @@ use crate::{PhotoId, Result, Session};
 
 /// Most dabs the fill strokes compiled from a selection use.
 const MAX_DABS: usize = 900;
+/// Most dabs a selection painted with the brush alone is drawn with, before it falls back to the grid.
+const MAX_STROKE_DABS: usize = 4000;
 /// Long edge of the render an AI part or a colour key reads.
 const READ_EDGE: usize = 1024;
 /// Most points one brush part reads.
@@ -234,8 +236,81 @@ fn key_cells(s: &mut Session, id: PhotoId, p: &Value, c: &str) -> Result<Vec<boo
     }))
 }
 
-/// The fill strokes of a selection: a grid of dabs close enough that their discs leave no gap, at most [`MAX_DABS`].
-pub(crate) fn compile(sel: &RemoveSelection) -> (Vec<Point>, f64) {
+/// The dabs of a selection painted with the brush alone: exactly the brush's discs along each stroke, never anything
+/// between two strokes. A dab has one radius, the finest brush used, so a wider stroke is covered by several of them.
+/// `None` when a part was made another way, or it would take more than [`MAX_STROKE_DABS`].
+fn stroke_dabs(sel: &RemoveSelection, geo: &Geo) -> Option<(Vec<Point>, f64)> {
+    let (lo, hi) = super::masks::SPOT_SIZE;
+    let strokes: Vec<(SelOp, &SelStroke, f64)> = sel
+        .parts
+        .iter()
+        .map(|p| p.stroke.as_ref().filter(|s| s.size.is_finite() && !s.points.is_empty()).map(|s| (p.op, s, s.size.clamp(lo, hi))))
+        .collect::<Option<_>>()?;
+    let finest = strokes.iter().map(|(_, _, r)| *r).fold(f64::MAX, f64::min);
+    // (taking some away cuts into dabs: finer ones follow the edge)
+    let subtracts = strokes.iter().any(|(op, ..)| *op == SelOp::Subtract);
+    let dab = if subtracts { (finest / 2.0).max(lo) } else { finest };
+    // everything below is in units of the long edge, so a disc is round on the photo
+    let long = geo.ow.max(geo.oh);
+    let (sx, sy) = (geo.ow / long, geo.oh / long);
+    let mut dabs: Vec<(f64, f64)> = Vec::new();
+    for (op, stroke, r) in strokes {
+        // the stroke's centres, the gaps of a quick drag filled
+        let mut path: Vec<(f64, f64)> = Vec::new();
+        for p in &stroke.points {
+            if !(p.x.is_finite() && p.y.is_finite()) {
+                continue;
+            }
+            let q = (p.x * sx, p.y * sy);
+            if let Some(&l) = path.last() {
+                let steps = (((q.0 - l.0).hypot(q.1 - l.1) / (r * 0.5)).ceil() as usize).min(MAX_STROKE_DABS);
+                path.extend((1..steps).map(|k| {
+                    let t = k as f64 / steps as f64;
+                    (l.0 + (q.0 - l.0) * t, l.1 + (q.1 - l.1) * t)
+                }));
+            }
+            path.push(q);
+            if path.len() > MAX_STROKE_DABS {
+                return None;
+            }
+        }
+        match op {
+            SelOp::Subtract => dabs.retain(|d| path.iter().all(|c| (d.0 - c.0).hypot(d.1 - c.1) >= r)),
+            SelOp::Add => {
+                for c in path {
+                    dabs.push(c);
+                    // rings of dabs out to the edge of a stroke wider than a dab, none reaching past it
+                    let mut ring = r - dab;
+                    while ring > dab * 0.25 {
+                        let n = ((std::f64::consts::TAU * ring / dab).ceil() as usize).clamp(6, 256);
+                        dabs.extend((0..n).map(|k| {
+                            let a = k as f64 / n as f64 * std::f64::consts::TAU;
+                            (c.0 + ring * a.cos(), c.1 + ring * a.sin())
+                        }));
+                        if dabs.len() > MAX_STROKE_DABS {
+                            return None;
+                        }
+                        ring -= dab * 1.2;
+                    }
+                    if dabs.len() > MAX_STROKE_DABS {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some((dabs.into_iter().map(|d| Point::new(d.0 / sx, d.1 / sy)).collect(), dab))
+}
+
+/// The fill strokes of a selection. Painted with the brush alone, they are the brush's own dots ([`stroke_dabs`]);
+/// else a grid of dabs close enough that their discs leave no gap, at most [`MAX_DABS`].
+fn compile(sel: &RemoveSelection, geo: &Geo) -> (Vec<Point>, f64) {
+    if sel.parts.is_empty() {
+        return (Vec::new(), Spot::default().size);
+    }
+    if let Some(exact) = stroke_dabs(sel, geo) {
+        return exact;
+    }
     let n = RemoveSelection::SIDE;
     let cov = sel.coverage();
     let area = cov.iter().filter(|v| **v).count();
@@ -277,7 +352,8 @@ fn parse_op(p: &Value, c: &str) -> Result<SelOp> {
 }
 
 fn write_back(s: &mut Session, id: PhotoId, mut d: DevelopSettings, index: usize, label: &str) -> Result<Value> {
-    let (points, size) = d.spots.get(index).and_then(|sp| sp.selection.as_ref()).map(compile).unwrap_or_default();
+    let geo = Geo::of(s, id).map_err(|e| bad("spot.selection", e))?;
+    let (points, size) = d.spots.get(index).and_then(|sp| sp.selection.as_ref()).map(|sel| compile(sel, &geo)).unwrap_or_default();
     let (parts, share_of) = d.spots.get(index).and_then(|sp| sp.selection.as_ref()).map(|sel| (sel.parts.len(), share(sel))).unwrap_or_default();
     if let Some(sp) = d.spots.get_mut(index) {
         sp.points = points;
@@ -306,6 +382,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let op = parse_op(p, c)?;
                 let kind = str_param(p, "kind").unwrap_or("brush").to_string();
                 let geo = Geo::of(s, id).map_err(|e| bad(c, e))?;
+                let mut stroke = None;
                 let cells = match kind.as_str() {
                     "brush" => {
                         let pts: Vec<Point> = p
@@ -318,7 +395,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         if pts.is_empty() {
                             return Err(bad(c, "a brush part needs `points`"));
                         }
-                        brush_cells(&pts, f64_or(p, "size", Spot::default().size), &geo)
+                        let size = f64_or(p, "size", Spot::default().size);
+                        let cells = brush_cells(&pts, size, &geo);
+                        stroke = Some(SelStroke { points: pts, size });
+                        cells
                     }
                     "colour" | "color" => key_cells(s, id, p, c)?,
                     k => ai_cells(s, id, k, p, c)?,
@@ -336,7 +416,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "people" => "People",
                     _ => "Object",
                 };
-                let part = RemoveSelection::part(op, label, &cells);
+                let mut part = RemoveSelection::part(op, label, &cells);
+                part.stroke = stroke;
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
                 let index = match spot_target(s, p, c)? {
                     Some(i) => i,
@@ -351,13 +432,18 @@ pub fn specs() -> Vec<CommandSpec> {
                             return Err(bad(c, "too many spots"));
                         }
                         d.spots.push(Spot { mode, feather: 30.0, ..Default::default() });
+                        s.spot_picked = None;
                         d.spots.len() - 1
                     }
                 };
                 let sp = d.spots.get_mut(index).ok_or_else(|| bad(c, "no such spot"))?;
                 // a spot painted as a stroke keeps that stroke as the selection's first part, so adding to it only adds
                 if sp.selection.is_none() && !sp.points.is_empty() && matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate) {
-                    let painted = RemoveSelection::part(SelOp::Add, "Brush", &brush_cells(&sp.points, sp.size, &geo));
+                    let mut painted = RemoveSelection::part(SelOp::Add, "Brush", &brush_cells(&sp.points, sp.size, &geo));
+                    painted.stroke = Some(SelStroke {
+                        points: sp.points.iter().take(lcc_develop::remove_selection::MAX_SEL_STROKE_POINTS).copied().collect(),
+                        size: sp.size,
+                    });
                     let mut first = RemoveSelection::default();
                     if first.push(painted) {
                         sp.selection = Some(first);
@@ -418,17 +504,82 @@ mod tests {
         assert!(!cells[0]);
         let mut sel = RemoveSelection::default();
         sel.push(RemoveSelection::part(SelOp::Add, "Brush", &cells));
-        let (pts, size) = compile(&sel);
+        let (pts, size) = compile(&sel, &geo);
         assert!(!pts.is_empty() && pts.len() <= MAX_DABS);
         assert!(size > 0.0);
         assert!(pts.iter().all(|p| (p.x - 0.5).abs() < 0.1 && (p.y - 0.5).abs() < 0.1));
+    }
+
+    fn brushed(sel: &mut RemoveSelection, op: SelOp, points: &[(f64, f64)], size: f64) {
+        let points: Vec<Point> = points.iter().map(|(x, y)| Point::new(*x, *y)).collect();
+        let mut part = RemoveSelection::part(op, "Brush", &[]);
+        part.stroke = Some(SelStroke { points, size });
+        sel.push(part);
+    }
+
+    /// How far the dabs reach from the nearest of `centres`, in long-edge units on a square photo.
+    fn reach(pts: &[Point], size: f64, centres: &[(f64, f64)]) -> f64 {
+        pts.iter().map(|p| centres.iter().map(|(x, y)| (p.x - x).hypot(p.y - y)).fold(f64::MAX, f64::min) + size).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn dots_painted_apart_stay_brush_sized_dots() {
+        let geo = Geo { ow: 6000.0, oh: 6000.0 };
+        let mut sel = RemoveSelection::default();
+        brushed(&mut sel, SelOp::Add, &[(0.3, 0.3)], 0.002);
+        brushed(&mut sel, SelOp::Add, &[(0.7, 0.6)], 0.002);
+        let (pts, size) = compile(&sel, &geo);
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        assert_eq!(size, 0.002);
+        assert!(reach(&pts, size, &[(0.3, 0.3), (0.7, 0.6)]) <= 0.002 + 1e-9);
+    }
+
+    #[test]
+    fn a_wider_brush_beside_a_fine_one_keeps_both_their_widths() {
+        let geo = Geo { ow: 6000.0, oh: 6000.0 };
+        let mut sel = RemoveSelection::default();
+        brushed(&mut sel, SelOp::Add, &[(0.3, 0.3)], 0.002);
+        brushed(&mut sel, SelOp::Add, &[(0.7, 0.6)], 0.02);
+        let (pts, size) = compile(&sel, &geo);
+        assert_eq!(size, 0.002);
+        let wide: Vec<Point> = pts.iter().filter(|p| p.x > 0.5).copied().collect();
+        let out = reach(&wide, size, &[(0.7, 0.6)]);
+        assert!(out <= 0.02 + 1e-9 && out > 0.018, "the wide dot reaches its own edge, no further: {out}");
+        // no gap inside it
+        for i in 0..40 {
+            let a = f64::from(i) / 40.0 * std::f64::consts::TAU;
+            for k in 0..8 {
+                let d = 0.017 * f64::from(k) / 8.0;
+                let q = Point::new(0.7 + d * a.cos(), 0.6 + d * a.sin());
+                assert!(wide.iter().any(|p| (p.x - q.x).hypot(p.y - q.y) <= size), "a hole at {q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn subtract_takes_away_only_what_it_paints_over() {
+        let geo = Geo { ow: 6000.0, oh: 6000.0 };
+        let mut sel = RemoveSelection::default();
+        brushed(&mut sel, SelOp::Add, &[(0.3, 0.3), (0.5, 0.3)], 0.01);
+        brushed(&mut sel, SelOp::Subtract, &[(0.4, 0.3)], 0.02);
+        let (pts, size) = compile(&sel, &geo);
+        assert!(!pts.is_empty());
+        assert!(pts.iter().all(|p| (p.x - 0.4).hypot(p.y - 0.3) >= 0.02));
+        assert!(pts.iter().any(|p| p.x < 0.32) && pts.iter().any(|p| p.x > 0.48));
+        assert!(size <= 0.01);
     }
 
     #[test]
     fn a_hostile_stroke_never_panics() {
         let geo = Geo { ow: 1.0, oh: 1.0 };
         let _ = brush_cells(&[Point::new(f64::NAN, 0.5), Point::new(1e300, -1e300), Point::new(0.5, 0.5)], f64::NAN, &geo);
-        let (pts, _) = compile(&RemoveSelection::default());
+        let (pts, _) = compile(&RemoveSelection::default(), &geo);
         assert!(pts.is_empty());
+        let mut sel = RemoveSelection::default();
+        brushed(&mut sel, SelOp::Add, &[(f64::NAN, 0.5), (1e300, -1e300), (0.5, 0.5)], f64::NAN);
+        brushed(&mut sel, SelOp::Add, &[(0.5, 0.5), (1e300, 1e300)], 1e-300);
+        brushed(&mut sel, SelOp::Subtract, &[(f64::INFINITY, 0.5)], 1e300);
+        let (pts, size) = compile(&sel, &geo);
+        assert!(pts.len() <= MAX_STROKE_DABS.max(MAX_DABS) && size.is_finite());
     }
 }

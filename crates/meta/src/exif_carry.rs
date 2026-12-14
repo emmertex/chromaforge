@@ -97,7 +97,7 @@ pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
 }
 
 /// Every set field of `m` that an export's Exif block or XMP packet carries, as short names (each once, the Exif
-/// block's first, then [`exif_leaves_out`]'s): what a file that holds no metadata at all (OpenEXR) leaves out. The
+/// block's first, then [`exif_leaves_out`]'s): what a file that holds no metadata at all leaves out. The
 /// program's name in Software and the orientation (an export's pixels are upright) are not counted (FX-188).
 pub fn metadata_fields(m: &Metadata) -> Vec<&'static str> {
     let text = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -124,6 +124,59 @@ pub fn metadata_fields(m: &Metadata) -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// The part of `m` an OpenEXR export writes as the format's standard header attributes (#1806): the copyright notice
+/// as `owner` (the creator when there is no notice), the caption as `comments`, a fully stated capture time as
+/// `capDate`/`utcOffset`, the GPS position, and the exposure time, f-number and ISO. Everything else is left out
+/// ([`exr_leaves_out`]); the encoder writes exactly the fields set here, so the two can't disagree.
+pub fn exr_carries(m: &Metadata) -> Metadata {
+    let text = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+    let finite = |v: Option<f64>| v.filter(|v| v.is_finite());
+    let copyright = text(&m.copyright);
+    Metadata {
+        artist: if copyright.is_none() { text(&m.artist) } else { None },
+        copyright,
+        caption: text(&m.caption),
+        // a date stated only to the year or month would be written as a made-up day and time
+        capture_time: m.capture_time.filter(|t| t.precision == crate::DatePrecision::Full),
+        gps: m.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite()).map(|g| crate::Gps { altitude: finite(g.altitude), ..g }),
+        exposure_time: finite(m.exposure_time).filter(|v| *v > 0.0),
+        f_number: finite(m.f_number).filter(|v| *v > 0.0),
+        iso: m.iso.filter(|v| *v > 0),
+        ..Default::default()
+    }
+}
+
+/// What an OpenEXR export leaves out of `m`: [`metadata_fields`] of what [`exr_carries`] doesn't write.
+pub fn exr_leaves_out(m: &Metadata) -> Vec<&'static str> {
+    let carried = exr_carries(m);
+    let mut rest = m.clone();
+    if carried.copyright.is_some() {
+        rest.copyright = None;
+    }
+    if carried.artist.is_some() {
+        rest.artist = None;
+    }
+    if carried.caption.is_some() {
+        rest.caption = None;
+    }
+    if carried.capture_time.is_some() {
+        rest.capture_time = None;
+    }
+    if carried.gps.is_some() {
+        rest.gps = None;
+    }
+    if carried.exposure_time.is_some() {
+        rest.exposure_time = None;
+    }
+    if carried.f_number.is_some() {
+        rest.f_number = None;
+    }
+    if carried.iso.is_some() {
+        rest.iso = None;
+    }
+    metadata_fields(&rest)
 }
 
 #[cfg(test)]
@@ -221,5 +274,47 @@ mod tests {
         let back = crate::read_exif(&crate::write_exif(&m).unwrap());
         assert_eq!((back.make, back.model, back.artist, back.copyright), (m.make, m.model, m.artist, m.copyright));
         assert_eq!((back.caption, back.software, back.lens_model, back.iso), (m.caption, m.software, m.lens_model, m.iso));
+    }
+
+    /// OpenEXR writes owner, comments, capture date, position and exposure; the rest is named as left out.
+    #[test]
+    fn exr_carries_its_header_subset_and_names_the_rest() {
+        let m = Metadata {
+            copyright: Some("© Me".into()),
+            artist: Some("Me".into()),
+            caption: Some("A caption".into()),
+            capture_time: crate::DateTime::parse_iso("2026-11-28T10:00:00+10:00"),
+            gps: Some(crate::Gps { latitude: -27.5, longitude: 153.0, altitude: Some(12.0) }),
+            exposure_time: Some(0.004),
+            f_number: Some(2.8),
+            iso: Some(200),
+            ..Default::default()
+        };
+        let c = exr_carries(&m);
+        assert_eq!((c.copyright.as_deref(), c.artist.as_deref(), c.caption.as_deref()), (Some("© Me"), None, Some("A caption")));
+        assert!(c.capture_time.is_some() && c.gps.is_some() && c.iso == Some(200));
+        // the creator has no EXR attribute of its own when a notice takes `owner`
+        assert_eq!(exr_leaves_out(&m), ["creator"]);
+        // no notice: the creator is the owner
+        let creator_only = Metadata { copyright: None, ..m.clone() };
+        assert_eq!(exr_carries(&creator_only).artist.as_deref(), Some("Me"));
+        assert!(exr_leaves_out(&creator_only).is_empty());
+        // place names, keywords, camera names and a year-only date are left out
+        let more = Metadata {
+            city: Some("Porto".into()),
+            keywords: vec!["k".into()],
+            make: Some("Cam".into()),
+            capture_time: crate::DateTime::parse_iso("1983"),
+            ..creator_only
+        };
+        assert_eq!(exr_leaves_out(&more), ["capture time", "camera details", "keywords", "location"]);
+        // hostile numbers are not carried
+        let bad = Metadata {
+            gps: Some(crate::Gps { latitude: f64::NAN, longitude: 1.0, altitude: None }),
+            exposure_time: Some(f64::INFINITY),
+            f_number: Some(-1.0),
+            ..Default::default()
+        };
+        assert_eq!(exr_carries(&bad), Metadata::default());
     }
 }

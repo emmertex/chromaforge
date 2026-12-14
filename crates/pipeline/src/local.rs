@@ -60,8 +60,33 @@ pub fn film_white_scale(info: &SourceInfo, s: &DevelopSettings) -> f32 {
     if green.is_finite() && green > 0.0 && scale.is_finite() { scale } else { as_shot }
 }
 
+/// Whether the white balance floors each channel at zero on every pixel: V1–V12 do. That turns zero-mean sensor noise
+/// into a positive bias, largest in the channels with the most noise after the white balance (red and blue), so
+/// high-ISO shadows render magenta (fork issue #1718); from V13 negative values pass through, as they do out of raw
+/// decoding and the colour model, and the stages that need positive values guard their own input.
+pub fn wb_floors(p: Process) -> bool {
+    match p {
+        Process::V1
+        | Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12 => true,
+        Process::V13 => false,
+    }
+}
+
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
     let m = wb_matrix_for(info, s);
+    let floor = if wb_floors(s.process.process()) { 0.0 } else { f32::MIN };
+    // (either way a not-a-number sample becomes 0, as the floor's `max` always made it)
+    let out = |v: f32| if v.is_nan() { 0.0 } else { v.max(floor) };
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
         for p in row.iter_mut() {
@@ -73,7 +98,7 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = [(c[0] * gain).max(0.0), (c[1] * gain).max(0.0), (c[2] * gain).max(0.0)];
+            *p = [out(c[0] * gain), out(c[1] * gain), out(c[2] * gain)];
         }
     });
 }
@@ -404,7 +429,8 @@ pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V9
         | Process::V10
         | Process::V11
-        | Process::V12 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
+        | Process::V12
+        | Process::V13 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -471,7 +497,8 @@ pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V9
         | Process::V10
         | Process::V11
-        | Process::V12 => base_detail_radius(px_per_long),
+        | Process::V12
+        | Process::V13 => base_detail_radius(px_per_long),
     }
 }
 

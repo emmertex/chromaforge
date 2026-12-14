@@ -547,7 +547,7 @@ fn make_named_device(backends: wgpu::Backends, key: AdapterKey) -> Result<Dev, S
     let instance = new_compute_instance(backends);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = crate::remember_adapters(&adapters);
-    let found = entries.iter().position(|e| e.key == key).or_else(|| entries.iter().position(|e| e.key.same_model(&key)));
+    let found = crate::cards::find_card(&entries, &key, |_| true);
     let idx = found.ok_or_else(|| format!("graphics card `{}` is not available", key.name))?;
     if let Some(why) = entries.get(idx).and_then(|e| e.why_not.as_ref()) {
         return Err(format!("{} cannot run face models: {why}", key.name));

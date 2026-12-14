@@ -357,3 +357,58 @@ fn rename_catalog_needs_a_catalog_on_disk() {
     assert!(!crate::menus::ui_enabled(&app, "app.renameLibrary"));
     assert!(app.run("app.renameLibrary", json!({"name": "x"})).is_err());
 }
+
+/// File ▸ Catalog ▸ Show Catalog in Finder reveals the open catalog's entry file, selected in its
+/// folder. With no file manager (the web), no catalog, or a catalog only in memory, it is off and
+/// says why.
+#[test]
+fn show_catalog_in_finder_reveals_the_open_catalogs_entry_file() {
+    const C: &str = "app.revealCatalog";
+    let root = temp("revealcat");
+    let lib = root.join("My Photos");
+    std::fs::create_dir_all(&lib).unwrap();
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.open_library(&lib, false).unwrap();
+    let mut app = LccApp::new(session, Services::default());
+    let entry = lcc_catalog::library::find_entry(&lib).expect("a catalog on disk has an entry file");
+    assert_eq!(entry.extension().and_then(|x| x.to_str()), Some(lcc_brand::CATALOG_EXT));
+    // no file manager (the web): off
+    assert!(!crate::menus::ui_enabled(&app, C), "off without a file manager");
+    assert!(app.run(C, json!({})).is_err());
+    let recording = |shown: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| -> crate::RevealFn {
+        let s = shown.clone();
+        Box::new(move |p: &str| {
+            s.lock().unwrap().push(p.to_string());
+            Ok(())
+        })
+    };
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    app.services.reveal = Some(recording(&shown));
+    assert!(crate::menus::ui_enabled(&app, C), "on for a catalog on disk with a file manager");
+    let r = app.run(C, json!({})).unwrap();
+    let want = entry.to_string_lossy().into_owned();
+    assert_eq!(r["path"], want.as_str());
+    assert_eq!(shown.lock().unwrap().as_slice(), [want], "the entry file is what the file manager is asked to show");
+    // the file manager's failure is the command's
+    app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
+    assert_eq!(app.run(C, json!({})).unwrap_err(), "no file manager");
+    app.session.close_library().unwrap();
+    // no catalog open: off
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut app = LccApp::new(lcc_engine::Session::new(), Services::default());
+    app.services.reveal = Some(recording(&shown));
+    assert!(app.session.library.is_none());
+    assert!(!crate::menus::ui_enabled(&app, C), "off with no catalog open");
+    assert!(app.run(C, json!({})).is_err());
+    // a catalog only in memory has no folder: off
+    let stores = lcc_engine::library::LibraryStores {
+        dir: "memory".into(),
+        catalog: Box::new(lcc_catalog::MemStore::new()),
+        files: Box::new(lcc_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    app.session.open_library_in(stores, false).unwrap();
+    assert!(!crate::menus::ui_enabled(&app, C), "off for a catalog in memory");
+    assert!(app.run(C, json!({})).is_err());
+    assert!(shown.lock().unwrap().is_empty(), "nothing is revealed when the command is off");
+}

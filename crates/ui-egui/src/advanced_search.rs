@@ -433,7 +433,7 @@ fn choice(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Option<String>, 
 
 fn album_row(ui: &mut egui::Ui, album: &mut Option<u64>, app: &LccApp, sfx: &str) {
     let mut albums: Vec<(String, u64)> = app.session.catalog.albums().filter(|a| !a.folder).map(|a| (a.name.clone(), a.id.0)).collect();
-    albums.sort_by_key(|a| a.0.to_lowercase());
+    albums.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.0));
     dialog_frame::form_row(ui, tr("Collection"), |ui| {
         let shown =
             album.and_then(|id| albums.iter().find(|(_, a)| *a == id).map(|(n, _)| n.clone())).unwrap_or_else(|| tr("Any collection").to_string());

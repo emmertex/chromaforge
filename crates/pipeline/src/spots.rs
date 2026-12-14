@@ -388,13 +388,14 @@ pub fn window_for_reads_checked_with(
 }
 
 /// The padding around a spot's stroke box that [`apply`] works in, in spot radii. Content-aware
-/// fill reads the spot's surroundings (2 radii); clone, heal and remove read their tone ring (1.5 radii).
+/// fill reads the spot's surroundings (3 radii: a patch of them as big as the hole, clear of it, lends the fill its
+/// fine texture, [`crate::fill_texture`]); clone, heal and remove read their tone ring (1.5 radii).
 /// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
     match spot.mode {
         // a cable is thin: the fill reads grain from beside it, well off
         SpotMode::Cable => 12.0,
-        _ if synthesises(spot) => 2.0,
+        _ if synthesises(spot) => 3.0,
         _ => 1.5,
     }
 }
@@ -448,7 +449,7 @@ pub fn heals_from_edge(process: Process) -> bool {
         | Process::V9
         | Process::V10
         | Process::V11 => false,
-        Process::V12 => true,
+        Process::V12 | Process::V13 => true,
     }
 }
 
@@ -1355,6 +1356,12 @@ fn fill_to_disk(key: u128, v: &[[f32; 3]]) {
 /// The keys of the fills solved so far, in order (tests).
 #[cfg(test)]
 static FILLS_SOLVED: std::sync::Mutex<Vec<(u128, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The keys of the fills solved so far, with the thread (test) that solved each (tests).
+#[cfg(test)]
+static FILLS_SOLVED_BY: std::sync::Mutex<Vec<(u128, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+/// Held for writing by a test that empties the memory cache of fills, for reading by those that count on it.
+#[cfg(test)]
+static FILL_CACHE_TESTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// The seed of `spot`'s fill: what its stored source offset hashes to (a fill ignores the offset's place, but keeps the
 /// pattern it gave), or 1.
@@ -1453,6 +1460,8 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 None => {
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
+                    #[cfg(test)]
+                    FILLS_SOLVED_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, std::thread::current().id()));
                     let filled = if spot.mode == SpotMode::Cable {
                         let past = nearest_point_distance(&past_the_ends(&pts, reach), bx0, by0, bw, bh, reach);
                         let hole: Vec<bool> = alpha.iter().zip(&past).map(|(a, d)| in_hole(*a) || *d <= reach).collect();
@@ -1477,6 +1486,12 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                     src
                 }
             };
+            // the fill is smoother than the photo (the network works at its own size; the stand-in has no texture):
+            // give it the fine detail of a patch of its surroundings, pores on skin, before the grain is matched
+            if spot.mode != SpotMode::Cable {
+                let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
+                crate::fill_texture::restore(&tgt, &mut src, &hole, bw, bh, r);
+            }
             // the network's picture is cleaner than a photo: give the fill the noise of its surroundings
             let ring: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a <= 0.0).map(|(i, _)| i).collect();
             let around = Rgb32f { width: bw, height: bh, data: tgt.clone() };
@@ -1675,6 +1690,7 @@ mod tests {
     /// queued render of the same edit) takes the solved patch, with the same pixels.
     #[test]
     fn a_fill_is_solved_once_for_every_render_of_the_same_box() {
+        let _cache = FILL_CACHE_TESTS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (w, h) = (210, 150);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
         let solved = || FILLS_SOLVED.lock().unwrap().clone();
@@ -1694,6 +1710,7 @@ mod tests {
     /// render takes it from there, with the same pixels, without solving.
     #[test]
     fn a_solved_fill_survives_a_restart_on_disk() {
+        let _cache = FILL_CACHE_TESTS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("lcc-fills-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         set_fill_cache_dir(Some(dir.clone()));
@@ -1706,14 +1723,17 @@ mod tests {
         // a restart: the memory cache is empty
         fills().entries.clear();
         fills().bytes = 0;
-        let mid = FILLS_SOLVED.lock().unwrap().len();
+        let mid = FILLS_SOLVED_BY.lock().unwrap().len();
         let mut b = striped_with_blot(w, h, 9);
         apply(&mut b, &[fill_spot()], &frame, frame.px_per_long(w));
         // other tests solve fills at the same time: only the keys kept in this folder count
         let kept: Vec<u128> = std::fs::read_dir(&dir)
             .map(|r| r.flatten().filter_map(|e| u128::from_str_radix(e.path().file_stem()?.to_str()?, 16).ok()).collect())
             .unwrap_or_default();
-        let solved_again: Vec<u128> = FILLS_SOLVED.lock().unwrap()[mid..].iter().map(|(k, _)| *k).filter(|k| kept.contains(k)).collect();
+        // (other tests solve fills into this folder while it is set: only this test's own solves count)
+        let me = std::thread::current().id();
+        let solved_again: Vec<u128> =
+            FILLS_SOLVED_BY.lock().unwrap()[mid..].iter().filter(|(_, t)| *t == me).map(|(k, _)| *k).filter(|k| kept.contains(k)).collect();
         set_fill_cache_dir(None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(solved_again.is_empty(), "the fill was solved again instead of read from disk");
@@ -1784,6 +1804,66 @@ mod tests {
         let mut again = striped_with_blot(w, h, 8);
         apply(&mut again, &[fill_spot()], &frame, frame.px_per_long(w));
         assert_eq!(img.data, again.data);
+    }
+
+    /// Skin with pores and a blemish, removed with Content-Aware (issue #1987): the fill keeps the skin's fine texture
+    /// (Laplacian variance within 25 % of the surrounding ring's, not a smooth disc) and shows no seam at its edge.
+    #[test]
+    fn a_fill_on_skin_keeps_the_pores() {
+        let (w, h) = (240, 180);
+        let raw: Vec<f32> = (0..w * h)
+            .map(|i| {
+                ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40) as f32
+                    / (1u64 << 24) as f32
+                    - 0.5
+            })
+            .collect();
+        let pores = lcc_raster::blur::gaussian(&lcc_raster::Plane { width: w, height: h, data: raw }, 1.0);
+        let sd = (pores.data.iter().map(|v| v * v).sum::<f32>() / pores.data.len() as f32).sqrt();
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        let skin = |x: usize, y: usize| {
+            let t = 1.0 + 0.05 * pores.data[y * w + x] / sd;
+            let shade = 0.8 + 0.2 * x as f32 / w as f32;
+            let blemish = if (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy) < 6.0 { 0.5 } else { 1.0 };
+            [0.45 * shade * t * blemish, 0.32 * shade * t * blemish, 0.26 * shade * t * blemish]
+        };
+        let mut img = Rgb32f::from_fn(w, h, skin);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot { mode: SpotMode::Remove, points: vec![Point::new(0.5, 0.5)], size: 0.04, feather: 0.0, ..Default::default() };
+        let ppl = frame.px_per_long(w);
+        let r = radius_px(spot.size, ppl) as f32;
+        apply(&mut img, std::slice::from_ref(&spot), &frame, ppl);
+        let lum = |p: [f32; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        // variance of the Laplacian of luminance, relative to the mean level, over the pixels at distances d0..d1
+        let lap_var = |d0: f32, d1: f32| {
+            let (mut sum, mut sq, mut n) = (0.0f64, 0.0f64, 0usize);
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                    if d < d0 || d >= d1 {
+                        continue;
+                    }
+                    let c = lum(img.get(x, y));
+                    let l = lum(img.get(x - 1, y)) + lum(img.get(x + 1, y)) + lum(img.get(x, y - 1)) + lum(img.get(x, y + 1)) - 4.0 * c;
+                    let l = f64::from(l / c.max(1e-4));
+                    sum += l;
+                    sq += l * l;
+                    n += 1;
+                }
+            }
+            let m = sum / n.max(1) as f64;
+            sq / n.max(1) as f64 - m * m
+        };
+        let reach = r * GROW + 1.0;
+        let (fill, ring) = (lap_var(0.0, reach - 2.0), lap_var(reach + 3.0, reach + 3.0 + r));
+        assert!((fill / ring - 1.0).abs() <= 0.25, "fill {fill} vs ring {ring} (r = {r})");
+        // no smooth band just inside the edge, and nothing stronger there either
+        let edge = lap_var(reach - 3.0, reach);
+        assert!(edge > 0.6 * ring && edge < 1.4 * ring, "edge {edge} vs ring {ring}");
+        // the blemish is gone
+        let centre = lum(img.get(w / 2, h / 2));
+        let beside = lum(skin(w / 2, h / 2 - (reach as usize + 4)));
+        assert!((centre / beside - 1.0).abs() < 0.2, "centre {centre} vs skin {beside}");
     }
 
     #[test]
@@ -2540,6 +2620,7 @@ mod tests {
     /// from the cache instead of running the network again.
     #[test]
     fn dragging_opacity_or_feather_does_not_solve_a_fill_again() {
+        let _cache = FILL_CACHE_TESTS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (w, h) = (214, 154);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
         let spot = |opacity: f64, feather: f64| Spot {
@@ -2727,6 +2808,7 @@ mod tests {
 
     #[test]
     fn a_spot_switched_between_cable_and_content_aware_is_filled_afresh() {
+        let _cache = FILL_CACHE_TESTS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (w, h) = (96usize, 72usize);
         let original = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.002 * ((x * 13 + y * 29) % 31) as f32; 3]);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);

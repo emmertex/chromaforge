@@ -501,6 +501,93 @@ fn white_balance_on_several_photos_moves_each_from_its_own_value() {
     assert_eq!(back[2], before[2]);
 }
 
+#[test]
+fn a_dial_with_auto_sync_gives_every_selected_photo_the_same_value_after_each_bump() {
+    let mut h = demo();
+    open_photo(&mut h);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
+    let values = |h: &Headless, id: u64| {
+        let d = h.app.session.develop_of(lcc_catalog::PhotoId(id)).unwrap();
+        [d.wb.temp, d.wb.tint, d.light.exposure]
+    };
+    // each photo starts on a white balance and an exposure of its own
+    let starts = [(5200.0, 4.0, 0.0), (4200.0, 12.0, 0.5), (9000.0, -20.0, -0.7), (6100.0, 0.0, 1.1)];
+    for (&id, (temp, tint, exposure)) in ids.iter().zip(starts) {
+        let set = json!({"wb.temp": temp, "wb.tint": tint, "light.exposure": exposure});
+        let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"ids": [id], "values": set}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    for (command, params) in [("library.select", json!({"ids": ids, "active": ids[0]})), ("develop.autoSync", json!({"on": true}))] {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.settle(T);
+    let before: Vec<_> = ids.iter().map(|i| values(&h, *i)).collect();
+    // the other photos' thumbnails, as the filmstrip draws them
+    let pictures = |h: &Headless| -> Vec<Option<u64>> {
+        ids[1..].iter().map(|&i| h.app.renderer.textures.get(&crate::render::Slot::Thumb(lcc_catalog::PhotoId(i))).map(|t| t.key)).collect()
+    };
+    let old_pictures = pictures(&h);
+    let (s, _rx) = sink();
+    // quick Temp, Tint and Exposure bumps: several in one turn of a dial, from one dial to
+    // another, and after letting it rest
+    let bumps = [
+        ("v.wb.temp", 0, false),
+        ("v.wb.temp", 0, false),
+        ("v.wb.temp", 0, true),
+        ("v.light.exposure", 2, false),
+        ("v.light.exposure", 2, false),
+        ("v.wb.tint", 1, false),
+        ("v.wb.tint", 1, true),
+        ("v.light.exposure", 2, true),
+        ("v.wb.temp", 0, false),
+    ];
+    let mut turned = [false; 3];
+    for (n, (action, slider, rest)) in bumps.into_iter().enumerate() {
+        let was = values(&h, ids[0]);
+        let r = request_on(&mut h, 0, &s, "surface.input", json!({"events": [{"action": action, "ticks": 6}]}));
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..3 {
+            h.step();
+        }
+        turned[slider] = true;
+        let active = values(&h, ids[0]);
+        assert!(active[slider] != was[slider], "bump {n} ({action}) moved the photo on screen");
+        assert_eq!(h.app.session.last_change.as_ref().map(|c| c.photos), Some(4), "bump {n}: the readout counts every photo");
+        let follows = |h: &Headless, when: &str| {
+            for &id in &ids[1..] {
+                let v = values(h, id);
+                for k in (0..3).filter(|k| turned[*k]) {
+                    assert!((v[k] - active[k]).abs() < 1e-6, "bump {n} ({action}) {when}: photo {id} has {v:?}, the one on screen {active:?}");
+                }
+            }
+        };
+        follows(&h, "while the dial turns");
+        if rest {
+            finish_gesture(&mut h);
+            follows(&h, "after the dial rests");
+        }
+    }
+    // once the dial rests the other photos' pictures follow, with the same photo still on screen
+    finish_gesture(&mut h);
+    h.settle(T);
+    for (n, (old, new)) in old_pictures.iter().zip(pictures(&h)).enumerate() {
+        assert!(new.is_some() && new != *old, "photo {} still shows its old picture: {old:?} → {new:?}", ids[n + 1]);
+    }
+    // looking at another photo of the selection changes no values
+    let turned_to: Vec<_> = ids.iter().map(|i| values(&h, *i)).collect();
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": ids, "active": ids[2]}}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(ids.iter().map(|i| values(&h, *i)).collect::<Vec<_>>(), turned_to);
+    // undo walks back through the turns, never more than one step per bump
+    let mut undone = 0;
+    while ids.iter().map(|i| values(&h, *i)).collect::<Vec<_>>() != before && undone < 9 {
+        assert_eq!(h.request("engine.execute", json!({"command": "edit.undo"}), T)["ok"], true);
+        undone += 1;
+    }
+    assert_eq!(ids.iter().map(|i| values(&h, *i)).collect::<Vec<_>>(), before, "after {undone} undo steps");
+}
+
 fn bind_key(h: &mut Headless, control: &str, b: lcc_surface::Binding) {
     let page = h.app.surface.runtime.pages().get(&lcc_surface::PageGroup::Keys).cloned().unwrap();
     let s = h.app.surface.runtime.settings_mut();

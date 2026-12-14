@@ -1,7 +1,9 @@
 //! GPU AHD Bayer demosaic (`wgsl/demosaic.wgsl`, #1377 step 3): pass-for-pass port of `lcc_raw::demosaic`
-//! over mirror-padded strips to bound device buffer sizes. Any failure returns `None` for CPU fallback.
+//! over mirror-padded strips to bound device buffer sizes. Each demosaic takes whichever graphics card has fewer
+//! running. Any failure returns `None` for CPU fallback.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use lcc_raster::Rgb32f;
 
@@ -12,6 +14,47 @@ const MARGIN: usize = 6;
 /// Max output rows per strip (~100 MB device buffers at 8256 cols).
 const MAX_ROWS: usize = 512;
 const MIN_ROWS: usize = 16;
+/// Demosaics running on one card at once: their buffers come on top of the renders' device memory.
+const PER_CARD: usize = 2;
+/// How long to wait for a card before leaving the photo to the CPU.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Demosaics running on the editing card and on the second card.
+static RUNNING: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+static FREED: Condvar = Condvar::new();
+
+/// A place on a card, given back on drop.
+struct Seat(usize);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = running.get_mut(self.0) {
+            *n = n.saturating_sub(1);
+        }
+        drop(running);
+        FREED.notify_all();
+    }
+}
+
+/// The card for one demosaic: the less busy of the two, the second one on a tie (the editing card draws the window).
+fn take_seat() -> Option<(Arc<Gpu>, Seat)> {
+    let cards = [(1, crate::helper::current()), (0, crate::device())];
+    let started = Instant::now();
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let (i, gpu) = cards.iter().filter_map(|(i, g)| g.as_ref().map(|g| (*i, g))).min_by_key(|(i, _)| running.get(*i).copied())?;
+        let n = running.get_mut(i)?;
+        if *n < PER_CARD {
+            *n += 1;
+            return Some((gpu.clone(), Seat(i)));
+        }
+        if crate::shutting_down() || started.elapsed() > PATIENCE {
+            return None;
+        }
+        running = FREED.wait_timeout(running, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
 
 /// Mirror-reflect `i` into `0..n` (preserves Bayer parity).
 fn reflect(i: isize, n: usize) -> usize {
@@ -43,7 +86,7 @@ fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: u
     if !crate::allowed() || crate::gate::cpu_only() {
         return None;
     }
-    let gpu = crate::device()?;
+    let (gpu, _seat) = take_seat()?;
     let _work = crate::exit::enter()?;
     let _ = ctx::take_failure();
     let result = {

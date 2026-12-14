@@ -9,7 +9,8 @@ sidebar:
 - **Esc** with the cursor in a text box (the search field or a setting's box) leaves the box, and in most of them also takes back what you typed since you entered it; Settings stays open. Esc again closes Settings. With a list open, Esc closes the list first. In the Modern layout, Back does the same.
 - The **?** beside a group or a setting opens this manual at the part about it.
 - **App settings** (layout, theme, GPU, shortcuts…) are this computer's. **Catalog settings** (import defaults, XMP
-  sidecars, thumbnail cache, slideshow playback) travel with the catalog.
+  sidecars, thumbnail cache) travel with the catalog. Slideshow settings are in the
+  [Slideshow module](../../output/slideshow/).
 - **Search settings** (the field above the list of pages) finds a page by any text on it, in the app's language: a
   heading, a setting's name or choices, or a note under it. Several words must all be on the page, in any order, whatever
   their case. It also takes the whole id of a setting (`settings.gpu`); part of an id with no dot in it finds nothing. The list keeps only the pages that match; the
@@ -90,6 +91,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 ### XMP sidecars
 - **Automatically write changes into XMP sidecars**, and **read sidecars other apps changed** (for photos unchanged
   here).
+- **Write quality and culling scores into XMP sidecars** (off by default): the Image Quality Scanner's and Assisted
+  Culling's scores go into each photo's sidecar in the app's own namespace (not as keywords), so another catalog that
+  imports the photos reads them back. Exports never carry them. With it on, a scan rewrites the sidecars of the photos
+  it scores.
 - **Sidecar names**: how sidecars are named beside the raw.
 
 ### Folder polling and drag and drop
@@ -208,12 +213,6 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   sidecars waiting for an offline folder, and a control surface asking to pair. They stay until you close them with
   their ✕ or the problem is gone. Once you close one, it stays away until the problem has ended and come back.
 
-## Slideshow
-- Templates, **Playback** (slide and fade durations, the fade, random order, repeat, preparing slides in advance;
-  saved with the catalog), the slide layout, overlays, title screens
-  and **Export** (PDF, JPEG sequence or video), with a live preview of the slide beside them. See
-  [Slideshow](../../output/slideshow/).
-
 ## Faces
 - **Recognise faces (experimental)**, off until you switch it on; the face detector download; recognition models;
   **Matching** and **Processor** (**Face models device** and **GPU precision**). See [Faces and people](../../ai/faces/).
@@ -277,8 +276,14 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 - Shows whether the AI orientation classifier is **Not fitted**, **Fitting…**, **Fitted** (photo count, held-out accuracy, date, and saved file), or **Built-in**.
 - **Fit from Open Library** / **Re-fit from Open Library** fits the classifier in the background on the open library's upright photos (with a progress row in the activity stack and a **Cancel** button); **Clear…** removes the saved classifier file after confirming. See [AI auto orientation](../../ai/orientation/).
 
+### AI aesthetic score
+- Shows whether the score comes **From captions** or is **Fitted to your ratings** (with how well the fit agreed with held-out ratings, next to the captions alone), how many photos are scored, and how many more ratings a fit needs.
+- **Fit to My Ratings** / **Re-fit to My Ratings** fits it in the background to the open library's star ratings and rejects (at least 20 indexed; a **Cancel** button while it runs); **Reset to Captions** removes the fitted file. See [AI aesthetic score](../../ai/aesthetic/).
+
 ## Generative Fill
-- One card per image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
+- **This computer (FLUX.2 klein)** first: **Enable** turns local generation on after download (off by default), and **Open AI Models** to download it (about
+  6.7 GB). It needs no key or consent.
+- One card per online image service: your own **API key** (kept on this computer, never in the catalog, sidecars, exports or
   logs), **Get an API key**, the service's **Data policy**, and **Withdraw Consent**. See
   [Generative Remove](../../ai/generative-remove/).
 
@@ -294,6 +299,12 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 ## Connections
 - Immich servers (add with the server URL and an API key, **Test**, **Connect**) and where keys are kept (**System
   Keychain** or **Encrypted File**). See [Immich](../../sync/immich/#connect).
+- **External Control**: **Allow other apps to take control** (off by default) opens the [control channel](../../automate/control-channel/)
+  on the **Port** below it (19481 unless you change it; a free port is used when it is taken) every time the app starts, with
+  no command-line option. The line under it says which port is open. Turning it off, or changing the port, closes the
+  channel and the connections already using it. A port given with `--control` wins, and the setting is greyed out.
+  Any other program running as your user can control the app while this is on: the token in the settings folder is the
+  only gate, and the port listens on this computer only.
 
 ## Sync
 - This device's name, finding and pairing devices on your network, syncing the open catalog (the whole catalog or

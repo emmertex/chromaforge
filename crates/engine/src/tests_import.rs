@@ -281,13 +281,13 @@ fn local_twin_import_matches_the_library_photo_before_promoting() {
     let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
     assert_eq!(ids(&r, "imported"), 0);
     assert_eq!(r["duplicates"][0]["existing"], id);
+    // the library photo in Recently Deleted, its file still where it was: the twin is a file of
+    // its own (issue #2016), so it joins as itself and the trashed photo stays there
     s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [twin], "onDeleted": "skip"})).unwrap();
-    assert_eq!(ids(&r, "imported"), 0, "skip must not promote the local twin: {r}");
-    assert_eq!(r["duplicates"][0]["existingDeleted"], true);
-    let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
-    assert_eq!(r["restored"], json!([id]));
-    assert!(s.catalog.photo(local).unwrap().local);
+    assert_eq!(r["imported"], json!([local.0]), "{r}");
+    assert!(!s.catalog.photo(local).unwrap().local);
+    assert!(s.catalog.photo(PhotoId(id)).unwrap().deleted);
     assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(src);
 }
@@ -4648,4 +4648,66 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
         assert_eq!(s.catalog.photo(old.id).unwrap(), old, "reload remains one undo step");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `library.import` with a rename template numbers from `renameStart` and reports the number the next file
+/// would get (`renameNext`): the highest number it gave out, plus one. A file skipped as a duplicate takes none.
+#[test]
+fn import_reports_the_next_rename_number_after_the_ones_it_gave_out() {
+    let base = temp_dir("rename-next");
+    let (src, dest, lib) = (base.join("source"), base.join("destination"), base.join("library"));
+    let (known, dup, a, b) = (src.join("known.png"), src.join("dup.png"), src.join("a.png"), src.join("b.png"));
+    write_png(&known, 1);
+    write_png(&dup, 1); // the same picture as `known`, which the library has
+    write_png(&a, 2);
+    write_png(&b, 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [known.to_string_lossy()], "mode": "add"})).unwrap();
+
+    let r = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths": [a.to_string_lossy(), dup.to_string_lossy(), b.to_string_lossy()], "mode": "copy",
+                "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Shot-{seq:3}", "renameStart": 7
+            }),
+        )
+        .unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (2, 1), "{r}");
+    let mut names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["Shot-007.png", "Shot-008.png"], "the duplicate took no number");
+    assert_eq!(r["renameNext"], 9, "{r}");
+
+    // nothing renamed: no number to report (added in place, or no template)
+    let c = src.join("c.png");
+    write_png(&c, 4);
+    let r =
+        s.execute("library.import", &json!({"paths": [c.to_string_lossy()], "mode": "add", "rename": "Ignored-{seq}", "renameStart": 5})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let d = src.join("d.png");
+    write_png(&d, 5);
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [d.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat"}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+
+    // an import where every file fails before it is named: no number either
+    let broken = src.join("broken.png");
+    std::fs::write(&broken, b"not a picture").unwrap();
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [broken.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Z-{seq}", "renameStart": 50}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 0, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(base);
 }
