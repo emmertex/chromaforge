@@ -82,7 +82,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry {
         id: "filmstrip",
         label: "Filmstrip",
-        command: "view.filmstrip",
+        command: "panel.bottom",
         glyph: Glyph::Icon(Icon::Filmstrip),
         state: |a| Shows::switch(a.ui.filmstrip),
     },
