@@ -187,10 +187,22 @@ fn bad_crc_is_still_a_torn_tail() {
     assert!(r.torn_bytes > 0 && r.damaged.is_none(), "{r:?}");
 }
 
+/// The rows of the format table in `journal`'s module docs: (version, text of the row).
+fn documented_versions() -> Vec<(u32, String)> {
+    include_str!("journal.rs")
+        .lines()
+        .filter_map(|l| l.strip_prefix("//! | "))
+        .filter_map(|row| {
+            let (version, rest) = row.split_once(" | ")?;
+            Some((version.trim().parse::<u32>().ok()?, rest.to_string()))
+        })
+        .collect()
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
-/// variant here under the new version. A version that only adds serialized fields raises
-/// `NEWEST_FIELDS` instead.
+/// variant here under the new version. A version that only adds serialized fields has no variant to
+/// break a match: it is held to the table instead (`the_format_table_ends_at_the_current_version`).
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -242,14 +254,6 @@ fn op_variants_are_versioned() {
             Op::SetCullReport { .. } => 26,
         }
     }
-    /// v20: `Analysis.quality` (the Image Quality Scanner's scores); v21: `QualityScan.rating_written`; v22:
-    /// `MergeSources.registration`; v23: `FolderRecord.photo_order` (a folder's Custom Order); v24:
-    /// `Photo.companion_jpeg` (the raw's companion JPEG, issue #1692); v25: `Meta.source_colour` (the source file's bits
-    /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996); v27:
-    /// `Analysis.ai_aesthetic` (the AI aesthetic score, issue #488); v28: no new field, the v4 store's
-    /// records carry checksums (`crate::sealed`, issue #1903); v29:
-    /// `FolderRecord.kept` (a folder made in the app, listed while empty, issue #2000).
-    const NEWEST_FIELDS: u32 = 29;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
     let _vignetting = since(&Op::AddVignettingMap {
@@ -257,7 +261,68 @@ fn op_variants_are_versioned() {
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
     let newest = since(&Op::SetCullReport { id: crate::PhotoId(1), report: None });
-    assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    assert!(newest <= VERSION, "an op newer than the current format version");
+    // the row of the version the newest op came with names it
+    let rows = documented_versions();
+    let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
+    assert!(row.is_some_and(|t| t.contains("Op::SetCullReport")), "the format table's row for v{newest} should list Op::SetCullReport");
+}
+
+/// The format table in `journal`'s docs lists every version from 1 to the current one, once each, and the current
+/// one is `VERSION`: a version that adds only serialized fields (most of them) has nothing else to fail when its
+/// `VERSION` bump or its row is forgotten, and this does not compare two constants typed by hand.
+#[test]
+fn the_format_table_ends_at_the_current_version() {
+    let rows = documented_versions();
+    let versions: Vec<u32> = rows.iter().map(|(v, _)| *v).collect();
+    assert_eq!(versions, (1..=VERSION).collect::<Vec<u32>>(), "journal.rs's format table and `VERSION` disagree: bump both, add a row");
+    assert!(rows.iter().all(|(_, text)| text.matches('|').count() >= 2 && text.trim().len() > 5), "every row says who wrote it and what it adds");
+}
+
+/// What the oldest builds wrote, by hand, not made by this build's serializer: a photo with only the fields that have
+/// no default (a new required field would refuse every older catalog, and a catalog stamped with an older version made
+/// by today's `to_snapshot` would never show it).
+pub(crate) const OLDEST_PHOTO: &str = r#"{"id":1,"source":{"type":"file","path":"/p/a.jpg"},"file_name":"a.jpg","format":"JPEG","width":4,"height":3,"imported":"2026-01-01","develop":{}}"#;
+/// An album as the oldest builds wrote it (only what has no default, and what every build wrote).
+pub(crate) const OLDEST_ALBUM: &str = r#"{"id":1,"name":"Trip","parent":null,"folder":false,"photos":[1],"cover":null}"#;
+
+/// A snapshot as a build of format `version` could have written it, as small as it can be.
+pub(crate) fn oldest_snapshot(version: u32) -> String {
+    format!(
+        "{{\"format\":\"lcc-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{{\"photos\":{{\"1\":{OLDEST_PHOTO}}},\"albums\":{{\"1\":{OLDEST_ALBUM}}},\"next_photo\":2,\"next_album\":2}}}}\n"
+    )
+}
+
+#[test]
+fn the_oldest_hand_written_shapes_load_in_every_older_format() {
+    for version in 1..VERSION {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, oldest_snapshot(version).into_bytes());
+        let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert_eq!((c.photos().count(), c.albums().count(), r.upgraded_from), (1, 1, Some(version)), "v{version}: {r:?}");
+        let p = c.photo(PhotoId(1)).unwrap();
+        assert_eq!((p.rating, p.flag, p.deleted, p.sha1.as_deref()), (0, Flag::default(), false, None), "v{version}");
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{version}");
+    }
+    // the log's records, as the oldest ops were written: signed by hand, read and applied
+    let m = MemStore::new();
+    m.set(SNAPSHOT, oldest_snapshot(1).into_bytes());
+    let ops = [
+        r#"{"op":"setRating","id":1,"rating":4}"#,
+        r#"{"op":"setFlag","id":1,"flag":"pick"}"#,
+        r#"{"op":"setLabel","id":1,"label":"red"}"#,
+        r#"{"op":"setDeleted","id":1,"deleted":true}"#,
+    ];
+    let log: String = ops
+        .iter()
+        .enumerate()
+        .map(|(i, body)| format!("{{\"seq\":{},\"crc\":{},\"op\":{body}}}\n", i + 1, crc32fast::hash(body.as_bytes())))
+        .collect();
+    m.set(LOG, log.into_bytes());
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, r.failed), (4, 0), "{r:?}");
+    let p = c.photo(PhotoId(1)).unwrap();
+    assert_eq!((p.rating, p.flag, p.label, p.deleted), (4, Flag::Pick, Some(ColorLabel::Red), true));
 }
 
 /// A cleared position is remembered by the catalog itself, whoever sets the metadata, and comes back with the position
