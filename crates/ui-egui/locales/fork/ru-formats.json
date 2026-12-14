@@ -289,6 +289,7 @@
   "Unknown group {group_number}": "Неизвестная группа {group_number}",
   "Updated {count} plug-ins": "Обновлено плагинов: {count}",
   "Updated {name} to version {version}": "{name} обновлён до версии {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Обновления из маркетплейса могут быть устаревшими: {reason}",
   "Version {new} is older than the installed version {installed}": "Версия {new} старше установленной версии {installed}",
   "Version {version}": "Версия {version}",
   "Version {version} is available": "Доступна версия {version}",

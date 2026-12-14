@@ -289,6 +289,7 @@
   "Unknown group {group_number}": "不明なグループ {group_number}",
   "Updated {count} plug-ins": "{count} 個のプラグインを更新しました",
   "Updated {name} to version {version}": "{name} をバージョン {version} に更新しました",
+  "Updates from the marketplace may be out of date: {reason}": "マーケットプレイスの更新情報は古い可能性があります: {reason}",
   "Version {new} is older than the installed version {installed}": "バージョン {new} はインストール済みのバージョン {installed} より古いです",
   "Version {version}": "バージョン {version}",
   "Version {version} is available": "バージョン {version} が利用可能です",

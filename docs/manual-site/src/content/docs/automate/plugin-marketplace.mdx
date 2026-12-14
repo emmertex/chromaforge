@@ -13,6 +13,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Open it**: **File ▸ Plug-ins ▸ Plug-in Marketplace…** opens the [Plug-in Manager](../plugins/) on its **Marketplace** tab. In the Plug-in Manager, click **Marketplace** at the top; **Installed** goes back.
 - **Always the newest**: the list is fetched each time the Plug-in Manager opens. It shows each plug-in's newest release; a new plug-in or version appears without updating Chromaforge.
+- **No connection**: when Chromaforge has just found the internet unreachable, opening the Plug-in Manager fetches nothing and uses the list it saved; the next opening looks again. The fetch's row in the activity list has a ✕ that stops it, and a fetch that doesn't finish within a minute ends by itself.
 - **Search**: type in **Search plug-ins**. It looks in names, authors, descriptions and tags.
 - **Install**: select an entry, then **Install**. Installing allows nothing: a plug-in asks the first time it needs a permission ([Plug-ins](../plugins/)). Once it is installed, the Plug-in Manager shows it on the **Installed** tab, its page open.
 - **Update**: updates of what you have installed are on the Installed tab: **Update** on a plug-in's page installs one, **Update All** installs every one. This tab only installs what you don't have yet.
@@ -47,6 +48,8 @@ Everything here is shown before anything is downloaded.
 - An update installs by itself only when it asks for nothing new (no new permission, host, folder or program) and is signed as the version you have.
 - Anything else waits: the plug-in's page says **Not updated automatically** and why, and **Update** installs it when you choose.
 - With it off for every plug-in, the marketplace is contacted only after you open the Plug-in Manager.
+- A fetch that couldn't get through (no connection) doesn't count as that day's fetch: Chromaforge tries again the next time it can. When the list couldn't be fetched, the automatic updates still check each plug-in's own feed, but install nothing from the saved list, which may be out of date.
+- The Installed tab says **Updates from the marketplace may be out of date** and why when the last fetch failed or the list is more than a few days old.
 
 ## Safety checks
 
@@ -66,7 +69,7 @@ Everything here is shown before anything is downloaded.
 | Command | Does |
 |---|---|
 | `marketplace.list` | The list, with `query`, `community`, `installed` and `updates` filters |
-| `marketplace.refresh` | Fetches the list now |
+| `marketplace.refresh` | Fetches the list now (stopped by the ✕ on its activity row) |
 | `marketplace.install` | Installs an entry, or updates it |
 | `marketplace.updateAll` | Installs every update |
 | `marketplace.setCommunity` | Shows or hides community entries |

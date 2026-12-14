@@ -294,6 +294,7 @@
   "Unknown group {group_number}": "Nieznana grupa {group_number}",
   "Updated {count} plug-ins": "Zaktualizowane wtyczki: {count}",
   "Updated {name} to version {version}": "Zaktualizowano {name} do wersji {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Aktualizacje z marketplace mogą być nieaktualne: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Wysyłane: tylko ten wycinek {} × {} px (czerwony: obszar do wypełnienia) i jego maska. Nie całe zdjęcie ani jego metadane.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Wysyłane: wycinki wzdłuż obszaru ({}) (czerwony: obszar do wypełnienia) i ich maski. Nie całe zdjęcie ani jego metadane.",
   "Variation {} of {}": "Wariant {} z {}",

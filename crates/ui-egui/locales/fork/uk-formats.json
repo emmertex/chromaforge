@@ -281,6 +281,7 @@
   "Unknown group {group_number}": "Невідома група {group_number}",
   "Updated {count} plug-ins": "Оновлено плагінів: {count}",
   "Updated {name} to version {version}": "{name} оновлено до версії {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Оновлення з маркетплейсу можуть бути застарілими: {reason}",
   "Version {new} is older than the installed version {installed}": "Версія {new} старіша за встановлену версію {installed}",
   "Version {version}": "Версія {version}",
   "Version {version} is available": "Доступна версія {version}",

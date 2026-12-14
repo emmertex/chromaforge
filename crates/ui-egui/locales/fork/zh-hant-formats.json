@@ -289,6 +289,7 @@
   "Unknown group {group_number}": "未知群組 {group_number}",
   "Updated {count} plug-ins": "已更新 {count} 個外掛程式",
   "Updated {name} to version {version}": "已將 {name} 更新至版本 {version}",
+  "Updates from the marketplace may be out of date: {reason}": "來自市集的更新可能已過時：{reason}",
   "Version {new} is older than the installed version {installed}": "版本 {new} 比已安裝的版本 {installed} 舊",
   "Version {version}": "版本 {version}",
   "Version {version} is available": "版本 {version} 可用",

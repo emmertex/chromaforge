@@ -333,6 +333,7 @@
   "Updated {count} plug-ins": "Đã cập nhật {count} plugin",
   "Updated {name}": "Đã cập nhật {name}",
   "Updated {name} to version {version}": "Đã cập nhật {name} lên phiên bản {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Các bản cập nhật từ chợ có thể đã cũ: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Tải lên: chỉ vùng cắt {} × {} px này (đỏ: vùng cần tô) và mặt nạ của nó. Không phải toàn bộ ảnh, không có siêu dữ liệu.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Tải lên: {} vùng cắt dọc theo vùng (đỏ: vùng cần tô) và mặt nạ của chúng. Không phải toàn bộ ảnh, không có siêu dữ liệu.",
   "Variation {} of {}": "Biến thể {} / {}",
