@@ -224,6 +224,15 @@ fn an_address_is_set_checked_and_saved_and_the_port_is_kept() {
     let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": ""})).unwrap();
     assert!(v["paired"][0]["address"].is_null());
     assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
+    // a missing `address` is an error, not "clear": the saved address stays
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": "tablet.example.ts.net:4711"})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    assert!(a.execute("sync.setAddress", &json!({"device": "bb"})).is_err());
+    assert!(a.execute("sync.setAddress", &json!({"device": "bb", "address": null})).is_err());
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), Some("tablet.example.ts.net:4711".into())));
+    assert_eq!(status(&mut a)["paired"][0]["address"], "tablet.example.ts.net:4711");
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": ""})).unwrap();
+    assert!(v["paired"][0]["address"].is_null());
     // bad input is an error and changes nothing
     for p in [
         json!({"device": "bb", "address": "tablet"}),

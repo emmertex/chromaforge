@@ -133,9 +133,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let ids: Vec<u64> = p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             Ok(json!(sync::pills(s, &ids)))
         }),
-        cmd!(query "sync.setAddress", "Set Device Address", [], None, "{device, address}: where to reach a paired device when the network doesn't announce it (a VPN such as Tailscale): `host:port`, the host a name or an IP address (IPv6 in brackets), the port 1-65535; empty clears it → sync.status", always, |s, p| {
+        cmd!(query "sync.setAddress", "Set Device Address", [], None, "{device, address}: where to reach a paired device when the network doesn't announce it (a VPN such as Tailscale): `host:port`, the host a name or an IP address (IPv6 in brackets), the port 1-65535; an empty string clears it, a missing `address` is an error → sync.status", always, |s, p| {
             let d = device(p, "sync.setAddress")?;
-            sync::set_address(s, &d, str_param(p, "address").unwrap_or_default())
+            let address = str_param(p, "address").ok_or_else(|| bad("sync.setAddress", "missing `address` (an empty string clears it)"))?;
+            sync::set_address(s, &d, address)
         }),
         cmd!(query "sync.rename", "Rename This Device", [], None, "{name}: what other devices call this one (unique among the devices it syncs with) → sync.status", always, |s, p| {
             let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("sync.rename", "missing `name`"))?;

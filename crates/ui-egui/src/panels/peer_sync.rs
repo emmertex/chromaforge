@@ -66,6 +66,11 @@ pub struct PeerSyncUi {
 }
 
 impl PeerSyncUi {
+    /// Drops the typed "Address" text of devices that are no longer paired, so it doesn't come back if one is paired again.
+    fn forget_unpaired(&mut self, paired: &[Value]) {
+        self.addresses.retain(|id, _| paired.iter().any(|d| s(d, "deviceId") == id));
+    }
+
     #[cfg(test)]
     pub(crate) fn addresses_in_status(&self) -> Vec<String> {
         arr(&self.status, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect()
@@ -458,6 +463,7 @@ fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64
     error_line(app, ui, t, "pair");
 
     let paired = arr(st, "paired");
+    app.peer_sync.forget_unpaired(&paired);
     if paired.is_empty() {
         super::settings::hint(ui, t, "No paired devices yet.");
         return;
@@ -1115,6 +1121,19 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Typed address text belongs to a paired device only: an unpaired one's is dropped, the others keep theirs.
+    #[test]
+    fn typed_addresses_of_unpaired_devices_are_forgotten() {
+        let mut ui = PeerSyncUi::default();
+        ui.addresses.insert("aa".into(), "a.example:1".into());
+        ui.addresses.insert("bb".into(), "b.example:2".into());
+        ui.forget_unpaired(&[json!({"deviceId": "bb"})]);
+        assert_eq!(ui.addresses.keys().collect::<Vec<_>>(), ["bb"]);
+        assert_eq!(ui.addresses["bb"], "b.example:2");
+        ui.forget_unpaired(&[]);
+        assert!(ui.addresses.is_empty());
+    }
 
     /// Fast ticks follow the status's `running`; idle stays slow.
     #[test]
