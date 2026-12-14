@@ -3363,6 +3363,8 @@ mod tests_libops;
 #[cfg(test)]
 mod tests_library;
 #[cfg(test)]
+mod tests_library_state_files;
+#[cfg(test)]
 mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;

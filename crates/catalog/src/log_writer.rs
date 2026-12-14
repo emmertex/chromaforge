@@ -6,7 +6,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -113,10 +113,20 @@ impl LogWriter {
         await_reply(&rx, &claim, wait())
     }
 
+    /// Wait until what was handed over is on disk. A thread that is alive but slow (a stalled share) is a timeout, said
+    /// as one; only a thread that is gone is "stopped". (A flush only syncs: a late reply goes to a dropped sender, so
+    /// unlike a cut or a rewrite it needs no claim.)
     pub(crate) fn flush(&self) -> io::Result<()> {
         let (tx, rx) = channel();
         self.send(Msg::Flush(tx))?;
-        rx.recv_timeout(WAIT).map_err(|_| stopped())
+        match rx.recv_timeout(wait()) {
+            Ok(()) => Ok(()),
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the catalog log writer did not finish writing in time (a stalled drive or network share?); it is still working on it",
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
+        }
     }
 
     pub(crate) fn progress(&self) -> Progress {
@@ -216,6 +226,19 @@ impl Drop for LogWriteFault {
     }
 }
 
+/// (tests) Logs whose fsync fails (a drive that took the bytes into its cache and then errored).
+#[cfg(test)]
+pub(crate) static FAIL_SYNCS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn sync_fails(path: &Path) -> bool {
+    FAIL_SYNCS.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|p| p == path)
+}
+#[cfg(not(test))]
+fn sync_fails(_: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 pub(crate) static FAIL_REPLACES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -283,7 +306,8 @@ impl Log {
             return;
         }
         let Some(f) = self.file.as_ref() else { return };
-        match sync_file(f, true) {
+        let flushed = if sync_fails(&p.path) { Err(io::Error::other("the drive could not flush (test)")) } else { sync_file(f, true) };
+        match flushed {
             Ok(()) => self.synced = self.written,
             Err(e) => self.fail(p, e.to_string()),
         }
@@ -317,23 +341,15 @@ impl Log {
             if replace_fails(&p.path) {
                 return Err(io::Error::other("the share stopped answering (test)"));
             }
-            let mut f = crate::store::create_staging(&p.tmp)?;
-            f.write_all(data)?;
-            sync_file(&f, false)?;
-            drop(f);
-            std::fs::rename(&p.tmp, &p.path)?;
+            // the store's own sequence (temp synced, renamed; a temp left by a failure removed there)
+            crate::store::stage_and_publish(&p.tmp, &p.path, &mut |w| w.write_all(data))?;
             sync_dir(&p.dir);
             Ok(())
         })();
-        match &written {
-            Ok(()) => {
-                self.written = data.len() as u64;
-                self.synced = self.written;
-                self.failed = None;
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(&p.tmp);
-            }
+        if written.is_ok() {
+            self.written = data.len() as u64;
+            self.synced = self.written;
+            self.failed = None;
         }
         written
     }
@@ -414,6 +430,34 @@ mod tests {
         w.truncate(4).unwrap();
         assert_eq!(std::fs::read(dir.join("a.log")).unwrap(), b"one\n");
         drop(w);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A flush that waited too long for a thread that is alive but slow (a stalled share) says it timed out; only a
+    /// thread that is gone is "stopped". Fails (after the full [`WAIT`], and as "stopped") when the wait is not the
+    /// test-shortened one or the timeout is reported as a stop.
+    #[test]
+    fn a_flush_that_times_out_is_a_timeout_not_a_stopped_writer() {
+        let dir = std::env::temp_dir().join(format!("lcc-log-flush-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut w = LogWriter::start(&dir, "a.log", 0).unwrap();
+        w.append(b"one\n").unwrap();
+        w.flush().unwrap();
+        let hold = hold_log_writes_under(&dir);
+        w.append(b"two\n").unwrap(); // the thread waits on this one
+        WAIT_FOR_TEST.with(|c| c.set(Some(50)));
+        let e = w.flush().unwrap_err();
+        WAIT_FOR_TEST.with(|c| c.set(None));
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(!e.to_string().contains("stopped"), "{e}");
+        drop(hold);
+        w.flush().unwrap();
+        assert_eq!(w.progress().durable_len, 8, "the slow thread went on and got everything down");
+        // a thread that is gone is the other answer
+        w.close_for_test();
+        let e = w.flush().unwrap_err();
+        assert!(e.to_string().contains("stopped"), "{e}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

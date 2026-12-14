@@ -205,6 +205,40 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
     std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)
 }
 
+/// Stage what `fill` writes at `tmp` (a fresh file, never through a link at that name), flush it to disk, then rename it
+/// over `dest`; returns the length written. The copy of that sequence the catalog's own files share: the store's
+/// two writers and the log thread's rewrite ([`crate::log_writer`]) all come here, so what happens, and in which order
+/// (temp file synced BEFORE the rename: a rename that landed before its data would leave a zero-length or partial
+/// file after a power cut), is decided once for them. Not the only one: `safe_file::write_atomic` (settings, the
+/// library's state files, XMP) stages and renames with its own temp name, mode keeping and fault injection, and the
+/// optimise rewrite, the v3 migration and the backup folder's publish call `std::fs::rename` themselves, outside the
+/// order trace the durability tests read; folding those in changes their on-disk effects and is not done. On any `Err` `tmp` is removed and `dest` is as it was (a failed rename
+/// included). The caller syncs the folder, and says whether a failure of that is reported ([`not_durable`]) or not.
+pub(crate) fn stage_and_publish(tmp: &Path, dest: &Path, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+    use std::io::Write;
+    let staged = (|| {
+        let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, create_staging(tmp)?), n: 0 };
+        fill(&mut w)?;
+        w.flush()?;
+        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
+        crate::safe_file::sync_staged(&f, tmp)?;
+        Ok(w.n)
+        // (the file is closed here, before the rename: Windows)
+    })();
+    let n = match staged {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = crate::safe_file::rename_into_place(tmp, dest) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(n)
+}
+
 /// Max bytes read into memory for one catalog file.
 const MAX_READ: u64 = 8 << 30;
 
@@ -226,7 +260,6 @@ impl Store for FsStore {
     }
 
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // (after the appends handed over before). The thread renames and syncs the folder with no word of a
@@ -237,21 +270,9 @@ impl Store for FsStore {
         if self.appender.as_ref().is_some_and(|(n, _)| n == name) {
             self.appender = None;
         }
-        let tmp = self.path(&format!("{name}.tmp"));
-        let mut f = create_staging(&tmp)?;
         #[cfg(not(target_arch = "wasm32"))]
         let rewrites_stopped = self.stopped.as_ref().is_some_and(|(n, _)| n == name);
-        let written = (|| {
-            f.write_all(data)?;
-            sync_file(&f, false)
-        })();
-        // Close before rename (Windows).
-        drop(f);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        std::fs::rename(&tmp, self.path(name))?;
+        stage_and_publish(&self.path(&format!("{name}.tmp")), &self.path(name), &mut |w| w.write_all(data))?;
         #[cfg(not(target_arch = "wasm32"))]
         if rewrites_stopped {
             self.stopped = None;
@@ -269,28 +290,11 @@ impl Store for FsStore {
     }
 
     fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        use std::io::Write;
         self.stop_log(name);
         if self.appender.as_ref().is_some_and(|(n, _)| n == name) {
             self.appender = None;
         }
-        let tmp = self.path(&format!("{name}.tmp"));
-        let written = (|| {
-            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, create_staging(&tmp)?), n: 0 };
-            fill(&mut w)?;
-            w.flush()?;
-            let f = w.inner.into_inner().map_err(|e| e.into_error())?;
-            sync_file(&f, false)?;
-            Ok(w.n)
-        })();
-        let n = match written {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        std::fs::rename(&tmp, self.path(name))?;
+        let n = stage_and_publish(&self.path(&format!("{name}.tmp")), &self.path(name), fill)?;
         self.sync_dir_published()?;
         Ok(n)
     }
@@ -508,6 +512,59 @@ mod tests_sync_dir {
             std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp")).collect();
         v.sort();
         v
+    }
+
+    /// The durability order of the store's writes (issue #134): the temp file's data is flushed BEFORE the rename, the
+    /// folder after it. A kill after a rename that preceded the data flush leaves a zero-length or partial snapshot;
+    /// the sync counters can't see the order, [`trace`](crate::safe_file::trace) does. Covers both store writers and
+    /// the log thread's rewrite (which syncs the folder itself, and then the store does again where it is reported).
+    #[test]
+    fn a_store_write_syncs_the_file_then_renames_then_syncs_the_folder() {
+        use crate::safe_file::trace::{Step::*, under};
+        let atomic = [SyncTemp, Rename, SyncDir];
+        let dir = tmp("order-data");
+        let mut store = FsStore::open(&dir).unwrap();
+        store.write_atomic("catalog.snap", b"one").unwrap();
+        assert_eq!(under(&dir), atomic, "write_atomic");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = tmp("order-with");
+        let mut store = FsStore::open(&dir).unwrap();
+        store.write_atomic_with("catalog.snap", &mut |w| w.write_all(b"one")).unwrap();
+        assert_eq!(under(&dir), atomic, "write_atomic_with");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = tmp("order-log");
+            let mut store = FsStore::open(&dir).unwrap();
+            store.append("catalog.log", b"one\n").unwrap();
+            store.flush("catalog.log").unwrap();
+            let before = under(&dir).len();
+            store.write_atomic("catalog.log", b"").unwrap();
+            assert_eq!(
+                under(&dir).get(before..),
+                Some(&[SyncTemp, Rename, SyncDir, SyncDir][..]),
+                "the log thread's rewrite, then the store's own folder sync"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A rename that fails (here: the name is a folder with something in it) leaves the old content and no temp file,
+    /// on both writers; they used to leave `<name>.tmp` behind (only a failed write cleaned up).
+    #[test]
+    fn a_failed_rename_leaves_no_temp_file_behind() {
+        let dir = tmp("rename-fails");
+        let mut store = FsStore::open(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("a.snap")).unwrap();
+        std::fs::write(dir.join("a.snap").join("keep"), b"x").unwrap();
+        let e = store.write_atomic("a.snap", b"new").unwrap_err();
+        assert!(!published_not_durable(&e), "nothing was published: {e}");
+        assert!(store.write_atomic_with("a.snap", &mut |w| w.write_all(b"new")).is_err());
+        assert!(dir.join("a.snap").join("keep").is_file(), "the target is as it was");
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A directory that can't be synced is an error of the helper (the directory is gone: nothing to open).
