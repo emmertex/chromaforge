@@ -2313,44 +2313,129 @@ fn burst_params(p: &Value, cmd_name: &str) -> Result<(f64, f32)> {
     Ok((num("burstGap", BURST_GAP, MAX_GAP)?, num("similarity", SAME, 1.0)? as f32))
 }
 
-/// Cache the signatures of `ids` that are not cached yet (by content key). The thumbnail-level sources are decoded
-/// side by side, each once, a few photos at a time ([`Session::sources_now`] holds them all until it returns);
-/// a photo that can't be read gets none and is tried again by the caller (upstream #3613).
-fn compute_signatures(s: &mut Session, ids: impl Iterator<Item = PhotoId>) {
-    let mut keys = HashSet::new();
-    let mut todo = Vec::new();
-    for id in ids {
-        let Some(p) = s.catalog.photo(id) else { continue };
-        let key = crate::media::content_key(p);
-        if s.signatures.contains_key(&key) || !keys.insert(key) {
-            continue;
+/// The query belongs to the originally clicked photo even if selection changes mid-scan.
+pub struct SimilarRun {
+    id: PhotoId,
+    params: Value,
+    rx: Receiver<Vec<(String, [f32; 64])>>,
+    task: TaskGuard,
+}
+
+// Version both the descriptor and its encoding. Keep full precision for threshold comparisons.
+fn frame_signature(frame: &StackFrame, cache: &PreviewCache) -> std::result::Result<[f32; 64], String> {
+    let key = lcc_preview::Hasher128::new().str("find-similar-v1").str(&frame.stamp).finish();
+    if let Some(bytes) = cache.get_data(key)
+        && bytes.len() == 256
+    {
+        let mut sig = [0.; 64];
+        for (v, b) in sig.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *v = f32::from_le_bytes(*b);
         }
-        todo.push(id);
-    }
-    let batch = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_mul(2).max(4);
-    for chunk in todo.chunks(batch) {
-        for (id, loaded) in s.sources_now(chunk, crate::media::SourceLevel::Thumb) {
-            let (Ok((image, _)), Some(key)) = (loaded, s.catalog.photo(id).map(|p| crate::media::content_key(p))) else { continue };
-            s.signatures.insert(key, lcc_pipeline::cull::signature(&image));
+        if sig.iter().all(|v| v.abs() <= 1.0) {
+            return Ok(sig);
         }
     }
+    let src = frame.source.load()?;
+    let sig = lcc_pipeline::cull::signature(&src);
+    if cache.disk().is_some() {
+        cache.put_data(key, &sig.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    }
+    Ok(sig)
+}
+
+fn measure_similar(frames: Vec<StackFrame>, cache: &PreviewCache, task: &TaskHandle) -> Vec<(String, [f32; 64])> {
+    use rayon::prelude::*;
+    let mut results = Vec::new();
+    for chunk in frames.chunks(LANES) {
+        if task.is_cancelled() {
+            break;
+        }
+        let batch: Vec<_> = chunk
+            .par_iter()
+            .filter_map(|frame| match frame_signature(frame, cache) {
+                Ok(sig) => {
+                    task.item_done();
+                    Some((frame.stamp.clone(), sig))
+                }
+                Err(e) => {
+                    task.item_failed(&e);
+                    None
+                }
+            })
+            .collect();
+        results.extend(batch);
+    }
+    results
 }
 
 fn find_similar(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.findSimilar";
-    let id = s.photo_or_active(p, C)?;
-    let min = p.get("similarity").and_then(Value::as_f64).unwrap_or(0.8) as f32;
-    let all: Vec<PhotoId> = s.catalog.photos().filter(|q| q.in_library()).map(|q| q.id).collect();
-    compute_signatures(s, std::iter::once(id).chain(all.iter().copied()));
-    let sig = |s: &mut Session, id: PhotoId| -> Option<[f32; 64]> {
-        let key = s.catalog.photo(id).map(|p| crate::media::content_key(p))?;
-        if let Some(v) = s.signatures.get(&key) {
-            return Some(*v);
+    if p.get("pump") == Some(&Value::Bool(true)) {
+        let Some(run) = s.similar.take() else { return Ok(json!({"active":false})) };
+        match run.rx.try_recv() {
+            Ok(results) => {
+                // The grid reports the match count. Keep Activity's summary for failures or cancellation.
+                if !run.task.is_cancelled() && results.len() as u64 == run.task.done() {
+                    run.task.reports_itself();
+                }
+                s.signatures.extend(results);
+            }
+            Err(TryRecvError::Empty) => {
+                s.similar = Some(run);
+                return Ok(json!({"active":true}));
+            }
+            Err(TryRecvError::Disconnected) => return Err(bad(C, "similarity worker stopped")),
         }
-        let src = s.source_now(id, crate::media::SourceLevel::Thumb).ok()?;
-        let v = lcc_pipeline::cull::signature(&src);
-        s.signatures.insert(key, v);
-        Some(v)
+        if run.task.is_cancelled() {
+            return Ok(json!({"cancelled":true}));
+        }
+        return similar_results(s, run.id, &run.params);
+    }
+    if s.similar.is_some() {
+        return Err(bad(C, "a similarity search is already running"));
+    }
+    let id = s.photo_or_active(p, C)?;
+    let mut keys = HashSet::new();
+    let mut frames = Vec::new();
+    // Prefer the requested original when several records have the same content key.
+    for photo in s.catalog.photo(id).into_iter().chain(s.catalog.photos().filter(|q| q.in_library())) {
+        let stamp = crate::media::content_key(photo);
+        if !s.signatures.contains_key(&stamp) && keys.insert(stamp.clone()) {
+            let source = s.media.source_ref(photo, crate::media::SourceLevel::Thumb);
+            frames.push(StackFrame { id: photo.id, stamp, source });
+        }
+    }
+    if !frames.is_empty() {
+        let cache = Arc::clone(&s.media.rendered);
+        let task = s.activity.start_batch("findSimilar", "Find Similar Photos", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        task.progress(0, frames.len() as u64);
+        let handle = task.handle();
+        if !cfg!(target_arch = "wasm32") && p.get("wait") == Some(&Value::Bool(false)) {
+            let (tx, rx) = channel();
+            std::thread::Builder::new()
+                .name("find-similar".into())
+                .spawn(move || {
+                    let _ = tx.send(measure_similar(frames, &cache, &handle));
+                })
+                .map_err(|e| bad(C, e.to_string()))?;
+            s.similar = Some(SimilarRun { id, params: p.clone(), rx, task });
+            return Ok(json!({"active":true}));
+        }
+        s.signatures.extend(measure_similar(frames, &cache, &handle));
+        if task.is_cancelled() {
+            return Ok(json!({"cancelled":true}));
+        }
+    }
+    similar_results(s, id, p)
+}
+
+fn similar_results(s: &mut Session, id: PhotoId, p: &Value) -> Result<Value> {
+    const C: &str = "library.findSimilar";
+    let min = p.get("similarity").and_then(Value::as_f64).unwrap_or(0.8) as f32;
+    let all = s.catalog.photos().filter(|q| q.in_library()).map(|q| q.id);
+    let sig = |s: &Session, id: PhotoId| {
+        let key = crate::media::content_key(s.catalog.photo(id)?);
+        s.signatures.get(&key).copied()
     };
     let me = sig(s, id).ok_or_else(|| super::bad(C, "can't read the photo"))?;
     let mut hits: Vec<(PhotoId, f32)> = Vec::new();
@@ -2406,7 +2491,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Similar Photos",
             ["Library"],
             None,
-            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)}: photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}]}",
+            "{id?, similarity?: 0..1 (0.8), filter?: bool (true), wait?: bool (true), pump?: bool}: wait false starts a cancellable native scan on cache misses; poll with pump true while active. Finds photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}]}",
             always,
             find_similar
         ),
