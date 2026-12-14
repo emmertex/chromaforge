@@ -42,7 +42,12 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     // the right column leaves the left its minimum
     let has_left = edge_visible(app, Edge::Left);
     let left_min = if has_left { crate::state::LEFT_WIDTH.min } else { 0.0 };
-    let (side, side_max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+    let has_right = edge_visible(app, Edge::Right);
+    let (side, side_max) = if has_right {
+        crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min)
+    } else {
+        (Rect::from_min_max(area.right_top(), area.right_bottom()), 0.0)
+    };
     if has_left {
         let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
         register(ui.ctx(), "map:left", left);
@@ -62,9 +67,11 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     let bar = Rect::from_min_max(area.min, pos2(side.left(), area.top() + BAR_H));
     let map = Rect::from_min_max(pos2(area.left(), bar.bottom()), pos2(side.left(), area.bottom()));
     super::side::bar(app, ui, bar);
-    super::side::panel(app, ui, side);
-    if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max) {
-        app.ui.set_side_width(false, d);
+    if has_right {
+        super::side::panel(app, ui, side);
+        if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max) {
+            app.ui.set_side_width(false, d);
+        }
     }
     if map.width() > 10.0 && map.height() > 10.0 {
         canvas(app, ui, map);

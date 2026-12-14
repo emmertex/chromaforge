@@ -442,6 +442,8 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_keys;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panels;
