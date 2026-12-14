@@ -211,6 +211,12 @@ mod tests {
         s.look(l.iter().map(|(k, n)| (*k, Sig::sized(*n)))).into_iter().map(|(k, _)| k).collect()
     }
 
+    /// The smallest gap a platform's `SystemTime` tells apart: 1 ns everywhere except Windows,
+    /// where `SystemTime` counts FILETIME's 100 ns intervals and a `Duration`'s sub-interval part
+    /// is truncated (`checked_dur2intervals`), so `t - 1 ns` is `t` itself there. The boundary
+    /// tests step by this tick, which is the same boundary on every platform.
+    const TICK: Duration = if cfg!(windows) { Duration::from_nanos(100) } else { Duration::from_nanos(1) };
+
     #[test]
     fn a_file_settles_once_two_looks_agree_and_is_not_empty() {
         let mut s = Settle::default();
@@ -272,7 +278,7 @@ mod tests {
         assert!(s.look_at([("a", sig)], written).is_empty(), "first sight");
         assert!(s.look_at([("a", sig)], written).is_empty(), "a second look at once: written just now");
         assert!(s.pending(), "still waiting");
-        assert!(s.look_at([("a", sig)], written + QUIET - Duration::from_nanos(1)).is_empty(), "a nanosecond short");
+        assert!(s.look_at([("a", sig)], written + QUIET - TICK).is_empty(), "a tick short of the window");
         assert_eq!(s.look_at([("a", sig)], written + QUIET).len(), 1, "quiet for the whole window");
         assert!(!s.pending());
         // written again while it waited: the new time is a new signature
@@ -323,9 +329,9 @@ mod tests {
             let Retry::After(t) = r.failed_at(&"a", now) else { panic!("attempt {n} must retry") };
             waits.push(t.duration_since(now).unwrap().as_secs());
             assert!(!r.due(&"a", now), "waiting");
-            assert!(!r.due(&"a", t - Duration::from_nanos(1)), "a nanosecond short");
+            assert!(!r.due(&"a", t - TICK), "a tick short");
             assert!(r.due(&"a", t), "at the time");
-            assert!(r.due(&"a", t + Duration::from_nanos(1)), "past it");
+            assert!(r.due(&"a", t + TICK), "past it");
         }
         assert_eq!(waits, [4, 8, 16, 32, 64, 128], "doubling");
         assert_eq!(r.attempts(&"a"), MAX_ATTEMPTS - 1, "just below the bound");
