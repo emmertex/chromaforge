@@ -1472,8 +1472,11 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
             log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
         }
     }
-    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing was added)
+    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing
+    // was added, nor for an Auto Import: its numbering is its own and starts at 1, so storing it
+    // would move the Import dialog's Start at, possibly backwards)
     if !task.cancelled
+        && !task.auto
         && task.imported > 0
         && let Some(next) = task.rename_next
     {

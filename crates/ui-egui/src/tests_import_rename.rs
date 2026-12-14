@@ -1,5 +1,6 @@
 //! The import dialog's "Start at": the number `{seq}` starts at goes out as `renameStart`, an import with renaming
-//! leaves the next number for the following import, and an import preset doesn't carry it.
+//! leaves the next number for the following import, an Auto Import leaves it alone, and an import preset doesn't
+//! carry it.
 
 use std::path::Path;
 use std::time::Duration;
@@ -120,4 +121,29 @@ fn an_import_preset_does_not_carry_the_start_number() {
     let back = crate::import_tab::ImportSettings::from_preset("p", &preset);
     assert_eq!(back.opts.rename, "Shot-{seq}");
     assert_eq!(back.opts.rename_start, 0, "a preset gives the default start");
+}
+
+#[test]
+fn an_auto_import_does_not_move_the_dialogs_start_number() {
+    let dir = lcc_testkit::TempDir::new("lc-import-rename-auto");
+    let (src, dest) = (dir.join("src"), dir.join("dest"));
+    let (a, b) = (src.join("a.png"), src.join("b.png"));
+    png(&a, 1);
+    png(&b, 2);
+    let mut h = session(&dir);
+    h.app.ui.settings.import_tab.opts.rename_start = 50;
+    // Auto Import's params come from the auto options: they carry the rename template but no
+    // renameStart, so its own numbering starts at 1 and is its own.
+    let params = json!({
+        "mode": "copy",
+        "onDeleted": "skip",
+        "destination": dest.to_string_lossy().into_owned(),
+        "organize": "flat",
+        "rename": "Auto-{seq:3}",
+    });
+    let undo0 = h.app.session.undo.len();
+    h.app.import = Some(ImportTask::new(vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()], params, undo0, false).auto());
+    assert!(h.step_until(T, |h| h.app.import.is_none()), "the auto import ends");
+    assert_eq!(names(&dest), ["Auto-001.png", "Auto-002.png"], "the auto import numbers from 1");
+    assert_eq!(h.app.ui.settings.import_tab.opts.rename_start, 50, "the dialog's Start at stays put");
 }
