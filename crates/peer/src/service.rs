@@ -983,10 +983,55 @@ fn note_name(inner: &Inner, device_id: &str, name: &str) {
     }
 }
 
-/// The socket address of a manual "host:port": IPv4 first, else IPv6. Blocks on DNS.
+/// How long a manual address's hostname may take to resolve before the check gives up.
+const RESOLVE_WITHIN: Duration = Duration::from_secs(3);
+/// How many hostname lookups may be outstanding at once: a lookup that times out keeps running
+/// on its helper thread until the OS resolver gives up, so only this many are left to do that.
+const MAX_LOOKUPS: usize = 4;
+/// The lookups running on helper threads now.
+static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// The socket address of a manual "host:port": IPv4 first, else IPv6. An IP literal is used as
+/// is; a hostname is looked up for at most `RESOLVE_WITHIN`.
 fn resolve(address: &str) -> std::io::Result<SocketAddr> {
     use std::net::ToSocketAddrs as _;
-    let all: Vec<SocketAddr> = address.to_socket_addrs()?.collect();
+    resolve_within(address, RESOLVE_WITHIN, &LOOKUPS, |a| a.to_socket_addrs().map(Iterator::collect))
+}
+
+/// `resolve` with the time limit, the count of outstanding lookups and the lookup itself given.
+/// The lookup runs on a helper thread that is left to finish by itself after a timeout; at
+/// `MAX_LOOKUPS` outstanding, this fails at once instead of starting another.
+fn resolve_within(
+    address: &str,
+    timeout: Duration,
+    outstanding: &'static AtomicUsize,
+    lookup: impl FnOnce(&str) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> std::io::Result<SocketAddr> {
+    if let Ok(a) = address.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    /// Counts one outstanding lookup until dropped (also if the lookup panics).
+    struct Slot(&'static AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if outstanding.fetch_add(1, Ordering::AcqRel) >= MAX_LOOKUPS {
+        outstanding.fetch_sub(1, Ordering::AcqRel);
+        return Err(std::io::Error::other(format!("too many hostname lookups still running; not resolving {address}")));
+    }
+    let slot = Slot(outstanding);
+    let (tx, rx) = channel();
+    let name = address.to_string();
+    std::thread::Builder::new().name("peer-resolve".into()).spawn(move || {
+        let _slot = slot;
+        let _ = tx.send(lookup(&name));
+    })?;
+    let all = match rx.recv_timeout(timeout) {
+        Ok(found) => found?,
+        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out resolving {address}"))),
+    };
     all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().ok_or_else(|| std::io::Error::other("no address"))
 }
 
@@ -1036,7 +1081,11 @@ fn check_one_due(inner: &Arc<Inner>) {
         };
         match addr.map_err(Error::from).and_then(|a| check(&running.0, &peer, a).map(|()| a)) {
             Ok(a) if by_address => {
-                lock(&running.0.state).by_address.insert(peer.device_id.clone(), (a, Instant::now()));
+                // not if it was unpaired while this check ran: the entry would be inert until the next check
+                let paired = lock(&running.0.store).peers.iter().any(|p| p.device_id == peer.device_id);
+                if paired {
+                    lock(&running.0.state).by_address.insert(peer.device_id.clone(), (a, Instant::now()));
+                }
             }
             Ok(_) => {}
             Err(e) => {
