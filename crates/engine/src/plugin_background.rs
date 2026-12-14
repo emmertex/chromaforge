@@ -1308,8 +1308,10 @@ mod tests {
         }
     }
 
+    /// The names of a look's files under `root`, with `/` between the parts on every platform:
+    /// the paths a `PathBuf::join` builds carry the platform's own separator (`\` on Windows).
     fn names(l: &Listing, root: &Path) -> Vec<String> {
-        l.files.iter().map(|(p, _)| p.strip_prefix(root).unwrap().display().to_string()).collect()
+        l.files.iter().map(|(p, _)| p.strip_prefix(root).unwrap().display().to_string().replace(std::path::MAIN_SEPARATOR, "/")).collect()
     }
 
     /// Every way a single entry can fail to be examined is named as a gap (the entry's own path, or
