@@ -920,9 +920,12 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
 /// merged into one that is already there (an unreadable one is backed up first). A copy's sidecar
 /// also names what it was made from (`xmpMM:DerivedFrom`), so a re-import of the file stacks it.
 fn write_edit_sidecar(s: &mut Session, id: PhotoId, original: PhotoId) -> std::result::Result<(), String> {
-    s.settle_sidecar_writes().map_err(|e| e.to_string())?;
+    use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarSaveOutcome};
     let owners = crate::sidecar::StemOwners::among(&s.catalog, &[id]);
-    let saved = s.save_sidecar_with(id, &owners).map_err(|e| e.to_string())?;
+    let saved = match s.save_sidecar_settled(id, &owners, ForeignChange::Overwrite).map_err(|e| e.to_string())? {
+        SidecarSaveOutcome::Written(saved) => saved,
+        SidecarSaveOutcome::LeftAsIs => return Err(LEFT_AS_IS_REASON.to_string()),
+    };
     if id != original
         && let Some(packet) = (|| {
             let bytes = std::fs::read(&saved.path).ok()?;
@@ -937,8 +940,9 @@ fn write_edit_sidecar(s: &mut Session, id: PhotoId, original: PhotoId) -> std::r
         && lcc_catalog::safe_file::write_atomic(&saved.path, packet.as_bytes()).is_ok()
     {
         s.note_sidecar_write(&saved.path, packet.as_bytes());
+        // (the link rewrote the file the save had recorded the photo in step with)
+        s.record_xmp_stamps(&[id], false);
     }
-    s.record_xmp_stamps(&[id], false);
     Ok(())
 }
 

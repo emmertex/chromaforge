@@ -13,8 +13,11 @@
 //! Files live in [`Store`]s: a directory ([`FsStore`]) natively, or any implementation via [`Session::open_library_in`]
 //! (the browser build uses OPFS or IndexedDB).
 //!
-//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning: a crash loses at most
-//! the command in flight. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
+//! Every top-level [`Session::execute`] persists the ops it produced: with `wait_for_catalog_log` set (the control
+//! channel, the CLI) they are fsynced before it returns, so a crash loses at most the command in flight. Without it
+//! (the UI) `execute` returns once the log thread has the bytes, so a crash or power cut can lose what is still queued
+//! there; a failed write is learned at the next command or frame ([`Session::persist_if_dirty`]) and saved by a
+//! snapshot. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
 //! queued, every later save retries the queue ([`Session::unsaved`] reports it meanwhile). The log is compacted into a
 //! snapshot when it grows (see [`lcc_catalog::SnapshotPolicy`]; worker thread on native, see [`lcc_catalog::journal`])
 //! and on [`Session::close_library`].
@@ -394,6 +397,16 @@ impl Library {
     fn presets_failed(&mut self, why: impl std::fmt::Display) {
         self.presets_error = Some(format!("presets: {why}"));
         self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
+    /// Take in what the catalog's log thread made durable since, and keep a write it failed as the library's unsaved
+    /// error (the ops it lost count in [`Journal::lost`] until a snapshot saves them). Natively an append only hands
+    /// its bytes over, so this is where a full disk or a dropped share is learned.
+    fn poll_log(&mut self) {
+        if let Err(e) = self.journal.check_log() {
+            self.last_error = Some(e.to_string());
+            self.unsaved_error = Some(e.to_string());
+        }
     }
 
     /// A small file of the library's own (`people.json`): `None` when missing.
@@ -1312,12 +1325,9 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
-        if self.pending_log.is_empty()
-            && let Err(e) = lib.journal.check_log()
-        {
-            // a log write on its thread failed: the snapshot below saves what it lost
-            lib.last_error = Some(e.to_string());
-            lib.unsaved_error = Some(e.to_string());
+        if self.pending_log.is_empty() {
+            // a log write on its thread may have failed: the snapshot below saves what it lost
+            lib.poll_log();
         }
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
@@ -1424,10 +1434,34 @@ impl Session {
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
+        // A log write that failed on the log thread after the last command is learned here, not only by the next
+        // command (after the user's last edit nothing else would poll it).
+        if !backing_off
+            && self.pending_log.is_empty()
+            && let Some(lib) = self.library.as_mut()
+        {
+            lib.poll_log();
+        }
+        // ops a failed log write lost wait for a snapshot (written by `persist`)
+        let log_lost = self.library.as_ref().is_some_and(|l| l.journal.lost() > 0);
         // (also when a background save has news: a failure must be seen without waiting for a command)
         let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some()) || self.presets_save_outcome_ready();
-        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved) && !backing_off {
+        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_lost) && !backing_off {
+            // (the pause of an earlier failed attempt at saving lost ops is over: a success must clear the error)
+            if log_lost
+                && self.pending_log.is_empty()
+                && let Some(lib) = self.library.as_mut().filter(|l| l.presets_error.is_none())
+            {
+                lib.retry_at = None;
+            }
             let _ = self.persist();
+            // lost ops the snapshot could not save: retry after a pause, not on every frame (a snapshot of the whole
+            // catalog)
+            if let Some(lib) = self.library.as_mut()
+                && lib.journal.lost() > 0
+            {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
@@ -1454,9 +1488,11 @@ impl Session {
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
     pub fn unsaved(&self) -> Option<(usize, &str)> {
         let lib = self.library.as_ref()?;
-        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        // ops a failed log write lost count too, until a snapshot saves them: their queue was already cleared
+        let lost = usize::try_from(lib.journal.lost()).unwrap_or(usize::MAX);
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty() || lost > 0);
         let presets = lib.presets_error.as_deref();
-        let n = ops.map_or(0, |_| self.pending_log.len()) + usize::from(presets.is_some());
+        let n = ops.map_or(0, |_| self.pending_log.len().saturating_add(lost)).saturating_add(usize::from(presets.is_some()));
         ops.or(presets).map(|why| (n, why))
     }
 

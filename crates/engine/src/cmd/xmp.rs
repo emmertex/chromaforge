@@ -4,24 +4,21 @@ use lcc_catalog::{PhotoId, XmpStatus};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_selection, str_param};
-use crate::sidecar::{ReadItem, SidecarNaming};
+use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, ReadItem, SidecarNaming, SidecarSaveOutcome};
 use crate::sync::SyncSkipWhy;
 use crate::{Result, Session};
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
-    // an automatic write still queued would land after this one
-    s.settle_sidecar_writes()?;
     let mut written = Vec::new();
     let mut merged = Vec::new();
     let mut backups = Vec::new();
     let mut failed = Vec::new();
     let ids = s.targets(p)?;
     let owners = crate::sidecar::StemOwners::among(&s.catalog, &ids);
-    let mut stamped = Vec::new();
-    for id in ids {
-        match s.save_sidecar_with(id, &owners) {
-            Ok(r) => {
-                stamped.push(id);
+    // (an automatic write still queued would land after these: settled once, and each photo recorded in step with its file)
+    for (id, result) in s.save_sidecars_settled(&ids, &owners, ForeignChange::Overwrite)? {
+        match result {
+            Ok(SidecarSaveOutcome::Written(r)) => {
                 let path = r.path.display().to_string();
                 if r.merged {
                     merged.push(path.clone());
@@ -31,10 +28,10 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 written.push(path);
             }
+            Ok(SidecarSaveOutcome::LeftAsIs) => failed.push(json!({"id": id.0, "error": LEFT_AS_IS_REASON})),
             Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
         }
     }
-    s.record_xmp_stamps(&stamped, false);
     Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
 }
 

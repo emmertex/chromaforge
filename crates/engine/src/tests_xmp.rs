@@ -3036,3 +3036,29 @@ fn a_retried_write_records_the_photo_in_step() {
     assert!(std::fs::read_to_string(src.join("a.xmp")).unwrap().contains("<xmp:Rating>2</xmp:Rating>"), "the next edit is written");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A sidecar that isn't UTF-8 (a UTF-16 XMP packet, which the XMP spec allows and some Windows tools write) is read as
+/// "no packet", and a save replaces it: the original bytes are kept first, byte for byte, as the backup. Pins the
+/// reader/writer asymmetry (whether such a file should be refused instead is a decision, not an accident of this test).
+#[test]
+fn a_sidecar_that_is_not_utf8_is_kept_byte_for_byte_as_the_backup_before_it_is_replaced() {
+    let src = temp_dir("utf16-sidecar");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"2\"/></rdf:RDF></x:xmpmeta>".encode_utf16() {
+        utf16.extend(u.to_le_bytes());
+    }
+    std::fs::write(src.join("a.xmp"), &utf16).unwrap();
+    let path = s.catalog.photo(id).and_then(|p| crate::sidecar::file_path(p)).unwrap().to_string();
+    assert_eq!(crate::sidecar::read_packet(&path, lcc_catalog::MediaKind::Image, crate::sidecar::SidecarNaming::Stem), None, "read as no packet");
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let backup = r["backups"][0]["backup"].as_str().unwrap().to_string();
+    assert!(backup.contains("a.xmp.bak-"), "{r}");
+    assert_eq!(std::fs::read(&backup).unwrap(), utf16, "the backup holds the original bytes");
+    assert_eq!(lcc_meta::parse_xmp(&std::fs::read_to_string(src.join("a.xmp")).unwrap()).unwrap().metadata.rating, Some(4));
+    let _ = std::fs::remove_dir_all(&src);
+}
