@@ -118,3 +118,48 @@ fn wb_selector_shows_a_loupe_picks_on_a_click_and_w_and_the_wheel_work_it() {
     assert_eq!(h.app.ui.zoom, zoom, "and doesn't zoom");
     assert_eq!(h.app.ui.tool, "wbPicker", "still armed");
 }
+
+/// Lightroom Classic's preview: while the selector hovers the photo, the Navigator shows it with the white balance
+/// a click there would set. Nothing is committed until the click, which sets that same white.
+#[test]
+fn the_navigator_previews_the_white_balance_under_the_selector() {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[2];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
+    h.app.ui.view = ViewMode::Detail;
+    h.request("ui.set", json!({"leftPanel": true}), T);
+    h.settle(SETTLE);
+    let shown = |h: &Headless, w: &str| h.app.widgets.iter().any(|(id, _)| id == w);
+    assert!(shown(&h, "navigator:image"), "the Navigator is on screen");
+    let develop = h.app.session.catalog.photo(id).map(|p| p.develop.clone());
+    let history = h.app.run("history.list", json!({})).ok();
+
+    h.request("engine.execute", json!({"command": "tool.wbPicker", "params": {}}), T);
+    h.settle(SETTLE);
+    assert!(!shown(&h, "navigator:wbPreview"), "nothing to preview before the pointer is over the photo");
+    let pos = h.app.image_rect.expect("photo on screen").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.settle(SETTLE);
+    let hover = h.app.wb_hover.expect("the selector reads the spot under it");
+    let white = hover.white.expect("a readable spot");
+    assert!(shown(&h, "navigator:wbPreview"), "the Navigator shows the preview");
+    let tex = h.app.renderer.textures.get(&crate::render::Slot::NavHover).expect("its render");
+    assert_eq!(tex.photo, id);
+    assert_eq!(h.app.session.catalog.photo(id).map(|p| p.develop.clone()), develop, "nothing changes while hovering");
+    assert_eq!(h.app.run("history.list", json!({})).ok(), history, "and no history step");
+
+    // off the photo: the thumbnail again
+    h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    h.settle(SETTLE);
+    assert!(h.app.wb_hover.is_none() && !shown(&h, "navigator:wbPreview"), "off the photo, no preview");
+
+    // the click sets what was previewed
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.settle(SETTLE);
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.catalog.photo(id).map(|p| (p.develop.wb.temp, p.develop.wb.tint)), Some(white));
+    assert!(!shown(&h, "navigator:wbPreview") && h.app.wb_hover.is_none(), "the selector put away, the preview goes");
+}

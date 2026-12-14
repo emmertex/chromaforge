@@ -1324,6 +1324,10 @@ pub struct LccApp {
     /// The look the loupe shows while the pointer rests on a preset or profile (set by the
     /// panels each frame; nothing is committed, no history entry).
     pub hover_preview: Option<HoverPreview>,
+    /// The White Balance Selector hovering the photo: the spot and what a click there would set, for the
+    /// Navigator's preview (as Lightroom Classic's). Kept by the loupe while it hovers (the Navigator, drawn first,
+    /// reads the last frame's), gone when the pointer leaves the photo or the selector is put away.
+    pub wb_hover: Option<WbHover>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
@@ -1677,6 +1681,7 @@ impl LccApp {
             last_export_result: None,
             modern_sheets: Default::default(),
             hover_preview: None,
+            wb_hover: None,
             clipping_preview: false,
             clipping_hover: None,
             window_is_fullscreen: false,
@@ -3921,6 +3926,16 @@ pub fn now_ms() -> f64 {
 }
 
 /// Whether the settings render in black & white.
+/// Where the White Balance Selector hovers ([`LccApp::wb_hover`]): the photo, the spot (normalised, oriented), the
+/// sample size, and the white balance a click there would set (`None`: the spot is too dark or too bright).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WbHover {
+    pub photo: lcc_catalog::PhotoId,
+    pub at: (f32, f32),
+    pub sample: u32,
+    pub white: Option<(f64, f64)>,
+}
+
 /// A temporary look for the loupe (hovering a preset or profile).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverPreview {

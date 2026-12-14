@@ -3,6 +3,7 @@ use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
 use crate::LccApp;
+use crate::render::Slot;
 use crate::state::{ViewMode, ZOOM_LEVELS, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
@@ -142,10 +143,19 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         (inner.width(), inner.width() / aspect)
     };
     let img = Rect::from_center_size(inner.center(), vec2(iw, ih));
-    match app.renderer.thumb(id) {
-        Some(tex) => p.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE),
-        None => p.rect_filled(img, 0.0, Color32::from_gray(40)),
-    };
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    if wb_preview(app, ui, id, img) {
+        let tex = app.renderer.textures.get(&Slot::NavHover).filter(|t| t.photo == id).map(|t| t.id());
+        if let Some(tex) = tex {
+            p.image(tex, img, uv, Color32::WHITE);
+            register(ui.ctx(), "navigator:wbPreview", img);
+        }
+    } else {
+        match app.renderer.thumb(id) {
+            Some(tex) => p.image(tex.id(), img, uv, Color32::WHITE),
+            None => p.rect_filled(img, 0.0, Color32::from_gray(40)),
+        };
+    }
     register(ui.ctx(), "navigator:image", img);
     if app.ui.view == ViewMode::Detail
         && let Some(v) = visible(ui.ctx()).filter(|v| v.width() < 0.999 || v.height() < 0.999)
@@ -162,4 +172,26 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         pan_to(app, (q.x - img.left()) / img.width().max(1.0), (q.y - img.top()) / img.height().max(1.0));
     }
+}
+
+/// While the White Balance Selector hovers a readable spot of the photo, the Navigator shows the photo with the
+/// white balance a click there would set, as Lightroom Classic does ([`LccApp::wb_hover`], set by the loupe). It
+/// asks for that render ([`Slot::NavHover`]: in the background, the newest request replacing a waiting one; the
+/// same white again is the same job, so a pointer at rest asks nothing) and says whether the render is there to
+/// draw. Until the first one arrives, and off the photo, the thumbnail shows.
+fn wb_preview(app: &mut LccApp, ui: &egui::Ui, id: lcc_catalog::PhotoId, img: Rect) -> bool {
+    if app.ui.tool != "wbPicker" || app.ui.view != ViewMode::Detail {
+        app.wb_hover = None;
+        return false;
+    }
+    let Some((temp, tint)) = app.wb_hover.filter(|h| h.photo == id).and_then(|h| h.white) else {
+        return false;
+    };
+    let settings = lcc_engine::cmd::with_picked_wb(&app.session, id, temp, tint);
+    let ppp = ui.ctx().pixels_per_point();
+    let (w, h) = (((img.width() * ppp).ceil() as usize).max(8), ((img.height() * ppp).ceil() as usize).max(8));
+    if let Some(job) = app.session.preview_job(id, w, h, true, &settings) {
+        app.renderer.request(Slot::NavHover, job, 100);
+    }
+    app.renderer.textures.get(&Slot::NavHover).is_some_and(|t| t.photo == id)
 }

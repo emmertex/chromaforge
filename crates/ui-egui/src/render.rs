@@ -89,6 +89,9 @@ pub enum Slot {
     /// The loupe while hovering a preset or profile: the photo with the hovered look (nothing is
     /// committed).
     Hover,
+    /// The Navigator while the White Balance Selector hovers the photo: the photo with the white balance a click
+    /// there would set (Lightroom Classic's preview; nothing is committed).
+    NavHover,
     /// An import candidate's thumbnail in the import review dialog (by index).
     Import(u32),
     /// A duplicate group member's thumbnail in the Find Duplicates window (by index).
@@ -394,7 +397,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
         _ => s,
     };
     let idle_rank = |s: Slot| match view_slot(s) {
-        Slot::Hover => 0,
+        Slot::Hover | Slot::NavHover => 0,
         Slot::Compare(_) => 2,
         Slot::Second => 3,
         _ => 5,
@@ -655,7 +658,7 @@ impl Slot {
     /// An interactive view of the open photo: slider drags redo only the stages they feed, and a
     /// draft that finishes late still replaces older pixels.
     pub fn is_view(self) -> bool {
-        matches!(self, Slot::Main | Slot::Window(_) | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::HdrView(_))
+        matches!(self, Slot::Main | Slot::Window(_) | Slot::Before | Slot::Hover | Slot::NavHover | Slot::HdrHistogram | Slot::HdrView(_))
     }
 }
 
@@ -972,7 +975,7 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
+        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::NavHover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
@@ -2555,6 +2558,7 @@ impl Renderer {
                         | Slot::QuickFull
                         | Slot::QuickAhead(_)
                         | Slot::Hover
+                        | Slot::NavHover
                         | Slot::Before
                         | Slot::Compare(_)
                         | Slot::Second
