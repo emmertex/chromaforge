@@ -21,6 +21,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 
 ## Transport, auth & timeouts
 
+- **Start**: `--control PORT` / `CHROMAFORGE_CONTROL_PORT`, or Settings ▸ Connections ▸ External Control (`app.externalControl {enabled?, port?}`; default port 19481, a free one when taken), which opens the same channel on every start, closes it and its open connections when switched off or moved, and removes the token file on a clean quit. A port from the command line wins; the setting then reports `byCommandLine`. A channel opened by the setting doesn't keep photo pixels for headless `ui.screenshot` (start with `--control` for that).
 - **Auth**: 32-byte (64-hex) token via `--control-token HEX` / `CHROMAFORGE_CONTROL_TOKEN`, or generated into `<config>/control-token-<port>` (0600 on Unix; printed to stderr if `CHROMAFORGE_CONFIG_DIR=""`). Non-`auth` first line or bad token replies error and closes socket. Clients: `lcc-cli run --connect`, `lcc-cli mcp --connect`, `docs/showcase/run.py`.
 - **Limits**: max 16 concurrent clients; line ≤4 MiB; every line must be a UTF-8 JSON object with string `method` (rejects HTTP requests immediately and closes socket).
 - **Timeouts**:

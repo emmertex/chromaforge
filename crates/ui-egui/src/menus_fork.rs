@@ -40,7 +40,11 @@ const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), (
 
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
-const WINDOW_COMMANDS: &[UiCommand] = &[("app.backgroundClicks", "Click Through", None, ""), ("view.masksDetached", "Detach Mask List", None, "")];
+const WINDOW_COMMANDS: &[UiCommand] = &[
+    ("app.backgroundClicks", "Click Through", None, ""),
+    ("view.masksDetached", "Detach Mask List", None, ""),
+    ("app.externalControl", "External Control", None, ""),
+];
 
 const EDIT_SECTIONS: &[UiCommand] = &[
     ("section.levels", "Levels", None, "Window>Edit Sections"),
@@ -193,6 +197,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             }
             Ok(json!({"accept": app.ui.settings.accept_background_clicks}))
         }
+        "app.externalControl" => crate::control_channel::command(app, p),
         "view.masksDetached" => {
             match p.get("on") {
                 None | Some(Value::Null) => app.ui.settings.masks_detached = !app.ui.settings.masks_detached,
@@ -374,4 +379,6 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| (id == "publish.now").then(|| publish_now_enabled(app)))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
+        // only where the host can open a control port
+        .or_else(|| (id == "app.externalControl").then(|| app.services.control_listener.is_some()))
 }
