@@ -1,0 +1,870 @@
+//! `crate::restore`: plan, stage, apply, finish, roll back and undo, against a library and a backup of it that differ in
+//! every kind of file a restore treats differently, with a crash injected at every file-system operation.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::library::{BACKUPS_DIR, CatalogSettings};
+use crate::lineage;
+use crate::lock::LibraryLock;
+use crate::manifest::{self, MANIFEST_FILE};
+use crate::restore::{self, Action, RestoreError, plan_and_stage};
+use crate::restore_apply::{self, apply, finish, pending_restore, roll_back, undo, undo_refusal};
+use crate::restore_journal::{self as rj, Direction, JOURNAL_FILE, JournalState, Restored};
+use crate::tests_v4::{Scratch, photo};
+use crate::upgrade_backup::CopyControl;
+use crate::*;
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) {
+    let at = dir.join(name);
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(at, bytes).unwrap();
+}
+
+fn read(dir: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+struct World {
+    s: Scratch,
+    lib: PathBuf,
+    backup: PathBuf,
+}
+
+impl World {
+    fn fresh_copy(&self, tag: &str) -> World {
+        let s = Scratch::new(tag);
+        let lib = s.path().join("lib");
+        copy_tree(&self.lib, &lib);
+        let backup = lib.join(BACKUPS_DIR).join(self.backup.file_name().unwrap());
+        World { s, lib, backup }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (a, b) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&a, &b);
+        } else {
+            std::fs::copy(&a, &b).unwrap();
+        }
+    }
+}
+
+/// A library that holds, at the backup, every kind of file a restore treats differently, and a backup of it; then the library
+/// moves on, so that every one of them differs between the library and the backup.
+fn world(tag: &str) -> World {
+    let s = Scratch::new(tag);
+    let lib = s.path().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let (mut j, mut c, _) = Journal::open(Box::new(FsStore::open(&lib).unwrap())).unwrap();
+    for i in 0..3 {
+        let p = photo(&mut c, i);
+        let op = Op::AddPhoto { photo: Box::new(p) };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+    }
+    write(&lib, "people.json", b"people at the backup");
+    write(&lib, "prefs.json", b"prefs at the backup");
+    write(&lib, "face-scanned.bin", b"scanned at the backup");
+    write(&lib, "folder-stamps.json", b"stamps at the backup");
+    write(&lib, "genfill/7/a.lcpatch", b"patch at the backup");
+    write(&lib, "Profiles/look.cube", b"look at the backup");
+    write(&lib, "Interop/lightroom-index.json", b"index at the backup");
+    write(&lib, "Interop/archive.json", b"an archive of an import");
+    write(&lib, "ml-embeddings-a.bin", b"embeddings at the backup");
+    write(&lib, "face-embeddings-m.bin", b"faces at the backup");
+    write(&lib, "background-skipped.json", b"skipped at the backup");
+    write(&lib, "Immich/link/acct.json", b"cursor at the backup");
+    write(&lib, "Immich/downloads/x.jpg", b"a photo from the server");
+    write(&lib, "sync/replica.json", b"replica at the backup");
+    write(&lib, "thumbs/a.jpg", b"a thumbnail");
+    write(&lib, "Originals/IMG_1.nef", b"a photograph");
+    let made = j.backup(&c, &lib.join(BACKUPS_DIR), 0).unwrap();
+    // the library moves on
+    for i in 3..5 {
+        let p = photo(&mut c, i);
+        let op = Op::AddPhoto { photo: Box::new(p) };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+    }
+    write(&lib, "people.json", b"people after the backup");
+    write(&lib, "face-scanned.bin", b"scanned after the backup");
+    write(&lib, "folder-stamps.json", b"stamps after the backup");
+    write(&lib, "genfill/9/b.lcpatch", b"patch made after the backup");
+    write(&lib, "Interop/lightroom-index.json", b"index after the backup");
+    write(&lib, "ml-embeddings-a.bin", b"embeddings after the backup");
+    write(&lib, "ml-embeddings-b.bin", b"a second model's embeddings");
+    write(&lib, "face-embeddings-m.bin", b"faces after the backup");
+    write(&lib, "background-skipped.json", b"skipped after the backup");
+    write(&lib, "Immich/link/acct.json", b"cursor after the backup");
+    write(&lib, "Immich/link/other.json", b"another account's cursor");
+    write(&lib, "sync/replica.json", b"replica after the backup");
+    let mut settings = CatalogSettings::load(&lib);
+    settings.backup_dir = Some(PathBuf::from("/this/machine/backups"));
+    settings.last_backup = Some(1_700_000_000);
+    settings.backup_mark = Some("a mark".into());
+    settings.keep_backups = 3;
+    settings.save(&lib).unwrap();
+    drop(j);
+    drop(c);
+    World { s, lib, backup: made }
+}
+
+fn lock(dir: &Path) -> LibraryLock {
+    LibraryLock::acquire(dir, "test").expect("the library is not locked")
+}
+
+/// Every file under `dir` with its bytes, by path. The stamp is taken out of the names of the restore's folders, so that two
+/// runs compare; the lineage (random ids) and the lock are kept as a mark that they are there.
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn go(base: &Path, at: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(at).unwrap() {
+            let e = e.unwrap();
+            let path = e.path();
+            let rel = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = normalise(&rel);
+            if e.file_type().unwrap().is_dir() {
+                go(base, &path, out);
+            } else if rel.starts_with("catalog.lock") {
+                continue;
+            } else if rel == "lineage.json" || rel.ends_with("/lineage.json") {
+                out.insert(rel, b"<lineage>".to_vec());
+            } else if rel == JOURNAL_FILE || rel.ends_with("/restore.journal") {
+                out.insert(rel, b"<journal>".to_vec());
+            } else {
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    go(dir, dir, &mut out);
+    out
+}
+
+fn normalise(rel: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in rel.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let part = if let Some(rest) = part.strip_prefix("before-restore ") {
+            let _ = rest;
+            "before-restore".to_string()
+        } else if part.starts_with("restore-abandoned-") {
+            "restore-abandoned".to_string()
+        } else if part.starts_with(".restore-") {
+            ".restore-staging".to_string()
+        } else {
+            part.to_string()
+        };
+        out.push_str(&part);
+    }
+    out
+}
+
+fn without_staging(mut t: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    t.retain(|k, _| !k.starts_with(".restore-staging"));
+    t
+}
+
+/// Nothing is deleted: every file the library held is still in it, or in what the restore set aside, with its bytes. (A
+/// restore only ever renames.)
+fn every_original_survives(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) {
+    for (name, bytes) in before {
+        if name.ends_with("lineage.json") {
+            continue;
+        }
+        let kept = after.get(name) == Some(bytes) || after.get(&format!("before-restore/{name}")) == Some(bytes);
+        assert!(kept, "{name} is neither in the library nor set aside");
+    }
+}
+
+fn plan(w: &World) -> restore::Plan {
+    plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).expect("a plan")
+}
+
+fn the_restored_files_are_the_backups(w: &World) {
+    for name in ["people.json", "prefs.json", "face-scanned.bin", "folder-stamps.json", "Interop/lightroom-index.json", "catalog.redb"] {
+        assert_eq!(read(&w.lib, name), read(&w.backup, name), "{name} is the backup's");
+    }
+    assert_eq!(read(&w.lib, "genfill/7/a.lcpatch"), b"patch at the backup");
+    assert!(!w.lib.join("genfill/9").exists(), "the whole of genfill is the backup's: the fill made since is set aside with the folder");
+    assert_eq!(read(&w.lib, "Profiles/look.cube"), b"look at the backup");
+}
+
+#[test]
+fn a_restore_puts_the_backup_in_place_and_sets_the_libraries_own_aside() {
+    let w = world("rs-basic");
+    let before = tree(&w.lib);
+    let p = plan(&w);
+    let stamp = p.stamp().to_string();
+    let report = p.report().clone();
+    let applied = apply(p).unwrap();
+    assert_eq!(applied.stamp, stamp);
+    assert!(applied.lock.is_some(), "the lock comes back, so the library reopens with it in hand");
+
+    the_restored_files_are_the_backups(&w);
+    let after = tree(&w.lib);
+    every_original_survives(&before, &after);
+    // a name the backup does not have stays where it is
+    for stays in ["thumbs/a.jpg", "Originals/IMG_1.nef", "Interop/archive.json", "Immich/downloads/x.jpg"] {
+        assert_eq!(after.get(stays), before.get(stays), "{stays} stays");
+        assert!(!after.contains_key(&format!("before-restore/{stays}")), "{stays} is not set aside");
+    }
+    // the caches tied to the photo ids the catalog was lowered under are set aside, the ones the backup lacks
+    for aside in [
+        "ml-embeddings-a.bin",
+        "ml-embeddings-b.bin",
+        "face-embeddings-m.bin",
+        "background-skipped.json",
+        "sync/replica.json",
+        "Immich/link/acct.json",
+        "Immich/link/other.json",
+    ] {
+        assert!(!after.contains_key(aside), "{aside} is out of the library");
+        assert_eq!(after.get(&format!("before-restore/{aside}")), before.get(aside), "{aside} is set aside as it was");
+    }
+    // the backup's own copies came in over the library's, whose originals are aside
+    assert_eq!(after.get("before-restore/people.json").map(Vec::as_slice), Some(&b"people after the backup"[..]));
+    assert_eq!(after.get("before-restore/genfill/9/b.lcpatch").map(Vec::as_slice), Some(&b"patch made after the backup"[..]));
+    // the journal says committed, and the staging is gone
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed));
+    assert!(
+        after.keys().all(|k| !k.starts_with(".restore-staging")),
+        "nothing is left in the staging folder: {:?}",
+        after.keys().collect::<Vec<_>>()
+    );
+    assert!(report.items.iter().any(|i| i.path == "people.json" && i.action == Action::Replace));
+    assert!(report.items.iter().any(|i| i.path == "sync" && i.action == Action::SetAside));
+}
+
+#[test]
+fn the_restored_library_opens_as_the_backups_catalog() {
+    let w = world("rs-opens");
+    let p = plan(&w);
+    let restored = p.restored();
+    apply(p).unwrap();
+    let (_, c, _) = library::open(&w.lib).unwrap();
+    assert_eq!(c.len(), 3, "the three photos the backup holds, not the five the library had");
+    assert_eq!(restored.next_photo, Some(c.next_photo_id()));
+    assert!(restored.next_photo_exact);
+}
+
+#[test]
+fn the_settings_are_merged_not_copied() {
+    let w = world("rs-settings");
+    let backed_up = CatalogSettings::load(&w.backup);
+    apply(plan(&w)).unwrap();
+    let now = CatalogSettings::load(&w.lib);
+    assert_eq!(now.backup_dir, Some(PathBuf::from("/this/machine/backups")), "this machine's backup folder stays");
+    assert_eq!(now.last_backup, Some(1_700_000_000), "a restore is not a backup");
+    assert_eq!(now.backup_mark, None, "the exit mark is cleared, so the next exit sees a library changed since its last backup");
+    assert_eq!(now.library_id, backed_up.library_id, "the same library keeps its id");
+    assert_eq!(now.keep_backups, backed_up.keep_backups, "the other settings are the backup's");
+    assert_ne!(now.keep_backups, 3);
+}
+
+#[test]
+fn the_lineage_closes_the_backups_epoch_at_its_next_photo_and_opens_a_new_one() {
+    let w = world("rs-lineage");
+    let theirs = lineage::read(&w.backup).unwrap().expect("the backup has a chain");
+    let manifest = manifest::read(&w.backup).unwrap().unwrap();
+    apply(plan(&w)).unwrap();
+    let now = lineage::read(&w.lib).unwrap().expect("a chain");
+    assert_eq!(now.epochs.len(), theirs.epochs.len() + 1);
+    assert_eq!(now.epochs[..theirs.epochs.len() - 1], theirs.epochs[..theirs.epochs.len() - 1]);
+    let closed = &now.epochs[theirs.epochs.len() - 1];
+    assert_eq!(closed.id, theirs.epochs.last().unwrap().id);
+    assert_eq!(closed.fork_at, manifest.next_photo, "closed at the backup's counter");
+    assert_eq!(now.current().unwrap().fork_at, None);
+    assert_ne!(now.current().unwrap().id, closed.id, "and a fresh epoch");
+    now.check().unwrap();
+}
+
+#[test]
+fn a_chain_is_made_where_the_backup_has_none_and_where_neither_has() {
+    let own = lineage::Lineage { epochs: vec![lineage::Epoch { id: "a".repeat(32), fork_at: None }], high_water: 7 };
+    // the backup has none: the library's current epoch is closed
+    let l = restore::restored_lineage(None, Some(&own), Some(40)).unwrap();
+    assert_eq!((l.epochs.len(), l.epochs[0].fork_at, l.high_water), (2, Some(40), 40));
+    // neither has: two epochs, the first closed
+    let l = restore::restored_lineage(None, None, Some(40)).unwrap();
+    assert_eq!((l.epochs.len(), l.epochs[0].fork_at), (2, Some(40)));
+    // a counter that is not known closes at the lowest value the chain allows, never below the one before
+    let two = lineage::Lineage {
+        epochs: vec![lineage::Epoch { id: "a".repeat(32), fork_at: Some(30) }, lineage::Epoch { id: "b".repeat(32), fork_at: None }],
+        high_water: 50,
+    };
+    let l = restore::restored_lineage(Some(&two), None, None).unwrap();
+    assert_eq!(l.epochs[1].fork_at, Some(30), "clamped to be monotone");
+    l.check().unwrap();
+    // a backup at a counter below the epoch before it is clamped too
+    let l = restore::restored_lineage(Some(&two), None, Some(10)).unwrap();
+    assert_eq!(l.epochs[1].fork_at, Some(30));
+    // a chain that is as long as a chain may be is refused
+    let full = lineage::Lineage {
+        epochs: (0..lineage::MAX_EPOCHS)
+            .map(|i| lineage::Epoch { id: format!("{i:032x}"), fork_at: (i + 1 < lineage::MAX_EPOCHS).then_some(i as u64) })
+            .collect(),
+        high_water: 0,
+    };
+    full.check().unwrap();
+    assert!(restore::restored_lineage(Some(&full), None, Some(5_000)).is_err());
+}
+
+/// A v3 copy holds no `catalog.redb`: the library's is set aside with the rest of the catalog's files, or the reopen would
+/// replay the restored log against it and overwrite the restored snapshot.
+#[test]
+fn a_v3_copy_sets_the_libraries_redb_aside_and_the_restored_library_migrates() {
+    let w = world("rs-v3");
+    let v3 = w.s.path().join("v3copy");
+    std::fs::create_dir_all(&v3).unwrap();
+    let mut c = Catalog::new();
+    for i in 0..10 {
+        let p = photo(&mut c, i);
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let snap = format!("{{\"format\":\"lcc-catalog\",\"version\":3,\"seq\":10,\"catalog\":{}}}\n", c.to_snapshot());
+    write(&v3, "catalog.snap", snap.as_bytes());
+    write(&v3, "prefs.json", b"prefs of the v3 copy");
+    let before = tree(&w.lib);
+    let p = plan_and_stage(&w.lib, &v3, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    assert!(p.report().items.iter().any(|i| i.path == "catalog.redb" && i.action == Action::SetAside));
+    assert_eq!(p.restored(), Restored::default(), "a v3 copy says nothing of where its catalog stood");
+    apply(p).unwrap();
+    let after = tree(&w.lib);
+    assert!(!w.lib.join("catalog.redb").exists(), "the library's store is out of the way");
+    assert_eq!(after.get("before-restore/catalog.redb"), before.get("catalog.redb"));
+    assert_eq!(read(&w.lib, "catalog.snap"), snap.as_bytes(), "the restored snapshot is the v3 one");
+    every_original_survives(&before, &after);
+    assert!(library::needs_migration(&w.lib) || w.lib.join("catalog.snap").exists());
+    let (_, migrated, _) = library::open(&w.lib).unwrap();
+    assert_eq!(migrated.len(), 10, "the library opened is the v3 copy's, migrated; its snapshot was not overwritten by the stub of the old store");
+}
+
+#[test]
+fn a_restore_while_one_is_unfinished_is_refused_and_one_that_is_done_is_replaced() {
+    let w = world("rs-twice");
+    drop(apply(plan(&w)).unwrap());
+    // committed: another may be made, and the leftover journal is replaced
+    let again = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE);
+    assert!(again.is_ok(), "{:?}", again.err());
+    drop(again);
+
+    let w = world("rs-twice-fwd");
+    // killed in the middle of the moves: the journal says forward
+    apply_and_stop(&w, 4);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    let refused = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+    assert!(refused.to_string().contains("did not finish"), "{refused}");
+}
+
+// ---- crashes --------------------------------------------------------------------------------------------------------
+
+/// The restore of `w` run whole, counting its operations: the state at the end, and how many operations it took.
+fn reference(w: &World) -> (BTreeMap<String, Vec<u8>>, u64) {
+    let _count = restore_apply::count_ops();
+    apply(plan(w)).unwrap();
+    let n = restore_apply::ops_so_far();
+    (tree(&w.lib), n)
+}
+
+/// Kill the restore at the `n`th operation: `Err` for the library as the crash left it, `Ok(())` when the restore had finished
+/// by then.
+fn crash_at(w: &World, n: u64) -> bool {
+    let p = plan(w);
+    let guard = restore_apply::kill_at_op(n);
+    let r = apply(p);
+    drop(guard);
+    r.is_err()
+}
+
+fn sweep(tag: &str, template: &World, recover_nested: bool) {
+    let before = tree(&template.lib);
+    let end = template.fresh_copy(&format!("{tag}-ref"));
+    let (end_state, total) = reference(&end);
+    assert!(total > 20, "{total} operations is too few for a restore of a library like this");
+    let mut crashed = 0;
+    for n in 1..=total + 1 {
+        let w = template.fresh_copy(&format!("{tag}-{n}"));
+        if !crash_at(&w, n) {
+            assert!(n > total, "the restore finished at operation {n} of {total}");
+            continue;
+        }
+        crashed += 1;
+        let at_crash = tree(&w.lib);
+        every_original_survives(&before, &at_crash);
+        let state = rj::state(&w.lib);
+
+        // a restore that stopped before its journal left the library as it was: nothing changed, in place
+        if state == JournalState::Absent {
+            assert_eq!(without_staging(at_crash.clone()), without_staging(before.clone()), "op {n}: no journal, so nothing moved");
+            continue;
+        }
+        assert!(matches!(state, JournalState::Present(Direction::Forward | Direction::Committed)), "op {n}: {state:?}");
+        let pending = pending_restore(&w.lib).unwrap();
+        assert_eq!(pending.is_some(), state == JournalState::Present(Direction::Forward), "op {n}: the library opens only when committed");
+
+        // finish: the end state is the uninterrupted one
+        // (the copy is of the crashed folder, journal and all)
+        let fin = copy_of_crashed(&w, &format!("{tag}-{n}-f"));
+        finish(&fin.lib, &lock(&fin.lib)).unwrap_or_else(|e| panic!("op {n}: finish: {e}"));
+        let done = without_staging(tree(&fin.lib));
+        assert_eq!(
+            done.keys().collect::<Vec<_>>(),
+            without_staging(end_state.clone()).keys().collect::<Vec<_>>(),
+            "op {n}: the files after a finish"
+        );
+        for (name, bytes) in &done {
+            assert_eq!(Some(bytes), end_state.get(name), "op {n}: {name} after a finish");
+        }
+        assert_eq!(rj::state(&fin.lib), JournalState::Present(Direction::Committed));
+        // and finishing again is the same
+        let again = finish(&fin.lib, &lock(&fin.lib)).unwrap();
+        assert!(again.already, "op {n}: finish is idempotent");
+
+        // roll back: the library as it was, what the restore had put in place taken out of the way
+        let rb = copy_of_crashed(&w, &format!("{tag}-{n}-r"));
+        if state == JournalState::Present(Direction::Forward) {
+            roll_back(&rb.lib, &lock(&rb.lib)).unwrap_or_else(|e| panic!("op {n}: roll back: {e}"));
+            let mut back = tree(&rb.lib);
+            back.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with(".restore-staging"));
+            let mut want = before.clone();
+            want.retain(|k, _| !k.starts_with(".restore-staging"));
+            assert_eq!(back.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "op {n}: the files after a roll back");
+            for (name, bytes) in &want {
+                assert_eq!(back.get(name), Some(bytes), "op {n}: {name} after a roll back");
+            }
+            assert_eq!(rj::state(&rb.lib), JournalState::Absent, "op {n}: the journal is retired");
+            // a second roll back finds nothing to do
+            assert!(roll_back(&rb.lib, &lock(&rb.lib)).is_err());
+            // a roll back is refused to be finished
+        }
+
+        if recover_nested && n % 11 == 0 {
+            nested(&w, tag, n, &end_state, &before);
+        }
+    }
+    assert!(crashed > 10, "{crashed} crash points");
+}
+
+fn copy_of_crashed(w: &World, tag: &str) -> World {
+    let s = Scratch::new(tag);
+    let lib = s.path().join("lib");
+    copy_tree(&w.lib, &lib);
+    World { s, lib, backup: w.backup.clone() }
+}
+
+/// A crash inside a finish and inside a roll back: the next finish, or the next roll back, ends as the uninterrupted one does.
+fn nested(w: &World, tag: &str, n: u64, end_state: &BTreeMap<String, Vec<u8>>, before: &BTreeMap<String, Vec<u8>>) {
+    if rj::state(&w.lib) != JournalState::Present(Direction::Forward) {
+        return;
+    }
+    // how many operations a finish takes from here
+    let probe = copy_of_crashed(w, &format!("{tag}-{n}-p"));
+    let ops = {
+        let _c = restore_apply::count_ops();
+        finish(&probe.lib, &lock(&probe.lib)).unwrap();
+        restore_apply::ops_so_far()
+    };
+    for m in (1..=ops).step_by(5) {
+        let x = copy_of_crashed(w, &format!("{tag}-{n}-x{m}"));
+        let g = restore_apply::kill_at_op(m);
+        let first = finish(&x.lib, &lock(&x.lib));
+        drop(g);
+        if first.is_ok() {
+            continue;
+        }
+        every_original_survives(before, &tree(&x.lib));
+        finish(&x.lib, &lock(&x.lib)).unwrap_or_else(|e| panic!("op {n}/{m}: the second finish: {e}"));
+        let done = without_staging(tree(&x.lib));
+        assert_eq!(
+            done.keys().collect::<Vec<_>>(),
+            without_staging(end_state.clone()).keys().collect::<Vec<_>>(),
+            "op {n}/{m}: finish after a crashed finish"
+        );
+
+        let y = copy_of_crashed(w, &format!("{tag}-{n}-y{m}"));
+        let g = restore_apply::kill_at_op(m);
+        let first = roll_back(&y.lib, &lock(&y.lib));
+        drop(g);
+        if first.is_ok() {
+            continue;
+        }
+        every_original_survives(before, &tree(&y.lib));
+        if rj::state(&y.lib) == JournalState::Present(Direction::RollingBack) {
+            assert!(finish(&y.lib, &lock(&y.lib)).is_err(), "op {n}/{m}: a roll back that began is not finished");
+        }
+        roll_back(&y.lib, &lock(&y.lib)).unwrap_or_else(|e| panic!("op {n}/{m}: the second roll back: {e}"));
+        let mut back = tree(&y.lib);
+        back.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with(".restore-staging"));
+        let mut want = before.clone();
+        want.retain(|k, _| !k.starts_with(".restore-staging"));
+        assert_eq!(back.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "op {n}/{m}: roll back after a crashed roll back");
+    }
+}
+
+/// A restore killed at each of its file-system operations, in turn: the library is the old one or the restored one, never a
+/// mixture nobody can account for; every original byte is in the library or set aside; a finish ends as the whole restore
+/// would have, and a roll back ends as before it.
+#[test]
+fn a_restore_killed_at_every_operation_can_be_finished_and_rolled_back() {
+    let w = world("rs-sweep");
+    sweep("rs-sweep", &w, true);
+}
+
+/// The same, for a v3 copy: the library's `catalog.redb` is a path that is only set aside (there is no staged one), which a
+/// state rule that read "in the library" as "restored" would have taken for done and moved the library's own store away.
+#[test]
+fn a_v3_restore_killed_at_every_operation_can_be_finished_and_rolled_back() {
+    let mut w = world("rs-sweep-v3");
+    let v3 = w.s.path().join("v3copy");
+    std::fs::create_dir_all(&v3).unwrap();
+    write(&v3, "catalog.snap", b"{\"format\":\"lcc-catalog\",\"version\":3,\"seq\":0}\n");
+    write(&v3, "catalog.log", b"");
+    write(&v3, "prefs.json", b"prefs of the v3 copy");
+    // (the v3 copy lives inside the library's backups folder, as a backup does, so that a copied library has it too)
+    let inside = w.lib.join(BACKUPS_DIR).join("v3copy");
+    copy_tree(&v3, &inside);
+    w.backup = inside;
+    sweep("rs-sweep-v3", &w, true);
+}
+
+/// What came in is checked against what was staged before the restore is called done: a file that lost its bytes (a rename a
+/// power cut lost, a staged copy that was cut short) is no restore, and the library stays one that can be finished or rolled
+/// back, never committed.
+#[test]
+fn a_file_that_is_not_the_size_it_was_staged_at_stops_the_restore_before_its_commit() {
+    let w = world("rs-size");
+    let before = tree(&w.lib);
+    let p = plan(&w);
+    let staged = w.lib.join(format!(".restore-{} .staged", p.stamp()).replace(" .staged", ".staged"));
+    std::fs::write(staged.join("people.json"), b"cut").unwrap();
+    let e = apply(p).expect_err("not committed");
+    assert!(matches!(e, RestoreError::Incomplete { .. }) && e.to_string().contains("people.json isn't what was staged"), "{e}");
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    let rb = restore_apply::roll_back(&w.lib, &lock(&w.lib)).unwrap();
+    assert!(!rb.already);
+    let mut back = tree(&w.lib);
+    back.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with(".restore-staging"));
+    let mut want = before;
+    want.retain(|k, _| !k.starts_with(".restore-staging"));
+    assert_eq!(back, want, "rolled back, the library is as it was");
+}
+
+#[test]
+fn a_roll_back_that_stopped_is_continued_and_a_finish_is_refused_after_it_began() {
+    let w = world("rs-rollback-first");
+    apply_and_stop(&w, 30);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    let g = restore_apply::kill_at_op(3);
+    assert!(roll_back(&w.lib, &lock(&w.lib)).is_err());
+    drop(g);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::RollingBack), "recorded before the first move back");
+    let e = finish(&w.lib, &lock(&w.lib)).expect_err("refused");
+    assert!(e.to_string().contains("rolled back"), "{e}");
+    roll_back(&w.lib, &lock(&w.lib)).unwrap();
+    assert_eq!(rj::state(&w.lib), JournalState::Absent);
+}
+
+fn apply_and_stop(w: &World, at: u64) {
+    let p = plan(w);
+    let g = restore_apply::kill_at_op(at);
+    let _ = apply(p);
+    drop(g);
+}
+
+// ---- undo -----------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_restore_is_undone_while_the_library_stands_where_it_left_it() {
+    let w = world("rs-undo");
+    let before = tree(&w.lib);
+    let p = plan(&w);
+    let restored = p.restored();
+    let stamp = p.stamp().to_string();
+    let lock_back = apply(p).unwrap().lock.unwrap();
+    // refused once the library moved: a photo made since, or a counter that is higher
+    let moved = Restored { seq: restored.seq.map(|s| s + 1), ..restored };
+    let e = undo(&w.lib, &lock_back, &stamp, &moved).expect_err("refused");
+    assert!(e.to_string().contains("changed since"), "{e}");
+    let counter = Restored { next_photo: restored.next_photo.map(|n| n + 1), ..restored };
+    assert!(undo(&w.lib, &lock_back, &stamp, &counter).is_err());
+    // refused where either is not known
+    assert!(undo(&w.lib, &lock_back, &stamp, &Restored::default()).is_err());
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed), "a refused undo changes nothing");
+
+    // the library reopened, its journal filed with what it set aside
+    restore_apply::retire_committed(&w.lib, &lock_back).unwrap();
+    assert_eq!(rj::state(&w.lib), JournalState::Absent);
+    assert!(w.lib.join(format!("before-restore {stamp}")).join(JOURNAL_FILE).is_file());
+
+    let out = undo(&w.lib, &lock_back, &stamp, &restored).unwrap();
+    assert!(!out.already);
+    let mut back = tree(&w.lib);
+    back.retain(|k, _| !k.starts_with("restore-abandoned/"));
+    for (name, bytes) in &before {
+        if !name.ends_with("lineage.json") {
+            assert_eq!(back.get(name), Some(bytes), "{name} is back");
+        }
+    }
+    assert_eq!(rj::state(&w.lib), JournalState::Absent);
+    let again = undo(&w.lib, &lock_back, &stamp, &restored).expect_err("nothing left to undo");
+    assert!(again.to_string().contains("no record") || again.to_string().contains("There is no"), "{again}");
+}
+
+#[test]
+fn what_an_undo_is_refused_for_is_checked_at_the_edges() {
+    let at = Restored { seq: Some(10), next_photo: Some(20), next_photo_exact: true };
+    assert_eq!(undo_refusal(&at, &at), None, "the library where the restore left it");
+    assert!(undo_refusal(&at, &Restored { seq: Some(11), ..at }).is_some(), "one edit past");
+    assert_eq!(undo_refusal(&at, &Restored { seq: Some(9), ..at }), None, "(a lower seq is not past it)");
+    assert!(undo_refusal(&at, &Restored { next_photo: Some(21), ..at }).is_some(), "one photo past");
+    assert_eq!(undo_refusal(&at, &Restored { next_photo: Some(20), ..at }), None);
+    assert!(undo_refusal(&at, &Restored { next_photo: None, ..at }).is_some(), "an exact counter that can't be read now");
+    assert!(undo_refusal(&Restored { seq: None, ..at }, &at).is_some(), "a restored catalog that did not say where it stood");
+    // a counter that is only a lower bound is not compared: the seq is
+    let lower = Restored { next_photo_exact: false, ..at };
+    assert_eq!(undo_refusal(&lower, &Restored { next_photo: Some(99), ..lower }), None);
+}
+
+// ---- hostile backups ------------------------------------------------------------------------------------------------
+
+fn refused(w: &World, why: &str) {
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().unwrap_or_else(|| panic!("refused: {why}"));
+    assert!(matches!(e, RestoreError::Refused(_) | RestoreError::Newer(_)), "{why}: {e}");
+    // refusing leaves the library as it was, with no staging folder behind
+    assert!(
+        std::fs::read_dir(&w.lib).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".restore-")),
+        "{why}: staging left behind"
+    );
+}
+
+#[test]
+fn a_backup_that_is_not_what_its_manifest_says_is_refused() {
+    let w = world("rs-hostile-changed");
+    let mut bytes = read(&w.backup, "people.json");
+    bytes[0] ^= 1;
+    std::fs::write(w.backup.join("people.json"), bytes).unwrap();
+    refused(&w, "a changed byte");
+    assert!(!rj::partial_dir(&w.lib, "x").exists());
+
+    let w = world("rs-hostile-short");
+    let f = std::fs::OpenOptions::new().write(true).open(w.backup.join("catalog.redb")).unwrap();
+    f.set_len(1000).unwrap();
+    refused(&w, "a truncated catalog");
+
+    let w = world("rs-hostile-extra");
+    write(&w.backup, "people.json.bak", b"x");
+    // an unknown name is ignored, not refused
+    let p = plan(&w);
+    assert!(p.report().ignored.iter().any(|i| i.starts_with("people.json.bak")));
+}
+
+#[test]
+fn a_manifest_that_is_cut_short_too_big_or_newer_is_refused() {
+    let w = world("rs-hostile-manifest");
+    let good = std::fs::read(w.backup.join(MANIFEST_FILE)).unwrap();
+    std::fs::write(w.backup.join(MANIFEST_FILE), &good[..good.len() / 2]).unwrap();
+    refused(&w, "a truncated manifest");
+    std::fs::write(w.backup.join(MANIFEST_FILE), vec![b' '; (16 << 20) + 1]).unwrap();
+    refused(&w, "a manifest over the cap");
+
+    let newer = String::from_utf8(good.clone()).unwrap().replacen("\"format\": 1", "\"format\": 99", 1);
+    std::fs::write(w.backup.join(MANIFEST_FILE), newer).unwrap();
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+    assert!(matches!(e, RestoreError::Newer(_)), "{e}");
+    assert!(e.to_string().contains("newer version"), "{e}");
+
+    // a manifest that lists names that are not names: they are looked up, never used as paths
+    let hostile = String::from_utf8(good).unwrap().replacen("\"name\": \"people.json\"", "\"name\": \"../../people.json\"", 1);
+    std::fs::write(w.backup.join(MANIFEST_FILE), hostile).unwrap();
+    refused(&w, "a manifest that does not list what the backup holds");
+}
+
+#[test]
+fn a_link_in_the_backup_a_folder_for_a_file_and_the_backup_itself_are_refused() {
+    #[cfg(unix)]
+    {
+        let w = world("rs-hostile-link");
+        std::fs::remove_file(w.backup.join("people.json")).unwrap();
+        std::os::unix::fs::symlink(w.lib.join("prefs.json"), w.backup.join("people.json")).unwrap();
+        refused(&w, "a link where a file is kept");
+        // a link under a name a restore does not take is ignored, never followed
+        let w = world("rs-hostile-link2");
+        std::os::unix::fs::symlink("/etc/hosts", w.backup.join("notes.txt")).unwrap();
+        let p = plan(&w);
+        assert!(p.report().ignored.iter().any(|i| i.starts_with("notes.txt")));
+        // and a link inside a folder taken whole
+        let w = world("rs-hostile-link3");
+        std::os::unix::fs::symlink("/etc/hosts", w.backup.join("Profiles/escape.cube")).unwrap();
+        refused(&w, "a link inside a folder store");
+        let w = world("rs-hostile-link4");
+        std::os::unix::fs::symlink("/etc", w.backup.join("genfill/7/etc")).unwrap();
+        refused(&w, "a link inside a tree");
+    }
+    let w = world("rs-hostile-shape");
+    std::fs::remove_file(w.backup.join("prefs.json")).unwrap();
+    std::fs::create_dir(w.backup.join("prefs.json")).unwrap();
+    refused(&w, "a folder where a file is kept");
+
+    let w = world("rs-hostile-notabackup");
+    let empty = w.s.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let e = plan_and_stage(&w.lib, &empty, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+    assert!(e.to_string().contains("holds no catalog"), "{e}");
+    let missing = w.s.path().join("missing");
+    assert!(plan_and_stage(&w.lib, &missing, Some(lock(&w.lib)), &CopyControl::NONE).is_err());
+    assert!(plan_and_stage(&w.lib, &w.lib, Some(lock(&w.lib)), &CopyControl::NONE).is_err(), "a library is not restored from itself");
+}
+
+#[test]
+fn a_library_that_holds_a_link_where_a_file_is_replaced_is_refused() {
+    #[cfg(unix)]
+    {
+        let w = world("rs-lib-link");
+        let real = w.s.path().join("elsewhere.json");
+        std::fs::write(&real, b"somewhere else").unwrap();
+        std::fs::remove_file(w.lib.join("people.json")).unwrap();
+        std::os::unix::fs::symlink(&real, w.lib.join("people.json")).unwrap();
+        let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+        assert!(e.to_string().contains("is a link"), "{e}");
+        assert_eq!(std::fs::read(&real).unwrap(), b"somewhere else", "the file the link names is untouched");
+    }
+}
+
+#[test]
+fn a_backup_with_a_damaged_catalog_or_a_newer_one_is_refused() {
+    let w = world("rs-hostile-catalog");
+    // damaged, with no manifest to catch it first: the catalog's own check does
+    std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+    let mut bytes = read(&w.backup, "catalog.redb");
+    for b in &mut bytes[..512] {
+        *b = 0x5a;
+    }
+    std::fs::write(w.backup.join("catalog.redb"), bytes).unwrap();
+    refused(&w, "a damaged catalog");
+}
+
+#[test]
+fn a_cancelled_plan_leaves_the_library_as_it_was() {
+    let w = world("rs-cancel");
+    let before = tree(&w.lib);
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let ctl = CopyControl { cancel: Some(&stop), progress: None };
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &ctl).err().expect("cancelled");
+    assert!(matches!(e, RestoreError::Cancelled), "{e}");
+    assert_eq!(tree(&w.lib), before);
+}
+
+#[test]
+fn a_plan_that_is_dropped_removes_its_staging_and_changes_nothing() {
+    let w = world("rs-drop");
+    let before = tree(&w.lib);
+    let p = plan(&w);
+    assert!(
+        std::fs::read_dir(&w.lib).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".staged")),
+        "the staging is there while the plan is"
+    );
+    drop(p);
+    assert_eq!(tree(&w.lib), before);
+    assert!(std::fs::read_dir(&w.lib).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".restore-")));
+}
+
+#[test]
+fn a_plan_without_the_lock_is_not_applied_unless_the_user_said_to_go_on() {
+    let w = world("rs-nolock");
+    let p = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+    let e = apply(p).expect_err("refused");
+    assert!(e.to_string().contains("lock"), "{e}");
+    let mut p = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+    p.allow_unlocked();
+    apply(p).unwrap();
+    let mut p = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+    // the lock of an open library is handed to the plan at the close
+    p.hold_lock(lock(&w.lib));
+    assert!(p.lock_held());
+    let _ = p.take_lock();
+    assert!(!p.lock_held());
+}
+
+#[test]
+fn the_plan_is_made_again_when_the_library_changed_while_it_waited() {
+    let w = world("rs-recompute");
+    let mut p = plan(&w);
+    assert!(!p.recompute().unwrap(), "nothing changed");
+    // the interface saves its windows in the settings as it runs: that re-merges, it is no new plan
+    let mut s = CatalogSettings::load(&w.lib);
+    s.windows = Some(serde_json::json!({"main": [1, 2, 3]}));
+    s.save(&w.lib).unwrap();
+    assert!(!p.recompute().unwrap());
+    // a cache the library made meanwhile is a path the plan did not have
+    write(&w.lib, "ml-embeddings-c.bin", b"made while the plan waited");
+    assert!(p.recompute().unwrap());
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-c.bin"));
+    apply(p).unwrap();
+    let merged = CatalogSettings::load(&w.lib);
+    assert_eq!(merged.windows, Some(serde_json::json!({"main": [1, 2, 3]})), "the window layout saved after the plan is the one that stays");
+}
+
+#[test]
+fn stale_staging_is_found_and_removed_but_not_a_live_plans_or_an_unfinished_restores() {
+    let w = world("rs-stale");
+    let stale = w.lib.join(".restore-2026-01-01 000000.partial");
+    let stale2 = w.lib.join(".restore-2026-01-01 000001.staged");
+    for d in [&stale, &stale2] {
+        write(d, "x/y.bin", b"bytes");
+    }
+    // not a stamp, not ours
+    write(&w.lib, ".restore-notastamp.partial/x", b"x");
+    let p = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+    let live = p.stamp().to_string();
+    let found = restore_apply::stale_staging(&w.lib, Some(&live)).unwrap();
+    assert_eq!(found, vec![stale.clone(), stale2.clone()]);
+    assert_eq!(restore_apply::remove_stale_staging(&w.lib, &lock(&w.lib), Some(&live)).unwrap(), 2);
+    assert!(!stale.exists() && !stale2.exists());
+    assert!(w.lib.join(".restore-notastamp.partial").exists(), "a name that is not a stamp is not the restore's");
+    // while a restore's journal is unfinished, the journal honours its own staging
+    drop(p);
+    let mut p = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+    p.allow_unlocked();
+    let g = restore_apply::kill_at_op(20);
+    let _ = apply(p);
+    drop(g);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    write(&w.lib, ".restore-2026-01-01 000002.staged/x", b"x");
+    assert!(restore_apply::stale_staging(&w.lib, None).unwrap().is_empty());
+}
+
+#[test]
+fn pending_restore_reports_a_restore_that_is_unfinished_and_a_journal_that_cannot_be_used() {
+    let w = world("rs-pending");
+    assert_eq!(pending_restore(&w.lib), Ok(None));
+    apply_and_stop(&w, 25);
+    let pending = pending_restore(&w.lib).unwrap().expect("unfinished");
+    assert_eq!(pending.direction, Direction::Forward);
+    assert!(pending.targets > 5);
+    finish(&w.lib, &lock(&w.lib)).unwrap();
+    assert_eq!(pending_restore(&w.lib), Ok(None), "committed opens");
+    std::fs::write(w.lib.join(JOURNAL_FILE), b"garbage").unwrap();
+    assert!(pending_restore(&w.lib).is_err(), "a journal that can't be read is not 'no restore'");
+}
+
+#[test]
+fn a_probe_of_a_rename_puts_the_name_back() {
+    let s = Scratch::new("rs-probe");
+    write(s.path(), "catalog.redb", b"store");
+    restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
+    assert_eq!(read(s.path(), "catalog.redb"), b"store");
+    // a probe that was stopped between its two renames is put right by the next
+    std::fs::rename(s.path().join("catalog.redb"), s.path().join("catalog.redb.probe.tmp")).unwrap();
+    restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
+    assert_eq!(read(s.path(), "catalog.redb"), b"store");
+    assert!(restore::probe_rename(&s.path().join("missing")).is_err());
+}

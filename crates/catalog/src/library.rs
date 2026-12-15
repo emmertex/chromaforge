@@ -541,6 +541,12 @@ fn read_settings<T: serde::de::DeserializeOwned>(file: &Path) -> std::result::Re
 }
 
 /// Loads a settings file, moving it aside when it doesn't parse ([`set_aside`]).
+/// The library settings in `dir`: `None` when there is none, an error with the reason when the file is there and can't be
+/// used (the settings are never repaired or set aside by this read).
+pub(crate) fn settings_in(dir: &Path) -> std::result::Result<Option<CatalogSettings>, String> {
+    read_settings::<CatalogSettings>(&dir.join(SETTINGS_FILE)).map_err(|(_, why)| why)
+}
+
 fn load_settings<T: serde::de::DeserializeOwned>(file: &Path) -> (Option<T>, Option<SettingsProblem>) {
     match read_settings(file) {
         Ok(v) => (v, None),

@@ -32,6 +32,12 @@ pub use log_writer::{LogWriteFault, LogWriteHold, fail_log_writes_under, hold_lo
 pub mod manifest;
 pub mod model;
 pub mod names;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_apply;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_journal;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
 // db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -2242,6 +2248,12 @@ mod tests_quality;
 mod tests_random_worlds;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_journal;
 #[cfg(test)]
 mod tests_robust;
 #[cfg(test)]

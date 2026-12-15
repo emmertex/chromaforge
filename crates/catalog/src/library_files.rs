@@ -337,7 +337,7 @@ pub fn library_entry(name: &str) -> LibraryEntry {
 }
 
 /// `name` is the library's entry file: any name with a catalog extension.
-fn is_entry_file(name: &str) -> bool {
+pub(crate) fn is_entry_file(name: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
 }
 

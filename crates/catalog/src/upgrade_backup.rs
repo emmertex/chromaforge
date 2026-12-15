@@ -245,6 +245,8 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
             std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, true)));
+        } else if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
+            log::warn!("backup: {} is a link, so it was not copied", src.display());
         } else if src.is_file() {
             sources.push((name.clone(), src, false));
         } else if src.is_dir() {
@@ -319,7 +321,7 @@ pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, 
 
 /// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a
 /// file, not a link. A name with no folder in it passes.
-fn inside_real_folders(dir: &Path, name: &str) -> bool {
+pub(crate) fn inside_real_folders(dir: &Path, name: &str) -> bool {
     let mut path = dir.to_path_buf();
     let mut parts = name.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -373,7 +375,9 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut 
     let report = counted && crate::progress::active();
     let mut own = 0u64;
     let (total, written) = progress.unwrap_or((0, &mut own));
-    let mut input = File::open(src)?;
+    // (a link is no file of the library or of a backup: it is not followed to whatever it names)
+    let mut input = crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?;
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
     loop {

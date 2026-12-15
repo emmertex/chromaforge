@@ -230,24 +230,60 @@ pub fn write(folder: &Path, manifest: &Manifest) -> io::Result<()> {
 /// is there and cannot be used: not a regular file, too large, not a manifest, or of a newer format than this build
 /// reads.
 pub fn read(folder: &Path) -> Result<Option<Manifest>, String> {
+    read_typed(folder).map_err(|e| e.to_string())
+}
+
+/// Why a manifest can't be used: it is of a newer format than this build reads (an update is the answer), or it is not
+/// one that can be used (the copy is damaged, or not a backup's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    Newer(String),
+    Unusable(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Newer(why) | ReadError::Unusable(why) => f.write_str(why),
+        }
+    }
+}
+
+/// [`read`], with the reason typed.
+pub fn read_typed(folder: &Path) -> Result<Option<Manifest>, ReadError> {
+    let unusable = |why: String| ReadError::Unusable(why);
     let bytes = match crate::safe_file::read_no_follow_max(&folder.join(MANIFEST_FILE), MAX_MANIFEST_BYTES) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{MANIFEST_FILE} can't be read: {e}")),
+        Err(e) => return Err(unusable(format!("{MANIFEST_FILE} can't be read: {e}"))),
     };
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("{MANIFEST_FILE} isn't a backup's manifest: {e}"))?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| unusable(format!("{MANIFEST_FILE} isn't a backup's manifest: {e}")))?;
     if manifest.format > FORMAT {
-        return Err(format!("{MANIFEST_FILE} is manifest format {}; this version reads format {FORMAT} and older", manifest.format));
+        return Err(ReadError::Newer(format!(
+            "{MANIFEST_FILE} is manifest format {}; this version reads format {FORMAT} and older",
+            manifest.format
+        )));
     }
     if manifest.files.len() > MAX_ENTRIES {
-        return Err(format!("{MANIFEST_FILE} lists more than {MAX_ENTRIES} entries"));
+        return Err(unusable(format!("{MANIFEST_FILE} lists more than {MAX_ENTRIES} entries")));
     }
     if let Some(lineage) = &manifest.lineage
         && let Err(why) = lineage.check()
     {
-        return Err(format!("{MANIFEST_FILE}'s lineage can't be used: {why}"));
+        return Err(unusable(format!("{MANIFEST_FILE}'s lineage can't be used: {why}")));
     }
     Ok(Some(manifest))
+}
+
+/// The entry of `name` (a file, or a folder store) of the copy in `folder`, hashed as a manifest lists it.
+pub(crate) fn entry_of(folder: &Path, name: &str, ctl: &CopyControl) -> io::Result<Entry> {
+    let path = folder.join(name);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(io::Error::other(format!("{name} is not a file or a folder")));
+    }
+    let mut hashing = Hashing::new(ctl, weigh(&path));
+    hashing.entry(folder, name, meta.is_dir())
 }
 
 /// What is wrong with the copy in `folder` against its `manifest`: a name the manifest lists that is not there, a name
