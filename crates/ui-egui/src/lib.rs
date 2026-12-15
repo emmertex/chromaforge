@@ -11,6 +11,8 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_ui;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -194,6 +196,8 @@ mod tests_background_clicks;
 mod tests_background_prep;
 #[cfg(test)]
 mod tests_backgrounds;
+#[cfg(test)]
+mod tests_backup_ui;
 #[cfg(test)]
 mod tests_bar_buttons;
 #[cfg(test)]
@@ -1035,13 +1039,15 @@ pub enum QuitPrompt {
     Tasks(String),
     /// A library backup is due (Library Settings ▸ Back up library): Back Up and Quit, or Skip This Time.
     Backup(String),
+    /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
+    BackupFailed(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) => text,
+            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) | QuitPrompt::BackupFailed(text) => text,
         }
     }
 }
@@ -1115,6 +1121,9 @@ pub struct LccApp {
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
+    /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub backup_after: Option<backup_ui::After>,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1592,6 +1601,8 @@ impl LccApp {
             system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_after: None,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -2968,6 +2979,12 @@ impl LccApp {
         }
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+        // a backup being built is of the library as it was: what would change it waits for as long as it takes (input and
+        // the control channel, above, go on: the card's Cancel is one of them)
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_ui::hold(self, ctx) {
+            return;
         }
         self.renderer.poll(ctx, &mut self.session);
         self.lap(&mut lap, "logic.renders");

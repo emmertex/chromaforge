@@ -34,6 +34,18 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::{} {}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::Backup stopped",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::failed::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/book.rs::op::toast_error::<e>",
    "class": "failure"
   },

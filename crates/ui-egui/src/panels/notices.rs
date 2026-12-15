@@ -114,8 +114,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
     // nothing changed since the last backup, nothing to ask
     #[cfg(not(target_arch = "wasm32"))]
     if app.exit_backup.is_none() && app.session.catalog_backup_wanted() {
-        app.quit_prompt =
-            Some(QuitPrompt::Backup(crate::i18n::tr("A backup of the catalog is due. Back it up now, before {app} quits?").to_string()));
+        app.quit_prompt = Some(QuitPrompt::Backup(backup_question()));
         return false;
     }
     if app.session.unsaved().is_none() {
@@ -284,11 +283,32 @@ pub(crate) fn still_running(activity: &lcc_engine::activity::Activity, when: &st
     activity.list().iter().map(|t| format!("quit: {} was still running {when}", t.label)).collect()
 }
 
-enum Choice {
+pub(crate) enum Choice {
     Retry,
     QuitAnyway,
     Cancel,
     Ok,
+}
+
+/// What the quit prompt asks when a backup is due.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn backup_question() -> String {
+    crate::i18n::tr("A backup of the catalog is due. Back it up now, before {app} quits?").to_string()
+}
+
+/// A modal card: `text`, then `hint` when given, then the buttons (a spinner in their place when `busy`); which button was
+/// clicked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn card(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    text: &str,
+    hint: Option<&str>,
+    buttons: &[(&str, &str, Choice)],
+    busy: bool,
+) -> Option<usize> {
+    window(ctx, id, title, text, hint, buttons, busy)
 }
 
 /// Where the backup schedule is set, as the menu bar shows it ("Disable backups in Edit ▸ Catalog Settings…"),
@@ -412,6 +432,11 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    // a backup being built: its card, with the bytes so far and a way to stop it, and nothing of the quit flow behind it
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::backup_ui::show(app, ctx) {
+        return;
+    }
     if let Some(drain) = app.quit_drain.clone() {
         drain_step(app, ctx, &drain);
         return;
@@ -465,7 +490,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         match choice {
-            Choice::Retry => app.exit_backup = Some(true),
+            // built beside the app, here, with its card: the app quits when it is made (`backup_ui`)
+            Choice::Retry => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    crate::backup_ui::start(app, ctx, crate::backup_ui::After::Quit);
+                    return;
+                }
+            }
             Choice::QuitAnyway => app.exit_backup = Some(false),
             Choice::Cancel | Choice::Ok => {
                 // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
@@ -477,6 +509,34 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
         if may_close(app) {
             app.ui.quit = true;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(QuitPrompt::BackupFailed(text)) = app.quit_prompt.clone() {
+        let buttons = [
+            ("quitBackupAgain", "Try Again", Choice::Retry),
+            ("quitBackupAnyway", "Quit Anyway", Choice::QuitAnyway),
+            ("quitCancel", "Cancel", Choice::Cancel),
+        ];
+        let Some((_, _, choice)) = plain_window(ctx, "quit-backup-failed", "The backup failed", &text, None, &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
+        app.quit_prompt = None;
+        match choice {
+            Choice::Retry => crate::backup_ui::start(app, ctx, crate::backup_ui::After::Quit),
+            Choice::QuitAnyway => {
+                // (asked about, and answered: no second backup in the exit hook)
+                app.exit_backup = Some(false);
+                if may_close(app) {
+                    app.ui.quit = true;
+                }
+            }
+            Choice::Cancel | Choice::Ok => {
+                app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
+            }
         }
         return;
     }
