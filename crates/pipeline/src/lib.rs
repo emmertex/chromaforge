@@ -44,6 +44,7 @@ pub mod recolor;
 pub mod redeye;
 pub mod retouch;
 pub mod scene_model;
+pub mod sensor_noise;
 pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
@@ -1936,6 +1937,8 @@ mod tests_plugin_filters;
 mod tests_recolor_render;
 #[cfg(test)]
 mod tests_retouch;
+#[cfg(test)]
+mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_sharpen;
 #[cfg(test)]
