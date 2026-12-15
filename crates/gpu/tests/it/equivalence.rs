@@ -2120,8 +2120,9 @@ fn a_zoomed_window_of_a_big_brush_matches_and_is_quick() {
 /// upload with the view's stages counted it against the stage budget on every tick of a drag and
 /// got the stages cleared, and the upload and resampling redone: the window's stages are its own
 /// pixels, not the photo's.
-// (these two share the process's one big source: a test lock keeps them from replacing each other's)
-static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// (these two share the process's one big source: a test lock keeps them from replacing each other's; the fallback test takes it
+// too, since its simulated out-of-memory releases what the device keeps, that source included)
+pub(crate) static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn a_window_does_not_keep_the_whole_source_on_the_device() {
@@ -3375,4 +3376,79 @@ fn bundled_base_curves_match() {
         check_hdr(&format!("{id} hdr"), &src, &info, &s, 320, 240);
     }
     lcc_develop::base_curve::install_library(vec![]);
+}
+
+/// Process V14's noise model takes the demosaic's response to noise from the CPU's AHD (`lcc_pipeline::sensor_noise`,
+/// measured once per white balance); a full-size decode demosaics on the GPU (`lcc_gpu::demosaic_ahd`). The same noisy
+/// flat mosaics (a grey under typical multipliers, noise with the shot mix and with the read mix of the model) through
+/// both: the noise each passes on has the same per-channel variance (within 3 %), the same correlation between the
+/// channels and the same correlation with the next pixel across and down (within 0.03).
+#[test]
+fn the_gpu_ahd_passes_on_the_noise_the_cpu_ahd_does() {
+    if !gpu() {
+        return;
+    }
+    let n = 256usize;
+    let m = [2.05f32, 1.0, 1.48];
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    let colour = |x: usize, y: usize| cfa.color_at(x, y) as usize;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut normal = move || {
+        let mut u = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+    };
+    let clean: Vec<f32> = (0..n * n).map(|i| 0.18 / m[colour(i % n, i / n)]).collect();
+    let planes = |data: &[f32]| {
+        let cpu = lcc_raw::demosaic(
+            &lcc_raw::Normalized { width: n, height: n, cpp: 1, data: data.to_vec(), cfa: Some(cfa.clone()) },
+            lcc_raw::Method::Ahd,
+        );
+        let gpu = lcc_gpu::demosaic_ahd(n, n, data, [0, 1, 1, 2]).expect("the GPU demosaics");
+        (cpu, gpu)
+    };
+    let (cpu_clean, gpu_clean) = planes(&clean);
+    for (mix, sigma) in [("shot", [1.0 / m[0], 1.0 / m[1], 1.0 / m[2]]), ("read", [1.0f32; 3])] {
+        let noisy: Vec<f32> = clean.iter().enumerate().map(|(i, v)| v + 0.02 * sigma[colour(i % n, i / n)].sqrt() * normal()).collect();
+        let (cpu, gpu) = planes(&noisy);
+        // per channel variance, the channels' correlations, and each channel's correlation with the pixel across and down
+        let stats = |noisy: &Rgb32f, clean: &Rgb32f| {
+            let d = |x: usize, y: usize| -> [f64; 3] {
+                let (p, q) = (noisy.data[y * n + x], clean.data[y * n + x]);
+                std::array::from_fn(|c| f64::from(p[c] - q[c]))
+            };
+            let (mut cov, mut across, mut down, mut count) = ([[0.0f64; 3]; 3], [0.0f64; 3], [0.0f64; 3], 0.0);
+            for y in 12..n - 13 {
+                for x in 12..n - 13 {
+                    let (p, r, b) = (d(x, y), d(x + 1, y), d(x, y + 1));
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            cov[i][j] += p[i] * p[j];
+                        }
+                        across[i] += p[i] * r[i];
+                        down[i] += p[i] * b[i];
+                    }
+                    count += 1.0;
+                }
+            }
+            let var: [f64; 3] = std::array::from_fn(|i| cov[i][i] / count);
+            let corr: [f64; 3] = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| cov[i][j] / count / (var[i] * var[j]).sqrt());
+            let lag: [f64; 6] = std::array::from_fn(|k| if k < 3 { across[k] / count / var[k] } else { down[k - 3] / count / var[k - 3] });
+            (var, corr, lag)
+        };
+        let ((cv, cc, cl), (gv, gc, gl)) = (stats(&cpu, &cpu_clean), stats(&gpu, &gpu_clean));
+        eprintln!("AHD {mix} noise: variance gpu / cpu {:.4?}; ", [0, 1, 2].map(|c| gv[c] / cv[c]));
+        eprintln!("  channel correlation cpu {cc:.3?} gpu {gc:.3?}; lag 1 cpu {cl:.3?} gpu {gl:.3?}");
+        for c in 0..3 {
+            assert!((gv[c] / cv[c] - 1.0).abs() < 0.03, "{mix}: channel {c} variance {} on the GPU, {} on the CPU", gv[c], cv[c]);
+        }
+        for (g, c) in gc.iter().chain(&gl).zip(cc.iter().chain(&cl)) {
+            assert!((g - c).abs() < 0.03, "{mix}: correlations {gc:?} {gl:?} on the GPU, {cc:?} {cl:?} on the CPU");
+        }
+    }
 }

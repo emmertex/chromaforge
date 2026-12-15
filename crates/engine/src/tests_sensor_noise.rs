@@ -157,3 +157,51 @@ fn a_smart_preview_carries_the_sensor_noise() {
     assert!(shrunk.width < img.width);
     assert!(back.is_none_or(|i| i.sensor_noise.is_none()), "a picture decoded smaller keeps none");
 }
+
+/// The 8-bit export (rendered on the GPU, as the command line's 8-bit render is) of a V14 photo is the CPU's render of
+/// the same decode, and the 16-bit export (always the CPU) brought to 8 bits is too: the export's decode (binned and
+/// kept at its size) carries the sensor noise to both, and both filter it alike.
+#[test]
+fn a_v14_export_renders_alike_on_the_gpu_and_the_cpu() {
+    if !crate::gpu::available() {
+        lcc_testkit::skip!(Gpu, "no GPU adapter");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("lc-sensor-noise-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("noisy.dng");
+    std::fs::write(&path, noisy_dng(1200, 900, 17)).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let (space, depth) = (lcc_pipeline::OutputSpace::Srgb, lcc_pipeline::OutputDepth::U8);
+    for edge in [400usize, 1200] {
+        let job = s.export_job(id, edge, edge, space, depth).unwrap();
+        let (settings, request, header) = (job.settings.clone(), job.request, job.info.clone());
+        let done = job.run();
+        let exported = done.rendered.as_ref().expect("the export renders").image.clone();
+        let source = done.loaded.as_ref().expect("the export decodes the file");
+        // (the facts the job renders with: the decoder's, with the catalog's on top)
+        let info = source.info_or(header);
+        let carried = info.sensor_noise.as_deref().expect("the export's decode carries the sensor noise").clone();
+        let image = source.image.clone();
+        let gpu = crate::media::develop(&image, &info, &settings, &request, None, true).image;
+        let cpu = crate::media::develop(&image, &info, &settings, &request, None, false).image;
+        let deep = s.render_export(id, edge, edge, space, lcc_pipeline::OutputDepth::U16).unwrap().image;
+        let diff = |a: &lcc_raster::Rgba8, b: &lcc_raster::Rgba8| {
+            let d: Vec<u8> = a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |c| p[c].abs_diff(q[c]))).collect();
+            (d.iter().copied().max().unwrap_or(0), d.iter().map(|v| f64::from(*v)).sum::<f64>() / d.len().max(1) as f64)
+        };
+        let (a, b, c) = (diff(&exported, &gpu), diff(&gpu, &cpu), diff(&deep, &cpu));
+        eprintln!(
+            "export {edge}: {:?} decode, steps {:?}; 8-bit export vs GPU {a:?}, GPU vs CPU {b:?}, 16-bit export vs CPU {c:?}",
+            carried.develop, carried.steps
+        );
+        assert_eq!((exported.width, exported.height), (cpu.width, cpu.height));
+        assert!(a.0 <= 1 && b.0 <= 1 && b.1 < 0.05, "edge {edge}: export vs GPU {a:?}, GPU vs CPU {b:?}");
+        // (8-bit renders are dithered, process V8 on; the 16-bit export's own 8 bits are rounded: within a level, a
+        // fifth of one on average)
+        assert!(c.0 <= 1 && c.1 < 0.3, "edge {edge}: the 16-bit export at 8 bits vs the CPU render {c:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
