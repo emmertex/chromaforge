@@ -364,7 +364,8 @@ fn the_carried_model_on_coloured_patches_is_within_the_neutral_approximation() {
 
 /// A low-ISO photo of foliage keeps its fine colour at every render size: with the carried model the colour NR leaves
 /// at least 90 % of the chroma between 0.8 and 3 px (of the render) that the noiseless render has, and the colour of
-/// 16-px blocks within 1 %. (The model measured on the picture itself is printed for comparison.)
+/// 16-px blocks within 1 %. (The model measured on the picture itself is printed for comparison, in brackets for the
+/// blocks.)
 #[test]
 fn a_textured_low_iso_scene_keeps_its_colour_detail_at_every_size() {
     let scene = leaves(1024, 768, 0x2545_f491_4f6c_dd1d);
@@ -379,11 +380,13 @@ fn a_textured_low_iso_scene_keeps_its_colour_detail_at_every_size() {
         let (kept, kept_today) = (chroma_band(&carried, 0.8, 3.0) / base, chroma_band(&measured_today, 0.8, 3.0) / base);
         let block = (16.0 * scale).round().max(4.0) as usize;
         let colour = block_chroma(&carried, block) / block_chroma(&clean, block) - 1.0;
+        let colour_today = block_chroma(&measured_today, block) / block_chroma(&clean, block) - 1.0;
         eprintln!(
-            "scale {scale}: fine colour kept {:.1} % (model measured on the picture: {:.1} %), block colour {:+.2} %",
+            "scale {scale}: fine colour kept {:.1} % (model measured on the picture: {:.1} %), block colour {:+.2} % ({:+.2} %)",
             100.0 * kept,
             100.0 * kept_today,
-            100.0 * colour
+            100.0 * colour,
+            100.0 * colour_today
         );
         assert!(kept >= 0.9, "at {scale} the carried model keeps only {kept} of the fine colour");
         assert!(colour.abs() < 0.01, "at {scale} the block colour moves by {colour}");
