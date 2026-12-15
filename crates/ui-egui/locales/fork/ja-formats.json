@@ -122,6 +122,7 @@
   "Frame {n} of the series is selected more than once": "シリーズのコマ {n} が複数回選択されています",
   "Frames moved to Recently Deleted: {n}": "「最近削除した写真」へ移動したコマ: {n}",
   "Frames moved to Recently Deleted: {n}; already gone: {missing}": "「最近削除した写真」へ移動したコマ: {n}。すでになかったコマ: {missing}",
+  "Generative fills take {size} now.": "生成塗りつぶしは現在 {size} を使用しています。",
   "Go Back to Version {version}": "バージョン {version} に戻す",
   "Goes into the group “{group}” that exists already.": "既存のグループ「{group}」に入ります。",
   "Healed {n} blemishes": "{n} か所のシミを修復しました",

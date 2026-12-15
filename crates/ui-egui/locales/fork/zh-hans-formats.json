@@ -122,6 +122,7 @@
   "Frame {n} of the series is selected more than once": "该系列的第 {n} 帧被重复选择",
   "Frames moved to Recently Deleted: {n}": "已移到“最近删除”的帧：{n}",
   "Frames moved to Recently Deleted: {n}; already gone: {missing}": "已移到“最近删除”的帧：{n}；本已不在：{missing}",
+  "Generative fills take {size} now.": "生成式填充目前占用 {size}。",
   "Go Back to Version {version}": "返回版本 {version}",
   "Goes into the group “{group}” that exists already.": "将放入已存在的分组“{group}”。",
   "Healed {n} blemishes": "已修复 {n} 处瑕疵",

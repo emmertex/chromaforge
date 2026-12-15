@@ -122,6 +122,7 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
         crate::app_store::PROFILES_DIR,
         "face-prototypes-model.json",
         lcc_catalog::library_files::LIGHTROOM_INDEX,
+        crate::genfill::DIR,
     ] {
         assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
     }
@@ -134,7 +135,6 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
         "ml-embeddings-model.bin",
         crate::subject_store::DIR,
         crate::denoise::DIR,
-        crate::genfill::DIR,
         "thumbs",
         "Smart Previews",
         "fills",
@@ -161,3 +161,33 @@ fn a_file_nobody_classified_is_reported() {
     std::fs::create_dir(lib.join("new-cache")).unwrap();
     assert_eq!(unclassified(&lib), vec!["new-cache".to_string(), "new-feature.json".to_string()]);
 }
+
+/// The generative fills are in a backup whole, every level, and leave it when the user switches them off; the library
+/// says what they take, to show beside that switch.
+#[test]
+fn a_backup_holds_the_generative_fills_until_the_user_switches_them_off() {
+    let (src, lib, mut s) = used_library("genfill-backup");
+    let fills = lib.join(crate::genfill::DIR);
+    std::fs::create_dir_all(fills.join("3").join("edge")).unwrap();
+    std::fs::write(fills.join("3").join("ab12-0.lcpatch"), vec![5u8; 2048]).unwrap();
+    std::fs::write(fills.join("3").join("ab12.json"), b"{}").unwrap();
+    std::fs::write(fills.join("3").join("edge").join("cd34-0.lcpatch"), vec![6u8; 1024]).unwrap();
+    let info = s.execute("catalog.info", &json!({})).unwrap();
+    assert_eq!(info["settings"]["genfillBytes"], 2048 + 2 + 1024, "{info}");
+    assert_eq!(info["settings"]["backupGenfill"], true, "{info}");
+
+    let made = |s: &mut Session, root: &str| {
+        let r = s.execute("catalog.backup", &json!({"dir": src.join(root).to_string_lossy()})).unwrap();
+        PathBuf::from(r["backup"].as_str().unwrap())
+    };
+    let on = made(&mut s, "on");
+    assert_eq!(std::fs::read(on.join("genfill/3/ab12-0.lcpatch")).unwrap(), vec![5u8; 2048]);
+    assert_eq!(std::fs::read(on.join("genfill/3/edge/cd34-0.lcpatch")).unwrap(), vec![6u8; 1024]);
+
+    s.execute("catalog.settings", &json!({"backupGenfill": false})).unwrap();
+    let off = made(&mut s, "off");
+    assert!(!off.join("genfill").exists(), "switched off");
+    assert!(off.join("people.json").is_file(), "the rest is still there");
+    s.close_library().unwrap();
+}
+

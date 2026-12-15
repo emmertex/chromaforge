@@ -30,11 +30,10 @@ const POPULATED: [&str; 6] =
     ["ml-embeddings-*.bin", "face-embeddings-*.bin", "face-scanned.bin", "background-skipped.json", "Smart Previews", "thumbs"];
 
 /// Caches nothing in a test fills, and why.
-const NOT_POPULATED: [(&str, &str); 8] = [
+const NOT_POPULATED: [(&str, &str); 7] = [
     ("focus-scanned.bin", "the scan reads the focus point from Sony and Canon raw files; the test library holds PNGs"),
     ("denoise", "a denoise product needs a downloaded model"),
     ("subject-masks", "a Subject mask needs the downloaded BiRefNet model"),
-    ("genfill", "a generated fill needs a cloud provider and a key"),
     (
         "fills",
         "a solved spot fill goes to a process-wide folder setting (`FILL_DISK` in `lcc_pipeline::spots`), so a test that fills it races every other test in the binary",

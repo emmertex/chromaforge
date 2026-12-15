@@ -144,6 +144,7 @@
   "Generated {} variations": "Đã tạo {} biến thể",
   "Generating… {} of {}": "Đang tạo… {} / {}",
   "Generative Fill failed: {e}": "Tô màu tạo sinh thất bại: {e}",
+  "Generative fills take {size} now.": "Các vùng tô màu tạo sinh hiện chiếm {size}.",
   "Go Back to Version {version}": "Quay lại phiên bản {version}",
   "Goes into the group “{group}” that exists already.": "Sẽ vào nhóm “{group}” đã có sẵn.",
   "Healed {n} blemishes": "Đã chữa {n} vết mụn",

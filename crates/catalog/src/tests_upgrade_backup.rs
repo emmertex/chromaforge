@@ -281,3 +281,95 @@ fn a_backup_holds_the_given_files_then_the_entry_file_and_the_settings_file() {
         "no entry file: none named"
     );
 }
+
+/// A tree is walked to the bottom, in name order, taking regular files only: a link (to a file or a folder) is neither
+/// followed nor taken.
+#[test]
+fn a_tree_is_walked_whole_in_name_order_and_links_are_left_alone() {
+    let s = Scratch::new("tree-walk");
+    let root = s.path().join("tree");
+    std::fs::create_dir_all(root.join("7").join("edge")).unwrap();
+    std::fs::create_dir_all(root.join("12")).unwrap();
+    for f in ["7/b-0.lcpatch", "7/a.json", "7/edge/c-0.lcpatch", "12/d.json"] {
+        std::fs::write(root.join(f), f).unwrap();
+    }
+    let outside = s.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret"), b"not the library's").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("7").join("linked-folder")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("7").join("linked-file")).unwrap();
+    }
+    let names: Vec<String> = crate::upgrade_backup::files_in_tree(&root, 100).unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["12/d.json", "7/a.json", "7/b-0.lcpatch", "7/edge/c-0.lcpatch"]);
+}
+
+/// The cap is on everything the walk meets, files, folders and links: at the cap it passes, one over is an error and
+/// not a partial list.
+#[test]
+fn a_tree_over_the_cap_is_an_error_not_a_partial_copy() {
+    let s = Scratch::new("tree-cap");
+    let root = s.path().join("tree");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a").join("one"), b"1").unwrap();
+    std::fs::write(root.join("two"), b"2").unwrap();
+    // three entries: the folder `a`, `a/one` and `two`
+    assert_eq!(crate::upgrade_backup::files_in_tree(&root, 3).unwrap().len(), 2, "at the cap");
+    let e = crate::upgrade_backup::files_in_tree(&root, 2).unwrap_err();
+    assert!(e.to_string().contains("more than 2 entries"), "{e}");
+    assert!(crate::upgrade_backup::files_in_tree(&root.join("missing"), 3).is_err(), "a folder that is not there");
+}
+
+/// A tree is nested only so far.
+#[test]
+fn a_tree_nested_too_deep_is_an_error() {
+    let s = Scratch::new("tree-deep");
+    let mut deep = s.path().join("tree");
+    for i in 0..12 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("f"), b"f").unwrap();
+    let e = crate::upgrade_backup::files_in_tree(&s.path().join("tree"), 1000).unwrap_err();
+    assert!(e.to_string().contains("nested deeper"), "{e}");
+}
+
+/// A name among the trees is copied whole, folders made as it goes, each file as it was; the same name taken as a plain
+/// folder takes only the files directly in it.
+#[test]
+fn a_named_tree_is_copied_whole_and_a_plain_folder_one_level() {
+    let s = Scratch::new("tree-copy");
+    let (from, to, to_flat) = (s.path().join("from"), s.path().join("to"), s.path().join("to-flat"));
+    for d in [&from, &to, &to_flat] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(from.join("fills").join("7").join("edge")).unwrap();
+    std::fs::write(from.join("fills").join("top.json"), b"top").unwrap();
+    std::fs::write(from.join("fills").join("7").join("a-0.lcpatch"), vec![9u8; 5000]).unwrap();
+    std::fs::write(from.join("fills").join("7").join("edge").join("b-0.lcpatch"), b"edge").unwrap();
+    let names = ["fills".to_string()];
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    assert_eq!(std::fs::read(to.join("fills/7/a-0.lcpatch")).unwrap(), vec![9u8; 5000]);
+    assert_eq!(std::fs::read(to.join("fills/7/edge/b-0.lcpatch")).unwrap(), b"edge");
+    assert_eq!(std::fs::read(to.join("fills/top.json")).unwrap(), b"top");
+    crate::upgrade_backup::copy_synced(&from, &to_flat, &names).unwrap();
+    assert!(to_flat.join("fills/top.json").is_file() && !to_flat.join("fills/7").exists(), "one level, as before");
+}
+
+/// A name that is a tree but is a link, not a folder of the library, is not followed.
+#[cfg(unix)]
+#[test]
+fn a_tree_that_is_a_link_is_not_followed() {
+    let s = Scratch::new("tree-link");
+    let (from, to, elsewhere) = (s.path().join("from"), s.path().join("to"), s.path().join("elsewhere"));
+    for d in [&from, &to, &elsewhere] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(elsewhere.join("x"), b"not the library's").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, from.join("fills")).unwrap();
+    let names = ["fills".to_string()];
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    assert!(!to.join("fills").exists(), "the link was not followed");
+}
+

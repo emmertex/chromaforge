@@ -133,7 +133,7 @@ pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) ->
 }
 
 fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<()> {
-    copy_all(dir, to_dir, &with_entry_and_settings(dir, files))?;
+    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[])?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
          The version of the app that made the library can open this folder as a library.\n\
@@ -147,8 +147,15 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
     Ok(())
 }
 
+/// (the plain copy, for the tests of it: a backup takes [`copy_synced_trees`])
+#[cfg(test)]
 pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    copy_all(dir, to_dir, names)?;
+    copy_synced_trees(dir, to_dir, names, &[])
+}
+
+/// [`copy_synced`], where each of `trees` (a name among `names`) that is a folder is taken whole, at any depth.
+pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
+    copy_all(dir, to_dir, names, trees)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }
@@ -158,33 +165,52 @@ pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Re
 /// state, `Profiles/`, are flat). A name with a folder in it (`Interop/lightroom-index.json`: one file of a folder the
 /// copy does not take whole) is copied with its folder made in `to_dir`, and only when every folder in the name is a
 /// folder of the library itself, not a link to somewhere else. A name that is none of these is skipped. The progress
-/// counts every byte of all of them once. A failure names the file.
-fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+/// counts every byte of all of them once. A failure names the file. A folder among `trees` is taken whole instead, at
+/// any depth ([`files_in_tree`]): its links are not followed, and a file that is gone by the time it is copied (a fill
+/// deleted while the backup ran) is skipped, not a failed backup.
+fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
+    let mut sources: Vec<(String, PathBuf, bool)> = Vec::new();
     for name in names {
         if !inside_real_folders(dir, name) {
             continue;
         }
         let src = dir.join(name);
-        if src.is_file() {
-            sources.push((name.clone(), src));
+        if trees.contains(name) {
+            // (a link is not the library's own folder: not followed)
+            if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
+                    log::warn!("backup: {} is a link, so it was not copied", src.display());
+                }
+                continue;
+            }
+            std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, true)));
+        } else if src.is_file() {
+            sources.push((name.clone(), src, false));
         } else if src.is_dir() {
             std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             let inside = files_in(&src, MAX_SCAN).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
-            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path)));
+            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, false)));
         }
     }
-    let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
+    let total = sources.iter().map(|(_, p, _)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let mut written = 0u64;
-    for (name, src) in sources {
+    for (name, src, in_tree) in sources {
         let dest = to_dir.join(&name);
         if name.contains('/')
             && let Some(parent) = dest.parent()
         {
             std::fs::create_dir_all(parent).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
         }
-        copy_verified(&src, &dest, Some((total, &mut written)))
-            .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+        match copy_verified(&src, &dest, Some((total, &mut written))) {
+            Ok(()) => {}
+            Err(e) if in_tree && e.kind() == io::ErrorKind::NotFound => {
+                log::warn!("backup: {} was gone when it was copied, so it is not in the backup", src.display());
+                continue;
+            }
+            Err(e) => return Err(io::Error::new(e.kind(), format!("backup of {name}: {e}"))),
+        }
         #[cfg(test)]
         // (the first file is the only one that was copied when it ends the backup)
         if fault() == Some(Fault::Crash) {
@@ -192,6 +218,41 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
+pub(crate) const MAX_TREE_ENTRIES: usize = 1_000_000;
+/// How deep a tree taken whole may go (`genfill/<photo>/edge/` is three below the library).
+const MAX_TREE_DEPTH: usize = 8;
+
+/// The regular files of the tree under `root` as `(name, path)`, the name relative to `root` with `/` between its
+/// parts, sorted by name. Links are neither followed nor taken. A tree with more than `cap` entries, or one deeper than
+/// [`MAX_TREE_DEPTH`], is an error: a copy that left some out would be no copy of it.
+pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut seen = 0usize;
+    let mut pending = vec![(root.to_path_buf(), String::new(), 0usize)];
+    while let Some((folder, prefix, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            seen += 1;
+            if seen > cap {
+                return Err(io::Error::other(format!("{} holds more than {cap} entries", root.display())));
+            }
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if kind.is_dir() {
+                if depth + 1 > MAX_TREE_DEPTH {
+                    return Err(io::Error::other(format!("{} is nested deeper than {MAX_TREE_DEPTH} folders", root.display())));
+                }
+                pending.push((entry.path(), format!("{name}/"), depth + 1));
+            } else if kind.is_file() {
+                found.push((name, entry.path()));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
 }
 
 /// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a

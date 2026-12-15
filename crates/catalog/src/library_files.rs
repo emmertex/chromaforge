@@ -22,6 +22,8 @@ const LEGACY_BACKUPS_DIR: &str = "Backups";
 /// The folder of what importing another program's catalog leaves in a library, and its one file that a copy keeps.
 pub const INTEROP_DIR: &str = "Interop";
 pub const LIGHTROOM_INDEX: &str = "Interop/lightroom-index.json";
+/// The generative fills.
+pub const GENFILL_DIR: &str = "genfill";
 
 /// The names of the stores that are rebuilt by a scan or an indexing pass, one file per model, as patterns
 /// ([`name_matches`]): the places that drop such an index read them from here.
@@ -78,19 +80,67 @@ pub struct LibraryFile {
     /// `Some` when a change to this file makes a backup worth taking ([`marked_files`]), with what a missing file adds to
     /// the mark (`prefs.json` has always added `-`, the others nothing, so a library without them is marked as it was).
     pub mark: Option<&'static [u8]>,
+    /// A folder taken whole, at any depth (`genfill/<photo>/<generation>…`, `edge/` inside), not one level of files.
+    pub tree: bool,
+    /// Kept by a backup, not by the copy kept before an upgrade: the upgrade does not touch it, and a copy of it for every
+    /// format bump would be most of what the copy weighs.
+    pub backups_only: bool,
+    /// The user's switch that turns the entry off ([`BackupOptions`]); `None` is always on.
+    pub switch: Option<Switch>,
+}
+
+/// What a user may switch off in a backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The generative fills (`genfill/`): results that cost money or minutes to make, and can be large.
+    Genfill,
+}
+
+/// The user's choices about what a backup holds (Library Settings). The default is everything the table keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupOptions {
+    pub genfill: bool,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        BackupOptions { genfill: true }
+    }
+}
+
+impl BackupOptions {
+    fn allows(&self, f: &LibraryFile) -> bool {
+        match f.switch {
+            None => true,
+            Some(Switch::Genfill) => self.genfill,
+        }
+    }
 }
 
 const fn kept(name: &'static str, class: Class, folder: bool) -> LibraryFile {
-    LibraryFile { name, class, fate: Fate::Kept, folder, mark: None }
+    LibraryFile { name, class, fate: Fate::Kept, folder, mark: None, tree: false, backups_only: false, switch: None }
 }
 
 const fn left(name: &'static str, class: Class, folder: bool, why: &'static str) -> LibraryFile {
-    LibraryFile { name, class, fate: Fate::NotKept(why), folder, mark: None }
+    LibraryFile { name, class, fate: Fate::NotKept(why), folder, mark: None, tree: false, backups_only: false, switch: None }
 }
 
 impl LibraryFile {
     const fn marked(self, absent: &'static [u8]) -> LibraryFile {
         LibraryFile { mark: Some(absent), ..self }
+    }
+
+    /// A folder taken whole.
+    const fn whole(self) -> LibraryFile {
+        LibraryFile { tree: true, ..self }
+    }
+
+    const fn in_backups_only(self) -> LibraryFile {
+        LibraryFile { backups_only: true, ..self }
+    }
+
+    const fn switched_by(self, switch: Switch) -> LibraryFile {
+        LibraryFile { switch: Some(switch), ..self }
     }
 }
 
@@ -121,6 +171,10 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // brought in: the virtual copies and albums have no file to recognise them by, and the catalog holds nothing of
     // them (issue #1312); the rest of `Interop/` is left out below
     kept(LIGHTROOM_INDEX, Class::UserMade, false),
+    // the generative fills: the patches (`<photo id>/<generation>-<n>.lcpatch`, `edge/` inside) and the record of each
+    // generation, which can be results the user paid for; large, so the user may switch them off, and the copy kept
+    // before an upgrade (which the upgrade does not touch them in) leaves them out
+    kept(GENFILL_DIR, Class::UserMade, true).whole().in_backups_only().switched_by(Switch::Genfill),
     // left out on purpose
     left("view.json", Class::SessionState, false, "where the user left off (source, sort, selection), not something set up; rewritten at every close"),
     left(
@@ -155,7 +209,6 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // (the legacy spelling first: the order the places that look for backups have always tried them in)
     left(LEGACY_BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves, under the name the first versions used"),
     left(BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves"),
-    left("genfill", Class::Undecided, true, "generated fills (large); whether a backup keeps them is not decided"),
     left(
         INTEROP_DIR,
         Class::Foreign,
@@ -176,7 +229,8 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
 /// What the library's folder holds under a name: see [`library_entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryEntry {
-    /// Part of every copy of the library's files.
+    /// Part of every copy of the library's files (a backup, and the copy kept before an upgrade, but for the entries
+    /// that are `backups_only`).
     Kept,
     /// Left out of copies, for this reason ([`LIBRARY_FILES`]).
     NotKept(&'static str),
@@ -219,12 +273,18 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 /// which the caller expands against the library's folder. A name the library doesn't have is skipped by the copy, so the
 /// v3 migration's copy (a library with no `catalog.redb` yet) uses the same list.
 pub fn files_to_keep() -> Vec<&'static str> {
-    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept).map(|f| f.name).collect()
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && !f.backups_only).map(|f| f.name).collect()
 }
 
-/// The kept entries that are not the catalog's own files: what the app keeps beside the catalog.
+/// What a backup keeps with the user's `options`: [`files_to_keep`], and the entries only a backup keeps.
+pub fn backup_files(options: &BackupOptions) -> impl Iterator<Item = &'static LibraryFile> + '_ {
+    LIBRARY_FILES.iter().filter(move |f| f.fate == Fate::Kept && options.allows(f))
+}
+
+/// The kept entries that are not the catalog's own files and that every copy takes: what the app keeps beside the
+/// catalog.
 pub fn kept_state() -> impl Iterator<Item = &'static LibraryFile> {
-    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && f.class != Class::Catalog)
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && f.class != Class::Catalog && !f.backups_only)
 }
 
 /// The names left out of copies, each with the reason.
@@ -278,7 +338,12 @@ mod tests {
             [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]
         );
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
-        assert_eq!(not_kept().count(), 28, "the 29 names left out before BK-1.2, less the face training choices");
+        assert_eq!(not_kept().count(), 27, "the 28 names left out before the generative fills, less them");
+        let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
+        assert!(backup.ends_with(&["Interop/lightroom-index.json", "genfill"]), "a backup also takes the fills: {backup:?}");
+        assert!(!files_to_keep().contains(&"genfill"), "the copy before an upgrade does not");
+        let off: Vec<_> = backup_files(&BackupOptions { genfill: false }).map(|f| f.name).collect();
+        assert_eq!(off, files_to_keep(), "switched off, a backup takes what every copy takes");
     }
 
     /// The class says what a name is, and so mostly what a copy does with it.

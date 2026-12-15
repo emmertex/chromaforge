@@ -183,6 +183,28 @@ fn keep_before_upgrade(dir: &Path, stored: u32) -> Result<PathBuf> {
     crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?)
 }
 
+/// What a backup of the library in `dir` takes with the user's `options`: the names ([`names_to_keep`] and the entries
+/// only a backup keeps) and which of them are folders taken whole.
+fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> std::io::Result<(Vec<String>, Vec<String>)> {
+    let mut names = names_to_keep(dir)?;
+    let mut trees = Vec::new();
+    for f in crate::library_files::backup_files(options).filter(|f| f.backups_only) {
+        names.push(f.name.to_string());
+        if f.tree {
+            trees.push(f.name.to_string());
+        }
+    }
+    Ok((names, trees))
+}
+
+/// The bytes the files in the tree `folder` take, or `None` when there are too many to count at a glance (or it is
+/// not there): for showing what a backup would add.
+pub fn tree_bytes(folder: &Path) -> Option<u64> {
+    const COUNT_AT_MOST: usize = 200_000;
+    let files = crate::upgrade_backup::files_in_tree(folder, COUNT_AT_MOST).ok()?;
+    Some(files.iter().map(|(_, p)| p.metadata().map_or(0, |m| m.len())).sum())
+}
+
 /// [`files_to_keep`] for the library in `dir`: a pattern (`face-prototypes-*.json`, one file per model) becomes the names
 /// the folder has that match it, and the rest stay as they are (the copy skips one the library lacks). A folder with
 /// more entries than a copy scans is an error: a copy that left some out would be no copy of it.
@@ -695,6 +717,8 @@ pub struct CatalogSettings {
     pub optimize: bool,
     /// Treat sidecar JPEGs as raw companions rather than separate photos (issue #1692; default true).
     pub raw_jpeg_companions: bool,
+    /// Whether a backup holds the generative fills (`genfill/`); on unless the user turned it off.
+    pub backup_genfill: bool,
     /// Opaque preview settings owned by `lcc_engine`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previews: Option<serde_json::Value>,
@@ -710,7 +734,7 @@ pub struct CatalogSettings {
 
 impl Default for CatalogSettings {
     fn default() -> Self {
-        CatalogSettings { raw_jpeg_companions: true, ..CatalogSettings::empty() }
+        CatalogSettings { raw_jpeg_companions: true, backup_genfill: true, ..CatalogSettings::empty() }
     }
 }
 
@@ -727,6 +751,7 @@ impl CatalogSettings {
             previews: None,
             library_id: None,
             raw_jpeg_companions: false,
+            backup_genfill: false,
             windows: None,
         }
     }
@@ -739,6 +764,11 @@ impl CatalogSettings {
                 CatalogSettings::new_library()
             }
         }
+    }
+
+    /// What a backup of this library holds: everything the table keeps, less what the user switched off.
+    pub fn backup_options(&self) -> crate::library_files::BackupOptions {
+        crate::library_files::BackupOptions { genfill: self.backup_genfill }
     }
 
     pub fn new_library() -> CatalogSettings {
@@ -905,12 +935,14 @@ impl Journal {
         let (staging, dest) = new_backup_folder(root, &stamp(now_secs()), &id)?;
         // (everything of the library: its catalog, settings, entry file and what the app keeps beside them, so a
         // restore brings back the presets, people and profiles too)
-        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &names_to_keep(&dir).map_err(ioe)?);
+        let options = CatalogSettings::load(&dir).backup_options();
+        let (names, trees) = backup_names(&dir, &options).map_err(ioe)?;
+        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &names);
         // each file synced and read back, and the folder synced: older backups are pruned, and the
         // restore hint names this one, only once it is on disk whole. It is built under a hidden `.partial` name that
         // no backup listing takes for a backup, and takes its own only by the rename at the end: a crash or power
         // loss part-way leaves nothing that looks like the newest backup. A backup that fails is removed.
-        let made = crate::upgrade_backup::copy_synced(&dir, &staging, &files).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
+        let made = crate::upgrade_backup::copy_synced_trees(&dir, &staging, &files, &trees).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
             #[cfg(test)]
             after_copy(&staging);
             let mut copy = CatalogDb::open(&staging.join(DB_FILE))?;
@@ -1289,6 +1321,55 @@ mod tests {
             let made2 = j2.backup(&c2, &dir2.join(BACKUPS_DIR), 0).unwrap();
             assert!(!made2.join(INTEROP_DIR).exists(), "the link was not followed");
         }
+    }
+
+    fn write_fills(dir: &Path) {
+        std::fs::create_dir_all(dir.join("genfill").join("7").join("edge")).unwrap();
+        std::fs::write(dir.join("genfill/7/ab12-0.lcpatch"), vec![3u8; 4000]).unwrap();
+        std::fs::write(dir.join("genfill/7/ab12.json"), b"{\"made\":1}").unwrap();
+        std::fs::write(dir.join("genfill/7/edge/cd34-0.lcpatch"), b"edge fill").unwrap();
+    }
+
+    /// The generative fills are in a backup whole, every level, unless the user switched them off.
+    #[test]
+    fn a_backup_holds_the_generative_fills_whole_unless_switched_off() {
+        let (_s, dir, mut j, c) = library("bk1-genfill");
+        write_fills(&dir);
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert_eq!(std::fs::read(made.join("genfill/7/ab12-0.lcpatch")).unwrap(), vec![3u8; 4000]);
+        assert_eq!(std::fs::read(made.join("genfill/7/ab12.json")).unwrap(), b"{\"made\":1}");
+        assert_eq!(std::fs::read(made.join("genfill/7/edge/cd34-0.lcpatch")).unwrap(), b"edge fill");
+        let mut settings = CatalogSettings::load(&dir);
+        assert!(settings.backup_genfill, "on unless turned off");
+        settings.backup_genfill = false;
+        settings.save(&dir).unwrap();
+        let off = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert!(!off.join("genfill").exists(), "switched off");
+        assert!(off.join(DB_FILE).is_file(), "and the rest is there");
+    }
+
+    /// The copy kept before an upgrade does not carry the fills: the upgrade does not touch them.
+    #[test]
+    fn the_copy_kept_before_an_upgrade_leaves_the_generative_fills_out() {
+        let s = older_store("bk1-upgrade-fills", Some("11"));
+        write_fills(s.path());
+        let (_j, _c, report) = open(s.path());
+        let kept = report.upgrade_backup.expect("an older store is kept before it is upgraded");
+        assert!(kept.join(DB_FILE).is_file() && !kept.join("genfill").exists());
+    }
+
+    /// A settings file from before the switch existed has the fills on, and the choice is kept when saved.
+    #[test]
+    fn the_generative_fills_switch_is_on_by_default_and_is_kept() {
+        let s = Scratch::new("bk1-switch");
+        std::fs::write(s.path().join(SETTINGS_FILE), b"{\"keepBackups\":3}").unwrap();
+        let mut settings = CatalogSettings::load(s.path());
+        assert!(settings.backup_genfill && settings.backup_options().genfill);
+        settings.backup_genfill = false;
+        settings.save(s.path()).unwrap();
+        let again = CatalogSettings::load(s.path());
+        assert!(!again.backup_genfill && !again.backup_options().genfill && again.keep_backups == 3);
+        assert!(CatalogSettings::new_library().backup_genfill, "a new library has them on");
     }
 
     /// A restore needs every kept name, folder or file; a library that has none of the optional ones is backed up as

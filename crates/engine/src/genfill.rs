@@ -36,7 +36,7 @@ use lcc_pipeline::genpatch::{GenStore, PatchSource};
 use lcc_raster::{Plane, Rgb32f};
 
 /// Name of the folder (in the library) the patches are kept in.
-pub const DIR: &str = "genfill";
+pub const DIR: &str = lcc_catalog::library_files::GENFILL_DIR;
 /// Most variations one Generate makes.
 pub const MAX_VARIATIONS: u32 = 4;
 /// Most requests one Generate sends (one per variation for some services).
