@@ -803,3 +803,57 @@ fn v14_dark_high_iso_shadows_stay_neutral_and_clip_no_more() {
     assert!(cast(m14) <= cast(m13) + 1.0, "V14 cast {} levels, V13 {}", cast(m14), cast(m13));
     assert!(b14 <= b13 + 0.01, "V14 clips {b14} of the channels at black, V13 {b13}");
 }
+
+/// The user's white balance is a matrix after the decode (whose multipliers, and so the demosaic's response, are the
+/// as-shot ones): the V14 model must follow it. Flat greys through the real AHD and colour model, then the render's
+/// white balance at as-shot, a strong warm and a strong cool setting: each channel's measured noise variance matches
+/// the carried model's within 10 %, with read noise alone and with shot noise (a grey stays on the neutral axis the
+/// model reads its signal along); and the shift moves the chroma channels' noise as the model says.
+#[test]
+fn the_v14_model_follows_the_users_white_balance() {
+    let develop = Develop::Demosaic(lcc_raw::Method::Ahd);
+    let grey = Rgb32f::from_fn(256, 256, |_, _| [0.18; 3]);
+    let rect = (24, 24, 232, 232);
+    let base = |temp: f64| {
+        let mut s = DevelopSettings::for_raw(5000.0, 0.0);
+        s.process = lcc_develop::Process::V14.version();
+        if temp != 5000.0 {
+            s.wb.mode = lcc_develop::WbMode::Custom;
+            s.wb.temp = temp;
+        }
+        s
+    };
+    for (name, noise, tolerance) in [("read noise", SensorNoise::new(1e-9, 4e-5).unwrap(), 0.1), ("shot noise", high_iso(), 0.1)] {
+        let (img, info) = decoded(&grey, noise, 83);
+        let (clean, _) = render(&grey, None, develop, 1.0, Mapping::Copy);
+        let source = info.sensor_noise.clone().unwrap();
+        let mut chroma_at = Vec::new();
+        for temp in [5000.0, 2800.0, 10000.0] {
+            let s = base(temp);
+            let wb = crate::local::wb_matrix_for(&info, &s);
+            assert_eq!(wb.is_some(), temp != 5000.0);
+            let (mut a, mut b) = (img.clone(), clean.clone());
+            crate::local::white_balance(&mut a, &info, &s);
+            crate::local::white_balance(&mut b, &info, &s);
+            let (var, y) = measured(&a, &b, rect);
+            let model = source.joint_noise(&[], wb).unwrap();
+            let want: [f64; 3] = std::array::from_fn(|c| f64::from(model.model.alpha[c]) * y + f64::from(model.model.beta[c]));
+            let ratio: [f64; 3] = std::array::from_fn(|c| var[c] / want[c]);
+            eprintln!("{name}, {temp} K: measured / model Y {:.3}, R−Y {:.3}, B−Y {:.3}", ratio[0], ratio[1], ratio[2]);
+            for r in ratio {
+                assert!((1.0 / (1.0 + tolerance)..=1.0 + tolerance).contains(&r), "{name} at {temp} K: {ratio:?}");
+            }
+            chroma_at.push((var, want));
+        }
+        // the strong settings change the chroma channels' noise, measured and modelled alike
+        let (shot, shot_model) = chroma_at[0];
+        for (var, want) in &chroma_at[1..] {
+            let moved = (1..3).map(|c| (var[c] / shot[c] - 1.0).abs()).fold(0.0, f64::max);
+            assert!(moved > 0.15, "{name}: a strong white balance moves the chroma noise ({moved})");
+            for c in 1..3 {
+                let (m, p) = (var[c] / shot[c], want[c] / shot_model[c]);
+                assert!((m / p - 1.0).abs() < tolerance, "{name}: channel {c} moved {m:.3}, the model says {p:.3}");
+            }
+        }
+    }
+}
