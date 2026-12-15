@@ -302,7 +302,7 @@ impl LightroomJob {
             ..ImportOptions::default()
         };
         let import = ImportJob::new(s, opts)?;
-        let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
+        let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join(lcc_catalog::library_files::INTEROP_DIR));
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
@@ -459,7 +459,7 @@ fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom
     if prepared.originals_to_read > 0 {
         report["originalsToRead"] = serde_json::json!(prepared.originals_to_read);
     }
-    let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
+    let path = prepared.token.library_dir().map(|dir| dir.join(lcc_catalog::library_files::LIGHTROOM_INDEX));
     let bytes = if path.is_some() {
         Some(lcc_diag::traced(lcc_diag::Level::Normal, lcc_diag::Subsystem::Commit, "index_json", &[], crate::diag_outcome, |_| {
             serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))

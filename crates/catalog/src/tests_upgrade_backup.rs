@@ -276,7 +276,7 @@ fn a_backup_holds_the_given_files_then_the_entry_file_and_the_settings_file() {
     let entry = library::find_entry(s.path()).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).expect("an entry file");
     assert_eq!(names, ["a".to_string(), "b".to_string(), entry, library::SETTINGS_FILE.to_string()]);
     assert_eq!(
-        crate::upgrade_backup::with_entry_and_settings(&s.path().join("none"), &[]),
+        crate::upgrade_backup::with_entry_and_settings(&s.path().join("none"), &[] as &[&str]),
         [library::SETTINGS_FILE.to_string()],
         "no entry file: none named"
     );

@@ -13,7 +13,7 @@ pub const README: &str = "README.txt";
 const CHUNK: usize = 1 << 20;
 /// The most entries of the backups folder looked at when stale `.partial` folders are swept (the cap the rest of the
 /// backup code scans with).
-const MAX_SCAN: usize = 100_000;
+pub(crate) const MAX_SCAN: usize = 100_000;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,7 +75,7 @@ fn fault() -> Option<Fault> {
     FAULT.with(std::cell::Cell::get)
 }
 
-pub(crate) fn keep_copy(dir: &Path, from: u32, to: u32, files: &[&str]) -> Result<PathBuf> {
+pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> Result<PathBuf> {
     keep_copy_inner(dir, from, to, files).map_err(|e| {
         let full = e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28);
         let fix = if full { "free some disk space" } else { "make sure the library's folder can be written to and has free space" };
@@ -86,7 +86,7 @@ pub(crate) fn keep_copy(dir: &Path, from: u32, to: u32, files: &[&str]) -> Resul
     })
 }
 
-fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result<PathBuf> {
+fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<PathBuf> {
     let root = dir.join(BACKUPS_DIR);
     std::fs::create_dir_all(&root)?;
     remove_partials(&root);
@@ -123,8 +123,8 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
 
 /// `files`, then the entry file of the library in `dir` and its settings file: what a backup of the library holds, as
 /// names (the one place that adds those two to the list of [`crate::library`]'s files to keep).
-pub(crate) fn with_entry_and_settings(dir: &Path, files: &[&str]) -> Vec<String> {
-    let mut names: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
+pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) -> Vec<String> {
+    let mut names: Vec<String> = files.iter().map(|f| f.as_ref().to_string()).collect();
     if let Some(entry) = find_entry(dir).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
         names.push(entry);
     }
@@ -132,7 +132,7 @@ pub(crate) fn with_entry_and_settings(dir: &Path, files: &[&str]) -> Vec<String>
     names
 }
 
-fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result<()> {
+fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<()> {
     copy_all(dir, to_dir, &with_entry_and_settings(dir, files))?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
@@ -155,11 +155,16 @@ pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Re
 
 /// Each of `names` that is a file in `dir`, copied into `to_dir` ([`copy_verified`]); one that is a folder is made in
 /// `to_dir` and the regular files directly inside it are copied into it (nothing deeper: a library's own folders of
-/// state, `Profiles/`, are flat). A name that is neither is skipped. The progress counts every byte of all of them once.
-/// A failure names the file.
+/// state, `Profiles/`, are flat). A name with a folder in it (`Interop/lightroom-index.json`: one file of a folder the
+/// copy does not take whole) is copied with its folder made in `to_dir`, and only when every folder in the name is a
+/// folder of the library itself, not a link to somewhere else. A name that is none of these is skipped. The progress
+/// counts every byte of all of them once. A failure names the file.
 fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
     let mut sources: Vec<(String, PathBuf)> = Vec::new();
     for name in names {
+        if !inside_real_folders(dir, name) {
+            continue;
+        }
         let src = dir.join(name);
         if src.is_file() {
             sources.push((name.clone(), src));
@@ -172,7 +177,13 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
     let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let mut written = 0u64;
     for (name, src) in sources {
-        copy_verified(&src, &to_dir.join(&name), Some((total, &mut written)))
+        let dest = to_dir.join(&name);
+        if name.contains('/')
+            && let Some(parent) = dest.parent()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+        }
+        copy_verified(&src, &dest, Some((total, &mut written)))
             .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
         #[cfg(test)]
         // (the first file is the only one that was copied when it ends the backup)
@@ -181,6 +192,23 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a
+/// file, not a link. A name with no folder in it passes.
+fn inside_real_folders(dir: &Path, name: &str) -> bool {
+    let mut path = dir.to_path_buf();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The regular files directly in `folder` as `(name, path)`; a folder with more than `cap` entries is an error (a copy

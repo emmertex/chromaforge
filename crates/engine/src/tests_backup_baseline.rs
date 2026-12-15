@@ -30,9 +30,8 @@ const POPULATED: [&str; 6] =
     ["ml-embeddings-*.bin", "face-embeddings-*.bin", "face-scanned.bin", "background-skipped.json", "Smart Previews", "thumbs"];
 
 /// Caches nothing in a test fills, and why.
-const NOT_POPULATED: [(&str, &str); 9] = [
+const NOT_POPULATED: [(&str, &str); 8] = [
     ("focus-scanned.bin", "the scan reads the focus point from Sony and Canon raw files; the test library holds PNGs"),
-    ("face-prototypes-*.json", "worked out from named faces with a real model's embeddings (`faces.trainPrototypes`)"),
     ("denoise", "a denoise product needs a downloaded model"),
     ("subject-masks", "a Subject mask needs the downloaded BiRefNet model"),
     ("genfill", "a generated fill needs a cloud provider and a key"),

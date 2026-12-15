@@ -25,7 +25,7 @@ use crate::store::FsStore;
 use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub use crate::library_files::{BACKUPS_DIR, Class, LIBRARY_FILES, LibraryEntry, SETTINGS_FILE, library_entry};
-use crate::library_files::{files_to_keep, marked_files};
+use crate::library_files::{files_to_keep, marked_files, name_matches};
 /// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
 /// restore hint go by (issue #1588, entry 5).
 pub const BEFORE_UPGRADE_PREFIX: &str = "before-v";
@@ -180,7 +180,34 @@ fn with_backup_hint(dir: &Path, e: CatalogError) -> CatalogError {
 
 /// Keep the library as it is before its catalog is upgraded from format `stored` (the one copy of the file list).
 fn keep_before_upgrade(dir: &Path, stored: u32) -> Result<PathBuf> {
-    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &files_to_keep())
+    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?)
+}
+
+/// [`files_to_keep`] for the library in `dir`: a pattern (`face-prototypes-*.json`, one file per model) becomes the names
+/// the folder has that match it, and the rest stay as they are (the copy skips one the library lacks). A folder with
+/// more entries than a copy scans is an error: a copy that left some out would be no copy of it.
+fn names_to_keep(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut listing: Option<Vec<String>> = None;
+    for name in files_to_keep() {
+        if !name.contains('*') {
+            names.push(name.to_string());
+            continue;
+        }
+        if listing.is_none() {
+            let mut found = Vec::new();
+            for (n, entry) in std::fs::read_dir(dir)?.enumerate() {
+                if n >= crate::upgrade_backup::MAX_SCAN {
+                    return Err(std::io::Error::other(format!("{} holds more than {} entries", dir.display(), crate::upgrade_backup::MAX_SCAN)));
+                }
+                found.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+            found.sort();
+            listing = Some(found);
+        }
+        names.extend(listing.iter().flatten().filter(|n| name_matches(name, n)).cloned());
+    }
+    Ok(names)
 }
 
 /// Mark the store with this build's format; a write that fails says the catalog was left unchanged.
@@ -541,7 +568,7 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     }
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
-    let v3_files = files_to_keep();
+    let v3_files = names_to_keep(dir).map_err(ioe)?;
     let backup = crate::upgrade_backup::keep_copy(dir, from, VERSION, &v3_files)?;
     crate::progress::phase(MigrationPhase::Reading, 0, 0);
     let (mut j, catalog, rep) = Journal::open_json(store, false)?;
@@ -878,7 +905,7 @@ impl Journal {
         let (staging, dest) = new_backup_folder(root, &stamp(now_secs()), &id)?;
         // (everything of the library: its catalog, settings, entry file and what the app keeps beside them, so a
         // restore brings back the presets, people and profiles too)
-        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &files_to_keep());
+        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &names_to_keep(&dir).map_err(ioe)?);
         // each file synced and read back, and the folder synced: older backups are pruned, and the
         // restore hint names this one, only once it is on disk whole. It is built under a hidden `.partial` name that
         // no backup listing takes for a backup, and takes its own only by the rename at the end: a crash or power
@@ -1053,7 +1080,7 @@ fn prune_backups_scanning(root: &Path, keep: usize, id: &str, own_root: bool, sc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_files::kept_state;
+    use crate::library_files::{INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
     use crate::tests_v4::{Scratch, fill, older_store};
 
     fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
@@ -1070,8 +1097,9 @@ mod tests {
     }
 
     /// The kept files that are not the catalog's own, and the kept folders: what the app keeps beside the catalog.
-    fn state_files() -> impl Iterator<Item = &'static str> {
-        kept_state().filter(|f| !f.folder).map(|f| f.name)
+    /// (a pattern as a name it matches, one file per model: `face-prototypes-model.json`)
+    fn state_files() -> impl Iterator<Item = String> {
+        kept_state().filter(|f| !f.folder).map(|f| f.name.replace('*', "model"))
     }
 
     fn state_folders() -> impl Iterator<Item = &'static str> {
@@ -1081,7 +1109,10 @@ mod tests {
     /// A distinct body for each state file (and a folder of them), so a copy that mixes them up is caught.
     fn write_state_files(dir: &Path) {
         for (i, name) in state_files().enumerate() {
-            std::fs::write(dir.join(name), format!("{{\"file\":{i}}}")).unwrap();
+            if let Some(parent) = Path::new(&name).parent() {
+                std::fs::create_dir_all(dir.join(parent)).unwrap();
+            }
+            std::fs::write(dir.join(&name), format!("{{\"file\":{i}}}")).unwrap();
         }
         for name in state_folders() {
             std::fs::create_dir_all(dir.join(name)).unwrap();
@@ -1092,7 +1123,7 @@ mod tests {
 
     fn assert_state_files_in(folder: &Path) {
         for (i, name) in state_files().enumerate() {
-            let kept = std::fs::read(folder.join(name)).unwrap_or_else(|e| panic!("{name} is not in {}: {e}", folder.display()));
+            let kept = std::fs::read(folder.join(&name)).unwrap_or_else(|e| panic!("{name} is not in {}: {e}", folder.display()));
             assert_eq!(kept, format!("{{\"file\":{i}}}").into_bytes(), "{name}");
         }
         for name in state_folders() {
@@ -1212,14 +1243,62 @@ mod tests {
 
     // ---- #001 / #070 / #071 / #174: what the app keeps in a library folder is classified, once
 
+    /// One file per model: the pattern takes each that is there, and nothing that only looks like one.
+    #[test]
+    fn a_backup_holds_a_prototypes_file_for_each_model_and_nothing_that_only_looks_like_one() {
+        let (_s, dir, mut j, c) = library("bk1-prototypes");
+        for name in ["face-prototypes-a.json", "face-prototypes-b.json", "face-prototypes-a.json.tmp", "face-prototypes.json", "my-face-prototypes-a.json"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        for held in ["face-prototypes-a.json", "face-prototypes-b.json"] {
+            assert_eq!(std::fs::read_to_string(made.join(held)).unwrap(), held);
+        }
+        for not_held in ["face-prototypes-a.json.tmp", "face-prototypes.json", "my-face-prototypes-a.json"] {
+            assert!(!made.join(not_held).exists(), "{not_held}");
+        }
+    }
+
+    /// Of the folder the importer of another program's catalog keeps, the index is in a copy and the archives are not.
+    #[test]
+    fn a_backup_holds_the_import_index_and_not_the_archives_beside_it() {
+        let (_s, dir, mut j, c) = library("bk1-interop");
+        std::fs::create_dir_all(dir.join(INTEROP_DIR)).unwrap();
+        std::fs::write(dir.join(LIGHTROOM_INDEX), b"{\"photos\":{},\"collections\":{}}").unwrap();
+        std::fs::write(dir.join(INTEROP_DIR).join("lightroom-import-0.lca"), b"an archive").unwrap();
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert_eq!(std::fs::read(made.join(LIGHTROOM_INDEX)).unwrap(), b"{\"photos\":{},\"collections\":{}}");
+        let inside: Vec<String> = std::fs::read_dir(made.join(INTEROP_DIR)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(inside, ["lightroom-index.json"], "the archive is left out");
+    }
+
+    /// A library with no import index is backed up without an `Interop` folder, and one whose `Interop` is a link to
+    /// somewhere else is not followed there: the file it leads to is not the library's.
+    #[test]
+    fn a_missing_import_index_leaves_no_folder_and_a_linked_one_is_not_followed() {
+        let (_s, dir, mut j, c) = library("bk1-interop-none");
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert!(!made.join(INTEROP_DIR).exists());
+        #[cfg(unix)]
+        {
+            let (_s2, dir2, mut j2, c2) = library("bk1-interop-link");
+            let elsewhere = dir2.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join("lightroom-index.json"), b"not the library's").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir2.join(INTEROP_DIR)).unwrap();
+            let made2 = j2.backup(&c2, &dir2.join(BACKUPS_DIR), 0).unwrap();
+            assert!(!made2.join(INTEROP_DIR).exists(), "the link was not followed");
+        }
+    }
+
     /// A restore needs every kept name, folder or file; a library that has none of the optional ones is backed up as
     /// it always was, without them.
     #[test]
     fn a_library_without_the_optional_state_is_backed_up_without_it() {
         let (_s, dir, mut j, c) = library("k3-backup-absent");
         let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
-        for name in kept_state().map(|f| f.name) {
-            assert!(!made.join(name).exists(), "{name} was not there to keep");
+        for name in kept_state().map(|f| f.name.replace('*', "model")) {
+            assert!(!made.join(&name).exists(), "{name} was not there to keep");
         }
         assert!(made.join(DB_FILE).is_file());
     }
@@ -1234,11 +1313,21 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("thumbs")).unwrap();
         std::fs::write(dir.join("thumbs").join("a.jpg"), b"x").unwrap();
+        std::fs::write(dir.join(INTEROP_DIR).join("lightroom-import-0.lca"), b"an archive").unwrap();
         let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
         let held: Vec<String> = std::fs::read_dir(&made).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(held.len() > state_files().count(), "{held:?}");
         for name in &held {
-            assert_eq!(library_entry(name), LibraryEntry::Kept, "{name} is in the backup");
+            match library_entry(name) {
+                LibraryEntry::Kept => {}
+                // a folder the copy takes one file of (`Interop/`): what it holds is named, and kept, one by one
+                LibraryEntry::NotKept(_) => {
+                    let inside: Vec<String> =
+                        std::fs::read_dir(made.join(name)).unwrap().map(|e| format!("{name}/{}", e.unwrap().file_name().to_string_lossy())).collect();
+                    assert!(!inside.is_empty() && inside.iter().all(|f| files_to_keep().contains(&f.as_str())), "{name} is in the backup: {inside:?}");
+                }
+                LibraryEntry::Unknown => panic!("{name} is unclassified"),
+            }
         }
     }
 
