@@ -579,7 +579,7 @@ fn poll_compaction(lib: &mut Library) {
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -806,6 +806,9 @@ impl Session {
         // staged for the open ([`Session::stage_catalog`]); any other must be free
         let current = self.library.as_ref().is_some_and(|l| l.on_disk && same_dir(&l.dir, &dir))
             || self.staged_catalog.as_ref().is_some_and(|s| same_dir(&s.dir, &dir));
+        // (and the library closed for a restore: the restore holds its lock, which a second take would find taken)
+        #[cfg(not(target_arch = "wasm32"))]
+        let current = current || self.restoring.as_deref().is_some_and(|r| same_dir(r, &dir));
         if !current && is_library(&dir) {
             drop(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?);
         }
@@ -859,7 +862,7 @@ impl Session {
         self.loaded_report()
     }
 
-    fn loaded_report(&self) -> Result<&LoadReport> {
+    pub(crate) fn loaded_report(&self) -> Result<&LoadReport> {
         match &self.library {
             Some(lib) => Ok(&lib.report),
             None => Err(EngineError::Other("library closed while opening".into())),
@@ -874,7 +877,7 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `loaded`: its
     /// catalog, already read ([`load_catalog`]).
-    fn open_stores(
+    pub(crate) fn open_stores(
         &mut self,
         stores: LibraryStores,
         seed_demo: bool,
@@ -1617,7 +1620,13 @@ impl Session {
     /// protected after this, so call it only when the process is about to end. A no-op without a
     /// library or a lock.
     pub fn release_library_lock(&mut self) {
-        drop(self.library.as_mut().and_then(|l| l.lock.take()));
+        drop(self.take_library_lock());
+    }
+
+    /// The open library's lock, taken out of it (`None` without a library or a lock): a restore holds it while the library
+    /// is closed, and the library is opened again with it ([`Session::close_for_restore`]).
+    pub(crate) fn take_library_lock(&mut self) -> Option<LibraryLock> {
+        self.library.as_mut().and_then(|l| l.lock.take())
     }
 
     fn view_json(&self) -> Vec<u8> {

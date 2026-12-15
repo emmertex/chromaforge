@@ -155,6 +155,8 @@ pub mod raw_decoder;
 pub mod remote;
 pub mod rename;
 pub mod render_dng;
+#[cfg(not(target_arch = "wasm32"))]
+mod restore_session;
 pub mod run_presets;
 pub mod scene_disk;
 pub mod sched;
@@ -582,6 +584,10 @@ pub struct Session {
     /// See [`Session::hold_backup_start`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) backup_start_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folder of the library this session closed for a restore ([`Session::close_for_restore`]) and has not reopened: the
+    /// session holds no library, its stores forgot what they held, and no command but the restore's own runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restoring: Option<std::path::PathBuf>,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -1081,6 +1087,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             backup_start_held: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            restoring: None,
+            #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             colour_scan: Default::default(),
@@ -1241,6 +1249,11 @@ impl Session {
         if self.backup.is_some() && (spec.journal || id.starts_with("catalog.")) && id != "catalog.info" {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
         }
+        // the library is closed for a restore, which is the only thing that runs until it is open again
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restoring.is_some() && !id.starts_with("catalog.restore") {
+            return Err(EngineError::Other(format!("the library is being restored; `{id}` can run when it is open again")));
+        }
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
         if !(spec.explicit_targets && cmd::names_photos(params)) {
@@ -1262,6 +1275,10 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some() {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restoring.is_some() && !id.starts_with("catalog.restore") {
+            return Err(EngineError::Other(format!("the library is being restored; `{id}` can run when it is open again")));
         }
         self.run_command(id, None, f)
     }
@@ -3479,6 +3496,9 @@ mod tests_repair_defaults;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore_open;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_session;
 #[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
