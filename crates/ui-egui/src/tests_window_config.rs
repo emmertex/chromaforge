@@ -291,3 +291,385 @@ fn the_catalog_is_written_only_by_a_window_host_and_never_over_a_damaged_file() 
     run_for(&mut h, 2.1);
     assert_eq!(std::fs::read(&file).unwrap(), b"{ not json", "the damaged file is left as it was");
 }
+
+// ---- one configuration per set of displays ----
+
+use crate::display_set::Display;
+
+fn display(x: f64, y: f64, w: f64, h: f64, menu: bool) -> Display {
+    Display { frame: [x, y, w, h], visible: [x, y, w, h], has_menubar: menu }
+}
+
+fn main_display() -> Display {
+    display(0.0, 0.0, 1512.0, 950.0, true)
+}
+fn right_display() -> Display {
+    display(1512.0, 0.0, 2560.0, 1440.0, false)
+}
+fn left_display() -> Display {
+    display(-1920.0, 100.0, 1920.0, 1080.0, false)
+}
+fn three() -> Vec<Display> {
+    vec![main_display(), right_display(), left_display()]
+}
+fn two() -> Vec<Display> {
+    vec![main_display(), left_display()]
+}
+
+/// An app on catalog `dir` that lists `displays`, with its windows watched.
+fn app_with(dir: &std::path::Path, displays: Vec<Display>) -> Headless {
+    let mut h = app_on(dir);
+    h.app.catalog_windows.set_displays(displays);
+    CatalogWindows::watch(&mut h.app);
+    h
+}
+
+/// The saved list of configurations, most recently used first, as (their displays, the Primary's place).
+fn saved(dir: &std::path::Path) -> Vec<(Value, Option<WindowPlace>)> {
+    let windows = windows_of(dir).expect("saved");
+    windows
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of records: {windows}"))
+        .iter()
+        .map(|r| (r["displays"].clone(), Record::read(&r["primary"], crate::window_place::MIN_SIZE).place))
+        .collect()
+}
+
+#[test]
+fn unplugging_and_replugging_a_display_brings_the_windows_back() {
+    let s = Scratch::new("replug");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let on_right = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(on_right);
+    run_for(&mut h, 1.1);
+    assert_eq!(saved(&a).len(), 1, "one set so far");
+    assert_eq!(saved(&a)[0].1, Some(on_right));
+
+    // the display goes: the system leaves the window where it was, out of reach
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 0.6);
+    assert_eq!(h.app.ui.window, Some(on_right), "a change that has not stayed is not acted on");
+    run_for(&mut h, 1.2);
+    let moved = h.app.ui.window.expect("still has a window");
+    assert_ne!(moved, on_right, "a window left out of reach comes onto a display that is there");
+    let pos = moved.position.expect("a place");
+    assert!(pos[0] >= 0.0 && pos[0] + moved.size[0] <= 1512.0, "onto the main display: {moved:?}");
+    assert!(h.app.catalog_windows.take_pending().and_then(|p| p.primary).is_some(), "the host is told to move it");
+    run_for(&mut h, 1.1);
+    let records = saved(&a);
+    assert_eq!(records.len(), 2, "the new set has a record of its own");
+    assert_eq!(records[0].1, Some(moved));
+    assert_eq!(records[1].1, Some(on_right), "and the old set's is untouched");
+
+    // plugged back in
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.5);
+    assert_eq!(h.app.ui.window, Some(on_right), "the saved frame returns on the replugged display");
+    assert_eq!(h.app.catalog_windows.take_pending().and_then(|p| p.primary), Some(on_right));
+    run_for(&mut h, 1.1);
+    assert_eq!(saved(&a)[0].1, Some(on_right), "the set in use is the most recently used again");
+}
+
+#[test]
+fn a_full_screen_on_a_display_that_is_gone_drops_to_normal_in_the_new_set_only() {
+    let s = Scratch::new("fullscreen");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    h.app.ui.window = Some(place(900.0, 600.0, 2000.0, 80.0));
+    h.app.ui.screen_mode = ScreenMode::FullScreen;
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 2.5);
+    assert_eq!(h.app.ui.screen_mode, ScreenMode::Normal, "a plain window on a display that is there");
+    let windows = windows_of(&a).unwrap();
+    let modes: Vec<&str> = windows.as_array().unwrap().iter().map(|r| r["primary"]["screenMode"].as_str().unwrap_or("")).collect();
+    assert_eq!(modes, ["normal", "fullScreen"], "the three-display record keeps its full screen");
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.5);
+    assert_eq!(h.app.ui.screen_mode, ScreenMode::FullScreen, "back on the replugged display");
+}
+
+#[test]
+fn nothing_is_saved_while_the_displays_are_changing_and_a_flicker_puts_the_set_back() {
+    let s = Scratch::new("flicker");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let home = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(home);
+    run_for(&mut h, 1.1);
+    let before = std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap();
+    // a display wakes: the list goes empty, then shows one display, and the system parks the window on it
+    h.app.catalog_windows.set_displays(vec![]);
+    run_for(&mut h, 0.4);
+    h.app.catalog_windows.set_displays(vec![main_display()]);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    run_for(&mut h, 0.5);
+    assert_eq!(std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap(), before, "nothing saved while it changes");
+    // and the displays are all back before anything settled
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 0.4);
+    assert_eq!(h.app.ui.window, Some(home), "the set's own frame is applied again");
+    assert!(h.app.catalog_windows.take_pending().and_then(|p| p.primary).is_some(), "and the host moves the window back");
+    run_for(&mut h, 2.2);
+    assert_eq!(saved(&a).len(), 1, "no record for the passing set");
+    assert_eq!(saved(&a)[0].1, Some(home));
+}
+
+#[test]
+fn no_display_list_means_no_saving_and_no_change() {
+    let s = Scratch::new("asleep");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    h.app.ui.window = Some(place(900.0, 600.0, 2000.0, 80.0));
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(vec![]);
+    h.app.ui.window = Some(place(800.0, 500.0, 10.0, 10.0));
+    run_for(&mut h, 30.0);
+    assert_eq!(saved(&a)[0].1, Some(place(900.0, 600.0, 2000.0, 80.0)), "asleep for a long time: still nothing saved");
+}
+
+#[test]
+fn a_set_the_catalog_has_no_record_for_keeps_the_windows_and_starts_a_record() {
+    let s = Scratch::new("newset");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let on_main = place(900.0, 600.0, 100.0, 50.0);
+    h.app.ui.window = Some(on_main);
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(vec![main_display(), display(1512.0, 0.0, 1920.0, 1080.0, false)]);
+    run_for(&mut h, 2.5);
+    assert_eq!(h.app.ui.window, Some(on_main), "a window that can be reached stays where it is");
+    assert_eq!(h.app.catalog_windows.take_pending(), Some(Default::default()), "nothing for the host to move");
+    assert_eq!(saved(&a).len(), 2, "a record is started for the new set");
+}
+
+#[test]
+fn a_catalog_remembers_the_sixteen_sets_it_used_last() {
+    let s = Scratch::new("cap");
+    let a = s.path("a");
+    let mut h = app_with(&a, vec![main_display()]);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    run_for(&mut h, 1.1);
+    for i in 1..=17 {
+        h.app.catalog_windows.set_displays(vec![display(0.0, 0.0, 1400.0 + f64::from(i), 900.0, true)]);
+        run_for(&mut h, 1.5);
+        h.app.ui.window = Some(place(900.0 + i as f32, 600.0, 100.0, 50.0));
+        run_for(&mut h, 1.1);
+    }
+    let records = saved(&a);
+    assert_eq!(records.len(), 16, "no more than 16");
+    assert_eq!(records[0].0, json!([[0, 0, 1417, 900, 1]]), "the set in use first");
+    assert!(!records.iter().any(|r| r.0 == json!([[0, 0, 1512, 950, 1]])), "the least recently used went");
+}
+
+#[test]
+fn the_older_single_configuration_is_the_first_sets_and_a_bad_record_costs_only_itself() {
+    let s = Scratch::new("legacy");
+    let a = s.path("a");
+    let b = s.path("b");
+    let mut h = app_on(&a);
+    let mut settings = lcc_catalog::library::CatalogSettings::load(&a);
+    settings.windows = Some(json!({"primary": {"size": [1000.0, 700.0], "position": [20.0, 30.0]}}));
+    h.app.session.set_catalog_settings(&settings).unwrap();
+    h.app.catalog_windows.set_displays(three());
+    CatalogWindows::watch(&mut h.app);
+    h.app.ui.window = Some(place(1100.0, 700.0, 25.0, 30.0));
+    run_for(&mut h, 1.1);
+    let records = saved(&a);
+    assert_eq!(records.len(), 1, "the older configuration was the set's own, and is replaced by what it was left as: {records:?}");
+    assert_eq!(records[0].1, Some(place(1100.0, 700.0, 25.0, 30.0)));
+    drop(h);
+
+    let mut h = app_on(&b);
+    let mut settings = lcc_catalog::library::CatalogSettings::load(&b);
+    settings.windows = Some(json!([
+        7, {"displays": "x"}, {"displays": [[0, 0, 1512, 950, 1], [1512, 0, 2560, 1440, 0], [-1920, 100, 1920, 1080, 0]], "primary": {"size": [1000.0, 700.0], "position": [20.0, 30.0]}},
+        {"displays": [[0, 0, 1]], "primary": {"size": [1.0, 1.0]}}, {"displays": [[0, 0, 5, 5, 1]], "primary": {"size": "huge"}}
+    ]));
+    h.app.session.set_catalog_settings(&settings).unwrap();
+    let mut ui = UiState::default();
+    window_config::apply_at_launch(&mut ui, &b, Some(&three()));
+    assert_eq!(ui.window.map(|w| w.size), Some([1000.0, 700.0]), "the good record loads and applies at launch");
+    let mut other = UiState::default();
+    window_config::apply_at_launch(&mut other, &b, Some(&two()));
+    assert_eq!(other.window.map(|w| w.size), Some([1000.0, 700.0]), "a set with no record opens with the most recently used one");
+}
+
+#[test]
+fn a_wake_with_every_display_back_puts_the_windows_where_the_set_had_them() {
+    let s = Scratch::new("wake");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let home = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(home);
+    run_for(&mut h, 1.1);
+    let before = std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap();
+    // the machine sleeps; on waking the system has put the window on the built-in display, and the list never differed
+    h.app.catalog_windows.woke(h.time);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    run_for(&mut h, 0.6);
+    assert_eq!(std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap(), before, "nothing saved while it settles");
+    run_for(&mut h, 1.0);
+    assert_eq!(h.app.ui.window, Some(home), "the set's own frame is back");
+    assert_eq!(h.app.catalog_windows.take_pending().and_then(|p| p.primary), Some(home), "and the host is told to move the window there");
+    run_for(&mut h, 2.2);
+    assert_eq!(saved(&a).len(), 1, "no record for a wake");
+    assert_eq!(saved(&a)[0].1, Some(home));
+}
+
+#[test]
+fn a_restore_moves_the_window_even_when_the_interface_already_holds_the_place() {
+    let s = Scratch::new("force");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let home = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(home);
+    run_for(&mut h, 1.1);
+    // the system moved the window, but the interface has not noticed: its place is still the record's
+    h.app.catalog_windows.woke(h.time);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.catalog_windows.take_pending().and_then(|p| p.primary), Some(home), "the move is sent all the same");
+}
+
+#[test]
+fn unplugging_a_display_leaves_a_window_on_one_that_stays_where_it_is() {
+    let s = Scratch::new("stays");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    // the two-display set has been used before, with the window somewhere else
+    let elsewhere = place(1000.0, 700.0, 300.0, 200.0);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 1.5);
+    h.app.ui.window = Some(elsewhere);
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.5);
+    assert_eq!(h.app.ui.window, Some(elsewhere), "added: the window was on the built-in display of both sets, so it stays");
+    // now the window is on the built-in display; the right one goes
+    let on_main = place(900.0, 600.0, 120.0, 60.0);
+    h.app.ui.window = Some(on_main);
+    run_for(&mut h, 1.1);
+    let _ = h.app.catalog_windows.take_pending();
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(on_main), "its display stayed: no move to the older frame of the smaller set");
+    assert_eq!(h.app.catalog_windows.take_pending().and_then(|p| p.primary), None, "and the host is told nothing");
+    run_for(&mut h, 1.1);
+    assert_eq!(saved(&a)[0].1, Some(on_main), "the smaller set's record follows the window");
+}
+
+#[test]
+fn a_display_that_comes_back_does_not_move_a_window_nobody_displaced() {
+    let s = Scratch::new("undisturbed");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let saved_place = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(saved_place);
+    run_for(&mut h, 1.1);
+    // the person then makes the window larger on the same display (a zoom, say): the set's record follows after a moment
+    let on_right = place(2560.0, 1396.0, 1512.0, 40.0);
+    h.app.ui.window = Some(on_right);
+    h.app.catalog_windows.set_displays(vec![main_display(), right_display()]);
+    run_for(&mut h, 1.6);
+    let _ = h.app.catalog_windows.take_pending();
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(on_right), "a display came back; the window was never moved off its own, so it stays");
+    assert_eq!(h.app.catalog_windows.take_pending().and_then(|p| p.primary), None, "and the host moves nothing");
+}
+
+#[test]
+fn a_window_moved_onto_another_display_stays_there_when_a_second_display_goes() {
+    let s = Scratch::new("second-removal");
+    let a = s.path("a");
+    // the built-in display alone has been used before, with the window at `elsewhere`
+    let elsewhere = place(1000.0, 700.0, 300.0, 200.0);
+    let mut h = app_with(&a, vec![main_display()]);
+    h.app.ui.window = Some(elsewhere);
+    run_for(&mut h, 1.1);
+    // then all three: the window goes to the right display, and the right display goes: it is displaced onto the
+    // built-in one
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.5);
+    h.app.ui.window = Some(place(900.0, 600.0, 2000.0, 80.0));
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(two());
+    run_for(&mut h, 2.5);
+    let displaced_to = h.app.ui.window.expect("a window");
+    assert_ne!(displaced_to, elsewhere);
+    let _ = h.app.catalog_windows.take_pending();
+    // the left display goes too: the window is on the one that stayed, so it is not sent to the older frame
+    h.app.catalog_windows.set_displays(vec![main_display()]);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(displaced_to), "a display went and the window is on the one that stayed: no jump to an older frame");
+}
+
+#[test]
+fn a_window_the_system_moved_off_a_display_that_went_goes_back_when_the_set_is_whole_again() {
+    let s = Scratch::new("system-moved");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    let home = place(900.0, 600.0, 2000.0, 80.0);
+    h.app.ui.window = Some(home);
+    run_for(&mut h, 1.1);
+    // the left display goes: the window is on the right one, which stays
+    h.app.catalog_windows.set_displays(vec![main_display(), right_display()]);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(home));
+    // then the right one goes: the system has moved the window onto the built-in display by the time this settles
+    h.app.catalog_windows.set_displays(vec![main_display()]);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    run_for(&mut h, 1.6);
+    // the displays come back one at a time, with the windows left on the built-in display in between
+    h.app.catalog_windows.set_displays(vec![main_display(), left_display()]);
+    run_for(&mut h, 1.6);
+    h.app.catalog_windows.set_displays(three());
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(home), "the whole set is back: the window returns to its place on the right display");
+}
+
+#[test]
+fn the_exit_save_writes_nothing_while_the_displays_are_changing() {
+    let s = Scratch::new("exit");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    h.app.ui.window = Some(place(900.0, 600.0, 2000.0, 80.0));
+    run_for(&mut h, 1.1);
+    let before = std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap();
+    h.app.catalog_windows.set_displays(vec![main_display()]);
+    h.app.ui.window = Some(place(900.0, 600.0, 100.0, 50.0));
+    run_for(&mut h, 0.4);
+    window_config::flush(&mut h.app);
+    assert_eq!(std::fs::read(a.join(lcc_catalog::library::SETTINGS_FILE)).unwrap(), before, "quitting mid-change saves nothing of the moved window");
+}
+
+#[test]
+fn the_older_single_configuration_applies_to_whatever_set_the_catalog_opens_on() {
+    let s = Scratch::new("legacy-launch");
+    let a = s.path("a");
+    let mut h = app_on(&a);
+    let mut settings = lcc_catalog::library::CatalogSettings::load(&a);
+    settings.windows = Some(json!({"primary": {"size": [1000.0, 700.0], "position": [20.0, 30.0]}}));
+    h.app.session.set_catalog_settings(&settings).unwrap();
+    let mut ui = UiState::default();
+    window_config::apply_at_launch(&mut ui, &a, Some(&three()));
+    assert_eq!(ui.window.map(|w| w.size), Some([1000.0, 700.0]), "the older shape is the first set's configuration");
+}
+
+#[test]
+fn a_catalog_opened_on_a_set_it_has_not_seen_brings_an_unreachable_window_onto_a_display() {
+    let s = Scratch::new("launch-clamp");
+    let a = s.path("a");
+    let mut h = app_with(&a, three());
+    h.app.ui.window = Some(place(900.0, 600.0, 2000.0, 80.0));
+    run_for(&mut h, 1.1);
+    let mut ui = UiState::default();
+    window_config::apply_at_launch(&mut ui, &a, Some(&three()));
+    assert_eq!(ui.window, Some(place(900.0, 600.0, 2000.0, 80.0)), "the same displays: as it was");
+    let mut ui = UiState::default();
+    window_config::apply_at_launch(&mut ui, &a, Some(&[main_display()]));
+    let at = ui.window.and_then(|w| w.position).expect("a place");
+    assert!(at[0] >= 0.0 && at[0] < 1512.0, "the window was on a display that is gone: it opens on the one that is there, {at:?}");
+}

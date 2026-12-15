@@ -33,6 +33,7 @@ mod control_server;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod dialog_filter;
+mod displays;
 mod editors;
 mod hdr_display;
 mod hdr_probe;
@@ -611,6 +612,8 @@ struct PrefsWriter {
     /// Until when (watch clock) the window is not looked at: just sent to another catalog's place; a pre-move frame
     /// must not be saved with that catalog.
     hold_until: Option<f64>,
+    /// When the last frame was drawn (the wall clock, which runs through sleep), to tell a wake.
+    last_frame: Option<std::time::SystemTime>,
     /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full screen, where a sent frame
     /// is lost and leaving restores the earlier one.
     move_to: Option<lcc_ui_egui::window_place::WindowPlace>,
@@ -618,6 +621,12 @@ struct PrefsWriter {
     /// front (any sooner, macOS takes the screen's frame as the one to return to, and leaving keeps covering it).
     full_screen_at_start: bool,
 }
+
+/// A gap this long between two frames of an app that looks at its displays every few seconds means it slept.
+const WAKE_GAP_SECONDS: u64 = 8;
+
+/// How often an idle app looks at the connected displays.
+const DISPLAY_LOOK_SECONDS: u64 = 2;
 
 /// Time the window shows at its frame before going full screen at launch.
 const FULL_SCREEN_AFTER_SECONDS: f64 = 0.5;
@@ -670,6 +679,19 @@ impl PrefsWriter {
         // the settings hold is checked first: a script may have set it (`ui.set`)
         let remembered = app.ui.window.and_then(lcc_ui_egui::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        // the displays as they are now (a change is acted on once they have stayed so: `window_config`)
+        // (a long gap between frames, with the app polling every few seconds, is the machine having slept)
+        let wall = std::time::SystemTime::now();
+        if let Some(before) = self.last_frame.replace(wall)
+            && wall.duration_since(before).is_ok_and(|gap| gap.as_secs() >= WAKE_GAP_SECONDS)
+        {
+            app.catalog_windows.woke(now);
+        }
+        if let Some(list) = displays::list() {
+            app.catalog_windows.set_displays(list);
+            // (an idle app draws nothing by itself: look again now and then for a display coming or going)
+            ctx.request_repaint_after(std::time::Duration::from_secs(DISPLAY_LOOK_SECONDS));
+        }
         // another catalog opened with windows of its own: the window goes where it had them
         if let Some(place) = app.catalog_windows.take_pending().and_then(|applied| applied.primary) {
             self.move_to = Some(place);
@@ -1827,7 +1849,7 @@ fn run() -> eframe::Result {
     let came_up_app = came_up.clone();
     // the opening catalog has windows of its own (maybe not the last used): they open like that
     if !in_memory && let (Some(ui), Some(dir)) = (prefs.as_mut(), library_dir.as_deref()) {
-        lcc_ui_egui::window_config::apply_at_launch(ui, dir);
+        lcc_ui_egui::window_config::apply_at_launch(ui, dir, displays::list().as_deref());
     }
     // how the window was when the app was last used (checked: the settings file is a file)
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lcc_ui_egui::window_place::WindowPlace::checked);
@@ -1957,7 +1979,11 @@ fn run() -> eframe::Result {
                 if problem.is_none() && files.is_empty() && upgrade.is_none() && open_dir.is_none() {
                     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
-                // the catalog's windows are saved with it from now on (this host has real ones)
+                // the catalog's windows are saved with it from now on (this host has real ones), one configuration
+                // for each set of displays where the platform lists them
+                if let Some(list) = displays::list() {
+                    app.catalog_windows.set_displays(list);
+                }
                 lcc_ui_egui::window_config::CatalogWindows::watch(&mut app);
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
