@@ -3200,6 +3200,10 @@ impl LccApp {
         if panels::plugins::take_drop(self, ctx, &dropped) {
             return;
         }
+        // the import dialog is open: photos dropped on it replace its source, as Choose Folder… does
+        if matches!(self.ui.dialog, Some(state::Dialog::Import { .. })) && import::take_drop_on_dialog(self, ctx, &dropped) {
+            return;
+        }
         // a dialog is on screen: the review would replace it, losing what it holds
         if self.ui.dialog.is_some() {
             self.toast(ctx, crate::i18n::tr("Close the open dialog, then drop the files again"));
