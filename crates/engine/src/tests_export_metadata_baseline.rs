@@ -11,7 +11,7 @@ use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{ExportFormat, ExportOptions, MetadataPolicy as M, export_photo};
+use crate::export::{ExportFormat, ExportOptions, HdrMode, MetadataPolicy as M, export_photo};
 
 const COPYRIGHT: &str = "© 2026 Märta Öberg";
 const CREATOR: &str = "Jürgen Weiß";
@@ -222,7 +222,7 @@ fn fixture(name: &str) -> Fixture {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Jpeg,
     Png,
     Tiff,
@@ -233,6 +233,9 @@ enum Kind {
     Exr,
     RenderedDng,
     GainMapJpeg,
+    AvifGainMap,
+    JxlGainMap,
+    PngPq,
     OriginalSidecar,
     RawDng,
 }
@@ -241,7 +244,7 @@ fn kinds() -> Vec<Kind> {
     use Kind::*;
     let mut k = vec![Jpeg, Png, Tiff, Psd, Webp, Exr, RenderedDng, GainMapJpeg, OriginalSidecar, RawDng];
     if cfg!(not(target_arch = "wasm32")) {
-        k.extend([Avif, Jxl]);
+        k.extend([Avif, Jxl, AvifGainMap, JxlGainMap, PngPq]);
     }
     k
 }
@@ -249,12 +252,12 @@ fn kinds() -> Vec<Kind> {
 fn options(k: Kind, metadata: M, remove_location: bool, remove_person_info: bool) -> ExportOptions {
     let format = match k {
         Kind::Jpeg | Kind::GainMapJpeg => ExportFormat::Jpeg,
-        Kind::Png => ExportFormat::Png,
+        Kind::Png | Kind::PngPq => ExportFormat::Png,
         Kind::Tiff => ExportFormat::Tiff,
         Kind::Psd => ExportFormat::Psd,
         Kind::Webp => ExportFormat::Webp,
-        Kind::Avif => ExportFormat::Avif,
-        Kind::Jxl => ExportFormat::Jxl,
+        Kind::Avif | Kind::AvifGainMap => ExportFormat::Avif,
+        Kind::Jxl | Kind::JxlGainMap => ExportFormat::Jxl,
         Kind::Exr => ExportFormat::Exr,
         Kind::RenderedDng => ExportFormat::RenderedDng,
         Kind::OriginalSidecar => ExportFormat::Original,
@@ -266,7 +269,8 @@ fn options(k: Kind, metadata: M, remove_location: bool, remove_person_info: bool
         metadata,
         remove_location,
         remove_person_info,
-        hdr: k == Kind::GainMapJpeg,
+        hdr: matches!(k, Kind::GainMapJpeg | Kind::AvifGainMap | Kind::JxlGainMap | Kind::PngPq),
+        hdr_mode: if matches!(k, Kind::AvifGainMap | Kind::JxlGainMap) { HdrMode::GainMap } else { HdrMode::SingleLayer },
         resize: rendered.then(|| crate::export::Resize::long_edge(48)),
         ..Default::default()
     }
@@ -388,6 +392,9 @@ pub(crate) fn blocks(bytes: &[u8]) -> Vec<Block> {
                 let (ty, d) = (&b[i + 4..i + 8], &b[i + 8..i + n]);
                 match ty {
                     b"meta" if d.len() > 4 => walk(&d[4..], put),
+                    // item infos: a gain map item (`tmap`) by its type
+                    b"iinf" if d.len() > 6 => walk(&d[if d[0] == 0 { 6 } else { 8 }..], put),
+                    b"infe" if d.len() >= 12 && d[0] >= 2 && &d[8..12] == b"tmap" => put("item tmap", "item", d),
                     b"iprp" | b"ipco" => walk(d, put),
                     b"colr" => put(&format!("colr {}", String::from_utf8_lossy(&d[..4.min(d.len())])), "colr", d),
                     b"Exif" if d.len() > 4 => put("Exif box", "tiff", &d[4 + be32(d)..]),
@@ -592,18 +599,27 @@ fn exr_attributes(bytes: &[u8]) -> Vec<String> {
     names
 }
 
-// ---- what each choice writes today
+// ---- what each choice writes today, by group
 
-const RIGHTS_EXIF: &[&str] = &["Exif.IFD0.Copyright", "Exif.IFD0.Artist", "Exif.IFD0.Software", "Exif.Photo.ExifVersion"];
-const RIGHTS_XMP: &[&str] = &[
-    "Xmp.xmptk",
-    "Xmp.xmp:CreatorTool",
-    "Xmp.dc:rights",
-    "Xmp.dc:creator",
-    "Xmp.xmpRights:Marked",
-    "Xmp.xmpRights:UsageTerms",
-    "Xmp.xmpRights:WebStatement",
-];
+/// The groups of metadata a file can carry, as the custom selection names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum G {
+    Copyright,
+    Creator,
+    CreatorContact,
+    Gps,
+    PlaceNames,
+    TitleCaption,
+    Categories,
+    Keywords,
+    PersonKeywords,
+    CaptureTime,
+    Camera,
+    Exposure,
+    Rating,
+    Software,
+}
+
 const CONTACT_XMP: &[&str] = &[
     "Xmp.Iptc4xmpCore:CreatorContactInfo",
     "Xmp.Iptc4xmpCore:CiAdrExtadr",
@@ -616,56 +632,77 @@ const CONTACT_XMP: &[&str] = &[
     "Xmp.Iptc4xmpCore:CiUrlWork",
     "Xmp.photoshop:AuthorsPosition",
 ];
-const DESCRIBED_EXIF: &[&str] = &["Exif.IFD0.ImageDescription", "Exif.IFD0.DateTime", "Exif.IFD0.Orientation", "Exif.Photo.DateTimeOriginal"];
-const DESCRIBED_XMP: &[&str] = &[
+const TITLE_XMP: &[&str] = &[
     "Xmp.dc:title",
     "Xmp.dc:description",
     "Xmp.photoshop:Headline",
     "Xmp.photoshop:CaptionWriter",
-    "Xmp.photoshop:Category",
-    "Xmp.photoshop:SupplementalCategories",
-    "Xmp.Iptc4xmpCore:SubjectCode",
     "Xmp.Iptc4xmpCore:AltTextAccessibility",
     "Xmp.Iptc4xmpCore:ExtDescrAccessibility",
-    "Xmp.tiff:Orientation",
-    "Xmp.exif:DateTimeOriginal",
-    "Xmp.photoshop:DateCreated",
-    "Xmp.xmp:Rating",
-    "Xmp.dc:subject",
-    "Xmp.lr:hierarchicalSubject",
-    "Kw.Hütte",
-    "Kw.Zermatt",
-    "Kw.Places",
-    "HKw.Hütte",
-    "HKw.Places|Zermatt",
 ];
-const PERSON_XMP: &[&str] = &["Kw.Anna Müller", "Kw.People", "HKw.People|Anna Müller"];
 const PLACE_XMP: &[&str] =
     &["Xmp.Iptc4xmpCore:Location", "Xmp.photoshop:City", "Xmp.photoshop:State", "Xmp.photoshop:Country", "Xmp.Iptc4xmpCore:CountryCode"];
+const GPS_EXIF: &[&str] = &["Exif.GPS.VersionID", "Exif.GPS.LatitudeRef", "Exif.GPS.Latitude", "Exif.GPS.LongitudeRef", "Exif.GPS.Longitude"];
 /// The capture time in XMP (the raw fixture states none).
 const DATES_XMP: &[&str] = &["Xmp.exif:DateTimeOriginal", "Xmp.photoshop:DateCreated"];
-const GPS_EXIF: &[&str] = &["Exif.GPS.VersionID", "Exif.GPS.LatitudeRef", "Exif.GPS.Latitude", "Exif.GPS.LongitudeRef", "Exif.GPS.Longitude"];
-const GPS_XMP: &[&str] = &["Xmp.exif:GPSLatitude", "Xmp.exif:GPSLongitude"];
-const CAMERA_EXIF: &[&str] = &[
-    "Exif.IFD0.Make",
-    "Exif.IFD0.Model",
-    "Exif.Photo.LensMake",
-    "Exif.Photo.LensModel",
-    "Exif.Photo.ExposureTime",
-    "Exif.Photo.FNumber",
-    "Exif.Photo.FocalLength",
-    "Exif.Photo.ISO",
-];
-const CAMERA_XMP: &[&str] = &[
-    "Xmp.tiff:Make",
-    "Xmp.tiff:Model",
-    "Xmp.exifEX:LensMake",
-    "Xmp.exifEX:LensModel",
-    "Xmp.exif:ExposureTime",
-    "Xmp.exif:FNumber",
-    "Xmp.exif:FocalLength",
-    "Xmp.exif:ISOSpeedRatings",
-];
+const CAMERA_XMP: &[&str] = &["Xmp.tiff:Make", "Xmp.tiff:Model", "Xmp.exifEX:LensMake", "Xmp.exifEX:LensModel"];
+const EXPOSURE_XMP: &[&str] = &["Xmp.exif:ExposureTime", "Xmp.exif:FNumber", "Xmp.exif:FocalLength", "Xmp.exif:ISOSpeedRatings"];
+
+/// What group `g` puts in a file: its Exif tags, XMP properties (with each keyword by value) and OpenEXR attributes.
+pub(crate) fn group_fields(g: G) -> [&'static [&'static str]; 3] {
+    match g {
+        G::Copyright => [
+            &["Exif.IFD0.Copyright"],
+            &["Xmp.dc:rights", "Xmp.xmpRights:Marked", "Xmp.xmpRights:UsageTerms", "Xmp.xmpRights:WebStatement"],
+            &["Exr.owner"],
+        ],
+        G::Creator => [&["Exif.IFD0.Artist"], &["Xmp.dc:creator"], &[]],
+        G::CreatorContact => [&[], CONTACT_XMP, &[]],
+        G::Gps => [GPS_EXIF, &["Xmp.exif:GPSLatitude", "Xmp.exif:GPSLongitude"], &["Exr.latitude", "Exr.longitude"]],
+        G::PlaceNames => [&[], PLACE_XMP, &[]],
+        G::TitleCaption => [&["Exif.IFD0.ImageDescription"], TITLE_XMP, &["Exr.comments"]],
+        G::Categories => [&[], &["Xmp.photoshop:Category", "Xmp.photoshop:SupplementalCategories", "Xmp.Iptc4xmpCore:SubjectCode"], &[]],
+        G::Keywords => {
+            [&[], &["Xmp.dc:subject", "Xmp.lr:hierarchicalSubject", "Kw.Hütte", "Kw.Zermatt", "Kw.Places", "HKw.Hütte", "HKw.Places|Zermatt"], &[]]
+        }
+        // with the other keywords: the person, and the containing keyword it brings
+        G::PersonKeywords => [&[], &["Xmp.dc:subject", "Xmp.lr:hierarchicalSubject", "Kw.Anna Müller", "Kw.People", "HKw.People|Anna Müller"], &[]],
+        G::CaptureTime => [&["Exif.IFD0.DateTime", "Exif.Photo.DateTimeOriginal"], DATES_XMP, &["Exr.capDate"]],
+        G::Camera => [&["Exif.IFD0.Make", "Exif.IFD0.Model", "Exif.Photo.LensMake", "Exif.Photo.LensModel"], CAMERA_XMP, &[]],
+        G::Exposure => [
+            &["Exif.Photo.ExposureTime", "Exif.Photo.FNumber", "Exif.Photo.FocalLength", "Exif.Photo.ISO"],
+            EXPOSURE_XMP,
+            &["Exr.expTime", "Exr.aperture", "Exr.isoSpeed"],
+        ],
+        G::Rating => [&[], &["Xmp.xmp:Rating"], &[]],
+        G::Software => [&["Exif.IFD0.Software"], &["Xmp.xmp:CreatorTool", "Xmp.xmptk"], &["Exr.software"]],
+    }
+}
+
+/// The groups each of the five choices writes, with Remove Location `loc` and Remove Person Info `person`.
+fn preset_groups(m: M, loc: bool, person: bool) -> Vec<G> {
+    let mut g = Vec::new();
+    if m != M::None {
+        g.extend([G::Copyright, G::Creator, G::Software]);
+    }
+    if matches!(m, M::CopyrightContact | M::All | M::AllExceptCamera) {
+        g.push(G::CreatorContact);
+    }
+    if matches!(m, M::All | M::AllExceptCamera) {
+        g.extend([G::TitleCaption, G::Categories, G::Keywords, G::CaptureTime, G::Rating]);
+        if !person {
+            g.push(G::PersonKeywords);
+        }
+        if !loc {
+            g.extend([G::Gps, G::PlaceNames]);
+        }
+    }
+    if m == M::All {
+        g.extend([G::Camera, G::Exposure]);
+    }
+    g
+}
+
 /// A gain map JPEG's own records, under every choice: the container directory in the first image's XMP, the second
 /// image's gain map XMP, the ISO 21496-1 records and the MPF index.
 const GAIN_MAP: &[&str] = &[
@@ -704,94 +741,82 @@ const GAIN_MAP: &[&str] = &[
     "GainMap.Xmp.apdi:StoredFormat",
 ];
 
-/// What an export of the rich photo carries today under `m`, Remove Location `loc` and Remove Person Info `person`.
-fn expected(k: Kind, m: M, loc: bool, person: bool) -> BTreeSet<String> {
-    let rights = m != M::None;
-    let contact = matches!(m, M::CopyrightContact | M::All | M::AllExceptCamera);
-    let described = matches!(m, M::All | M::AllExceptCamera);
-    let camera = m == M::All;
-    let mut exif: Vec<&str> = Vec::new();
-    let mut xmp: Vec<&str> = Vec::new();
-    if rights {
-        exif.extend(RIGHTS_EXIF);
-        xmp.extend(RIGHTS_XMP);
+/// The technical records a format carries whatever the metadata: colour (ICC, cICP, colr), gain map data. A JPEG
+/// XL's profile is inside its codestream, which the walker doesn't read.
+pub(crate) fn technical(k: Kind) -> &'static [&'static str] {
+    match k {
+        Kind::Jpeg | Kind::Png | Kind::Tiff | Kind::Psd | Kind::Webp => &["ICC"],
+        Kind::GainMapJpeg => &["ICC"],
+        Kind::PngPq => &["cICP"],
+        Kind::AvifGainMap => &["colr nclx", "item tmap"],
+        Kind::JxlGainMap => &["jhgm"],
+        _ => &[],
     }
-    if contact {
-        xmp.extend(CONTACT_XMP);
+}
+
+/// The fields of an export of the rich photo carrying `groups`; `preset`: written by one of the five choices, whose
+/// own rules for OpenEXR, Render to DNG and the Original / DNG packet are pinned as they are.
+pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> {
+    let has = |g: G| groups.contains(&g);
+    let (mut exif, mut xmp, mut exr): (Vec<&str>, Vec<&str>, Vec<&str>) = (vec![], vec![], vec![]);
+    for g in groups {
+        let [e, x, r] = group_fields(*g);
+        exif.extend(e);
+        xmp.extend(x);
+        exr.extend(r);
     }
+    // the choices that describe the photo say it is upright
+    let described = preset && has(G::TitleCaption);
     if described {
-        exif.extend(DESCRIBED_EXIF);
-        xmp.extend(DESCRIBED_XMP);
-        if !person {
-            xmp.extend(PERSON_XMP);
-        }
-        if !loc {
-            exif.extend(GPS_EXIF);
-            xmp.extend(GPS_XMP);
-            xmp.extend(PLACE_XMP);
-        }
+        exif.push("Exif.IFD0.Orientation");
+        xmp.push("Xmp.tiff:Orientation");
     }
-    if camera {
-        exif.extend(CAMERA_EXIF);
-        xmp.extend(CAMERA_XMP);
+    if !exif.is_empty() {
+        exif.push("Exif.Photo.ExifVersion");
     }
-    let mut out: BTreeSet<String> = BTreeSet::new();
+    let mut out: BTreeSet<String> = technical(k).iter().map(|s| s.to_string()).collect();
     let mut add = |v: &[&str]| out.extend(v.iter().map(|s| s.to_string()));
     match k {
-        Kind::Jpeg | Kind::Png | Kind::Psd | Kind::Webp | Kind::Tiff | Kind::Jxl | Kind::GainMapJpeg => {
+        Kind::Jpeg | Kind::Png | Kind::Psd | Kind::Webp | Kind::Tiff | Kind::Jxl | Kind::GainMapJpeg | Kind::JxlGainMap | Kind::PngPq => {
             add(&exif);
             add(&xmp);
-            if k != Kind::Jxl {
-                add(&["ICC"]); // a JPEG XL's profile is in its codestream
-            }
             if k == Kind::GainMapJpeg {
                 add(GAIN_MAP);
             }
         }
-        Kind::Avif => {
-            add(&exif); // Exif only: no XMP in AVIF
-        }
+        // Exif only: no XMP in AVIF
+        Kind::Avif | Kind::AvifGainMap => add(&exif),
         Kind::Exr => {
-            // the app's name as `software` under every choice
-            let mut a = vec!["Exr.software"];
-            if rights {
-                a.push("Exr.owner");
+            add(&exr);
+            if preset {
+                // the app's name under every choice; the creator only where no copyright notice takes `owner`
+                add(&["Exr.software"]);
             }
-            if described {
-                a.extend(["Exr.comments", "Exr.capDate"]);
-                if !loc {
-                    a.extend(["Exr.latitude", "Exr.longitude"]);
-                }
-            }
-            if camera {
-                a.extend(["Exr.expTime", "Exr.aperture", "Exr.isoSpeed"]);
-            }
-            add(&a);
         }
         Kind::RenderedDng => {
-            // no Exif IFD: the photo's fields in the XMP only, Make and Model in IFD0 under All; Software and
-            // UniqueCameraModel always
+            // no Exif IFD: the photo's fields in the XMP only, Make and Model in IFD0
             add(&xmp);
-            add(&["Exif.IFD0.Orientation", "Exif.IFD0.Software", "Exif.IFD0.UniqueCameraModel"]);
-            if camera {
+            add(&["Exif.IFD0.Orientation", "Exif.IFD0.UniqueCameraModel"]);
+            if has(G::Camera) {
                 add(&["Exif.IFD0.Make", "Exif.IFD0.Model"]);
             }
-            if !rights {
-                add(&["Xmp.xmptk"]); // an empty packet with the toolkit name
+            if preset {
+                add(&["Exif.IFD0.Software"]);
+                if xmp.is_empty() {
+                    add(&["Xmp.xmptk"]); // an empty packet with the toolkit name
+                }
             }
         }
         Kind::OriginalSidecar | Kind::RawDng => {
-            // current behaviour, not a statement of intent: the develop settings always, the flag, label and the
-            // library's location under the two "all" choices
+            // current behaviour, not a statement of intent: the app's name and the develop settings always, no
+            // camera, the flag, label and the library's location under the two "all" choices
+            let packet = |f: &&&str| !CAMERA_XMP.contains(f) && !EXPOSURE_XMP.contains(f) && !f.starts_with("Xmp.tiff:Orientation");
+            let undated = |f: &&&str| !(k == Kind::RawDng && DATES_XMP.contains(f));
+            add(&xmp.iter().filter(packet).filter(undated).copied().collect::<Vec<_>>());
             add(&["Xmp.xmptk", "Xmp.xmp:CreatorTool", "Xmp.lc:settings"]);
-            add(&xmp
-                .iter()
-                .copied()
-                .filter(|f| !CAMERA_XMP.contains(f) && !f.starts_with("Xmp.tiff:Orientation") && !(k == Kind::RawDng && DATES_XMP.contains(f)))
-                .collect::<Vec<_>>());
             if described {
                 add(&["Xmp.xmp:Label", "Xmp.lc:flag"]);
-                if !loc {
+                if has(G::PlaceNames) {
                     add(&["Xmp.lc:location"]);
                 }
             }
@@ -802,6 +827,11 @@ fn expected(k: Kind, m: M, loc: bool, person: bool) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// What an export of the rich photo carries today under `m`, Remove Location `loc` and Remove Person Info `person`.
+fn expected(k: Kind, m: M, loc: bool, person: bool) -> BTreeSet<String> {
+    assemble(k, &preset_groups(m, loc, person), true)
 }
 
 fn show(set: &BTreeSet<String>) -> String {
@@ -948,12 +978,12 @@ fn copyright_creator_and_position_read_back_unchanged() {
                     _ => {}
                 }
             }
-            assert!(xmp_seen || k == Kind::Avif, "{at}: no XMP with the copyright");
+            assert!(xmp_seen || matches!(k, Kind::Avif | Kind::AvifGainMap), "{at}: no XMP with the copyright");
             let want = if !gps {
                 0
             } else {
                 match k {
-                    Kind::Avif => 1,
+                    Kind::Avif | Kind::AvifGainMap => 1,
                     Kind::RenderedDng | Kind::RawDng | Kind::OriginalSidecar => 1,
                     _ => 2,
                 }
