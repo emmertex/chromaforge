@@ -1192,6 +1192,25 @@ impl RawImage {
         Ok(Normalized { width: a.width, height: a.height, cpp, data: out, cfa })
     }
 
+    /// [`Self::normalized`]'s sample at `(x, y)` of the active area (its size: `active_area`), read straight from the
+    /// samples as needed, for a reader that must not hold a float copy of the whole mosaic (the colour NR's noise
+    /// measurement during a decode). Only for one sample per pixel and no opcode list on the raw or normalised values
+    /// (those need the whole copy); `None` then, and for a raw [`Self::validate`] refuses. A position outside the active
+    /// area reads 0.
+    pub fn normalized_sampler(&self) -> Option<impl Fn(usize, usize) -> f32 + Sync + '_> {
+        if self.cpp != 1 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() || self.validate().is_err() {
+            return None;
+        }
+        let (w, a, white) = (self.width, self.active_area, self.white_at(0));
+        Some(move |x: usize, y: usize| {
+            if x >= a.width || y >= a.height {
+                return 0.0;
+            }
+            // (the same per-site rule as `normalized`)
+            SiteNorm::new(white, self.black.at(x, y, 0, 1)).apply(self.data.get((a.y + y) * w + a.x + x))
+        })
+    }
+
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
     /// The result is camera RGB (not white balanced), white level = 1.0, not oriented.
     pub fn develop(&self, method: Method) -> Result<Rgb32f> {
@@ -1778,6 +1797,46 @@ mod tests {
         assert!(matches!(raw(1, levels(2, 2, 3)).validate(), Err(RawError::Corrupt(_))));
         // and the header probe's check says the same
         assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
+    }
+
+    /// `normalized_sampler` reads every sample as `normalized` writes it (per-site black, an active area inside the
+    /// image), and refuses what needs the whole copy.
+    #[test]
+    fn the_sampler_reads_what_normalized_writes() {
+        let (w, h) = (10usize, 8usize);
+        let data: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4000) as u16).collect();
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(data),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] },
+            white: vec![4000.0],
+            active_area: Rect::new(1, 2, 8, 5),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        let n = raw.normalized().unwrap();
+        let at = raw.normalized_sampler().unwrap();
+        for y in 0..n.height {
+            for x in 0..n.width {
+                assert_eq!(at(x, y).to_bits(), n.data[y * n.width + x].to_bits(), "({x}, {y})");
+            }
+        }
+        assert_eq!(at(n.width, 0), 0.0);
+        drop(at);
+        let three = RawImage { cpp: 3, cfa: None, data: RawData::U16(vec![0; 3 * w * h]), black: BlackLevel::default(), ..raw };
+        assert!(three.normalized_sampler().is_none());
     }
 
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly

@@ -111,6 +111,11 @@ struct SmartFacts {
     lens: Option<lcc_develop::EmbeddedLens>,
     camera_color: Option<lcc_pipeline::CameraColor>,
     local_tone: Option<lcc_pipeline::local_tone::LocalTone>,
+    /// The sensor's noise and how the proxy's picture was developed from the mosaic ([`SourceInfo::sensor_noise`]), so an
+    /// offline original's colour NR filters the same noise (process V14 on). Absent from proxies written before it, and
+    /// for sources without one: those keep the noise measured on the render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensor_noise: Option<lcc_pipeline::sensor_noise::SourceNoise>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
@@ -195,6 +200,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// stored mattes longer than a quarter of it (they are smooth; full size they would outweigh the
 /// picture).
 pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Result<Vec<u8>, String> {
+    let source = img;
     use lcc_raster::resample::{Filter, fit};
     let fitted;
     let img = match kind.long_edge {
@@ -211,6 +217,23 @@ pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
             Some(small_mattes.as_ref().unwrap_or(i))
         }
         (i, _) => i,
+    };
+    // a proxy smaller than its source: the sensor noise's development goes on through that fit
+    let resized;
+    let info = match info {
+        Some(i) if (img.width, img.height) != (source.width, source.height) && i.sensor_noise.is_some() => {
+            let mut n = i.sensor_noise.as_deref().cloned();
+            if let Some(n) = n.as_mut() {
+                n.steps.push(lcc_pipeline::sensor_noise::Resample::Resize {
+                    from: (source.width, source.height),
+                    to: (img.width, img.height),
+                    filter: Filter::Lanczos3,
+                });
+            }
+            resized = SourceInfo { sensor_noise: n.map(Arc::new), ..i.clone() };
+            Some(&resized)
+        }
+        i => i,
     };
     encode_pixels(img, info, kind)
 }
@@ -287,6 +310,7 @@ fn encode_pixels(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            sensor_noise: i.sensor_noise.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -334,6 +358,9 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
+    // (the sensor noise describes the proxy at its own size: a picture decoded smaller in the DCT domain has been through
+    // a resampling it does not describe, and keeps the noise measured on the render)
+    let whole = head["w"].as_u64() == u64::try_from(img.width).ok() && head["h"].as_u64() == u64::try_from(img.height).ok();
     let info = stored_facts(&head, bytes).map(|(f, mattes)| SourceInfo {
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
@@ -345,6 +372,7 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
         camera_tone: tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        sensor_noise: f.sensor_noise.filter(|_| whole).map(Arc::new),
         native_long: None,
         // (the fork's own facts: the process's filters, and no colorimetric matrices on record)
         // (a smart preview keeps no transparency: an offline original exports onto white)

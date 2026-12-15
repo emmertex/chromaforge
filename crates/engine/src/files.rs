@@ -1101,6 +1101,33 @@ fn load_bytes_now(
         };
         // the same development from the denoised mosaic, when the photo has been denoised
         let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+        // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
+        // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
+        // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
+        // one, instead of measuring again.
+        let t_noise = web_time::Instant::now();
+        let noise_ab: Option<(f32, f32)> = (options.sensor_noise
+            && !used_reduced
+            && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
+            && raw.opcodes.list3.is_empty()
+            && (raw.pixel_aspect - 1.0).abs() < 1e-9)
+            .then(|| match options.known_noise {
+                Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
+                None => raw.normalized_sampler().map(|at| {
+                    let a = raw.active_area;
+                    lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
+                }),
+            })
+            .flatten()
+            .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
+        if lcc_pipeline::profiling() && options.sensor_noise {
+            eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
+        }
+        let develop = match clip_mask.as_ref() {
+            Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
+            None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
+            None => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        };
         // the samples aren't needed any more (the colour model below reads only the tags)
         let raw_float = matches!(raw.data, lcc_raw::RawData::F32(_));
         let raw_bits = u8::try_from(raw.bits).unwrap_or(16);
@@ -1147,7 +1174,25 @@ fn load_bytes_now(
             stages.push(("orient", t0.elapsed()));
             (img, stages)
         };
+        let developed = (img.width, img.height);
         let (img, stages) = finish(img);
+        // the noise model's description of this development (the fit's resize and the orientation after it)
+        let sensor_noise = noise_ab.map(|(a, b)| {
+            let gain = colour.gain;
+            let matrix = colour.matrix.to_f32().map(|row| row.map(|v| v * gain));
+            let fitted = if raw.orientation.swaps_axes() { (img.height, img.width) } else { (img.width, img.height) };
+            let mut steps = Vec::new();
+            if fitted != developed {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Resize { from: developed, to: fitted, filter: Filter::Box });
+            }
+            if raw.orientation != lcc_raw::Orientation::Normal {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Orient(raw.orientation));
+            }
+            let n = lcc_pipeline::sensor_noise::SourceNoise { a, b, develop, multipliers: colour.wb, matrix, steps };
+            // (a demosaic's response for these multipliers, worked out here, not in a render)
+            n.prepare();
+            Arc::new(n)
+        });
         if lcc_pipeline::meter::on() {
             // (`develop` is the binning or the demosaic, the rest the colour finish of the camera RGB)
             let mut prev = std::time::Duration::ZERO;
@@ -1222,6 +1267,7 @@ fn load_bytes_now(
                 space_origin: Some("raw".into()),
                 bits_per_sample: Some(raw_bits),
                 float: raw_float,
+                sensor_noise,
             },
             used_reduced,
         ));

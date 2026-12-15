@@ -251,6 +251,13 @@ pub struct LoadOptions {
     /// ([`crate::files::export_bin_factor`]); without a block that leaves enough, the whole sensor is demosaiced and
     /// kept whole. Off: the preview levels' binning (a block that leaves 90 % of `max_edge`) and a box fit to it.
     pub keep_binned: bool,
+    /// Measure a raw's sensor noise on its mosaic while it is decoded ([`lcc_pipeline::sensor_noise`]), for the colour
+    /// noise reduction of process V14 on, which filters that noise. Off for an edit on V13 or earlier, which never pays
+    /// for it; a source decoded without it does not serve an edit that wants it.
+    pub sensor_noise: bool,
+    /// The sensor noise the catalog holds for the file (`Photo::sensor_noise`, of this build's measurement), as the bits
+    /// of `a` and `b`: taken instead of measuring again. Not a setting: [`DecodedSource::serves`] ignores it.
+    pub known_noise: Option<[u32; 2]>,
 }
 
 impl Default for LoadOptions {
@@ -275,6 +282,8 @@ impl LoadOptions {
             decoders: crate::raw_decoder::key(),
             path: None,
             keep_binned: false,
+            sensor_noise: s.process.process() >= lcc_develop::Process::V14,
+            known_noise: None,
         }
     }
 
@@ -292,6 +301,11 @@ impl LoadOptions {
         if !o.camera_look && !crate::camera_profiles::photo_profile(p).is_some_and(|d| d.has_look()) {
             o.camera_look = true;
         }
+        // the catalog's measurement of the file, when it is this build's
+        o.known_noise = p
+            .sensor_noise
+            .filter(|n| n.version == lcc_pipeline::sensor_noise::MEASUREMENT_VERSION && n.is_valid())
+            .map(|n| [n.a.to_bits(), n.b.to_bits()]);
         o
     }
 
@@ -440,7 +454,9 @@ impl DecodedSource {
                 && (self.options.highlight == options.highlight || !info.is_some_and(|i| i.raw))
                 && (self.options.decoders == options.decoders || !info.is_some_and(|i| i.raw))
                 // (an export's binned source is not the size a view's level is)
-                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw)))
+                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw))
+                // (a decode that measured the sensor noise serves one that does not want it, not the other way round)
+                && (self.options.sensor_noise || !options.sensor_noise || !info.is_some_and(|i| i.raw)))
     }
 
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
@@ -3444,6 +3460,7 @@ impl crate::Session {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
                 self.learn_file_lens(r.photo, info);
+                self.learn_sensor_noise(r.photo, info);
             }
             if !src.from_proxy {
                 self.learn_upright_size(r.photo, src.image.width, src.image.height);
@@ -3479,6 +3496,27 @@ impl crate::Session {
     /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// Record the sensor noise a decode of `id`'s file measured ([`SourceInfo::sensor_noise`]) with the photo and every
+    /// virtual copy of it (they share the file), so the file is measured once: later decodes take it from the catalog
+    /// ([`LoadOptions::known_noise`]). Bookkeeping, not an undo step; nothing is written when the catalog already holds
+    /// this build's measurement.
+    fn learn_sensor_noise(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(n) = info.sensor_noise.as_deref() else { return };
+        let Some(p) = self.catalog.photo(id) else { return };
+        let record = lcc_catalog::SensorNoiseRecord { a: n.a, b: n.b, version: lcc_pipeline::sensor_noise::MEASUREMENT_VERSION };
+        if !record.is_valid() || p.sensor_noise == Some(record) {
+            return;
+        }
+        let root = p.copy_of.unwrap_or(p.id);
+        let ids: Vec<PhotoId> =
+            self.catalog.photos().filter(|q| (q.id == root || q.copy_of == Some(root)) && q.sensor_noise != Some(record)).map(|q| q.id).collect();
+        for photo in ids {
+            if let Err(e) = self.apply_system(Op::SetSensorNoise { id: photo, noise: Some(record) }) {
+                log::warn!("photo {}: sensor noise not recorded: {e}", photo.0);
+            }
+        }
+    }
+
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
@@ -3722,6 +3760,7 @@ impl crate::Session {
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
             self.learn_file_lens(id, info);
+            self.learn_sensor_noise(id, info);
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -3746,6 +3785,7 @@ impl crate::Session {
                     if let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
                         self.learn_file_lens(id, info);
+                        self.learn_sensor_noise(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour

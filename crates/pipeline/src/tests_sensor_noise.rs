@@ -129,14 +129,16 @@ fn yuv(p: [f32; 3]) -> [f32; 3] {
 }
 
 /// The joint colour NR at the default Color 25 for a render at `scale` of the original, with `noise` (`None`: the model
-/// measured on the picture itself, as renders do today).
+/// measured on the picture itself, as renders do today). The carried model renders as process V14 does (the speck brake
+/// with its ceiling), the measured one as V13.
 fn colour_nr(img: &Rgb32f, scale: f32, noise: Option<&JointNoise>) -> Rgb32f {
     let mut s = DevelopSettings::default();
     s.detail.nr_color = 25.0;
     let p = nrc_params(&s, scale).unwrap();
     let (detail, amount) = nrc_sliders(&s);
     let mut out = img.clone();
-    nrc_joint::denoise(&mut out, &p, detail, amount, noise);
+    let process = if noise.is_some() { lcc_develop::Process::V14 } else { lcc_develop::Process::V13 };
+    nrc_joint::denoise(&mut out, &p, detail, amount, noise, process);
     out
 }
 
@@ -558,4 +560,246 @@ fn bench_carried_model() {
         }
         eprintln!("{method:?}: first model {:.1} ms, then {:.2} ms each", first.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e2);
     }
+}
+
+// ---------- process V14: the render ----------
+
+/// A photo of `scene` (white-balanced camera RGB) with sensor noise `noise`, as a raw's full-size decode hands it to the
+/// pipeline (AHD and the colour model), with the facts that carry its noise.
+fn decoded(scene: &Rgb32f, noise: SensorNoise, seed: u64) -> (Rgb32f, crate::SourceInfo) {
+    let develop = Develop::Demosaic(lcc_raw::Method::Ahd);
+    let (img, _) = render(scene, Some((noise, seed)), develop, 1.0, Mapping::Copy);
+    let source =
+        crate::sensor_noise::SourceNoise { a: noise.a(), b: noise.b(), develop, multipliers: MULTIPLIERS, matrix: MATRIX, steps: Vec::new() };
+    let info = crate::SourceInfo {
+        raw: true,
+        as_shot_temp: 5000.0,
+        as_shot_tint: 0.0,
+        sensor_noise: Some(std::sync::Arc::new(source)),
+        ..Default::default()
+    };
+    (img, info)
+}
+
+/// A raw's import defaults under `process`, sharpening off when `sharp` is false (it would add its own detail).
+fn raw_edit(process: lcc_develop::Process, sharp: bool) -> DevelopSettings {
+    let mut s = DevelopSettings::for_raw(5000.0, 0.0);
+    s.process = process.version();
+    if !sharp {
+        s.detail.sharpen_amount = 0.0;
+    }
+    s
+}
+
+/// An 8-bit render's pixels as linear light (its own primaries).
+fn linear(img: &lcc_raster::Rgba8) -> Rgb32f {
+    Rgb32f::from_fn(img.width, img.height, |x, y| {
+        let p = img.data[y * img.width + x];
+        std::array::from_fn(|c| lcc_color::transfer::decode_srgb8(p[c]))
+    })
+}
+
+/// A noise model as its numbers (to compare two exactly).
+fn numbers(n: &JointNoise) -> String {
+    format!("{:?} {:?} {:?} {:?}", n.model.alpha, n.model.beta, n.ymax, n.tolerance)
+}
+
+/// Every process up to V13 renders a raw whose decode carries its sensor noise exactly as one without it: the colour
+/// NR, its speck brake, the cache keys' outcome and every other stage are untouched. V14 renders it differently.
+#[test]
+fn v13_and_earlier_render_as_before_with_the_sensor_noise_on_record() {
+    use lcc_develop::Process;
+    let (img, info) = decoded(&leaves(192, 128, 5), high_iso(), 3);
+    let bare = crate::SourceInfo { sensor_noise: None, ..info.clone() };
+    for p in Process::ALL {
+        let s = raw_edit(p, true);
+        for (w, h) in [(192, 128), (64, 43)] {
+            let req = crate::RenderRequest::fit(w, h);
+            let (with, without) = (crate::render(&img, &info, &s, &req).image.data, crate::render(&img, &bare, &s, &req).image.data);
+            if p < Process::V14 {
+                assert!(with == without, "{p:?} at {w} × {h}: the sensor noise on record changed the render");
+            } else {
+                assert!(with != without, "{p:?} at {w} × {h}: the sensor noise is not used");
+            }
+        }
+        for amount in [0.0, 0.25, 0.6, 1.0] {
+            let (a, b) = (nrc_joint::speck_brake_for(amount, p), nrc_joint::speck_brake(amount));
+            assert_eq!((a.threshold.to_bits(), a.share.to_bits()), (b.threshold.to_bits(), b.share.to_bits()));
+            assert_eq!(a.ceiling.is_finite(), p >= Process::V14, "{p:?}: the ceiling is V14's");
+        }
+    }
+}
+
+/// Under V14 the colour NR's model is the source's sensor noise carried through the frame's own stages to the whole
+/// output frame, at every size and under the render's white balance; V13 measures it on the render.
+#[test]
+fn the_v14_render_filters_the_carried_noise_under_its_white_balance() {
+    use lcc_develop::Process;
+    let (img, info) = decoded(&leaves(256, 192, 7), high_iso(), 9);
+    let source = info.sensor_noise.clone().unwrap();
+    let s = raw_edit(Process::V14, true);
+    let mut warm = s.clone();
+    warm.wb.mode = lcc_develop::WbMode::Custom;
+    warm.wb.temp = 6500.0;
+    for (w, h) in [(256, 192), (128, 96), (61, 46)] {
+        let req = crate::RenderRequest::fit(w, h);
+        let p = crate::plan(&img, &info, &s, &req);
+        let got = crate::colour_noise(&img, &info, &p).expect("V14 has a model at every size");
+        let steps = p.whole_frame.noise_steps(img.width, img.height, p.full_size.0, p.full_size.1);
+        assert_eq!(numbers(&got), numbers(&source.joint_noise(&steps, None).unwrap()), "{w} × {h}");
+        let v13 = raw_edit(Process::V13, true);
+        let old = crate::plan(&img, &info, &v13, &req);
+        assert!(crate::colour_noise(&img, &info, &old).is_none_or(|n| numbers(&n) != numbers(&got)), "V13 measures its own");
+        // another white balance: the model under it, and another key (the cached model is not reused)
+        let pw = crate::plan(&img, &info, &warm, &req);
+        let wb = crate::local::wb_matrix_for(&info, &warm);
+        assert!(wb.is_some());
+        let under = crate::colour_noise(&img, &info, &pw).unwrap();
+        assert_eq!(numbers(&under), numbers(&source.joint_noise(&steps, wb).unwrap()));
+        assert_ne!(numbers(&under), numbers(&got));
+        assert_ne!(pw.noise_key, p.noise_key);
+    }
+    // a mix with the AI-denoised picture or the camera's local tone map keep the measured model
+    let mut mixed = s.clone();
+    mixed.enhance.denoise = 50.0;
+    assert!(!crate::carries_sensor_noise(&info, &mixed) || mixed.denoise_amount() == 0.0);
+    assert!(crate::carries_sensor_noise(&info, &s));
+}
+
+/// The export path in small: a V14 render at a quarter of the photo's size is the full-size render scaled down, in its
+/// colour, far closer than V13's (whose noise model is measured at each size), and keeps the small leaves' colour.
+#[test]
+fn a_small_v14_render_is_the_full_render_scaled_down() {
+    use lcc_develop::Process;
+    let (img, info) = decoded(&leaves(768, 512, 41), SensorNoise::new(2e-4, 1e-6).unwrap(), 43);
+    // the chroma (R−Y, B−Y of linear light) RMS difference of a small render and the full one scaled down to it, as a
+    // share of the mean luminance
+    let gap = |s: &DevelopSettings| {
+        let full = linear(&crate::render(&img, &info, s, &crate::RenderRequest::fit(768, 512)).image);
+        let small = linear(&crate::render(&img, &info, s, &crate::RenderRequest::fit(192, 128)).image);
+        let reference = resize(&full, small.width, small.height, Filter::Lanczos3);
+        let mean_y = reference.data.iter().map(|p| f64::from(luminance_2020(*p))).sum::<f64>() / reference.data.len() as f64;
+        let d: f64 = small
+            .data
+            .iter()
+            .zip(&reference.data)
+            .map(|(p, q)| {
+                let (c, e) = (yuv(*p), yuv(*q));
+                f64::from((c[1] - e[1]).powi(2) + (c[2] - e[2]).powi(2))
+            })
+            .sum();
+        ((d / small.data.len() as f64).sqrt() / mean_y, chroma_band(&small, 0.6, 2.0))
+    };
+    let (v14, v14_band) = gap(&raw_edit(Process::V14, false));
+    let (v13, v13_band) = gap(&raw_edit(Process::V13, false));
+    let mut off = raw_edit(Process::V14, false);
+    off.detail.nr_color = 0.0;
+    let (_, off_band) = gap(&off);
+    eprintln!(
+        "small render vs full scaled down: V14 {v14:.5}, V13 {v13:.5}; fine colour kept at 1/4: V14 {:.1} %, V13 {:.1} %",
+        100.0 * v14_band / off_band,
+        100.0 * v13_band / off_band
+    );
+    assert!(v14 <= 0.5 * v13, "V14 {v14} against V13 {v13}");
+    assert!(v14_band >= 0.9 * off_band, "V14 keeps the small leaves' colour: {v14_band} of {off_band}");
+}
+
+/// Real colour specks of a high-ISO photo (single sites far brighter than the noise around them, spread by the demosaic)
+/// are taken out under V14 as under V13: the speck brake's ceiling lies far beyond what such a speck stands out by. A
+/// small leaf at base ISO, which stands out by far more, is left alone by V14 and not by the brake without a ceiling.
+#[test]
+fn real_colour_specks_at_high_iso_are_still_removed() {
+    use lcc_develop::Process;
+    let develop = Develop::Demosaic(lcc_raw::Method::Ahd);
+    let (w, h) = (192usize, 144usize);
+    let scene = smooth(w, h, 0.12);
+    let noise = high_iso();
+    let carried = joint_noise(noise, &chain(develop, &[])).unwrap();
+    let plain = mosaic(&scene, Some((noise, 61)));
+    let mut specked = plain.clone();
+    let mut spots = Vec::new();
+    for (i, (y, x)) in (12..h - 12).step_by(16).flat_map(|y| (12..w - 12).step_by(16).map(move |x| (y, x))).enumerate() {
+        // a red, then a blue site (RGGB), `k` of its noise's standard deviations above it
+        let (sx, sy) = if i % 2 == 0 { (x & !1, y & !1) } else { (x | 1, y | 1) };
+        let k = [6.0f32, 10.0, 16.0][i % 3];
+        let v = &mut specked.data[sy * w + sx];
+        *v += k * (noise.a() * v.max(0.0) + noise.b()).sqrt();
+        spots.push((sx, sy));
+    }
+    let develop_colour = |n: &lcc_raw::Normalized| {
+        lcc_raw::demosaic(n, lcc_raw::Method::Ahd).map(|p| {
+            let c = [p[0] * MULTIPLIERS[0], p[1] * MULTIPLIERS[1], p[2] * MULTIPLIERS[2]];
+            std::array::from_fn(|i| MATRIX[i][0] * c[0] + MATRIX[i][1] * c[1] + MATRIX[i][2] * c[2])
+        })
+    };
+    let (img, clean) = (develop_colour(&specked), develop_colour(&plain));
+    // the chroma a speck adds around its site (3 × 3), against the same noise without it
+    let left = |out: &Rgb32f, reference: &Rgb32f| -> f64 {
+        spots
+            .iter()
+            .map(|&(sx, sy)| {
+                let mut d = 0.0f64;
+                for y in sy - 1..=sy + 1 {
+                    for x in sx - 1..=sx + 1 {
+                        let (p, q) = (yuv(out.get(x, y)), yuv(reference.get(x, y)));
+                        d += f64::from((p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2));
+                    }
+                }
+                d.sqrt()
+            })
+            .sum()
+    };
+    for colour in [25.0, 100.0] {
+        let mut s = DevelopSettings::default();
+        s.detail.nr_color = colour;
+        let p = nrc_params(&s, 1.0).unwrap();
+        let (detail, amount) = nrc_sliders(&s);
+        let run = |input: &Rgb32f, process: Process| {
+            let mut out = input.clone();
+            nrc_joint::denoise(&mut out, &p, detail, amount, Some(&carried), process);
+            out
+        };
+        let before = left(&img, &clean);
+        let (v13, v14) = (left(&run(&img, Process::V13), &run(&clean, Process::V13)), left(&run(&img, Process::V14), &run(&clean, Process::V14)));
+        eprintln!("Color {colour}: speck chroma {before:.4} → V13 {v13:.4}, V14 {v14:.4}");
+        assert!(v14 <= 1.02 * v13 + 1e-6, "Color {colour}: V14 leaves {v14} of the specks, V13 {v13}");
+        assert!(v14 <= 0.5 * before, "Color {colour}: the specks are taken out ({before} → {v14})");
+    }
+    // a base-ISO photo of small leaves: the ceiling keeps their colour where the brake alone took it
+    let leafy = leaves(256, 192, 67);
+    let (img, _) = render(&leafy, Some((low_iso(), 71)), develop, 1.0, Mapping::Copy);
+    let model = joint_noise(low_iso(), &chain(develop, &[])).unwrap();
+    let mut s = DevelopSettings::default();
+    s.detail.nr_color = 25.0;
+    let p = nrc_params(&s, 1.0).unwrap();
+    let (detail, amount) = nrc_sliders(&s);
+    let band = |process: Process| {
+        let mut out = img.clone();
+        nrc_joint::denoise(&mut out, &p, detail, amount, Some(&model), process);
+        chroma_band(&out, 0.6, 2.0)
+    };
+    let (input, v13, v14) = (chroma_band(&img, 0.6, 2.0), band(Process::V13), band(Process::V14));
+    eprintln!("small leaves at base ISO, fine colour: {input:.5} → brake without ceiling {v13:.5}, V14 {v14:.5}");
+    assert!(v14 >= v13, "the ceiling keeps more of the leaves' colour ({v14} against {v13})");
+    assert!(v14 >= 0.97 * input, "V14 keeps the leaves' colour ({v14} of {input})");
+}
+
+/// The dark, very noisy shadows of a high-ISO photo, through the whole render: V14's noise model moves their colour no
+/// further from neutral than V13's, and clips no more channels at black.
+#[test]
+fn v14_dark_high_iso_shadows_stay_neutral_and_clip_no_more() {
+    use lcc_develop::Process;
+    let (img, info) = decoded(&smooth(256, 192, 0.004), very_high_iso(), 79);
+    let look = |p: Process| {
+        let out = crate::render(&img, &info, &raw_edit(p, true), &crate::RenderRequest::fit(256, 192)).image;
+        let n = out.data.len() as f64;
+        let mean: [f64; 3] = std::array::from_fn(|c| out.data.iter().map(|q| f64::from(q[c])).sum::<f64>() / n);
+        let black = out.data.iter().map(|q| q[..3].iter().filter(|v| **v == 0).count()).sum::<usize>() as f64 / (3.0 * n);
+        (mean, black)
+    };
+    let ((m14, b14), (m13, b13)) = (look(Process::V14), look(Process::V13));
+    eprintln!("dark high-ISO shadows: V14 mean {m14:.2?}, {:.2} % at black; V13 {m13:.2?}, {:.2} %", 100.0 * b14, 100.0 * b13);
+    let cast = |m: [f64; 3]| (m[0] - m[1]).abs().max((m[2] - m[1]).abs());
+    assert!(cast(m14) <= cast(m13) + 1.0, "V14 cast {} levels, V13 {}", cast(m14), cast(m13));
+    assert!(b14 <= b13 + 0.01, "V14 clips {b14} of the channels at black, V13 {b13}");
 }

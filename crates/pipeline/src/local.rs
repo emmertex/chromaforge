@@ -78,7 +78,7 @@ pub fn wb_floors(p: Process) -> bool {
         | Process::V10
         | Process::V11
         | Process::V12 => true,
-        Process::V13 => false,
+        Process::V13 | Process::V14 => false,
     }
 }
 
@@ -430,7 +430,8 @@ pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V10
         | Process::V11
         | Process::V12
-        | Process::V13 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
+        | Process::V13
+        | Process::V14 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -498,7 +499,8 @@ pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V10
         | Process::V11
         | Process::V12
-        | Process::V13 => base_detail_radius(px_per_long),
+        | Process::V13
+        | Process::V14 => base_detail_radius(px_per_long),
     }
 }
 
@@ -675,7 +677,7 @@ fn denoise_parts(
         if let Some(p) = nrc_params(s, scale) {
             let _t = crate::profiling().then(std::time::Instant::now);
             let (detail, amount) = nrc_sliders(s);
-            crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise);
+            crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise, s.process.process());
             if let Some(t) = _t {
                 eprintln!("    nr colour (joint): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }
@@ -1619,7 +1621,7 @@ mod nrc_tests {
         s.process = Process::V8.version();
         let mut joint = img.clone();
         let p = nrc_params(&s, 1.0).expect("Color 50 has parameters");
-        crate::nrc_joint::denoise(&mut joint, &p, (s.detail.nr_color_detail / 100.0) as f32, 0.5, None);
+        crate::nrc_joint::denoise(&mut joint, &p, (s.detail.nr_color_detail / 100.0) as f32, 0.5, None, Process::V8);
         assert!(joint.data == v8.data, "V8 is the joint method");
         // the joint method keeps each pixel's luminance
         for (a, b) in img.data.iter().zip(&v8.data) {

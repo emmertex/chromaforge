@@ -34,6 +34,11 @@ use lcc_raster::resample::{Filter, weights};
 use crate::local::NrcNoise;
 use crate::nrc_joint::{JointNoise, NOISE_FLOOR};
 
+/// The version of the sensor noise measurement a decode makes (`lcc_denoise_core::builtin::estimate_noise_by` on the
+/// repaired mosaic): stored with each measurement in the catalog, which measures a file again when its stored
+/// version is older. Raise it whenever the measurement or the decode before it changes what it reads.
+pub const MEASUREMENT_VERSION: u32 = 1;
+
 /// Lags (px, each direction) the noise's spatial covariance is kept to: a demosaic correlates a sample with its
 /// neighbours a few pixels out, and every resampling only narrows that.
 pub const LAGS: usize = 4;
@@ -67,7 +72,7 @@ impl SensorNoise {
 }
 
 /// How the camera RGB is made from the mosaic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Develop {
     /// A Bayer mosaic demosaiced by the method.
     Demosaic(lcc_raw::Method),
@@ -76,7 +81,7 @@ pub enum Develop {
 }
 
 /// One resampling between the camera RGB and the picture the colour NR filters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Resample {
     /// [`lcc_raster::resample::resize`] from `from` to `to` (width, height) with `filter`.
     Resize { from: (usize, usize), to: (usize, usize), filter: Filter },
@@ -86,6 +91,53 @@ pub enum Resample {
     /// A bilinear sample at a phase that varies over the picture (a rotation, a scale that is not 1, a lens warp): the
     /// phase spread evenly over the pixel.
     Bilinear,
+    /// The picture turned or flipped as the orientation says (a lag moves with the pixels; nothing is filtered).
+    Orient(lcc_geom::Orientation),
+}
+
+/// What a source picture made from a raw mosaic says about its noise ([`crate::SourceInfo::sensor_noise`]): the
+/// sensor's noise measured on the mosaic (`a`, `b`: [`SensorNoise`]) and the stages the decode took the mosaic through,
+/// up to the picture the pipeline is handed. A render carries it on through its own stages ([`Self::joint_noise`]).
+/// Kept with a smart preview, so an offline original filters the same noise.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SourceNoise {
+    pub a: f32,
+    pub b: f32,
+    pub develop: Develop,
+    /// The white-balance multipliers the decode applied (as shot).
+    pub multipliers: [f32; 3],
+    /// White-balanced camera RGB → linear Rec. 2020, the decode's gain included.
+    pub matrix: [[f32; 3]; 3],
+    /// The decode's resamplings after the development (a fit to the size asked for, the orientation).
+    pub steps: Vec<Resample>,
+}
+
+impl SourceNoise {
+    /// The colour NR's noise model of a render whose own stages, after the source, are `then`, with `wb` the render's
+    /// white balance on top of the decode's (a linear map of linear Rec. 2020; `None`: as shot). `None` when the
+    /// stages cannot be carried ([`joint_noise`]) or the measurement is not a usable model.
+    pub fn joint_noise(&self, then: &[Resample], wb: Option<[[f32; 3]; 3]>) -> Option<JointNoise> {
+        let noise = SensorNoise::new(self.a, self.b)?;
+        let matrix = match wb {
+            Some(w) => std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| w[i][k] * self.matrix[k][j]).sum())),
+            None => self.matrix,
+        };
+        let steps: Vec<Resample> = self.steps.iter().chain(then).copied().collect();
+        joint_noise(noise, &Chain { develop: self.develop, multipliers: self.multipliers, matrix, resample: &steps })
+    }
+
+    /// Work out the development's response to noise now (a demosaic's is measured once per set of multipliers, about
+    /// 25 ms), so that no render waits for it: the decode calls this on its own thread.
+    pub fn prepare(&self) {
+        if let Develop::Demosaic(method) = self.develop {
+            let _ = demosaic_transfer(method, self.multipliers);
+        }
+    }
+
+    /// The bits a cache key takes of it (every number exactly, the stages as written).
+    pub fn key(&self) -> (u32, u32, String) {
+        (self.a.to_bits(), self.b.to_bits(), format!("{:?}{:?}{:?}{:?}", self.develop, self.multipliers.map(f32::to_bits), self.matrix, self.steps))
+    }
 }
 
 /// The stages from the mosaic to the picture the colour NR filters.
@@ -155,6 +207,18 @@ impl Cov {
     /// The lag-0 covariance (each pixel's own).
     fn own(&self) -> [[f64; 3]; 3] {
         self.at(0, 0)
+    }
+
+    /// This field of a picture turned or flipped by `o`: the covariance at a lag of the oriented picture is the
+    /// field's at the lag that orienting took there. Read off the raster's own orientation of a square of lag indices
+    /// (its centre stays the centre), so it turns exactly as the pixels do.
+    fn oriented(&self, o: lcc_geom::Orientation) -> Cov {
+        let mut lags = lcc_raster::Rgb32f::new(SPAN, SPAN);
+        for (i, p) in lags.data.iter_mut().enumerate() {
+            *p = [i as f32, 0.0, 0.0];
+        }
+        let turned = lags.oriented(o);
+        Cov(turned.data.iter().map(|p| self.0.get(p[0] as usize).copied().unwrap_or([[0.0; 3]; 3])).collect())
     }
 }
 
@@ -454,6 +518,11 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
             Resample::Resize { from, to, filter } => (AxisKernel::resize(from.0, to.0, filter)?, AxisKernel::resize(from.1, to.1, filter)?),
             Resample::Shift { x, y } => (AxisKernel::shift(x), AxisKernel::shift(y)),
             Resample::Bilinear => (AxisKernel::bilinear(), AxisKernel::bilinear()),
+            Resample::Orient(o) => {
+                shot = shot.oriented(o);
+                read = read.oriented(o);
+                continue;
+            }
         };
         shot = shot.through(&kx, &ky);
         read = read.through(&kx, &ky);
