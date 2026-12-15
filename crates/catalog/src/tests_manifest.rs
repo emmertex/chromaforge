@@ -296,3 +296,90 @@ fn reading_where_a_store_stands_writes_nothing() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
 }
+
+// ---- the backup in three parts: prepared on the library's thread, built on any thread, finished on the library's thread
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::library::BackupStop;
+use crate::upgrade_backup::{CopyControl, CopyPhase};
+
+/// A library with a few megabytes in a folder store, so a copy reports several times before it is over.
+fn library_with_weight(tag: &str) -> (Scratch, std::path::PathBuf, Journal, Catalog) {
+    let (s, dir, j, c) = library(tag, 3);
+    std::fs::create_dir_all(dir.join("genfill/9")).unwrap();
+    for n in 0..3 {
+        std::fs::write(dir.join(format!("genfill/9/{n}.lcpatch")), vec![n as u8 + 1; 3 << 20]).unwrap();
+    }
+    (s, dir, j, c)
+}
+
+fn backups_in(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir.join(BACKUPS_DIR)) else { return Vec::new() };
+    let mut v: Vec<String> = rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_backup_in_three_parts_reports_each_phase_in_order_to_its_total() {
+    let (_s, dir, mut j, c) = library_with_weight("bk23-progress");
+    let job = j.backup_prepare(&c, &dir.join(BACKUPS_DIR), 0, Reason::Manual).unwrap();
+    assert!(job.staging().is_dir(), "prepared: the hidden folder is made");
+    assert!(!job.dest().exists(), "and the backup is not there yet");
+    let seen = Mutex::new(Vec::new());
+    let report = |p: CopyPhase, d: u64, t: u64| seen.lock().unwrap().push((p, d, t));
+    job.run(&CopyControl { cancel: None, progress: Some(&report) }).unwrap();
+    assert!(job.dest().is_dir() && !job.staging().exists(), "built: published under its own name");
+    assert_eq!(CatalogSettings::load(&dir).last_backup, None, "but the library does not say it was backed up until the third part");
+    let made = j.backup_finish(&job).unwrap();
+    assert_eq!(made, job.dest());
+    assert!(CatalogSettings::load(&dir).last_backup.is_some());
+
+    let seen = seen.into_inner().unwrap();
+    let copying: Vec<_> = seen.iter().filter(|r| r.0 == CopyPhase::Copying).collect();
+    let checking: Vec<_> = seen.iter().filter(|r| r.0 == CopyPhase::Checking).collect();
+    assert!(copying.len() > 3 && checking.len() > 3, "several reports of each: {} and {}", copying.len(), checking.len());
+    let first_check = seen.iter().position(|r| r.0 == CopyPhase::Checking).unwrap();
+    assert!(seen[..first_check].iter().all(|r| r.0 == CopyPhase::Copying) && seen[first_check..].iter().all(|r| r.0 == CopyPhase::Checking));
+    for phase in [&copying, &checking] {
+        assert!(phase.windows(2).all(|w| w[0].1 <= w[1].1), "never goes backwards");
+        assert!(phase.iter().all(|r| r.1 <= r.2), "never past its total");
+        let last = phase.last().unwrap();
+        assert_eq!(last.1, last.2, "ends at its total");
+    }
+    assert!(copying.last().unwrap().2 >= 9 << 20, "the folder store's bytes are in the total");
+    assert!(manifest::verify(&made, &manifest::read(&made).unwrap().unwrap()).is_empty());
+}
+
+/// The flag is read before every file and every chunk of the copy and of the check: set before the run it stops it before
+/// anything is made, set at a report it stops there, with no further report. Whichever, no backup is published, none is
+/// left hidden, the library is not marked as backed up and the next backup is made as if none had been tried.
+#[test]
+fn a_cancelled_backup_stops_at_once_leaves_nothing_and_the_next_one_is_made() {
+    for stop_at in [None, Some(CopyPhase::Copying), Some(CopyPhase::Checking)] {
+        let (_s, dir, mut j, c) = library_with_weight("bk23-cancel");
+        let job = j.backup_prepare(&c, &dir.join(BACKUPS_DIR), 0, Reason::Exit).unwrap();
+        let cancel = AtomicBool::new(stop_at.is_none());
+        // (how many reports came after the one that set the flag)
+        let after = Mutex::new(0usize);
+        // (in the middle of a file of the folder store, not at the end of a small one: the flag must stop a chunk, not only
+        // the next file)
+        let report = |p: CopyPhase, d: u64, _t: u64| {
+            if cancel.load(Ordering::Relaxed) {
+                *after.lock().unwrap() += 1;
+            } else if stop_at == Some(p) && d > (4 << 20) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let r = job.run(&CopyControl { cancel: Some(&cancel), progress: Some(&report) });
+        assert!(matches!(r, Err(BackupStop::Cancelled)), "stopping at {stop_at:?}: {r:?}");
+        assert_eq!(*after.lock().unwrap(), 0, "stopping at {stop_at:?}: not another chunk is read once the flag is set");
+        assert!(!job.dest().exists() && !job.staging().exists(), "nothing published, nothing hidden left");
+        assert!(backups_in(&dir).iter().all(|n| !n.contains("partial")), "{:?}", backups_in(&dir));
+        assert_eq!(CatalogSettings::load(&dir).last_backup, None, "the library was not marked as backed up");
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert!(manifest::read(&made).unwrap().is_some(), "the next backup is made whole");
+    }
+}

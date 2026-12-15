@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::library_files::class_of;
 use crate::lineage::Lineage;
+use crate::upgrade_backup::{CopyControl, CopyPhase};
 
 pub const MANIFEST_FILE: &str = "backup.json";
 /// The manifest format this build writes and reads.
@@ -95,6 +96,7 @@ impl Manifest {
         catalog_format: u32,
         point: Point,
         lineage: Option<Lineage>,
+        ctl: &CopyControl,
     ) -> io::Result<Manifest> {
         Ok(Manifest {
             format: FORMAT,
@@ -108,58 +110,93 @@ impl Manifest {
             next_photo_exact: point.next_photo_exact,
             created: crate::library::now_secs(),
             lineage,
-            files: entries_of(folder)?,
+            files: entries_of(folder, ctl)?,
         })
     }
 }
 
 /// The SHA-256 of a file, as 64 lower-case hex digits.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(buf.get(..n).unwrap_or_default());
-    }
-    Ok(hex(&hash.finalize()))
+    Hashing::new(&CopyControl::NONE, 0).file(path)
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A folder store: (files, bytes, the hash over its sorted `name:size:hash` lines).
-fn hash_tree(root: &Path) -> io::Result<(u64, u64, String)> {
-    let files = crate::upgrade_backup::files_in_tree(root, crate::upgrade_backup::MAX_TREE_ENTRIES)?;
-    let (mut count, mut bytes) = (0u64, 0u64);
-    let mut outer = Sha256::new();
-    for (name, path) in files {
-        let size = path.metadata()?.len();
-        outer.update(format!("{name}:{size}:{}\n", sha256_file(&path)?).as_bytes());
-        count += 1;
-        bytes = bytes.saturating_add(size);
-    }
-    Ok((count, bytes, hex(&outer.finalize())))
+/// Checksums files and says how far it has got, and stops when its flag is set (a backup's check pass reads every byte of
+/// the copy once more).
+struct Hashing<'a> {
+    ctl: &'a CopyControl<'a>,
+    total: u64,
+    done: u64,
+    buf: Vec<u8>,
 }
 
-fn entry_of(folder: &Path, name: &str, is_dir: bool) -> io::Result<Entry> {
-    let path = folder.join(name);
-    let class = if name == NOTE_FILE { "note".to_string() } else { class_of(name).map_or("unknown", |c| c.key()).to_string() };
-    if is_dir {
-        let (files, bytes, sha256) = hash_tree(&path)?;
-        Ok(Entry { name: name.to_string(), class, folder: true, bytes, sha256, files: Some(files) })
-    } else {
-        Ok(Entry { name: name.to_string(), class, folder: false, bytes: path.metadata()?.len(), sha256: sha256_file(&path)?, files: None })
+impl<'a> Hashing<'a> {
+    fn new(ctl: &'a CopyControl<'a>, total: u64) -> Hashing<'a> {
+        Hashing { ctl, total, done: 0, buf: vec![0u8; 1 << 20] }
     }
+
+    fn file(&mut self, path: &Path) -> io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        loop {
+            self.ctl.check()?;
+            let n = file.read(&mut self.buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(self.buf.get(..n).unwrap_or_default());
+            self.done = self.done.saturating_add(n as u64);
+            self.ctl.report(CopyPhase::Checking, self.done.min(self.total), self.total);
+        }
+        Ok(hex(&hash.finalize()))
+    }
+
+    /// A folder store: (files, bytes, the hash over its sorted `name:size:hash` lines).
+    fn tree(&mut self, root: &Path) -> io::Result<(u64, u64, String)> {
+        let files = crate::upgrade_backup::files_in_tree(root, crate::upgrade_backup::MAX_TREE_ENTRIES)?;
+        let (mut count, mut bytes) = (0u64, 0u64);
+        let mut outer = Sha256::new();
+        for (name, path) in files {
+            let size = path.metadata()?.len();
+            outer.update(format!("{name}:{size}:{}\n", self.file(&path)?).as_bytes());
+            count += 1;
+            bytes = bytes.saturating_add(size);
+        }
+        Ok((count, bytes, hex(&outer.finalize())))
+    }
+
+    fn entry(&mut self, folder: &Path, name: &str, is_dir: bool) -> io::Result<Entry> {
+        let path = folder.join(name);
+        let class = if name == NOTE_FILE { "note".to_string() } else { class_of(name).map_or("unknown", |c| c.key()).to_string() };
+        if is_dir {
+            let (files, bytes, sha256) = self.tree(&path)?;
+            Ok(Entry { name: name.to_string(), class, folder: true, bytes, sha256, files: Some(files) })
+        } else {
+            Ok(Entry { name: name.to_string(), class, folder: false, bytes: path.metadata()?.len(), sha256: self.file(&path)?, files: None })
+        }
+    }
+}
+
+/// The bytes in the regular files under `path` (a file, or a folder at any depth; links are not followed).
+fn weigh(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    crate::upgrade_backup::files_in_tree(path, crate::upgrade_backup::MAX_TREE_ENTRIES)
+        .map(|files| files.iter().map(|(_, p)| p.metadata().map_or(0, |m| m.len())).sum())
+        .unwrap_or(0)
 }
 
 /// The entries of the copy in `folder`: every regular file and every folder in it but the manifest itself, by name.
 /// Links are not entries (a copy does not hold one).
-fn entries_of(folder: &Path) -> io::Result<Vec<Entry>> {
+fn entries_of(folder: &Path, ctl: &CopyControl) -> io::Result<Vec<Entry>> {
     let mut names: Vec<(String, bool)> = Vec::new();
     for item in std::fs::read_dir(folder)? {
         if names.len() >= MAX_ENTRIES {
@@ -178,7 +215,9 @@ fn entries_of(folder: &Path) -> io::Result<Vec<Entry>> {
         }
     }
     names.sort();
-    names.iter().map(|(name, is_dir)| entry_of(folder, name, *is_dir)).collect()
+    let total = names.iter().map(|(n, _)| weigh(&folder.join(n))).sum();
+    let mut hashing = Hashing::new(ctl, total);
+    names.iter().map(|(name, is_dir)| hashing.entry(folder, name, *is_dir)).collect()
 }
 
 /// Write `manifest` into `folder`, atomically. It goes in last: the copy is whole only once it is there.
@@ -215,7 +254,7 @@ pub fn read(folder: &Path) -> Result<Option<Manifest>, String> {
 /// that is there and not listed, a size or hash that differs. Empty when the copy is what the manifest says.
 pub fn verify(folder: &Path, manifest: &Manifest) -> Vec<String> {
     let mut problems = Vec::new();
-    let found = match entries_of(folder) {
+    let found = match entries_of(folder, &CopyControl::NONE) {
         Ok(found) => found,
         Err(e) => return vec![format!("the copy can't be read: {e}")],
     };

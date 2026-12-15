@@ -34,6 +34,58 @@ pub(crate) enum Fault {
     SourceRewritten,
 }
 
+/// What a running copy is told and what it reports: a flag that stops it, and a function it tells how far it is. Both
+/// are optional ([`CopyControl::NONE`]); the engine's backup task sets both and runs the copy on a thread of its own.
+#[derive(Clone, Copy)]
+pub struct CopyControl<'a> {
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    pub progress: Option<&'a (dyn Fn(CopyPhase, u64, u64) + Sync)>,
+}
+
+/// What a backup is doing: the copy reads each file and writes it, syncs it and reads it back; the check then reads the
+/// copy once more to checksum it for the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyPhase {
+    Copying,
+    Checking,
+}
+
+impl CopyControl<'_> {
+    pub const NONE: CopyControl<'static> = CopyControl { cancel: None, progress: None };
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn report(&self, phase: CopyPhase, done: u64, total: u64) {
+        if let Some(f) = self.progress {
+            f(phase, done, total);
+        }
+    }
+
+    /// An error that says the copy was stopped ([`is_cancelled`]) if the flag is set.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.cancelled() { Err(io::Error::other(Cancelled)) } else { Ok(()) }
+    }
+}
+
+/// The error of a copy that was stopped by its flag.
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the backup was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// `e` is a copy stopped by its flag, not a failure.
+pub fn is_cancelled(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Cancelled>())
+}
+
 /// What [`Fault::Crash`] fails with: told apart by its type, never by its error kind (a real `Interrupted` is an
 /// ordinary failure whose partial copy is cleaned up).
 #[cfg(test)]
@@ -134,7 +186,7 @@ pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) ->
 }
 
 fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> io::Result<()> {
-    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[])?;
+    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[], &CopyControl::NONE)?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
          The version of the app that made the library can open this folder as a library.\n\
@@ -148,7 +200,7 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
     // give a library an identity it did not have)
     let library_id = crate::library::CatalogSettings::load(dir).library_id;
     let lineage = crate::lineage::read(to_dir).ok().flatten();
-    let manifest = Manifest::of_copy(to_dir, Reason::BeforeUpgrade, library_id, from, point, lineage)?;
+    let manifest = Manifest::of_copy(to_dir, Reason::BeforeUpgrade, library_id, from, point, lineage, &CopyControl::NONE)?;
     crate::manifest::write(to_dir, &manifest)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
@@ -157,12 +209,12 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
 /// (the plain copy, for the tests of it: a backup takes [`copy_synced_trees`])
 #[cfg(test)]
 pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    copy_synced_trees(dir, to_dir, names, &[])
+    copy_synced_trees(dir, to_dir, names, &[], &CopyControl::NONE)
 }
 
 /// [`copy_synced`], where each of `trees` (a name among `names`) that is a folder is taken whole, at any depth.
-pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
-    copy_all(dir, to_dir, names, trees)?;
+pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: &CopyControl) -> io::Result<()> {
+    copy_all(dir, to_dir, names, trees, ctl)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }
@@ -175,7 +227,7 @@ pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], tre
 /// counts every byte of all of them once. A failure names the file. A folder among `trees` is taken whole instead, at
 /// any depth ([`files_in_tree`]): its links are not followed, and a file that is gone by the time it is copied (a fill
 /// deleted while the backup ran) is skipped, not a failed backup.
-fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
+fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: &CopyControl) -> io::Result<()> {
     let mut sources: Vec<(String, PathBuf, bool)> = Vec::new();
     for name in names {
         if !inside_real_folders(dir, name) {
@@ -204,18 +256,21 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io
     let total = sources.iter().map(|(_, p, _)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
     let mut written = 0u64;
     for (name, src, in_tree) in sources {
+        ctl.check()?;
         let dest = to_dir.join(&name);
         if name.contains('/')
             && let Some(parent) = dest.parent()
         {
             std::fs::create_dir_all(parent).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
         }
-        match copy_verified(&src, &dest, Some((total, &mut written))) {
+        match copy_verified(&src, &dest, Some((total, &mut written)), ctl) {
             Ok(()) => {}
             Err(e) if in_tree && e.kind() == io::ErrorKind::NotFound => {
                 log::warn!("backup: {} was gone when it was copied, so it is not in the backup", src.display());
                 continue;
             }
+            // (a stop is not a failure of this file, and keeps its type for the caller to tell)
+            Err(e) if is_cancelled(&e) => return Err(e),
             Err(e) => return Err(io::Error::new(e.kind(), format!("backup of {name}: {e}"))),
         }
         #[cfg(test)]
@@ -313,7 +368,7 @@ impl Read for Source<'_> {
 /// `src` (the file as it was opened: an app that renames a new file over its path meanwhile is no mismatch). The one
 /// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
 /// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
-pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>) -> io::Result<()> {
+pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
     let counted = progress.is_some();
     let report = counted && crate::progress::active();
     let mut own = 0u64;
@@ -326,6 +381,7 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut 
         if n == 0 {
             break;
         }
+        ctl.check()?;
         let chunk = buf.get(..n).unwrap_or_default();
         #[cfg(test)]
         if let Some(Fault::DiskFull { after }) = fault()
@@ -343,6 +399,9 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut 
         }
         if report {
             crate::progress::bytes(*written, total);
+        }
+        if counted {
+            ctl.report(CopyPhase::Copying, *written, total);
         }
         #[cfg(test)]
         if fault() == Some(Fault::Interrupted) {
