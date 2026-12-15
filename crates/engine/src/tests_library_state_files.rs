@@ -191,3 +191,14 @@ fn a_backup_holds_the_generative_fills_until_the_user_switches_them_off() {
     s.close_library().unwrap();
 }
 
+/// The names the engine declares as constants for its own settings folder are classified as the app's, and none of
+/// them is a library's. (Names the engine writes as literals, `ui.json` and the credential files among them, are not
+/// checked here.)
+#[test]
+fn the_names_the_engine_declares_for_the_app_folder_are_classified() {
+    use lcc_catalog::library_files::app_entry;
+    for name in [crate::instance::FILE, crate::app_store::DIR_NAME].into_iter().chain(crate::genfill::GENFILL_FILES) {
+        assert!(matches!(app_entry(name), LibraryEntry::NotKept(_)), "{name} is the app's");
+        assert_eq!(library_entry(name), LibraryEntry::Unknown, "{name} is not a name in a library's folder");
+    }
+}

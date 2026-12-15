@@ -942,18 +942,19 @@ impl Journal {
         // restore hint names this one, only once it is on disk whole. It is built under a hidden `.partial` name that
         // no backup listing takes for a backup, and takes its own only by the rename at the end: a crash or power
         // loss part-way leaves nothing that looks like the newest backup. A backup that fails is removed.
-        let made = crate::upgrade_backup::copy_synced_trees(&dir, &staging, &files, &trees).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
-            #[cfg(test)]
-            after_copy(&staging);
-            let mut copy = CatalogDb::open(&staging.join(DB_FILE))?;
-            if !copy.check_integrity()? {
-                return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
-            }
-            drop(copy);
-            #[cfg(test)]
-            before_publish(&staging);
-            std::fs::rename(&staging, &dest).map_err(ioe)
-        });
+        let made =
+            crate::upgrade_backup::copy_synced_trees(&dir, &staging, &files, &trees).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
+                #[cfg(test)]
+                after_copy(&staging);
+                let mut copy = CatalogDb::open(&staging.join(DB_FILE))?;
+                if !copy.check_integrity()? {
+                    return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
+                }
+                drop(copy);
+                #[cfg(test)]
+                before_publish(&staging);
+                std::fs::rename(&staging, &dest).map_err(ioe)
+            });
         if let Err(e) = made {
             if let Err(rm) = std::fs::remove_dir_all(&staging) {
                 log::warn!("catalog: can't remove the failed backup {}: {rm}", staging.display());
@@ -1279,7 +1280,9 @@ mod tests {
     #[test]
     fn a_backup_holds_a_prototypes_file_for_each_model_and_nothing_that_only_looks_like_one() {
         let (_s, dir, mut j, c) = library("bk1-prototypes");
-        for name in ["face-prototypes-a.json", "face-prototypes-b.json", "face-prototypes-a.json.tmp", "face-prototypes.json", "my-face-prototypes-a.json"] {
+        for name in
+            ["face-prototypes-a.json", "face-prototypes-b.json", "face-prototypes-a.json.tmp", "face-prototypes.json", "my-face-prototypes-a.json"]
+        {
             std::fs::write(dir.join(name), name).unwrap();
         }
         let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
@@ -1300,7 +1303,8 @@ mod tests {
         std::fs::write(dir.join(INTEROP_DIR).join("lightroom-import-0.lca"), b"an archive").unwrap();
         let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
         assert_eq!(std::fs::read(made.join(LIGHTROOM_INDEX)).unwrap(), b"{\"photos\":{},\"collections\":{}}");
-        let inside: Vec<String> = std::fs::read_dir(made.join(INTEROP_DIR)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let inside: Vec<String> =
+            std::fs::read_dir(made.join(INTEROP_DIR)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(inside, ["lightroom-index.json"], "the archive is left out");
     }
 
@@ -1405,7 +1409,10 @@ mod tests {
                 LibraryEntry::NotKept(_) => {
                     let inside: Vec<String> =
                         std::fs::read_dir(made.join(name)).unwrap().map(|e| format!("{name}/{}", e.unwrap().file_name().to_string_lossy())).collect();
-                    assert!(!inside.is_empty() && inside.iter().all(|f| files_to_keep().contains(&f.as_str())), "{name} is in the backup: {inside:?}");
+                    assert!(
+                        !inside.is_empty() && inside.iter().all(|f| files_to_keep().contains(&f.as_str())),
+                        "{name} is in the backup: {inside:?}"
+                    );
                 }
                 LibraryEntry::Unknown => panic!("{name} is unclassified"),
             }

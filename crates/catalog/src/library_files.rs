@@ -56,6 +56,27 @@ pub enum Class {
     Evidence,
     /// Written by the app, and nobody has decided what a copy does with it.
     Undecided,
+    /// A key, a token or a credential: never copied.
+    Secret,
+}
+
+impl Class {
+    /// What the class is, in a few words (the generated page of what a backup holds).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Class::Catalog => "the catalog",
+            Class::UserMade => "your own work",
+            Class::Paired => "tied to the catalog",
+            Class::Bulky => "large, built again on demand",
+            Class::Foreign => "photos and other programs' files",
+            Class::Transient => "a working file",
+            Class::SessionState => "where you left off",
+            Class::BackupRoot => "backups",
+            Class::Evidence => "set aside for you to look at",
+            Class::Undecided => "not decided",
+            Class::Secret => "a secret",
+        }
+    }
 }
 
 /// What a copy of the library does with a name.
@@ -176,7 +197,12 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // before an upgrade (which the upgrade does not touch them in) leaves them out
     kept(GENFILL_DIR, Class::UserMade, true).whole().in_backups_only().switched_by(Switch::Genfill),
     // left out on purpose
-    left("view.json", Class::SessionState, false, "where the user left off (source, sort, selection), not something set up; rewritten at every close"),
+    left(
+        "view.json",
+        Class::SessionState,
+        false,
+        "where the user left off (source, sort, selection), not something set up; rewritten at every close",
+    ),
     left(
         "import-finishing.json",
         Class::SessionState,
@@ -198,12 +224,7 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     left("fills", Class::Bulky, true, "a cache: spot-removal fills, computed again"),
     left("denoise", Class::Bulky, true, "a cache: denoised products, safe to delete, made again"),
     left("subject-masks", Class::Bulky, true, "a cache: the Subject model's selections, found again"),
-    left(
-        "Originals",
-        Class::Foreign,
-        true,
-        "the photo files the library copied in: the photos themselves, backed up as files, not with the catalog",
-    ),
+    left("Originals", Class::Foreign, true, "the photo files the library copied in: the photos themselves, backed up as files, not with the catalog"),
     left("Synced", Class::Foreign, true, "copies of photos synced from other devices, which still have them"),
     left("Immich", Class::Foreign, true, "files downloaded from the Immich server, which still has them"),
     // (the legacy spelling first: the order the places that look for backups have always tried them in)
@@ -226,6 +247,31 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     left("*.corrupt-*", Class::Evidence, false, "a damaged settings file the app set aside, kept for the user to look at"),
 ];
 
+/// What the app keeps in its own settings folder (`lcc_engine::config::config_dir()`), one per user and beside every
+/// library: none of it belongs to one library, so no backup of a library holds it, and a restore of one never touches it.
+/// The names are the ones the engine and the app write today; a name here is read from the code that writes it, and the
+/// engine's tests check the ones it declares as constants ([`app_entry`]).
+pub const APP_FILES: &[LibraryFile] = &[
+    left("ui.json", Class::UserMade, false, "the interface's settings and the list of recent libraries"),
+    left("Library Store", Class::UserMade, true, "presets, folders and favourites shared by the libraries that keep none of their own"),
+    left("sensor-maps", Class::UserMade, true, "each camera's sensor map, learned over many shots, and the dark frames"),
+    left("connections.json", Class::Undecided, false, "the connected services (machine-local); what a restore does with it is not decided"),
+    left(
+        "genfill-consent.json",
+        Class::Undecided,
+        false,
+        "the generative-fill terms accepted (machine-local); what a restore does with it is not decided",
+    ),
+    left("genfill-keys.json", Class::Secret, false, "the API keys of the generative-fill services"),
+    left("credentials.enc", Class::Secret, false, "the credentials of the connected services"),
+    left("credentials.json", Class::Secret, false, "which credentials are stored"),
+    left("instance.json", Class::Secret, false, "a token and the process id of the running copy"),
+    left("control-token-*", Class::Secret, false, "the token of the control channel, written while it is on"),
+    left("immich", Class::Bulky, true, "the Immich accounts' cache"),
+    left("logs", Class::Transient, true, "the log files"),
+    left("window-init.marker", Class::Transient, false, "a marker that a window opened, to notice a graphics failure"),
+];
+
 /// What the library's folder holds under a name: see [`library_entry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryEntry {
@@ -241,14 +287,22 @@ pub enum LibraryEntry {
 /// Whether `name` (an entry of a library's folder) is kept by the copies of the library, is left out on purpose, or has
 /// not been classified.
 pub fn library_entry(name: &str) -> LibraryEntry {
-    let catalog_entry = std::path::Path::new(name)
-        .extension()
-        .and_then(|x| x.to_str())
-        .is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
+    let catalog_entry =
+        std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
     if name == SETTINGS_FILE || catalog_entry {
         return LibraryEntry::Kept;
     }
     match LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
+        Some(Fate::Kept) => LibraryEntry::Kept,
+        Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
+        None => LibraryEntry::Unknown,
+    }
+}
+
+/// What the app's settings folder holds under `name` ([`APP_FILES`]): left out of every backup, for this reason, or a name
+/// nobody classified. (The same answer as [`library_entry`], for the other folder.)
+pub fn app_entry(name: &str) -> LibraryEntry {
+    match APP_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
         Some(Fate::Kept) => LibraryEntry::Kept,
         Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
         None => LibraryEntry::Unknown,
@@ -306,6 +360,48 @@ pub fn backup_root_names() -> impl Iterator<Item = &'static str> {
     LIBRARY_FILES.iter().filter(|f| f.class == Class::BackupRoot).map(|f| f.name)
 }
 
+/// The page `docs/backup-contents.md`: every name the app writes into a library's folder and into its own settings folder,
+/// and what a backup does with it. Generated from the tables, so it says what the code does (a test compares the file
+/// with this, and rewrites it when `BK_UPDATE_DOCS` is set).
+pub fn contents_page() -> String {
+    fn rows(files: &[LibraryFile], backup_column: bool) -> String {
+        let mut out = String::new();
+        for f in files {
+            let name = format!("`{}{}`", f.name, if f.folder { "/" } else { "" });
+            let (kept, why) = match f.fate {
+                Fate::Kept => {
+                    let mut extra = Vec::new();
+                    if f.tree {
+                        extra.push("the whole folder");
+                    }
+                    if f.switch.is_some() {
+                        extra.push("you can switch it off");
+                    }
+                    let base = if f.backups_only { "a backup only" } else { "**yes**" };
+                    let kept = if extra.is_empty() { base.to_string() } else { format!("{base} ({})", extra.join("; ")) };
+                    (kept, if f.backups_only { "the copy kept before an upgrade leaves it out".to_string() } else { String::new() })
+                }
+                Fate::NotKept(why) => ("no".to_string(), why.to_string()),
+            };
+            if backup_column {
+                out.push_str(&format!("| {name} | {} | {kept} | {why} |\n", f.class.label()));
+            } else {
+                out.push_str(&format!("| {name} | {} | {why} |\n", f.class.label()));
+            }
+        }
+        out
+    }
+    let mut page = String::new();
+    page.push_str("<!-- Generated from `crates/catalog/src/library_files.rs` by the test `the_contents_page_is_generated_from_the_tables`. Do not edit: change the table, then run that test with `BK_UPDATE_DOCS=1`. -->\n\n");
+    page.push_str("# What a backup holds\n\n");
+    page.push_str("A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked \"a backup only\", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, and the engine's tests fail when the app writes one.\n\n");
+    page.push_str("## In a library's folder\n\n| Name | What it is | In a backup | Why |\n|---|---|---|---|\n");
+    page.push_str(&rows(LIBRARY_FILES, true));
+    page.push_str("\n## In the app's settings folder\n\nNone of this belongs to one library, so no backup of a library holds it, and a restore never touches it.\n\n| Name | What it is | Why |\n|---|---|---|\n");
+    page.push_str(&rows(APP_FILES, false));
+    page
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,10 +429,7 @@ mod tests {
             ]
         );
         let marked: Vec<_> = marked_files().collect();
-        assert_eq!(
-            marked,
-            [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]
-        );
+        assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
         assert_eq!(not_kept().count(), 27, "the 28 names left out before the generative fills, less them");
         let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
@@ -352,12 +445,9 @@ mod tests {
         for f in LIBRARY_FILES {
             match f.class {
                 Class::Catalog | Class::UserMade => assert_eq!(f.fate, Fate::Kept, "{} is the user's own and must be kept", f.name),
-                Class::Bulky
-                | Class::Foreign
-                | Class::Transient
-                | Class::SessionState
-                | Class::BackupRoot
-                | Class::Undecided => assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name),
+                Class::Bulky | Class::Foreign | Class::Transient | Class::SessionState | Class::BackupRoot | Class::Undecided | Class::Secret => {
+                    assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name)
+                }
                 // decided entry by entry: the folder stamps are kept, the caches are not yet
                 Class::Paired | Class::Evidence => {}
             }
@@ -412,6 +502,37 @@ mod tests {
                 assert!(!name_matches(pattern, &sample), "{pattern} matches {sample}");
             }
         }
+    }
+
+    /// Nothing of the app's settings folder is in any backup, a secret is said to be one, and a name nobody classified is
+    /// unknown.
+    #[test]
+    fn the_app_settings_folder_is_left_out_whole() {
+        for f in APP_FILES {
+            assert!(matches!(f.fate, Fate::NotKept(_)), "{} is in the app's folder, which no backup of a library holds", f.name);
+            let sample = f.name.replace('*', "7980");
+            assert!(matches!(app_entry(&sample), LibraryEntry::NotKept(_)), "{sample}");
+        }
+        for secret in ["genfill-keys.json", "credentials.enc", "instance.json", "control-token-7980"] {
+            assert!(APP_FILES.iter().any(|f| f.class == Class::Secret && name_matches(f.name, secret)), "{secret} is a secret");
+        }
+        assert_eq!(app_entry("something-new.json"), LibraryEntry::Unknown);
+        assert_eq!(app_entry(""), LibraryEntry::Unknown);
+        assert_eq!(app_entry("control-token-"), app_entry("control-token-"), "a star may match nothing");
+        assert!(matches!(app_entry("control-token-"), LibraryEntry::NotKept(_)));
+        assert!(LIBRARY_FILES.iter().all(|f| APP_FILES.iter().all(|g| g.name != f.name)), "a name is the library's or the app's, not both");
+    }
+
+    /// `docs/backup-contents.md` is the tables, as text: a change to a table that leaves the page as it was is noticed.
+    #[test]
+    fn the_contents_page_is_generated_from_the_tables() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/backup-contents.md");
+        let page = contents_page();
+        if std::env::var_os("BK_UPDATE_DOCS").is_some() {
+            std::fs::write(&path, &page).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(on_disk == page, "docs/backup-contents.md is out of date: run `BK_UPDATE_DOCS=1 cargo test -p lcc-catalog the_contents_page`");
     }
 
     /// The names the engine drops an index by are entries of the table.

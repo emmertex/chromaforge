@@ -372,4 +372,3 @@ fn a_tree_that_is_a_link_is_not_followed() {
     crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
     assert!(!to.join("fills").exists(), "the link was not followed");
 }
-

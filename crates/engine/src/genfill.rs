@@ -854,7 +854,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
 }
 
 /// Generative fill's settings files: keys and accepted terms.
-const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
+pub(crate) const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
 
 /// Copy each [`GENFILL_FILES`] entry `current` lacks from the first legacy folder having it (errors: set up again).
 pub fn migrate_genfill_files(current: &Path, legacy: &[PathBuf]) {

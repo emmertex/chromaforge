@@ -302,7 +302,8 @@ impl LightroomJob {
             ..ImportOptions::default()
         };
         let import = ImportJob::new(s, opts)?;
-        let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join(lcc_catalog::library_files::INTEROP_DIR));
+        let archive_dir =
+            s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join(lcc_catalog::library_files::INTEROP_DIR));
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
