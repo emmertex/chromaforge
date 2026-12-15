@@ -44,7 +44,8 @@ const NOT_POPULATED: [(&str, &str); 7] = [
 ];
 
 /// Names the table leaves out that are not caches or are filled by what `used_library` already does.
-const NOT_CACHES: [&str; 14] = [
+const NOT_CACHES: [&str; 15] = [
+    "backup.json",
     "view.json",
     "import-finishing.json",
     "Originals",
@@ -144,8 +145,13 @@ fn a_backup_of_a_library_with_caches_holds_none_of_them_today() {
     for pattern in POPULATED {
         assert!(hits(pattern, &held).is_empty(), "{pattern} is in the backup: {held:?}");
     }
+    // (the backup makes two files of its own: the manifest, which lives in the backup, and the lineage, which it mints in
+    // the library when it has none and copies)
+    let in_lib_now = names(&lib);
     for name in &held {
-        assert!(in_lib.contains(name), "{name} is in the backup but not in the library: {in_lib:?}");
+        assert!(name == "backup.json" || in_lib_now.contains(name), "{name} is in the backup but not in the library: {in_lib_now:?}");
     }
+    assert!(held.iter().any(|n| n == "backup.json") && held.iter().any(|n| n == "lineage.json"), "{held:?}");
+    assert!(!in_lib_now.iter().any(|n| n == "backup.json"), "the manifest is not written into the library");
     s.close_library().unwrap();
 }

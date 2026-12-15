@@ -26,6 +26,7 @@ use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub use crate::library_files::{BACKUPS_DIR, Class, LIBRARY_FILES, LibraryEntry, SETTINGS_FILE, library_entry};
 use crate::library_files::{files_to_keep, marked_files, name_matches};
+use crate::manifest::{Point, Reason};
 /// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
 /// restore hint go by (issue #1588, entry 5).
 pub const BEFORE_UPGRADE_PREFIX: &str = "before-v";
@@ -179,8 +180,13 @@ fn with_backup_hint(dir: &Path, e: CatalogError) -> CatalogError {
 }
 
 /// Keep the library as it is before its catalog is upgraded from format `stored` (the one copy of the file list).
-fn keep_before_upgrade(dir: &Path, stored: u32) -> Result<PathBuf> {
-    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?)
+fn keep_before_upgrade(dir: &Path, stored: u32, point: Point) -> Result<PathBuf> {
+    // (a lineage is minted in the folder if it has none, so that a later rollback is not "unproven": the upgrade open
+    // writes the folder anyway; one that can't be written is no reason to stop the upgrade)
+    if let Err(why) = crate::lineage::ensure(dir, point.next_photo.unwrap_or(0)) {
+        log::warn!("upgrade: no lineage for {}: {why}", dir.display());
+    }
+    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?, point)
 }
 
 /// What a backup of the library in `dir` takes with the user's `options`: the names ([`names_to_keep`] and the entries
@@ -264,8 +270,13 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
     }
     let _running = crate::progress::Running::start(MigrationKind::FormatBump, dir.display().to_string());
     // Close db before copying so on-disk file is quiescent.
+    // (the head record's counter can lag the log: a lower bound, never over)
+    let point = db.standing().map_or_else(
+        |_| Point::default(),
+        |s| Point { seq: Some(s.seq), generation: Some(s.generation), next_photo: s.head_next_photo, next_photo_exact: false },
+    );
     drop(db);
-    keep_before_upgrade(dir, stored)?;
+    keep_before_upgrade(dir, stored, point)?;
     db = CatalogDb::open(&db_path)?;
     crate::progress::phase(MigrationPhase::Finishing, 0, 0);
     mark_upgraded(&mut db, &db_path, stored)?;
@@ -347,7 +358,13 @@ impl Journal {
         if stored < crate::journal::VERSION {
             crate::journal::refuse_newer_records(log.as_deref().unwrap_or_default())?;
             // Backup before bumping version; keep loaded `db` so checkpoint retains its baseline.
-            let kept = keep_before_upgrade(dir, stored)?;
+            let point = Point {
+                seq: Some(seq),
+                generation: db.standing().ok().map(|s| s.generation),
+                next_photo: Some(catalog.next_photo_id()),
+                next_photo_exact: true,
+            };
+            let kept = keep_before_upgrade(dir, stored, point)?;
             report.upgrade_backup = Some(kept);
             mark_upgraded(&mut db, &db_path, stored)?;
             report.upgraded_from.get_or_insert(stored);
@@ -591,7 +608,8 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
     let v3_files = names_to_keep(dir).map_err(ioe)?;
-    let backup = crate::upgrade_backup::keep_copy(dir, from, VERSION, &v3_files)?;
+    // (a v3 library is not parsed before its copy: the id counter is not known, and the copy says so)
+    let backup = crate::upgrade_backup::keep_copy(dir, from, VERSION, &v3_files, Point::default())?;
     crate::progress::phase(MigrationPhase::Reading, 0, 0);
     let (mut j, catalog, rep) = Journal::open_json(store, false)?;
     crate::progress::phase(MigrationPhase::Encoding, 0, catalog.len() as u64);
@@ -924,12 +942,34 @@ impl Journal {
         Ok(format!("{}:{:016x}", self.seq(), h.0))
     }
 
-    /// Backup catalog to `root/<stamp>[-N]/`, verify integrity, and prune to `keep` (0 = keep all).
+    /// Backup catalog to `root/<stamp>[-N]/`, verify integrity, and prune to `keep` (0 = keep all). A backup the user
+    /// asked for ([`Reason::Manual`]); the schedule's is [`Journal::backup_if_due`].
     pub fn backup(&mut self, catalog: &Catalog, root: &Path, keep: usize) -> Result<PathBuf> {
+        self.backup_as(catalog, root, keep, Reason::Manual)
+    }
+
+    fn backup_as(&mut self, catalog: &Catalog, root: &Path, keep: usize, reason: Reason) -> Result<PathBuf> {
         self.snapshot(catalog)?;
         let dir = self.db_dir()?;
         let mark = self.backup_mark().ok();
         let id = ensure_library_id(&dir)?;
+        // which library this is, and the id counter at this backup (best effort: a backup without a lineage is still a
+        // backup, a restore then calls it unproven)
+        let lineage = match crate::lineage::ensure(&dir, catalog.next_photo_id()) {
+            Ok(l) => Some(l),
+            Err(why) => {
+                log::warn!("backup: no lineage for {}: {why}", dir.display());
+                None
+            }
+        };
+        let standing = self.db.as_ref().and_then(|d| d.standing().ok());
+        let point = Point {
+            seq: standing.map(|s| s.seq),
+            generation: standing.map(|s| s.generation),
+            next_photo: Some(catalog.next_photo_id()),
+            next_photo_exact: true,
+        };
+        let catalog_format = standing.map_or(VERSION, |s| s.version);
         std::fs::create_dir_all(root).map_err(ioe)?;
         remove_stale_partials(root, &id);
         let (staging, dest) = new_backup_folder(root, &stamp(now_secs()), &id)?;
@@ -951,6 +991,11 @@ impl Journal {
                     return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
                 }
                 drop(copy);
+                // the manifest goes in last, after the integrity check (which opens the copy writable and may rewrite
+                // it): what it checksums is what the folder holds when it is published
+                let manifest =
+                    crate::manifest::Manifest::of_copy(&staging, reason, Some(id.clone()), catalog_format, point, lineage.clone()).map_err(ioe)?;
+                crate::manifest::write(&staging, &manifest).map_err(ioe)?;
                 #[cfg(test)]
                 before_publish(&staging);
                 std::fs::rename(&staging, &dest).map_err(ioe)
@@ -994,7 +1039,7 @@ impl Journal {
                 return Err(CatalogError::Corrupt(format!("integrity test failed before the backup: {r:?}")));
             }
         }
-        let out = self.backup(catalog, &s.backup_root(&dir), s.keep_backups)?;
+        let out = self.backup_as(catalog, &s.backup_root(&dir), s.keep_backups, Reason::Exit)?;
         // (not over records the load could not read: the optimise would delete them, and the backup
         // is made; the user was told when the library opened)
         let unreadable = self.db.as_ref().map_or(0, CatalogDb::unreadable);
@@ -1393,7 +1438,7 @@ mod tests {
     fn a_backup_holds_only_what_is_kept() {
         let (_s, dir, mut j, c) = library("k3-backup-only-kept");
         write_state_files(&dir);
-        for left_out in ["view.json", "face-scanned.bin", "background-skipped.json", "import-finishing.json", "mystery.json"] {
+        for left_out in ["view.json", "background-skipped.json", "import-finishing.json", "mystery.json"] {
             std::fs::write(dir.join(left_out), b"x").unwrap();
         }
         std::fs::create_dir_all(dir.join("thumbs")).unwrap();
@@ -1403,6 +1448,10 @@ mod tests {
         let held: Vec<String> = std::fs::read_dir(&made).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(held.len() > state_files().count(), "{held:?}");
         for name in &held {
+            // (`backup.json` is the backup's own: it says what the copy holds, and is not a file of the library)
+            if name == crate::manifest::MANIFEST_FILE {
+                continue;
+            }
             match library_entry(name) {
                 LibraryEntry::Kept => {}
                 // a folder the copy takes one file of (`Interop/`): what it holds is named, and kept, one by one

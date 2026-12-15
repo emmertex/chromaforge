@@ -61,6 +61,23 @@ pub enum Class {
 }
 
 impl Class {
+    /// The class as a manifest names it.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Class::Catalog => "catalog",
+            Class::UserMade => "userMade",
+            Class::Paired => "paired",
+            Class::Bulky => "bulky",
+            Class::Foreign => "foreign",
+            Class::Transient => "transient",
+            Class::SessionState => "sessionState",
+            Class::BackupRoot => "backupRoot",
+            Class::Evidence => "evidence",
+            Class::Undecided => "undecided",
+            Class::Secret => "secret",
+        }
+    }
+
     /// What the class is, in a few words (the generated page of what a backup holds).
     pub const fn label(self) -> &'static str {
         match self {
@@ -172,6 +189,9 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     kept(DB_FILE, Class::Catalog, false),
     kept(LOG, Class::Catalog, false),
     kept(SNAPSHOT, Class::Catalog, false),
+    // which library the folder is and where its photo ids were forked (`crate::lineage`): its own file, since an older
+    // build rewrites the settings and drops what it does not know
+    kept("lineage.json", Class::Catalog, false),
     // the user's own work: `prefs.json` and `presets.json` (the library's settings, and the develop presets, folders and
     // favourites when it keeps its own store), `folder-stamps.json` (the watched folders' last poll), `people.json`
     // (named people, their roles, the examples they were taught from and the suggestions the user accepted or refused:
@@ -237,6 +257,12 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
         "archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept",
     ),
     left("sync", Class::Undecided, true, "device-sync state (the replica of the library); whether a backup keeps it is not decided"),
+    left(
+        "backup.json",
+        Class::Transient,
+        false,
+        "what a backup holds, checksummed (`crate::manifest`): it is made with a backup and lives in its folder",
+    ),
     left("catalog.lock", Class::Transient, false, "the lock that keeps a second program out of the open library"),
     left("catalog.lock.owner", Class::Transient, false, "a note of who holds the lock"),
     left("*.tmp", Class::Transient, false, "a file being written, renamed into place when whole"),
@@ -287,9 +313,7 @@ pub enum LibraryEntry {
 /// Whether `name` (an entry of a library's folder) is kept by the copies of the library, is left out on purpose, or has
 /// not been classified.
 pub fn library_entry(name: &str) -> LibraryEntry {
-    let catalog_entry =
-        std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
-    if name == SETTINGS_FILE || catalog_entry {
+    if name == SETTINGS_FILE || is_entry_file(name) {
         return LibraryEntry::Kept;
     }
     match LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
@@ -297,6 +321,20 @@ pub fn library_entry(name: &str) -> LibraryEntry {
         Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
         None => LibraryEntry::Unknown,
     }
+}
+
+/// `name` is the library's entry file: any name with a catalog extension.
+fn is_entry_file(name: &str) -> bool {
+    std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
+}
+
+/// What `name` (an entry of a library's folder) is: the catalog's entry and settings files, or the class of the first
+/// entry of [`LIBRARY_FILES`] that matches it; `None` for a name nobody classified.
+pub fn class_of(name: &str) -> Option<Class> {
+    if name == SETTINGS_FILE || is_entry_file(name) {
+        return Some(Class::Catalog);
+    }
+    LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.class)
 }
 
 /// What the app's settings folder holds under `name` ([`APP_FILES`]): left out of every backup, for this reason, or a name
@@ -417,6 +455,7 @@ mod tests {
                 "catalog.redb",
                 "catalog.log",
                 "catalog.snap",
+                "lineage.json",
                 "prefs.json",
                 "presets.json",
                 "folder-stamps.json",
@@ -431,7 +470,7 @@ mod tests {
         let marked: Vec<_> = marked_files().collect();
         assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
-        assert_eq!(not_kept().count(), 27, "the 28 names left out before the generative fills, less them");
+        assert_eq!(not_kept().count(), 28, "the 27 names left out before the generative fills, less them, plus `backup.json`");
         let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
         assert!(backup.ends_with(&["Interop/lightroom-index.json", "genfill"]), "a backup also takes the fills: {backup:?}");
         assert!(!files_to_keep().contains(&"genfill"), "the copy before an upgrade does not");

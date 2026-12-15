@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::library::{BACKUPS_DIR, BEFORE_UPGRADE_PREFIX, SETTINGS_FILE, find_entry, now_secs};
+use crate::manifest::{Manifest, Point, Reason};
 use crate::{CatalogError, Result};
 
 pub const README: &str = "README.txt";
@@ -75,8 +76,8 @@ fn fault() -> Option<Fault> {
     FAULT.with(std::cell::Cell::get)
 }
 
-pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> Result<PathBuf> {
-    keep_copy_inner(dir, from, to, files).map_err(|e| {
+pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> Result<PathBuf> {
+    keep_copy_inner(dir, from, to, files, point).map_err(|e| {
         let full = e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28);
         let fix = if full { "free some disk space" } else { "make sure the library's folder can be written to and has free space" };
         CatalogError::Io(format!(
@@ -86,7 +87,7 @@ pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[
     })
 }
 
-fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<PathBuf> {
+fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> io::Result<PathBuf> {
     let root = dir.join(BACKUPS_DIR);
     std::fs::create_dir_all(&root)?;
     remove_partials(&root);
@@ -101,7 +102,7 @@ fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -
     let partial = root.join(format!(".{name}.partial"));
     let done = root.join(&name);
     std::fs::create_dir(&partial)?;
-    match fill(dir, &partial, from, to, files) {
+    match fill(dir, &partial, from, to, files, point) {
         Ok(()) => {}
         // (tests) a simulated crash leaves `.partial` behind, as a real one would; any other error, an
         // `Interrupted` one included, is a failure that cleans up
@@ -132,7 +133,7 @@ pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) ->
     names
 }
 
-fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<()> {
+fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> io::Result<()> {
     copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[])?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
@@ -143,6 +144,12 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
     let mut f = File::create(to_dir.join(README))?;
     f.write_all(text.as_bytes())?;
     crate::safe_file::sync_file(&f, false)?;
+    // the manifest last: the copy is whole once it is there (the library id is read, not minted: an upgrade does not
+    // give a library an identity it did not have)
+    let library_id = crate::library::CatalogSettings::load(dir).library_id;
+    let lineage = crate::lineage::read(to_dir).ok().flatten();
+    let manifest = Manifest::of_copy(to_dir, Reason::BeforeUpgrade, library_id, from, point, lineage)?;
+    crate::manifest::write(to_dir, &manifest)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }

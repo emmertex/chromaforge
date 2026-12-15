@@ -11,6 +11,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `catalog.redb` | the catalog | **yes** |  |
 | `catalog.log` | the catalog | **yes** |  |
 | `catalog.snap` | the catalog | **yes** |  |
+| `lineage.json` | the catalog | **yes** |  |
 | `prefs.json` | your own work | **yes** |  |
 | `presets.json` | your own work | **yes** |  |
 | `folder-stamps.json` | tied to the catalog | **yes** |  |
@@ -40,6 +41,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `backups/` | backups | no | the backups themselves |
 | `Interop/` | photos and other programs' files | no | archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
 | `sync/` | not decided | no | device-sync state (the replica of the library); whether a backup keeps it is not decided |
+| `backup.json` | a working file | no | what a backup holds, checksummed (`crate::manifest`): it is made with a backup and lives in its folder |
 | `catalog.lock` | a working file | no | the lock that keeps a second program out of the open library |
 | `catalog.lock.owner` | a working file | no | a note of who holds the lock |
 | `*.tmp` | a working file | no | a file being written, renamed into place when whole |
