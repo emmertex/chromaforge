@@ -50,6 +50,28 @@ impl Key {
     pub fn displays(&self) -> usize {
         self.0.len()
     }
+
+    /// The display of this set that a window at `position` with content `size` (as
+    /// [`crate::window_place::WindowPlace`] holds them: y down from the main display's top) overlaps most; `None` when
+    /// it is on none of them or there is no main display to measure from.
+    pub fn display_under(&self, position: [f32; 2], size: [f32; 2]) -> Option<Entry> {
+        if position.iter().chain(size.iter()).any(|c| !c.is_finite()) {
+            return None;
+        }
+        let main_height = f64::from(self.0.iter().find(|e| e[0] == 0 && e[1] == 0)?[3]);
+        let (w, h) = (f64::from(size[0]), f64::from(size[1]) + TITLE_BAR);
+        let frame = [f64::from(position[0]), main_height - f64::from(position[1]) - h, w, h];
+        let area = |e: &Entry| {
+            let o = overlap(frame, [f64::from(e[0]), f64::from(e[1]), f64::from(e[2]), f64::from(e[3])]);
+            o[0] * o[1]
+        };
+        self.0.iter().filter(|e| area(e) > 0.0).max_by(|a, b| area(a).total_cmp(&area(b))).copied()
+    }
+
+    /// Whether this set has a display with the frame and menu bar of `entry`.
+    pub fn has(&self, entry: &Entry) -> bool {
+        self.0.contains(entry)
+    }
 }
 
 /// What a [`Watch`] saw this frame.
@@ -284,6 +306,22 @@ mod tests {
 
     fn three() -> Vec<Display> {
         vec![d(0.0, 0.0, 1512.0, 982.0, true), d(1512.0, 0.0, 2560.0, 1440.0, true), d(-1920.0, 100.0, 1920.0, 1080.0, false)]
+    }
+
+    #[test]
+    fn a_window_is_on_the_display_it_overlaps_most_and_that_display_may_be_gone() {
+        let three =
+            Key::of(&[d(0.0, 0.0, 1512.0, 982.0, true), d(-1805.0, 982.0, 2560.0, 1440.0, false), d(755.0, 982.0, 2560.0, 1440.0, false)]).unwrap();
+        let left = [-1805, 982, 2560, 1440, 0];
+        let right = [755, 982, 2560, 1440, 0];
+        assert_eq!(three.display_under([-1805.0, -1440.0], [2560.0, 1412.0]), Some(left));
+        assert_eq!(three.display_under([755.0, -1440.0], [2560.0, 1440.0]), Some(right));
+        assert_eq!(three.display_under([100.0, 50.0], [900.0, 600.0]), Some([0, 0, 1512, 982, 1]), "a window on the built-in display");
+        assert_eq!(three.display_under([9000.0, 9000.0], [900.0, 600.0]), None, "on none");
+        assert_eq!(three.display_under([f32::NAN, 0.0], [900.0, 600.0]), None, "hostile values");
+        // the display that stays is rearranged: the left one is not in the set any more though the window overlaps one
+        let two = Key::of(&[d(0.0, 0.0, 1512.0, 982.0, true), d(-529.0, 982.0, 2560.0, 1440.0, false)]).unwrap();
+        assert!(!two.has(&left) && !two.has(&right) && two.has(&[0, 0, 1512, 982, 1]));
     }
 
     #[test]
