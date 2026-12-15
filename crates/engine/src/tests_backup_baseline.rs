@@ -43,8 +43,12 @@ const NOT_POPULATED: [(&str, &str); 6] = [
 ];
 
 /// Names the table leaves out that are not caches or are filled by what `used_library` already does.
-const NOT_CACHES: [&str; 15] = [
+const NOT_CACHES: [&str; 19] = [
     "backup.json",
+    "restore.journal",
+    ".restore-*.staged",
+    "before-restore *",
+    "restore-abandoned-*",
     "view.json",
     "import-finishing.json",
     "Originals",

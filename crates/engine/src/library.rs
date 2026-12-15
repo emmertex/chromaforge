@@ -59,6 +59,7 @@ pub fn needs_migration(dir: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn migrate_library(dir: &Path) -> Result<bool> {
     let _lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    lcc_catalog::restore_apply::guard(dir)?;
     Ok(lcc_catalog::library::migrate(dir)?)
 }
 
@@ -130,7 +131,11 @@ pub fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
 /// the lock is [`EngineError::LibraryInUse`].
 fn lock_library(dir: &Path) -> Result<LibraryLock> {
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("can't create the library folder {}: {e}", dir.display())))?;
-    LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))
+    let lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    // (after the lock, so that no other program finishes or starts a restore between the look and the open; the lock is
+    // let go with the error: a restore's own finish and roll back take theirs themselves)
+    lcc_catalog::restore_apply::guard(dir)?;
+    Ok(lock)
 }
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
@@ -156,7 +161,8 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
 
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
-    dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file()
+    // (a folder a restore left half done holds neither file for a moment, and is still the library: the open says why it won't)
+    dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file() || lcc_catalog::restore_journal::exists(dir)
 }
 
 /// Library directory name inside the user's Pictures folder.

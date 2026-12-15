@@ -599,6 +599,31 @@ pub fn remove_stale_staging(dir: &Path, _lock: &LibraryLock, live: Option<&str>)
     Ok(n)
 }
 
+/// The guard at every place that opens, migrates or reads a library: `Ok` when no restore is unfinished in `dir`, the typed
+/// [`crate::CatalogError::RestorePending`] otherwise, naming what to do. Read-only, so it writes nothing at an open, and is
+/// called after the lock is taken where there is one (the lock-free readers call it too: a half-restored folder is no
+/// library to read).
+pub fn guard(dir: &Path) -> crate::Result<()> {
+    let say = match pending_restore(dir) {
+        Ok(None) => return Ok(()),
+        Ok(Some(p)) => {
+            let what = match p.direction {
+                Direction::RollingBack => "A restore of this library was being rolled back and the roll back did not finish",
+                _ => "A restore of this library did not finish",
+            };
+            format!(
+                "{what}: its {} paths were being moved ({}). The library can't be opened until the restore is finished or rolled back.",
+                p.targets,
+                p.journal.display()
+            )
+        }
+        Err(why) => format!(
+            "This folder holds the record of a restore that can't be used ({why}), so it is a half restored library and is not opened. Its set-aside files are in the `before-restore` folders beside it."
+        ),
+    };
+    Err(crate::CatalogError::RestorePending(say))
+}
+
 /// A restore that has not finished, as the guard at the open reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {

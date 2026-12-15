@@ -105,6 +105,10 @@ pub enum CatalogError {
     /// Written by another app; nothing read or modified.
     #[error("this catalog was made by another app ({0}); it can't be opened here. It was left unchanged.")]
     Foreign(String),
+    /// A restore of the library was begun and did not finish (or its record can't be read): the folder is half restored and
+    /// is not opened until the restore is finished or rolled back ([`restore_apply::pending_restore`]).
+    #[error("{0}")]
+    RestorePending(String),
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;

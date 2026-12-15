@@ -128,7 +128,8 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
 
 /// True if `dir` holds a v3 JSON catalog needing migration to v4 (reads only snapshot header).
 pub fn needs_migration(dir: &Path) -> bool {
-    if dir.join(DB_FILE).exists() {
+    // (a half restored folder with no store and a log would be migrated as a v3 library: the restore's own end decides)
+    if dir.join(DB_FILE).exists() || crate::restore_journal::unfinished(dir) {
         return false;
     }
     let snap = snapshot_head(dir, 64);
@@ -159,6 +160,7 @@ fn snapshot_head(dir: &Path, n: usize) -> Option<Vec<u8>> {
 
 /// Migrate v3 -> v4 if needed; returns `Ok(true)` if migrated.
 pub fn migrate(dir: &Path) -> Result<bool> {
+    crate::restore_apply::guard(dir)?;
     if !needs_migration(dir) {
         return Ok(false);
     }
@@ -169,6 +171,7 @@ pub fn migrate(dir: &Path) -> Result<bool> {
 
 /// Upgrade v4 store to current `VERSION` with pre-upgrade backup; caller must hold `crate::lock`.
 pub fn prepare_upgrade(dir: &Path) -> Result<bool> {
+    crate::restore_apply::guard(dir)?;
     prepare_upgrade_inner(dir).map_err(|e| with_backup_hint(dir, e))
 }
 
@@ -286,6 +289,7 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
 
 pub fn open(path: &Path) -> Result<(Journal, Catalog, LoadReport)> {
     let dir = resolve(path)?;
+    crate::restore_apply::guard(&dir)?;
     Journal::open(Box::new(FsStore::open(&dir).map_err(ioe)?))
 }
 

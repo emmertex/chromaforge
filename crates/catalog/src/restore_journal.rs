@@ -260,7 +260,7 @@ pub fn valid_path(path: &str) -> Result<(), String> {
     }
     match class_of(first) {
         None => Err("is not a name of the library's table".into()),
-        Some(Class::BackupRoot | Class::Secret | Class::Transient) => Err("is not something a restore moves".into()),
+        Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside) => Err("is not something a restore moves".into()),
         Some(Class::Foreign) if parts.len() < 2 || matches!(*first, "Originals" | "Synced") => {
             Err("holds files that belong to other programs".into())
         }
@@ -289,6 +289,21 @@ pub fn state(dir: &Path) -> JournalState {
         Ok(Some(j)) => JournalState::Present(j.direction),
         Err(why) => JournalState::Unreadable(why),
     }
+}
+
+/// A restore is unfinished in `dir`, or has left a record that can't be read: the folder must not be opened, migrated or
+/// read as a library (the test every lock-free predicate makes; the guard after the lock is [`crate::restore_apply::guard`]).
+pub fn unfinished(dir: &Path) -> bool {
+    match state(dir) {
+        JournalState::Absent => false,
+        JournalState::Present(d) => d.blocks_open(),
+        JournalState::Unreadable(_) => true,
+    }
+}
+
+/// A journal is there, whatever it says: the folder is (or was) a library, so it is not a place to make a new one.
+pub fn exists(dir: &Path) -> bool {
+    state(dir) != JournalState::Absent
 }
 
 /// The journal's direction, or `None` for no journal or one that can't be read ([`state`] says which).

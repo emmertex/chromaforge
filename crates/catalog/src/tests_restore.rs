@@ -868,3 +868,39 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     assert_eq!(read(s.path(), "catalog.redb"), b"store");
     assert!(restore::probe_rename(&s.path().join("missing")).is_err());
 }
+
+// ---- the guard at the places that open a library ---------------------------------------------------------------------
+
+/// A library whose restore did not finish is not opened, migrated, upgraded, read or taken for a v3 library: it holds files of
+/// two catalogs, and each of these would take one of them for the library.
+#[test]
+fn a_library_whose_restore_did_not_finish_is_not_opened_migrated_or_read_and_a_committed_one_is() {
+    let w = world("rs-guard");
+    apply_and_stop(&w, 6);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    let before = tree(&w.lib);
+    let pending = |e: CatalogError| matches!(e, CatalogError::RestorePending(ref m) if m.contains("did not finish"));
+    assert!(pending(library::open(&w.lib).err().expect("refused")));
+    assert!(pending(library::migrate(&w.lib).expect_err("refused")));
+    assert!(pending(library::prepare_upgrade(&w.lib).expect_err("refused")));
+    assert!(pending(transfer::load_readonly(&w.lib).expect_err("refused")));
+    assert!(!library::needs_migration(&w.lib), "a folder with no store and a log that a restore left half done is not a v3 library");
+    assert_eq!(tree(&w.lib), before, "refusing wrote nothing");
+
+    // finished: the committed library opens
+    finish(&w.lib, &lock(&w.lib)).unwrap();
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed));
+    let (_, c, _) = library::open(&w.lib).unwrap();
+    assert_eq!(c.len(), 3);
+}
+
+#[test]
+fn a_journal_that_can_not_be_read_is_not_a_library_that_opens_and_says_so() {
+    let w = world("rs-guard-garbage");
+    std::fs::write(w.lib.join(JOURNAL_FILE), b"garbage").unwrap();
+    let e = library::open(&w.lib).err().expect("refused");
+    let CatalogError::RestorePending(why) = e else { panic!("{e}") };
+    assert!(why.contains("can't be used") && why.contains("before-restore"), "{why}");
+    assert!(rj::unfinished(&w.lib));
+    assert!(rj::exists(&w.lib));
+}

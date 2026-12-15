@@ -406,3 +406,31 @@ fn file_splits_recent_catalogs_from_the_actions_on_the_open_catalog() {
     }
     assert_eq!(groups[0], groups[1], "the Modern and Classic layouts share one File catalog group");
 }
+
+/// A library whose restore did not finish gets its own window kind, read from the folder's journal (a fact of the folder,
+/// not something found in the error's words), and Try Again is no help for it.
+#[test]
+fn a_library_whose_restore_did_not_finish_is_a_kind_of_its_own() {
+    use crate::panels::library_problem::{LibraryProblem, ProblemKind};
+    use lcc_catalog::restore_journal::{self as rj, Direction, FORMAT, RestoreJournal, Restored};
+    let dir = lcc_testkit::TempDir::new("lc-problem-restore");
+    let here = dir.path().to_string_lossy().into_owned();
+    assert_eq!(LibraryProblem::new(here.clone(), "something else").kind(), ProblemKind::Other);
+    let mut j = RestoreJournal {
+        format: FORMAT,
+        stamp: "2026-12-15 120000".to_string(),
+        backup: "a backup".to_string(),
+        direction: Direction::Forward,
+        targets: Vec::new(),
+        restored: Some(Restored::default()),
+    };
+    rj::write(dir.path(), &j).unwrap();
+    let p = LibraryProblem::new(here.clone(), "any words at all");
+    assert_eq!(p.kind(), ProblemKind::RestoreUnfinished);
+    assert!(!ProblemKind::RestoreUnfinished.retryable());
+    assert_eq!(ProblemKind::RestoreUnfinished.id(), "restoreUnfinished");
+    // a finished one is no problem of its own
+    j.direction = Direction::Committed;
+    rj::write(dir.path(), &j).unwrap();
+    assert_eq!(LibraryProblem::new(here, "something else").kind(), ProblemKind::Other);
+}

@@ -50,6 +50,10 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `*.migrating` | a working file | no | a store being migrated, renamed into place when whole |
 | `*.partial` | a working file | no | a backup or copy being made, renamed into place when whole |
 | `*.corrupt-*` | set aside for you to look at | no | a damaged settings file the app set aside, kept for the user to look at |
+| `restore.journal` | a working file | no | the record of a restore that is under way: made before the first file moves, retired when it ends |
+| `.restore-*.staged/` | a working file | no | a restore's files from the backup, waiting to be moved in |
+| `before-restore */` | set aside by a restore | no | what a restore replaced, kept so that it can be undone; a copy of the library does not hold it |
+| `restore-abandoned-*/` | set aside by a restore | no | what a rolled-back restore had put in place, kept for you to look at |
 
 ## In the app's settings folder
 

@@ -380,6 +380,8 @@ fn read_other_max(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
 /// ([`ImportPlan::with_read_report`]) so whoever shows the plan can say what did not come across.
 pub fn load_readonly_with_report(path: &Path) -> Result<(Catalog, ReadReport)> {
     let dir = library::resolve(path)?;
+    // (a library whose restore did not finish holds files of two catalogs: nothing is read from it)
+    crate::restore_apply::guard(&dir)?;
     // a library in the catalog format of this app's earlier name (crate::legacy), converted as it is read
     if crate::legacy::is_legacy(&dir) {
         let (cat, report) = crate::legacy::load(&dir)?;

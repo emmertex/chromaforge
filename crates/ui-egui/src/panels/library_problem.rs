@@ -114,6 +114,9 @@ pub struct LibraryProblem {
     /// The library remembered by the settings was not there at launch (an unmounted drive, say): Try Again
     /// opens it only once a library is found there again, and never creates an empty one.
     pub never_create: bool,
+    /// A restore of the library at `path` did not finish (read from its journal, by [`LibraryProblem::new`]: a typed fact, not
+    /// something found in the error's words).
+    pub restore_unfinished: bool,
 }
 
 /// Why a library didn't open, from its error: each gets its own words and actions. Only a catalog
@@ -135,6 +138,8 @@ pub enum ProblemKind {
     Missing,
     /// Not allowed to read or write it.
     Permission,
+    /// A restore of it was begun and did not finish: its files are part the backup's and part its own.
+    RestoreUnfinished,
     Other,
 }
 
@@ -171,6 +176,7 @@ impl ProblemKind {
             ProblemKind::Foreign => "foreign",
             ProblemKind::Missing => "missing",
             ProblemKind::Permission => "permission",
+            ProblemKind::RestoreUnfinished => "restoreUnfinished",
             ProblemKind::Other => "other",
         }
     }
@@ -184,6 +190,7 @@ impl ProblemKind {
             ProblemKind::Foreign => "This catalog belongs to another app",
             ProblemKind::Missing => "Your catalog can't be found",
             ProblemKind::Permission => "Your catalog can't be accessed",
+            ProblemKind::RestoreUnfinished => "Your catalog's restore did not finish",
             ProblemKind::NoLocation | ProblemKind::Other => "Your catalog couldn't be opened",
         }
     }
@@ -201,6 +208,9 @@ impl ProblemKind {
             }
             ProblemKind::Missing => "If it is on a drive that isn't connected, connect it and try again. Otherwise open or create another catalog.",
             ProblemKind::Permission => "{app} isn't allowed to read or write its folder. Check the folder's permissions, then try again.",
+            ProblemKind::RestoreUnfinished => {
+                "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. {app} does not open it in this state. Open or create another catalog."
+            }
             ProblemKind::NoLocation | ProblemKind::Other => {
                 "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open or reconnecting its drive), open a different catalog or create a new one, or continue without a catalog, though then nothing you do is saved."
             }
@@ -209,17 +219,22 @@ impl ProblemKind {
 
     /// Try Again can help.
     pub fn retryable(self) -> bool {
-        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation)
+        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation | ProblemKind::RestoreUnfinished)
     }
 }
 
 impl LibraryProblem {
     /// The window for a library at `path` that failed to open with `error`.
     pub fn new(path: impl Into<String>, error: impl Into<String>) -> LibraryProblem {
-        LibraryProblem { path: path.into(), error: error.into(), can_retry: true, ..Default::default() }
+        let path = path.into();
+        let restore_unfinished = !path.is_empty() && lcc_catalog::restore_journal::unfinished(Path::new(&path));
+        LibraryProblem { path, error: error.into(), can_retry: true, restore_unfinished, ..Default::default() }
     }
 
     pub fn kind(&self) -> ProblemKind {
+        if self.restore_unfinished {
+            return ProblemKind::RestoreUnfinished;
+        }
         ProblemKind::of(&self.path, &self.error)
     }
 
