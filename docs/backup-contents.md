@@ -21,12 +21,12 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `Profiles/` | your own work | **yes** |  |
 | `face-prototypes-*.json` | your own work | **yes** |  |
 | `Interop/lightroom-index.json` | your own work | **yes** |  |
+| `focus-scanned.bin` | tied to the catalog | **yes** |  |
+| `face-scanned.bin` | tied to the catalog | **yes** |  |
 | `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
 | `view.json` | where you left off | no | where the user left off (source, sort, selection), not something set up; rewritten at every close |
 | `import-finishing.json` | where you left off | no | the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done |
 | `background-skipped.json` | tied to the catalog | no | which photos the background jobs found nothing to do for; they are tried again if it is lost |
-| `focus-scanned.bin` | tied to the catalog | no | a cache: photos whose focus point was looked for; rebuilt by the focus scan |
-| `face-scanned.bin` | tied to the catalog | no | a cache: photos the face scan has seen; rebuilt by the face scan |
 | `face-embeddings-*.bin` | tied to the catalog | no | a cache: face embeddings per model; rebuilt by the face scan |
 | `ml-embeddings-*.bin` | tied to the catalog | no | a cache: the search index's embeddings per model; rebuilt by indexing |
 | `thumbs/` | large, built again on demand | no | a cache: thumbnails |

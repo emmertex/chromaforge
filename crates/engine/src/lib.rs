@@ -3217,6 +3217,8 @@ mod tests_background_merge;
 #[cfg(test)]
 mod tests_backup_baseline;
 #[cfg(test)]
+mod tests_backup_quiesce;
+#[cfg(test)]
 mod tests_brightness;
 #[cfg(test)]
 mod tests_browse_profile;

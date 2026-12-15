@@ -25,7 +25,7 @@ use crate::store::FsStore;
 use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub use crate::library_files::{BACKUPS_DIR, Class, LIBRARY_FILES, LibraryEntry, SETTINGS_FILE, library_entry};
-use crate::library_files::{files_to_keep, marked_files, name_matches};
+use crate::library_files::{files_to_keep, marked_files, name_matches, stamped_files};
 use crate::manifest::{Point, Reason};
 /// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
 /// restore hint go by (issue #1588, entry 5).
@@ -838,6 +838,21 @@ impl Fnv {
     }
 }
 
+/// Mix the size and modification time of the file at `path` into `h` (nothing when there is none, so a library without
+/// the file is marked as it was; a link, a FIFO or a device counts as a fixed `!`, as in [`mix_file`]).
+fn mix_stamp(h: &mut Fnv, path: &Path) {
+    let file = match crate::safe_file::open_regular(path, std::fs::OpenOptions::new().read(true)) {
+        Ok(Some(f)) => f,
+        Ok(None) => return,
+        Err(_) => return h.write(b"!"),
+    };
+    let Ok(meta) = file.metadata() else { return h.write(b"!") };
+    h.write(&meta.len().to_le_bytes());
+    let since = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    h.write(&since.as_secs().to_le_bytes());
+    h.write(&since.subsec_nanos().to_le_bytes());
+}
+
 /// Mix the file at `path` into `h`: its bytes, or (a file past `max`, or one that can't be read) its size; `absent`
 /// when there is none. The file is opened as the store opens it, never through a link, a FIFO or a device (which would
 /// block the quit that asks for the mark): what is there but is not a regular file counts as a fixed `!`.
@@ -938,6 +953,9 @@ impl Journal {
         h.write(&self.seq().to_le_bytes());
         for (name, absent) in marked_files() {
             mix_file(&mut h, &dir.join(name), MAX_MARKED_FILE, absent);
+        }
+        for name in stamped_files() {
+            mix_stamp(&mut h, &dir.join(name));
         }
         Ok(format!("{}:{:016x}", self.seq(), h.0))
     }
@@ -1235,7 +1253,7 @@ mod tests {
 
     #[test]
     fn the_marked_files_are_among_the_files_kept() {
-        for (f, _) in marked_files() {
+        for f in marked_files().map(|(f, _)| f).chain(stamped_files()) {
             assert!(state_files().any(|k| k == f), "{f} marks a change but is not kept");
         }
     }

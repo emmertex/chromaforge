@@ -1965,6 +1965,7 @@ impl Session {
         let settings = self.catalog_settings();
         let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
         let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup(c, &root, settings.keep_backups))
     }
 
@@ -2001,7 +2002,32 @@ impl Session {
             return Ok(None);
         }
         let _ = self.end_interaction();
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup_if_due(c))
+    }
+
+    /// What a copy of the library takes from the engine's stores is on disk, and stays as it is while the copy is read back.
+    ///
+    /// A copy is checked by reading each file back against the source: a file that changes between the two fails the
+    /// check and the whole backup is discarded. The stores that write their own files are therefore settled first:
+    /// - a `presets.json` save on its way finishes (an error if it is still running after the wait: a copy would be of a
+    ///   file being replaced);
+    /// - the face scan's and the focus scan's records of the photos they have been through are appended to in place, from
+    ///   what the scan holds in memory; they are written now, so the copy holds every photo the catalog's results are for.
+    ///
+    /// The copy runs on this thread and so does everything that writes these files, so nothing writes them while it runs.
+    pub(crate) fn quiesce_for_backup(&mut self) -> Result<()> {
+        if !self.flush_presets() {
+            return Err(EngineError::Other(
+                "the presets are still being saved; the backup would copy a file that is being replaced. Try again in a moment".into(),
+            ));
+        }
+        if let Err(e) = self.faces.scanned.save() {
+            // (the ids stay pending: the copy then holds the record as it was last saved, which is behind, never ahead)
+            log::warn!("backup: the face scan's record could not be saved first: {e}");
+        }
+        crate::focus_scan::save_record(self);
+        Ok(())
     }
 }
 
