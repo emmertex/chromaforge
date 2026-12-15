@@ -10,15 +10,15 @@
 //! 2. `NOT_POPULATED`: the caches nothing in a test can fill, each with the reason, so a gap in coverage is a line in the
 //!    source and in the skip log, not a silent absence.
 //! 3. what a backup holds: today, the catalog and the kept names and none of the caches (they are all left out by
-//!    `LIBRARY_NOT_KEPT`).
+//!    the table).
 //!
 //! It is a baseline, not a statement of what should be: when a cache starts being backed up, its line changes here, and
-//! that change is the point of the commit that makes it. Every name in `LIBRARY_NOT_KEPT` must be in exactly one of the
+//! that change is the point of the commit that makes it. Every name the table leaves out (`not_kept`) must be in exactly one of the
 //! three lists, so a store added to the registry has to be placed here too.
 
 use std::path::PathBuf;
 
-use lcc_catalog::library::{LIBRARY_NOT_KEPT, LibraryEntry, library_entry};
+use lcc_catalog::library_files::{LibraryEntry, library_entry, name_matches, not_kept};
 use serde_json::json;
 
 use crate::Session;
@@ -45,12 +45,13 @@ const NOT_POPULATED: [(&str, &str); 9] = [
     ("Immich", "files downloaded from an Immich server"),
 ];
 
-/// Names `LIBRARY_NOT_KEPT` lists that are not caches or are filled by what `used_library` already does.
-const NOT_CACHES: [&str; 13] = [
+/// Names the table leaves out that are not caches or are filled by what `used_library` already does.
+const NOT_CACHES: [&str; 14] = [
     "view.json",
     "import-finishing.json",
     "Originals",
     "Synced",
+    "Backups",
     "backups",
     "catalog.lock",
     "catalog.lock.owner",
@@ -62,15 +63,8 @@ const NOT_CACHES: [&str; 13] = [
     "*.corrupt-*",
 ];
 
-fn matches(pattern: &str, name: &str) -> bool {
-    match pattern.split_once('*') {
-        Some((head, tail)) => name.len() >= head.len() + tail.len() && name.starts_with(head) && name.ends_with(tail),
-        None => pattern == name,
-    }
-}
-
 fn hits(pattern: &str, names: &[String]) -> Vec<String> {
-    names.iter().filter(|n| matches(pattern, n)).cloned().collect()
+    names.iter().filter(|n| name_matches(pattern, n)).cloned().collect()
 }
 
 /// A library with the kept files of `used_library` plus the caches this test can fill, closed so every store has saved.
@@ -112,11 +106,11 @@ fn library_with_caches(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir
 #[test]
 fn every_registered_cache_is_filled_or_explained_here() {
     let all: Vec<&str> = POPULATED.iter().copied().chain(NOT_POPULATED.iter().map(|(n, _)| *n)).chain(NOT_CACHES).collect();
-    for (name, _) in LIBRARY_NOT_KEPT {
+    for (name, _) in not_kept() {
         assert_eq!(all.iter().filter(|a| **a == name).count(), 1, "{name} must be in exactly one of POPULATED, NOT_POPULATED, NOT_CACHES");
     }
     for name in &all {
-        assert!(LIBRARY_NOT_KEPT.iter().any(|(n, _)| n == name), "{name} is listed here but is not in LIBRARY_NOT_KEPT");
+        assert!(not_kept().any(|(n, _)| n == *name), "{name} is listed here but the table does not leave it out");
     }
     for (name, why) in NOT_POPULATED {
         lcc_testkit::skip!(Feature, "backup baseline: {name} is not filled by this test: {why}");

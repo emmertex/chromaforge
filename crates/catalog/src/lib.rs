@@ -18,6 +18,7 @@ pub mod keywords;
 pub mod legacy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
+pub mod library_files;
 pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]

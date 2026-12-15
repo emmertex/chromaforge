@@ -38,7 +38,7 @@ use crate::sealed;
 use crate::settings_ref::{self, Resolver};
 use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, Result, Stack, StackId};
 
-pub const DB_FILE: &str = "catalog.redb";
+pub use crate::library_files::DB_FILE;
 pub(crate) const FORMAT: &str = crate::journal::V4_FORMAT;
 /// The largest store that "is this really another app's, or damaged?" copies to check (see `CatalogDb::damage_behind`):
 /// a bigger one is refused with what it says about itself, so a failed open never fills the temporary folder.

@@ -1,0 +1,360 @@
+//! What a library's folder holds, name by name: the one table every list of "which files belong to a library" reads.
+//!
+//! Each entry says what a name *is* ([`Class`]) and what a copy of the library does with it ([`Fate`]: kept, or left out
+//! for a stated reason). [`library_entry`] is the one place that says which a name is; the scheduled backup, the copy
+//! kept before an upgrade, the v3 migration copy, the backup mark, the places that clear a cache and the places that look
+//! for backups all read the table instead of keeping a list of their own, and the engine's tests check it against what
+//! the engine writes. This module has no file-system code and is built for every target, so the web build can read the
+//! same names.
+//!
+//! The entry file (`<library name>.<catalog extension>`) and [`SETTINGS_FILE`] are the two names the table does not list:
+//! the first is named after the library, the second is added to every copy by its caller.
+
+use crate::journal::{LOG, SNAPSHOT};
+
+/// The v4 store.
+pub const DB_FILE: &str = "catalog.redb";
+/// The catalog's settings: backup schedule and folder, the library id, the last backup, the window layout.
+pub const SETTINGS_FILE: &str = "catalog-settings.json";
+/// The default folder of backups, inside the library, and the folder the first versions of the app used (a capital B).
+pub const BACKUPS_DIR: &str = "backups";
+const LEGACY_BACKUPS_DIR: &str = "Backups";
+
+/// The names of the stores that are rebuilt by a scan or an indexing pass, one file per model, as patterns
+/// ([`name_matches`]): the places that drop such an index read them from here.
+pub const FACE_SCANNED: &str = "face-scanned.bin";
+pub const FACE_EMBEDDINGS: &str = "face-embeddings-*.bin";
+pub const FACE_PROTOTYPES: &str = "face-prototypes-*.json";
+pub const ML_EMBEDDINGS: &str = "ml-embeddings-*.bin";
+
+/// What a name in a library's folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The catalog itself: the store, its op log and the stub snapshot.
+    Catalog,
+    /// The user's own work, which nothing can rebuild: settings, presets, people, concepts, publish services, looks.
+    UserMade,
+    /// Derived from the catalog and tied to the point it was made at: the scanned sets, the embeddings, the skip record,
+    /// the folder stamps. Whether a copy keeps one is decided entry by entry ([`Fate`]).
+    Paired,
+    /// Large and rebuilt on demand: previews, smart previews, denoised products, subject masks, spot fills.
+    Bulky,
+    /// The photographs themselves, and what other programs hold: backed up as files, not with the catalog.
+    Foreign,
+    /// A lock, or a file being made and renamed into place when whole.
+    Transient,
+    /// Where the user left off, and the plan of work in progress: true of this moment only.
+    SessionState,
+    /// A folder of backups.
+    BackupRoot,
+    /// Something the app set aside because it was damaged, for a person to look at.
+    Evidence,
+    /// Written by the app, and nobody has decided what a copy does with it.
+    Undecided,
+}
+
+/// What a copy of the library does with a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// Part of every copy of the library's files.
+    Kept,
+    /// Left out of copies, for this reason.
+    NotKept(&'static str),
+}
+
+/// One entry of [`LIBRARY_FILES`].
+#[derive(Clone, Copy, Debug)]
+pub struct LibraryFile {
+    /// The name, or a pattern in which `*` stands for any text ([`name_matches`]): `face-embeddings-*.bin` is one file
+    /// per model.
+    pub name: &'static str,
+    pub class: Class,
+    pub fate: Fate,
+    /// A folder, not a file (a copy of one takes the regular files directly inside it).
+    pub folder: bool,
+    /// `Some` when a change to this file makes a backup worth taking ([`marked_files`]), with what a missing file adds to
+    /// the mark (`prefs.json` has always added `-`, the others nothing, so a library without them is marked as it was).
+    pub mark: Option<&'static [u8]>,
+}
+
+const fn kept(name: &'static str, class: Class, folder: bool) -> LibraryFile {
+    LibraryFile { name, class, fate: Fate::Kept, folder, mark: None }
+}
+
+const fn left(name: &'static str, class: Class, folder: bool, why: &'static str) -> LibraryFile {
+    LibraryFile { name, class, fate: Fate::NotKept(why), folder, mark: None }
+}
+
+impl LibraryFile {
+    const fn marked(self, absent: &'static [u8]) -> LibraryFile {
+        LibraryFile { mark: Some(absent), ..self }
+    }
+}
+
+/// Everything the app writes into a library's folder beside the entry file and the settings, in the order a copy takes
+/// the kept names.
+pub const LIBRARY_FILES: &[LibraryFile] = &[
+    // the catalog's own files
+    kept(DB_FILE, Class::Catalog, false),
+    kept(LOG, Class::Catalog, false),
+    kept(SNAPSHOT, Class::Catalog, false),
+    // the user's own work: `prefs.json` and `presets.json` (the library's settings, and the develop presets, folders and
+    // favourites when it keeps its own store), `folder-stamps.json` (the watched folders' last poll), `people.json`
+    // (named people, their roles, the examples they were taught from and the suggestions the user accepted or refused:
+    // derived from faces, and not rebuilt without teaching it again), `concepts.json` (the objects the user taught),
+    // `publish.json` (the publish services and where each photo went) and `Profiles/` (the `.cube` looks the user
+    // imported, which `presets.json` refers to when the library keeps its own store)
+    kept("prefs.json", Class::UserMade, false).marked(b"-"),
+    kept("presets.json", Class::UserMade, false).marked(b""),
+    kept("folder-stamps.json", Class::Paired, false),
+    kept("people.json", Class::UserMade, false).marked(b""),
+    kept("concepts.json", Class::UserMade, false).marked(b""),
+    kept("publish.json", Class::UserMade, false).marked(b""),
+    kept("Profiles", Class::UserMade, true),
+    // left out on purpose
+    left("view.json", Class::SessionState, false, "where the user left off (source, sort, selection), not something set up; rewritten at every close"),
+    left(
+        "import-finishing.json",
+        Class::SessionState,
+        false,
+        "the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done",
+    ),
+    left(
+        "background-skipped.json",
+        Class::Paired,
+        false,
+        "which photos the background jobs found nothing to do for; they are tried again if it is lost",
+    ),
+    left("focus-scanned.bin", Class::Paired, false, "a cache: photos whose focus point was looked for; rebuilt by the focus scan"),
+    left(FACE_SCANNED, Class::Paired, false, "a cache: photos the face scan has seen; rebuilt by the face scan"),
+    left(FACE_EMBEDDINGS, Class::Paired, false, "a cache: face embeddings per model; rebuilt by the face scan"),
+    left(FACE_PROTOTYPES, Class::Paired, false, "a cache: the per-person prototypes worked out from the examples; rebuilt from people.json"),
+    left(ML_EMBEDDINGS, Class::Paired, false, "a cache: the search index's embeddings per model; rebuilt by indexing"),
+    left("thumbs", Class::Bulky, true, "a cache: thumbnails"),
+    left("Smart Previews", Class::Bulky, true, "a cache: smart previews, built again from the originals"),
+    left("fills", Class::Bulky, true, "a cache: spot-removal fills, computed again"),
+    left("denoise", Class::Bulky, true, "a cache: denoised products, safe to delete, made again"),
+    left("subject-masks", Class::Bulky, true, "a cache: the Subject model's selections, found again"),
+    left(
+        "Originals",
+        Class::Foreign,
+        true,
+        "the photo files the library copied in: the photos themselves, backed up as files, not with the catalog",
+    ),
+    left("Synced", Class::Foreign, true, "copies of photos synced from other devices, which still have them"),
+    left("Immich", Class::Foreign, true, "files downloaded from the Immich server, which still has them"),
+    // (the legacy spelling first: the order the places that look for backups have always tried them in)
+    left(LEGACY_BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves, under the name the first versions used"),
+    left(BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves"),
+    left("genfill", Class::Undecided, true, "generated fills (large); whether a backup keeps them is not decided"),
+    left("Interop", Class::Undecided, true, "archives of imports from other programs; whether a backup keeps them is not decided"),
+    left("sync", Class::Undecided, true, "device-sync state (the replica of the library); whether a backup keeps it is not decided"),
+    left("catalog.lock", Class::Transient, false, "the lock that keeps a second program out of the open library"),
+    left("catalog.lock.owner", Class::Transient, false, "a note of who holds the lock"),
+    left("*.tmp", Class::Transient, false, "a file being written, renamed into place when whole"),
+    left("*.new", Class::Transient, false, "a store being made, renamed into place when whole"),
+    left("*.rewrite", Class::Transient, false, "a store being rewritten, renamed into place when whole"),
+    left("*.migrating", Class::Transient, false, "a store being migrated, renamed into place when whole"),
+    left("*.partial", Class::Transient, false, "a backup or copy being made, renamed into place when whole"),
+    left("*.corrupt-*", Class::Evidence, false, "a damaged settings file the app set aside, kept for the user to look at"),
+];
+
+/// What the library's folder holds under a name: see [`library_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryEntry {
+    /// Part of every copy of the library's files.
+    Kept,
+    /// Left out of copies, for this reason ([`LIBRARY_FILES`]).
+    NotKept(&'static str),
+    /// A name nobody classified: a file the app started writing without saying whether a copy keeps it.
+    Unknown,
+}
+
+/// Whether `name` (an entry of a library's folder) is kept by the copies of the library, is left out on purpose, or has
+/// not been classified.
+pub fn library_entry(name: &str) -> LibraryEntry {
+    let catalog_entry = std::path::Path::new(name)
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
+    if name == SETTINGS_FILE || catalog_entry {
+        return LibraryEntry::Kept;
+    }
+    match LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
+        Some(Fate::Kept) => LibraryEntry::Kept,
+        Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
+        None => LibraryEntry::Unknown,
+    }
+}
+
+/// `name` against `pattern`, in which `*` stands for any text (also none): the text before the first `*` starts the
+/// name, the text after the last ends it (the two never overlap), and the pieces between come in order.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let (Some(first), Some(last)) = (parts.next(), parts.next_back()) else { return pattern == name };
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    for middle in parts {
+        let Some(at) = rest.find(middle) else { return false };
+        rest = rest.get(at + middle.len()..).unwrap_or_default();
+    }
+    rest.ends_with(last)
+}
+
+/// Everything of a library to keep before an upgrade or in a backup, except the entry file and the settings file (each
+/// caller adds those): the catalog's own files, then the user's own work. A name the library doesn't have is skipped by
+/// the copy, so the v3 migration's copy (a library with no `catalog.redb` yet) uses the same list.
+pub fn files_to_keep() -> Vec<&'static str> {
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept).map(|f| f.name).collect()
+}
+
+/// The kept entries that are not the catalog's own files: what the app keeps beside the catalog.
+pub fn kept_state() -> impl Iterator<Item = &'static LibraryFile> {
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && f.class != Class::Catalog)
+}
+
+/// The names left out of copies, each with the reason.
+pub fn not_kept() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LIBRARY_FILES.iter().filter_map(|f| match f.fate {
+        Fate::NotKept(why) => Some((f.name, why)),
+        Fate::Kept => None,
+    })
+}
+
+/// The files whose change makes a backup worth taking ([`crate::Journal::backup_mark`]): the user's own work, not the
+/// folder stamps, which change at every poll of a watched folder. Each with what a missing file adds to the mark.
+pub fn marked_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    LIBRARY_FILES.iter().filter_map(|f| f.mark.map(|absent| (f.name, absent)))
+}
+
+/// The folders (inside a library) that may hold backups of it, in the order they are looked in.
+pub fn backup_root_names() -> impl Iterator<Item = &'static str> {
+    LIBRARY_FILES.iter().filter(|f| f.class == Class::BackupRoot).map(|f| f.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lists the table replaced, as they were: a copy that takes a different set of names is a change of behavior,
+    /// and this is where it is noticed.
+    #[test]
+    fn the_table_gives_the_lists_it_replaced_unchanged() {
+        assert_eq!(
+            files_to_keep(),
+            [
+                "catalog.redb",
+                "catalog.log",
+                "catalog.snap",
+                "prefs.json",
+                "presets.json",
+                "folder-stamps.json",
+                "people.json",
+                "concepts.json",
+                "publish.json",
+                "Profiles"
+            ]
+        );
+        let marked: Vec<_> = marked_files().collect();
+        assert_eq!(
+            marked,
+            [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]
+        );
+        assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
+        assert_eq!(not_kept().count(), 29, "the 28 names left out before, and the capital-B backup folder");
+    }
+
+    /// The class says what a name is, and so mostly what a copy does with it.
+    #[test]
+    fn a_class_fixes_what_a_copy_does_unless_it_is_paired_or_evidence() {
+        for f in LIBRARY_FILES {
+            match f.class {
+                Class::Catalog | Class::UserMade => assert_eq!(f.fate, Fate::Kept, "{} is the user's own and must be kept", f.name),
+                Class::Bulky
+                | Class::Foreign
+                | Class::Transient
+                | Class::SessionState
+                | Class::BackupRoot
+                | Class::Undecided => assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name),
+                // decided entry by entry: the folder stamps are kept, the caches are not yet
+                Class::Paired | Class::Evidence => {}
+            }
+        }
+    }
+
+    /// A name appears once, a reason is never empty, and nothing is a pattern by accident.
+    #[test]
+    fn every_entry_is_distinct_and_says_why_it_is_left_out() {
+        for (i, f) in LIBRARY_FILES.iter().enumerate() {
+            assert!(!f.name.is_empty(), "entry {i} has no name");
+            assert!(LIBRARY_FILES.iter().skip(i + 1).all(|g| g.name != f.name), "{} is listed twice", f.name);
+            if f.fate == Fate::Kept {
+                assert!(!f.name.contains('*'), "{} is kept, so it is a name, not a pattern", f.name);
+            }
+            if let Fate::NotKept(why) = f.fate {
+                assert!(!why.is_empty(), "{}: a name left out says why", f.name);
+            }
+            assert!(f.mark.is_none() || f.fate == Fate::Kept, "{} marks a change but is not kept", f.name);
+        }
+    }
+
+    /// A name nobody classified is unknown, never kept or left out by default (and the spelling is exact).
+    #[test]
+    fn a_name_in_the_library_folder_is_kept_left_out_with_a_reason_or_unknown() {
+        for f in LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept).map(|f| f.name).chain([SETTINGS_FILE]) {
+            assert_eq!(library_entry(f), LibraryEntry::Kept, "{f}");
+        }
+        assert_eq!(
+            library_entry(&format!("My Library.{}", lcc_brand::CATALOG_EXT)),
+            LibraryEntry::Kept,
+            "the entry file, whatever the library is called"
+        );
+        for (pattern, why) in not_kept() {
+            let sample = pattern.replace('*', "x");
+            assert_eq!(library_entry(&sample), LibraryEntry::NotKept(why), "{sample}");
+        }
+        for kept in ["people.json", "concepts.json", "publish.json", "Profiles"] {
+            assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
+        }
+        for left_out in ["view.json", "thumbs", "face-embeddings-clip.bin", "ml-embeddings-a.bin", "catalog.lock", "catalog.redb.rewrite"] {
+            assert!(matches!(library_entry(left_out), LibraryEntry::NotKept(_)), "{left_out}");
+        }
+        for unknown in ["mystery.json", "profiles", "People.json", "people.json.bak", "", "face-embeddings.bin"] {
+            assert_eq!(library_entry(unknown), LibraryEntry::Unknown, "{unknown:?}");
+        }
+    }
+
+    /// No pattern of what is left out can match a name that is kept, so the order of the entries decides nothing.
+    #[test]
+    fn nothing_kept_is_matched_by_a_pattern_of_what_is_left_out() {
+        for kept in files_to_keep().into_iter().chain([SETTINGS_FILE]) {
+            for (pattern, _) in not_kept() {
+                assert!(!name_matches(pattern, kept), "{pattern} matches {kept}");
+            }
+        }
+    }
+
+    /// The names the engine drops an index by are entries of the table.
+    #[test]
+    fn the_index_patterns_are_entries_of_the_table() {
+        for pattern in [FACE_SCANNED, FACE_EMBEDDINGS, FACE_PROTOTYPES, ML_EMBEDDINGS] {
+            assert!(LIBRARY_FILES.iter().any(|f| f.name == pattern), "{pattern}");
+        }
+    }
+
+    /// `*` is any text, also none; the text before the first and after the last never share a character.
+    #[test]
+    fn a_star_matches_any_text_and_the_ends_never_overlap() {
+        assert!(name_matches("a*b", "ab"), "none between");
+        assert!(name_matches("a*b", "axxb"), "some between");
+        assert!(!name_matches("a*b", "a"), "one below: no end");
+        assert!(!name_matches("a*b", "b"), "one below: no start");
+        assert!(!name_matches("ab*ba", "aba"), "the ends would share the middle a");
+        assert!(name_matches("ab*ba", "abba"), "at the length where they just meet");
+        assert!(name_matches("ab*ba", "abxba"), "one above");
+        assert!(name_matches("*.corrupt-*", "x.corrupt-"), "two stars, the last empty");
+        assert!(!name_matches("*.corrupt-*", "x.corrupt"), "the middle piece is needed");
+        assert!(name_matches("a*b*c", "abc") && name_matches("a*b*c", "aXbYc") && !name_matches("a*b*c", "acb"), "pieces in order");
+        assert!(name_matches("exact", "exact") && !name_matches("exact", "exact2") && !name_matches("exact", "exac"), "no star: equal");
+        assert!(!name_matches("exact", ""), "an empty name");
+    }
+}

@@ -1331,7 +1331,7 @@ impl Session {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("ml-embeddings-") && name.ends_with(".bin") {
+                if lcc_catalog::library_files::name_matches(lcc_catalog::library_files::ML_EMBEDDINGS, &name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
