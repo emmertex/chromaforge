@@ -11,6 +11,22 @@ use lcc_catalog::lock::LibraryLock;
 use crate::library::LibraryStores;
 use crate::{EngineError, Result, Session};
 
+/// What a restore did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreDone {
+    /// The restore's stamp: the name of its `before-restore <stamp>` folder.
+    pub stamp: String,
+    /// The paths of the library it changed.
+    pub targets: usize,
+}
+
+fn restore_error(e: lcc_catalog::restore::RestoreError) -> EngineError {
+    match e {
+        lcc_catalog::restore::RestoreError::Cancelled => EngineError::Cancelled(e.to_string()),
+        e => EngineError::Other(e.to_string()),
+    }
+}
+
 impl Session {
     /// The folder of the library this session closed for a restore and has not reopened: while it is `Some`, no library is
     /// open and no command but the restore's own runs.
@@ -55,6 +71,56 @@ impl Session {
         self.faces.library_changed();
         self.ml.library_changed();
         self.skips.library_changed();
+    }
+
+    /// Restore the open library in place from `backup`, the whole of it: close (step 4), plan and stage, apply, open again with
+    /// the lock in hand. Nothing is asked: the caller has shown the user what a restore does and has their word (the command's
+    /// `confirm`). A plan that is refused or cancelled opens the library again as it was, with its lock; a restore that stopped
+    /// half way leaves the library closed and its record in the folder (`restore.journal`), to be finished or rolled back.
+    /// `ctl` stops the staging, and says how far it has got.
+    pub fn restore_library(&mut self, backup: &std::path::Path, ctl: &lcc_catalog::upgrade_backup::CopyControl) -> Result<RestoreDone> {
+        use lcc_catalog::restore::{RestoreError, plan_and_stage_lent};
+        let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else {
+            return Err(EngineError::Other("no library is open in a folder".into()));
+        };
+        let mut lock = self.close_for_restore()?;
+        let mut plan = match plan_and_stage_lent(&dir, backup, &mut lock, ctl) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.reopen_after_failed_restore(lock);
+                return Err(restore_error(e));
+            }
+        };
+        let applied = match lcc_catalog::restore_apply::apply_keeping_lock(&mut plan) {
+            Ok(applied) => applied,
+            Err(e @ RestoreError::Incomplete { .. }) => {
+                // the library is half moved: it stays closed, and the record in its folder says how to finish or roll back
+                drop(plan);
+                self.restoring = None;
+                return Err(restore_error(e));
+            }
+            Err(e) => {
+                let lock = plan.take_lock();
+                drop(plan);
+                self.reopen_after_failed_restore(lock);
+                return Err(restore_error(e));
+            }
+        };
+        let lock = plan.take_lock();
+        drop(plan);
+        self.reopen_after_restore(lock).map_err(|e| {
+            EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
+        })?;
+        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets })
+    }
+
+    /// The library opens again as it was after a restore that did not happen; if it can't, it stays closed and the session is no
+    /// longer `restoring` (the open's own error is the user's to see on the next try).
+    fn reopen_after_failed_restore(&mut self, lock: Option<LibraryLock>) {
+        if let Err(e) = self.reopen_after_restore(lock) {
+            log::error!("restore: the library could not be opened again after a restore that did not happen: {e}");
+            self.restoring = None;
+        }
     }
 
     /// Open the library again after [`Session::close_for_restore`] with the lock the restore handed back (the restore was

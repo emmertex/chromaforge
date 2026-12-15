@@ -227,7 +227,10 @@ impl LibraryProblem {
     /// The window for a library at `path` that failed to open with `error`.
     pub fn new(path: impl Into<String>, error: impl Into<String>) -> LibraryProblem {
         let path = path.into();
+        #[cfg(not(target_arch = "wasm32"))]
         let restore_unfinished = !path.is_empty() && lcc_catalog::restore_journal::unfinished(Path::new(&path));
+        #[cfg(target_arch = "wasm32")]
+        let restore_unfinished = false;
         LibraryProblem { path, error: error.into(), can_retry: true, restore_unfinished, ..Default::default() }
     }
 

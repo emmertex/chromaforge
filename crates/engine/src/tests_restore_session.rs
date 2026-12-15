@@ -141,3 +141,43 @@ fn the_library_opens_again_only_after_a_close_and_never_with_a_restore_unfinishe
     j.direction = rj::Direction::RolledBack;
     rj::write(&lib, &j).unwrap();
 }
+
+/// The whole choreography through one call: the library is the backup's afterwards, and a plan that is refused leaves it as it
+/// was, open, with its lock.
+#[test]
+fn restore_library_restores_in_place_and_a_refused_plan_leaves_the_library_open_with_its_lock() {
+    let (src, lib, mut s, made, at_backup) = a_backup_and_one_more_photo("rsess-whole");
+    let nothing = src.join("not-a-backup");
+    std::fs::create_dir_all(&nothing).unwrap();
+    let ctl = lcc_catalog::upgrade_backup::CopyControl::NONE;
+    let e = s.restore_library(&nothing, &ctl).expect_err("refused");
+    assert!(e.to_string().contains("holds no catalog"), "{e}");
+    assert!(s.restoring().is_none() && s.library.is_some(), "the library is open again");
+    assert_eq!(s.catalog.len(), at_backup + 1, "as it was");
+    assert!(held_elsewhere(&lib), "and the lock was never let go");
+    s.execute("library.info", &json!({})).unwrap();
+
+    let done = s.restore_library(&made, &ctl).unwrap();
+    assert!(done.targets > 3);
+    assert_eq!(s.catalog.len(), at_backup);
+    assert!(held_elsewhere(&lib));
+    s.execute("library.info", &json!({})).unwrap();
+
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let e = s.restore_library(&made, &lcc_catalog::upgrade_backup::CopyControl { cancel: Some(&stop), progress: None }).expect_err("cancelled");
+    assert!(matches!(e, EngineError::Cancelled(_)), "{e}");
+    assert_eq!(s.catalog.len(), at_backup, "a cancelled restore opens the library as it was");
+}
+
+/// The session is `restoring` only until some library is open: a restore that stopped half way leaves it closed, and opening
+/// another library must not leave every command refused.
+#[test]
+fn opening_another_library_ends_the_restoring_state() {
+    let (src, _lib, mut s, _made, _) = a_backup_and_one_more_photo("rsess-other");
+    let lock = s.close_for_restore().unwrap();
+    assert!(s.restoring().is_some());
+    drop(lock);
+    s.open_library(src.join("another"), false).unwrap();
+    assert!(s.restoring().is_none());
+    s.execute("library.info", &json!({})).unwrap();
+}

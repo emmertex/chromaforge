@@ -261,9 +261,12 @@ pub fn valid_path(path: &str) -> Result<(), String> {
     match class_of(first) {
         None => Err("is not a name of the library's table".into()),
         Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside) => Err("is not something a restore moves".into()),
-        Some(Class::Foreign) if parts.len() < 2 || matches!(*first, "Originals" | "Synced") => {
-            Err("holds files that belong to other programs".into())
-        }
+        // what other programs hold is never moved but for the two files of it that the table names
+        Some(Class::Foreign) => match parts.as_slice() {
+            ["Interop", "lightroom-index.json"] => Ok(()),
+            ["Immich", "link", file] if crate::library_files::name_matches("*.json", file) => Ok(()),
+            _ => Err("holds files that belong to other programs".into()),
+        },
         Some(_) => Ok(()),
     }
 }

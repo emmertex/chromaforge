@@ -134,6 +134,7 @@ fn lock_library(dir: &Path) -> Result<LibraryLock> {
     let lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
     // (after the lock, so that no other program finishes or starts a restore between the look and the open; the lock is
     // let go with the error: a restore's own finish and roll back take theirs themselves)
+    #[cfg(not(target_arch = "wasm32"))]
     lcc_catalog::restore_apply::guard(dir)?;
     Ok(lock)
 }
@@ -159,10 +160,28 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// A restore of the library in `dir` did not finish (or left a record that can't be read): its files are part one catalog's and
+/// part another's, and nothing opens, reads or merges it until the restore is finished or rolled back. Never on the web.
+pub fn restore_unfinished(dir: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lcc_catalog::restore_journal::unfinished(dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
     // (a folder a restore left half done holds neither file for a moment, and is still the library: the open says why it won't)
-    dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file() || lcc_catalog::restore_journal::exists(dir)
+    #[cfg(not(target_arch = "wasm32"))]
+    if lcc_catalog::restore_journal::exists(dir) {
+        return true;
+    }
+    dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file()
 }
 
 /// Library directory name inside the user's Pictures folder.
@@ -1254,6 +1273,11 @@ impl Session {
         stages.mark("unfinished import");
         self.renew_library_identity();
         stages.report();
+        // a library is open: whatever the session was closed for is over
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.restoring = None;
+        }
         Ok(())
     }
 

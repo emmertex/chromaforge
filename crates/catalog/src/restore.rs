@@ -35,7 +35,7 @@ use crate::lock::LibraryLock;
 use crate::manifest::{self, MANIFEST_FILE, Manifest};
 use crate::restore_apply::killed;
 use crate::restore_journal::{Kind, Restored, STAGING_PREFIX, Target, abandoned_dir, aside_dir, partial_dir, staged_dir};
-use crate::upgrade_backup::{CopyControl, CopyPhase, copy_verified, is_cancelled};
+use crate::upgrade_backup::{CopyControl, CopyPhase, copy_verified_no_follow, is_cancelled};
 
 /// The most entries a backup folder is read as, and a folder store of a backup holds.
 const MAX_ENTRIES: usize = 100_000;
@@ -282,6 +282,39 @@ impl Drop for Staging {
     }
 }
 
+/// The libraries of this process that have a plan staged (one staged plan exists per library at a time).
+static LIVE: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// A library's place in [`LIVE`], given up when the plan is dropped.
+struct Live {
+    key: PathBuf,
+}
+
+impl Live {
+    fn claim(dir: &Path) -> Result<Live, RestoreError> {
+        let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut live = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, stamp)) = live.iter().find(|(d, _)| *d == key) {
+            return Err(refused(format!("A restore of this library is already staged (made at {stamp}). Apply it or cancel it first.")));
+        }
+        live.push((key.clone(), String::new()));
+        Ok(Live { key })
+    }
+
+    fn stamped(&self, stamp: &str) {
+        let mut live = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = live.iter_mut().find(|(d, _)| *d == self.key) {
+            entry.1 = stamp.to_string();
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(d, _)| *d != self.key);
+    }
+}
+
 /// A restore that is planned and staged: nothing in the library has been touched. Dropping it removes the staging.
 pub struct Plan {
     pub(crate) dir: PathBuf,
@@ -298,6 +331,8 @@ pub struct Plan {
     staged: Vec<Staged>,
     /// Which catalog files the backup holds, to say which of the library's are set aside.
     backup_has: BTreeSet<String>,
+    /// This plan is the one staged for its library in this process.
+    _live: Live,
 }
 
 #[derive(Clone, Debug)]
@@ -453,6 +488,9 @@ fn fresh_epoch() -> Result<Epoch, String> {
 /// The targets of the library's side, from what was staged and what is in place.
 fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) -> Result<Vec<Target>, RestoreError> {
     let mut targets: Vec<Target> = Vec::new();
+    for s in staged {
+        parents_are_real_folders(dir, &s.path)?;
+    }
     let here = |path: &str| -> Result<bool, RestoreError> { exists(&dir.join(path)).map_err(|e| io_refused(&format!("{path} can't be read"), &e)) };
     for s in staged {
         let original = here(&s.path)?;
@@ -471,7 +509,10 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) ->
     }
     // the caches tied to a photo id, which nothing checks against the restored catalog yet
     let mut names: Vec<String> = Vec::new();
-    for item in fs::read_dir(dir).map_err(|e| io_refused("the library can't be read", &e))?.take(MAX_ENTRIES) {
+    for (n, item) in fs::read_dir(dir).map_err(|e| io_refused("the library can't be read", &e))?.enumerate() {
+        if n >= MAX_ENTRIES {
+            return Err(refused(format!("the library's folder holds more than {MAX_ENTRIES} entries, more than a restore reads")));
+        }
         let item = item.map_err(|e| io_refused("the library can't be read", &e))?;
         if let Some(n) = item.file_name().to_str() {
             names.push(n.to_string());
@@ -492,7 +533,11 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) ->
         && crate::upgrade_backup::inside_real_folders(dir, "Immich/link/x")
         && let Ok(rd) = fs::read_dir(&link)
     {
-        for item in rd.take(MAX_ENTRIES).flatten() {
+        for (seen, item) in rd.enumerate() {
+            if seen >= MAX_ENTRIES {
+                return Err(refused(format!("Immich/link holds more than {MAX_ENTRIES} entries, more than a restore reads")));
+            }
+            let Ok(item) = item else { continue };
             if let Some(n) = item.file_name().to_str()
                 && name_matches("*.json", n)
             {
@@ -504,12 +549,38 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) ->
     aside.dedup();
     for path in aside {
         crate::restore_journal::valid_path(&path).map_err(|why| refused(format!("{path}: {why}")))?;
+        parents_are_real_folders(dir, &path)?;
         let folder = fs::symlink_metadata(dir.join(&path)).is_ok_and(|m| m.is_dir());
         check_replaceable(dir, &path, folder)?;
         targets.push(Target { path, kind: Kind::SetAside, original: true, folder: false, bytes: 0, files: 0 });
     }
     targets.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(targets)
+}
+
+/// Each folder above `path` that is there is a real folder of the library, not a link to somewhere else (a rename through a link
+/// would move files in and out of whatever it names).
+fn parents_are_real_folders(dir: &Path, path: &str) -> Result<(), RestoreError> {
+    let mut at = dir.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(refused(format!(
+                    "{} in the library is a link or not a folder, and a restore moves nothing through one.",
+                    at.strip_prefix(dir).unwrap_or(&at).display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io_refused(&format!("{} can't be read", at.display()), &e)),
+        }
+    }
+    Ok(())
 }
 
 /// A path that is to be moved is the library's own file or folder: not a link (a link is moved as a link, and a rename
@@ -612,7 +683,14 @@ fn megabytes(n: u64) -> String {
 /// Nothing in the library changes but a staging folder inside it, which the returned [`Plan`] removes when it is dropped.
 /// `ctl` stops it (a stopped plan is [`RestoreError::Cancelled`]) and says how far it has got.
 pub fn plan_and_stage(dir: &Path, backup: &Path, lock: Option<LibraryLock>, ctl: &CopyControl) -> Result<Plan, RestoreError> {
-    if let Some(l) = &lock
+    let mut lent = lock;
+    plan_and_stage_lent(dir, backup, &mut lent, ctl)
+}
+
+/// [`plan_and_stage`], where the lock is lent: it moves into the plan when the plan is made, and stays in `lock` when it is
+/// not (refused or cancelled), so that the caller opens the library again with the lock still in hand.
+pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryLock>, ctl: &CopyControl) -> Result<Plan, RestoreError> {
+    if let Some(l) = lock.as_ref()
         && l.dir() != dir
     {
         return Err(refused("the lock is of another folder than the library"));
@@ -624,6 +702,15 @@ pub fn plan_and_stage(dir: &Path, backup: &Path, lock: Option<LibraryLock>, ctl:
     }
     if same_path(dir, backup) {
         return Err(refused("a library can't be restored from itself"));
+    }
+    // one plan is staged per library at a time
+    let live = Live::claim(dir)?;
+    // a staging folder no plan owns (a crash between its rename and the journal leaves one) is removed under the lock: this
+    // plan is the only one of the process, and the lock keeps every other program out
+    if let Some(l) = lock.as_ref().filter(|l| l.held())
+        && let Err(e) = crate::restore_apply::remove_stale_staging(dir, l, None)
+    {
+        log::warn!("restore: stale staging in {} was not removed: {e}", dir.display());
     }
     let manifest = manifest::read_typed(backup).map_err(|e| match e {
         manifest::ReadError::Newer(why) => RestoreError::Newer(why),
@@ -656,6 +743,7 @@ pub fn plan_and_stage(dir: &Path, backup: &Path, lock: Option<LibraryLock>, ctl:
     }
 
     let stamp = new_stamp(dir)?;
+    live.stamped(&stamp);
     let partial = partial_dir(dir, &stamp);
     fs::create_dir(&partial).map_err(|e| io_refused("the staging folder can't be made", &e))?;
     // the one owner of the staging folder until the plan is built: dropped on any refusal below, the folder goes with it
@@ -714,7 +802,7 @@ pub fn plan_and_stage(dir: &Path, backup: &Path, lock: Option<LibraryLock>, ctl:
             {
                 fs::create_dir_all(parent).map_err(|e| io_refused(&format!("{} can't be staged", s.path), &e))?;
             }
-            match copy_verified(from, &dest, Some((total, &mut written)), ctl) {
+            match copy_verified_no_follow(from, &dest, Some((total, &mut written)), ctl) {
                 Ok(()) => {}
                 Err(e) if is_cancelled(&e) => return Err(RestoreError::Cancelled),
                 Err(e) => return Err(refused(format!("{} can't be copied from the backup: {e}", s.path))),
@@ -776,10 +864,11 @@ pub fn plan_and_stage(dir: &Path, backup: &Path, lock: Option<LibraryLock>, ctl:
         targets,
         report,
         restored,
-        lock,
+        lock: lock.take(),
         unlocked_ok: false,
         staged,
         backup_has,
+        _live: live,
     })
 }
 
@@ -811,6 +900,7 @@ fn check_against_manifest(folder: &Path, manifest: &Manifest, name: &str) -> Res
 fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> Result<Restored, RestoreError> {
     let from_manifest = manifest.map(|m| Restored { seq: m.seq, next_photo: m.next_photo, next_photo_exact: m.next_photo_exact });
     if !has_redb {
+        check_v3(staged)?;
         return Ok(from_manifest.unwrap_or_default());
     }
     let store = staged.join(DB_FILE);
@@ -823,7 +913,7 @@ fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> 
     let scratch = staged.join(THROWAWAY);
     fs::create_dir(&scratch).map_err(|e| io_refused("the check can't be made", &e))?;
     let copy = scratch.join(DB_FILE);
-    let checked = copy_verified(&store, &copy, None, &CopyControl::NONE)
+    let checked = copy_verified_no_follow(&store, &copy, None, &CopyControl::NONE)
         .map_err(|e| io_refused("the catalog can't be copied to be checked", &e))
         .and_then(|()| {
             let mut db = crate::db::CatalogDb::open(&copy).map_err(catalog_refusal)?;
@@ -843,6 +933,27 @@ fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> 
         next_photo: from_manifest.and_then(|r| r.next_photo).or(standing.head_next_photo),
         next_photo_exact: from_manifest.is_some_and(|r| r.next_photo_exact),
     })
+}
+
+/// A v3 copy (no store): its snapshot is a catalog this version migrates, not the stub of a v4 library with no store, not another
+/// app's, not a file that is no catalog.
+fn check_v3(staged: &Path) -> Result<(), RestoreError> {
+    use std::io::Read;
+    let snap = crate::safe_file::open_regular(&staged.join(crate::journal::SNAPSHOT), fs::OpenOptions::new().read(true))
+        .map_err(|e| io_refused("the snapshot in the backup can't be read", &e))?;
+    let Some(file) = snap else {
+        return Err(refused("The backup holds no catalog store and no snapshot, so it was not restored."));
+    };
+    let mut head = Vec::new();
+    file.take(512).read_to_end(&mut head).map_err(|e| io_refused("the snapshot in the backup can't be read", &e))?;
+    let text = String::from_utf8_lossy(&head);
+    if let Some(other) = crate::library::foreign_format(staged) {
+        return Err(refused(format!("The backup's catalog was made by another app ({other}), so it was not restored.")));
+    }
+    if text.trim_end().starts_with(crate::library::STUB.trim_end()) || !(text.starts_with('{') && text.contains("\"version\"")) {
+        return Err(refused("The backup holds a snapshot that is not a catalog this version can read and no catalog store, so it was not restored."));
+    }
+    Ok(())
 }
 
 fn catalog_refusal(e: crate::CatalogError) -> RestoreError {

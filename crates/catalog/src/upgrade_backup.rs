@@ -245,8 +245,6 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
             std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, true)));
-        } else if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
-            log::warn!("backup: {} is a link, so it was not copied", src.display());
         } else if src.is_file() {
             sources.push((name.clone(), src, false));
         } else if src.is_dir() {
@@ -371,13 +369,26 @@ impl Read for Source<'_> {
 /// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
 /// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
+    copy_verified_as(src, dst, progress, ctl, true)
+}
+
+/// [`copy_verified`] that follows no link: `src` must be a regular file itself. A restore's staging copy reads a backup, which
+/// is not trusted to hold none.
+pub(crate) fn copy_verified_no_follow(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
+    copy_verified_as(src, dst, progress, ctl, false)
+}
+
+fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl, follow: bool) -> io::Result<()> {
     let counted = progress.is_some();
     let report = counted && crate::progress::active();
     let mut own = 0u64;
     let (total, written) = progress.unwrap_or((0, &mut own));
-    // (a link is no file of the library or of a backup: it is not followed to whatever it names)
-    let mut input = crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?;
+    let mut input = if follow {
+        File::open(src)?
+    } else {
+        crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?
+    };
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
     loop {

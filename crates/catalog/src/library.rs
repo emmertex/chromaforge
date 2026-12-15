@@ -304,7 +304,7 @@ fn write_entry_if_missing(dir: &Path) {
 }
 
 /// Stub `catalog.snap` in v4 folders to make pre-v4 builds refuse the directory.
-const STUB: &str = "{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
+pub(crate) const STUB: &str = "{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
 
 impl Journal {
     /// Open or create v4 store in `dir` (migrating v3 if needed); attaches backup hint to `Corrupt` errors.

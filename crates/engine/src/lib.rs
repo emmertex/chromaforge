@@ -156,7 +156,7 @@ pub mod remote;
 pub mod rename;
 pub mod render_dng;
 #[cfg(not(target_arch = "wasm32"))]
-mod restore_session;
+pub mod restore_session;
 pub mod run_presets;
 pub mod scene_disk;
 pub mod sched;

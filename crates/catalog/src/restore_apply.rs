@@ -21,6 +21,9 @@ use crate::lock::LibraryLock;
 use crate::restore::{Plan, RestoreError, exists, refused, weigh};
 use crate::restore_journal::{self, Direction, FORMAT, JOURNAL_FILE, JournalState, Kind, RestoreJournal, Restored, Target};
 
+/// The most entries of a library's folder a listing reads: more is an error, never a list that leaves some out.
+const MAX_LISTED: usize = 100_000;
+
 // ---- the seam every file-system change goes through ----------------------------------------------------------------
 
 /// The one place `apply`, [`finish`] and [`roll_back`] change the file system. In a test it counts the operations and can
@@ -178,6 +181,9 @@ fn where_of(dir: &Path, journal: &RestoreJournal, t: &Target) -> Result<Where, S
 /// What is left to do to bring a path forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Forward {
+    /// A file the app made at a set-aside path since it was set aside (a cache written again) goes into
+    /// `restore-abandoned-<stamp>/`: the original stays where it was put, and the new file is not lost.
+    abandon: bool,
     aside: bool,
     install: bool,
 }
@@ -194,14 +200,18 @@ fn unclear(t: &Target, w: Where) -> String {
 }
 
 fn forward_todo(t: &Target, w: Where) -> Result<Forward, String> {
-    let (aside, install, done) =
-        (Forward { aside: true, install: true }, Forward { aside: false, install: true }, Forward { aside: false, install: false });
+    let (aside, install, done) = (
+        Forward { abandon: false, aside: true, install: true },
+        Forward { abandon: false, aside: false, install: true },
+        Forward { abandon: false, aside: false, install: false },
+    );
     match t.kind {
         // there is no staged copy: in the library means not moved yet
         Kind::SetAside => match (w.lib, w.aside) {
-            (true, false) => Ok(Forward { aside: true, install: false }),
+            (true, false) => Ok(Forward { abandon: false, aside: true, install: false }),
             (false, _) => Ok(done),
-            (true, true) => Err(unclear(t, w)),
+            // the original is aside already, and something else is at the path: the original is the one to keep
+            (true, true) => Ok(Forward { abandon: true, aside: false, install: false }),
         },
         Kind::Replace | Kind::Trim => match (t.original, w.lib, w.staged, w.aside) {
             // not started
@@ -235,7 +245,8 @@ fn backward_todo(t: &Target, w: Where) -> Result<Backward, String> {
         Kind::SetAside => match (w.lib, w.aside) {
             (false, true) => Ok(back),
             (_, false) => Ok(none),
-            (true, true) => Err(unclear(t, w)),
+            // the app made a file here since the restore: it goes out of the way, and the original comes back
+            (true, true) => Ok(swap),
         },
         Kind::Replace | Kind::Trim => match (t.original, w.lib, w.staged, w.aside) {
             // nothing was moved, or the original is aside and nothing went in; or the original is back in the library and the
@@ -282,6 +293,14 @@ pub struct Outcome {
 /// [`RestoreError::Incomplete`], and the library will not open until it is finished ([`finish`]) or rolled back
 /// ([`roll_back`]).
 pub fn apply(mut plan: Plan) -> Result<Applied, RestoreError> {
+    let applied = apply_keeping_lock(&mut plan)?;
+    Ok(Applied { lock: plan.lock.take(), ..applied })
+}
+
+/// [`apply`], where the plan keeps its lock whether or not the restore went through ([`Plan::take_lock`]): a restore that was
+/// refused before its journal was written left the library as it was, and the caller opens it again with the lock it never let
+/// go of. The [`Applied`] this returns holds no lock.
+pub fn apply_keeping_lock(plan: &mut Plan) -> Result<Applied, RestoreError> {
     if !(plan.lock_held() || plan.unlocked_ok) {
         return Err(refused("the restore does not hold the library's lock, so another program could change it while it moves files"));
     }
@@ -304,15 +323,22 @@ pub fn apply(mut plan: Plan) -> Result<Applied, RestoreError> {
     let aside = journal.aside_dir(&dir);
     let begun = fs.create_dir(&aside).and_then(|()| fs.sync_dir(&dir)).and_then(|()| fs.write_journal(&dir, &journal));
     if let Err(e) = begun {
-        // (an empty folder this restore made: if it can't be removed it is only clutter, and Library Settings offers to remove it)
-        let _ = fs::remove_dir(&aside);
-        return Err(refused(format!("the restore can't begin: {e}. The library was not changed.")));
+        // a journal that is there and is this restore's was written, and what failed was making its folder durable: the restore
+        // goes on (stopping would leave a journal no staging stands behind)
+        let written = restore_journal::read(&dir).ok().flatten().is_some_and(|j| j.stamp == journal.stamp);
+        if written && !killed() {
+            log::warn!("restore: the record was written but the folder could not be flushed: {e}");
+        } else {
+            // (an empty folder this restore made: if it can't be removed it is only clutter, and Library Settings offers to remove it)
+            let _ = fs::remove_dir(&aside);
+            return Err(refused(format!("the restore can't begin: {e}. The library was not changed.")));
+        }
     }
     // from here the journal owns the staging folder
     plan.staging.armed = false;
     let journal_path = dir.join(JOURNAL_FILE);
     run_forward(&dir, &journal, fs).map_err(|why| RestoreError::Incomplete { journal: journal_path, why })?;
-    Ok(Applied { lock: plan.lock.take(), stamp: journal.stamp.clone(), targets: journal.targets.len() })
+    Ok(Applied { lock: None, stamp: journal.stamp.clone(), targets: journal.targets.len() })
 }
 
 fn ctx<T>(r: io::Result<T>, what: impl FnOnce() -> String) -> Result<T, String> {
@@ -323,9 +349,16 @@ fn ctx<T>(r: io::Result<T>, what: impl FnOnce() -> String) -> Result<T, String> 
 /// [`finish`]: a path already moved is found moved and left.
 fn run_forward(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), String> {
     let (aside, staged) = (journal.aside_dir(dir), journal.staged_dir(dir));
+    // every path is looked at before the first move: one that can't be placed stops the restore with nothing half done by this call
+    for t in &journal.targets {
+        forward_todo(t, where_of(dir, journal, t)?)?;
+    }
     // every original that is replaced or set aside goes into the folder beside, at the same relative path
     for t in &journal.targets {
         let todo = forward_todo(t, where_of(dir, journal, t)?)?;
+        if todo.abandon {
+            abandon(dir, journal, t, fs)?;
+        }
         if todo.aside {
             ctx(fs.make_parents(&aside, &t.path), || format!("{} can't be set aside", t.path))?;
             ctx(fs.rename(&dir.join(&t.path), &aside.join(&t.path)), || format!("{} can't be set aside", t.path))?;
@@ -442,18 +475,15 @@ fn back(dir: &Path, journal: RestoreJournal, fs: Fs) -> Result<Outcome, RestoreE
 }
 
 fn run_back(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), String> {
-    let (aside, abandoned) = (journal.aside_dir(dir), journal.abandoned_dir(dir));
+    let aside = journal.aside_dir(dir);
+    // (every path is looked at before the first move)
+    for t in &journal.targets {
+        backward_todo(t, where_of(dir, journal, t)?)?;
+    }
     for t in &journal.targets {
         let todo = backward_todo(t, where_of(dir, journal, t)?)?;
         if todo.abandon {
-            if !exists(&abandoned).map_err(|e| e.to_string())? {
-                ctx(fs.create_dir(&abandoned), || "the folder for the abandoned files can't be made".into())?;
-                ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
-            }
-            let to = free_name(&abandoned, &t.path)?;
-            let rel = to.strip_prefix(&abandoned).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-            ctx(fs.make_parents(&abandoned, &rel), || format!("{} can't be taken out of the way", t.path))?;
-            ctx(fs.rename(&dir.join(&t.path), &to), || format!("{} can't be taken out of the way", t.path))?;
+            abandon(dir, journal, t, fs)?;
         }
         if todo.restore {
             ctx(fs.make_parents(dir, &t.path), || format!("{} can't be put back", t.path))?;
@@ -464,6 +494,20 @@ fn run_back(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), String> 
     let done = RestoreJournal { direction: Direction::RolledBack, ..journal.clone() };
     ctx(fs.write_journal(dir, &done), || "the roll back can't be recorded as done".into())?;
     retire_rolled_back(dir, &done, fs)
+}
+
+/// The file at `t`'s path in the library goes into `restore-abandoned-<stamp>/` at the same relative path (a name that is taken
+/// gets a number): a rename, so nothing is deleted.
+fn abandon(dir: &Path, journal: &RestoreJournal, t: &Target, fs: Fs) -> Result<(), String> {
+    let abandoned = journal.abandoned_dir(dir);
+    if !exists(&abandoned).map_err(|e| e.to_string())? {
+        ctx(fs.create_dir(&abandoned), || "the folder for the abandoned files can't be made".into())?;
+        ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
+    }
+    let to = free_name(&abandoned, &t.path)?;
+    let rel = to.strip_prefix(&abandoned).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+    ctx(fs.make_parents(&abandoned, &rel), || format!("{} can't be taken out of the way", t.path))?;
+    ctx(fs.rename(&dir.join(&t.path), &to), || format!("{} can't be taken out of the way", t.path))
 }
 
 /// A name under `root` for `rel` that nothing has: `rel`, or `rel.2`, `rel.3`… when two rollbacks leave the same path.
@@ -500,6 +544,25 @@ pub fn retire_committed(dir: &Path, _lock: &LibraryLock) -> Result<(), RestoreEr
     let aside = journal.aside_dir(dir);
     let moved = fs.rename(&dir.join(JOURNAL_FILE), &aside.join(JOURNAL_FILE)).and_then(|()| fs.sync_dir(dir)).and_then(|()| fs.sync_dir(&aside));
     moved.map_err(|e| refused(format!("the restore's record can't be filed with what it set aside: {e}")))
+}
+
+/// The stamp of a restore made after `stamp` that left its set-aside folder in `dir`, if there is one.
+fn later_restore(dir: &Path, stamp: &str) -> io::Result<Option<String>> {
+    let ours = crate::library::stamp_order(stamp);
+    let mut latest: Option<String> = None;
+    for (n, item) in fs::read_dir(dir)?.enumerate() {
+        if n >= MAX_LISTED {
+            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        }
+        let item = item?;
+        let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
+        let Some(other) = name.strip_prefix(restore_journal::SET_ASIDE_PREFIX) else { continue };
+        let (Some(theirs), Some(ours)) = (crate::library::stamp_order(other), ours) else { continue };
+        if theirs > ours && latest.as_deref().is_none_or(|l| crate::library::stamp_order(l).is_some_and(|l| theirs > l)) {
+            latest = Some(other.to_string());
+        }
+    }
+    Ok(latest)
 }
 
 /// Why a restore can't be undone: the restored library has moved past the point the restore left it at, so the caches of
@@ -542,6 +605,12 @@ pub fn undo(dir: &Path, _lock: &LibraryLock, stamp: &str, now: &Restored) -> Res
     };
     match journal.direction {
         Direction::Committed => {
+            // an older restore's undo would silently undo the newer one too (its originals are the older restore's files)
+            if let Some(later) = later_restore(dir, stamp).map_err(|e| refused(format!("the library's folder can't be read: {e}")))? {
+                return Err(refused(format!(
+                    "A later restore ({later}) was made after this one, so this one can't be undone any more. Undo the later one first."
+                )));
+            }
             let restored = journal.restored.unwrap_or_default();
             if let Some(why) = undo_refusal(&restored, now) {
                 return Err(refused(why));
@@ -571,7 +640,10 @@ pub fn stale_staging(dir: &Path, live: Option<&str>) -> io::Result<Vec<PathBuf>>
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
-    for item in fs::read_dir(dir)?.take(100_000) {
+    for (n, item) in fs::read_dir(dir)?.enumerate() {
+        if n >= MAX_LISTED {
+            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        }
         let item = item?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
         let Some(rest) = name.strip_prefix(restore_journal::STAGING_PREFIX) else { continue };

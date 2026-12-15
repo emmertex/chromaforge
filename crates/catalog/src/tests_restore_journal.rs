@@ -107,6 +107,10 @@ fn only_a_name_of_the_libraries_table_can_be_moved() {
         "a-photo.nef",
         "Immich",
         "Interop",
+        "Immich/downloads/photo.jpg",
+        "Immich/link/sub/x.json",
+        "Immich/link/a.txt",
+        "Interop/archive.json",
         "somefile.tmp",
     ] {
         assert!(rj::valid_path(bad).is_err(), "{bad:?} must not be a target");

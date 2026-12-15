@@ -904,3 +904,160 @@ fn a_journal_that_can_not_be_read_is_not_a_library_that_opens_and_says_so() {
     assert!(rj::unfinished(&w.lib));
     assert!(rj::exists(&w.lib));
 }
+
+#[test]
+fn only_one_plan_is_staged_for_a_library_and_a_stale_staging_folder_goes_with_the_next_locked_plan() {
+    let w = world("rs-one-plan");
+    // a crash between the rename of a staging folder and the journal left one that no plan owns
+    write(&w.lib, ".restore-2026-01-01 000000.staged/x.bin", b"left by a crash");
+    let first = plan(&w);
+    assert!(!w.lib.join(".restore-2026-01-01 000000.staged").exists(), "removed by the next restore, under its lock");
+    // (the first plan holds the lock, so the second has none to offer, and it is the live plan that refuses it)
+    let again = plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).err().expect("refused");
+    assert!(again.to_string().contains("already staged") && again.to_string().contains(first.stamp()), "{again}");
+    drop(first);
+    // dropped, it is no longer one: another can be staged
+    plan_and_stage(&w.lib, &w.backup, None, &CopyControl::NONE).unwrap();
+
+    // a second library is a second place
+    let other = world("rs-one-plan-b");
+    let a = plan(&w);
+    let b = plan(&other);
+    drop((a, b));
+}
+
+// ---- what the cold review found --------------------------------------------------------------------------------------
+
+/// A path the restore set aside that the app made again (a cache written afresh): the new file goes out of the way and the
+/// original comes back (roll back, undo), or stays aside (finish). It used to stop every one of them with "unclear".
+#[test]
+fn a_file_made_at_a_set_aside_path_does_not_stop_a_finish_a_roll_back_or_an_undo() {
+    // undo, after the library was reopened and wrote its caches again
+    let w = world("rs-recreated-undo");
+    let p = plan(&w);
+    let restored = p.restored();
+    let stamp = p.stamp().to_string();
+    let lock_back = apply(p).unwrap().lock.unwrap();
+    restore_apply::retire_committed(&w.lib, &lock_back).unwrap();
+    write(&w.lib, "background-skipped.json", b"written again after the restore");
+    write(&w.lib, "sync/replica.json", b"written again too");
+    undo(&w.lib, &lock_back, &stamp, &restored).unwrap();
+    assert_eq!(read(&w.lib, "background-skipped.json"), b"skipped after the backup", "the original is back");
+    assert_eq!(read(&w.lib, "sync/replica.json"), b"replica after the backup");
+    let kept = tree(&w.lib);
+    assert_eq!(
+        kept.get("restore-abandoned/background-skipped.json").map(Vec::as_slice),
+        Some(&b"written again after the restore"[..]),
+        "and the new file is not lost"
+    );
+    assert_eq!(rj::state(&w.lib), JournalState::Absent);
+
+    // finish, when a stray writer made one while the restore was moving
+    let w = world("rs-recreated-finish");
+    apply_and_stop(&w, 40);
+    let j = rj::read(&w.lib).unwrap().expect("a journal");
+    let mut made = 0;
+    for t in j.targets.iter().filter(|t| t.kind == rj::Kind::SetAside) {
+        if w.lib.join(format!("before-restore {}", j.stamp)).join(&t.path).exists() && !w.lib.join(&t.path).exists() {
+            write(&w.lib, &t.path, b"made by a stray writer");
+            made += 1;
+        }
+    }
+    assert!(made > 0, "the restore had set something aside by then");
+    finish(&w.lib, &lock(&w.lib)).unwrap();
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed));
+    assert!(tree(&w.lib).keys().any(|k| k.starts_with("restore-abandoned/")), "the stray file is kept, out of the way");
+}
+
+#[test]
+fn a_path_that_cannot_be_placed_stops_a_finish_before_it_moves_anything() {
+    let w = world("rs-prevalidate");
+    apply_and_stop(&w, 6);
+    let before = tree(&w.lib);
+    // a staged copy and a set-aside copy and a library file at a replaced path: no point of a restore
+    let j = rj::read(&w.lib).unwrap().unwrap();
+    let replaced = j.targets.iter().find(|t| t.kind == rj::Kind::Replace && !t.folder && t.original).unwrap();
+    let aside = w.lib.join(format!("before-restore {}", j.stamp)).join(&replaced.path);
+    write(aside.parent().unwrap(), aside.file_name().unwrap().to_str().unwrap(), b"a stray copy");
+    let e = finish(&w.lib, &lock(&w.lib)).expect_err("unclear");
+    assert!(e.to_string().contains("can't tell which is the original"), "{e}");
+    let mut after = tree(&w.lib);
+    let mut want = before;
+    want.insert(format!("before-restore/{}", replaced.path), b"a stray copy".to_vec());
+    after.remove("restore.journal");
+    want.remove("restore.journal");
+    assert_eq!(after, want, "nothing else moved");
+}
+
+#[test]
+fn a_refused_plan_gives_the_lock_back_and_so_does_a_restore_that_stopped_before_its_record() {
+    let w = world("rs-lent");
+    let mut held = Some(lock(&w.lib));
+    let empty = w.s.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(restore::plan_and_stage_lent(&w.lib, &empty, &mut held, &CopyControl::NONE).is_err());
+    assert!(held.as_ref().is_some_and(LibraryLock::held), "refused: the caller still holds the lock");
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let ctl = CopyControl { cancel: Some(&stop), progress: None };
+    assert!(matches!(restore::plan_and_stage_lent(&w.lib, &w.backup, &mut held, &ctl), Err(RestoreError::Cancelled)));
+    assert!(held.is_some(), "cancelled: still held");
+    let mut p = restore::plan_and_stage_lent(&w.lib, &w.backup, &mut held, &CopyControl::NONE).unwrap();
+    assert!(held.is_none() && p.lock_held(), "made: the plan holds it");
+    // killed before the record is written: the plan keeps its lock for the caller to open the library with
+    let g = restore_apply::kill_at_op(1);
+    let e = restore_apply::apply_keeping_lock(&mut p).expect_err("killed");
+    drop(g);
+    assert!(matches!(e, RestoreError::Refused(_)));
+    assert!(p.take_lock().is_some_and(|l| l.held()), "the library was not touched and its lock was not lost");
+}
+
+#[test]
+fn a_folder_that_is_a_link_in_the_library_is_not_moved_through() {
+    #[cfg(unix)]
+    {
+        let w = world("rs-parent-link");
+        let outside = w.s.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("lightroom-index.json"), b"outside the library").unwrap();
+        std::fs::remove_dir_all(w.lib.join("Interop")).unwrap();
+        std::os::unix::fs::symlink(&outside, w.lib.join("Interop")).unwrap();
+        let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+        assert!(e.to_string().contains("a link or not a folder"), "{e}");
+        assert_eq!(std::fs::read(outside.join("lightroom-index.json")).unwrap(), b"outside the library");
+    }
+}
+
+#[test]
+fn an_older_restore_is_not_undone_once_a_later_one_was_made() {
+    let w = world("rs-undo-latest");
+    let p = plan(&w);
+    let (restored, first) = (p.restored(), p.stamp().to_string());
+    let l = apply(p).unwrap().lock.unwrap();
+    restore_apply::retire_committed(&w.lib, &l).unwrap();
+    let p2 = plan_and_stage(&w.lib, &w.backup, Some(l), &CopyControl::NONE).unwrap();
+    let l = apply(p2).unwrap().lock.unwrap();
+    // (with the later one's record in the folder it is the one in the way; filed, it is the later restore that is named)
+    restore_apply::retire_committed(&w.lib, &l).unwrap();
+    let e = undo(&w.lib, &l, &first, &restored).expect_err("refused");
+    assert!(e.to_string().contains("later restore"), "{e}");
+}
+
+/// A v3 copy is checked as far as it can be: a snapshot that is no catalog, the stub of a v4 library with no store, or nothing
+/// at all is refused before anything of the library moves.
+#[test]
+fn a_v3_copy_that_is_not_a_catalog_is_refused() {
+    let w = world("rs-v3-checked");
+    let try_copy = |name: &str, files: &[(&str, &[u8])]| {
+        let dir = w.lib.join(BACKUPS_DIR).join(name);
+        for (f, b) in files {
+            write(&dir, f, b);
+        }
+        plan_and_stage(&w.lib, &dir, Some(lock(&w.lib)), &CopyControl::NONE).map(|_| ())
+    };
+    assert!(try_copy("garbage", &[("catalog.snap", b"this is not a catalog at all")]).is_err());
+    let stub = b"{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
+    assert!(try_copy("stub", &[("catalog.snap", stub)]).is_err(), "a v4 stub and no store");
+    assert!(try_copy("foreign", &[("catalog.snap", b"{\"format\":\"someone-elses\",\"version\":3}")]).is_err());
+    assert!(try_copy("empty-log", &[("catalog.log", b"")]).is_err(), "nothing in it");
+    assert!(try_copy("log-only", &[("catalog.log", b"{\"seq\":1}\n")]).is_err(), "a backup always holds a snapshot or a store");
+}
