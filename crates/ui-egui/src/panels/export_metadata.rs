@@ -390,3 +390,9 @@ pub(crate) fn window(app: &mut LccApp, ctx: &egui::Context, o: &mut ExportOption
         st.window = Some(sel);
     }
 }
+
+/// The selection the window at `place` is ticking (tests).
+#[cfg(test)]
+pub(crate) fn window_selection(ctx: &egui::Context, place: Place) -> Option<MetadataFields> {
+    ctx.data(|d| d.get_temp::<State>(state_id(place))).and_then(|s| s.window)
+}

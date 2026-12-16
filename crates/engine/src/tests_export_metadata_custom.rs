@@ -9,7 +9,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::export::{ExportOptions, ExportPreset, MetadataFields, MetadataGroup, MetadataPolicy as M, export_photo};
-use crate::tests_export_metadata_baseline::{Fixture, G, GROUPS, Kind, LAT, LON, NEVER, assemble, count, fields, fixture, kinds, options, show};
+use crate::tests_export_metadata_baseline::{
+    Fixture, G, GROUPS, Kind, LAT, LON, NEVER, assemble, count, fields, fixture, group_fields, kinds, options, preset_groups, show,
+};
 
 fn key(g: G) -> &'static str {
     GROUPS.iter().find(|(x, _)| *x == g).map_or("", |(_, k)| k)
@@ -371,4 +373,39 @@ fn presets_combined_with_the_callers_options() {
         crate::cmd::export_preset_files::add_found(&mut f.s, vec![found(json!(["gps", "copyright"])), found(json!(["copyright"]))], true).unwrap();
     assert_eq!(rows[0]["skipped"], json!(true), "{rows:?}");
     assert!(rows[1].get("skipped").is_none(), "{rows:?}");
+}
+
+/// What the Export dialog's window starts from and says follows the field lists the baseline pins: a choice's groups
+/// ([`MetadataGroup::of_choice`]) are the groups it writes, and a format holds a group ([`MetadataGroup::held_by`])
+/// exactly when the file can carry one of its fields (AVIF: Exif; OpenEXR: its attributes; develop settings: a DNG of
+/// the raw data).
+#[test]
+fn the_dialogs_groups_of_a_choice_and_of_a_format_follow_the_field_lists() {
+    let to_group = |g: G| MetadataGroup::parse(key(g)).unwrap();
+    for m in [M::All, M::AllExceptCamera, M::Copyright, M::CopyrightContact, M::None] {
+        for (loc, person) in [(false, false), (true, false), (false, true), (true, true)] {
+            for k in kinds() {
+                let format = options(k, m, loc, person).format;
+                let mut want: BTreeSet<MetadataGroup> = preset_groups(m, loc, person).into_iter().map(to_group).collect();
+                if k == Kind::RawDng {
+                    want.insert(MetadataGroup::DevelopSettings);
+                }
+                assert_eq!(MetadataGroup::of_choice(m, format, loc, person), want, "{m:?} {k:?} loc {loc} person {person}");
+            }
+        }
+    }
+    for k in kinds() {
+        let format = options(k, M::All, false, false).format;
+        for (g, _) in GROUPS {
+            let [exif, _, exr] = group_fields(g);
+            let want = match (g, k) {
+                (_, Kind::OriginalSidecar) => false,
+                (G::DevelopSettings, _) => k == Kind::RawDng,
+                (_, Kind::Avif | Kind::AvifGainMap) => !exif.is_empty(),
+                (_, Kind::Exr) => !exr.is_empty(),
+                _ => true,
+            };
+            assert_eq!(to_group(g).held_by(format), want, "{g:?} in {k:?}");
+        }
+    }
 }

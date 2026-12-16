@@ -702,7 +702,7 @@ pub(crate) fn group_fields(g: G) -> [&'static [&'static str]; 3] {
 }
 
 /// The groups each of the five choices writes, with Remove Location `loc` and Remove Person Info `person`.
-fn preset_groups(m: M, loc: bool, person: bool) -> Vec<G> {
+pub(crate) fn preset_groups(m: M, loc: bool, person: bool) -> Vec<G> {
     let mut g = Vec::new();
     if m != M::None {
         g.extend([G::Copyright, G::Creator, G::Software]);
