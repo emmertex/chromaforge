@@ -10,13 +10,17 @@ pub struct Sorted {
 
     pub presets: Vec<String>,
 
+    /// Catalog entry files (`<name>.<catalog_ext>`): the first opens as the library, never imported as a photo.
+    pub catalogs: Vec<String>,
+
     pub photos: Vec<String>,
 }
 
 pub fn classify(paths: Vec<String>) -> Sorted {
     let (models, rest): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| crate::is_model_file(p));
+    let (catalogs, rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|p| lcc_engine::import::is_catalog_entry(p));
     let (presets, photos) = crate::split_presets(rest);
-    Sorted { models, presets, photos }
+    Sorted { models, presets, catalogs, photos }
 }
 
 fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<String> {
@@ -47,6 +51,10 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
         return vec![crate::i18n::tr("Close the open dialog to drop files here").to_string()];
     }
     let drop = classify(paths);
+    if !drop.catalogs.is_empty() {
+        let busy = crate::catalog_ui::enabled(app, "catalog.open") == Some(false);
+        return vec![crate::i18n::tr(if busy { "Finish the catalog import before adding photos" } else { "Open Catalog…" }).to_string()];
+    }
     let mut out = Vec::new();
     if !drop.models.is_empty() {
         out.push(crate::i18n::tr("Drop to open the face model").to_string());

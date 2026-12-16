@@ -3218,6 +3218,16 @@ impl LccApp {
             return;
         }
         let mut drop = drop_overlay::classify(dropped);
+        // a catalog's entry file (Finder's double-click, Open With, a drop on the Dock icon) opens that library: it is not a photo
+        // (a Lightroom catalog import in progress keeps the open library: `catalog.open` is disabled then, and `run` does not ask)
+        if let Some(catalog) = drop.catalogs.first() {
+            if catalog_ui::enabled(self, "catalog.open") == Some(false) {
+                self.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+            } else if let Err(e) = self.run("catalog.open", serde_json::json!({"path": catalog})) {
+                self.toast_error(ctx, e);
+            }
+            return;
+        }
         // the old Print dialog's templates: not photos, and not read any more
         let before = drop.photos.len();
         drop.photos.retain(|p| !lcc_engine::cmd::print::is_lcprint(p));
