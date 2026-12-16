@@ -364,6 +364,8 @@ pub struct Saved {
     pub fetched_at: Option<i64>,
     /// Why the last fetch failed.
     pub error: Option<String>,
+    /// The last fetch failed because the network couldn't be reached (it isn't in `fetched_at`).
+    pub offline: bool,
     /// The last index that could be read.
     pub index: Option<Index>,
     /// Updates the automatic pass left for the user, by plug-in id: the version and why.
@@ -437,9 +439,23 @@ impl Store {
                 self.saved.waiting.retain(|id, w| w.feed || index.get(id).is_some_and(|e| e.version == w.version));
                 self.saved.index = Some(index);
                 self.saved.error = None;
+                self.saved.offline = false;
             }
-            Err(e) => self.saved.error = Some(plain(&e, 400)),
+            Err(e) => {
+                self.saved.error = Some(plain(&e, 400));
+                self.saved.offline = false;
+            }
         }
+    }
+}
+
+impl Store {
+    /// Records that the index couldn't be fetched because the network couldn't be reached: why,
+    /// and nothing else. It isn't a fetch (`fetched_at` stays), so the next opportunity tries
+    /// again instead of waiting a day.
+    pub fn record_unreachable(&mut self, why: &str) {
+        self.saved.error = Some(plain(why, 400));
+        self.saved.offline = true;
     }
 }
 
@@ -618,6 +634,27 @@ mod tests {
         ] {
             assert_eq!(newer(offered, installed), is, "{offered} over {installed}");
         }
+    }
+
+    /// A fetch that never reached the host leaves the index due (tried again at the next
+    /// opportunity), while one the host answered badly counts as the day's fetch.
+    #[test]
+    fn an_unreachable_network_does_not_use_up_the_days_fetch_but_a_bad_answer_does() {
+        let mut s = Store::in_memory();
+        s.record_fetch(100, Ok(index(json!([entry("a")]))), &mut Vec::new());
+        assert!(!s.saved.refresh_due(200));
+        // a day later the network is down: the failure is kept, the fetch still due
+        let later = 100 + REFRESH_INTERVAL_SECS;
+        assert!(s.saved.refresh_due(later));
+        s.record_unreachable("could not connect: no route to host");
+        assert_eq!(s.saved.error.as_deref(), Some("could not connect: no route to host"));
+        assert!(s.saved.offline, "the pass waits for the next start rather than retrying every half hour");
+        assert!(s.saved.refresh_due(later + 60), "still due: the unreachable attempt was not a fetch");
+        assert_eq!(s.saved.index.as_ref().map(|i| i.entries.len()), Some(1), "the last good index stays");
+        // the host answers, badly: that is the day's fetch
+        s.record_fetch(later + 120, Err("HTTP 503".into()), &mut Vec::new());
+        assert!(!s.saved.offline);
+        assert!(!s.saved.refresh_due(later + 180));
     }
 
     #[test]

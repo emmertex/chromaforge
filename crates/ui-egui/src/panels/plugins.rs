@@ -1246,6 +1246,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         actions.push(("plugins.updateAll", Value::Null));
                     }
                 });
+                // the index's updates are only as good as its last fetch
+                if let Some(reason) = lcc_engine::cmd::marketplace::index_notice() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        tr_format!("Updates from the marketplace may be out of date: {reason}", reason = reason),
+                    );
+                }
                 // modules past the most the folder loads: not looked at, so they have no rows
                 if let Some(n) = list.field("skipped").as_u64().filter(|n| *n > 0) {
                     ui.colored_label(
@@ -2887,6 +2894,10 @@ fn start_update_work(
 /// Checks update feeds on a worker, the ones due (a day after the last check), when the window opens. Nothing
 /// to check starts nothing.
 fn start_check(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    // the network is known to be down: the feeds keep what they last offered, and the next opening looks again
+    if lcc_engine::cmd::marketplace::network_unreachable() {
+        return Ok(());
+    }
     let now = chrono::Utc::now().timestamp();
     let any = lcc_engine::cmd::plugins::manager().as_ref().and_then(|m| m.update_checks(None, Some(now)).ok()).is_some_and(|c| !c.is_empty());
     if !any {

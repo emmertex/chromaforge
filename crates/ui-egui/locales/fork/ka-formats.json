@@ -348,6 +348,7 @@
   "Updated {count} plug-ins": "განახლდა {count} დანამატი",
   "Updated {name}": "განახლდა: {name}",
   "Updated {name} to version {version}": "{name} განახლდა ვერსიამდე {version}",
+  "Updates from the marketplace may be out of date: {reason}": "მარკეტპლეისის განახლებები შესაძლოა მოძველებული იყოს: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "იტვირთება: მხოლოდ ეს {} × {} px ამონაჭერი (წითელი: შესავსები არე) და მისი ნიღაბი. არა მთელი ფოტო და არა მისი მეტამონაცემები.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "იტვირთება: {} ამონაჭერი არის გასწვრივ (წითელი: შესავსები არე) და მათი ნიღბები. არა მთელი ფოტო და არა მისი მეტამონაცემები.",
   "Used by {n} photos; they will update.": "გამოიყენება ფოტოებში: {n}; ისინი განახლდება.",

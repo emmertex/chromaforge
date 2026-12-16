@@ -296,6 +296,7 @@
   "Unknown group {group_number}": "Gruppo sconosciuto {group_number}",
   "Updated {count} plug-ins": "Plug-in aggiornati: {count}",
   "Updated {name} to version {version}": "{name} aggiornato alla versione {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Gli aggiornamenti dal marketplace potrebbero non essere aggiornati: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Caricato: solo questo ritaglio di {} × {} px (in rosso: l'area da riempire) e la sua maschera. Non la foto intera né i suoi metadati.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Caricati: {} ritagli lungo l'area (in rosso: l'area da riempire) e le loro maschere. Non la foto intera né i suoi metadati.",
   "Variation {} of {}": "Variante {} di {}",
