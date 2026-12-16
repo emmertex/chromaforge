@@ -259,6 +259,15 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
     SystemQuit::Wait
 }
 
+/// The user called the quit off: a later quit is a new one. It doesn't log its tasks outlasting this one's wait, plug-in
+/// background work restarts, and the backup is asked about again if one is due (an answer given to this quit, such as
+/// Skip This Time or a backup already made, doesn't stand for the next).
+fn quit_called_off(app: &mut LccApp) {
+    app.quit_wait_timed_out = None;
+    app.exit_backup = None;
+    app.session.activity.quit_called_off();
+}
+
 /// The window closes now: the log names the tasks still running, which end with the process (once, and
 /// saying so when they outlasted the wait after Quit Anyway).
 fn closing(app: &mut LccApp) -> bool {
@@ -461,6 +470,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             return;
         };
         app.quit_prompt = None;
+        if matches!(choice, Choice::Cancel | Choice::Ok) {
+            quit_called_off(app);
+        }
         if matches!(choice, Choice::QuitAnyway) {
             // plug-ins learn it is a quit, not the user's ✕, and get their window to wind down
             app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
@@ -502,8 +514,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Cancel | Choice::Ok => {
                 // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
                 // work restarts
-                app.quit_wait_timed_out = None;
-                app.session.activity.quit_called_off();
+                quit_called_off(app);
                 return;
             }
         }
@@ -534,8 +545,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             }
             Choice::Cancel | Choice::Ok => {
-                app.quit_wait_timed_out = None;
-                app.session.activity.quit_called_off();
+                quit_called_off(app);
             }
         }
         return;
@@ -565,8 +575,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             Choice::Cancel | Choice::Ok => {
                 app.quit_prompt = None;
-                app.quit_wait_timed_out = None;
-                app.session.activity.quit_called_off();
+                quit_called_off(app);
             }
         }
         return;

@@ -149,3 +149,41 @@ fn the_progress_a_task_reports_is_in_bytes_and_ends_at_its_total() {
     assert!(seen.iter().all(|s| s.1 <= s.2 || s.2 == 0), "never past the total");
     s.close_library().unwrap();
 }
+
+/// The backup made when the app quits is preceded by the integrity test, as `catalog.backupIfDue` is: a catalog that
+/// fails it is not backed up, so no earlier backup is pruned to make room for it. A backup the user asks for is made.
+#[test]
+fn the_quit_backup_of_a_catalog_that_fails_its_integrity_test_is_not_made() {
+    let (src, _lib, mut s) = used_library("bk23-integrity");
+    let root = src.join("my-backups");
+    s.execute("catalog.settings", &json!({"backup": "everyExit", "testIntegrity": true})).unwrap();
+    let album = s.execute("album.create", &json!({"name": "Dangling"})).unwrap()["id"].as_u64().unwrap();
+    s.catalog.apply(lcc_catalog::Op::SetAlbumPhotos { id: lcc_catalog::AlbumId(album), photos: vec![lcc_catalog::PhotoId(999_999)] }).unwrap();
+    let e = s.start_backup(Some(&root), Reason::Exit).unwrap_err().to_string();
+    assert!(e.contains("integrity test failed"), "{e}");
+    assert!(!s.backup_running());
+    assert_eq!(std::fs::read_dir(&root).map(|r| r.count()).unwrap_or(0), 0, "nothing made: {:?}", hidden_in(&root));
+    // the test is the exit backup's: with it off, or asked for by hand, the backup is made
+    s.start_backup(Some(&root), Reason::Manual).unwrap();
+    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    s.execute("catalog.settings", &json!({"testIntegrity": false})).unwrap();
+    s.start_backup(Some(&root), Reason::Exit).unwrap();
+    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    s.close_library().unwrap();
+}
+
+/// What writes the library without being journaled is held too, and every id named for that is a command.
+#[test]
+fn commands_that_write_beside_the_journal_wait_for_the_backup() {
+    for id in crate::Session::WRITES_BESIDE_THE_JOURNAL {
+        assert!(crate::cmd::command_specs().iter().any(|c| c.id == *id), "not a command: {id}");
+    }
+    let (src, _lib, mut s) = heavy_library("bk23-hold-writers");
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    let e = s.execute("faces.pump", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("backup of the catalog is being made"), "{e}");
+    s.cancel_backup();
+    assert_eq!(finish(&mut s), BackupEvent::Cancelled);
+    s.close_library().unwrap();
+}

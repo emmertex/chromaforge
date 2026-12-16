@@ -1079,22 +1079,40 @@ impl Journal {
         if !s.backup_wanted(now_secs(), self.backup_mark().ok().as_deref()) {
             return Ok(None);
         }
-        if s.test_integrity {
-            let r = self.check_integrity(catalog)?;
-            if !r.ok() {
-                return Err(CatalogError::Corrupt(format!("integrity test failed before the backup: {r:?}")));
-            }
-        }
+        self.test_before_backup(catalog, &s)?;
         let out = self.backup_as(catalog, &s.backup_root(&dir), s.keep_backups, Reason::Exit)?;
-        // (not over records the load could not read: the optimise would delete them, and the backup
-        // is made; the user was told when the library opened)
-        let unreadable = self.db.as_ref().map_or(0, CatalogDb::unreadable);
-        if s.optimize && unreadable > 0 {
-            log::warn!("catalog: optimise after the backup left out: {unreadable} records in the store could not be read");
-        } else if s.optimize {
-            self.optimize(catalog)?;
-        }
+        self.optimize_after_backup(catalog, &s)?;
         Ok(Some(out))
+    }
+
+    /// What comes before the backup made when the app quits, however it is made: the integrity test, when the catalog's
+    /// settings ask for it. A catalog that fails it is not backed up, so the earlier backups are not pruned for it.
+    pub fn test_before_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.test_integrity {
+            return Ok(());
+        }
+        let r = self.check_integrity(catalog)?;
+        if !r.ok() {
+            return Err(CatalogError::Corrupt(format!(
+                "integrity test failed before the backup, so none was made and the earlier backups are kept: {r:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// What comes after that backup: the optimise, when the settings ask for it. Not over records the load could not read:
+    /// the optimise would delete them (the user was told when the library opened).
+    pub fn optimize_after_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.optimize {
+            return Ok(());
+        }
+        let unreadable = self.db.as_ref().map_or(0, CatalogDb::unreadable);
+        if unreadable > 0 {
+            log::warn!("catalog: optimise after the backup left out: {unreadable} records in the store could not be read");
+            return Ok(());
+        }
+        self.optimize(catalog)?;
+        Ok(())
     }
 }
 

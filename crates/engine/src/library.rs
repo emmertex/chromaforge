@@ -2022,6 +2022,10 @@ impl Session {
         let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
         let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
         self.quiesce_for_backup()?;
+        // (the backup made when the app quits is preceded by the integrity test, as `catalog.backupIfDue` is)
+        if reason == lcc_catalog::manifest::Reason::Exit {
+            self.with_catalog_journal(|j, c| j.test_before_backup(c, &settings))?;
+        }
         let keep = settings.keep_backups;
         let job = self.with_catalog_journal(|j, c| j.backup_prepare(c, &root, keep, reason))?;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2074,7 +2078,16 @@ impl Session {
         if !task.finished() {
             return None;
         }
-        self.backup.take().map(crate::backup_task::BackupTask::end)
+        let reason = task.status().reason;
+        let event = self.backup.take().map(crate::backup_task::BackupTask::end)?;
+        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(_)) {
+            let settings = self.catalog_settings();
+            // (the backup is made whatever becomes of the optimise: a failure is logged, as at the exit hook)
+            if let Err(e) = self.with_catalog_journal(|j, c| j.optimize_after_backup(c, &settings)) {
+                log::warn!("catalog: the backup was made, but the catalog could not be optimised: {e}");
+            }
+        }
+        Some(event)
     }
 
     /// Stop a running backup and wait for its thread (the library is closing or being replaced).

@@ -3828,12 +3828,19 @@ impl LccApp {
         self.hover_preview = None;
         // …and the histogram sets this while the pointer rests on a clipping indicator
         self.clipping_preview = false;
-        self.ai_mask_detail(&ctx);
+        // (a backup being built is of the library as it was: what commits a finished job's result waits for it, as the
+        // polls in `logic` do behind `backup_ui::hold`)
+        let held = self.session.backup_running();
+        if !held {
+            self.ai_mask_detail(&ctx);
+        }
         // (lapped like the panels: a slow frame's log names what cost it)
         let mut lap = now_ms();
         self.background_prep(&ctx);
         self.lap(&mut lap, "prep.tick");
-        crate::panels::genfill::frame(self, &ctx);
+        if !held {
+            crate::panels::genfill::frame(self, &ctx);
+        }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
@@ -3913,16 +3920,23 @@ impl LccApp {
         panels::plugins::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
-        export_task::poll(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::plugins::poll(self, &ctx);
+        let held = self.session.backup_running();
+        if !held {
+            export_task::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            panels::plugins::poll(self, &ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::marketplace::poll(self, &ctx);
-        render_dng_task::poll(self, &ctx);
-        dng_update_task::poll(self, &ctx);
+        if !held {
+            render_dng_task::poll(self, &ctx);
+            dng_update_task::poll(self, &ctx);
+        }
         machine_test::poll(self, &ctx);
         panels::activity::show(self, &ctx);
-        export_task::poll_photos(self, &ctx);
+        if !held {
+            export_task::poll_photos(self, &ctx);
+        }
         pick::poll(self, &ctx);
         help_link::poll(self, &ctx);
         camera_roll::poll(self, &ctx);
