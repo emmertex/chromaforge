@@ -16,6 +16,12 @@ use crate::json_ext::JsonExt;
 /// What the window holds: the backups, which is chosen, the plan of restoring it, and whether the caches are cut down (or set aside).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chosen {
+    /// The folder of the catalog, when it is not the open one (one that will not open).
+    pub library: Option<String>,
+    /// Where backups are looked for, and how many there can't be used (with why the first can't).
+    pub folder: String,
+    pub unusable: usize,
+    pub why_unusable: String,
     pub backups: Vec<Value>,
     pub selected: usize,
     pub plan: Option<Result<Value, String>>,
@@ -64,17 +70,32 @@ fn offer_recovery(app: &mut LccApp, why: &str) {
 }
 
 /// The plan of restoring from `backup` ([`lcc_engine::Session`]'s `catalog.restore` without `confirm`: nothing is staged).
-fn plan_of(app: &mut LccApp, backup: &str) -> Result<Value, String> {
-    app.session.execute("catalog.restore", &json!({"backup": backup})).map_err(|e| e.to_string())
+fn plan_of(app: &mut LccApp, library: Option<&str>, backup: &str) -> Result<Value, String> {
+    let mut params = serde_json::Map::from_iter([("backup".to_string(), Value::from(backup))]);
+    if let Some(dir) = library {
+        params.insert("library".into(), dir.into());
+    }
+    app.session.execute("catalog.restore", &Value::Object(params)).map_err(|e| e.to_string())
 }
 
-/// Open the window on the open library's backups, the newest chosen.
-pub fn open_dialog(app: &mut LccApp) -> Result<Value, String> {
-    let listed = app.session.execute("catalog.backups", &json!({})).map_err(|e| e.to_string())?;
-    let backups: Vec<Value> =
-        listed.field("backups").as_array().cloned().unwrap_or_default().into_iter().filter(|b| b.field("problem").is_null()).collect();
-    let plan = backups.first().and_then(|b| b.field("path").as_str()).map(|p| plan_of(app, p));
-    app.catalog_ui.dialog = Some(CatalogDialog::RestoreCatalog(Chosen { backups, selected: 0, plan, keep_caches: true }));
+/// Open the window on the backups of the open library, or of the one in `library` when it is not open, the newest chosen.
+pub fn open_dialog(app: &mut LccApp, library: Option<String>) -> Result<Value, String> {
+    let params = library.as_ref().map_or_else(|| json!({}), |dir| json!({"library": dir}));
+    let listed = app.session.execute("catalog.backups", &params).map_err(|e| e.to_string())?;
+    let all = listed.field("backups").as_array().cloned().unwrap_or_default();
+    let (unusable, backups): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|b| !b.field("problem").is_null());
+    let why_unusable = unusable.first().and_then(|b| b.field("problem").as_str()).unwrap_or_default().to_string();
+    let plan = backups.first().and_then(|b| b.field("path").as_str()).map(|p| plan_of(app, library.as_deref(), p));
+    app.catalog_ui.dialog = Some(CatalogDialog::RestoreCatalog(Chosen {
+        library,
+        folder: listed.field("folder").as_str().unwrap_or_default().to_string(),
+        unusable: unusable.len(),
+        why_unusable,
+        backups,
+        selected: 0,
+        plan,
+        keep_caches: true,
+    }));
     Ok(Value::Null)
 }
 
@@ -91,7 +112,10 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
     ui.set_width(460.0);
     let dim = |s: &str| egui::RichText::new(crate::i18n::tr(s)).color(t.text_dim);
     if c.backups.is_empty() {
-        ui.label(dim("This catalog has no backups to restore from."));
+        ui.label(crate::i18n::tr_format!("No backup to restore from was found in {folder}.", folder = c.folder.as_str()));
+        if c.unusable > 0 {
+            ui.label(crate::i18n::tr_format!("{n} backups there can't be used: {why}", n = c.unusable, why = c.why_unusable.as_str()));
+        }
         if crate::catalog_ui::buttons(ui, "Close", "button:restoreClose", close) {
             *close = true;
         }
@@ -112,7 +136,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
     });
     if let Some(i) = picked {
         c.selected = i;
-        c.plan = c.backups.get(i).and_then(|b| b.field("path").as_str()).map(|p| plan_of(app, p));
+        c.plan = c.backups.get(i).and_then(|b| b.field("path").as_str()).map(|p| plan_of(app, c.library.as_deref(), p));
     }
     let chosen_path = c.backups.get(c.selected).and_then(|b| b.field("path").as_str()).unwrap_or_default().to_string();
     let mut can = false;
@@ -125,10 +149,13 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
             let items = plan.field("items").as_array().cloned().unwrap_or_default();
             let count = |a: &str| items.iter().filter(|i| i.field("action") == a).count();
             let from_backup = count("replace") + count("add");
+            // (a cache the backup doesn't hold stays, cut down, unless the caches are set aside)
+            let kept = c.keep_caches && plan.field("relation") != "contradicted";
+            let aside = items.iter().filter(|i| i.field("action") == "setAside" && !(kept && i.field("cache").as_bool() == Some(true))).count();
             ui.label(crate::i18n::tr_format!(
                 "{n} files come from the backup; {m} of the catalog's are set aside.",
                 n = from_backup,
-                m = count("replace") + count("setAside")
+                m = count("replace") + aside
             ));
             if plan.field("verified").as_bool() == Some(false) {
                 ui.label(dim("This backup has no checksums, so it is restored as it is."));
@@ -143,7 +170,13 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
             } else {
                 ui.checkbox(&mut c.keep_caches, crate::i18n::tr("Keep the caches that still match the backup's photos"));
             }
-            ui.label(dim("What the catalog has now is set aside in a folder beside it, nothing is deleted, and the restore can be undone from Catalog Settings."));
+            // (a copy made before the first upgrade does not say where its catalog stood, so there is nothing to undo against)
+            let chosen = c.backups.get(c.selected);
+            if chosen.is_some_and(|b| b.field("catalogFormat").as_u64().is_some_and(|f| f < 4)) {
+                ui.label(dim("What the catalog has now is set aside in a folder beside it and nothing is deleted. A restore of a backup from before an upgrade can't be undone."));
+            } else {
+                ui.label(dim("What the catalog has now is set aside in a folder beside it, nothing is deleted, and the restore can be undone from Catalog Settings."));
+            }
         }
         None => {}
     }
@@ -162,20 +195,47 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
         });
     });
     if go {
-        *action = Some(("catalog.restoreStart".into(), json!({"backup": chosen_path, "keepCaches": c.keep_caches})));
+        let mut params = serde_json::Map::from_iter([
+            ("backup".to_string(), Value::from(chosen_path)),
+            ("keepCaches".to_string(), Value::from(c.keep_caches)),
+            ("confirm".to_string(), Value::from(true)),
+        ]);
+        if let Some(dir) = &c.library {
+            params.insert("library".into(), dir.clone().into());
+        }
+        // (what was shown is what runs: a library that moved on since is shown again)
+        if let Some(digest) = c.plan.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.field("digest").as_str()) {
+            params.insert("expect".into(), digest.into());
+        }
+        *action = Some(("catalog.restoreStart".into(), Value::Object(params)));
     }
 }
 
 /// `catalog.restoreStart` (a UI command: the one thing the window's Restore button runs): start the restore beside the session.
 pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let backup = p.field("backup").as_str().filter(|b| !b.is_empty()).ok_or("missing `backup`")?;
+    if p.field("confirm").as_bool() != Some(true) {
+        return Err("`confirm: true` is needed: it replaces the catalog. `catalog.restore` without it shows what would change".into());
+    }
     can_replace(app)?;
+    let library = p.field("library").as_str().filter(|d| !d.is_empty()).filter(|_| app.session.library.is_none());
+    if let Some(expect) = p.field("expect").as_str() {
+        let plan = plan_of(app, library, backup)?;
+        if plan.field("digest").as_str() != Some(expect) {
+            return Err("the restore is not the one that was shown; nothing was changed. Open the window again".into());
+        }
+    }
     let policy = if p.field("keepCaches").as_bool().unwrap_or(true) {
         lcc_catalog::restore_caches::CachePolicy::Auto
     } else {
         lcc_catalog::restore_caches::CachePolicy::SetAside
     };
-    app.session.start_restore(std::path::Path::new(backup), policy).map_err(|e| e.to_string())?;
+    let backup = std::path::Path::new(backup);
+    match library {
+        Some(dir) => app.session.start_restore_closed(std::path::Path::new(dir), backup, policy),
+        None => app.session.start_restore(backup, policy),
+    }
+    .map_err(|e| e.to_string())?;
     Ok(Value::Null)
 }
 
@@ -191,7 +251,12 @@ pub fn hold(app: &mut LccApp, ctx: &egui::Context) -> bool {
             true
         }
         Some(event) => {
+            let quit = std::mem::take(&mut app.quit_after_restore) && matches!(event, RestoreEvent::Done(_) | RestoreEvent::Cancelled);
             ended(app, ctx, event);
+            // (a quit asked for while it ran goes ahead; one that failed stays open to say so)
+            if quit && crate::panels::notices::may_close(app) {
+                app.ui.quit = true;
+            }
             false
         }
     }
@@ -202,7 +267,12 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, event: RestoreEvent) {
         RestoreEvent::Done(done) => {
             library_replaced(app);
             let n = done.rescan_photos.unwrap_or(0);
-            let text = if n > 0 {
+            let set_aside = done.caches_set_aside || done.caches.iter().any(|c| c.fate == lcc_catalog::restore_caches::CacheFate::Unloadable);
+            let text = if !done.undoable {
+                crate::i18n::tr("Catalog restored.").to_string()
+            } else if set_aside {
+                crate::i18n::tr("Catalog restored. Photos will be searched for faces again as needed. Undo it in Catalog Settings.").to_string()
+            } else if n > 0 {
                 crate::i18n::tr_format!("Catalog restored. {n} photos will be searched for faces again. Undo it in Catalog Settings.", n = n)
             } else {
                 crate::i18n::tr("Catalog restored. Undo it in Catalog Settings.").to_string()
@@ -227,8 +297,13 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, event: RestoreEvent) {
 pub fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     let Some(status) = app.session.restore_status() else { return false };
     let text = progress_text(&status);
-    let hint =
-        crate::i18n::tr(if status.can_cancel { "Stops the restore. The catalog stays as it is." } else { "The restore can't be stopped now." });
+    let hint = crate::i18n::tr(if app.quit_after_restore {
+        "Quitting when the restore has finished."
+    } else if status.can_cancel {
+        "Stops the restore. The catalog stays as it is."
+    } else {
+        "The restore can't be stopped now."
+    });
     let buttons = [("restoreCancel", "Cancel", crate::panels::notices::Choice::Cancel)];
     let shown =
         crate::panels::notices::card(ctx, "restoring", "Restoring the catalog", &text, Some(hint), &buttons, status.cancelling || !status.can_cancel);

@@ -205,7 +205,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             app.catalog_ui.dialog = Some(CatalogDialog::Settings { settings });
             Ok(Value::Null)
         }
-        "dialog.restoreCatalog" => crate::restore_ui::open_dialog(app),
+        "dialog.restoreCatalog" => crate::restore_ui::open_dialog(app, None),
         "catalog.restore" | "catalog.restoreUndo" | "catalog.restoreFinish" | "catalog.restoreRollback" => {
             crate::restore_ui::run_replacing(app, id, p)
         }

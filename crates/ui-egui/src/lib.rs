@@ -1128,6 +1128,8 @@ pub struct LccApp {
     /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub backup_after: Option<backup_ui::After>,
+    /// A quit was asked for while a restore ran: it goes ahead when the restore has ended.
+    pub quit_after_restore: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1607,6 +1609,7 @@ impl LccApp {
             exit_backup: None,
             #[cfg(not(target_arch = "wasm32"))]
             backup_after: None,
+            quit_after_restore: false,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,

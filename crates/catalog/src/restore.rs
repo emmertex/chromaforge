@@ -467,7 +467,7 @@ impl Plan {
                 entry.bytes = bytes;
             }
         }
-        self.targets = plan_targets(&self.dir, &self.staged, &self.backup_has)?;
+        self.targets = plan_targets(&self.dir, &self.staged, &self.backup_has, self.relation.backup_next)?;
         self.report = report_of(&self.targets, &self.report);
         Ok(self.targets.iter().map(|t| (&t.path, t.kind, t.original)).ne(before.iter().map(|t| (&t.path, t.kind, t.original))))
     }
@@ -561,7 +561,7 @@ fn fresh_epoch() -> Result<Epoch, String> {
 }
 
 /// The targets of the library's side, from what was staged and what is in place.
-fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) -> Result<Vec<Target>, RestoreError> {
+fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>, backup_next: Option<u64>) -> Result<Vec<Target>, RestoreError> {
     let mut targets: Vec<Target> = Vec::new();
     for s in staged {
         parents_are_real_folders(dir, &s.path)?;
@@ -640,6 +640,27 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) ->
                 && name_matches("*.json", n)
             {
                 aside.push(format!("Immich/link/{n}"));
+            }
+        }
+    }
+    // (generated fills are kept by photo id: with none in the backup, those of ids the restored catalog gives out again
+    // would show on other photos. Where the backup's counter isn't known, they stay)
+    let genfill = dir.join(crate::library_files::GENFILL_DIR);
+    if let Some(next) = backup_next
+        && !backup_has.contains(crate::library_files::GENFILL_DIR)
+        && fs::symlink_metadata(&genfill).is_ok_and(|m| m.is_dir())
+        && crate::upgrade_backup::inside_real_folders(dir, "genfill/x")
+        && let Ok(rd) = fs::read_dir(&genfill)
+    {
+        for (seen, item) in rd.enumerate() {
+            if seen >= MAX_ENTRIES {
+                return Err(refused(format!("genfill holds more than {MAX_ENTRIES} entries, more than a restore reads")));
+            }
+            let Ok(item) = item else { continue };
+            if let Some(n) = item.file_name().to_str()
+                && n.parse::<u64>().is_ok_and(|id| id >= next)
+            {
+                aside.push(format!("{}/{n}", crate::library_files::GENFILL_DIR));
             }
         }
     }
@@ -953,7 +974,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     staged.push(Staged { path: lineage::LINEAGE_FILE.to_string(), folder: false, bytes: meta.len(), files: 1 });
 
     let backup_has: BTreeSet<String> = contents.sources.iter().map(|s| s.path.clone()).collect();
-    let targets = plan_targets(dir, &staged, &backup_has)?;
+    let targets = plan_targets(dir, &staged, &backup_has, relation.backup_next)?;
     let report = report_of(&targets, &Report { ignored: contents.ignored, notes, staged_bytes: total, ..Default::default() });
 
     // the folder is renamed once it is whole, so that a cleaner never takes a staged folder for a stale partial one
@@ -1057,7 +1078,7 @@ pub fn preview(dir: &Path, backup: &Path, library_next: Option<u64>) -> Result<P
         staged.push(Staged { path: lineage::LINEAGE_FILE.to_string(), folder: false, bytes: 0, files: 1 });
     }
     let backup_has: BTreeSet<String> = contents.sources.iter().map(|s| s.path.clone()).collect();
-    let targets = plan_targets(dir, &staged, &backup_has)?;
+    let targets = plan_targets(dir, &staged, &backup_has, relation.backup_next)?;
     let report = report_of(&targets, &Report { ignored: contents.ignored, notes, staged_bytes: bytes, ..Default::default() });
     let mut hash = Sha256::new();
     hash.update(

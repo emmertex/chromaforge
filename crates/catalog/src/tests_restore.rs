@@ -1390,3 +1390,26 @@ fn the_facts_of_a_staged_catalog_include_what_only_its_log_holds() {
     assert!(facts.has(folded) && facts.has(logged), "both photos");
     assert_eq!(facts.unreadable, 0);
 }
+
+/// Generated fills are kept by photo id. With none in the backup, those of ids from the backup's counter on are set
+/// aside, since the restored catalog gives those ids to other photos; the ones below stay.
+#[test]
+fn a_restore_without_fills_sets_aside_those_of_ids_it_will_give_out_again() {
+    let w = world("rs-genfill");
+    let next = manifest::read(&w.backup).unwrap().unwrap().next_photo.unwrap();
+    for id in [next - 1, next, next + 1] {
+        write(&w.lib, &format!("genfill/{id}/x.lcpatch"), b"a fill");
+    }
+    let aside = |w: &World| -> Vec<String> {
+        let p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+        p.targets().iter().filter(|t| t.path.starts_with("genfill/") && t.kind == rj::Kind::SetAside).map(|t| t.path.clone()).collect()
+    };
+    // the backup holds the fills: they are replaced as a whole, nothing is set aside by id
+    assert_eq!(aside(&w), Vec::<String>::new());
+    // it does not: by id, at the counter and above it
+    std::fs::remove_dir_all(w.backup.join("genfill")).unwrap();
+    std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+    let got = aside(&w);
+    assert!(got.contains(&format!("genfill/{next}")) && got.contains(&format!("genfill/{}", next + 1)), "{got:?}");
+    assert!(!got.contains(&format!("genfill/{}", next - 1)), "{got:?}");
+}

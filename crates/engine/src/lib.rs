@@ -1295,7 +1295,8 @@ impl Session {
         }
         // the library is closed for a restore, which is the only thing that runs until it is open again
         #[cfg(not(target_arch = "wasm32"))]
-        if self.restoring.is_some() && !id.starts_with("catalog.restore") {
+        // (a library a restore left closed can still be asked what backups it has)
+        if self.restoring.is_some() && !id.starts_with("catalog.restore") && !(id == "catalog.backups" && self.restore_stopped().is_some()) {
             return Err(self.closed_for_restore(id));
         }
         // a command that validates the photos a call names isn't held back by the selection

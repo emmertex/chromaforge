@@ -471,15 +471,18 @@ fn the_restore_window_lists_the_backups_and_restores_beside_the_session() {
     // while an import is running a restore waits, as a switch of catalogs does: its batches would land in the restored one
     crate::import::start_paths(&mut app, vec![root.to_string_lossy().into_owned()]).unwrap();
     assert!(app.import.is_some() || app.scan.is_some(), "setup: an import is running");
-    for (id, p) in [("catalog.restoreStart", json!({"backup": backup})), ("catalog.restoreUndo", json!({}))] {
+    for (id, p) in [("catalog.restoreStart", json!({"backup": backup, "confirm": true})), ("catalog.restoreUndo", json!({}))] {
         let e = app.run(id, p).unwrap_err();
         assert!(e.contains("import"), "{id}: {e}");
     }
     assert!(!app.session.restore_running() && app.session.library.is_some());
     (app.import, app.scan) = (None, None);
 
-    app.run("catalog.restoreStart", json!({"backup": backup, "keepCaches": true})).unwrap();
+    app.run("catalog.restoreStart", json!({"backup": backup, "keepCaches": true, "confirm": true})).unwrap();
     assert!(app.session.restore_running() && app.session.library.is_none(), "the library is closed while the task runs");
+    // a quit waits for the restore rather than put up a question nobody can see
+    assert!(!crate::panels::notices::may_close(&mut app));
+    assert!(app.quit_after_restore && app.quit_prompt.is_none());
     // nothing else opens in this session meanwhile
     let e = app.run("app.openLibrary", json!({"path": root.join("another").to_string_lossy()})).unwrap_err();
     assert!(e.contains("restore"), "{e}");
@@ -539,5 +542,44 @@ fn the_problem_window_finishes_or_rolls_back_a_restore_that_stopped() {
     assert_eq!(app.session.catalog.len(), photos, "the library opened again");
     assert!(!lcc_catalog::restore_journal::unfinished(&lib));
     app.session.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The restore command the window runs replaces the catalog, so it wants `confirm` and the plan that was shown.
+#[test]
+fn starting_a_restore_needs_confirm_and_the_plan_that_was_shown() {
+    let root = temp("restore-confirm");
+    let lib = root.join("lib");
+    let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
+    app.session.open_library(&lib, false).unwrap();
+    let made = app.run("catalog.backup", json!({})).unwrap()["backup"].as_str().unwrap().to_string();
+    let e = app.run("catalog.restoreStart", json!({"backup": made})).unwrap_err();
+    assert!(e.contains("confirm"), "{e}");
+    let e = app.run("catalog.restoreStart", json!({"backup": made, "confirm": true, "expect": "0000000000000000"})).unwrap_err();
+    assert!(e.contains("not the one that was shown"), "{e}");
+    assert!(!app.session.restore_running() && app.session.library.is_some());
+
+    // a folder that looks for backups and finds none says where it looked
+    app.run("catalog.settings", json!({"backupDir": root.join("nowhere").to_string_lossy()})).unwrap();
+    app.run("dialog.restoreCatalog", json!({})).unwrap();
+    let Some(CatalogDialog::RestoreCatalog(c)) = app.catalog_ui.dialog.clone() else { panic!("the restore window") };
+    assert!(c.backups.is_empty() && c.folder.ends_with("nowhere"), "{c:?}");
+    let _ = app.session.close_library();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The problem window of a catalog that won't open offers what its folder can do: undo a restore, restore a backup.
+#[test]
+fn the_problem_window_of_a_catalog_that_will_not_open_knows_it_has_backups() {
+    let root = temp("restore-offers");
+    let lib = root.join("lib");
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.open_library(&lib, false).unwrap();
+    session.execute("catalog.backup", &json!({})).unwrap();
+    session.close_library().unwrap();
+    let problem = crate::panels::library_problem::LibraryProblem::new(lib.to_string_lossy().into_owned(), "it will not open");
+    assert!(problem.has_backups && !problem.can_undo_restore && !problem.restore_unfinished, "{problem:?}");
+    let other = crate::panels::library_problem::LibraryProblem::new(root.join("none").to_string_lossy().into_owned(), "gone");
+    assert!(!other.has_backups && !other.can_undo_restore);
     let _ = std::fs::remove_dir_all(&root);
 }

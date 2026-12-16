@@ -96,6 +96,12 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 /// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
 /// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // a restore moves the catalog's files: the app quits when it has ended, and its card says so
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.restore_running() {
+        app.quit_after_restore = true;
+        return false;
+    }
     if app.quit_confirmed {
         return closing(app);
     }
@@ -252,7 +258,7 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }

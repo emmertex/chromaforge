@@ -127,6 +127,7 @@ fn unix_time(t: Option<i64>) -> Value {
 /// `catalog.backups`: the backups a restore may take, newest first.
 fn backups(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = restore_dir(s, p, "catalog.backups")?;
+    let folder = lcc_catalog::library::CatalogSettings::load(&dir).backup_root(&dir).display().to_string();
     let list: Vec<Value> = lcc_catalog::library::list_backups(&dir)
         .into_iter()
         .map(|b| {
@@ -145,7 +146,7 @@ fn backups(s: &mut Session, p: &Value) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({"library": dir.display().to_string(), "backups": list}))
+    Ok(json!({"library": dir.display().to_string(), "folder": folder, "backups": list}))
 }
 
 fn outcome_name(o: lcc_catalog::restore_lineage::Outcome) -> &'static str {
