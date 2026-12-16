@@ -253,16 +253,20 @@ fn the_list_has_sections_and_each_entry_its_page() {
     ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "second"}));
 
+    assert_ne!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"]["name"], "second", "typing alone saves nothing");
     click(&mut h, "pluginEntry:test.mgr.full");
     assert!(painted(&h, "second"), "the typed value stays: {:?}", h.painted_text());
-    click(&mut h, "button:pluginSettingsSave");
-    assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"], json!({"name": "second"}));
-    assert!(has_widget(&mut h, "button:pluginSettingsSave"), "the page stays after saving");
+    assert_eq!(
+        exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"],
+        json!({"name": "second"}),
+        "saved when the field lost focus"
+    );
+    assert!(!has_widget(&mut h, "button:pluginSettingsSave") && !has_widget(&mut h, "button:pluginSettingsRevert"), "no Save or Revert");
 
     click(&mut h, "pluginText:settings:test.mgr.full:name");
     ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "y".repeat(lcc_plugins::manifest::MAX_TEXT_BYTES + 1)}));
-    click(&mut h, "button:pluginSettingsSave");
+    click(&mut h, "button:pluginPage-settings");
     assert!(
         painted(&h, "`name` must be text"),
         "says why: {:?}",
@@ -270,13 +274,11 @@ fn the_list_has_sections_and_each_entry_its_page() {
     );
     assert!(h.painted_text().iter().any(|t| t.starts_with("yyyy")), "the typed value stays");
     assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.mgr.full"}))["values"], json!({"name": "second"}), "nothing saved");
-    click(&mut h, "button:pluginSettingsRevert");
-    assert!(painted(&h, "second"), "Revert shows what is saved");
 
     ui_cmd(&mut h, "plugins.manager", json!({"open": false}));
     let r = ui_cmd(&mut h, "plugins.page", json!({"id": "test.mgr.full"}));
     assert_eq!(r["tab"], "settings", "{r}");
-    assert!(has_widget(&mut h, "button:pluginSettingsSave"));
+    assert!(painted(&h, "second"), "the page shows what is saved: {:?}", h.painted_text());
 
     click(&mut h, "button:pluginPage-permissions");
     assert!(painted(&h, "Read the catalog") && painted(&h, "example.com"), "{:?}", h.painted_text());
@@ -601,9 +603,9 @@ fn an_open_settings_tab_follows_its_plugin() {
     assert!(h.painted_text().iter().any(|t| t == "newer"), "the newer value shows: {:?}", h.painted_text());
     assert!(h.painted_text().iter().any(|t| t == "typed"), "the typed value still stays");
 
-    click(&mut h, "button:pluginSettingsSave");
+    click(&mut h, "button:pluginPage-settings");
     let saved = exec(&mut h, "plugin.settings", json!({"id": "test.mgr.follow"}))["values"].clone();
-    assert_eq!(saved, json!({"a": "typed", "b": "newer"}), "Save keeps the newer value and writes the typed one");
+    assert_eq!(saved, json!({"a": "typed", "b": "newer"}), "saving the typed field keeps the newer value and writes the typed one");
 
     exec(&mut h, "plugin.uninstall", json!({"id": "test.mgr.follow"}));
     ui_cmd(&mut h, "plugins.manager", json!({"open": false}));
