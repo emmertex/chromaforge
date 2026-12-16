@@ -209,7 +209,7 @@ impl ProblemKind {
             ProblemKind::Missing => "If it is on a drive that isn't connected, connect it and try again. Otherwise open or create another catalog.",
             ProblemKind::Permission => "{app} isn't allowed to read or write its folder. Check the folder's permissions, then try again.",
             ProblemKind::RestoreUnfinished => {
-                "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. {app} does not open it in this state. Open or create another catalog."
+                "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. Finish the restore to carry it on to the end, or roll it back to put the catalog back as it was."
             }
             ProblemKind::NoLocation | ProblemKind::Other => {
                 "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open or reconnecting its drive), open a different catalog or create a new one, or continue without a catalog, though then nothing you do is saved."
@@ -613,6 +613,10 @@ enum Choice {
     Keep,
     /// The problem window: the New Library dialog.
     NewCatalog,
+    /// A restore that stopped: carry it on to the end.
+    FinishRestore,
+    /// A restore that stopped: put the catalog back as it was before it.
+    RollBackRestore,
 }
 
 /// Whether dropped photos wait for a library ([`hold_dropped`]): none is open and the window
@@ -1251,6 +1255,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if problem.restore_unfinished {
+                        button(ui, "libraryFinishRestore", "Finish the Restore", true, Kind::Primary, Choice::FinishRestore);
+                        button(ui, "libraryRollBackRestore", "Roll Back", true, Kind::Secondary, Choice::RollBackRestore);
+                    }
                     button(ui, "libraryRetry", "Try Again", problem.can_retry && kind.retryable(), Kind::Primary, Choice::Retry);
                     button(ui, "libraryQuit", "Quit", true, Kind::Ghost, Choice::Quit);
                 });
@@ -1314,6 +1322,23 @@ fn act(app: &mut LccApp, choice: Choice) {
             new_catalog_dialog(app);
         }
         Choice::Keep => app.library_problem = None,
+        Choice::FinishRestore | Choice::RollBackRestore => {
+            let finish = choice == Choice::FinishRestore;
+            let dir = std::path::PathBuf::from(&problem.path);
+            #[cfg(not(target_arch = "wasm32"))]
+            let done = if finish { lcc_engine::restore_session::finish_restore(&dir) } else { lcc_engine::restore_session::roll_back_restore(&dir) };
+            #[cfg(target_arch = "wasm32")]
+            let done: Result<(), lcc_engine::EngineError> = Err(lcc_engine::EngineError::Other("not available here".into()));
+            match done {
+                // the library is whole again: open it as any other (a failure to open says why in this window)
+                Ok(_) => open(app, Some(problem.path), false),
+                Err(e) => {
+                    if let Some(p) = app.library_problem.as_mut() {
+                        p.error = e.to_string();
+                    }
+                }
+            }
+        }
         Choice::Temporary => {
             if let Some(p) = app.library_problem.as_mut() {
                 p.dismissed = true;
@@ -1324,6 +1349,17 @@ fn act(app: &mut LccApp, choice: Choice) {
         }
         Choice::Quit => app.ui.quit = true,
     }
+}
+
+/// A button of the problem window, pressed by a test.
+#[cfg(test)]
+pub(crate) fn choose_for_test(app: &mut LccApp, which: &str) {
+    let choice = match which {
+        "finishRestore" => Choice::FinishRestore,
+        "rollBackRestore" => Choice::RollBackRestore,
+        other => panic!("no such choice {other}"),
+    };
+    act(app, choice);
 }
 
 /// New Library… from the problem window: the New Library dialog, under the Pictures folder by default.

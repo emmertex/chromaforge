@@ -30,6 +30,8 @@ mod command_error;
 pub mod comments_ui;
 mod json_ext;
 pub(crate) mod overlay_rule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_ui;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -2984,6 +2986,11 @@ impl LccApp {
         // the control channel, above, go on: the card's Cancel is one of them)
         #[cfg(not(target_arch = "wasm32"))]
         if backup_ui::hold(self, ctx) {
+            return;
+        }
+        // a restore being made: the session holds no library until it ends, and what the frame would do waits
+        #[cfg(not(target_arch = "wasm32"))]
+        if restore_ui::hold(self, ctx) {
             return;
         }
         self.renderer.poll(ctx, &mut self.session);

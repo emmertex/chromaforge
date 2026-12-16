@@ -437,6 +437,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if crate::backup_ui::show(app, ctx) {
         return;
     }
+    // a restore being made: the same card, with the bytes so far and a way to stop it until the first file moves
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::restore_ui::show(app, ctx) {
+        return;
+    }
     if let Some(drain) = app.quit_drain.clone() {
         drain_step(app, ctx, &drain);
         return;
