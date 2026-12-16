@@ -2689,6 +2689,13 @@ impl LccApp {
         self.control_rx = Some(rx);
     }
 
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup holds the
+    /// rest of the frame, or a script watching its card would wait until it had ended.
+    fn screenshots(&mut self, ctx: &egui::Context) {
+        self.collect_screenshots(ctx);
+        self.issue_screenshots(ctx);
+    }
+
     /// Advance pending screenshots: wait (≥ 3 frames, ≥ 120 ms) until no renders are in flight
     /// (or a timeout), then capture — via the host's compositor, or headlessly
     /// ([`Self::headless_screenshot`]) when asked or when the compositor delivers nothing.
@@ -2994,6 +3001,7 @@ impl LccApp {
         // the control channel, above, go on: the card's Cancel is one of them)
         #[cfg(not(target_arch = "wasm32"))]
         if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
             return;
         }
         self.renderer.poll(ctx, &mut self.session);
@@ -3194,8 +3202,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.masks");
         enhance_pump::pump(self, ctx);
         self.lap(&mut lap, "logic.enhance");
-        self.collect_screenshots(ctx);
-        self.issue_screenshots(ctx);
+        self.screenshots(ctx);
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         self.lap(&mut lap, "logic.editIn");
