@@ -656,9 +656,9 @@ pub struct AppSettings {
     /// window are added at once with the library's import settings (Settings ▸ Import) instead of
     /// opening the import review. Off by default: a drop opens the review, as Lightroom does.
     pub import_dropped_directly: bool,
-    /// Settings ▸ Import ▸ "Import as a tab" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
-    /// beside Library, where a browsed folder or card is culled and then imported. On by default;
-    /// off, Import… opens the import review (the dialog) as before.
+    /// Settings ▸ Import ▸ "Cull before import" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
+    /// beside Library, where a browsed folder or card is culled and then imported. Off by default,
+    /// when Import… opens the import review (the dialog). A settings file that holds a value keeps it.
     pub import_as_tab: bool,
     /// The Import tab's settings, kept between sessions ([`crate::import_tab::ImportSettings`]).
     pub import_tab: crate::import_tab::ImportSettings,
@@ -991,7 +991,7 @@ impl Default for AppSettings {
             external_control: false,
             external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
-            import_as_tab: true,
+            import_as_tab: false,
             import_tab: Default::default(),
             settings_tab: String::new(),
             settings_size: None,
@@ -1546,7 +1546,7 @@ pub struct UiState {
     /// The Modern layout (fork-owned; see [`crate::modern`]). Saved as `touch` before it replaced the touch layout.
     #[serde(alias = "touch")]
     pub modern: crate::modern::ModernUi,
-    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Import as a tab).
+    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Cull before import).
     #[serde(skip)]
     pub tab: crate::import_tab::Tab,
     /// The library view the Library tab goes back to when the Import tab browsed a folder.

@@ -406,7 +406,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a merged pixel-shift photo's other frames go to Recently Deleted (frame 01 and the merged photo stay)
     (DELETE_SOURCES_ID, DELETE_SOURCES_LABEL, None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", None, "File"),
-    // the workspace tabs (Settings ▸ Import ▸ Import as a tab; OneSlips LR-IMP-WINDOW)
+    // the workspace tabs (Settings ▸ Import ▸ Cull before import; OneSlips LR-IMP-WINDOW)
     ("view.importTab", "Browse Tab", None, "Window>Modules"),
     ("view.libraryTab", "Library Tab", None, "Window>Modules"),
     // {what?: picks|selected|all}: the Import tab's big button
@@ -3069,7 +3069,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     return Some(import_into_album(app, p, r));
                 }
             }
-            // Import as a tab (the default): Import… shows the Import tab; the review stays for
+            // Cull before import on: Import… shows the Import tab; the review stays for
             // files and folders given outright
             if crate::import_tab::enabled(app) {
                 return Some(crate::import_tab::switch(app, crate::import_tab::Tab::Import));
@@ -3382,7 +3382,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     None => return Some(Err("no camera or memory card found".into())),
                 },
             };
-            // Import as a tab: the card's photos are browsed there, for culling before the import
+            // Cull before import on: the card's photos are browsed there, for culling before the import
             if crate::import_tab::enabled(app) && p.get("path").is_none() && p.get("album").is_none() {
                 let dcim = std::path::Path::new(&path).join("DCIM");
                 let at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path };
