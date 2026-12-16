@@ -17,6 +17,9 @@
 //! - **Never crash:** every call into `ort` runs under `catch_unwind`, tensors are bounded and checked, and the model
 //!   file is read with a size cap. A fault inside the C++ library can't be caught, which is why callers check a
 //!   session's answer against their own runner before trusting it.
+//! - **A library chosen by the user is always saved** ([`set_library_override`]): a shared library cannot be swapped
+//!   once it is loaded, so the choice takes effect at the next start ([`LibraryChange::AfterRestart`]) rather than
+//!   being refused; [`library_change_pending`] says whether a restart is needed.
 //!
 //! The `unsafe` lives in `ort` (FFI and `libloading`); this crate is safe code only.
 
@@ -43,16 +46,24 @@ pub fn tensorrt_preferred() -> bool {
     PREFER_TENSORRT.load(Ordering::Relaxed)
 }
 
-/// Select a separately installed ONNX Runtime shared library or a folder containing it before first use. The path is
-/// not copied into the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores
-/// normal library discovery.
-pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
-    if compiled_in() && imp::peek().is_some() {
-        if library_override() == path {
-            return Ok(());
-        }
-        return Err(Error::Unavailable("ONNX Runtime is already initialized; restart the app before changing its library".into()));
-    }
+/// What became of a chosen library path: it is in force now, or it waits for the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryChange {
+    /// Nothing was loaded yet, or the path names the library in use: the path is in force from now on.
+    Now,
+    /// ONNX Runtime is already loaded in this process (a shared library cannot be swapped): the path is saved and
+    /// takes effect at the next start of the app.
+    AfterRestart,
+}
+
+/// Select a separately installed ONNX Runtime shared library or a folder containing it. The path is not copied into
+/// the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores normal library
+/// discovery.
+///
+/// The path is always saved, even when ONNX Runtime is already loaded in this process: a shared library cannot be
+/// swapped once it is loaded, so the answer is then [`LibraryChange::AfterRestart`] and the caller tells the user the
+/// app must be started again. Only a path that does not exist is refused.
+pub fn set_library_override(path: Option<PathBuf>) -> Result<LibraryChange, Error> {
     if let Some(path) = path.as_ref()
         && !path.is_file()
         && !path.is_dir()
@@ -60,12 +71,69 @@ pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
         return Err(Error::Unavailable(format!("ONNX Runtime library or folder does not exist: {}", path.display())));
     }
     *LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = path;
-    Ok(())
+    // the library in this process cannot be swapped: a path that is not the one in use waits for the next start.
+    // A load that **failed** does not count: the next use tries again with the path just saved.
+    Ok(if library_change_pending() { LibraryChange::AfterRestart } else { LibraryChange::Now })
 }
 
 /// The externally selected runtime library, without loading it.
 pub fn library_override() -> Option<PathBuf> {
     LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The library file the saved path names: the path itself when it is a file, or the library's name inside it when it
+/// is a folder. `None` when the path is a folder that holds no library.
+fn override_library_file(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() { library_names().iter().map(|name| path.join(name)).find(|p| p.is_file()) } else { Some(path.to_path_buf()) }
+}
+
+/// Whether the saved path is not the library this process runs on: the app has to be started again for it to take
+/// effect.
+///
+/// `false` when nothing is loaded yet (the saved path is in force as soon as it is), or when the saved path names
+/// the loaded library. `true` when the choice was cleared while the chosen library is still in use: the next start
+/// looks for the library beside the app again.
+pub fn library_change_pending() -> bool {
+    if !compiled_in() {
+        return false;
+    }
+    let Some(loaded) = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone()) else {
+        // a library is in this process but did not start: another one cannot be loaded beside it
+        return imp::library_in_use();
+    };
+    match library_override() {
+        // no path saved: the next start looks for the library beside the app, which is not the one in use when the
+        // library in use came from a path the user chose
+        None => imp::loaded_from_override(),
+        Some(saved) => match override_library_file(&saved) {
+            Some(file) => !same_file(&file, &loaded),
+            // a folder without the library in it: the saved path cannot be the loaded one
+            None => true,
+        },
+    }
+}
+
+/// Whether two paths name the same file: the same path, or two paths to one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    // the same file under another name (a hard link, a symlink): compare what the file system says about it
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && a.dev() == b.dev()
+            && a.ino() == b.ino()
+        {
+            return true;
+        }
+    }
+    // elsewhere the canonical path is what says whether two paths name one file
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
@@ -201,13 +269,15 @@ pub fn peek() -> Option<Result<&'static Runtime, Error>> {
 }
 
 /// For status JSON: `{state: "notLoaded" | "ready" | "unavailable", compiledIn, version?, library?, providers?,
-/// webgpu?, webgpuMissing?, reason?}`. Never loads anything.
+/// webgpu?, webgpuMissing?, reason?, configuredLibrary?, restartRequired?}`. Never loads anything.
 pub fn status() -> std::collections::BTreeMap<&'static str, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("compiledIn", compiled_in().to_string());
     if let Some(path) = library_override() {
         m.insert("configuredLibrary", path.display().to_string());
     }
+    // the saved path is not the library this process runs on: the app has to be started again for it to take effect
+    m.insert("restartRequired", library_change_pending().to_string());
     match peek() {
         None => {
             m.insert("state", "notLoaded".into());

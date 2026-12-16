@@ -1003,3 +1003,33 @@ fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
     assert!(s.execute("ml.pump", &json!({})).unwrap()["keywordsDone"].is_null());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The ONNX Runtime library the user picks is always saved, even when the runtime is already loaded: a shared
+/// library cannot be swapped, so the answer says the choice waits for the next start (#2330).
+#[test]
+fn the_chosen_onnx_runtime_library_is_saved_and_the_restart_is_reported() {
+    let d = temp_dir("onnx-library");
+    let library = d.join("onnxruntime.dll");
+    std::fs::write(&library, b"").unwrap();
+    let mut s = Session::new().with_fs();
+
+    // a path that does not exist is refused
+    let err = s.execute("ml.onnxRuntime.configure", &json!({"path": d.join("nothing-here.dll").to_string_lossy()})).unwrap_err();
+    assert!(!err.to_string().is_empty(), "{err}");
+
+    // a path that exists is saved, and the answer says whether it waits for a restart
+    let r = s.execute("ml.onnxRuntime.configure", &json!({"path": library.to_string_lossy()})).unwrap();
+    assert_eq!(r["libraryOrFolder"], library.to_string_lossy().as_ref(), "{r}");
+    assert!(r["restartRequired"].is_boolean(), "{r}");
+    let status = s.execute("ml.status", &json!({})).unwrap();
+    assert_eq!(status["onnxRuntime"]["configuredLibrary"], library.to_string_lossy().as_ref(), "{status}");
+    // the restart flag is a flag in the status too, so the UI can read it as one
+    assert!(status["onnxRuntime"]["restartRequired"].is_boolean(), "{status}");
+
+    // automatic discovery again
+    let r = s.execute("ml.onnxRuntime.configure", &json!({"path": ""})).unwrap();
+    assert_eq!(r["libraryOrFolder"], Value::Null, "{r}");
+    let status = s.execute("ml.status", &json!({})).unwrap();
+    assert!(status["onnxRuntime"]["configuredLibrary"].is_null(), "{status}");
+    let _ = std::fs::remove_dir_all(&d);
+}

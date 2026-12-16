@@ -1,5 +1,8 @@
 use super::*;
 
+/// The tests that change the saved library path take this lock: the path is process-wide state.
+static LIBRARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Protobuf writers for a tiny ONNX model (the field numbers are ONNX's `onnx.proto`).
 mod proto {
     fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -161,6 +164,95 @@ fn providers_have_names_and_gpu_candidates() {
     assert_eq!(Provider::TensorRt.label(), "TensorRT");
     assert!(Provider::TensorRt.is_gpu());
     assert!(!Provider::Cpu.is_gpu());
+}
+
+/// A chosen library path is always saved, even when ONNX Runtime is already loaded: a shared library cannot be
+/// swapped, so the answer says the path waits for the next start (#2330).
+#[test]
+fn a_chosen_library_is_saved_and_never_refused() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("onnxrt-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+
+    // a path that does not exist is refused, and the saved path is untouched
+    let before = library_override();
+    let missing = dir.join("nothing-here.dll");
+    assert!(set_library_override(Some(missing)).is_err());
+    assert_eq!(library_override(), before);
+
+    // a file is saved, whatever the runtime is doing
+    let change = set_library_override(Some(library.clone())).unwrap();
+    assert_eq!(library_override().as_deref(), Some(library.as_path()));
+    // the path waits for the next start only when the library in use is a different one
+    assert_eq!(change, if library_change_pending() { LibraryChange::AfterRestart } else { LibraryChange::Now });
+
+    // a folder is saved too, and the library in it is found
+    set_library_override(Some(dir.clone())).unwrap();
+    assert_eq!(library_override().as_deref(), Some(dir.as_path()));
+    assert_eq!(override_library_file(&dir).as_deref(), Some(library.as_path()));
+
+    // automatic discovery again
+    set_library_override(None).unwrap();
+    assert_eq!(library_override(), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The saved path and the library in use are told apart: a restart is needed only when they differ.
+#[test]
+fn a_pending_library_change_is_reported() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // nothing saved: nothing pending (unless another test already loaded a library from a path, which cannot be
+    // swapped in this process either)
+    set_library_override(None).unwrap();
+    if !imp::library_in_use() {
+        assert!(!library_change_pending());
+    }
+
+    let dir = std::env::temp_dir().join(format!("onnxrt-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+    set_library_override(Some(library.clone())).unwrap();
+    // nothing is loaded in this process (or the runtime is not in this build): the path is in force
+    if !imp::library_in_use() {
+        assert!(!library_change_pending());
+    }
+
+    // the same file under another name is the same file
+    let link = dir.join("same-library");
+    let _ = std::fs::hard_link(&library, &link);
+    if link.exists() {
+        assert!(same_file(&library, &link));
+    }
+    assert!(!same_file(&library, &dir.join("other")));
+    let _ = std::fs::remove_dir_all(&dir);
+    set_library_override(None).unwrap();
+}
+
+/// The status says what is saved, what is loaded, and whether the app has to be started again.
+#[test]
+fn the_status_tells_saved_and_loaded_apart() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_library_override(None).unwrap();
+    let empty = status();
+    assert!(!empty.contains_key("configuredLibrary"));
+    assert!(empty.contains_key("restartRequired"));
+
+    let dir = std::env::temp_dir().join(format!("onnxrt-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join(library_names()[0]);
+    std::fs::write(&library, b"").unwrap();
+    set_library_override(Some(library.clone())).unwrap();
+    let saved = status();
+    assert_eq!(saved.get("configuredLibrary").map(String::as_str), library.to_str());
+    let _ = std::fs::remove_dir_all(&dir);
+    set_library_override(None).unwrap();
 }
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
