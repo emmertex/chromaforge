@@ -35,6 +35,7 @@ use crate::lock::LibraryLock;
 use crate::manifest::{self, MANIFEST_FILE, Manifest};
 use crate::restore_apply::killed;
 use crate::restore_journal::{Kind, Restored, STAGING_PREFIX, Target, abandoned_dir, aside_dir, partial_dir, staged_dir};
+use crate::restore_lineage::{self, Assessment, Outcome};
 use crate::upgrade_backup::{CopyControl, CopyPhase, copy_verified_no_follow, is_cancelled};
 
 /// The most entries a backup folder is read as, and a folder store of a backup holds.
@@ -333,6 +334,32 @@ pub struct Plan {
     backup_has: BTreeSet<String>,
     /// This plan is the one staged for its library in this process.
     _live: Live,
+    /// What the library's history and the backup's say of each other, and what it was made from (so that the trim point can be
+    /// worked out again with the library's counter once it is known exactly).
+    pub(crate) assessment: Assessment,
+    pub(crate) relation: Relation,
+}
+
+/// The two histories a restore relates ([`restore_lineage`]), kept by the plan.
+#[derive(Clone, Debug, Default)]
+pub struct Relation {
+    pub(crate) library_chain: Option<Lineage>,
+    pub(crate) backup_chain: Option<Lineage>,
+    pub(crate) library_id: Option<String>,
+    pub(crate) backup_id: Option<String>,
+    pub(crate) backup_next: Option<u64>,
+    /// The library's counter as far as the plan could read it without opening the store for writing: the head record's, a lower
+    /// bound (`None`: not readable).
+    pub(crate) library_next: Option<u64>,
+}
+
+impl Relation {
+    /// The assessment of the two histories, with `library_next` as the library's counter.
+    pub fn assess(&self, library_next: Option<u64>) -> Assessment {
+        let library = restore_lineage::Side { chain: self.library_chain.as_ref(), library_id: self.library_id.as_deref(), next_photo: library_next };
+        let backup = restore_lineage::Side { chain: self.backup_chain.as_ref(), library_id: self.backup_id.as_deref(), next_photo: self.backup_next };
+        restore_lineage::assess(&library, &backup)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +389,16 @@ impl Plan {
 
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// How the library and the backup are related, and the trim point from what the plan could read of the library's counter.
+    pub fn assessment(&self) -> Assessment {
+        self.assessment
+    }
+
+    /// The trim point with the library's counter given exactly (an open library's, from the session).
+    pub fn trim_point(&self, library_next: Option<u64>) -> Option<u64> {
+        self.relation.assess(library_next).trim_point
     }
 
     /// Where the restored catalog stands (what an undo is refused against).
@@ -398,7 +435,7 @@ impl Plan {
     /// re-merges.
     pub fn recompute(&mut self) -> Result<bool, RestoreError> {
         let before = self.targets.clone();
-        if let Some(bytes) = merge_settings(&self.dir, &self.backup, &self.staging.dir)? {
+        if let Some(bytes) = merge_settings(&self.dir, &self.backup, &self.staging.dir, self.assessment.outcome == Outcome::Contradicted)? {
             // (the staged settings file is the one the plan wrote: replaced whole, never appended to)
             if let Some(entry) = self.staged.iter_mut().find(|s| s.path == SETTINGS_FILE) {
                 entry.bytes = bytes;
@@ -412,9 +449,9 @@ impl Plan {
 
 /// Merge the library's settings into the backup's and stage the result: its size, or `None` when the backup has no settings
 /// that can be used.
-fn merge_settings(dir: &Path, backup: &Path, staging: &Path) -> Result<Option<u64>, RestoreError> {
+fn merge_settings(dir: &Path, backup: &Path, staging: &Path, adopt_backup_id: bool) -> Result<Option<u64>, RestoreError> {
     let Some(settings) = backup_settings(backup) else { return Ok(None) };
-    let merged = merged_settings(dir, settings);
+    let merged = merged_settings(dir, settings, adopt_backup_id);
     let json = serde_json::to_vec_pretty(&merged).map_err(|e| refused(e.to_string()))?;
     crate::safe_file::write_atomic(&staging.join(SETTINGS_FILE), &json).map_err(|e| io_refused("the merged settings can't be staged", &e))?;
     Ok(Some(json.len() as u64))
@@ -431,7 +468,7 @@ fn backup_settings(backup: &Path) -> Option<CatalogSettings> {
 /// backup folder, the preview settings, the window layout and the last backup stay as they are in place (a restore is not
 /// a backup); the library's id stays (the library is the same one); the exit mark is cleared, so that the next exit sees a
 /// library changed since its last backup. A settings file in place that can't be read leaves those at their defaults.
-fn merged_settings(dir: &Path, mut backup: CatalogSettings) -> CatalogSettings {
+fn merged_settings(dir: &Path, mut backup: CatalogSettings, adopt_backup_id: bool) -> CatalogSettings {
     let inplace = crate::library::settings_in(dir).ok().flatten();
     match inplace {
         Some(here) => {
@@ -439,7 +476,10 @@ fn merged_settings(dir: &Path, mut backup: CatalogSettings) -> CatalogSettings {
             backup.previews = here.previews;
             backup.windows = here.windows;
             backup.last_backup = here.last_backup;
-            backup.library_id = here.library_id.or(backup.library_id);
+            // (the library stays the same one, unless the backup is another library's: then the id is the backup's)
+            if !adopt_backup_id {
+                backup.library_id = here.library_id.or(backup.library_id);
+            }
         }
         None => {
             backup.backup_dir = None;
@@ -826,12 +866,6 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
 
     // the settings and the lineage are made, not copied
     let mut notes = Vec::new();
-    if has(SETTINGS_FILE) {
-        match merge_settings(dir, backup, &partial)? {
-            Some(bytes) => staged.push(Staged { path: SETTINGS_FILE.to_string(), folder: false, bytes, files: 1 }),
-            None => notes.push(format!("{SETTINGS_FILE} in the backup can't be used, so the library's own settings stay.")),
-        }
-    }
     let backup_chain = lineage::read(backup).unwrap_or_else(|why| {
         notes.push(format!("the backup's lineage is not used: {why}"));
         None
@@ -840,6 +874,21 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
         notes.push(format!("the library's lineage is not used: {why}"));
         None
     });
+    let relation = Relation {
+        library_chain: inplace_chain.clone(),
+        backup_chain: backup_chain.clone(),
+        library_id: crate::library::settings_in(dir).ok().flatten().and_then(|s| s.library_id).filter(|id| !id.is_empty()),
+        backup_id: backup_settings(backup).and_then(|s| s.library_id).filter(|id| !id.is_empty()),
+        backup_next: manifest.as_ref().and_then(|m| m.next_photo),
+        library_next: crate::db::CatalogDb::open(&dir.join(DB_FILE)).and_then(|db| db.standing()).ok().and_then(|s| s.head_next_photo),
+    };
+    let assessment = relation.assess(relation.library_next);
+    if has(SETTINGS_FILE) {
+        match merge_settings(dir, backup, &partial, assessment.outcome == Outcome::Contradicted)? {
+            Some(bytes) => staged.push(Staged { path: SETTINGS_FILE.to_string(), folder: false, bytes, files: 1 }),
+            None => notes.push(format!("{SETTINGS_FILE} in the backup can't be used, so the library's own settings stay.")),
+        }
+    }
     let chain = restored_lineage(backup_chain.as_ref(), inplace_chain.as_ref(), manifest.as_ref().and_then(|m| m.next_photo))
         .map_err(|why| refused(format!("the lineage of the restored library can't be made: {why}")))?;
     lineage::write(&partial, &chain).map_err(refused)?;
@@ -869,6 +918,8 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
         staged,
         backup_has,
         _live: live,
+        assessment,
+        relation,
     })
 }
 

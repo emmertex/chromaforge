@@ -38,6 +38,8 @@ pub mod restore;
 pub mod restore_apply;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_journal;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_lineage;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
 // db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -2258,6 +2260,9 @@ mod tests_restore;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore_journal;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_lineage;
 #[cfg(test)]
 mod tests_robust;
 #[cfg(test)]

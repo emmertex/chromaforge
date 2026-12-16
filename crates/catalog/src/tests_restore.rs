@@ -11,6 +11,7 @@ use crate::manifest::{self, MANIFEST_FILE};
 use crate::restore::{self, Action, RestoreError, plan_and_stage};
 use crate::restore_apply::{self, apply, finish, pending_restore, roll_back, undo, undo_refusal};
 use crate::restore_journal::{self as rj, Direction, JOURNAL_FILE, JournalState, Restored};
+use crate::restore_lineage;
 use crate::tests_v4::{Scratch, photo};
 use crate::upgrade_backup::CopyControl;
 use crate::*;
@@ -1060,4 +1061,29 @@ fn a_v3_copy_that_is_not_a_catalog_is_refused() {
     assert!(try_copy("foreign", &[("catalog.snap", b"{\"format\":\"someone-elses\",\"version\":3}")]).is_err());
     assert!(try_copy("empty-log", &[("catalog.log", b"")]).is_err(), "nothing in it");
     assert!(try_copy("log-only", &[("catalog.log", b"{\"seq\":1}\n")]).is_err(), "a backup always holds a snapshot or a store");
+}
+
+// ---- the lineage outcome in a plan -----------------------------------------------------------------------------------
+
+#[test]
+fn a_backup_of_the_same_library_is_consistent_and_one_of_another_is_contradicted_and_brings_its_id() {
+    let w = world("rs-outcome");
+    let p = plan(&w);
+    assert_eq!(p.assessment().outcome, restore_lineage::Outcome::Consistent);
+    let manifest = manifest::read(&w.backup).unwrap().unwrap();
+    assert_eq!(p.trim_point(Some(1_000_000)), manifest.next_photo, "the backup's counter, the library's being higher");
+    assert_eq!(p.trim_point(Some(1)), Some(1), "and the library's, being lower");
+    drop(p);
+
+    // another library's backup: no epoch in common, and its own id
+    let other = world("rs-outcome-other");
+    let theirs = CatalogSettings::load(&other.backup).library_id.unwrap();
+    let mine = CatalogSettings::load(&w.lib).library_id.unwrap();
+    assert_ne!(theirs, mine);
+    let foreign = w.lib.join(BACKUPS_DIR).join("another-librarys");
+    copy_tree(&other.backup, &foreign);
+    let p = plan_and_stage(&w.lib, &foreign, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    assert_eq!(p.assessment().outcome, restore_lineage::Outcome::Contradicted);
+    apply(p).unwrap();
+    assert_eq!(CatalogSettings::load(&w.lib).library_id.unwrap(), theirs, "the restored library is the backup's, and says so");
 }
