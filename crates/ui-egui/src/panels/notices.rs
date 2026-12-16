@@ -96,6 +96,10 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 /// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
 /// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // the backup of this quit is being built: its card answers it
+    if app.session.backup_running() {
+        return false;
+    }
     if app.quit_confirmed {
         return closing(app);
     }
@@ -252,7 +256,7 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.session.backup_running() {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }

@@ -1469,7 +1469,12 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
-        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+        if self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.quit_drain.is_some()
+            || self.session.backup_running()
+            || self.session.library.is_none()
+        {
             return false;
         }
         // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)

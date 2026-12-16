@@ -1250,6 +1250,12 @@ impl Session {
         "sync.take",
     ];
 
+    /// The web build builds no backup beside the session.
+    #[cfg(target_arch = "wasm32")]
+    pub fn backup_running(&self) -> bool {
+        false
+    }
+
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
@@ -1258,7 +1264,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some()
             && (spec.journal || id.starts_with("catalog.") || Self::WRITES_BESIDE_THE_JOURNAL.contains(&id))
-            && id != "catalog.info"
+            && !matches!(id, "catalog.info" | "activity.cancel")
         {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
         }
