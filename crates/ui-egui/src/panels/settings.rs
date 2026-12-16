@@ -2520,6 +2520,9 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
+    if app.session.backup_running() {
+        return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
+    }
     Ok(())
 }
 

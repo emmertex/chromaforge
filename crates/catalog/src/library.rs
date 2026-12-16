@@ -367,7 +367,8 @@ impl Journal {
                 seq: Some(seq),
                 generation: db.standing().ok().map(|s| s.generation),
                 next_photo: Some(catalog.next_photo_id()),
-                next_photo_exact: true,
+                // (the log, copied with the store and not yet replayed here, may hold photos past this)
+                next_photo_exact: log.as_ref().is_none_or(Vec::is_empty),
             };
             let kept = keep_before_upgrade(dir, stored, point)?;
             report.upgrade_backup = Some(kept);
@@ -1002,6 +1003,12 @@ impl Journal {
         self.snapshot(catalog)?;
         let db = self.db.as_mut().ok_or_else(no_db)?;
         let store_ok = db.check_integrity()?;
+        self.check_records(catalog, store_ok)
+    }
+
+    /// The part of [`Journal::check_integrity`] after the store's own check of its pages: counts and references.
+    fn check_records(&mut self, catalog: &Catalog, store_ok: bool) -> Result<IntegrityReport> {
+        let db = self.db.as_mut().ok_or_else(no_db)?;
         let stored_photos = db.photo_count()?;
         let dangling_refs = catalog
             .albums()
@@ -1173,6 +1180,21 @@ impl Journal {
             return Ok(());
         }
         let r = self.check_integrity(catalog)?;
+        Self::refuse_failed(r)
+    }
+
+    /// [`Journal::test_before_backup`] for a backup built beside the app: the counts and references here, on the caller's
+    /// thread, where they are quick; the store's pages are checked on the copy by the backup's job, which is not.
+    pub fn test_records_before_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.test_integrity {
+            return Ok(());
+        }
+        self.snapshot(catalog)?;
+        let r = self.check_records(catalog, true)?;
+        Self::refuse_failed(r)
+    }
+
+    fn refuse_failed(r: IntegrityReport) -> Result<()> {
         if !r.ok() {
             return Err(CatalogError::Corrupt(format!(
                 "integrity test failed before the backup, so none was made and the earlier backups are kept: {r:?}"

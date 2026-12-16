@@ -166,3 +166,24 @@ fn calling_a_quit_off_forgets_what_it_answered_about_the_backup() {
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// While the card is up the quit is under way: a system quit keeps waiting for it, another close asks nothing, and
+/// catalogs can't be switched under it.
+#[test]
+fn a_quit_under_way_is_not_answered_again_while_the_backup_is_built() {
+    let (dir, mut h) = app_with_backup_due("bk24-system-quit", 8, None);
+    let ctx = egui::Context::default();
+    assert_eq!(crate::panels::notices::system_quit(&mut h.app, &ctx, true), crate::panels::notices::SystemQuit::Wait);
+    h.step();
+    h.app.session.hold_backup_start(true);
+    click(&mut h, "button:quitBackUp");
+    assert!(h.app.session.backup_running());
+    assert_eq!(crate::panels::notices::system_quit(&mut h.app, &ctx, false), crate::panels::notices::SystemQuit::Wait);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    assert!(h.app.quit_prompt.is_none(), "no second question behind the card: {:?}", h.app.quit_prompt);
+    assert!(crate::panels::settings::can_switch_library(&h.app).is_err());
+    h.app.session.hold_backup_start(false);
+    assert!(h.step_until(T, |h| !h.app.session.backup_running()));
+    let _ = h.app.session.close_library();
+    let _ = std::fs::remove_dir_all(&dir);
+}

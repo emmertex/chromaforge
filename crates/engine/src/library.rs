@@ -1330,6 +1330,12 @@ impl Session {
     }
 
     fn persist_inner(&mut self) -> Result<()> {
+        // (a backup is copying the catalog's files: what changes meanwhile stays queued and is written when it has ended,
+        // whatever made the change; closing the library stops the backup first, then writes)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some() {
+            return Ok(());
+        }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             let mut appended = lib.journal.append(&self.pending_log);
@@ -2088,7 +2094,7 @@ impl Session {
         self.quiesce_for_backup()?;
         // (the backup made when the app quits is preceded by the integrity test, as `catalog.backupIfDue` is)
         if reason == lcc_catalog::manifest::Reason::Exit {
-            self.with_catalog_journal(|j, c| j.test_before_backup(c, &settings))?;
+            self.with_catalog_journal(|j, c| j.test_records_before_backup(c, &settings))?;
         }
         let keep = settings.keep_backups;
         let job = self.with_catalog_journal(|j, c| j.backup_prepare(c, &root, keep, reason))?;

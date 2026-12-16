@@ -1304,14 +1304,18 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some()
             && (spec.journal || id.starts_with("catalog.") || Self::WRITES_BESIDE_THE_JOURNAL.contains(&id))
-            && id != "catalog.info"
+            && !matches!(id, "catalog.info" | "activity.cancel")
         {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
         }
         // the library is closed for a restore, which is the only thing that runs until it is open again
         #[cfg(not(target_arch = "wasm32"))]
         // (a library a restore left closed can still be asked what backups it has)
-        if self.restoring.is_some() && !id.starts_with("catalog.restore") && !(id == "catalog.backups" && self.restore_stopped().is_some()) {
+        if self.restoring.is_some()
+            && !id.starts_with("catalog.restore")
+            && id != "activity.cancel"
+            && !(id == "catalog.backups" && self.restore_stopped().is_some())
+        {
             return Err(self.closed_for_restore(id));
         }
         // a command that validates the photos a call names isn't held back by the selection

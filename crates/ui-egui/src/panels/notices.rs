@@ -102,6 +102,10 @@ pub fn may_close(app: &mut LccApp) -> bool {
         app.quit_after_restore = true;
         return false;
     }
+    // the backup of this quit is being built: its card answers it
+    if app.session.backup_running() {
+        return false;
+    }
     if app.quit_confirmed {
         return closing(app);
     }
@@ -258,7 +262,7 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore {
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore && !app.session.backup_running() {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }

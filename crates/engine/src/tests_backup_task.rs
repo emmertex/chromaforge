@@ -187,3 +187,39 @@ fn commands_that_write_beside_the_journal_wait_for_the_backup() {
     assert_eq!(finish(&mut s), BackupEvent::Cancelled);
     s.close_library().unwrap();
 }
+
+/// What changes the catalog while it is copied, however it was made, is written when the backup has ended.
+#[test]
+fn changes_made_while_the_catalog_is_copied_are_written_afterwards() {
+    let (src, lib, mut s) = heavy_library("bk23-held-writes");
+    s.persist().unwrap();
+    let log = || std::fs::read(lib.join("catalog.log")).unwrap_or_default();
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    let before = log();
+    // (a change that reaches the save without going through a command)
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["one\ntwo".to_string()];
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    assert_eq!(s.split_multiline_keywords(), 1);
+    s.persist().unwrap();
+    assert_eq!(log(), before, "held");
+    s.hold_backup_start(false);
+    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    s.persist().unwrap();
+    s.flush_catalog().unwrap();
+    assert_ne!(log(), before, "written once it is over");
+    s.close_library().unwrap();
+}
+
+/// A task can be stopped while a backup is built.
+#[test]
+fn stopping_a_task_is_not_held_by_a_backup() {
+    let (src, _lib, mut s) = heavy_library("bk23-stop");
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    s.execute("activity.cancel", &json!({"all": true})).unwrap();
+    assert_eq!(finish(&mut s), BackupEvent::Cancelled, "Stop all stops the backup too");
+    s.close_library().unwrap();
+}
