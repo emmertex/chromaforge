@@ -237,6 +237,8 @@ impl Session {
         self.faces.library_changed();
         self.ml.library_changed();
         self.skips.library_changed();
+        // (the Immich sync's bases are cached under the file's path, which a restore leaves the same)
+        self.remote.sync.clear();
     }
 
     /// Restore the open library in place from `backup`, the whole of it: close (step 4), plan and stage, apply, open again with

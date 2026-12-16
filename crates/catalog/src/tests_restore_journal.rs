@@ -110,6 +110,11 @@ fn only_a_name_of_the_libraries_table_can_be_moved() {
         "Immich/downloads/photo.jpg",
         "Immich/link/sub/x.json",
         "Immich/link/a.txt",
+        "Immich/publish",
+        "Immich/publish/a.txt",
+        "Immich/publish/sub/a.album",
+        "Immich/sync/a.json",
+        "Immich/thumbs",
         "Interop/archive.json",
         "somefile.tmp",
     ] {
@@ -126,6 +131,8 @@ fn only_a_name_of_the_libraries_table_can_be_moved() {
         "sync",
         "thumbs",
         "Immich/link/a.json",
+        "Immich/sync",
+        "Immich/publish/s-4.album",
         "Interop/lightroom-index.json",
         "genfill",
     ] {

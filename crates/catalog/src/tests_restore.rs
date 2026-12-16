@@ -366,9 +366,15 @@ fn a_chain_is_made_where_the_backup_has_none_and_where_neither_has() {
     let l = restore::restored_lineage(Some(&two), None, None).unwrap();
     assert_eq!(l.epochs[1].fork_at, Some(30), "clamped to be monotone");
     l.check().unwrap();
-    // a backup at a counter below the epoch before it is clamped too
+    // a backup at a counter below the epoch before it brings that one down: its ids from 10 on are issued again
     let l = restore::restored_lineage(Some(&two), None, Some(10)).unwrap();
-    assert_eq!(l.epochs[1].fork_at, Some(30));
+    assert_eq!((l.epochs[0].fork_at, l.epochs[1].fork_at), (Some(10), Some(10)));
+    l.check().unwrap();
+    // at the epoch before it, and one past it, the earlier fork stands
+    for (at, first) in [(30, 30), (31, 30)] {
+        let l = restore::restored_lineage(Some(&two), None, Some(at)).unwrap();
+        assert_eq!((l.epochs[0].fork_at, l.epochs[1].fork_at), (Some(first), Some(at)), "at {at}");
+    }
     // a chain that is as long as a chain may be is refused
     let full = lineage::Lineage {
         epochs: (0..lineage::MAX_EPOCHS)
@@ -1311,4 +1317,18 @@ fn the_newest_restore_and_where_a_library_stands_are_read_without_the_library_be
     assert_eq!(restore_apply::latest_restore(&w.lib).unwrap().as_deref(), Some(stamp.as_str()), "the committed record is in the folder");
     restore_apply::retire_committed(&w.lib, &lock_back).unwrap();
     assert_eq!(restore_apply::latest_restore(&w.lib).unwrap().as_deref(), Some(stamp.as_str()), "and once filed away");
+}
+
+/// What Immich remembers is keyed to the catalog (the sync's bases, the album of a collection's id), so it goes aside with
+/// it; and a backup with no manifest still has a trim point, read from its staged store.
+#[test]
+fn a_restore_sets_immich_memory_aside_and_reads_the_counter_of_a_backup_with_no_manifest() {
+    let w = world_with("rs-immich", &[("Immich/sync/acct.json", b"bases"), ("Immich/publish/s-4.album", b"album 4")]);
+    std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+    let p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    for path in ["Immich/sync", "Immich/publish/s-4.album"] {
+        assert!(p.targets().iter().any(|t| t.path == path && t.kind == rj::Kind::SetAside), "{path}: {:?}", p.targets());
+    }
+    assert!(!p.targets().iter().any(|t| t.path.starts_with("Immich/downloads")), "the server's files stay");
+    assert!(p.assessment().trim_point.is_some(), "the store's own counter: {:?}", p.assessment());
 }

@@ -362,6 +362,14 @@ pub struct Relation {
 }
 
 impl Relation {
+    /// The library's last recorded fork, where the backup has no chain to be compared with it ([`CacheJob::reissued_from`]).
+    pub(crate) fn reissued_from(&self) -> Option<u64> {
+        if self.backup_chain.is_some() {
+            return None;
+        }
+        self.library_chain.as_ref().and_then(|c| c.epochs.iter().rev().find_map(|e| e.fork_at))
+    }
+
     /// The assessment of the two histories, with `library_next` as the library's counter.
     pub fn assess(&self, library_next: Option<u64>) -> Assessment {
         let library = restore_lineage::Side { chain: self.library_chain.as_ref(), library_id: self.library_id.as_deref(), next_photo: library_next };
@@ -505,10 +513,10 @@ fn merged_settings(dir: &Path, mut backup: CatalogSettings, adopt_backup_id: boo
 
 /// The chain the restored library carries: the backup's with its current epoch closed at the backup's `next_photo`, and a
 /// fresh epoch after it; a backup with no chain closes the library's own current epoch instead; with neither it is two
-/// fresh epochs, the first closed. `forkAt` never goes below the one before it. A backup whose `next_photo` is not known
-/// closes at the lowest value the chain allows: nothing is then claimed about the ids after it.
+/// fresh epochs, the first closed. `forkAt` never goes down along the chain, so where the backup's `next_photo` is below
+/// an earlier one, the earlier ones come down to it: the restored library issues those ids again, and no epoch may say they
+/// are shared. A backup whose `next_photo` is not known closes at the lowest value the chain allows.
 pub(crate) fn restored_lineage(backup: Option<&Lineage>, inplace: Option<&Lineage>, backup_next: Option<u64>) -> Result<Lineage, String> {
-    let at = backup_next.unwrap_or(0);
     let mut chain = match (backup, inplace) {
         (Some(b), _) => b.clone(),
         (None, Some(i)) => i.clone(),
@@ -517,8 +525,17 @@ pub(crate) fn restored_lineage(backup: Option<&Lineage>, inplace: Option<&Lineag
     if chain.epochs.len() >= MAX_EPOCHS {
         return Err("the chain is as long as a chain may be".into());
     }
-    let before = chain.epochs.iter().rev().find_map(|e| e.fork_at).unwrap_or(0);
-    let fork = at.max(before);
+    let fork = match backup_next {
+        // (the restored library issues its ids from `at` again: no epoch before it may say it shares more than that)
+        Some(at) => {
+            for epoch in &mut chain.epochs {
+                epoch.fork_at = epoch.fork_at.map(|f| f.min(at));
+            }
+            at
+        }
+        None => chain.epochs.iter().rev().find_map(|e| e.fork_at).unwrap_or(0),
+    };
+    let at = backup_next.unwrap_or(0);
     match chain.epochs.last_mut() {
         Some(last) => last.fork_at = Some(fork),
         None => {
@@ -578,6 +595,29 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>) ->
     // device-sync state and the Immich cursors are tied to the catalog, not to the files
     if here("sync")? {
         aside.push("sync".to_string());
+    }
+    // (the Immich sync's bases say what the catalog held: against a restored catalog, older values would look like the
+    // user's edits and be sent to the server)
+    if here("Immich/sync")? {
+        aside.push("Immich/sync".to_string());
+    }
+    // (the album remembered for a collection is keyed by an id the restored catalog may give to another collection)
+    let publish = dir.join("Immich/publish");
+    if fs::symlink_metadata(&publish).is_ok_and(|m| m.is_dir())
+        && crate::upgrade_backup::inside_real_folders(dir, "Immich/publish/x")
+        && let Ok(rd) = fs::read_dir(&publish)
+    {
+        for (seen, item) in rd.enumerate() {
+            if seen >= MAX_ENTRIES {
+                return Err(refused(format!("Immich/publish holds more than {MAX_ENTRIES} entries, more than a restore reads")));
+            }
+            let Ok(item) = item else { continue };
+            if let Some(n) = item.file_name().to_str()
+                && name_matches("*.album", n)
+            {
+                aside.push(format!("Immich/publish/{n}"));
+            }
+        }
     }
     let link = dir.join("Immich/link");
     if fs::symlink_metadata(&link).is_ok_and(|m| m.is_dir())
@@ -887,7 +927,10 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let mut notes = Vec::new();
     // (the closed library's store, read without writing: its head record's counter, a lower bound)
     let library_next = crate::db::CatalogDb::open(&dir.join(DB_FILE)).and_then(|db| db.standing()).ok().and_then(|s| s.head_next_photo);
-    let relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
+    let mut relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
+    // (a backup with no manifest: its counter is the staged store's, a lower bound, which only ever trims more. A v3 copy has
+    // no store to ask, and stays unknown)
+    relation.backup_next = relation.backup_next.or(restored.next_photo);
     let assessment = relation.assess(relation.library_next);
     if has(SETTINGS_FILE) {
         match merge_settings(dir, backup, &partial, assessment.outcome == Outcome::Contradicted)? {
@@ -895,7 +938,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
             None => notes.push(format!("{SETTINGS_FILE} in the backup can't be used, so the library's own settings stay.")),
         }
     }
-    let chain = restored_lineage(relation.backup_chain.as_ref(), relation.library_chain.as_ref(), manifest.as_ref().and_then(|m| m.next_photo))
+    let chain = restored_lineage(relation.backup_chain.as_ref(), relation.library_chain.as_ref(), relation.backup_next)
         .map_err(|why| refused(format!("the lineage of the restored library can't be made: {why}")))?;
     lineage::write(&partial, &chain).map_err(refused)?;
     let meta = fs::symlink_metadata(partial.join(lineage::LINEAGE_FILE)).map_err(|e| io_refused("the staged lineage can't be read", &e))?;

@@ -261,10 +261,12 @@ pub fn valid_path(path: &str) -> Result<(), String> {
     match class_of(first) {
         None => Err("is not a name of the library's table".into()),
         Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside) => Err("is not something a restore moves".into()),
-        // what other programs hold is never moved but for the two files of it that the table names
+        // what other programs hold is never moved but for the files of it named here: the app's own records of them
         Some(Class::Foreign) => match parts.as_slice() {
             ["Interop", "lightroom-index.json"] => Ok(()),
             ["Immich", "link", file] if crate::library_files::name_matches("*.json", file) => Ok(()),
+            ["Immich", "sync"] => Ok(()),
+            ["Immich", "publish", file] if crate::library_files::name_matches("*.album", file) => Ok(()),
             _ => Err("holds files that belong to other programs".into()),
         },
         Some(_) => Ok(()),

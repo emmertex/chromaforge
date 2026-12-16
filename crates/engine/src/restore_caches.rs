@@ -126,6 +126,11 @@ fn scanned(job: &CacheJob<'_>, magic: [u8; 4], tag: &str, faces: bool) -> Result
         if !below(job.limit, *id) {
             continue;
         }
+        // (an id issued again since the library's fork: only the backup's own set, added below, or a face region in the
+        // restored catalog says the mark is of this photo)
+        if job.reissued_from.is_some_and(|from| *id >= from) && !(faces && fact.has_face_region) {
+            continue;
+        }
         let dropped_by_face_rule = faces && !fact.has_face_region && if theirs.is_some() { !backing.contains(id) } else { embedded.contains(id) };
         if !dropped_by_face_rule {
             result.insert(*id);

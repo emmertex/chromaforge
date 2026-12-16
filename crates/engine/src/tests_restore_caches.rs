@@ -40,7 +40,7 @@ fn go(lib: &Path, name: &str, backup: Option<&Path>, limit: Option<u64>, facts: 
     let out = scratch.join("out.bin");
     let _ = std::fs::remove_file(&out);
     let inplace = lib.join(name);
-    let r = EngineCaches.rework(&CacheJob { name, library: lib, inplace: &inplace, backup, out: &out, limit, facts });
+    let r = EngineCaches.rework(&CacheJob { name, library: lib, inplace: &inplace, backup, out: &out, limit, reissued_from: None, facts });
     (r, Run { out })
 }
 
@@ -249,4 +249,52 @@ fn hostile_cache_files_are_refused_not_trimmed() {
     let (r, run) = go(d.path(), "face-scanned.bin", None, Some(2), &facts(), scratch.path());
     assert!(r.is_ok());
     assert_eq!(scanned_ids(&run.out, *SCAN_MAGIC, SCAN_TAG), vec![1]);
+}
+
+/// A backup with no chain, against a library that recorded a fork: from there up, an id may name another photo in the
+/// backup, so a mark is kept only where the backup's own set or a face region in the restored catalog backs it.
+#[test]
+fn a_scan_mark_from_the_librarys_fork_on_needs_something_to_back_it() {
+    let (d, scratch, bk) = (dir("fork"), dir("fork-out"), dir("fork-bk"));
+    scanned_file(&d.join("face-scanned.bin"), *SCAN_MAGIC, SCAN_TAG, &[1, 2, 3]);
+    scanned_file(&bk.join("face-scanned.bin"), *SCAN_MAGIC, SCAN_TAG, &[]);
+    let out = scratch.join("out.bin");
+    let inplace = d.join("face-scanned.bin");
+    let backup = bk.join("face-scanned.bin");
+    let (name, library, facts) = ("face-scanned.bin", d.path(), facts());
+    let kept = |from: Option<u64>| {
+        let _ = std::fs::remove_file(&out);
+        let job =
+            CacheJob { name, library, inplace: &inplace, backup: Some(&backup), out: &out, limit: Some(100), reissued_from: from, facts: &facts };
+        match EngineCaches.rework(&job).unwrap() {
+            CacheResult::Unchanged => vec![1, 2, 3],
+            _ => scanned_ids(&out, *SCAN_MAGIC, SCAN_TAG),
+        }
+    };
+    // 2 has no face region and is not the backup's, fork or no fork; 1 and 3 have one, so they stay from any fork
+    assert_eq!(kept(None), vec![1, 3]);
+    assert_eq!(kept(Some(1)), vec![1, 3]);
+    // the focus record has no face to go by: from the fork on, only the backup's own marks stay
+    scanned_file(&d.join("focus-scanned.bin"), *b"LCFP", &lcc_meta::focus::decoder_tag(), &[1, 2, 3]);
+    scanned_file(&bk.join("focus-scanned.bin"), *b"LCFP", &lcc_meta::focus::decoder_tag(), &[3]);
+    let inplace = d.join("focus-scanned.bin");
+    let backup = bk.join("focus-scanned.bin");
+    for (from, expect) in [(None, vec![1, 2, 3]), (Some(2), vec![1, 3]), (Some(3), vec![1, 2, 3]), (Some(4), vec![1, 2, 3])] {
+        let _ = std::fs::remove_file(&out);
+        let job = CacheJob {
+            name: "focus-scanned.bin",
+            library,
+            inplace: &inplace,
+            backup: Some(&backup),
+            out: &out,
+            limit: Some(100),
+            reissued_from: from,
+            facts: &facts,
+        };
+        let got = match EngineCaches.rework(&job).unwrap() {
+            CacheResult::Unchanged => vec![1, 2, 3],
+            _ => scanned_ids(&out, *b"LCFP", &lcc_meta::focus::decoder_tag()),
+        };
+        assert_eq!(got, expect, "from {from:?}");
+    }
 }

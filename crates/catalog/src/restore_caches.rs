@@ -98,6 +98,9 @@ pub struct CacheJob<'a> {
     /// The trim point: ids below it may be kept (`None`: not defined, every entry is checked against the catalog over the whole
     /// range).
     pub limit: Option<u64>,
+    /// The backup has no chain and the library's records a fork: ids from there up may name other photos in the backup than
+    /// the library's of the same number, so a record with nothing else to back it (a scan mark) is not kept for them.
+    pub reissued_from: Option<u64>,
     pub facts: &'a Facts,
 }
 
@@ -216,6 +219,7 @@ impl Plan {
                 backup: replace.then_some(staged_file.as_path()),
                 out: &out,
                 limit,
+                reissued_from: self.relation.reissued_from(),
                 facts: &facts,
             };
             let result = ops.rework(&job).unwrap_or_else(CacheResult::Unloadable);
