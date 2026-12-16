@@ -25,6 +25,10 @@ ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, fea
 half = { workspace = true, optional = true }
 sha2 = { workspace = true }
 
+# the file system's own name for a file on Windows (volume serial number and file index): two links to one library
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }
+
 [dev-dependencies]
 lcc-testkit = { workspace = true }
 half = { workspace = true }

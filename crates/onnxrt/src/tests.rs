@@ -1,6 +1,9 @@
 use super::*;
 
 /// The tests that change the saved library path take this lock: the path is process-wide state.
+///
+/// The tests that load the runtime take it too: the library that is loaded comes from the saved path, so a test
+/// that changed the path must not run beside a test that loads the library (#2330).
 static LIBRARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Protobuf writers for a tiny ONNX model (the field numbers are ONNX's `onnx.proto`).
@@ -284,6 +287,7 @@ fn version_comes_from_the_build_info() {
 
 #[test]
 fn hostile_model_files_are_errors() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("onnxrt-hostile-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let empty = dir.join("empty.onnx");
@@ -306,11 +310,15 @@ fn hostile_model_files_are_errors() {
 }
 
 /// The library for the tests that run a model, or a skip.
+///
+/// The lock is held while the library is loaded: the library that is loaded is the one the saved path names, so a
+/// test that changes the saved path must not run at the same time (#2330).
 fn library() -> Option<&'static Runtime> {
     if !compiled_in() {
         lcc_testkit::skip!(Feature, "built without the `ort` feature");
         return None;
     }
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match runtime() {
         Ok(rt) => Some(rt),
         Err(e) => {

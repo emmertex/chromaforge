@@ -3516,7 +3516,7 @@
   "The catalog is empty: the imported catalog's photos, collections and edits become its first.": "Der Katalog ist leer: Fotos, Sammlungen und Bearbeitungen des importierten Katalogs werden seine ersten.",
   "The catalog is shared from the other device, so this device starts from a new, empty catalog. This one has photos.": "Der Katalog wird vom anderen Gerät geteilt, daher beginnt dieses Gerät mit einem neuen, leeren Katalog. Dieser hier enthält Fotos.",
   "The catalog passed the integrity test": "Der Katalog hat die Integritätsprüfung bestanden",
-  "The check above is about the library in use now; the one just saved is in use from the next start of {app}.": "Die Prüfung oben betrifft die gerade verwendete Bibliothek; die soeben gespeicherte wird ab dem nächsten Start der App verwendet.",
+  "The check above is about the library in use now; the one just saved is in use from the next start of {app}.": "Die Prüfung oben betrifft die gerade verwendete Bibliothek; die soeben gespeicherte wird ab dem nächsten Start von {app} verwendet.",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Die angekreuzten Einstellungen des aktiven Fotos werden auf das Originalfoto und die virtuellen Kopien übertragen",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Die angekreuzten Einstellungen der aktuellen Bearbeitung werden auf jeden Schnappschuss des Fotos angewendet",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Die Konvertierung oder das Schreiben des DNG ist fehlgeschlagen (das Protokoll nennt den Grund): Jedes wurde als seine Raw-Kopie importiert.",

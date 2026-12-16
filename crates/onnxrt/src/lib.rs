@@ -114,26 +114,52 @@ pub fn library_change_pending() -> bool {
 }
 
 /// Whether two paths name the same file: the same path, or two paths to one file.
+///
+/// The file system says what a file is, not its name: a hard link or a symlink to the loaded library is the same
+/// library, and on Windows the canonical path alone cannot tell (two links have two names).
 fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    // the same file under another name (a hard link, a symlink): compare what the file system says about it
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b))
-            && a.dev() == b.dev()
-            && a.ino() == b.ino()
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // on ReFS two files can share the 64-bit file index, so the lengths are compared first
+        if ma.len() != mb.len() {
+            return false;
+        }
+        #[cfg(windows)]
         {
-            return true;
+            if file_ids(a, b).is_ok_and(|(ia, ib)| same_file_id(ia, ib)) {
+                return true;
+            }
+        }
+        // elsewhere the canonical path is what says whether two paths name one file
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y || x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
         }
     }
-    // elsewhere the canonical path is what says whether two paths name one file
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+}
+
+/// The volume serial number and the file index of a file on Windows: what the file system calls it.
+#[cfg(windows)]
+fn file_ids(a: &Path, b: &Path) -> std::io::Result<((u64, u64), (u64, u64))> {
+    use winapi_util::{Handle, file::information};
+    let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
+    let (ia, ib) = (information(&ha)?, information(&hb)?);
+    Ok(((ia.volume_serial_number(), ia.file_index()), (ib.volume_serial_number(), ib.file_index())))
+}
+
+/// A file index of 0 is not a valid identity.
+#[cfg(windows)]
+fn same_file_id(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.1 != 0 && b.1 != 0 && a == b
 }
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]

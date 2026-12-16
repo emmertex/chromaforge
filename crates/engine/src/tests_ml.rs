@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::ml::{Output, ROW_KIND, ROW_LABEL};
 
+/// The test that changes the saved ONNX Runtime path takes this lock: the path is process-wide state, and the
+/// library that is loaded comes from it (#2330).
+static ONNX_LIBRARY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn wait_for(mut cond: impl FnMut() -> bool) {
     let start = Instant::now();
     while !cond() {
@@ -1008,6 +1012,7 @@ fn ai_keywords_run_in_the_background_and_finish_through_the_pump() {
 /// library cannot be swapped, so the answer says the choice waits for the next start (#2330).
 #[test]
 fn the_chosen_onnx_runtime_library_is_saved_and_the_restart_is_reported() {
+    let _g = ONNX_LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let d = temp_dir("onnx-library");
     let library = d.join("onnxruntime.dll");
     std::fs::write(&library, b"").unwrap();
