@@ -225,6 +225,46 @@ fn forward_todo(t: &Target, w: Where) -> Result<Forward, String> {
     }
 }
 
+/// The restored file is in place and the original it replaced is nowhere: only a `before-restore` folder that lost files
+/// reads this way. It is told from an original that never moved (its staged copy, or all of the staging, gone missing) by
+/// the staging folder still being there and by the file in the library having the size and file count that were staged.
+fn installed_without_original(dir: &Path, journal: &RestoreJournal, t: &Target, w: Where) -> bool {
+    t.original
+        && t.kind.installs()
+        && w.lib
+        && !w.staged
+        && !w.aside
+        && exists(&journal.staged_dir(dir)).unwrap_or(false)
+        && weigh(&dir.join(&t.path), t.folder).is_ok_and(|held| held == (t.bytes, t.files))
+}
+
+/// [`forward_todo`], where a finish also accepts a restored file whose original was deleted since: the restore is what is
+/// there, and finishing it is the way out, since a roll back no longer has what to put back.
+fn forward_step(dir: &Path, journal: &RestoreJournal, t: &Target) -> Result<Forward, String> {
+    let w = where_of(dir, journal, t)?;
+    if installed_without_original(dir, journal, t, w) {
+        return Ok(Forward { abandon: false, aside: false, install: false });
+    }
+    forward_todo(t, w)
+}
+
+/// Looked at before a first roll back records itself or moves anything: every original it is to put back is somewhere. Path by
+/// path a `before-restore` folder that was deleted reads like a roll back half done, so the roll back would leave a library
+/// that is part restored and part not, and call it done.
+fn originals_to_put_back(dir: &Path, journal: &RestoreJournal) -> Result<(), String> {
+    for t in journal.targets.iter().filter(|t| t.original) {
+        let w = where_of(dir, journal, t)?;
+        let still_there = w.aside || (w.lib && !installed_without_original(dir, journal, t, w));
+        if !still_there {
+            return Err(format!(
+                "What this restore set aside is no longer all in `before-restore {}` ({} is missing), so it can't be rolled back. Finish it instead.",
+                journal.stamp, t.path
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What is left to do to take a path back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Backward {
@@ -352,11 +392,15 @@ fn run_forward(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), Strin
     let (aside, staged) = (journal.aside_dir(dir), journal.staged_dir(dir));
     // every path is looked at before the first move: one that can't be placed stops the restore with nothing half done by this call
     for t in &journal.targets {
-        forward_todo(t, where_of(dir, journal, t)?)?;
+        forward_step(dir, journal, t)?;
+    }
+    if !exists(&aside).map_err(|e| e.to_string())? {
+        ctx(fs.create_dir(&aside), || "the set-aside folder can't be made".into())?;
+        ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
     }
     // every original that is replaced or set aside goes into the folder beside, at the same relative path
     for t in &journal.targets {
-        let todo = forward_todo(t, where_of(dir, journal, t)?)?;
+        let todo = forward_step(dir, journal, t)?;
         if todo.abandon {
             abandon(dir, journal, t, fs)?;
         }
@@ -369,7 +413,7 @@ fn run_forward(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), Strin
     ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
     // then the staged files go into place
     for t in journal.targets.iter().filter(|t| t.kind.installs()) {
-        let todo = forward_todo(t, where_of(dir, journal, t)?)?;
+        let todo = forward_step(dir, journal, t)?;
         if todo.install {
             ctx(fs.make_parents(dir, &t.path), || format!("{} can't be put in place", t.path))?;
             ctx(fs.rename(&staged.join(&t.path), &dir.join(&t.path)), || format!("{} can't be put in place", t.path))?;
@@ -466,6 +510,9 @@ fn back(dir: &Path, journal: RestoreJournal, fs: Fs) -> Result<Outcome, RestoreE
     let journal = if journal.direction == Direction::RollingBack {
         journal
     } else {
+        if journal.direction == Direction::Forward {
+            originals_to_put_back(dir, &journal).map_err(refused)?;
+        }
         // from here only the undoing is offered: a finish is refused
         let going = RestoreJournal { direction: Direction::RollingBack, ..journal };
         fs.write_journal(dir, &going).map_err(|e| incomplete(dir, format!("the roll back can't be recorded: {e}")))?;

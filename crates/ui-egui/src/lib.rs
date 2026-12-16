@@ -1473,6 +1473,10 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
+        // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
+        if self.session.restore_running() {
+            return true;
+        }
         if self.quit_confirmed
             || self.quit_prompt.is_some()
             || self.quit_drain.is_some()

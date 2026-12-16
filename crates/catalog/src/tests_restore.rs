@@ -1037,6 +1037,39 @@ fn a_file_made_at_a_set_aside_path_does_not_stop_a_finish_a_roll_back_or_an_undo
     assert!(tree(&w.lib).keys().any(|k| k.starts_with("restore-abandoned/")), "the stray file is kept, out of the way");
 }
 
+/// A `before-restore` folder deleted while a restore is half way: a roll back has nothing to put back and says so without
+/// writing anything, and a finish ends the restore once a file of it is in.
+#[test]
+fn a_roll_back_without_what_was_set_aside_is_refused_and_a_finish_completes() {
+    let template = world("rs-aside-gone");
+    let mut finished = 0;
+    for at in 1..200 {
+        let w = template.fresh_copy(&format!("rs-aside-gone-{at}"));
+        if !crash_at(&w, at) {
+            break;
+        }
+        if rj::state(&w.lib) != JournalState::Present(Direction::Forward) {
+            continue;
+        }
+        let j = rj::read(&w.lib).unwrap().expect("a journal");
+        let aside = w.lib.join(format!("before-restore {}", j.stamp));
+        // (the originals are lost only once one of them has been moved)
+        if !j.targets.iter().any(|t| t.original && aside.join(&t.path).exists()) {
+            continue;
+        }
+        std::fs::remove_dir_all(&aside).unwrap();
+        let before = tree(&w.lib);
+        let e = roll_back(&w.lib, &lock(&w.lib)).expect_err("refused");
+        assert!(e.to_string().contains("can't be rolled back. Finish it instead"), "op {at}: {e}");
+        assert_eq!(tree(&w.lib), before, "op {at}: nothing moved, nothing recorded");
+        finish(&w.lib, &lock(&w.lib)).unwrap_or_else(|e| panic!("op {at}: finish: {e}"));
+        assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed), "op {at}");
+        the_restored_files_are_the_backups(&w);
+        finished += 1;
+    }
+    assert!(finished > 5, "{finished} crash points had something set aside");
+}
+
 #[test]
 fn a_path_that_cannot_be_placed_stops_a_finish_before_it_moves_anything() {
     let w = world("rs-prevalidate");

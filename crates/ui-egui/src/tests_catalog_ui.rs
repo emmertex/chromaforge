@@ -480,6 +480,9 @@ fn the_restore_window_lists_the_backups_and_restores_beside_the_session() {
 
     app.run("catalog.restoreStart", json!({"backup": backup, "keepCaches": true, "confirm": true})).unwrap();
     assert!(app.session.restore_running() && app.session.library.is_none(), "the library is closed while the task runs");
+    // on macOS the close button leaves the app running, so during a restore it does nothing rather than quit
+    #[cfg(target_os = "macos")]
+    assert!(app.close_opens_catalogs() && !app.quit_after_restore);
     // a quit waits for the restore rather than put up a question nobody can see
     assert!(!crate::panels::notices::may_close(&mut app));
     assert!(app.quit_after_restore && app.quit_prompt.is_none());
