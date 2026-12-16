@@ -2698,8 +2698,8 @@ impl LccApp {
         self.control_rx = Some(rx);
     }
 
-    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup holds the
-    /// rest of the frame, or a script watching its card would wait until it had ended.
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup or restore
+    /// holds the rest of the frame, or a script watching its card would wait until it had ended.
     fn screenshots(&mut self, ctx: &egui::Context) {
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
@@ -3016,6 +3016,7 @@ impl LccApp {
         // a restore being made: the session holds no library until it ends, and what the frame would do waits
         #[cfg(not(target_arch = "wasm32"))]
         if restore_ui::hold(self, ctx) {
+            self.screenshots(ctx);
             return;
         }
         self.renderer.poll(ctx, &mut self.session);
