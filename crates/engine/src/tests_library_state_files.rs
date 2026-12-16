@@ -11,11 +11,11 @@ use serde_json::json;
 
 use crate::Session;
 
-fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
+pub(crate) fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lc-statefiles-{tag}"))
 }
 
-fn write_png(path: &Path, seed: u8) {
+pub(crate) fn write_png(path: &Path, seed: u8) {
     let (w, h) = (16usize, 12usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 13) as u8, seed, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
@@ -24,7 +24,7 @@ fn write_png(path: &Path, seed: u8) {
 }
 
 /// The names directly in `dir`, sorted.
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
@@ -38,7 +38,7 @@ fn unclassified(dir: &Path) -> Vec<String> {
 /// A library on disk that has been used for what writes files beside the catalog: import, prefs, presets, watched
 /// folders, a publish service, a taught object, a person's role, an imported profile, an unfinished import and the
 /// view. Returns the sources folder (the library's backups are kept in it), the library folder and the session.
-fn used_library(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session) {
+pub(crate) fn used_library(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session) {
     let src = temp_dir(&format!("{tag}-src"));
     let lib = temp_dir(&format!("{tag}-lib"));
     let paths: Vec<String> = (0..2)
