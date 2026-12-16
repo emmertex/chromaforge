@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-12-11 (post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
+Snapshot: 2026-12-16 (post-GPL conversion; Open questions added 2026-12-05; GPL-compatible adoption in core 2026-12-11, #2043). Source of truth: `Cargo.toml`, `NOTICE`, `LICENSE*`, per-file headers. Inventory only, not legal advice.
 
 ## Rules
 
@@ -14,6 +14,7 @@ Snapshot: 2026-12-11 (post-GPL conversion; Open questions added 2026-12-05; GPL-
 ## Contributor consent
 
 - `@Kaan88`: consents to `GPL-3.0-or-later` for own original contributions.
+- `@blwfish`: consents to `GPL-3.0-or-later` for own original contributions.
 
 ## Workspace crates
 
