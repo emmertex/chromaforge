@@ -2556,6 +2556,14 @@ pub(crate) fn photo_corrections(p: &Photo) -> u64 {
     if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
 }
 
+/// `k`'s key with `term` in it when it is not 0.
+fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
+    if term != 0 {
+        k.u64(term);
+    }
+    k.finish()
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -2869,7 +2877,11 @@ impl crate::Session {
             0
         };
         // (and a Content-Aware spot when its network is switched, arrives or goes)
-        let salt = self.media.denoise_salt(id, &settings) ^ models ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots);
+        // (and a linear DNG whose render an update of the app changed)
+        let salt = self.media.denoise_salt(id, &settings)
+            ^ models
+            ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots)
+            ^ crate::linear_dng::cache_term(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -2981,15 +2993,15 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("variant")
             .u64(settings.hash64())
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3120,15 +3132,15 @@ impl crate::Session {
 
     /// Size-independent cache key of a photo's view render (loupe) for its current settings.
     fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("view")
             .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
             .u64(apply_crop as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view

@@ -1047,7 +1047,25 @@ fn stated_color(mut color: ColorData) -> ColorData {
     color
 }
 
+/// The colour tags of a DNG that holds linear (demosaiced) RGB: three samples per pixel, no mosaic.
+fn linear_dng_color<'a>(format: RawFormat, cfa: Option<&Cfa>, cpp: usize, color: &'a ColorData) -> Option<&'a ColorData> {
+    (format == RawFormat::Dng && cfa.is_none() && cpp == 3).then_some(color)
+}
+
+impl RawInfo {
+    /// [`RawImage::linear_dng_color`] of the file this describes.
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+}
+
 impl RawImage {
+    /// The colour tags when this is a DNG of linear (demosaiced) RGB: three samples per pixel without a mosaic. `None`
+    /// for any other file, the app's own pixel-shift merge included (it is read as the camera's raw).
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+
     /// The description without the samples (what [`probe_info`] returns for the same file).
     pub fn info(&self) -> RawInfo {
         RawInfo {

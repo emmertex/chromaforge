@@ -1010,6 +1010,9 @@ fn load_bytes_now(
         let pixel_options = RawOptions::of(&options);
         let pixel_options = RawOptions { pixel_fix: pixel_options.pixel_fix && !used_reduced, ..pixel_options };
         let pixels = repair_decoded(&mut raw, &bytes, &pixel_options, options.outliers);
+        // linear data stored below the camera's scale: how much of the baseline exposure only restores it (read from the
+        // file's own tags, before a profile replaces them)
+        let data_scale = 2f32.powf(lcc_raw::color::data_scale_ev(&raw) as f32);
         // the photo's camera profile (`.dcp`), or its camera's default one, replaces the file's colour model
         // (its own look, tone curve and look table, only "As profile": under one of the app's looks its calibration only).
         // A profile without a tone curve of its own (most chart-made ones) keeps the tone the photo has without it,
@@ -1046,6 +1049,9 @@ fn load_bytes_now(
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         // (whether the photo's Profile option can start from measured colour: decided before the colour is chosen)
         let colorimetric = crate::camera_preview::colorimetric_camera(&raw).is_some();
+        // (a linear DNG that takes its camera's profile can start from its own matrices instead)
+        let linear_profiled =
+            !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
         let t_colour = web_time::Instant::now();
@@ -1145,17 +1151,20 @@ fn load_bytes_now(
         // What a white-balanced neutral pixel at the sensor's white (1, 1, 1 after the multipliers) reads as luminance
         // once the colour model has run (the matrix's neutral row sums, its fitted look's gain, the baseline exposure):
         // the scale a base curve divides the scene value by, so the curve sees sensor white as 1 (`SourceInfo::white_scale`).
+        // (data stored below the camera's scale have sensor white that far below 1: the gain that restores it is not
+        // divided out, so their curve input is the camera raw's)
+        let curve_gain = colour.gain / data_scale;
         let white_scale = {
             let m = colour.matrix.to_f32();
             let neutral = [m[0].iter().sum::<f32>(), m[1].iter().sum::<f32>(), m[2].iter().sum::<f32>()];
-            let y = lcc_color::luminance_2020(neutral) * colour.gain;
+            let y = lcc_color::luminance_2020(neutral) * curve_gain;
             if y.is_finite() && y > 0.0 { y } else { 1.0 }
         };
         // the raw green a developed pixel stands for: the green row of the inverse of gain · matrix · multipliers
         // (`SourceInfo::green_probe`)
         let green_probe = {
             let dev = colour.matrix.mul(&lcc_color::Mat3::diag(f64::from(colour.wb[0]), f64::from(colour.wb[1]), f64::from(colour.wb[2])));
-            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / colour.gain)).filter(|p| p.iter().all(|v| v.is_finite()))
+            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / curve_gain)).filter(|p| p.iter().all(|v| v.is_finite()))
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
@@ -1219,11 +1228,15 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lcc_raw::RawFormat::Dng || dcp))
-            .then(|| {
-                let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
-            });
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        // (one whose preview gave it its tone is on its own matrices already)
+        let colorimetric = colorimetric || (linear_profiled && !own_model);
+        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp)).then(|| {
+            let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
+            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
+        });
         // a fitted look's tone, else the tone a profile without a curve of its own keeps, else the file's (or profile's) curve
         let camera_tone =
             camera_look.as_ref().map(|p| p.tone).or(kept_tone).or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));
