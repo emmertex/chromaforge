@@ -251,6 +251,8 @@ pub struct Item {
 /// What a plan will do, and what it leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
+    /// The caches tied to photo ids were set aside whole, not cut down to what the restored catalog backs.
+    pub caches_set_aside: bool,
     pub items: Vec<Item>,
     /// Names in the backup that a restore does not take, each with why.
     pub ignored: Vec<String>,
@@ -751,6 +753,7 @@ pub(crate) fn report_of(targets: &[Target], before: &Report) -> Report {
         staged_bytes: before.staged_bytes,
         caches: before.caches.clone(),
         rescan_photos: before.rescan_photos,
+        caches_set_aside: before.caches_set_aside,
     }
 }
 

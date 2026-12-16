@@ -180,7 +180,11 @@ fn preview_json(s: &Session, pre: &lcc_catalog::restore::Preview) -> Value {
         "relation": outcome_name(pre.assessment.outcome),
         "libraryIdsDiffer": pre.assessment.library_ids_differ,
         "trimPoint": pre.assessment.trim_point,
-        "items": pre.items.iter().map(|i| json!({"path": i.path, "action": action(i.action), "why": i.why})).collect::<Vec<_>>(),
+        "items": pre.items.iter().map(|i| {
+            // (`cache`: tied to photo ids, so kept and cut down rather than set aside, unless the caches are set aside whole)
+            let cache = lcc_catalog::restore_caches::CacheOps::handles(&crate::restore_caches::EngineCaches, &i.path);
+            json!({"path": i.path, "action": action(i.action), "why": i.why, "cache": cache})
+        }).collect::<Vec<_>>(),
         "ignored": pre.ignored,
         "notes": pre.notes.iter().cloned().chain(unlocked_note(s)).collect::<Vec<_>>(),
         "estimate": "what the library's caches become is known once the library is closed: the ones tied to a photo id are cut down to what the backup's catalog backs (or set aside whole when the backup is another library's)",
@@ -206,8 +210,12 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     // (the plan can be shown for any library's folder, without opening it; the restore itself is of the open one)
     let dir = restore_dir(s, p, "catalog.restore")?;
     let is_open = s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir));
-    if bool_or(p, "confirm", false) && !is_open {
-        return Err(bad("catalog.restore", "a restore is of the library that is open: open that one, or leave out `confirm` to see the plan"));
+    let closed = !is_open && s.library.is_none();
+    if bool_or(p, "confirm", false) && !is_open && !closed {
+        return Err(bad(
+            "catalog.restore",
+            "a restore of another library can't be made beside the open one: open that one, or leave out `confirm` to see the plan",
+        ));
     }
     let backup = match str_param(p, "backup").map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => PathBuf::from(b),
@@ -230,7 +238,8 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
             preview_json(s, &pre)
         )));
     }
-    let done = s.restore_library_with(&backup, &lcc_catalog::upgrade_backup::CopyControl::NONE, policy)?;
+    let ctl = lcc_catalog::upgrade_backup::CopyControl::NONE;
+    let done = if closed { s.restore_closed(&dir, &backup, &ctl, policy)? } else { s.restore_library_with(&backup, &ctl, policy)? };
     let caches: Vec<Value> = done
         .caches
         .iter()
@@ -299,7 +308,15 @@ fn restore_rollback(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `catalog.restoreUndo`: the newest restore of the open library (or `stamp`'s) is undone.
 fn restore_undo(s: &mut Session, p: &Value) -> Result<Value> {
-    let done = s.undo_restore(str_param(p, "stamp").map(str::trim).filter(|d| !d.is_empty()))?;
+    let stamp = str_param(p, "stamp").map(str::trim).filter(|d| !d.is_empty());
+    // (a library that is not open, one that will not open among them, is named by its folder)
+    let done = match str_param(p, "library").map(str::trim).filter(|d| !d.is_empty()) {
+        Some(dir) if s.library.is_none() => s.undo_closed(Path::new(dir), stamp)?,
+        Some(dir) if !s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, Path::new(dir))) => {
+            return Err(bad("catalog.restoreUndo", "a restore of another library can't be undone beside the open one"));
+        }
+        _ => s.undo_restore(stamp)?,
+    };
     Ok(outcome_json(&done))
 }
 

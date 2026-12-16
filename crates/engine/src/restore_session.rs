@@ -22,6 +22,10 @@ pub struct RestoreDone {
     pub caches: Vec<lcc_catalog::restore_caches::CacheChange>,
     /// How many photos will be searched for faces again (`None`: not known).
     pub rescan_photos: Option<u64>,
+    /// The caches tied to photo ids were set aside whole rather than cut down: all of what they held is made again.
+    pub caches_set_aside: bool,
+    /// The restore can be undone (not one of a backup that does not say where its catalog stood).
+    pub undoable: bool,
 }
 
 /// Carry on a restore of the library in `dir` that stopped (its record is in the folder): the library must not be open.
@@ -34,6 +38,16 @@ pub fn finish_restore(dir: &std::path::Path) -> Result<lcc_catalog::restore_appl
 pub fn roll_back_restore(dir: &std::path::Path) -> Result<lcc_catalog::restore_apply::Outcome> {
     let lock = LibraryLock::acquire(dir, &crate::library::program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
     lcc_catalog::restore_apply::roll_back(dir, &lock).map_err(restore_error)
+}
+
+/// The restore an undo is of: the one named, else the newest of the folder.
+fn undo_stamp(dir: &std::path::Path, stamp: Option<&str>) -> Result<String> {
+    match stamp {
+        Some(s) => Ok(s.to_string()),
+        None => lcc_catalog::restore_apply::latest_restore(dir)
+            .map_err(|e| EngineError::Other(format!("the library's folder can't be read: {e}")))?
+            .ok_or_else(|| EngineError::Other("there is no restore of this library to undo".into())),
+    }
 }
 
 fn restore_error(e: lcc_catalog::restore::RestoreError) -> EngineError {
@@ -124,12 +138,7 @@ impl Session {
         let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else {
             return Err(EngineError::Other("no library is open in a folder".into()));
         };
-        let stamp = match stamp {
-            Some(s) => s.to_string(),
-            None => lcc_catalog::restore_apply::latest_restore(&dir)
-                .map_err(|e| EngineError::Other(format!("the library's folder can't be read: {e}")))?
-                .ok_or_else(|| EngineError::Other("there is no restore of this library to undo".into()))?,
-        };
+        let stamp = undo_stamp(&dir, stamp)?;
         let (lock, point) = self.close_for_restore_at()?;
         let lock = match lock {
             Some(l) => l,
@@ -163,6 +172,16 @@ impl Session {
             return Err(EngineError::Other("no library is open in a folder".into()));
         };
         let lock = self.close_for_restore()?;
+        self.start_restore_task(dir, lock, backup, policy)
+    }
+
+    fn start_restore_task(
+        &mut self,
+        dir: std::path::PathBuf,
+        lock: Option<LibraryLock>,
+        backup: &std::path::Path,
+        policy: lcc_catalog::restore_caches::CachePolicy,
+    ) -> Result<()> {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let guard = self.activity.start("restore", "Restoring the catalog", crate::activity::Cancel::Flag(cancel.clone()));
         match crate::restore_task::RestoreTask::start(dir, backup.to_path_buf(), lock, policy, guard, cancel) {
@@ -258,11 +277,83 @@ impl Session {
         ctl: &lcc_catalog::upgrade_backup::CopyControl,
         policy: lcc_catalog::restore_caches::CachePolicy,
     ) -> Result<RestoreDone> {
-        use lcc_catalog::restore::{RestoreError, plan_and_stage_lent};
         let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else {
             return Err(EngineError::Other("no library is open in a folder".into()));
         };
-        let mut lock = self.close_for_restore()?;
+        let lock = self.close_for_restore()?;
+        self.restore_closed_folder(dir, lock, backup, ctl, policy)
+    }
+
+    /// Restore a library that is not open in this session, one that will not open among them, and open it. No library may
+    /// be open: the caller has shown the plan and has the user's word.
+    pub fn restore_closed(
+        &mut self,
+        dir: &std::path::Path,
+        backup: &std::path::Path,
+        ctl: &lcc_catalog::upgrade_backup::CopyControl,
+        policy: lcc_catalog::restore_caches::CachePolicy,
+    ) -> Result<RestoreDone> {
+        let lock = self.claim_closed(dir)?;
+        self.restore_closed_folder(dir.to_path_buf(), lock, backup, ctl, policy)
+    }
+
+    /// [`Session::restore_closed`] on a thread of its own, as [`Session::start_restore`].
+    pub fn start_restore_closed(
+        &mut self,
+        dir: &std::path::Path,
+        backup: &std::path::Path,
+        policy: lcc_catalog::restore_caches::CachePolicy,
+    ) -> Result<()> {
+        let lock = self.claim_closed(dir)?;
+        self.start_restore_task(dir.to_path_buf(), lock, backup, policy)
+    }
+
+    /// Take a library that is not open in this session for a restore or an undo: its lock, with the session saying it is
+    /// closed for that folder.
+    fn claim_closed(&mut self, dir: &std::path::Path) -> Result<Option<LibraryLock>> {
+        if self.library.is_some() || self.restore.is_some() {
+            return Err(EngineError::Other("close the open catalog first: a restore of another one can't be made beside it".into()));
+        }
+        if !dir.is_dir() {
+            return Err(EngineError::Other(format!("{} is not a catalog's folder", dir.display())));
+        }
+        lcc_catalog::restore_apply::guard(dir)?;
+        let lock = LibraryLock::acquire(dir, &crate::library::program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+        self.forget_library_files();
+        self.restoring = Some(dir.to_path_buf());
+        self.restore_left_closed = false;
+        Ok(Some(lock))
+    }
+
+    /// Undo the newest restore (or `stamp`'s) of a library that is not open, and open it. Refused, with nothing moved, when
+    /// the library has moved past the restore or where it stands can't be read.
+    pub fn undo_closed(&mut self, dir: &std::path::Path, stamp: Option<&str>) -> Result<lcc_catalog::restore_apply::Outcome> {
+        let stamp = undo_stamp(dir, stamp)?;
+        let Some(lock) = self.claim_closed(dir)? else { return Err(EngineError::Other("the library's lock was not taken".into())) };
+        let point = lcc_catalog::restore_apply::standing_of(dir);
+        match lcc_catalog::restore_apply::undo(dir, &lock, &stamp, &point) {
+            Ok(done) => {
+                self.reopen_after_restore(Some(lock))
+                    .map_err(|e| EngineError::Other(format!("The restore was undone, but the library can't be opened: {e}")))?;
+                Ok(done)
+            }
+            Err(e) => {
+                // (as it was before the attempt: closed)
+                self.leave_library_closed();
+                Err(restore_error(e))
+            }
+        }
+    }
+
+    fn restore_closed_folder(
+        &mut self,
+        dir: std::path::PathBuf,
+        mut lock: Option<LibraryLock>,
+        backup: &std::path::Path,
+        ctl: &lcc_catalog::upgrade_backup::CopyControl,
+        policy: lcc_catalog::restore_caches::CachePolicy,
+    ) -> Result<RestoreDone> {
+        use lcc_catalog::restore::{RestoreError, plan_and_stage_lent};
         let mut plan = match plan_and_stage_lent(&dir, backup, &mut lock, ctl) {
             Ok(plan) => plan,
             Err(e) => {
@@ -300,11 +391,12 @@ impl Session {
         };
         let lock = plan.take_lock();
         let (caches, rescan_photos) = (plan.report().caches.clone(), plan.report().rescan_photos);
+        let (caches_set_aside, undoable) = (plan.report().caches_set_aside, plan.restored().seq.is_some());
         drop(plan);
         self.reopen_after_restore(lock).map_err(|e| {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
-        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos })
+        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos, caches_set_aside, undoable })
     }
 
     /// The library opens again as it was after a restore that did not happen; `false` if it can't, and it stays closed

@@ -10,7 +10,8 @@ const USAGE: &str = "restore [--library DIR] [--list] [--backup PATH] [--caches 
 enum Ask {
     /// Run a command with these `run` arguments.
     Run(Vec<String>),
-    /// List the backups, or show the plan, of the library in this folder without opening it (opening it may upgrade it).
+    /// Run a restore command on the library in this folder without opening it first: listing and planning change nothing
+    /// (opening may upgrade), and restoring or undoing works on a library that will not open.
     Look { library: String, id: &'static str, params: Map<String, Value> },
     /// Carry on (`true`) or put back (`false`) a restore that stopped in the library at this folder.
     Recover { library: String, finish: bool, open: bool },
@@ -84,9 +85,7 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     } else {
         "catalog.restore"
     };
-    let only_looks = list || (id == "catalog.restore" && !params.contains_key("confirm"));
-    if only_looks
-        && !opts.iter().any(|o| o == "--connect")
+    if !opts.iter().any(|o| o == "--connect")
         && let Some(library) = library
     {
         return Ok(Ask::Look { library, id, params });
@@ -103,7 +102,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Ask::Look { library, id, mut params } => {
             let library = super::library_arg(&library)?;
             params.insert("library".into(), json!(library));
-            let shown = lcc_engine::Session::new().execute(id, &Value::Object(params)).map_err(|e| e.to_string())?;
+            let mut session = lcc_engine::Session::new().with_fs();
+            let shown = session.execute(id, &Value::Object(params)).map_err(|e| super::library_error(&library, e))?;
+            // (a restore or an undo leaves the library open: it is saved and let go)
+            session.close_library().map_err(|e| super::library_error(&library, e))?;
             println!("{}", serde_json::to_string_pretty(&shown).map_err(|e| e.to_string())?);
             Ok(())
         }
@@ -149,9 +151,12 @@ mod tests {
         for args in [&["--connect", "7980", "--library", "/lib", "--list"][..], &["--list"]] {
             assert!(matches!(parse(&words(args)), Ok(Ask::Run(_))), "{args:?}");
         }
-        let Ok(Ask::Run(a)) = parse(&words(&["--library", "/lib", "--confirm", "--expect", "ab12", "--caches", "setAside"])) else { panic!("run") };
-        let params: Value = serde_json::from_str(a.last().map_or("", String::as_str)).unwrap();
-        assert_eq!(params, json!({"confirm": true, "expect": "ab12", "caches": "setAside"}));
+        // the restore and the undo of a named library don't open it first, so they work on one that will not open
+        let Ok(Ask::Look { id, params, .. }) = parse(&words(&["--library", "/lib", "--confirm", "--expect", "ab12", "--caches", "setAside"])) else {
+            panic!("look")
+        };
+        assert_eq!((id, Value::Object(params)), ("catalog.restore", json!({"confirm": true, "expect": "ab12", "caches": "setAside"})));
+        assert!(matches!(parse(&words(&["--library", "/lib", "--undo"])), Ok(Ask::Look { id: "catalog.restoreUndo", .. })));
     }
 
     #[test]

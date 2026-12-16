@@ -734,10 +734,20 @@ pub fn latest_restore(dir: &Path) -> io::Result<Option<String>> {
 /// Where the closed library in `dir` stands, read from its store without writing: what an undo is checked against
 /// ([`undo_refusal`]). Not known (`Restored::default()`) for a v3 library or one whose store can't be read.
 pub fn standing_of(dir: &Path) -> Restored {
-    match crate::db::CatalogDb::open(&dir.join(crate::library_files::DB_FILE)).and_then(|db| db.standing()) {
-        Ok(s) => Restored { seq: Some(s.seq), next_photo: s.head_next_photo, next_photo_exact: false },
-        Err(_) => Restored::default(),
-    }
+    let store = dir.join(crate::library_files::DB_FILE);
+    let read = || -> Option<Restored> {
+        let mut db = crate::db::CatalogDb::open(&store).ok()?;
+        let standing = db.standing().ok()?;
+        // (changes that are only in the log count: where they can't be followed, where it stands isn't known)
+        match crate::restore::staged_log(&store).ok()? {
+            Some(log) => {
+                let (catalog, seq) = db.load_with_log(&log).ok()?;
+                Some(Restored { seq: Some(seq), next_photo: Some(catalog.next_photo_id()), next_photo_exact: false })
+            }
+            None => Some(Restored { seq: Some(standing.seq), next_photo: standing.head_next_photo, next_photo_exact: false }),
+        }
+    };
+    read().unwrap_or_default()
 }
 
 /// A restore that has not finished, as the guard at the open reports it.

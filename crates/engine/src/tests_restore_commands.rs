@@ -171,20 +171,42 @@ fn a_library_that_does_not_open_again_after_a_restore_takes_no_commands() {
     s.execute("album.create", &json!({"name": "Kept"})).unwrap();
 }
 
-/// The plan of a library that is not open is shown from its folder, and nothing there is written; the restore itself is
-/// only of the open one.
+/// The plan of a library that is not open is shown from its folder, and nothing there is written. The restore and its
+/// undo work from the folder too, on a library that will not open; not beside an open one.
 #[test]
-fn the_plan_of_a_library_that_is_not_open_is_shown_without_opening_it() {
-    let (_src, lib, mut s, made, _) = library_with_a_backup("rcmd-closed-plan");
+fn a_library_that_is_not_open_is_planned_restored_and_undone_from_its_folder() {
+    let (_src, lib, mut s, made, at_backup) = library_with_a_backup("rcmd-closed-plan");
     s.close_library().unwrap();
-    let before = names(&lib);
-    let mut other = Session::new();
+    drop(s);
     let library = lib.path().to_string_lossy().to_string();
+    let before = names(&lib);
+    let mut other = Session::new().with_fs();
     let plan = other.execute("catalog.restore", &json!({"library": library, "backup": made})).unwrap();
     assert_eq!(plan["confirm"], false);
     assert_eq!(names(&lib), before);
     assert!(other.library.is_none());
-    let e = other.execute("catalog.restore", &json!({"library": library, "backup": made, "confirm": true})).unwrap_err().to_string();
-    assert!(e.contains("open"), "{e}");
-    assert_eq!(names(&lib), before);
+
+    // a catalog that will not open: its store is damaged
+    let store = std::fs::read(lib.join("catalog.redb")).unwrap();
+    std::fs::write(lib.join("catalog.redb"), b"not a store").unwrap();
+    assert!(Session::new().with_fs().open_library(lib.path(), false).is_err(), "setup: it will not open");
+    let done = other.execute("catalog.restore", &json!({"library": library, "backup": made, "confirm": true})).unwrap();
+    assert_eq!(done["restored"], true);
+    assert_eq!(other.catalog.len(), at_backup, "open, as the backup has it");
+    other.close_library().unwrap();
+
+    // and undone from the folder: the damaged store comes back, so it does not open again
+    let e = other.execute("catalog.restoreUndo", &json!({"library": library})).unwrap_err().to_string();
+    assert!(e.contains("can't be opened") || e.contains("open"), "{e}");
+    assert_eq!(std::fs::read(lib.join("catalog.redb")).unwrap(), b"not a store");
+    assert!(other.restore_stopped().is_some());
+    std::fs::write(lib.join("catalog.redb"), store).unwrap();
+
+    // beside an open library, another one's restore is refused
+    let (_src2, lib2, mut open, made2, _) = library_with_a_backup("rcmd-closed-other");
+    let e = open.execute("catalog.restore", &json!({"library": library, "backup": made, "confirm": true})).unwrap_err().to_string();
+    assert!(e.contains("beside"), "{e}");
+    let e = open.execute("catalog.restoreUndo", &json!({"library": library})).unwrap_err().to_string();
+    assert!(e.contains("beside"), "{e}");
+    let _ = (lib2, made2);
 }

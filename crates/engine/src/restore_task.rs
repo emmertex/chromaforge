@@ -213,6 +213,8 @@ fn work(
     match lcc_catalog::restore_apply::apply_keeping_lock(&mut plan) {
         Ok(applied) => {
             let done = RestoreDone {
+                caches_set_aside: plan.report().caches_set_aside,
+                undoable: plan.restored().seq.is_some(),
                 stamp: applied.stamp,
                 targets: applied.targets,
                 caches: plan.report().caches.clone(),

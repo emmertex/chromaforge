@@ -198,12 +198,14 @@ impl Plan {
         };
         if !rework {
             self.report.notes.push("The library's caches are set aside whole, not cut down to what the restored catalog backs.".into());
+            self.report.caches_set_aside = true;
             self.reworked = true;
             return Ok(());
         }
         let store = self.staging.dir.join(crate::library_files::DB_FILE);
         if !exists(&store).map_err(|e| refused(format!("the staged catalog can't be read: {e}")))? {
             self.report.notes.push("The backup holds no catalog store to check the caches against, so they are set aside whole.".into());
+            self.report.caches_set_aside = true;
             self.reworked = true;
             return Ok(());
         }
