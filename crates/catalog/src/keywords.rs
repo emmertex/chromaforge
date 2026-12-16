@@ -485,6 +485,14 @@ impl Catalog {
     /// ([`KeywordInfo::person`]) goes nowhere either, nor the containing keywords and synonyms it
     /// would have brought (Lightroom Classic's Remove Person Info).
     pub fn export_keywords_with(&self, keywords: &[String], without_people: bool) -> ExportKeywords {
+        self.export_keyword_kinds(keywords, true, !without_people)
+    }
+
+    /// [`Self::export_keywords`] of the keywords marked as a person ([`KeywordInfo::person`]) when `people`, and of
+    /// the others when `others`: a keyword of a kind left out goes nowhere, nor the containing keywords and synonyms
+    /// it would have brought, and is no level of another keyword's path (with people alone, `People|Anna` is written
+    /// `Anna`, and `People` not at all).
+    pub fn export_keyword_kinds(&self, keywords: &[String], others: bool, people: bool) -> ExportKeywords {
         let defaults = KeywordInfo::default();
         let info = |path: &str| self.keyword_info(path).unwrap_or(&defaults);
         let mut out = ExportKeywords::default();
@@ -499,7 +507,7 @@ impl Catalog {
         for k in keywords {
             let path = clean(k);
             let me = info(&path);
-            let left_out = |i: &KeywordInfo| !i.include_on_export || (without_people && i.person);
+            let left_out = |i: &KeywordInfo| !i.include_on_export || if i.person { !people } else { !others };
             if path.is_empty() || left_out(me) {
                 continue;
             }

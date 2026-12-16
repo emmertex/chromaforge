@@ -37,6 +37,10 @@ impl Session {
             if own.get("path").is_some_and(|v| !v.is_null()) {
                 o.remove("dir");
             }
+            // a choice of the caller's own replaces a custom preset's selection with it
+            if own.get("metadata").is_some_and(|v| !v.is_null()) && own.get("metadataFields").is_none_or(Value::is_null) {
+                o.remove("metadataFields");
+            }
             // `null` is "not given" (as `from_params` reads it), so it keeps the preset's value:
             // a caller filling every field with `null` must not reset a preset's Remove Location
             // or Metadata choice to the default

@@ -1027,20 +1027,26 @@ fn stored_export_settings_load_as_before() {
     }
     assert_eq!(load(json!({"format": "jpeg"})), (M::All, false, false), "missing keys");
     assert_eq!(load(json!({"metadata": null, "removeLocation": null, "removePersonInfo": null})), (M::All, false, false), "null keys");
-    for unreadable in [json!("custom"), json!("Custom"), json!(3), json!(["copyright"])] {
+    for unreadable in [json!("customV9"), json!("everything"), json!(3), json!(["copyright"])] {
         assert_eq!(load(json!({"metadata": unreadable})).0, M::None, "{unreadable}: read leniently");
         assert!(ExportOptions::from_params(&json!({"metadata": unreadable})).is_err(), "{unreadable}: about to export");
     }
+    // the custom choice in any case, as the other choices are read
+    for custom in ["Custom", "CUSTOM"] {
+        assert_eq!(load(json!({"metadata": custom, "metadataFields": []})).0, M::Custom, "{custom}");
+    }
     assert_eq!(load(json!({"removeLocation": "yes", "removePersonInfo": 1})), (M::All, true, true), "unreadable switches");
     // a key this version doesn't know: dropped from stored settings, refused from a caller
-    let future = json!({"format": "jpeg", "metadata": "copyright", "metadataFields": ["copyright", "gps"]});
-    assert!(ExportOptions::known_keys_only(&future).get("metadataFields").is_none());
+    let future = json!({"format": "jpeg", "metadata": "copyright", "futureOption": ["copyright", "gps"]});
+    assert!(ExportOptions::known_keys_only(&future).get("futureOption").is_none());
     assert!(ExportOptions::from_params(&future).is_err());
+    // the groups of a custom selection beside one of the other choices: refused from a caller
+    assert!(ExportOptions::from_params(&json!({"format": "jpeg", "metadata": "copyright", "metadataFields": ["copyright", "gps"]})).is_err());
     // a stored preset with an unknown choice: listed, but its export is refused rather than run with another choice
     let mut s = Session::new();
     s.export_presets.push(crate::export::ExportPreset {
         name: "Future".into(),
-        params: json!({"format": "jpeg", "metadata": "custom"}),
+        params: json!({"format": "jpeg", "metadata": "customV9"}),
         unmapped: vec![],
     });
     let p = s.export_params(&json!({"preset": "Future"})).unwrap();
