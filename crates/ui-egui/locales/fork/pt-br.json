@@ -1088,6 +1088,7 @@
   "Draw a box around a face the scan missed": "Desenhe uma caixa ao redor de um rosto que a varredura não encontrou",
   "Drop a .wasm file here to install it": "Solte aqui um arquivo .wasm para instalá-lo",
   "Drop to install the plug-in": "Solte para instalar o plug-in",
+  "Drop to replace the import source": "Solte para substituir a origem da importação",
   "Duplicate Collection": "Duplicar coleção",
   "Duplicate Collection Set": "Duplicar conjunto de coleções",
   "Duplicate Mask Effect": "Duplicar efeito de máscara",

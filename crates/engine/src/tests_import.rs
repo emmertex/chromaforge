@@ -3176,6 +3176,7 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
         assert!(!crate::smart::look_checked(&dir), "no marker");
         let cur = crate::camera_preview::LOOK_VERSION;
         let enc = crate::smart::ENCODE_VERSION;
+        let linear = crate::linear_dng::VERSION;
         for (text, checked) in [
             (String::new(), false),
             ("banana".into(), false),
@@ -3187,8 +3188,12 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
             (format!("{cur}\n"), false),
             (format!("{cur} {}\n", enc.saturating_sub(1)), false),
             (format!("{cur} banana\n"), false),
-            (format!("{cur} {enc}\n"), true),
-            (format!(" {} {}\n", cur + 1, enc + 1), true),
+            // Written before linear DNGs were checked, or damaged there: scanned once more too.
+            (format!("{cur} {enc}\n"), false),
+            (format!("{cur} {enc} {}\n", linear - 1), false),
+            (format!("{cur} {enc} banana\n"), false),
+            (format!("{cur} {enc} {linear}\n"), true),
+            (format!(" {} {} {}\n", cur + 1, enc + 1, linear + 1), true),
         ] {
             std::fs::write(dir.join("look-version"), &text).unwrap();
             assert_eq!(crate::smart::look_checked(&dir), checked, "{text:?}");

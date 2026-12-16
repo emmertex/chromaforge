@@ -465,9 +465,10 @@ pub fn metadata_rows(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::Photo
     }
 }
 
+/// A page on an Immich server: its `http://` address opens too when it is a connected account's.
 fn open_url(app: &mut LccApp, url: &str) {
-    if let Some(f) = app.services.open_url.as_mut()
-        && let Err(e) = f(url)
+    if app.services.open_url.is_some()
+        && let Err(e) = crate::links::open_server_page(app, url)
     {
         log::warn!("open {url}: {e}");
     }

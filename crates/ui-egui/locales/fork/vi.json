@@ -1162,6 +1162,7 @@
   "Draw a box around a face the scan missed": "Vẽ khung quanh khuôn mặt mà lần quét đã bỏ sót",
   "Drop a .wasm file here to install it": "Thả tệp .wasm vào đây để cài đặt",
   "Drop to install the plug-in": "Thả để cài plugin",
+  "Drop to replace the import source": "Thả để thay thế nguồn nhập",
   "Duplicate Collection": "Nhân bản bộ sưu tập",
   "Duplicate Collection Set": "Nhân bản nhóm bộ sưu tập",
   "Duplicate Mask Effect": "Nhân bản hiệu ứng mặt nạ",

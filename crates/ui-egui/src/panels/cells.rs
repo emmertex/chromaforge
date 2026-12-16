@@ -257,7 +257,8 @@ pub(crate) fn destination_label(d: &lcc_engine::cmd::publish::Destination) -> St
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_destination(app: &mut LccApp, d: &lcc_engine::cmd::publish::Destination) {
     let r = match (&d.url, &d.file) {
-        (Some(url), _) => app.services.open_url.as_mut().map(|f| f(url)),
+        // an Immich server at an http:// address opens too (only a connected account's)
+        (Some(url), _) if app.services.open_url.is_some() => Some(crate::links::open_server_page(app, url).map(|_| ())),
         (None, Some(file)) => app.services.reveal.as_mut().map(|f| f(&file.to_string_lossy())),
         _ => None,
     };

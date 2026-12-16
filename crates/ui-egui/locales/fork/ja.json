@@ -1089,6 +1089,7 @@
   "Draw a box around a face the scan missed": "スキャンで見つからなかった顔を枠で囲みます",
   "Drop a .wasm file here to install it": "ここに .wasm ファイルをドロップしてインストール",
   "Drop to install the plug-in": "ドロップしてプラグインをインストール",
+  "Drop to replace the import source": "ドロップしてインポート元を置き換える",
   "Duplicate Collection": "コレクションを複製",
   "Duplicate Collection Set": "コレクションセットを複製",
   "Duplicate Mask Effect": "マスクエフェクトを複製",

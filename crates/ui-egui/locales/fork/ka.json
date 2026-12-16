@@ -1149,6 +1149,7 @@
   "Draw a box around a face the scan missed": "დახაზეთ ჩარჩო სახის გარშემო, რომელიც სკანირებამ ვერ იპოვა",
   "Drop a .wasm file here to install it": "დასაყენებლად ჩააგდეთ აქ .wasm ფაილი",
   "Drop to install the plug-in": "ჩააგდეთ დანამატის დასაყენებლად",
+  "Drop to replace the import source": "ჩააგდეთ იმპორტის წყაროს ჩასანაცვლებლად",
   "Duplicate Collection": "კოლექციის დუბლირება",
   "Duplicate Collection Set": "კოლექციების ნაკრების დუბლირება",
   "Duplicate Mask Effect": "ნიღბის ეფექტის დუბლირება",

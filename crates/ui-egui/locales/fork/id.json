@@ -1094,6 +1094,7 @@
   "Draw a box around a face the scan missed": "Gambar kotak di sekitar wajah yang terlewat oleh pemindaian",
   "Drop a .wasm file here to install it": "Jatuhkan file .wasm di sini untuk menginstalnya",
   "Drop to install the plug-in": "Jatuhkan untuk menginstal plug-in",
+  "Drop to replace the import source": "Lepas untuk mengganti sumber impor",
   "Duplicate Collection": "Duplikat koleksi",
   "Duplicate Collection Set": "Duplikat set koleksi",
   "Duplicate Smart Collection": "Duplikat koleksi pintar",

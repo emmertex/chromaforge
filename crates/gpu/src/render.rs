@@ -937,10 +937,12 @@ pub fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() && draft_col.is_none() {
-                colour_noise = frame_noise(src, plan.frame_lin_key)
+                // (kept under the frame and the model's own key: two processes may share a frame but not its model)
+                let frame_key = plan.frame_lin_key ^ plan.noise_key.rotate_left(29);
+                colour_noise = frame_noise(src, frame_key)
                     .or_else(|| {
                         let n = lcc_pipeline::colour_noise(src, info, plan)?;
-                        keep_frame_noise(src, plan.frame_lin_key, n);
+                        keep_frame_noise(src, frame_key, n);
                         Some(n)
                     })
                     .map(|n| (plan.noise_key, n));
@@ -1379,7 +1381,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
 }
 
 /// The whole frame's colour noise model ([`lcc_pipeline::colour_noise`]) of the photos rendered
-/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] (the same for
+/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] with [`lcc_pipeline::Plan::noise_key`] (the same for
 /// every window of a frame). A zoomed view renders its window and each of its tiles as jobs of their
 /// own, the tiles with no stage cache: each measured the whole frame's noise again on the CPU, 270–450
 /// ms of a 45 MP raw's 700–900 ms render, so the sharp view after a slider was let go at 1:2 came
@@ -1741,7 +1743,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     if local::joint_colour_nr_runs(&plan.settings, plan.detail_scale) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
-        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {
+        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, plan.settings.process.process(), None) {
             return out;
         }
         // too small for the noise samples, not even one band fits the device, or a batch render holds
@@ -1900,11 +1902,12 @@ fn color_nr_joint(
     detail: f32,
     amount: f32,
     frame_noise: Option<&JointNoise>,
+    process: lcc_develop::Process,
     budget: Option<usize>,
 ) -> Option<Buf> {
     use lcc_pipeline::nrc_joint;
     let strength = nrc_joint::strength(amount);
-    let brake = nrc_joint::speck_brake(amount);
+    let brake = nrc_joint::speck_brake_for(amount, process);
     if w < 3 || h < 3 {
         return None;
     }
@@ -2045,7 +2048,9 @@ fn joint_band(
     nrcj(cx, "nrcj_yuv", n, &[n as u32, (b0 * w) as u32], img, None, &yuv);
     if brake.share > 0.0 {
         let mut sp = np.clone();
-        sp.extend([brake.threshold.to_bits(), brake.share.to_bits()]);
+        // (no ceiling goes as 0: the kernel never compares with an infinity)
+        let ceiling = if brake.ceiling.is_finite() { brake.ceiling } else { 0.0 };
+        sp.extend([brake.threshold.to_bits(), brake.share.to_bits(), ceiling.to_bits()]);
         let despecked = cx.gpu.buffer(3 * n);
         nrcj(cx, "nrcj_speck", n, &sp, &yuv, None, &despecked);
         yuv = despecked;
@@ -3399,7 +3404,9 @@ mod tests {
         local::denoise_with(&mut cpu, &s, 1.0, false, None);
         let mut cx = Cx::new(&gpu);
         let src = gpu.upload(rgb_words(&img));
-        let mut run = |budget: usize| color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, Some(budget)).map(|b| cx.read_rgb(&b, w, h));
+        let mut run = |budget: usize| {
+            color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, lcc_develop::Process::LATEST, Some(budget)).map(|b| cx.read_rgb(&b, w, h))
+        };
         let whole = run(1 << 30).expect("one piece fits 1 GB");
         // (the halo at Color 100 is 168 rows: a band of 420 rows holds 84 of its own, so 9 bands)
         let banded = run(12 * w * h + 48 * w * 420).expect("bands of 420 rows fit");

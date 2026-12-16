@@ -399,6 +399,11 @@ pub struct Photo {
     /// Catalog format 24.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_jpeg: Option<String>,
+    /// A raw's sensor noise, measured on its mosaic by the decode for the colour noise reduction of process V14 on
+    /// (`lcc_pipeline::sensor_noise`), so the file is measured once. Written for the photo and its virtual copies (they
+    /// share the file); a fact of the file, not an edit (no undo step). Catalog format 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_noise: Option<SensorNoiseRecord>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,6 +1304,7 @@ impl Photo {
             as_shot_wb: None,
             content_hash: None,
             companion_jpeg: None,
+            sensor_noise: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,
@@ -1953,5 +1959,23 @@ mod merged_colour_tests {
         // the format the library shows and the lens correction it starts with are the DNG's own
         assert_eq!(merged.format, "DNG");
         assert_eq!(dng.colour_format(), "DNG");
+    }
+}
+
+/// A raw's sensor noise as the catalog keeps it ([`Photo::sensor_noise`]): the variance of a black-subtracted sample
+/// `x` (white 1) of its mosaic is `a · x + b`, by the measurement of `version` (the decode measures again when its own
+/// version is newer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorNoiseRecord {
+    pub a: f32,
+    pub b: f32,
+    pub version: u32,
+}
+
+impl SensorNoiseRecord {
+    /// Whether the numbers can be a measurement: finite, not negative, below 1, not both 0.
+    pub fn is_valid(&self) -> bool {
+        let ok = |v: f32| v.is_finite() && (0.0..1.0).contains(&v);
+        ok(self.a) && ok(self.b) && (self.a > 0.0 || self.b > 0.0)
     }
 }

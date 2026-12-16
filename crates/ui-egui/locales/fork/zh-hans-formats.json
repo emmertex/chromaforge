@@ -294,6 +294,7 @@
   "Unknown group {group_number}": "未知分组 {group_number}",
   "Updated {count} plug-ins": "已更新 {count} 个插件",
   "Updated {name} to version {version}": "已将 {name} 更新到版本 {version}",
+  "Updates from the marketplace may be out of date: {reason}": "来自市场的更新可能已过时：{reason}",
   "Version {new} is older than the installed version {installed}": "版本 {new} 比已安装的版本 {installed} 旧",
   "Version {version}": "版本 {version}",
   "Version {version} is available": "版本 {version} 可用",

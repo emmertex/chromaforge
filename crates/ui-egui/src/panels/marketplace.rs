@@ -7,7 +7,8 @@
 //! each window opening (newest releases). Network waits run on a worker with an activity-stack row; installing runs
 //! here, where the session is.
 
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use lcc_engine::activity::{Cancel, TaskGuard};
 use lcc_engine::cmd::marketplace::{self as market, Download, InstallAs};
@@ -195,7 +196,9 @@ pub fn running() -> bool {
     task_lock().is_some()
 }
 
-fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce() -> Done + Send + 'static) -> Result<(), String> {
+const DROP: Cancel = Cancel::Drop("one fetch or download; nothing is installed until the UI thread takes the result");
+
+fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, cancel: Cancel, work: impl FnOnce() -> Done + Send + 'static) -> Result<(), String> {
     let mut g = task_lock();
     if g.is_some() {
         return Err(tr("The marketplace is busy; try again in a moment").to_string());
@@ -209,21 +212,20 @@ fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce()
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
-    let guard = app.session.activity.start(
-        "plugins",
-        label,
-        Cancel::Drop("one fetch or download; nothing is installed until the UI thread takes the result"),
-    );
+    let guard = app.session.activity.start("plugins", label, cancel);
     *g = Some(Task { done, _guard: guard });
     Ok(())
 }
 
 fn start_refresh(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
-    start(app, ctx, "Fetching the plug-in marketplace", || Done::Refreshed(market::refresh()))
+    // the row's ✕ stops the fetch: it ends at once and the index stays as it was
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    start(app, ctx, "Fetching the plug-in marketplace", Cancel::Flag(stop), move || Done::Refreshed(market::refresh_until(&flag)))
 }
 
 fn start_install(app: &mut LccApp, ctx: &egui::Context, id: String, how: InstallAs) -> Result<(), String> {
-    start(app, ctx, "Downloading a plug-in", move || {
+    start(app, ctx, "Downloading a plug-in", DROP, move || {
         let download = market::download(&id).map(Box::new);
         Done::Downloaded { id, how, download }
     })
@@ -251,19 +253,25 @@ pub(crate) fn take_message() -> Option<String> {
 /// click keeps the programs they allowed; one the control channel made does not.
 pub(crate) fn update_all(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
     let by_user = !app.synthetic_frame;
-    start(app, ctx, "Downloading plug-in updates", move || Done::Updates { auto: false, by_user, downloads: market::download_updates(false) })
+    start(app, ctx, "Downloading plug-in updates", DROP, move || Done::Updates { auto: false, by_user, downloads: market::download_updates(false) })
 }
 
 fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
-    start(app, ctx, "Checking plug-ins for updates", || {
-        if let Err(e) = market::refresh() {
-            log::info!("marketplace: the automatic update pass fetched nothing: {e}");
-        }
+    start(app, ctx, "Checking plug-ins for updates", DROP, || {
+        // the index's updates are installed only from an index fetched in this pass: a saved one can be
+        // stale, and its host may be what is down. The feeds answer for themselves either way.
+        let index_fetched = match market::refresh() {
+            Ok(()) => true,
+            Err(e) => {
+                log::info!("marketplace: the automatic update pass fetched nothing: {e}");
+                false
+            }
+        };
         // the plug-ins' own feeds too, each a day after its last check
         market::check_feeds_due(&|| false);
         // the automatic pass keeps what the user allowed: a feed file is always signed by the
         // pinned key and refused when it asks for more than the installed version does
-        Done::Updates { auto: true, by_user: true, downloads: market::download_updates(true) }
+        Done::Updates { auto: true, by_user: true, downloads: market::download_updates_with(true, index_fetched) }
     })
 }
 
@@ -275,7 +283,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     if live() && s.auto_looked.is_none_or(|at| at.elapsed() >= AUTO_LOOK) && !running() {
         s.auto_looked = Some(std::time::Instant::now());
         if market::auto_update_wanted()
-            && (first || market::refresh_due())
+            && (first || (market::refresh_due() && !market::last_fetch_offline()))
             && let Err(e) = start_auto(app, ctx)
         {
             log::info!("marketplace: the automatic update pass didn't start: {e}");
@@ -369,7 +377,9 @@ pub(crate) fn begin(showing: bool) -> View {
     if !s.fetched_open {
         // every opening refetches (whichever tab shows: the Installed tab's updates come from it too): nothing pinned
         s.fetched_open = true;
-        if live() {
+        // with the network known to be down the saved index is used: a fetch would only wait (the next
+        // opening tries again, and the answer expires by itself)
+        if live() && !market::network_unreachable() {
             actions.push(("market.refresh", Value::Null));
         }
     }

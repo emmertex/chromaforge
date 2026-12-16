@@ -286,7 +286,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
         &[
             "view.leftPanel",
             "view.photoCounts",
-            "view.filmstrip",
+            "panel.bottom",
             "panel.toolbar",
             "view.navigator",
             "view.histogram",
@@ -412,7 +412,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.focusPoint" => Some(u.settings.focus_point),
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
-        "view.filmstrip" => Some(u.filmstrip),
+        "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
@@ -1719,6 +1719,25 @@ mod tests {
         })
     }
 
+    /// Window ▸ Panels has one filmstrip item, `panel.bottom` (with its key); the older id `view.filmstrip` is a command only.
+    #[test]
+    fn the_panels_menu_lists_the_filmstrip_once() {
+        fn count(nodes: &[MenuNode], id: &str) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    MenuNode::Item { id: i, .. } => usize::from(i == id),
+                    MenuNode::Submenu { children, .. } => count(children, id),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let app = app();
+        let all: Vec<MenuNode> = menu_bar(&app).iter().flat_map(|(_, v)| v.clone()).collect();
+        assert_eq!(count(&all, "panel.bottom"), 1);
+        assert_eq!(count(&all, "view.filmstrip"), 0);
+    }
+
     /// View ▸ Zoom holds Space Zooms To: picking a choice checks it (and Zoom to Focus Point).
     #[test]
     fn space_zooms_to_lives_in_view_zoom() {
@@ -2009,7 +2028,7 @@ mod tests {
             .filter(|n| matches!(n, MenuNode::Item { checked: Some(true), .. }))
             .collect();
         assert!(matches!(&rated[..], [MenuNode::Item { params, .. }] if params["rating"] == 3));
-        let Some(MenuNode::Item { checked, .. }) = find(&all, "view.filmstrip") else { panic!() };
+        let Some(MenuNode::Item { checked, .. }) = find(&all, "panel.bottom") else { panic!() };
         assert_eq!(*checked, Some(app.ui.filmstrip));
     }
 

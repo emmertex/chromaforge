@@ -24,7 +24,7 @@
 - **Detail pass:** ~1 s after last click (or after Describe), crops & re-analyzes at higher res; stores ≤ 4 patches (each ≤ 1024² logits).
 - **Persistence:** Quantized, compressed logits (~10–30 KB) stored with mask in uncropped, oriented normalized coords. Renders/exports never need the model.
 - **Worker & idle:** Runs on dedicated worker thread (`crates/engine/src/segment/`). Unloads after 10 min idle.
-- **GPU fallback (#1974):** Candle GPU panic/error frees model and retries once on CPU (sticks on CPU until restart). `CHROMAFORGE_GPU=0` or `CHROMAFORGE_GPU_BACKEND=off` forces CPU.
+- **GPU fallback (#1974):** Candle GPU panic/error frees model and retries once on CPU (sticks on CPU until restart). `CHROMAFORGE_GPU=0` or `CHROMAFORGE_GPU_BACKEND=off` forces CPU (for the Subject model it turns off only the wgpu runner: its fallback, candle, still uses Metal on macOS).
 
 ## Heuristic Auto-Masks (`crates/pipeline/src/auto_mask.rs`)
 
@@ -37,6 +37,7 @@ Used when no AI model is active or for Sky/Landscape by default (embedded DNG/HE
 
 - **BiRefNet (`birefnet.rs`):** 1024² exposure-normalized sRGB input (no WB, so WB drags don't re-run). Cached per photo; holds `segment` activity row.
 - **wgpu runner (`segment::subject::runner`):** One model per GPU (`ai::Card`, secondary card first). Shares runner between BiRefNet (170 MiB weights + up to 1,620 MiB scratch) and EoMT (89 MiB + 141 MiB). `auto_mask::model_generation` invalidates mask/render keys on model switch.
+- **Which implementation goes first (`runner::first_backend`):** on macOS the candle model on Metal; elsewhere the wgpu runner above, with candle as the fallback. Measured 2026-12-14 with BiRefNet_lite: M4 (10-core GPU) 4.0 s a photo on candle-Metal against 13.8 s on the wgpu runner; M4 Max (40-core GPU) 1.2 to 1.5 s against 4.4 s. The runner's kernels are plain f32 tiles with no Apple-specific path (its time on an RTX 4070 SUPER is 2.2 s against 14 s on the CPU). `CHROMAFORGE_SUBJECT_BACKEND=wgpu|candle` overrides the choice (benchmarks); another value is ignored with a warning.
 - **EoMT (`scene.rs`):** 640 px input; falls back to analysis on error. Feeds `people::Surfaces::from_scene` when active so floors/walls/chairs aren't classed as Clothes.
 
 ## Remote Metal Inference (`sam3-worker`)

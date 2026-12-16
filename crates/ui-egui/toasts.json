@@ -338,6 +338,18 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/import.rs::take_drop_on_dialog::toast::Finish the catalog import before adding photos",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::take_drop_on_dialog::toast::An import is running",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/import.rs::take_drop_on_dialog::toast_error::Import failed: {e}",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/import.rs::tick::toast_error::Import failed: {e}",
    "class": "failure"
   },
