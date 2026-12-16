@@ -109,6 +109,7 @@ impl Photo {
             imported: _,
             duration: _,
             as_shot_wb: _,
+            sensor_noise: _,
             content_hash: _,
             embedded_lens: _,
             sha1: _,
@@ -432,6 +433,7 @@ impl Op {
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
+            | Op::SetSensorNoise { id, .. }
             | Op::SetVideoMeta { id, .. }
             | Op::SetVideoTrim { id, .. }
             | Op::SetVideoPoster { id, .. } => out(*id),

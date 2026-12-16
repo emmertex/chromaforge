@@ -116,6 +116,7 @@ mod lightroom_print;
 pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
+pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
@@ -3399,6 +3400,8 @@ mod tests_lightroom_history;
 #[cfg(test)]
 mod tests_lightroom_publish;
 #[cfg(test)]
+mod tests_linear_dng;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
 #[cfg(test)]
@@ -3488,6 +3491,8 @@ mod tests_select_menu;
 mod tests_sensor;
 #[cfg(test)]
 mod tests_sensor_crop;
+#[cfg(test)]
+mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

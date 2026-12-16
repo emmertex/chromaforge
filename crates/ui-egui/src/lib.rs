@@ -307,6 +307,8 @@ mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
 #[cfg(test)]
+mod tests_footer_tooltips;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;
@@ -2910,6 +2912,9 @@ impl LccApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            // which DNGs hold linear camera RGB (their cached pictures changed with an update) is read by a worker too
+            let repaint = ctx.clone();
+            lcc_engine::linear_dng::run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             // where each raw sits on its sensor (flat-field matching) is read from its header by a worker too
             let repaint = ctx.clone();
             self.session.vignetting_calibration_placements.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
@@ -3215,6 +3220,10 @@ impl LccApp {
         }
         // a plug-in module dropped while the Plug-in Manager is open installs, not imports
         if panels::plugins::take_drop(self, ctx, &dropped) {
+            return;
+        }
+        // the import dialog is open: photos dropped on it replace its source, as Choose Folder… does
+        if matches!(self.ui.dialog, Some(state::Dialog::Import { .. })) && import::take_drop_on_dialog(self, ctx, &dropped) {
             return;
         }
         // a dialog is on screen: the review would replace it, losing what it holds

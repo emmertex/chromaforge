@@ -1042,6 +1042,7 @@
   "Draw a box around a face the scan missed": "Nakreslete rámeček kolem obličeje, který skenování přehlédlo",
   "Drop a .wasm file here to install it": "Přetáhněte sem soubor .wasm a nainstalujte jej",
   "Drop to install the plug-in": "Pusťte pro instalaci zásuvného modulu",
+  "Drop to replace the import source": "Pusťte pro nahrazení zdroje importu",
   "Duplicate Collection": "Duplikovat kolekci",
   "Duplicate Collection Set": "Duplikovat sadu kolekcí",
   "Duplicate Smart Collection": "Duplikovat chytrou kolekci",

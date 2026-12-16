@@ -127,8 +127,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("compare.set", "Show in Compare", None, ""),
     ("compare.makeSelect", "Make Candidate the Select", None, "View"),
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
-    // F6 (Classic's key, `shortcuts::ALIASES`); `/` is Deselect Active Photo
-    ("view.filmstrip", "Filmstrip", None, "Window>Panels"),
+    // the older id of `panel.bottom`, which holds the key (F6)
+    ("view.filmstrip", "Filmstrip", None, ""),
     ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", None, "Window>Panels"),
     ("view.beforeAfter", "Compare Before and After", Some("Y"), "View>Before/After"),
@@ -1526,10 +1526,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => Err("not available here: on the desktop the catalog is a folder; back it up with your other files".into()),
             }
         }
-        "view.filmstrip" => {
-            app.ui.filmstrip = !app.ui.filmstrip;
-            Ok(Value::Null)
-        }
+        // the older id of `panel.bottom` (same switch, same key): kept so menus, scripts and saved keys keep working
+        "view.filmstrip" => crate::module::run(app, "panel.bottom", p).unwrap_or(Ok(Value::Null)).map(|_| Value::Null),
         "view.lockZoomPosition" | "view.scrollByRow" | "view.mirrorImage" => {
             // {on?: bool} (toggles when omitted) → {on}: view-only switches (`crate::view_state`)
             let flag = match id {

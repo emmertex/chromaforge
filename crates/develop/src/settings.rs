@@ -337,6 +337,11 @@ pub enum Process {
     /// White balance keeps negative channel values instead of flooring each channel at zero on every pixel, so
     /// zero-mean sensor noise stays zero-mean and high-ISO shadows no longer turn magenta (fork issue #1718).
     V13,
+    /// The colour noise reduction filters the sensor's noise: measured once on a raw's mosaic and carried through the
+    /// demosaic, the colour model and every resampling to the render's size (`lcc_pipeline::sensor_noise`), instead of
+    /// measured on each render's own pixels, where fine colour texture (foliage) counted as noise and was smoothed
+    /// away, most of all in small exports. The speck brake leaves alone colour differences far beyond any noise.
+    V14,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -346,13 +351,15 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 => {
+            1.0 - (1.0 - a).powi(3)
+        }
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 13] = [
+    pub const ALL: [Process; 14] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -366,8 +373,9 @@ impl Process {
         Process::V11,
         Process::V12,
         Process::V13,
+        Process::V14,
     ];
-    pub const LATEST: Process = Process::V13;
+    pub const LATEST: Process = Process::V14;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -384,6 +392,7 @@ impl Process {
             Process::V11 => ProcessVersion(11),
             Process::V12 => ProcessVersion(12),
             Process::V13 => ProcessVersion(13),
+            Process::V14 => ProcessVersion(14),
         }
     }
 }

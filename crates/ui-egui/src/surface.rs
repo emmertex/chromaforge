@@ -490,7 +490,7 @@ impl Host for AppHost<'_> {
             "view.beforeAfter" => app.ui.before_after != BeforeAfter::Off,
             "view.clipping" => app.ui.show_clipping,
             "view.maskOverlay" => app.ui.mask_overlay,
-            "view.filmstrip" => app.ui.filmstrip,
+            "view.filmstrip" | "panel.bottom" => app.ui.filmstrip,
             "view.survey" => app.ui.view == ViewMode::Survey,
             "develop.treatment" => app.session.active().and_then(|id| app.session.develop_of(id)).is_some_and(|d| crate::is_bw(&d)),
             "panel.crop" => app.ui.right == RightPanel::Crop,

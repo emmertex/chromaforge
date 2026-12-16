@@ -285,6 +285,7 @@
   "Unknown group {group_number}": "Groupe inconnu {group_number}",
   "Updated {count} plug-ins": "{count} modules mis à jour",
   "Updated {name} to version {version}": "{name} mis à jour vers la version {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Les mises à jour de la place de marché peuvent être obsolètes : {reason}",
   "Version {new} is older than the installed version {installed}": "La version {new} est plus ancienne que la version installée {installed}",
   "Version {version}": "Version {version}",
   "Version {version} is available": "La version {version} est disponible",

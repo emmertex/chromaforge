@@ -443,6 +443,33 @@ fn urls_are_normalized() {
     assert!(client::api_key_page("http://nas:2283").starts_with("http://nas:2283/user-settings"));
 }
 
+#[test]
+fn a_page_is_on_a_server_only_at_its_scheme_host_and_port() {
+    for (base, url) in [
+        ("http://nas:2283", "http://nas:2283/photos/abc"),
+        ("http://nas:2283/", "http://NAS:2283/user-settings?isOpen=api-keys"),
+        ("http://nas:2283/api", "http://nas:2283"),
+        ("photos.example.org", "https://photos.example.org/photos/abc"),
+        ("http://[fd00::5]:2283", "http://[fd00::5]:2283/photos/abc"),
+    ] {
+        assert!(client::on_server(base, url), "{base} {url}");
+    }
+    for (base, url) in [
+        ("http://nas:2283", "http://nas:2284/photos/abc"),
+        ("http://nas:2283", "https://nas:2283/photos/abc"),
+        ("http://nas:2283", "http://nas/photos/abc"),
+        ("http://nas:2283", "http://nas.evil.example:2283/"),
+        ("http://nas:2283", "http://evil.example/?http://nas:2283"),
+        ("http://nas:2283", "http://nas:2283@evil.example/"),
+        ("http://nas:2283", "javascript:alert(1)"),
+        ("http://nas:2283", "file:///etc/passwd"),
+        ("http://nas:2283", ""),
+        ("", "http://nas:2283/"),
+    ] {
+        assert!(!client::on_server(base, url), "{base} {url}");
+    }
+}
+
 fn all_assets(url: &str) -> Vec<Asset> {
     let mut all = Vec::new();
     let q = MetadataSearch { size: Some(3), with_exif: Some(true), ..MetadataSearch::default() };

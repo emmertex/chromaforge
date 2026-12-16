@@ -1111,6 +1111,7 @@
   "Draw a box around a face the scan missed": "Rita en ruta runt ett ansikte som sökningen missade",
   "Drop a .wasm file here to install it": "Släpp en .wasm-fil här för att installera den",
   "Drop to install the plug-in": "Släpp för att installera tillägget",
+  "Drop to replace the import source": "Släpp för att ersätta importkällan",
   "Duplicate Collection": "Duplicera samling",
   "Duplicate Collection Set": "Duplicera samlingsgrupp",
   "Duplicate Mask Effect": "Duplicera maskeffekt",

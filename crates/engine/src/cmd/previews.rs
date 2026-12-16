@@ -953,6 +953,18 @@ pub(crate) fn preview_fitted_look(photo: &lcc_catalog::Photo) -> bool {
         || crate::camera_profiles::photo_profile(photo).is_some_and(|d| crate::camera_preview::keeps_photo_tone(&d))
 }
 
+/// Whether the proxy at `path` is out of date for its photo, read from `source`: [`crate::smart::is_stale_for`], or a
+/// linear DNG's from before those rendered as they do now (its original's header is read only for a proxy that old).
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_is_stale(path: &std::path::Path, source: Option<&crate::media::SourceRef>, look: bool) -> bool {
+    let original = match source {
+        Some(crate::media::SourceRef::File { path, .. }) if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("dng")) => Some(path),
+        _ => None,
+    };
+    crate::smart::is_stale_for(path, look)
+        || original.is_some_and(|original| crate::smart::precedes_linear_dngs(path) && crate::linear_dng::matches(original))
+}
+
 /// Held while one proxy is checked and (re)written, so Build Smart Previews and the opening look
 /// refresh ([`refresh_stale_smart_previews`]), on their own threads, never write the same file at once.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1030,7 +1042,7 @@ fn smart_run(
             // fit (see `smart::ENCODE_VERSION` and `camera_preview::LOOK_VERSION`) when its
             // original can be read
             let damaged = path.exists();
-            let stale = damaged && crate::smart::is_stale_for(&path, look);
+            let stale = damaged && smart_is_stale(&path, source.as_ref(), look);
             if damaged && !stale && crate::smart::is_valid(&path) {
                 n.built += 1;
             } else {
@@ -1179,7 +1191,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
         .map(|(id, path, source, look)| (id, crate::smart::existing_file_path(dir, path), source, look))
-        .filter(|(_, path, _, look)| crate::smart::is_stale_for(path, *look))
+        .filter(|(_, path, source, look)| smart_is_stale(path, source.as_ref(), *look))
         .collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since

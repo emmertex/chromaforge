@@ -308,6 +308,7 @@
   "Unknown group {group_number}": "Grup tidak dikenal {group_number}",
   "Updated {count} plug-ins": "{count} plug-in diperbarui",
   "Updated {name} to version {version}": "{name} diperbarui ke versi {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Pembaruan dari marketplace mungkin sudah usang: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Diunggah: hanya potongan {} × {} px ini (merah: area yang akan diisi) dan masker-nya. Bukan seluruh foto, bukan metadatanya.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Diunggah: {} potongan di sepanjang area (merah: area yang akan diisi) dan maskernya. Bukan seluruh foto, bukan metadatanya.",
   "Variation {} of {}": "Variasi {} dari {}",

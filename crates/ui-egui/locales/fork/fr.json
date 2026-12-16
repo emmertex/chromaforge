@@ -999,6 +999,7 @@
   "Draw a box around a face the scan missed": "Tracez un cadre autour d’un visage que l’analyse a manqué",
   "Drop a .wasm file here to install it": "Déposez ici un fichier .wasm pour l’installer",
   "Drop to install the plug-in": "Déposer pour installer le module externe",
+  "Drop to replace the import source": "Déposez pour remplacer la source d’importation",
   "Duplicate Collection": "Dupliquer la collection",
   "Duplicate Collection Set": "Dupliquer l’ensemble de collections",
   "Duplicate Smart Collection": "Dupliquer la collection dynamique",

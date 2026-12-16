@@ -1029,6 +1029,7 @@
   "Draw a box around a face the scan missed": "Намалюйте рамку навколо обличчя, яке пошук пропустив",
   "Drop a .wasm file here to install it": "Перетягніть сюди файл .wasm, щоб установити його",
   "Drop to install the plug-in": "Відпустіть, щоб установити плагін",
+  "Drop to replace the import source": "Відпустіть, щоб замінити джерело імпорту",
   "Duplicate Collection": "Дублювати колекцію",
   "Duplicate Collection Set": "Дублювати набір колекцій",
   "Duplicate Mask Effect": "Дублювати ефект маски",

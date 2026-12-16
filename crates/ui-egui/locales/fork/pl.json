@@ -1107,6 +1107,7 @@
   "Draw a box around a face the scan missed": "Narysuj ramkę wokół twarzy pominiętej przez skanowanie",
   "Drop a .wasm file here to install it": "Upuść tu plik .wasm, aby go zainstalować",
   "Drop to install the plug-in": "Upuść, aby zainstalować wtyczkę",
+  "Drop to replace the import source": "Upuść, aby zastąpić źródło importu",
   "Duplicate Collection": "Duplikuj kolekcję",
   "Duplicate Collection Set": "Duplikuj zestaw kolekcji",
   "Duplicate Smart Collection": "Duplikuj kolekcję inteligentną",

@@ -1244,6 +1244,39 @@ pub fn drop_paths(app: &mut LccApp, ctx: &egui::Context, paths: Vec<String>) {
     }
 }
 
+/// Photos or folders dropped while the import dialog is open: they replace its source, exactly as Choose Folder… /
+/// Choose Files… do (`file.addPhotos` with the paths, the dialog's Include subfolders setting), and always go through
+/// the review, since the dialog is already open. Returns false when the drop is not only photos (a preset, a face
+/// model), which the caller refuses like any other dialog's drop.
+pub fn take_drop_on_dialog(app: &mut LccApp, ctx: &egui::Context, dropped: &[String]) -> bool {
+    let drop = crate::drop_overlay::classify(dropped.to_vec());
+    if drop.photos.is_empty() || !drop.models.is_empty() || !drop.presets.is_empty() {
+        return false;
+    }
+    ctx.request_repaint();
+    if app.lightroom.is_some() {
+        app.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+        return true;
+    }
+    if running(app) {
+        app.toast(ctx, crate::i18n::tr("An import is running"));
+        return true;
+    }
+    // dropped files are shown under Files & folders, so the dialog leaves its Immich source
+    let subfolders = match &mut app.ui.dialog {
+        Some(crate::state::Dialog::Import { opts }) => {
+            opts.immich = false;
+            opts.subfolders
+        }
+        _ => true,
+    };
+    if let Err(e) = app.run("file.addPhotos", json!({"paths": drop.photos, "subfolders": subfolders})) {
+        log::warn!("drop: {e}");
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+    }
+    true
+}
+
 /// The activity kind of a browse's folder read (`library.browse` in the Import tab): a scan, not
 /// [`lcc_engine::activity::Activity::user_work`].
 pub(crate) const BROWSE_READ_KIND: &str = "scan";

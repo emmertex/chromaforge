@@ -1080,6 +1080,7 @@
   "Draw a box around a face the scan missed": "Нарисуйте рамку вокруг лица, которое поиск пропустил",
   "Drop a .wasm file here to install it": "Перетащите сюда файл .wasm, чтобы установить его",
   "Drop to install the plug-in": "Отпустите, чтобы установить плагин",
+  "Drop to replace the import source": "Отпустите, чтобы заменить источник импорта",
   "Duplicate Collection": "Дублировать коллекцию",
   "Duplicate Collection Set": "Дублировать набор коллекций",
   "Duplicate Component": "Дублировать компонент",

@@ -313,6 +313,7 @@
   "Unknown group {group_number}": "Okänd grupp {group_number}",
   "Updated {count} plug-ins": "Uppdaterade {count} tillägg",
   "Updated {name} to version {version}": "{name} uppdaterat till version {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Uppdateringar från marknaden kan vara inaktuella: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Laddas upp: endast detta utsnitt på {} × {} px (rött: området som ska fyllas) och dess mask. Inte hela fotot, inte dess metadata.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Laddas upp: {} utsnitt längs området (rött: området som ska fyllas) och deras masker. Inte hela fotot, inte dess metadata.",
   "Variation {} of {}": "Variant {} av {}",

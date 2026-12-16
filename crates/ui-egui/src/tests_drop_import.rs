@@ -167,6 +167,122 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     assert!(h.app.ui.toast().is_some(), "the person is told why");
 }
 
+fn candidates(h: &Headless) -> Vec<String> {
+    match &h.app.ui.dialog {
+        Some(Dialog::Import { opts }) => opts.candidates.iter().map(|c| c.path.rsplit('/').next().unwrap_or("").to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn open_import_dialog(h: &mut Headless) {
+    h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(crate::import::ImportDialog::empty()) });
+    h.step();
+}
+
+#[test]
+fn a_folder_dropped_on_the_import_dialog_is_scanned_into_it() {
+    let dir = Scratch::new("dlg-folder");
+    let mut h = app(&dir);
+    open_import_dialog(&mut h);
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(!said(&h, "Close the open dialog"), "no refusal: {:?}", h.painted_text());
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 2), "the folder's photos are listed: {:?}", candidates(&h));
+    assert_eq!(photos(&h), 0, "nothing is imported until the review is confirmed");
+}
+
+#[test]
+fn a_drop_on_the_import_dialog_replaces_its_source() {
+    let dir = Scratch::new("dlg-replace");
+    let mut h = app(&dir);
+    write_png(&dir.path("other/c.png"), 3);
+    open_import_dialog(&mut h);
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 2 && h.app.scan.is_none()));
+    drop_files(&mut h, &[dir.path("other")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h) == ["c.png"]), "only the dropped folder's photos: {:?}", candidates(&h));
+}
+
+#[test]
+fn photo_files_dropped_on_the_import_dialog_are_listed_as_chosen_files() {
+    let dir = Scratch::new("dlg-files");
+    let mut h = app(&dir);
+    open_import_dialog(&mut h);
+    drop_files(&mut h, &[dir.path("trip/a.png")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h) == ["a.png"]), "{:?}", candidates(&h));
+}
+
+#[test]
+fn a_folder_dropped_on_the_import_dialog_follows_include_subfolders() {
+    let dir = Scratch::new("dlg-subfolders");
+    let mut h = app(&dir);
+    write_png(&dir.path("trip/deep/c.png"), 3);
+    open_import_dialog(&mut h);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.subfolders = false;
+    }
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 2), "without subfolders: {:?}", candidates(&h));
+    assert!(h.step_until(SETTLE, |h| h.app.scan.is_none()));
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.subfolders = true;
+    }
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 3), "with subfolders: {:?}", candidates(&h));
+}
+
+#[test]
+fn the_import_dialog_reviews_a_drop_even_when_drops_import_directly() {
+    let dir = Scratch::new("dlg-direct");
+    let mut h = app(&dir);
+    h.app.ui.settings.import_dropped_directly = true;
+    open_import_dialog(&mut h);
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 2), "{:?}", candidates(&h));
+    assert_eq!(photos(&h), 0, "nothing imported unseen");
+}
+
+#[test]
+fn a_drop_on_the_import_dialog_while_a_scan_runs_is_refused() {
+    let dir = Scratch::new("dlg-busy");
+    let mut h = app(&dir);
+    write_png(&dir.path("other/c.png"), 3);
+    open_import_dialog(&mut h);
+    let _scan = crate::import::stall_scan(&mut h.app);
+    drop_files(&mut h, &[dir.path("other")], true);
+    assert!(said(&h, "An import is running"), "no replace hint while busy: {:?}", h.painted_text());
+    drop_files(&mut h, &[dir.path("other")], false);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(h.app.scan.is_some() && h.app.import.is_none(), "the running scan was left alone and nothing else started");
+    assert!(candidates(&h).is_empty(), "the dialog's source is unchanged");
+    assert!(h.app.ui.toast().is_some(), "the person is told why");
+}
+
+#[test]
+fn a_drop_on_the_import_dialog_leaves_the_immich_source_for_files() {
+    let dir = Scratch::new("dlg-immich");
+    let mut h = app(&dir);
+    open_import_dialog(&mut h);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.immich = true;
+    }
+    drop_files(&mut h, &[dir.path("trip")], false);
+    assert!(h.step_until(SETTLE, |h| candidates(h).len() == 2), "{:?}", candidates(&h));
+    let Some(Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import dialog") };
+    assert!(!opts.immich, "the dropped folder is shown under Files & folders");
+}
+
+#[test]
+fn the_hint_over_the_import_dialog_says_the_drop_replaces_its_source() {
+    let dir = Scratch::new("dlg-hint");
+    let mut h = app(&dir);
+    open_import_dialog(&mut h);
+    drop_files(&mut h, &[dir.path("trip")], true);
+    assert!(said(&h, "replace the import source"), "{:?}", h.painted_text());
+    assert!(!said(&h, "Close the open dialog"), "{:?}", h.painted_text());
+}
+
 /// The scan of a dropped folder finishing while another dialog is open (the face model's licence, Settings…)
 
 #[test]
@@ -286,6 +402,24 @@ fn hovering_photos_while_a_lightroom_import_is_pending_says_they_will_be_refused
     assert!(h.app.ui.dialog.is_none(), "no review opened");
     assert!(h.app.ui.toast().is_some(), "the person is told why");
     assert_eq!(photos(&h), 0);
+}
+
+#[test]
+fn a_drop_on_the_import_dialog_while_a_lightroom_import_is_pending_is_refused() {
+    let dir = Scratch::new("dlg-lightroom");
+    let mut h = app(&dir);
+    open_import_dialog(&mut h);
+    let _task = crate::lightroom_import::stall_import(&mut h.app);
+    drop_files(&mut h, &[dir.path("trip")], true);
+    assert!(said(&h, "Finish the catalog import"), "{:?}", h.painted_text());
+    assert!(!said(&h, "replace the import source"), "{:?}", h.painted_text());
+    drop_files(&mut h, &[dir.path("trip")], false);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(h.app.scan.is_none() && h.app.import.is_none(), "nothing started");
+    assert!(candidates(&h).is_empty(), "the dialog's source is unchanged");
+    assert!(said(&h, "Finish the catalog import"), "the person is told why: {:?}", h.painted_text());
 }
 
 #[test]

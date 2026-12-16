@@ -309,6 +309,7 @@
   "Unknown group {group_number}": "Tuntematon ryhmä {group_number}",
   "Updated {count} plug-ins": "Päivitettyjä laajennuksia: {count}",
   "Updated {name} to version {version}": "{name} päivitetty versioon {version}",
+  "Updates from the marketplace may be out of date: {reason}": "Kauppapaikan päivitykset voivat olla vanhentuneita: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Lähetetään: vain tämä {} × {} px:n rajaus (punainen: täytettävä alue) ja sen maski. Ei koko kuvaa eikä sen metatietoja.",
   "Uploaded: {} crops along the area (red: the area to fill) and their masks. Not the whole photo, not its metadata.": "Lähetetään: {} rajausta alueen varrelta (punainen: täytettävä alue) ja niiden maskit. Ei koko kuvaa eikä sen metatietoja.",
   "Variation {} of {}": "Muunnelma {} / {}",

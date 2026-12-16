@@ -292,6 +292,11 @@ pub enum Op {
         id: PhotoId,
         lens: Option<Box<lcc_develop::EmbeddedLens>>,
     },
+    /// Raw sensor noise measured by a decode (`Photo::sensor_noise`); bookkeeping only, not an undo step. Format v30.
+    SetSensorNoise {
+        id: PhotoId,
+        noise: Option<SensorNoiseRecord>,
+    },
     /// Raw as-shot WB (Kelvin, tint) from decode/Reload; bookkeeping only.
     SetAsShotWb {
         id: PhotoId,
@@ -1185,6 +1190,7 @@ impl Catalog {
             Op::SetFile { .. }
             | Op::Relink { .. }
             | Op::SetSha1 { .. }
+            | Op::SetSensorNoise { .. }
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
             | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
@@ -1571,6 +1577,13 @@ impl Catalog {
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
+            }
+            Op::SetSensorNoise { id, noise } => {
+                if noise.is_some_and(|n| !n.is_valid()) {
+                    return Err(CatalogError::Invalid("sensor noise is not a measurement".into()));
+                }
+                let p = self.photo_mut(id)?;
+                Op::SetSensorNoise { id, noise: std::mem::replace(&mut p.sensor_noise, noise) }
             }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
@@ -1987,6 +2000,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSensorNoise { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }

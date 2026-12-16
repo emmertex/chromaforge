@@ -106,6 +106,7 @@ fn walk(op: &Op, into: &mut BTreeSet<PhotoId>, kind: &mut Option<ChangeKind>, de
         | Op::SetCullReport { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSensorNoise { .. }
         | Op::SetBrowsed { .. }
         | Op::SetFolderRecord { .. } => {}
         _ => merge(kind, ChangeKind::Other),

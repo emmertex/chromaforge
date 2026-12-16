@@ -1059,6 +1059,7 @@
   "Draw a box around a face the scan missed": "在扫描漏掉的人脸周围画框",
   "Drop a .wasm file here to install it": "将 .wasm 文件拖放到此处进行安装",
   "Drop to install the plug-in": "放下以安装增效工具",
+  "Drop to replace the import source": "拖放以替换导入来源",
   "Duplicate Collection": "复制集合",
   "Duplicate Collection Set": "复制集合组",
   "Duplicate Mask Effect": "复制蒙版效果",

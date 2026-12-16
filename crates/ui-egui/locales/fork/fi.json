@@ -1090,6 +1090,7 @@
   "Draw a box around a face the scan missed": "Piirrä laatikko kasvojen ympärille, jotka haku ohitti",
   "Drop a .wasm file here to install it": "Pudota .wasm-tiedosto tähän asentaaksesi sen",
   "Drop to install the plug-in": "Pudota asentaaksesi laajennuksen",
+  "Drop to replace the import source": "Pudota korvataksesi tuonnin lähde",
   "Duplicate Collection": "Monista kokoelma",
   "Duplicate Collection Set": "Monista kokoelmajoukko",
   "Duplicate Mask Effect": "Kopioi maskitehoste",

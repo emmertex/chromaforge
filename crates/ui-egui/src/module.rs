@@ -830,7 +830,7 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("module.setVisible", "Show Module in Picker", None, ""),
     ("panel.toggle", "Toggle Panel", None, ""),
     ("panel.top", "Show Module Picker", None, "Window>Panels"),
-    ("panel.bottom", "Show Filmstrip", None, "Window>Panels"),
+    ("panel.bottom", "Show Filmstrip", Some("F6"), "Window>Panels"),
     ("panel.left", "Show Left Module Panels", None, "Window>Panels"),
     ("panel.right", "Show Right Module Panels", None, "Window>Panels"),
     ("panel.sides", "Toggle Side Panels", None, "Window>Panels"),
