@@ -203,7 +203,12 @@ fn restore_failed(e: lcc_catalog::restore::RestoreError) -> crate::EngineError {
 
 /// `catalog.restore`: without `confirm` the plan (nothing is staged or changed); with it, the restore.
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
-    let dir = s.catalog_dir().map(Path::to_path_buf).ok_or_else(|| bad("catalog.restore", "no catalog on disk is open"))?;
+    // (the plan can be shown for any library's folder, without opening it; the restore itself is of the open one)
+    let dir = restore_dir(s, p, "catalog.restore")?;
+    let is_open = s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir));
+    if bool_or(p, "confirm", false) && !is_open {
+        return Err(bad("catalog.restore", "a restore is of the library that is open: open that one, or leave out `confirm` to see the plan"));
+    }
     let backup = match str_param(p, "backup").map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => PathBuf::from(b),
         None => lcc_catalog::library::list_backups(&dir)
@@ -213,7 +218,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("catalog.restore", "this catalog has no backup to restore from; give `backup`"))?,
     };
     let policy = caches_policy(p, "catalog.restore")?;
-    let pre = lcc_catalog::restore::preview(&dir, &backup, Some(s.catalog.next_photo_id())).map_err(restore_failed)?;
+    let pre = lcc_catalog::restore::preview(&dir, &backup, is_open.then(|| s.catalog.next_photo_id())).map_err(restore_failed)?;
     if !bool_or(p, "confirm", false) {
         return Ok(preview_json(s, &pre));
     }
@@ -415,8 +420,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Catalog from Backup",
             [],
             None,
-            "{backup?: path (default the newest backup), caches?: auto|setAside|keep, confirm?, expect?: digest}: put the open library back as a backup holds it. Without `confirm` nothing is staged or changed: → {confirm: false, backup, digest, verified, bytes, relation: consistent|unproven|contradicted, items: [{path, action: replace|add|setAside, why}], notes, ignored}. With `confirm: true` (and `expect`, the digest that was shown: a different plan is an error and changes nothing) the library is closed, the backup staged and checked, what the library has is set aside under `before-restore <stamp>/` (nothing is deleted), the backup's files moved in, and the library opened again → {restored, stamp, paths, caches: [{path, fate: kept|trimmed|spliced|unloadable, kept, dropped, fromBackup}], photosToSearchAgain}. The library's caches tied to photo ids are cut down to what the backup's catalog backs (`caches: setAside` sets them aside whole; `keep` does that cut for another library's backup too). Undo with `catalog.restoreUndo`",
-            on_disk,
+            "{library?, backup?: path (default the newest backup), caches?: auto|setAside|keep, confirm?, expect?: digest}: put the open library back as a backup holds it. Without `confirm` nothing is staged or changed, and `library` names a folder to plan for without opening it: → {confirm: false, backup, digest, verified, bytes, relation: consistent|unproven|contradicted, items: [{path, action: replace|add|setAside, why}], notes, ignored}. With `confirm: true` (and `expect`, the digest that was shown: a different plan is an error and changes nothing) the library is closed, the backup staged and checked, what the library has is set aside under `before-restore <stamp>/` (nothing is deleted), the backup's files moved in, and the library opened again → {restored, stamp, paths, caches: [{path, fate: kept|trimmed|spliced|unloadable, kept, dropped, fromBackup}], photosToSearchAgain}. The library's caches tied to photo ids are cut down to what the backup's catalog backs (`caches: setAside` sets them aside whole; `keep` does that cut for another library's backup too). Undo with `catalog.restoreUndo`",
+            always,
             restore
         ),
         cmd!(

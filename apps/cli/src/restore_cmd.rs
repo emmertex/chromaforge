@@ -10,6 +10,8 @@ const USAGE: &str = "restore [--library DIR] [--list] [--backup PATH] [--caches 
 enum Ask {
     /// Run a command with these `run` arguments.
     Run(Vec<String>),
+    /// List the backups, or show the plan, of the library in this folder without opening it (opening it may upgrade it).
+    Look { library: String, id: &'static str, params: Map<String, Value> },
     /// Carry on (`true`) or put back (`false`) a restore that stopped in the library at this folder.
     Recover { library: String, finish: bool, open: bool },
 }
@@ -82,6 +84,13 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     } else {
         "catalog.restore"
     };
+    let only_looks = list || (id == "catalog.restore" && !params.contains_key("confirm"));
+    if only_looks
+        && !opts.iter().any(|o| o == "--connect")
+        && let Some(library) = library
+    {
+        return Ok(Ask::Look { library, id, params });
+    }
     opts.push(id.into());
     opts.push(Value::Object(params).to_string());
     Ok(Ask::Run(opts))
@@ -91,6 +100,13 @@ fn parse(args: &[String]) -> Result<Ask, String> {
 pub fn run(args: &[String]) -> Result<(), String> {
     match parse(args)? {
         Ask::Run(run_args) => super::run(&run_args),
+        Ask::Look { library, id, mut params } => {
+            let library = super::library_arg(&library)?;
+            params.insert("library".into(), json!(library));
+            let shown = lcc_engine::Session::new().execute(id, &Value::Object(params)).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&shown).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         Ask::Recover { library, finish, open } => {
             let dir = std::path::Path::new(&library);
             let done = if finish { lcc_engine::restore_session::finish_restore(dir) } else { lcc_engine::restore_session::roll_back_restore(dir) }
@@ -124,10 +140,15 @@ mod tests {
 
     #[test]
     fn a_restore_without_confirm_asks_for_the_plan_and_with_it_for_the_restore() {
-        let Ok(Ask::Run(a)) = parse(&words(&["--library", "/lib", "--backup", "/b/2026-12-15 120000"])) else { panic!("run") };
-        assert_eq!(a.get(..3), Some(&words(&["--library", "/lib", "catalog.restore"])[..]));
-        let params: Value = serde_json::from_str(a.last().map_or("", String::as_str)).unwrap();
-        assert_eq!(params, json!({"backup": "/b/2026-12-15 120000"}), "no `confirm`: the command shows the plan and changes nothing");
+        // the plan and the list of a named library are shown without opening it, which could upgrade it
+        let Ok(Ask::Look { library, id, params }) = parse(&words(&["--library", "/lib", "--backup", "/b/2026-12-15 120000"])) else { panic!("look") };
+        assert_eq!((library.as_str(), id), ("/lib", "catalog.restore"));
+        assert_eq!(Value::Object(params), json!({"backup": "/b/2026-12-15 120000"}), "no `confirm`: the plan, and nothing changes");
+        assert!(matches!(parse(&words(&["--library", "/lib", "--list"])), Ok(Ask::Look { id: "catalog.backups", .. })));
+        // through a running app, or with no library named, the command runs as any other does
+        for args in [&["--connect", "7980", "--library", "/lib", "--list"][..], &["--list"]] {
+            assert!(matches!(parse(&words(args)), Ok(Ask::Run(_))), "{args:?}");
+        }
         let Ok(Ask::Run(a)) = parse(&words(&["--library", "/lib", "--confirm", "--expect", "ab12", "--caches", "setAside"])) else { panic!("run") };
         let params: Value = serde_json::from_str(a.last().map_or("", String::as_str)).unwrap();
         assert_eq!(params, json!({"confirm": true, "expect": "ab12", "caches": "setAside"}));
@@ -135,7 +156,7 @@ mod tests {
 
     #[test]
     fn list_undo_finish_and_rollback_are_one_thing_each() {
-        assert!(matches!(parse(&words(&["--list", "--library", "/lib"])), Ok(Ask::Run(a)) if a.contains(&"catalog.backups".to_string())));
+        assert!(matches!(parse(&words(&["--list", "--library", "/lib"])), Ok(Ask::Look { id: "catalog.backups", .. })));
         assert!(matches!(parse(&words(&["--undo", "--stamp", "S"])), Ok(Ask::Run(a)) if a.contains(&"catalog.restoreUndo".to_string())));
         assert!(matches!(parse(&words(&["--finish", "--library", "/lib"])), Ok(Ask::Recover { finish: true, open: true, .. })));
         assert!(matches!(parse(&words(&["--rollback", "--library", "/lib", "--no-open"])), Ok(Ask::Recover { finish: false, open: false, .. })));

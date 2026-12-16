@@ -170,3 +170,21 @@ fn a_library_that_does_not_open_again_after_a_restore_takes_no_commands() {
     assert!(s.restore_stopped().is_none());
     s.execute("album.create", &json!({"name": "Kept"})).unwrap();
 }
+
+/// The plan of a library that is not open is shown from its folder, and nothing there is written; the restore itself is
+/// only of the open one.
+#[test]
+fn the_plan_of_a_library_that_is_not_open_is_shown_without_opening_it() {
+    let (_src, lib, mut s, made, _) = library_with_a_backup("rcmd-closed-plan");
+    s.close_library().unwrap();
+    let before = names(&lib);
+    let mut other = Session::new();
+    let library = lib.path().to_string_lossy().to_string();
+    let plan = other.execute("catalog.restore", &json!({"library": library, "backup": made})).unwrap();
+    assert_eq!(plan["confirm"], false);
+    assert_eq!(names(&lib), before);
+    assert!(other.library.is_none());
+    let e = other.execute("catalog.restore", &json!({"library": library, "backup": made, "confirm": true})).unwrap_err().to_string();
+    assert!(e.contains("open"), "{e}");
+    assert_eq!(names(&lib), before);
+}
