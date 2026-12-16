@@ -156,9 +156,15 @@ fn outcome_name(o: lcc_catalog::restore_lineage::Outcome) -> &'static str {
     }
 }
 
+/// Said with the plan of a library on a drive that can't be locked: confirming the restore is going on without the lock.
+fn unlocked_note(s: &Session) -> Option<String> {
+    s.library_lock_unsupported()
+        .then(|| "This drive can't lock the catalog, so make sure no other program or computer has it open before restoring.".to_string())
+}
+
 /// What a restore would do, as the commands show it (no `confirm`): every path with what is done to it, the relation of the two
 /// histories, and the digest that says it is this plan.
-fn preview_json(pre: &lcc_catalog::restore::Preview) -> Value {
+fn preview_json(s: &Session, pre: &lcc_catalog::restore::Preview) -> Value {
     let action = |a: lcc_catalog::restore::Action| match a {
         lcc_catalog::restore::Action::Replace => "replace",
         lcc_catalog::restore::Action::Add => "add",
@@ -176,7 +182,7 @@ fn preview_json(pre: &lcc_catalog::restore::Preview) -> Value {
         "trimPoint": pre.assessment.trim_point,
         "items": pre.items.iter().map(|i| json!({"path": i.path, "action": action(i.action), "why": i.why})).collect::<Vec<_>>(),
         "ignored": pre.ignored,
-        "notes": pre.notes,
+        "notes": pre.notes.iter().cloned().chain(unlocked_note(s)).collect::<Vec<_>>(),
         "estimate": "what the library's caches become is known once the library is closed: the ones tied to a photo id are cut down to what the backup's catalog backs (or set aside whole when the backup is another library's)",
     })
 }
@@ -209,14 +215,14 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let policy = caches_policy(p, "catalog.restore")?;
     let pre = lcc_catalog::restore::preview(&dir, &backup, Some(s.catalog.next_photo_id())).map_err(restore_failed)?;
     if !bool_or(p, "confirm", false) {
-        return Ok(preview_json(&pre));
+        return Ok(preview_json(s, &pre));
     }
     if let Some(expect) = str_param(p, "expect")
         && expect != pre.digest
     {
         return Err(crate::EngineError::Other(format!(
             "the restore is not the one that was shown (digest {expect}); nothing was changed. The plan now: {}",
-            preview_json(&pre)
+            preview_json(s, &pre)
         )));
     }
     let done = s.restore_library_with(&backup, &lcc_catalog::upgrade_backup::CopyControl::NONE, policy)?;

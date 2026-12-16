@@ -1332,3 +1332,61 @@ fn a_restore_sets_immich_memory_aside_and_reads_the_counter_of_a_backup_with_no_
     assert!(!p.targets().iter().any(|t| t.path.starts_with("Immich/downloads")), "the server's files stay");
     assert!(p.assessment().trim_point.is_some(), "the store's own counter: {:?}", p.assessment());
 }
+
+/// A second restore files the first one's record with what that one set aside, and an undone restore no longer stands
+/// after the first: the two are undone one after the other, newest first.
+#[test]
+fn an_earlier_restore_can_be_undone_once_the_later_one_is() {
+    let w = world("rs-two-restores");
+    let before = tree(&w.lib);
+    let p = plan(&w);
+    let (first, first_restored) = (p.stamp().to_string(), p.restored());
+    let lock_a = apply(p).unwrap().lock.unwrap();
+    let p = plan_and_stage(&w.lib, &w.backup, Some(lock_a), &CopyControl::NONE).unwrap();
+    let (second, second_restored) = (p.stamp().to_string(), p.restored());
+    assert_ne!(first, second);
+    let lock_b = apply(p).unwrap().lock.unwrap();
+    assert!(w.lib.join(format!("before-restore {first}")).join(JOURNAL_FILE).is_file(), "the first one's record is filed");
+    let e = undo(&w.lib, &lock_b, &first, &first_restored).expect_err("the later one first");
+    assert!(e.to_string().contains("later restore") || e.to_string().contains("Another restore"), "{e}");
+    undo(&w.lib, &lock_b, &second, &second_restored).unwrap();
+    assert_eq!(restore_apply::latest_restore(&w.lib).unwrap().as_deref(), Some(first.as_str()));
+    undo(&w.lib, &lock_b, &first, &first_restored).unwrap();
+    let back = tree(&w.lib);
+    for (name, bytes) in &before {
+        if !name.ends_with("lineage.json") {
+            assert_eq!(back.get(name), Some(bytes), "{name} is back");
+        }
+    }
+}
+
+/// What is only in the staged log is in the restored catalog too, so the caches are checked against both.
+#[test]
+fn the_facts_of_a_staged_catalog_include_what_only_its_log_holds() {
+    let s = Scratch::new("rs-log-facts");
+    let lib = s.path().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let (mut j, mut c, _) = Journal::open(Box::new(FsStore::open(&lib).unwrap())).unwrap();
+    let add = |j: &mut Journal, c: &mut Catalog, i| {
+        let p = photo(c, i);
+        let id = p.id.0;
+        let op = Op::AddPhoto { photo: Box::new(p) };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+        id
+    };
+    let folded = add(&mut j, &mut c, 0);
+    j.snapshot(&c).unwrap();
+    let logged = add(&mut j, &mut c, 1);
+    j.flush().unwrap();
+    // (the store and its log as a copy of the library would hold them, before any close folds the log in)
+    let copy = s.path().join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    for name in ["catalog.redb", "catalog.log"] {
+        std::fs::copy(lib.join(name), copy.join(name)).unwrap();
+    }
+    assert!(std::fs::metadata(copy.join("catalog.log")).unwrap().len() > 0, "setup: the second photo is only in the log");
+    let facts = crate::restore_caches::Facts::read(&copy.join("catalog.redb"), &|_| 7).unwrap();
+    assert!(facts.has(folded) && facts.has(logged), "both photos");
+    assert_eq!(facts.unreadable, 0);
+}

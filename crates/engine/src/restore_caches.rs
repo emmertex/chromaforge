@@ -83,17 +83,24 @@ fn ml(job: &CacheJob<'_>) -> Result<CacheResult, String> {
         return Ok(CacheResult::Unchanged);
     }
     store.retain(|id| keep.contains(&id));
-    lcc_catalog::safe_file::write_atomic(job.out, &store.encode()).map_err(|e| e.to_string())?;
+    if let Err(e) = lcc_catalog::safe_file::write_atomic(job.out, &store.encode()) {
+        return Ok(CacheResult::NotWritten(e.to_string()));
+    }
     Ok(CacheResult::Rewritten { kept: keep.len() as u64, dropped: before - keep.len() as u64, from_backup: 0, rescan: None })
 }
 
 fn face_embeddings(job: &CacheJob<'_>) -> Result<CacheResult, String> {
     let facts = job.facts;
     let limit = job.limit;
-    let (kept, dropped) = faces_index::rewrite_embeddings(job.inplace, job.out, &mut |photo, key| {
+    let rewritten = faces_index::rewrite_embeddings(job.inplace, job.out, &mut |photo, key| {
         below(limit, photo)
             && facts.get(photo).is_some_and(|f| f.faces.iter().any(|r| region_key(&lcc_geom::Rect { x0: r[0], y0: r[1], x1: r[2], y1: r[3] }) == key))
-    })?;
+    });
+    let (kept, dropped) = match rewritten {
+        Ok(counts) => counts,
+        Err(faces_index::Rewrite::Unreadable(why)) => return Err(why),
+        Err(faces_index::Rewrite::NotWritten(why)) => return Ok(CacheResult::NotWritten(why)),
+    };
     if dropped == 0 {
         // (nothing to drop: the library's file stays as it is, and the copy just written is not wanted)
         let _ = std::fs::remove_file(job.out);
@@ -143,7 +150,9 @@ fn scanned(job: &CacheJob<'_>, magic: [u8; 4], tag: &str, faces: bool) -> Result
     }
     let kept = result.intersection(&mine_set).count() as u64;
     let dropped = (mine_set.len() as u64) - kept;
-    lcc_catalog::safe_file::write_atomic(job.out, &faces_index::encode_scanned(magic, tag, result.iter().copied())).map_err(|e| e.to_string())?;
+    if let Err(e) = lcc_catalog::safe_file::write_atomic(job.out, &faces_index::encode_scanned(magic, tag, result.iter().copied())) {
+        return Ok(CacheResult::NotWritten(e.to_string()));
+    }
     Ok(CacheResult::Rewritten { kept, dropped, from_backup: backing.len() as u64, rescan: faces.then_some(dropped) })
 }
 

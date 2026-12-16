@@ -308,7 +308,8 @@ pub fn apply_keeping_lock(plan: &mut Plan) -> Result<Applied, RestoreError> {
     let dir = plan.dir.clone();
     match restore_journal::state(&dir) {
         JournalState::Absent => {}
-        JournalState::Present(d) if !d.blocks_open() => {}
+        // (an earlier restore's record goes with what it set aside, so that it can still be undone after this one is)
+        JournalState::Present(d) if !d.blocks_open() => file_committed(&dir)?,
         _ => return Err(refused("An earlier restore of this library did not finish. Finish it or roll it back first.")),
     }
     let journal = RestoreJournal {
@@ -536,6 +537,10 @@ fn retire_rolled_back(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<()
 /// leftover committed journal is ignored by the open, and removed by the next restore). Where the journal is not
 /// committed, or is not there, nothing happens.
 pub fn retire_committed(dir: &Path, _lock: &LibraryLock) -> Result<(), RestoreError> {
+    file_committed(dir)
+}
+
+fn file_committed(dir: &Path) -> Result<(), RestoreError> {
     let Some(journal) = restore_journal::read(dir).map_err(refused)? else { return Ok(()) };
     if journal.direction != Direction::Committed {
         return Ok(());
@@ -558,6 +563,10 @@ fn later_restore(dir: &Path, stamp: &str) -> io::Result<Option<String>> {
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
         let Some(other) = name.strip_prefix(restore_journal::SET_ASIDE_PREFIX) else { continue };
         let (Some(theirs), Some(ours)) = (crate::library::stamp_order(other), ours) else { continue };
+        // (one that was undone left its record with what it abandoned: it no longer stands after this one)
+        if crate::restore_journal::abandoned_dir(dir, other).join(JOURNAL_FILE).is_file() {
+            continue;
+        }
         if theirs > ours && latest.as_deref().is_none_or(|l| crate::library::stamp_order(l).is_some_and(|l| theirs > l)) {
             latest = Some(other.to_string());
         }

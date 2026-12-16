@@ -338,26 +338,35 @@ fn embeddings_layout(head: &[u8]) -> Result<(usize, usize), String> {
     Ok((dim_at + 4, 40 + dim * 4))
 }
 
+/// Why [`rewrite_embeddings`] made no copy: a file that can't be read is set aside, a copy that can't be written stops the
+/// restore.
+#[derive(Debug)]
+pub(crate) enum Rewrite {
+    Unreadable(String),
+    NotWritten(String),
+}
+
 /// Copy the face embeddings file `input` to `out`, record by record, keeping each record for which `keep(photo, region key)`
 /// is true, in the file's order (the last of two records of one face wins at load, so order is kept). A half-written last record
 /// is dropped (and counted). Returns `(kept, dropped)`. The head is copied as it is: the tag and size stay the model's.
-pub(crate) fn rewrite_embeddings(input: &Path, out: &Path, keep: &mut dyn FnMut(u64, [i32; 4]) -> bool) -> Result<(u64, u64), String> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+pub(crate) fn rewrite_embeddings(input: &Path, out: &Path, keep: &mut dyn FnMut(u64, [i32; 4]) -> bool) -> Result<(u64, u64), Rewrite> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| Rewrite::Unreadable(e.to_string()))?);
     let mut fixed = [0u8; 7];
-    file.read_exact(&mut fixed).map_err(|_| "it is cut short".to_string())?;
+    file.read_exact(&mut fixed).map_err(|_| Rewrite::Unreadable("it is cut short".to_string()))?;
     let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
     let mut head = fixed.to_vec();
     head.resize(7 + tag_len + 4, 0);
-    file.read_exact(&mut head[7..]).map_err(|_| "it is cut short".to_string())?;
-    let (_, record) = embeddings_layout(&head)?;
+    file.read_exact(&mut head[7..]).map_err(|_| Rewrite::Unreadable("it is cut short".to_string()))?;
+    let (_, record) = embeddings_layout(&head).map_err(Rewrite::Unreadable)?;
     let (mut kept, mut dropped) = (0u64, 0u64);
     let mut buf = vec![0u8; record];
+    let mut unread = false;
     lcc_catalog::safe_file::write_atomic_with(out, &mut |w| {
         w.write_all(&head)?;
         loop {
             let mut got = 0;
             while got < record {
-                let n = file.read(&mut buf[got..])?;
+                let n = file.read(&mut buf[got..]).inspect_err(|_| unread = true)?;
                 if n == 0 {
                     break;
                 }
@@ -383,7 +392,7 @@ pub(crate) fn rewrite_embeddings(input: &Path, out: &Path, keep: &mut dyn FnMut(
             }
         }
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| if unread { Rewrite::Unreadable(e.to_string()) } else { Rewrite::NotWritten(e.to_string()) })?;
     Ok((kept, dropped))
 }
 

@@ -1150,6 +1150,29 @@ impl CatalogDb {
         }
     }
 
+    /// The catalog that the store and `log` add up to, as the next open would load them, and its sequence number: for a copy
+    /// of a library whose log had not been folded into its store. The whole catalog is loaded; nothing is written. The log is
+    /// followed as far as it goes in order.
+    pub(crate) fn load_with_log(&mut self, log: &[u8]) -> Result<(Catalog, u64)> {
+        let (mut catalog, mut seq, _) = self.load()?;
+        for line in log.split(|b| *b == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else { break };
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((n, op)) = crate::journal::decode_record(line) else { break };
+            if n <= seq {
+                continue;
+            }
+            if n != seq.saturating_add(1) || catalog.apply(op).is_err() {
+                break;
+            }
+            seq = n;
+        }
+        Ok((catalog, seq))
+    }
+
     /// What a restore asks of each photo of the store, read one record at a time without loading the catalog and without writing:
     /// `f` is called for each photo that reads, in id order; the number of records that could not be read is returned (they are
     /// not shown to `f`, and counted, never skipped silently). The store is read as [`CatalogDb::standing`] reads it.

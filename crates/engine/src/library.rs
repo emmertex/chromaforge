@@ -1665,6 +1665,11 @@ impl Session {
         drop(self.take_library_lock());
     }
 
+    /// The open library's folder is on a file system that could not lock it.
+    pub(crate) fn library_lock_unsupported(&self) -> bool {
+        self.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|l| !l.held())
+    }
+
     /// The open library's lock, taken out of it (`None` without a library or a lock): a restore holds it while the library
     /// is closed, and the library is opened again with it ([`Session::close_for_restore`]).
     pub(crate) fn take_library_lock(&mut self) -> Option<LibraryLock> {

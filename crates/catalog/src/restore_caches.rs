@@ -42,20 +42,31 @@ impl Facts {
     /// Read the facts of the store at `store` (a v4 catalog, read without writing), one record at a time; `fingerprint` is the
     /// stores' own fingerprint of a photo's pixels.
     pub fn read(store: &Path, fingerprint: &dyn Fn(&PhotoFacts) -> u64) -> Result<Facts, String> {
-        let db = CatalogDb::open(store).map_err(|e| e.to_string())?;
+        let mut db = CatalogDb::open(store).map_err(|e| e.to_string())?;
         let mut photos = HashMap::new();
-        let unreadable = db
-            .scan_photo_facts(&mut |p| {
-                let faces = p
-                    .meta
-                    .regions
-                    .iter()
-                    .filter(|r| r.kind == lcc_meta::RegionKind::Face)
-                    .map(|r| [r.rect.x0, r.rect.y0, r.rect.x1, r.rect.y1])
-                    .collect();
-                photos.insert(p.id.0, Fact { fingerprint: fingerprint(p), has_face_region: lcc_meta::has_face_region(&p.meta.regions), faces });
-            })
-            .map_err(|e| e.to_string())?;
+        let mut take = |p: &PhotoFacts| {
+            let faces = p
+                .meta
+                .regions
+                .iter()
+                .filter(|r| r.kind == lcc_meta::RegionKind::Face)
+                .map(|r| [r.rect.x0, r.rect.y0, r.rect.x1, r.rect.y1])
+                .collect();
+            photos.insert(p.id.0, Fact { fingerprint: fingerprint(p), has_face_region: lcc_meta::has_face_region(&p.meta.regions), faces });
+        };
+        let log = crate::restore::staged_log(store).map_err(|e| format!("the log beside it can't be read: {e}"))?;
+        let unreadable = match log {
+            // (the log holds what the store does not yet: the catalog is loaded whole and asked)
+            Some(log) => {
+                let (catalog, _) = db.load_with_log(&log).map_err(|e| e.to_string())?;
+                for photo in catalog.photos() {
+                    let p = serde_json::to_value(photo).and_then(serde_json::from_value::<PhotoFacts>).map_err(|e| e.to_string())?;
+                    take(&p);
+                }
+                db.unreadable() as u64
+            }
+            None => db.scan_photo_facts(&mut take).map_err(|e| e.to_string())?,
+        };
         Ok(Facts { photos, unreadable })
     }
 
@@ -113,6 +124,8 @@ pub enum CacheResult {
     Rewritten { kept: u64, dropped: u64, from_backup: u64, rescan: Option<u64> },
     /// The store can't be read as it is (the app would ignore and overwrite it): it is set aside, whole, as without a rework.
     Unloadable(String),
+    /// The store is readable and its new file could not be written (a full disk): the restore is refused.
+    NotWritten(String),
 }
 
 /// What knows the formats of the caches.
@@ -224,6 +237,9 @@ impl Plan {
             };
             let result = ops.rework(&job).unwrap_or_else(CacheResult::Unloadable);
             match result {
+                CacheResult::NotWritten(why) => {
+                    return Err(refused(format!("{} can't be rewritten ({why}), so nothing was changed. Free some space, then try again.", t.path)));
+                }
                 CacheResult::Unchanged => {
                     changes.push(CacheChange { path: t.path.clone(), fate: CacheFate::Kept, kept: 0, dropped: 0, from_backup: 0, why: None });
                     gone.push(t.path.clone());

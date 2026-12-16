@@ -298,3 +298,28 @@ fn a_scan_mark_from_the_librarys_fork_on_needs_something_to_back_it() {
         assert_eq!(got, expect, "from {from:?}");
     }
 }
+
+/// A new file that can't be written is not a store that can't be read: the store would be set aside and the restore
+/// called done.
+#[test]
+fn a_cache_whose_new_file_cannot_be_written_is_said_to_be_so() {
+    let (d, scratch) = (dir("nowrite"), dir("nowrite-out"));
+    scanned_file(&d.join("face-scanned.bin"), *SCAN_MAGIC, SCAN_TAG, &[1, 2, 7]);
+    let out = scratch.join("no-such-folder/out.bin");
+    let inplace = d.join("face-scanned.bin");
+    let facts = facts();
+    let job = CacheJob {
+        name: "face-scanned.bin",
+        library: d.path(),
+        inplace: &inplace,
+        backup: None,
+        out: &out,
+        limit: None,
+        reissued_from: None,
+        facts: &facts,
+    };
+    assert!(matches!(EngineCaches.rework(&job), Ok(CacheResult::NotWritten(_))));
+    // and one that can't be read is an error, as before
+    std::fs::write(&inplace, b"not a record").unwrap();
+    assert!(EngineCaches.rework(&job).is_err());
+}

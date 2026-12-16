@@ -270,6 +270,10 @@ impl Session {
                 return Err(restore_error(e));
             }
         };
+        // (a drive that can't be locked opens the library unlocked, and restores it so: the plan shown says it)
+        if plan.lock_unsupported() {
+            plan.allow_unlocked();
+        }
         // (the library is closed and flushed: its caches are what they will be)
         if let Err(e) =
             plan.rework_caches(&crate::restore_caches::EngineCaches, &lcc_catalog::restore_caches::ReworkOptions { policy, library_next: None })

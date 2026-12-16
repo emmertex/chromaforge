@@ -428,6 +428,11 @@ impl Plan {
         self.lock.as_ref().is_some_and(LibraryLock::held)
     }
 
+    /// The plan has the library's lock and the file system could not lock it (some network shares).
+    pub fn lock_unsupported(&self) -> bool {
+        self.lock.as_ref().is_some_and(|l| !l.held())
+    }
+
     /// Record that the user confirmed going on without a lock that can be held (the library is on a file system that does
     /// not lock).
     pub fn allow_unlocked(&mut self) {
@@ -1100,6 +1105,19 @@ fn check_against_manifest(folder: &Path, manifest: &Manifest, name: &str) -> Res
     Ok(())
 }
 
+/// The log staged beside the store at `store`, if there is one with anything in it (`None` for none; a log that can't be
+/// read is an error, not an empty one).
+pub(crate) fn staged_log(store: &Path) -> io::Result<Option<Vec<u8>>> {
+    let path = store.with_file_name(crate::journal::LOG);
+    let Some(mut file) = crate::safe_file::open_regular(&path, fs::OpenOptions::new().read(true))? else { return Ok(None) };
+    let mut log = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(&mut file, MAX_STAGED_LOG), &mut log)?;
+    Ok((!log.is_empty()).then_some(log))
+}
+
+/// More than any log an app leaves beside its store (it is folded in at 16 MiB).
+const MAX_STAGED_LOG: u64 = 512 << 20;
+
 /// The staged catalog is a v4 store this build reads and that passes redb's own check (on a throwaway copy: the check opens
 /// the store for writing), or a v3 one. Where the catalog stands, for the journal: the staged store read without writing.
 fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> Result<Restored, RestoreError> {
@@ -1118,11 +1136,21 @@ fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> 
     let scratch = staged.join(THROWAWAY);
     fs::create_dir(&scratch).map_err(|e| io_refused("the check can't be made", &e))?;
     let copy = scratch.join(DB_FILE);
+    let mut replayed = None;
     let checked = copy_verified_no_follow(&store, &copy, None, &CopyControl::NONE)
         .map_err(|e| io_refused("the catalog can't be copied to be checked", &e))
         .and_then(|()| {
             let mut db = crate::db::CatalogDb::open(&copy).map_err(catalog_refusal)?;
             match db.check_integrity() {
+                // (a copy with no manifest may have changes only in its log: where it stands is where they leave it)
+                Ok(true) if manifest.is_none() => match staged_log(&store).map_err(|e| io_refused("the log in the backup can't be read", &e))? {
+                    Some(log) => {
+                        let (catalog, seq) = db.load_with_log(&log).map_err(catalog_refusal)?;
+                        replayed = Some((seq, catalog.next_photo_id()));
+                        Ok(())
+                    }
+                    None => Ok(()),
+                },
                 Ok(true) => Ok(()),
                 Ok(false) => {
                     Err(refused("The catalog in the backup is damaged (its own check found pages that don't match), so it was not restored."))
@@ -1134,8 +1162,8 @@ fn check_catalog(staged: &Path, manifest: Option<&Manifest>, has_redb: bool) -> 
     let _ = fs::remove_dir_all(&scratch);
     checked?;
     Ok(Restored {
-        seq: from_manifest.and_then(|r| r.seq).or(Some(standing.seq)),
-        next_photo: from_manifest.and_then(|r| r.next_photo).or(standing.head_next_photo),
+        seq: from_manifest.and_then(|r| r.seq).or(replayed.map(|r| r.0)).or(Some(standing.seq)),
+        next_photo: from_manifest.and_then(|r| r.next_photo).or(replayed.map(|r| r.1)).or(standing.head_next_photo),
         next_photo_exact: from_manifest.is_some_and(|r| r.next_photo_exact),
     })
 }
