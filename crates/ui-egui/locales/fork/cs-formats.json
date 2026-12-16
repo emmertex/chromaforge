@@ -294,6 +294,7 @@
   "Unflagged photos to reject: {n}": "Neoznačené k zamítnutí: {n}",
   "Unknown group {group_number}": "Neznámá skupina {group_number}",
   "Updated {count} plug-ins": "Aktualizované zásuvné moduly: {count}",
+  "Updated {name} from version {was} to {version} automatically": "{name} automaticky aktualizován z verze {was} na verzi {version}",
   "Updated {name} to version {version}": "{name} aktualizován na verzi {version}",
   "Updates from the marketplace may be out of date: {reason}": "Aktualizace z tržiště mohou být zastaralé: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Odesílá se: jen tento výřez {} × {} px (červeně: oblast k vyplnění) a jeho maska. Ne celá fotka ani její metadata.",

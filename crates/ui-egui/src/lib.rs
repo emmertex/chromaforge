@@ -1369,7 +1369,8 @@ pub struct LccApp {
     /// ([`panels::notices::font_notice`]). The desktop app sets it from
     /// [`lcc_engine::fonts::craft_font_problems`]; headless sessions don't.
     pub font_problems: Option<&'static [lcc_engine::fonts::FontProblem]>,
-    /// This host may run the start-up update check (when the user turned it on): the desktop app
+    /// This host may run the start-up update check (when the user turned it on) and the plug-ins'
+    /// automatic update pass ([`panels::marketplace::poll`]): the desktop app
     /// with a settings folder of its own sets it. Headless sessions (the test harness, `snapshot`,
     /// MCP), `--memory` and `<PREFIX>_NO_PREFS` runs don't, so they never check at start.
     pub startup_update_check: bool,

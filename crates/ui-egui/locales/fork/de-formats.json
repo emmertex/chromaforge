@@ -289,6 +289,7 @@
   "Unflagged photos to reject: {n}": "Unmarkierte Fotos zum Ablehnen: {n}",
   "Unknown group {group_number}": "Unbekannte Gruppe {group_number}",
   "Updated {count} plug-ins": "{count} Zusatzmodule aktualisiert",
+  "Updated {name} from version {was} to {version} automatically": "{name} automatisch von Version {was} auf Version {version} aktualisiert",
   "Updated {name} to version {version}": "{name} auf Version {version} aktualisiert",
   "Updates from the marketplace may be out of date: {reason}": "Aktualisierungen vom Marktplatz sind möglicherweise veraltet: {reason}",
   "Version {new} is older than the installed version {installed}": "Version {new} ist älter als die installierte Version {installed}",
