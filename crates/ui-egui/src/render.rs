@@ -96,7 +96,7 @@ pub enum Slot {
     Import(u32),
     /// A duplicate group member's thumbnail in the Find Duplicates window (by index).
     Duplicates(u32),
-    /// The second window's view of the active photo.
+    /// The Secondary Display's view of the active photo.
     Second,
     /// A photo of a playing slideshow, rendered at the size its slide draws it (the one up and the
     /// next one; see [`crate::slideshow_ui`]). Released when the show moves on or ends.
@@ -123,7 +123,7 @@ pub enum Slot {
 }
 
 /// The views an HDR edit is shown in HDR in ([`Slot::HdrView`], [`crate::HdrOutput::upload`]):
-/// the loupe's whole frame, its Before side, the second window, the zoomed window of a pane
+/// the loupe's whole frame, its Before side, the Secondary Display, the zoomed window of a pane
 /// (`HDR_ZOOMED + pane`, see [`PANE_AFTER`]…) and the Compare / Reference photos
 /// (`HDR_COMPARE + i`).
 pub const HDR_LOUPE: u8 = 0;
@@ -377,7 +377,7 @@ fn hard_factor() -> usize {
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
 /// What nothing is looking at goes first, the cheapest to rebuild and least reused first (hover,
-/// compare, second window, background work). The open photo's own views are what a slider drag
+/// compare, Secondary Display, background work). The open photo's own views are what a slider drag
 /// reuses on every tick, and a cache cleared every frame is rebuilt every frame (a drag on a
 /// 2800 px canvas got 3.6x slower), so they stay — counted and reported — up to
 /// [`hard_factor`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
@@ -2540,7 +2540,7 @@ impl Renderer {
 
     /// The system wants memory back (Android's `onTrimMemory`, [`LccApp::trim_memory`]): everything
     /// that is made again when it is drawn goes. The zoomed views' tiles and windows, the camera JPEG
-    /// under them, the stand-ins made ahead, the Before / Compare / second-window renders and every
+    /// under them, the stand-ins made ahead, the Before / Compare / Secondary Display renders and every
     /// stage cache (the float planes a slider drag re-uses: the next render makes them again). The
     /// pinch-zoom of a big photo is where the memory goes, and these are what it holds. `hidden` (the
     /// app went to the background): the grid's thumbnail textures go down to [`HIDDEN_THUMBS`].
@@ -4488,7 +4488,7 @@ mod stage_budget_tests {
             [(Slot::Main, 300 * MB), (Slot::Hover, 100 * MB), (Slot::Second, 80 * MB), (Slot::Compare(0), 60 * MB), (Slot::Compare(1), 60 * MB)];
         // 600 held, 500 allowed: the hover render's 100 is enough
         assert_eq!(stage_trim_order(&sizes, 500 * MB), vec![Slot::Hover]);
-        // 400 allowed: the compare tiles' too (380 left), then, at 350, the second window's
+        // 400 allowed: the compare tiles' too (380 left), then, at 350, the Secondary Display's
         assert_eq!(stage_trim_order(&sizes, 400 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1)]);
         assert_eq!(stage_trim_order(&sizes, 350 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1), Slot::Second]);
     }

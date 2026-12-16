@@ -2173,7 +2173,7 @@ pub struct UiState {
     pub alternatives_same_edit: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
-    /// Window ▸ Second Window.
+    /// Window ▸ Show Secondary Display.
     pub second_window: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
@@ -2210,12 +2210,12 @@ pub struct UiState {
     pub identity_plate: crate::module::IdentityPlate,
     /// The Book module's book and view (Phase 3, `crate::book`).
     pub book: crate::book::BookUi,
-    /// What the secondary window shows, and the photo a locked loupe holds.
+    /// What the Secondary Display shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's filmstrip.
+    /// The Secondary Display's filmstrip.
     pub second_filmstrip: bool,
-    /// The grid cell under the pointer (the secondary window's Live loupe).
+    /// The grid cell under the pointer (the Secondary Display's Live loupe).
     #[serde(skip)]
     pub hovered_photo: Option<u64>,
     /// Painter, grid cell style, Metadata panel preset ([`crate::libtools`]).

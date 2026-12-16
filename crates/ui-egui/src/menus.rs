@@ -327,7 +327,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
     ("app.slideshowExport", "Export Slideshow", None, ""),
-    ("view.secondWindow", "Second Window", Some("Cmd+F11"), "Window"),
+    ("view.secondWindow", "Show Secondary Display", Some("Cmd+F11"), "Window"),
     ("tool.keywordPainter", "Keyword Painter", None, ""),
     ("tool.painter", "Painter", Some("Cmd+Alt+K"), "Library"),
     ("view.gridCellStyle", "Grid Cell Style", None, ""),
