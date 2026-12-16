@@ -3847,7 +3847,7 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
-        // the Import tab (Settings ▸ Import ▸ Import as a tab) takes the window under the top bar
+        // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
