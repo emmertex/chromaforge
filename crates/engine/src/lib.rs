@@ -3278,6 +3278,8 @@ mod tests_export_group;
 #[cfg(test)]
 mod tests_export_metadata_baseline;
 #[cfg(test)]
+mod tests_export_metadata_custom;
+#[cfg(test)]
 mod tests_export_new_files;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]

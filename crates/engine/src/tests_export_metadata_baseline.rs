@@ -13,13 +13,13 @@ use serde_json::json;
 use crate::Session;
 use crate::export::{ExportFormat, ExportOptions, HdrMode, MetadataPolicy as M, export_photo};
 
-const COPYRIGHT: &str = "© 2026 Märta Öberg";
-const CREATOR: &str = "Jürgen Weiß";
+pub(crate) const COPYRIGHT: &str = "© 2026 Märta Öberg";
+pub(crate) const CREATOR: &str = "Jürgen Weiß";
 /// 22.906847° S, 43.172897° W: both signs negative.
-const LAT: f64 = -22.906847;
-const LON: f64 = -43.172897;
+pub(crate) const LAT: f64 = -22.906847;
+pub(crate) const LON: f64 = -43.172897;
 /// Fields of the source that no choice exports: found in a file, they show as `Leak.<marker>`.
-const NEVER: &[&str] = &[
+pub(crate) const NEVER: &[&str] = &[
     "BaselineSerial",
     "BaselineOwner",
     "BaselineLensSerial",
@@ -41,7 +41,7 @@ const NEVER: &[&str] = &[
     "BaselineCredit",
 ];
 
-const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+pub(crate) const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
    xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
@@ -168,19 +168,19 @@ fn source_jpeg() -> Vec<u8> {
     out
 }
 
-struct Fixture {
-    _dir: lcc_testkit::TempDir,
-    s: Session,
-    rich: PhotoId,
-    no_gps: PhotoId,
-    raw: PhotoId,
-    source: Vec<u8>,
+pub(crate) struct Fixture {
+    pub(crate) dir: lcc_testkit::TempDir,
+    pub(crate) s: Session,
+    pub(crate) rich: PhotoId,
+    pub(crate) no_gps: PhotoId,
+    pub(crate) raw: PhotoId,
+    pub(crate) source: Vec<u8>,
 }
 
 /// The library: the rich JPEG (with a person keyword, a named face and the catalog-only description fields set), a
 /// JPEG without any position, and a tiny raw DNG carrying the same XMP. The rich photo has an HDR edit (it changes
 /// nothing for SDR exports).
-fn fixture(name: &str) -> Fixture {
+pub(crate) fn fixture(name: &str) -> Fixture {
     let dir = lcc_testkit::TempDir::new(&format!("lcc-export-metadata-{name}"));
     let source = source_jpeg();
     let img = lcc_raster::Rgba8::from_fn(40, 30, |x, y| [(x * 3) as u8, (y * 5) as u8, 30, 255]);
@@ -218,7 +218,7 @@ fn fixture(name: &str) -> Fixture {
     s.execute("library.select", &json!({"ids": [rich.0], "active": rich.0})).unwrap();
     s.execute("photo.addRegion", &json!({"rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "name": "BaselineFace"})).unwrap();
     s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
-    Fixture { _dir: dir, s, rich, no_gps, raw, source }
+    Fixture { dir, s, rich, no_gps, raw, source }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -240,7 +240,7 @@ pub(crate) enum Kind {
     RawDng,
 }
 
-fn kinds() -> Vec<Kind> {
+pub(crate) fn kinds() -> Vec<Kind> {
     use Kind::*;
     let mut k = vec![Jpeg, Png, Tiff, Psd, Webp, Exr, RenderedDng, GainMapJpeg, OriginalSidecar, RawDng];
     if cfg!(not(target_arch = "wasm32")) {
@@ -249,7 +249,7 @@ fn kinds() -> Vec<Kind> {
     k
 }
 
-fn options(k: Kind, metadata: M, remove_location: bool, remove_person_info: bool) -> ExportOptions {
+pub(crate) fn options(k: Kind, metadata: M, remove_location: bool, remove_person_info: bool) -> ExportOptions {
     let format = match k {
         Kind::Jpeg | Kind::GainMapJpeg => ExportFormat::Jpeg,
         Kind::Png | Kind::PngPq => ExportFormat::Png,
@@ -524,7 +524,7 @@ fn tiff_fields(b: &[u8], whole_file: bool, out: &mut BTreeSet<String>, pre: &str
 
 /// The field list of an exported file (or sidecar): Exif tags, XMP properties and keywords, colour and gain map
 /// records, other containers by place, every brand string outside them, and the never-exported markers found.
-fn fields(bytes: &[u8]) -> BTreeSet<String> {
+pub(crate) fn fields(bytes: &[u8]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let text = String::from_utf8_lossy(bytes);
     out.extend(NEVER.iter().filter(|m| count(bytes, m.as_bytes()) > 0).map(|m| format!("Leak.{m}")));
@@ -566,7 +566,7 @@ fn exr_header(bytes: &[u8]) -> exr::meta::header::LayerAttributes {
     image.from_buffered(std::io::Cursor::new(bytes)).expect("a readable EXR").layer_data.attributes
 }
 
-fn count(h: &[u8], n: &[u8]) -> usize {
+pub(crate) fn count(h: &[u8], n: &[u8]) -> usize {
     h.windows(n.len()).filter(|w| *w == n).count()
 }
 
@@ -618,7 +618,27 @@ pub(crate) enum G {
     Exposure,
     Rating,
     Software,
+    DevelopSettings,
 }
+
+/// Every group, with its key in a custom selection.
+pub(crate) const GROUPS: [(G, &str); 15] = [
+    (G::Copyright, "copyright"),
+    (G::Creator, "creator"),
+    (G::CreatorContact, "creatorContact"),
+    (G::Gps, "gps"),
+    (G::PlaceNames, "placeNames"),
+    (G::TitleCaption, "titleCaption"),
+    (G::Categories, "categories"),
+    (G::Keywords, "keywords"),
+    (G::PersonKeywords, "personKeywords"),
+    (G::CaptureTime, "captureTime"),
+    (G::Camera, "camera"),
+    (G::Exposure, "exposure"),
+    (G::Rating, "rating"),
+    (G::Software, "software"),
+    (G::DevelopSettings, "developSettings"),
+];
 
 const CONTACT_XMP: &[&str] = &[
     "Xmp.Iptc4xmpCore:CreatorContactInfo",
@@ -676,6 +696,8 @@ pub(crate) fn group_fields(g: G) -> [&'static [&'static str]; 3] {
         ],
         G::Rating => [&[], &["Xmp.xmp:Rating"], &[]],
         G::Software => [&["Exif.IFD0.Software"], &["Xmp.xmp:CreatorTool", "Xmp.xmptk"], &["Exr.software"]],
+        // a DNG packet's `lc:settings` ([`assemble`]); nothing in any other file
+        G::DevelopSettings => [&[], &[], &[]],
     }
 }
 
@@ -705,7 +727,7 @@ fn preset_groups(m: M, loc: bool, person: bool) -> Vec<G> {
 
 /// A gain map JPEG's own records, under every choice: the container directory in the first image's XMP, the second
 /// image's gain map XMP, the ISO 21496-1 records and the MPF index.
-const GAIN_MAP: &[&str] = &[
+pub(crate) const GAIN_MAP: &[&str] = &[
     "MPF",
     "ISO21496",
     "Xmp.Container:Directory",
@@ -754,8 +776,9 @@ pub(crate) fn technical(k: Kind) -> &'static [&'static str] {
     }
 }
 
-/// The fields of an export of the rich photo carrying `groups`; `preset`: written by one of the five choices, whose
-/// own rules for OpenEXR, Render to DNG and the Original / DNG packet are pinned as they are.
+/// The fields of an export of the rich (or raw) photo carrying `groups`. `preset`: written by one of the five choices,
+/// whose own rules for OpenEXR, Render to DNG and the Original / DNG packet are pinned as they are; otherwise a custom
+/// selection, which writes its groups and nothing else.
 pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> {
     let has = |g: G| groups.contains(&g);
     let (mut exif, mut xmp, mut exr): (Vec<&str>, Vec<&str>, Vec<&str>) = (vec![], vec![], vec![]);
@@ -764,6 +787,11 @@ pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> 
         exif.extend(e);
         xmp.extend(x);
         exr.extend(r);
+    }
+    if !preset && has(G::PersonKeywords) && !has(G::Keywords) {
+        // people alone: no other keyword, also not as a level of a person's path
+        xmp.retain(|f| !matches!(*f, "Kw.People" | "HKw.People|Anna Müller"));
+        xmp.push("HKw.Anna Müller");
     }
     // the choices that describe the photo say it is upright
     let described = preset && has(G::TitleCaption);
@@ -791,6 +819,8 @@ pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> 
             if preset {
                 // the app's name under every choice; the creator only where no copyright notice takes `owner`
                 add(&["Exr.software"]);
+            } else if has(G::Creator) {
+                add(&["Exr.owner"]); // the creator, or the notice that takes its place
             }
         }
         Kind::RenderedDng => {
@@ -800,29 +830,51 @@ pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> 
             if has(G::Camera) {
                 add(&["Exif.IFD0.Make", "Exif.IFD0.Model"]);
             }
-            if preset {
+            if preset || has(G::Software) {
                 add(&["Exif.IFD0.Software"]);
-                if xmp.is_empty() {
-                    add(&["Xmp.xmptk"]); // an empty packet with the toolkit name
-                }
+            }
+            if preset && xmp.is_empty() {
+                add(&["Xmp.xmptk"]); // an empty packet with the toolkit name
             }
         }
         Kind::OriginalSidecar | Kind::RawDng => {
-            // current behaviour, not a statement of intent: the app's name and the develop settings always, no
-            // camera, the flag, label and the library's location under the two "all" choices
-            let packet = |f: &&&str| !CAMERA_XMP.contains(f) && !EXPOSURE_XMP.contains(f) && !f.starts_with("Xmp.tiff:Orientation");
-            let undated = |f: &&&str| !(k == Kind::RawDng && DATES_XMP.contains(f));
-            add(&xmp.iter().filter(packet).filter(undated).copied().collect::<Vec<_>>());
-            add(&["Xmp.xmptk", "Xmp.xmp:CreatorTool", "Xmp.lc:settings"]);
-            if described {
-                add(&["Xmp.xmp:Label", "Xmp.lc:flag"]);
-                if has(G::PlaceNames) {
-                    add(&["Xmp.lc:location"]);
+            // the raw fixture states no capture time, lens or exposure
+            let raw = |f: &&&str| !(k == Kind::RawDng && (DATES_XMP.contains(f) || EXPOSURE_XMP.contains(f) || f.starts_with("Xmp.exifEX:Lens")));
+            if preset {
+                // current behaviour, not a statement of intent: the app's name and the develop settings always, no
+                // camera, the flag, label and the library's location under the two "all" choices
+                let packet = |f: &&&str| !CAMERA_XMP.contains(f) && !EXPOSURE_XMP.contains(f) && !f.starts_with("Xmp.tiff:Orientation");
+                add(&xmp.iter().filter(packet).filter(raw).copied().collect::<Vec<_>>());
+                add(&["Xmp.xmptk", "Xmp.xmp:CreatorTool", "Xmp.lc:settings"]);
+                if described {
+                    add(&["Xmp.xmp:Label", "Xmp.lc:flag"]);
+                    if has(G::PlaceNames) {
+                        add(&["Xmp.lc:location"]);
+                    }
                 }
-            }
-            if k == Kind::RawDng {
-                // the raw's camera in IFD0 under every choice
-                add(&["Exif.IFD0.Make", "Exif.IFD0.Model", "Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                if k == Kind::RawDng {
+                    // the raw's camera in IFD0 under every choice
+                    add(&["Exif.IFD0.Make", "Exif.IFD0.Model", "Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                }
+            } else {
+                // a custom selection (an Original refuses one): its groups, the label and flag with the rating, the
+                // library's location with the place names, the develop settings only when ticked
+                add(&xmp.iter().filter(raw).copied().collect::<Vec<_>>());
+                let lc = [
+                    (G::Rating, "Xmp.xmp:Label"),
+                    (G::Rating, "Xmp.lc:flag"),
+                    (G::PlaceNames, "Xmp.lc:location"),
+                    (G::DevelopSettings, "Xmp.lc:settings"),
+                ];
+                add(&lc.iter().filter(|(g, _)| has(*g)).map(|(_, f)| *f).collect::<Vec<_>>());
+                // the camera's UniqueCameraModel always (the colour depends on it), Make and Model when ticked
+                add(&["Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation"]);
+                if has(G::Camera) {
+                    add(&["Exif.IFD0.Make", "Exif.IFD0.Model"]);
+                }
+                if has(G::Software) {
+                    add(&["Exif.IFD0.Software"]);
+                }
             }
         }
     }
@@ -834,7 +886,7 @@ fn expected(k: Kind, m: M, loc: bool, person: bool) -> BTreeSet<String> {
     assemble(k, &preset_groups(m, loc, person), true)
 }
 
-fn show(set: &BTreeSet<String>) -> String {
+pub(crate) fn show(set: &BTreeSet<String>) -> String {
     set.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
 }
 

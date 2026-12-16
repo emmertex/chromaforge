@@ -1635,6 +1635,24 @@ mod tests {
         (e.flat, e.hierarchical)
     }
 
+    /// Keywords by kind (an export's custom metadata selection): people alone write the person keywords and their
+    /// synonyms and no other keyword, also not as a level of a person's path; the others alone are Remove Person Info;
+    /// both are the plain export, neither nothing.
+    #[test]
+    fn keywords_export_by_kind() {
+        let mut c = Catalog::new();
+        let anna = KeywordInfo { person: true, synonyms: vec!["Annie".into()], ..KeywordInfo::default() };
+        c.apply(Op::SetKeyword { path: "People|Anna".into(), info: Some(anna) }).unwrap();
+        let kw: Vec<String> = ["People|Anna", "Places|Rome", "beach"].map(String::from).to_vec();
+        let pair = |e: ExportKeywords| (e.flat, e.hierarchical);
+        let kinds = |others, people| pair(c.export_keyword_kinds(&kw, others, people));
+        assert_eq!(kinds(true, true), pair(c.export_keywords(&kw)));
+        assert_eq!(kinds(true, false), pair(c.export_keywords_with(&kw, true)));
+        assert_eq!(kinds(true, false), (vec!["Rome".into(), "Places".into(), "beach".into()], vec!["Places|Rome".into(), "beach".into()]));
+        assert_eq!(kinds(false, true), (vec!["Anna".into(), "Annie".into()], vec!["Anna".into()]));
+        assert_eq!(kinds(false, false), (vec![], vec![]));
+    }
+
     /// By default a keyword is exported as its name together with the keywords containing it (flat,
     /// `dc:subject`), and as its full path (`lr:hierarchicalSubject`); each name once.
     #[test]
