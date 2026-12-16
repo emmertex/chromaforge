@@ -37,6 +37,8 @@ pub mod restore;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_apply;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restore_journal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_lineage;

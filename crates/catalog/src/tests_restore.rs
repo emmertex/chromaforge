@@ -9,6 +9,7 @@ use crate::lineage;
 use crate::lock::LibraryLock;
 use crate::manifest::{self, MANIFEST_FILE};
 use crate::restore::{self, Action, RestoreError, plan_and_stage};
+use crate::restore_caches::{CacheFate, CacheJob, CacheOps, CachePolicy, CacheResult, ReworkOptions};
 use crate::restore_apply::{self, apply, finish, pending_restore, roll_back, undo, undo_refusal};
 use crate::restore_journal::{self as rj, Direction, JOURNAL_FILE, JournalState, Restored};
 use crate::restore_lineage;
@@ -60,6 +61,11 @@ fn copy_tree(from: &Path, to: &Path) {
 /// A library that holds, at the backup, every kind of file a restore treats differently, and a backup of it; then the library
 /// moves on, so that every one of them differs between the library and the backup.
 fn world(tag: &str) -> World {
+    world_with(tag, &[])
+}
+
+/// [`world`], with `extra` files written into the library before the backup is made.
+fn world_with(tag: &str, extra: &[(&str, &[u8])]) -> World {
     let s = Scratch::new(tag);
     let lib = s.path().join("lib");
     std::fs::create_dir_all(&lib).unwrap();
@@ -86,6 +92,9 @@ fn world(tag: &str) -> World {
     write(&lib, "sync/replica.json", b"replica at the backup");
     write(&lib, "thumbs/a.jpg", b"a thumbnail");
     write(&lib, "Originals/IMG_1.nef", b"a photograph");
+    for (name, bytes) in extra {
+        write(&lib, name, bytes);
+    }
     let made = j.backup(&c, &lib.join(BACKUPS_DIR), 0).unwrap();
     // the library moves on
     for i in 3..5 {
@@ -186,8 +195,54 @@ fn every_original_survives(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<
     }
 }
 
+thread_local! {
+    /// Plans made by [`plan`] have their caches reworked by [`LineOps`] as well.
+    static REWORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn plan(w: &World) -> restore::Plan {
-    plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).expect("a plan")
+    let mut p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).expect("a plan");
+    if REWORK.with(std::cell::Cell::get) {
+        p.rework_caches(&LineOps, &ReworkOptions::default()).expect("reworked");
+    }
+    p
+}
+
+/// Caches that are one photo id a line (`ml-embeddings-*.bin`, `face-scanned.bin`): kept when the photo is in the restored
+/// catalog and below the trim point; a file's lines that are not ids are dropped; a backup's own lines are added whole.
+struct LineOps;
+
+impl LineOps {
+    fn ids(path: &Path) -> std::result::Result<Vec<u64>, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        text.lines().map(|l| l.trim().parse::<u64>().map_err(|_| format!("{l:?} is not an id"))).collect()
+    }
+}
+
+impl CacheOps for LineOps {
+    fn handles(&self, name: &str) -> bool {
+        name.starts_with("ml-embeddings-") || name == "face-scanned.bin"
+    }
+
+    fn fingerprint(&self, p: &crate::db::PhotoFacts) -> u64 {
+        p.id.0
+    }
+
+    fn rework(&self, job: &CacheJob<'_>) -> std::result::Result<CacheResult, String> {
+        let mine = LineOps::ids(job.inplace)?;
+        let kept: Vec<u64> = mine.iter().copied().filter(|id| job.facts.has(*id) && job.limit.is_none_or(|t| *id < t)).collect();
+        let theirs = job.backup.map(LineOps::ids).transpose()?.unwrap_or_default();
+        let mut all: std::collections::BTreeSet<u64> = kept.iter().copied().collect();
+        all.extend(theirs.iter().copied());
+        let dropped = (mine.len() - kept.len()) as u64;
+        let unchanged = dropped == 0 && all.len() == mine.len() && all.iter().all(|id| mine.contains(id));
+        if unchanged {
+            return Ok(CacheResult::Unchanged);
+        }
+        let text: String = all.iter().map(|id| format!("{id}\n")).collect();
+        std::fs::write(job.out, text).map_err(|e| e.to_string())?;
+        Ok(CacheResult::Rewritten { kept: kept.len() as u64, dropped, from_backup: theirs.len() as u64, rescan: Some(dropped) })
+    }
 }
 
 fn the_restored_files_are_the_backups(w: &World) {
@@ -1086,4 +1141,89 @@ fn a_backup_of_the_same_library_is_consistent_and_one_of_another_is_contradicted
     assert_eq!(p.assessment().outcome, restore_lineage::Outcome::Contradicted);
     apply(p).unwrap();
     assert_eq!(CatalogSettings::load(&w.lib).library_id.unwrap(), theirs, "the restored library is the backup's, and says so");
+}
+
+// ---- trim and splice ------------------------------------------------------------------------------------------------
+
+fn ids_world(tag: &str) -> World {
+    // photos 1, 2, 3 are the backup's; 4 and 5 were made after it
+    let w = world_with(tag, &[("face-scanned.bin", b"1\n2\n"), ("ml-embeddings-a.bin", b"1\n2\n3\n")]);
+    write(&w.lib, "face-scanned.bin", b"1\n2\n3\n4\n5\n");
+    write(&w.lib, "ml-embeddings-a.bin", b"1\n2\n3\n4\n5\n999\n");
+    write(&w.lib, "ml-embeddings-b.bin", b"1\n2\n");
+    write(&w.lib, "ml-embeddings-c.bin", b"not an id\n");
+    w
+}
+
+#[test]
+fn a_cache_is_cut_down_to_what_the_restored_catalog_backs_spliced_with_the_backups_or_left_alone() {
+    let w = ids_world("rs-rework");
+    let before = tree(&w.lib);
+    REWORK.with(|r| r.set(true));
+    let p = plan(&w);
+    REWORK.with(|r| r.set(false));
+    let by = |path: &str| p.report().caches.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("{path}: {:?}", p.report().caches)).clone();
+    assert_eq!((by("ml-embeddings-a.bin").fate, by("ml-embeddings-a.bin").kept, by("ml-embeddings-a.bin").dropped), (CacheFate::Trimmed, 3, 3));
+    assert_eq!(by("ml-embeddings-b.bin").fate, CacheFate::Kept, "nothing to drop: it stays where it is");
+    assert_eq!(by("ml-embeddings-c.bin").fate, CacheFate::Unloadable);
+    let spliced = by("face-scanned.bin");
+    assert_eq!((spliced.fate, spliced.kept, spliced.dropped, spliced.from_backup), (CacheFate::Spliced, 3, 2, 2));
+    assert_eq!(p.report().rescan_photos, Some(3 + 2), "what the stores dropped is what is searched again");
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::Trim));
+    assert!(!p.targets().iter().any(|t| t.path == "ml-embeddings-b.bin"), "left alone: not a target");
+
+    apply(p).unwrap();
+    assert_eq!(read(&w.lib, "ml-embeddings-a.bin"), b"1\n2\n3\n");
+    assert_eq!(read(&w.lib, "face-scanned.bin"), b"1\n2\n3\n", "the library's marks below the point and the backup's own");
+    assert_eq!(read(&w.lib, "ml-embeddings-b.bin"), b"1\n2\n", "untouched");
+    assert!(!w.lib.join("ml-embeddings-c.bin").exists(), "an unreadable store is set aside whole");
+    let after = tree(&w.lib);
+    every_original_survives(&before, &after);
+    assert_eq!(after.get("before-restore/ml-embeddings-a.bin"), before.get("ml-embeddings-a.bin"), "the whole original is set aside");
+    assert!(!after.contains_key("before-restore/ml-embeddings-b.bin"));
+}
+
+#[test]
+fn caches_are_set_aside_whole_by_a_policy_for_another_librarys_backup_and_for_a_copy_with_no_store() {
+    let w = ids_world("rs-rework-policy");
+    let mut p = plan(&w);
+    p.rework_caches(&LineOps, &ReworkOptions { policy: CachePolicy::SetAside, ..Default::default() }).unwrap();
+    assert!(p.report().caches.is_empty());
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::SetAside));
+    assert!(p.recompute().is_err(), "a plan whose caches were dealt with is not recomputed");
+    drop(p);
+    // a v3 copy has no store to read the facts from
+    let v3 = w.lib.join(BACKUPS_DIR).join("v3");
+    let mut c = Catalog::new();
+    let photo0 = photo(&mut c, 0);
+    c.apply(Op::AddPhoto { photo: Box::new(photo0) }).unwrap();
+    write(&v3, "catalog.snap", format!("{{\"format\":\"lcc-catalog\",\"version\":3,\"seq\":1,\"catalog\":{}}}\n", c.to_snapshot()).as_bytes());
+    let mut p = plan_and_stage(&w.lib, &v3, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    p.rework_caches(&LineOps, &ReworkOptions::default()).unwrap();
+    assert!(p.report().notes.iter().any(|n| n.contains("no catalog store")), "{:?}", p.report().notes);
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::SetAside));
+    drop(p);
+
+    let other = world("rs-rework-other");
+    let foreign = w.lib.join(BACKUPS_DIR).join("another-librarys");
+    copy_tree(&other.backup, &foreign);
+    let mut p = plan_and_stage(&w.lib, &foreign, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    assert_eq!(p.assessment().outcome, restore_lineage::Outcome::Contradicted);
+    p.rework_caches(&LineOps, &ReworkOptions::default()).unwrap();
+    assert!(p.report().caches.is_empty() && p.report().notes.iter().any(|n| n.contains("set aside whole")));
+    drop(p);
+    // ... unless the user keeps them anyway
+    let mut p = plan_and_stage(&w.lib, &foreign, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    p.rework_caches(&LineOps, &ReworkOptions { policy: CachePolicy::KeepAnyway, ..Default::default() }).unwrap();
+    assert!(p.report().caches.iter().any(|c| c.path == "ml-embeddings-a.bin"));
+}
+
+/// A restore that reworked caches, killed at every operation, is finished or rolled back like any other: the trimmed store is a
+/// `trim` path whose original is set aside.
+#[test]
+fn a_restore_with_trimmed_stores_killed_at_every_operation_can_be_finished_and_rolled_back() {
+    let w = ids_world("rs-sweep-trim");
+    REWORK.with(|r| r.set(true));
+    sweep("rs-sweep-trim", &w, false);
+    REWORK.with(|r| r.set(false));
 }

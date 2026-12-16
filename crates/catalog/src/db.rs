@@ -40,6 +40,27 @@ use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, R
 
 pub use crate::library_files::DB_FILE;
 
+/// What a restore reads of a photo ([`CatalogDb::scan_photo_facts`]): its id, what identifies its pixels and its regions. The
+/// rest of the record (the settings, the history) is not decoded.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PhotoFacts {
+    pub id: PhotoId,
+    pub source: crate::model::Source,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub meta: FactsMeta,
+}
+
+/// The regions of a photo's metadata.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct FactsMeta {
+    #[serde(default)]
+    pub regions: Vec<lcc_meta::Region>,
+}
+
 /// Where a store stands: see [`CatalogDb::standing`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
@@ -1127,6 +1148,50 @@ impl CatalogDb {
             }
             other => other,
         }
+    }
+
+    /// What a restore asks of each photo of the store, read one record at a time without loading the catalog and without writing:
+    /// `f` is called for each photo that reads, in id order; the number of records that could not be read is returned (they are
+    /// not shown to `f`, and counted, never skipped silently). The store is read as [`CatalogDb::standing`] reads it.
+    pub fn scan_photo_facts(&self, f: &mut dyn FnMut(&PhotoFacts)) -> Result<u64> {
+        match self.scan_photo_facts_inner(f) {
+            Err(said @ (CatalogError::Foreign(_) | CatalogError::Newer(_))) => {
+                Err(damage_behind(&self.path, said, &std::env::temp_dir(), DAMAGE_CHECK_MAX_BYTES))
+            }
+            other => other,
+        }
+    }
+
+    fn scan_photo_facts_inner(&self, f: &mut dyn FnMut(&PhotoFacts)) -> Result<u64> {
+        let db = match redb::ReadOnlyDatabase::open(&self.path) {
+            Ok(db) => return self.scan_rows(&db.begin_read().map_err(dberr)?, f),
+            Err(_) => open_database_unwritten(&self.path)?,
+        };
+        self.scan_rows(&db.begin_read().map_err(dberr)?, f)
+    }
+
+    fn scan_rows(&self, r: &redb::ReadTransaction, f: &mut dyn FnMut(&PhotoFacts)) -> Result<u64> {
+        let strict = self.version >= sealed::SEALED_SINCE;
+        let mut unreadable = 0u64;
+        for row in r.open_table(PHOTOS).map_err(dberr)?.iter().map_err(dberr)? {
+            let (k, v) = row.map_err(dberr)?;
+            let id = k.value();
+            let facts = sealed::open_at::<u64>(T_PHOTOS, &id, v.value(), strict)
+                .map_err(|b| b.to_string())
+                .and_then(|json| serde_json::from_slice::<PhotoFacts>(json).map_err(|e| e.to_string()));
+            match facts {
+                Ok(p) if p.id.0 == id => f(&p),
+                Ok(_) => {
+                    log::warn!("catalog: photo record {id} holds another id; not read");
+                    unreadable += 1;
+                }
+                Err(e) => {
+                    log::warn!("catalog: unreadable photo record {id}: {e}");
+                    unreadable += 1;
+                }
+            }
+        }
+        Ok(unreadable)
     }
 
     fn standing_of(r: &redb::ReadTransaction) -> Result<Standing> {

@@ -236,6 +236,8 @@ pub enum Action {
     Add,
     /// Moved out of the way: the backup has no counterpart and the library's cannot be kept.
     SetAside,
+    /// The library's own store, cut down to what the restored catalog backs, replaces it (the original is set aside).
+    Trim,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,6 +258,10 @@ pub struct Report {
     pub notes: Vec<String>,
     /// The bytes staged.
     pub staged_bytes: u64,
+    /// What reworking the caches did, store by store ([`Plan::rework_caches`]); empty before it is run.
+    pub caches: Vec<crate::restore_caches::CacheChange>,
+    /// How many photos will be searched for faces again, from what the reworked scanned set drops (`None`: not known).
+    pub rescan_photos: Option<u64>,
 }
 
 /// The staging folder: removed when dropped, unless the journal has taken it over.
@@ -323,13 +329,13 @@ pub struct Plan {
     pub(crate) stamp: String,
     pub(crate) staging: Staging,
     pub(crate) targets: Vec<Target>,
-    report: Report,
+    pub(crate) report: Report,
     pub(crate) restored: Restored,
     pub(crate) lock: Option<LibraryLock>,
     /// The user confirmed going on where the lock can't be held (a file system without `flock`).
     pub(crate) unlocked_ok: bool,
     /// What was staged from the backup, by path (what [`Plan::recompute`] plans the library's side against).
-    staged: Vec<Staged>,
+    pub(crate) staged: Vec<Staged>,
     /// Which catalog files the backup holds, to say which of the library's are set aside.
     backup_has: BTreeSet<String>,
     /// This plan is the one staged for its library in this process.
@@ -338,6 +344,8 @@ pub struct Plan {
     /// worked out again with the library's counter once it is known exactly).
     pub(crate) assessment: Assessment,
     pub(crate) relation: Relation,
+    /// [`Plan::rework_caches`] has run: the targets are no longer what [`Plan::recompute`] would make from what was staged.
+    pub(crate) reworked: bool,
 }
 
 /// The two histories a restore relates ([`restore_lineage`]), kept by the plan.
@@ -363,11 +371,11 @@ impl Relation {
 }
 
 #[derive(Clone, Debug)]
-struct Staged {
-    path: String,
-    folder: bool,
-    bytes: u64,
-    files: u64,
+pub(crate) struct Staged {
+    pub(crate) path: String,
+    pub(crate) folder: bool,
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
 }
 
 impl Plan {
@@ -434,6 +442,9 @@ impl Plan {
     /// plan's paths or kinds changed, which the caller shows again before going on; a settings file that changed only
     /// re-merges.
     pub fn recompute(&mut self) -> Result<bool, RestoreError> {
+        if self.reworked {
+            return Err(refused("the caches were already reworked against the staged catalog; plan again before the library is closed"));
+        }
         let before = self.targets.clone();
         if let Some(bytes) = merge_settings(&self.dir, &self.backup, &self.staging.dir, self.assessment.outcome == Outcome::Contradicted)? {
             // (the staged settings file is the one the plan wrote: replaced whole, never appended to)
@@ -674,20 +685,28 @@ pub(crate) fn probe_rename(path: &Path) -> io::Result<()> {
     fs::rename(&probe, path)
 }
 
-fn report_of(targets: &[Target], before: &Report) -> Report {
+pub(crate) fn report_of(targets: &[Target], before: &Report) -> Report {
     let items = targets
         .iter()
         .map(|t| {
             let class = path_class(&t.path);
             let (action, why) = match (t.kind, t.original) {
                 (Kind::SetAside, _) => (Action::SetAside, "tied to the catalog it was made with, which is being replaced"),
+                (Kind::Trim, _) => (Action::Trim, "cut down to what the restored catalog backs"),
                 (_, true) => (Action::Replace, "the backup's copy replaces it"),
                 (_, false) => (Action::Add, "the library has none"),
             };
             Item { path: t.path.clone(), action, class, why }
         })
         .collect();
-    Report { items, ignored: before.ignored.clone(), notes: before.notes.clone(), staged_bytes: before.staged_bytes }
+    Report {
+        items,
+        ignored: before.ignored.clone(),
+        notes: before.notes.clone(),
+        staged_bytes: before.staged_bytes,
+        caches: before.caches.clone(),
+        rescan_photos: before.rescan_photos,
+    }
 }
 
 fn path_class(path: &str) -> Option<Class> {
@@ -897,7 +916,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
 
     let backup_has: BTreeSet<String> = contents.sources.iter().map(|s| s.path.clone()).collect();
     let targets = plan_targets(dir, &staged, &backup_has)?;
-    let report = report_of(&targets, &Report { items: Vec::new(), ignored: contents.ignored, notes, staged_bytes: total });
+    let report = report_of(&targets, &Report { ignored: contents.ignored, notes, staged_bytes: total, ..Default::default() });
 
     // the folder is renamed once it is whole, so that a cleaner never takes a staged folder for a stale partial one
     let staged_path = staged_dir(dir, &stamp);
@@ -920,6 +939,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
         _live: live,
         assessment,
         relation,
+        reworked: false,
     })
 }
 
