@@ -23,6 +23,8 @@ pub mod app_store;
 pub mod apple_photos;
 pub mod availability;
 mod background_merge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_task;
 pub mod base64;
 pub mod base_curves;
 pub(crate) mod bg_refresh;
@@ -83,8 +85,6 @@ mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_worker;
 pub mod files;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod backup_task;
 pub mod filter_plugins;
 pub mod finishing;
 #[cfg(not(target_arch = "wasm32"))]
