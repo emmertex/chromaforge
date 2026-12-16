@@ -1083,6 +1083,52 @@ impl MetadataGroup {
     pub fn parse(key: &str) -> Option<Self> {
         Self::ALL.iter().find(|(_, k)| *k == key).map(|(g, _)| *g)
     }
+
+    /// The groups one of the five other choices `m` writes to a file of `format`, with Remove Location `location`
+    /// and Remove Person Info `person` (as the baseline tests check them field by field): what the Export dialog
+    /// ticks when a custom selection starts from that choice. Develop settings only in a DNG of the raw data,
+    /// whose packet carries them under every choice.
+    pub fn of_choice(m: MetadataPolicy, format: ExportFormat, location: bool, person: bool) -> std::collections::BTreeSet<Self> {
+        use MetadataPolicy as M;
+        let mut g = std::collections::BTreeSet::new();
+        if !matches!(m, M::None | M::Custom) {
+            g.extend([Self::Copyright, Self::Creator, Self::Software]);
+        }
+        if matches!(m, M::CopyrightContact | M::All | M::AllExceptCamera) {
+            g.insert(Self::CreatorContact);
+        }
+        if matches!(m, M::All | M::AllExceptCamera) {
+            g.extend([Self::TitleCaption, Self::Categories, Self::Keywords, Self::CaptureTime, Self::Rating]);
+            if !person {
+                g.insert(Self::PersonKeywords);
+            }
+            if !location {
+                g.extend([Self::Gps, Self::PlaceNames]);
+            }
+        }
+        if m == M::All {
+            g.extend([Self::Camera, Self::Exposure]);
+        }
+        if format == ExportFormat::Dng && m != M::Custom {
+            g.insert(Self::DevelopSettings);
+        }
+        g
+    }
+
+    /// Whether a file of `format` holds any of this group: AVIF only what Exif holds, OpenEXR only its standard
+    /// attributes, the develop settings only a DNG of the raw data. An Original holds none (it refuses a selection).
+    pub fn held_by(self, format: ExportFormat) -> bool {
+        use ExportFormat as F;
+        match (self, format) {
+            (_, F::Original) => false,
+            (Self::DevelopSettings, f) => f == F::Dng,
+            (Self::CreatorContact | Self::PlaceNames | Self::Categories | Self::Keywords | Self::PersonKeywords | Self::Rating, F::Avif | F::Exr) => {
+                false
+            }
+            (Self::Creator | Self::Camera, F::Exr) => false,
+            _ => true,
+        }
+    }
 }
 
 /// Why a custom metadata selection is refused for an Original.

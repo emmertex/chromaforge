@@ -414,6 +414,7 @@ pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
 
 pub fn esc_closes(app_dialog_open: bool, text_focus: bool, ctx: &egui::Context) -> bool {
     !app_dialog_open
+        && !crate::panels::export_metadata::window_up(ctx)
         && !text_focus
         && !egui::Popup::is_any_open(ctx)
         && !ctx.egui_wants_keyboard_input()

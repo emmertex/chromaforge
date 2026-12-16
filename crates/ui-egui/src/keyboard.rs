@@ -32,6 +32,7 @@ pub(crate) fn answer_waiting(app: &LccApp) -> bool {
 
         || app.modern_sheets.export.is_some()
         || crate::edit_in::modal_open()
+        || app.custom_metadata_up
         || native_question_open(app)
 }
 

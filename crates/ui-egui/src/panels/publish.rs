@@ -503,7 +503,9 @@ pub(crate) fn open_dialog_for(app: &mut LccApp, p: &Value) -> Result<Value, Stri
 pub(crate) fn dialog_body(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form, export: crate::panels::dialogs::ExportForm<'_>) {
     service_fields(ui, form);
     ui.add_space(6.0);
-    crate::dialog_frame::form(ui, 150.0, |ui| crate::panels::dialogs::export_settings(app, ui, export, false, true));
+    crate::dialog_frame::form(ui, 150.0, |ui| {
+        crate::panels::dialogs::export_settings(app, ui, export, false, crate::panels::export_metadata::Place::Publish)
+    });
 }
 
 /// Save (or Create): `publish.updateService` / `publish.createService` with the service's settings and the export

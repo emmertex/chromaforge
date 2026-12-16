@@ -1086,6 +1086,8 @@ pub struct LccApp {
     pub recording_shortcut: Option<String>,
     /// A text field had the keyboard last frame (Tab then moves focus as usual).
     pub text_focus: bool,
+    /// The custom metadata window was up last frame (the keys stay with it: [`keyboard::modal_open`]).
+    pub custom_metadata_up: bool,
     /// Tab presses held back from egui's focus navigation (their shift state): they toggle panels.
     pub deferred_tabs: Vec<egui::Modifiers>,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
@@ -1580,6 +1582,7 @@ impl LccApp {
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
+            custom_metadata_up: false,
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
@@ -3604,6 +3607,7 @@ impl LccApp {
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         self.text_focus = self.tasks.repaint.as_ref().is_some_and(|c| c.egui_wants_keyboard_input());
+        self.custom_metadata_up = panels::export_metadata::window_up(ctx);
         if self.ui.frame_rate {
             frame_rate::show(ctx, self);
         } else {
