@@ -599,6 +599,8 @@ mod tests_window_config;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
+mod tests_wording;
+#[cfg(test)]
 mod tests_zoom;
 #[cfg(test)]
 mod tests_zoom_keys;

@@ -1689,14 +1689,14 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
 }
 
 #[test]
-fn second_window_shows_the_active_photo() {
+fn secondary_display_shows_the_active_photo() {
     let mut h = detail("panel.edit");
     exec(&mut h, "view.photoGrid", json!({}));
     exec(&mut h, "view.secondWindow", json!({"show": true}));
     h.settle(SETTLE);
     // headless has no native windows: it's embedded, and renders the photo for its own slot
     let tex = h.app.renderer.textures.get(&crate::render::Slot::Second).map(|t| t.photo);
-    assert_eq!(tex, h.app.session.active(), "the second window has its own render of the active photo");
+    assert_eq!(tex, h.app.session.active(), "the Secondary Display has its own render of the active photo");
     let r = h.request("ui.clickWidget", json!({"id": "view:secondWindow"}), T);
     assert_eq!(r["ok"], true, "on screen: {r}");
     exec(&mut h, "view.secondWindow", json!({}));
