@@ -77,6 +77,33 @@ fn back_up_and_quit_builds_the_backup_in_the_prompt_and_then_quits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script can watch the card: a screenshot asked for while the backup holds the frame is still worked on.
+#[test]
+fn a_screenshot_asked_for_during_a_backup_is_not_left_waiting() {
+    let (dir, mut h) = app_with_backup_due("bk24-shot", 48, None);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.step();
+    click(&mut h, "button:quitBackUp");
+    let (reply, _rx) = std::sync::mpsc::channel();
+    h.app.pending_screenshots.push(crate::PendingShot {
+        token: 9,
+        path: None,
+        reply,
+        headless: false,
+        not_before: f64::MAX,
+        deadline: f64::MAX,
+        frames: 0,
+        sent_at: None,
+    });
+    h.step();
+    assert!(h.app.session.backup_running(), "the frame was held");
+    assert!(h.app.pending_screenshots.first().is_some_and(|s| s.frames > 0), "the request was looked at");
+    h.app.pending_screenshots.clear();
+    assert!(h.step_until(T, |h| h.quit_requested()));
+    let _ = h.app.session.close_library();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cancel on the card stops the backup, leaves nothing, and asks again: the app stays open.
 #[test]
 fn cancelling_the_backup_in_the_prompt_leaves_nothing_and_asks_again() {
