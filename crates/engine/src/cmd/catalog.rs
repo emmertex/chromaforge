@@ -47,6 +47,7 @@ fn settings_json(s: &Session, c: &CatalogSettings) -> Value {
         "testIntegrity": c.test_integrity,
         "optimize": c.optimize,
         "rawJpegCompanions": c.raw_jpeg_companions,
+        "backupGenfill": c.backup_genfill,
         "previews": s.preview_prefs.json(),
         "backupDue": c.backup_due(lcc_catalog::library::now_secs()),
     })
@@ -56,12 +57,17 @@ fn info(s: &mut Session, _: &Value) -> Result<Value> {
     let dir = s.catalog_dir().map(Path::to_path_buf);
     let entry = dir.as_deref().and_then(lcc_catalog::library::find_entry);
     let c = s.catalog_settings();
+    let mut settings = settings_json(s, &c);
+    // what the generative fills take now, to show beside the switch that leaves them out of backups (null: too many
+    // files to count at a glance, or none)
+    settings["genfillBytes"] =
+        dir.as_deref().and_then(|d| lcc_catalog::library::tree_bytes(&d.join(crate::genfill::DIR))).map_or(Value::Null, |b| json!(b));
     Ok(json!({
         "dir": dir.map(|d| d.display().to_string()),
         "entry": entry.map(|e| e.display().to_string()),
         "photos": s.catalog.len(),
         "onDisk": s.catalog_dir().is_some(),
-        "settings": settings_json(s, &c),
+        "settings": settings,
     }))
 }
 
@@ -86,6 +92,9 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(b) = p.get("rawJpegCompanions").and_then(Value::as_bool) {
         c.raw_jpeg_companions = b;
+    }
+    if let Some(b) = p.get("backupGenfill").and_then(Value::as_bool) {
+        c.backup_genfill = b;
     }
     if c != before {
         s.set_catalog_settings(&c)?;
@@ -209,7 +218,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Catalog Settings",
             [],
             None,
-            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
+            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), backupGenfill?: bool (a backup holds the generative fills; default true), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
             on_disk,
             settings
         ),

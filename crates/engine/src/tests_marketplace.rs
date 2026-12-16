@@ -294,7 +294,11 @@ fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
     assert_eq!(listed(&mut s, id).unwrap()["version"], "1.1.0");
     let l = s.execute("marketplace.list", &json!({"community": true})).unwrap();
     assert_eq!(entry(&l, id).unwrap()["waiting"]["version"], "1.2.0", "{l}");
-    assert_eq!(s.execute("marketplace.autoUpdate", &json!({})).unwrap(), json!({"updated": [], "waiting": [], "refreshed": true}), "not tried again");
+    assert_eq!(
+        s.execute("marketplace.autoUpdate", &json!({})).unwrap(),
+        json!({"updated": [], "waiting": [], "refreshed": true, "refreshError": null}),
+        "not tried again"
+    );
     // another signer waits too
     m.list(id, "1.3.0", "plugin", "community", &signed(&plugin(id, "1.3.0", json!({"catalog": true})), 9).0, json!({}));
     let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
@@ -426,6 +430,85 @@ fn the_automatic_pass_covers_feed_plugins_too() {
     assert_eq!(waiting["version"], "1.2.0", "the Installed tab's page reads it: {waiting}");
     assert_eq!(s.execute("marketplace.autoUpdate", &json!({})).unwrap()["waiting"], json!([]), "not tried again");
     for id in [on, off] {
+        s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+    }
+}
+
+/// A fetcher that never gets through, or answers badly.
+#[derive(Debug)]
+struct Down {
+    unreachable: bool,
+}
+
+impl lcc_plugins::Fetch for Down {
+    fn get(&self, url: &str, _: u64) -> Result<Vec<u8>, String> {
+        Err(format!("{url}: no answer"))
+    }
+
+    fn get_checked(&self, url: &str, max: u64) -> Result<Vec<u8>, lcc_plugins::updates::FetchError> {
+        self.get(url, max).map_err(|message| lcc_plugins::updates::FetchError { message, unreachable: self.unreachable })
+    }
+}
+
+/// a fetch that never reached the host isn't the day's fetch (the next opportunity tries again), while a
+/// host that answered badly is; a fetch the user cancelled is neither, and leaves the index as it was.
+#[test]
+fn a_fetch_that_never_got_through_leaves_the_index_due_and_a_bad_answer_does_not() {
+    let _turn = turn();
+    let m = Market::new();
+    let served = m.served.clone();
+    assert!(marketplace::refresh_due());
+    let mut manager = crate::cmd::plugins::manager();
+    manager.as_mut().unwrap().set_fetcher(Arc::new(Down { unreachable: true }));
+    drop(manager);
+    let e = marketplace::refresh().unwrap_err();
+    assert!(e.contains("no answer"), "{e}");
+    assert!(marketplace::refresh_due() && marketplace::last_fetch_offline(), "no network: due again at the next opportunity, not every half hour");
+    assert!(marketplace::index_notice().is_some_and(|n| n.contains("no answer")), "the Installed tab can say why");
+    crate::cmd::plugins::manager().as_mut().unwrap().set_fetcher(Arc::new(Down { unreachable: false }));
+    marketplace::refresh().unwrap_err();
+    assert!(!marketplace::refresh_due(), "a host that answered badly: that was the day's fetch");
+
+    // cancelled: nothing recorded, the saved index (here none) is not replaced by an error
+    marketplace::reset_for_test();
+    crate::cmd::plugins::manager().as_mut().unwrap().set_fetcher(served);
+    m.publish();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(marketplace::refresh_until(&cancelled).unwrap_err().contains("cancelled"));
+    assert!(marketplace::refresh_due() && marketplace::index_notice().is_none(), "a cancelled fetch records nothing");
+}
+
+/// the automatic pass installs the index's updates only from an index it fetched in this pass; with a failed fetch the
+/// feeds are still checked and updated.
+#[test]
+fn the_automatic_pass_after_a_failed_fetch_still_updates_from_feeds_but_not_from_the_saved_index() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let mut m = Market::new();
+    let (idx, feed) = ("test.market.autoindex", "test.market.autofeed");
+    m.list(idx, "1.0.0", "plugin", "vetted", &plugin(idx, "1.0.0", json!({})), json!({}));
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    s.execute("marketplace.install", &json!({"id": idx})).unwrap();
+    install_file(&mut s, &format!("{feed}.wasm"), &feed_plugin(feed, "1.0.0", json!({})));
+    for id in [idx, feed] {
+        s.execute("plugin.setAutoUpdate", &json!({"id": id, "on": true})).unwrap();
+    }
+    // the index now lists 1.1.0 (and is saved), then its host goes down while the feed has 1.1.0 too
+    m.list(idx, "1.1.0", "plugin", "vetted", &plugin(idx, "1.1.0", json!({})), json!({}));
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    serve_feed(&m, feed, "1.1.0", &feed_plugin(feed, "1.1.0", json!({})), json!([]));
+    let index_url = marketplace::index_url().unwrap();
+    let index_body = m.served.0.lock().unwrap().remove(&index_url).unwrap();
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!((r["refreshed"].clone(), r["refreshError"].is_string()), (json!(false), true), "{r}");
+    assert_eq!(r["updated"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![feed], "{r}");
+    assert_eq!(listed(&mut s, idx).unwrap()["version"], "1.0.0", "the saved index is not trusted while its host is down");
+    // the host is back: the next pass fetches it and installs the index's update
+    m.served.0.lock().unwrap().insert(index_url, index_body);
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["refreshed"], true, "{r}");
+    assert_eq!(listed(&mut s, idx).unwrap()["version"], "1.1.0", "{r}");
+    for id in [idx, feed] {
         s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
     }
 }

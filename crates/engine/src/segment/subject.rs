@@ -131,7 +131,8 @@ fn install(dir: &Path, activity: Activity) {
 
 /// Runs the subject model on the graphics cards — one model per card, each photo on the card that would finish it
 /// first by the cards' own measured run times, so a batch keeps both busy — and on the processor (candle: Metal on
-/// macOS) when no card can.
+/// macOS) when no card can. On macOS the candle model on Metal goes first, the cards only if it fails
+/// ([`runner::first_backend`]): the wgpu runner is 3 to 4 times slower on Apple GPUs.
 #[cfg(feature = "sam")]
 pub mod runner {
     use std::path::PathBuf;
@@ -320,16 +321,46 @@ pub mod runner {
         pub on: String,
     }
 
+    /// Which implementation takes a photo first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Backend {
+        /// The wgpu runner on the graphics cards ([`Cards`]); the candle model when no card can.
+        Cards,
+        /// The candle model (Metal on macOS, else the CPU); the cards only when it fails.
+        Candle,
+    }
+
+    /// The backend a photo goes to first. On macOS it is the candle model on Metal: measured on 2026-12-14 with this
+    /// model on an M4 (10-core GPU) 4.0 s a photo against 13.8 s on the wgpu runner, and on an M4 Max (40-core GPU)
+    /// 1.2 to 1.5 s against 4.4 s, 3 to 4 times faster on both. The runner's kernels are plain f32 tiles written
+    /// for desktop Vulkan and DX12 (where it takes 2.2 s against 14 s on the CPU), with no Apple-specific path. Elsewhere
+    /// the runner leads. `<PREFIX>_SUBJECT_BACKEND` = `wgpu` or `candle` overrides it (for benchmarks); any other value
+    /// is ignored with a warning, as is an empty one.
+    pub(crate) fn first_backend(macos: bool, over: Option<&str>) -> Backend {
+        let default = if macos { Backend::Candle } else { Backend::Cards };
+        match over.map(str::trim) {
+            None | Some("") => default,
+            Some(v) if v.eq_ignore_ascii_case("wgpu") => Backend::Cards,
+            Some(v) if v.eq_ignore_ascii_case("candle") => Backend::Candle,
+            Some(v) => {
+                log::warn!("subject model: ignoring the backend `{v}` (use `wgpu` or `candle`)");
+                default
+            }
+        }
+    }
+
     pub struct Runner {
         dir: PathBuf,
         cards: Cards<gpu::Subject>,
         checkpoint: Mutex<Option<Arc<Ck>>>,
         cpu: Mutex<Option<BiRefNet>>,
+        first: Backend,
     }
 
     impl Runner {
         pub fn new(dir: PathBuf) -> Self {
-            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None) }
+            let first = first_backend(cfg!(target_os = "macos"), lcc_brand::env("SUBJECT_BACKEND").as_deref());
+            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None), first }
         }
 
         fn load(&self, card: Card) -> Result<gpu::Subject, String> {
@@ -340,14 +371,21 @@ pub mod runner {
             Ok(m)
         }
 
-        /// The matte of an RGB image (8-bit, row-major, `w × h`): on a graphics card, else the CPU.
+        /// The matte of an RGB image (8-bit, row-major, `w × h`): by the first backend ([`first_backend`]), and by the
+        /// other when that one can't.
         pub fn predict(&self, rgb: &[u8], w: usize, h: usize) -> Result<Matte, String> {
             let side = cpu::DEFAULT_INPUT;
             let planar = cpu::preprocess(rgb, w, h, side).map_err(|e| e.to_string())?;
-            let ran = self.cards.run("subject model", |c| self.load(c), |m| Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() }));
-            match ran {
-                Some(m) => Ok(m),
-                None => self.on_cpu(rgb, w, h),
+            let on_cards = || self.cards.run("subject model", |c| self.load(c), |m| Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() }));
+            match self.first {
+                Backend::Cards => match on_cards() {
+                    Some(m) => Ok(m),
+                    None => self.on_cpu(rgb, w, h),
+                },
+                Backend::Candle => self.on_cpu(rgb, w, h).or_else(|e| {
+                    log::warn!("subject model on candle: {e}; trying the graphics cards");
+                    on_cards().ok_or(e)
+                }),
             }
         }
 
@@ -398,6 +436,24 @@ pub mod runner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Mac: candle first; elsewhere: the cards first; the override wins either way, in any case and with
+        /// spaces around it. An empty or unknown value changes nothing (the unknown one is logged).
+        #[test]
+        fn the_first_backend_follows_the_platform_unless_overridden() {
+            assert_eq!(first_backend(true, None), Backend::Candle);
+            assert_eq!(first_backend(false, None), Backend::Cards);
+            for macos in [true, false] {
+                assert_eq!(first_backend(macos, Some("wgpu")), Backend::Cards);
+                assert_eq!(first_backend(macos, Some("candle")), Backend::Candle);
+                assert_eq!(first_backend(macos, Some(" WGPU ")), Backend::Cards, "case and spaces");
+                assert_eq!(first_backend(macos, Some("Candle\n")), Backend::Candle, "case and a newline");
+                let default = first_backend(macos, None);
+                for odd in ["", "   ", "gpu", "metal", "wgpu,candle", "0", "candles"] {
+                    assert_eq!(first_backend(macos, Some(odd)), default, "`{odd}` is ignored (macos {macos})");
+                }
+            }
+        }
 
         /// A model that takes `ms(card)` milliseconds a run and says which card it ran on.
         fn timed(cards: &Cards<Card>, ms: impl Fn(Card) -> u64) -> Card {

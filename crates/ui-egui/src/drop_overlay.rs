@@ -26,6 +26,23 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // the web build's own drop path still refuses while a dialog is open
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        let drop = classify(paths.clone());
+        if !drop.photos.is_empty() && drop.models.is_empty() && drop.presets.is_empty() {
+            return vec![
+                if app.lightroom.is_some() {
+                    crate::i18n::tr("Finish the catalog import before adding photos")
+                } else if crate::import::running(app) {
+                    crate::i18n::tr("An import is running. Drop photos when it has finished")
+                } else {
+                    crate::i18n::tr("Drop to replace the import source")
+                }
+                .to_string(),
+            ];
+        }
+    }
     if app.ui.dialog.is_some() {
         return vec![crate::i18n::tr("Close the open dialog to drop files here").to_string()];
     }

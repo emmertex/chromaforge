@@ -2656,7 +2656,10 @@ mod imp {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name == "face-scanned.bin" || (name.starts_with("face-embeddings-") && name.ends_with(".bin")) {
+                if [lcc_catalog::library_files::FACE_SCANNED, lcc_catalog::library_files::FACE_EMBEDDINGS]
+                    .iter()
+                    .any(|pattern| lcc_catalog::library_files::name_matches(pattern, &name))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }

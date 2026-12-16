@@ -1,0 +1,562 @@
+//! What a library's folder holds, name by name: the one table every list of "which files belong to a library" reads.
+//!
+//! Each entry says what a name *is* ([`Class`]) and what a copy of the library does with it ([`Fate`]: kept, or left out
+//! for a stated reason). [`library_entry`] is the one place that says which a name is; the scheduled backup, the copy
+//! kept before an upgrade, the v3 migration copy, the backup mark, the places that clear a cache and the places that look
+//! for backups all read the table instead of keeping a list of their own, and the engine's tests check it against what
+//! the engine writes. This module has no file-system code and is built for every target, so the web build can read the
+//! same names.
+//!
+//! The entry file (`<library name>.<catalog extension>`) and [`SETTINGS_FILE`] are the two names the table does not list:
+//! the first is named after the library, the second is added to every copy by its caller.
+
+use crate::journal::{LOG, SNAPSHOT};
+
+/// The v4 store.
+pub const DB_FILE: &str = "catalog.redb";
+/// The catalog's settings: backup schedule and folder, the library id, the last backup, the window layout.
+pub const SETTINGS_FILE: &str = "catalog-settings.json";
+/// The default folder of backups, inside the library, and the folder the first versions of the app used (a capital B).
+pub const BACKUPS_DIR: &str = "backups";
+const LEGACY_BACKUPS_DIR: &str = "Backups";
+/// The folder of what importing another program's catalog leaves in a library, and its one file that a copy keeps.
+pub const INTEROP_DIR: &str = "Interop";
+pub const LIGHTROOM_INDEX: &str = "Interop/lightroom-index.json";
+/// The generative fills.
+pub const GENFILL_DIR: &str = "genfill";
+
+/// The names of the stores that are rebuilt by a scan or an indexing pass, one file per model, as patterns
+/// ([`name_matches`]): the places that drop such an index read them from here.
+pub const FACE_SCANNED: &str = "face-scanned.bin";
+pub const FACE_EMBEDDINGS: &str = "face-embeddings-*.bin";
+pub const FACE_PROTOTYPES: &str = "face-prototypes-*.json";
+pub const ML_EMBEDDINGS: &str = "ml-embeddings-*.bin";
+
+/// What a name in a library's folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The catalog itself: the store, its op log and the stub snapshot.
+    Catalog,
+    /// The user's own work, which nothing can rebuild: settings, presets, people, concepts, publish services, looks.
+    UserMade,
+    /// Derived from the catalog and tied to the point it was made at: the scanned sets, the embeddings, the skip record,
+    /// the folder stamps. Whether a copy keeps one is decided entry by entry ([`Fate`]).
+    Paired,
+    /// Large and rebuilt on demand: previews, smart previews, denoised products, subject masks, spot fills.
+    Bulky,
+    /// The photographs themselves, and what other programs hold: backed up as files, not with the catalog.
+    Foreign,
+    /// A lock, or a file being made and renamed into place when whole.
+    Transient,
+    /// Where the user left off, and the plan of work in progress: true of this moment only.
+    SessionState,
+    /// A folder of backups.
+    BackupRoot,
+    /// Something the app set aside because it was damaged, for a person to look at.
+    Evidence,
+    /// Written by the app, and nobody has decided what a copy does with it.
+    Undecided,
+    /// A key, a token or a credential: never copied.
+    Secret,
+}
+
+impl Class {
+    /// What the class is, in a few words (the generated page of what a backup holds).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Class::Catalog => "the catalog",
+            Class::UserMade => "your own work",
+            Class::Paired => "tied to the catalog",
+            Class::Bulky => "large, built again on demand",
+            Class::Foreign => "photos and other programs' files",
+            Class::Transient => "a working file",
+            Class::SessionState => "where you left off",
+            Class::BackupRoot => "backups",
+            Class::Evidence => "set aside for you to look at",
+            Class::Undecided => "not decided",
+            Class::Secret => "a secret",
+        }
+    }
+}
+
+/// What a copy of the library does with a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// Part of every copy of the library's files.
+    Kept,
+    /// Left out of copies, for this reason.
+    NotKept(&'static str),
+}
+
+/// One entry of [`LIBRARY_FILES`].
+#[derive(Clone, Copy, Debug)]
+pub struct LibraryFile {
+    /// The name, or a pattern in which `*` stands for any text ([`name_matches`]): `face-embeddings-*.bin` is one file
+    /// per model. A name with a `/` is one file of a folder that the copy does not take whole.
+    pub name: &'static str,
+    pub class: Class,
+    pub fate: Fate,
+    /// A folder, not a file (a copy of one takes the regular files directly inside it).
+    pub folder: bool,
+    /// `Some` when a change to this file makes a backup worth taking ([`marked_files`]), with what a missing file adds to
+    /// the mark (`prefs.json` has always added `-`, the others nothing, so a library without them is marked as it was).
+    pub mark: Option<&'static [u8]>,
+    /// A folder taken whole, at any depth (`genfill/<photo>/<generation>…`, `edge/` inside), not one level of files.
+    pub tree: bool,
+    /// Kept by a backup, not by the copy kept before an upgrade: the upgrade does not touch it, and a copy of it for every
+    /// format bump would be most of what the copy weighs.
+    pub backups_only: bool,
+    /// The user's switch that turns the entry off ([`BackupOptions`]); `None` is always on.
+    pub switch: Option<Switch>,
+}
+
+/// What a user may switch off in a backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The generative fills (`genfill/`): results that cost money or minutes to make, and can be large.
+    Genfill,
+}
+
+/// The user's choices about what a backup holds (Library Settings). The default is everything the table keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupOptions {
+    pub genfill: bool,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        BackupOptions { genfill: true }
+    }
+}
+
+impl BackupOptions {
+    fn allows(&self, f: &LibraryFile) -> bool {
+        match f.switch {
+            None => true,
+            Some(Switch::Genfill) => self.genfill,
+        }
+    }
+}
+
+const fn kept(name: &'static str, class: Class, folder: bool) -> LibraryFile {
+    LibraryFile { name, class, fate: Fate::Kept, folder, mark: None, tree: false, backups_only: false, switch: None }
+}
+
+const fn left(name: &'static str, class: Class, folder: bool, why: &'static str) -> LibraryFile {
+    LibraryFile { name, class, fate: Fate::NotKept(why), folder, mark: None, tree: false, backups_only: false, switch: None }
+}
+
+impl LibraryFile {
+    const fn marked(self, absent: &'static [u8]) -> LibraryFile {
+        LibraryFile { mark: Some(absent), ..self }
+    }
+
+    /// A folder taken whole.
+    const fn whole(self) -> LibraryFile {
+        LibraryFile { tree: true, ..self }
+    }
+
+    const fn in_backups_only(self) -> LibraryFile {
+        LibraryFile { backups_only: true, ..self }
+    }
+
+    const fn switched_by(self, switch: Switch) -> LibraryFile {
+        LibraryFile { switch: Some(switch), ..self }
+    }
+}
+
+/// Everything the app writes into a library's folder beside the entry file and the settings, in the order a copy takes
+/// the kept names.
+pub const LIBRARY_FILES: &[LibraryFile] = &[
+    // the catalog's own files
+    kept(DB_FILE, Class::Catalog, false),
+    kept(LOG, Class::Catalog, false),
+    kept(SNAPSHOT, Class::Catalog, false),
+    // the user's own work: `prefs.json` and `presets.json` (the library's settings, and the develop presets, folders and
+    // favourites when it keeps its own store), `folder-stamps.json` (the watched folders' last poll), `people.json`
+    // (named people, their roles, the examples they were taught from and the suggestions the user accepted or refused:
+    // derived from faces, and not rebuilt without teaching it again), `concepts.json` (the objects the user taught),
+    // `publish.json` (the publish services and where each photo went) and `Profiles/` (the `.cube` looks the user
+    // imported, which `presets.json` refers to when the library keeps its own store)
+    kept("prefs.json", Class::UserMade, false).marked(b"-"),
+    kept("presets.json", Class::UserMade, false).marked(b""),
+    kept("folder-stamps.json", Class::Paired, false),
+    kept("people.json", Class::UserMade, false).marked(b""),
+    kept("concepts.json", Class::UserMade, false).marked(b""),
+    kept("publish.json", Class::UserMade, false).marked(b""),
+    kept("Profiles", Class::UserMade, true),
+    // the face training choices (which of a person's confirmed faces recognition learns from, and which it was told to
+    // leave out: the user's choice in People mode), one file per model
+    kept(FACE_PROTOTYPES, Class::UserMade, false),
+    // what the importer of another program's catalog keeps to recognise, at a second import, what it has already
+    // brought in: the virtual copies and albums have no file to recognise them by, and the catalog holds nothing of
+    // them (issue #1312); the rest of `Interop/` is left out below
+    kept(LIGHTROOM_INDEX, Class::UserMade, false),
+    // the generative fills: the patches (`<photo id>/<generation>-<n>.lcpatch`, `edge/` inside) and the record of each
+    // generation, which can be results the user paid for; large, so the user may switch them off, and the copy kept
+    // before an upgrade (which the upgrade does not touch them in) leaves them out
+    kept(GENFILL_DIR, Class::UserMade, true).whole().in_backups_only().switched_by(Switch::Genfill),
+    // left out on purpose
+    left(
+        "view.json",
+        Class::SessionState,
+        false,
+        "where the user left off (source, sort, selection), not something set up; rewritten at every close",
+    ),
+    left(
+        "import-finishing.json",
+        Class::SessionState,
+        false,
+        "the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done",
+    ),
+    left(
+        "background-skipped.json",
+        Class::Paired,
+        false,
+        "which photos the background jobs found nothing to do for; they are tried again if it is lost",
+    ),
+    left("focus-scanned.bin", Class::Paired, false, "a cache: photos whose focus point was looked for; rebuilt by the focus scan"),
+    left(FACE_SCANNED, Class::Paired, false, "a cache: photos the face scan has seen; rebuilt by the face scan"),
+    left(FACE_EMBEDDINGS, Class::Paired, false, "a cache: face embeddings per model; rebuilt by the face scan"),
+    left(ML_EMBEDDINGS, Class::Paired, false, "a cache: the search index's embeddings per model; rebuilt by indexing"),
+    left("thumbs", Class::Bulky, true, "a cache: thumbnails"),
+    left("Smart Previews", Class::Bulky, true, "a cache: smart previews, built again from the originals"),
+    left("fills", Class::Bulky, true, "a cache: spot-removal fills, computed again"),
+    left("denoise", Class::Bulky, true, "a cache: denoised products, safe to delete, made again"),
+    left("subject-masks", Class::Bulky, true, "a cache: the Subject model's selections, found again"),
+    left("Originals", Class::Foreign, true, "the photo files the library copied in: the photos themselves, backed up as files, not with the catalog"),
+    left("Synced", Class::Foreign, true, "copies of photos synced from other devices, which still have them"),
+    left("Immich", Class::Foreign, true, "files downloaded from the Immich server, which still has them"),
+    // (the legacy spelling first: the order the places that look for backups have always tried them in)
+    left(LEGACY_BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves, under the name the first versions used"),
+    left(BACKUPS_DIR, Class::BackupRoot, true, "the backups themselves"),
+    left(
+        INTEROP_DIR,
+        Class::Foreign,
+        true,
+        "archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept",
+    ),
+    left("sync", Class::Undecided, true, "device-sync state (the replica of the library); whether a backup keeps it is not decided"),
+    left("catalog.lock", Class::Transient, false, "the lock that keeps a second program out of the open library"),
+    left("catalog.lock.owner", Class::Transient, false, "a note of who holds the lock"),
+    left("*.tmp", Class::Transient, false, "a file being written, renamed into place when whole"),
+    left("*.new", Class::Transient, false, "a store being made, renamed into place when whole"),
+    left("*.rewrite", Class::Transient, false, "a store being rewritten, renamed into place when whole"),
+    left("*.migrating", Class::Transient, false, "a store being migrated, renamed into place when whole"),
+    left("*.partial", Class::Transient, false, "a backup or copy being made, renamed into place when whole"),
+    left("*.corrupt-*", Class::Evidence, false, "a damaged settings file the app set aside, kept for the user to look at"),
+];
+
+/// What the app keeps in its own settings folder (`lcc_engine::config::config_dir()`), one per user and beside every
+/// library: none of it belongs to one library, so no backup of a library holds it, and a restore of one never touches it.
+/// The names are the ones the engine and the app write today; a name here is read from the code that writes it, and the
+/// engine's tests check the ones it declares as constants ([`app_entry`]).
+pub const APP_FILES: &[LibraryFile] = &[
+    left("ui.json", Class::UserMade, false, "the interface's settings and the list of recent libraries"),
+    left("Library Store", Class::UserMade, true, "presets, folders and favourites shared by the libraries that keep none of their own"),
+    left("sensor-maps", Class::UserMade, true, "each camera's sensor map, learned over many shots, and the dark frames"),
+    left("connections.json", Class::Undecided, false, "the connected services (machine-local); what a restore does with it is not decided"),
+    left(
+        "genfill-consent.json",
+        Class::Undecided,
+        false,
+        "the generative-fill terms accepted (machine-local); what a restore does with it is not decided",
+    ),
+    left("genfill-keys.json", Class::Secret, false, "the API keys of the generative-fill services"),
+    left("credentials.enc", Class::Secret, false, "the credentials of the connected services"),
+    left("credentials.json", Class::Secret, false, "which credentials are stored"),
+    left("instance.json", Class::Secret, false, "a token and the process id of the running copy"),
+    left("control-token-*", Class::Secret, false, "the token of the control channel, written while it is on"),
+    left("immich", Class::Bulky, true, "the Immich accounts' cache"),
+    left("logs", Class::Transient, true, "the log files"),
+    left("window-init.marker", Class::Transient, false, "a marker that a window opened, to notice a graphics failure"),
+];
+
+/// What the library's folder holds under a name: see [`library_entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryEntry {
+    /// Part of every copy of the library's files (a backup, and the copy kept before an upgrade, but for the entries
+    /// that are `backups_only`).
+    Kept,
+    /// Left out of copies, for this reason ([`LIBRARY_FILES`]).
+    NotKept(&'static str),
+    /// A name nobody classified: a file the app started writing without saying whether a copy keeps it.
+    Unknown,
+}
+
+/// Whether `name` (an entry of a library's folder) is kept by the copies of the library, is left out on purpose, or has
+/// not been classified.
+pub fn library_entry(name: &str) -> LibraryEntry {
+    let catalog_entry =
+        std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
+    if name == SETTINGS_FILE || catalog_entry {
+        return LibraryEntry::Kept;
+    }
+    match LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
+        Some(Fate::Kept) => LibraryEntry::Kept,
+        Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
+        None => LibraryEntry::Unknown,
+    }
+}
+
+/// What the app's settings folder holds under `name` ([`APP_FILES`]): left out of every backup, for this reason, or a name
+/// nobody classified. (The same answer as [`library_entry`], for the other folder.)
+pub fn app_entry(name: &str) -> LibraryEntry {
+    match APP_FILES.iter().find(|f| name_matches(f.name, name)).map(|f| f.fate) {
+        Some(Fate::Kept) => LibraryEntry::Kept,
+        Some(Fate::NotKept(why)) => LibraryEntry::NotKept(why),
+        None => LibraryEntry::Unknown,
+    }
+}
+
+/// `name` against `pattern`, in which `*` stands for any text (also none): the text before the first `*` starts the
+/// name, the text after the last ends it (the two never overlap), and the pieces between come in order.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let (Some(first), Some(last)) = (parts.next(), parts.next_back()) else { return pattern == name };
+    let Some(mut rest) = name.strip_prefix(first) else { return false };
+    for middle in parts {
+        let Some(at) = rest.find(middle) else { return false };
+        rest = rest.get(at + middle.len()..).unwrap_or_default();
+    }
+    rest.ends_with(last)
+}
+
+/// Everything of a library to keep before an upgrade or in a backup, except the entry file and the settings file (each
+/// caller adds those): the catalog's own files, then the user's own work. A name may be a pattern (one file per model),
+/// which the caller expands against the library's folder. A name the library doesn't have is skipped by the copy, so the
+/// v3 migration's copy (a library with no `catalog.redb` yet) uses the same list.
+pub fn files_to_keep() -> Vec<&'static str> {
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && !f.backups_only).map(|f| f.name).collect()
+}
+
+/// What a backup keeps with the user's `options`: [`files_to_keep`], and the entries only a backup keeps.
+pub fn backup_files(options: &BackupOptions) -> impl Iterator<Item = &'static LibraryFile> + '_ {
+    LIBRARY_FILES.iter().filter(move |f| f.fate == Fate::Kept && options.allows(f))
+}
+
+/// The kept entries that are not the catalog's own files and that every copy takes: what the app keeps beside the
+/// catalog.
+pub fn kept_state() -> impl Iterator<Item = &'static LibraryFile> {
+    LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept && f.class != Class::Catalog && !f.backups_only)
+}
+
+/// The names left out of copies, each with the reason.
+pub fn not_kept() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LIBRARY_FILES.iter().filter_map(|f| match f.fate {
+        Fate::NotKept(why) => Some((f.name, why)),
+        Fate::Kept => None,
+    })
+}
+
+/// The files whose change makes a backup worth taking ([`crate::Journal::backup_mark`]): the user's own work, not the
+/// folder stamps, which change at every poll of a watched folder. Each with what a missing file adds to the mark.
+pub fn marked_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    LIBRARY_FILES.iter().filter_map(|f| f.mark.map(|absent| (f.name, absent)))
+}
+
+/// The folders (inside a library) that may hold backups of it, in the order they are looked in.
+pub fn backup_root_names() -> impl Iterator<Item = &'static str> {
+    LIBRARY_FILES.iter().filter(|f| f.class == Class::BackupRoot).map(|f| f.name)
+}
+
+/// The page `docs/backup-contents.md`: every name the app writes into a library's folder and into its own settings folder,
+/// and what a backup does with it. Generated from the tables, so it says what the code does (a test compares the file
+/// with this, and rewrites it when `BK_UPDATE_DOCS` is set).
+pub fn contents_page() -> String {
+    fn rows(files: &[LibraryFile], backup_column: bool) -> String {
+        let mut out = String::new();
+        for f in files {
+            let name = format!("`{}{}`", f.name, if f.folder { "/" } else { "" });
+            let (kept, why) = match f.fate {
+                Fate::Kept => {
+                    let mut extra = Vec::new();
+                    if f.tree {
+                        extra.push("the whole folder");
+                    }
+                    if f.switch.is_some() {
+                        extra.push("you can switch it off");
+                    }
+                    let base = if f.backups_only { "a backup only" } else { "**yes**" };
+                    let kept = if extra.is_empty() { base.to_string() } else { format!("{base} ({})", extra.join("; ")) };
+                    (kept, if f.backups_only { "the copy kept before an upgrade leaves it out".to_string() } else { String::new() })
+                }
+                Fate::NotKept(why) => ("no".to_string(), why.to_string()),
+            };
+            if backup_column {
+                out.push_str(&format!("| {name} | {} | {kept} | {why} |\n", f.class.label()));
+            } else {
+                out.push_str(&format!("| {name} | {} | {why} |\n", f.class.label()));
+            }
+        }
+        out
+    }
+    let mut page = String::new();
+    page.push_str("<!-- Generated from `crates/catalog/src/library_files.rs` by the test `the_contents_page_is_generated_from_the_tables`. Do not edit: change the table, then run that test with `BK_UPDATE_DOCS=1`. -->\n\n");
+    page.push_str("# What a backup holds\n\n");
+    page.push_str("A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked \"a backup only\", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, and the engine's tests fail when the app writes one.\n\n");
+    page.push_str("## In a library's folder\n\n| Name | What it is | In a backup | Why |\n|---|---|---|---|\n");
+    page.push_str(&rows(LIBRARY_FILES, true));
+    page.push_str("\n## In the app's settings folder\n\nNone of this belongs to one library, so no backup of a library holds it, and a restore never touches it.\n\n| Name | What it is | Why |\n|---|---|---|\n");
+    page.push_str(&rows(APP_FILES, false));
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a copy keeps, name by name, and what a change marks: a copy that takes a different set of names is a change
+    /// of behavior, and this is where it is noticed. (It was the six names, `Profiles` and the catalog's own, until the
+    /// face training choices and the Lightroom import index joined them.)
+    #[test]
+    fn the_table_gives_the_lists_a_copy_takes() {
+        assert_eq!(
+            files_to_keep(),
+            [
+                "catalog.redb",
+                "catalog.log",
+                "catalog.snap",
+                "prefs.json",
+                "presets.json",
+                "folder-stamps.json",
+                "people.json",
+                "concepts.json",
+                "publish.json",
+                "Profiles",
+                "face-prototypes-*.json",
+                "Interop/lightroom-index.json"
+            ]
+        );
+        let marked: Vec<_> = marked_files().collect();
+        assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
+        assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
+        assert_eq!(not_kept().count(), 27, "the 28 names left out before the generative fills, less them");
+        let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
+        assert!(backup.ends_with(&["Interop/lightroom-index.json", "genfill"]), "a backup also takes the fills: {backup:?}");
+        assert!(!files_to_keep().contains(&"genfill"), "the copy before an upgrade does not");
+        let off: Vec<_> = backup_files(&BackupOptions { genfill: false }).map(|f| f.name).collect();
+        assert_eq!(off, files_to_keep(), "switched off, a backup takes what every copy takes");
+    }
+
+    /// The class says what a name is, and so mostly what a copy does with it.
+    #[test]
+    fn a_class_fixes_what_a_copy_does_unless_it_is_paired_or_evidence() {
+        for f in LIBRARY_FILES {
+            match f.class {
+                Class::Catalog | Class::UserMade => assert_eq!(f.fate, Fate::Kept, "{} is the user's own and must be kept", f.name),
+                Class::Bulky | Class::Foreign | Class::Transient | Class::SessionState | Class::BackupRoot | Class::Undecided | Class::Secret => {
+                    assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name)
+                }
+                // decided entry by entry: the folder stamps are kept, the caches are not yet
+                Class::Paired | Class::Evidence => {}
+            }
+        }
+    }
+
+    /// A name appears once, a reason is never empty, and nothing is a pattern by accident.
+    #[test]
+    fn every_entry_is_distinct_and_says_why_it_is_left_out() {
+        for (i, f) in LIBRARY_FILES.iter().enumerate() {
+            assert!(!f.name.is_empty(), "entry {i} has no name");
+            assert!(LIBRARY_FILES.iter().skip(i + 1).all(|g| g.name != f.name), "{} is listed twice", f.name);
+            if let Fate::NotKept(why) = f.fate {
+                assert!(!why.is_empty(), "{}: a name left out says why", f.name);
+            }
+            assert!(f.mark.is_none() || f.fate == Fate::Kept, "{} marks a change but is not kept", f.name);
+        }
+    }
+
+    /// A name nobody classified is unknown, never kept or left out by default (and the spelling is exact).
+    #[test]
+    fn a_name_in_the_library_folder_is_kept_left_out_with_a_reason_or_unknown() {
+        for f in LIBRARY_FILES.iter().filter(|f| f.fate == Fate::Kept).map(|f| f.name.replace('*', "model")).chain([SETTINGS_FILE.to_string()]) {
+            assert_eq!(library_entry(&f), LibraryEntry::Kept, "{f}");
+        }
+        assert_eq!(
+            library_entry(&format!("My Library.{}", lcc_brand::CATALOG_EXT)),
+            LibraryEntry::Kept,
+            "the entry file, whatever the library is called"
+        );
+        for (pattern, why) in not_kept() {
+            let sample = pattern.replace('*', "x");
+            assert_eq!(library_entry(&sample), LibraryEntry::NotKept(why), "{sample}");
+        }
+        for kept in ["people.json", "concepts.json", "publish.json", "Profiles"] {
+            assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
+        }
+        for left_out in ["view.json", "thumbs", "face-embeddings-clip.bin", "ml-embeddings-a.bin", "catalog.lock", "catalog.redb.rewrite"] {
+            assert!(matches!(library_entry(left_out), LibraryEntry::NotKept(_)), "{left_out}");
+        }
+        for unknown in ["mystery.json", "profiles", "People.json", "people.json.bak", "", "face-embeddings.bin"] {
+            assert_eq!(library_entry(unknown), LibraryEntry::Unknown, "{unknown:?}");
+        }
+    }
+
+    /// No pattern of what is left out can match a name that is kept, so the order of the entries decides nothing.
+    #[test]
+    fn nothing_kept_is_matched_by_a_pattern_of_what_is_left_out() {
+        for kept in files_to_keep().into_iter().chain([SETTINGS_FILE]) {
+            let sample = kept.replace('*', "model");
+            for (pattern, _) in not_kept() {
+                assert!(!name_matches(pattern, &sample), "{pattern} matches {sample}");
+            }
+        }
+    }
+
+    /// Nothing of the app's settings folder is in any backup, a secret is said to be one, and a name nobody classified is
+    /// unknown.
+    #[test]
+    fn the_app_settings_folder_is_left_out_whole() {
+        for f in APP_FILES {
+            assert!(matches!(f.fate, Fate::NotKept(_)), "{} is in the app's folder, which no backup of a library holds", f.name);
+            let sample = f.name.replace('*', "7980");
+            assert!(matches!(app_entry(&sample), LibraryEntry::NotKept(_)), "{sample}");
+        }
+        for secret in ["genfill-keys.json", "credentials.enc", "instance.json", "control-token-7980"] {
+            assert!(APP_FILES.iter().any(|f| f.class == Class::Secret && name_matches(f.name, secret)), "{secret} is a secret");
+        }
+        assert_eq!(app_entry("something-new.json"), LibraryEntry::Unknown);
+        assert_eq!(app_entry(""), LibraryEntry::Unknown);
+        assert_eq!(app_entry("control-token-"), app_entry("control-token-"), "a star may match nothing");
+        assert!(matches!(app_entry("control-token-"), LibraryEntry::NotKept(_)));
+        assert!(LIBRARY_FILES.iter().all(|f| APP_FILES.iter().all(|g| g.name != f.name)), "a name is the library's or the app's, not both");
+    }
+
+    /// `docs/backup-contents.md` is the tables, as text: a change to a table that leaves the page as it was is noticed.
+    #[test]
+    fn the_contents_page_is_generated_from_the_tables() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/backup-contents.md");
+        let page = contents_page();
+        if std::env::var_os("BK_UPDATE_DOCS").is_some() {
+            std::fs::write(&path, &page).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(on_disk == page, "docs/backup-contents.md is out of date: run `BK_UPDATE_DOCS=1 cargo test -p lcc-catalog the_contents_page`");
+    }
+
+    /// The names the engine drops an index by are entries of the table.
+    #[test]
+    fn the_index_patterns_are_entries_of_the_table() {
+        for pattern in [FACE_SCANNED, FACE_EMBEDDINGS, FACE_PROTOTYPES, ML_EMBEDDINGS] {
+            assert!(LIBRARY_FILES.iter().any(|f| f.name == pattern), "{pattern}");
+        }
+    }
+
+    /// `*` is any text, also none; the text before the first and after the last never share a character.
+    #[test]
+    fn a_star_matches_any_text_and_the_ends_never_overlap() {
+        assert!(name_matches("a*b", "ab"), "none between");
+        assert!(name_matches("a*b", "axxb"), "some between");
+        assert!(!name_matches("a*b", "a"), "one below: no end");
+        assert!(!name_matches("a*b", "b"), "one below: no start");
+        assert!(!name_matches("ab*ba", "aba"), "the ends would share the middle a");
+        assert!(name_matches("ab*ba", "abba"), "at the length where they just meet");
+        assert!(name_matches("ab*ba", "abxba"), "one above");
+        assert!(name_matches("*.corrupt-*", "x.corrupt-"), "two stars, the last empty");
+        assert!(!name_matches("*.corrupt-*", "x.corrupt"), "the middle piece is needed");
+        assert!(name_matches("a*b*c", "abc") && name_matches("a*b*c", "aXbYc") && !name_matches("a*b*c", "acb"), "pieces in order");
+        assert!(name_matches("exact", "exact") && !name_matches("exact", "exact2") && !name_matches("exact", "exac"), "no star: equal");
+        assert!(!name_matches("exact", ""), "an empty name");
+    }
+}

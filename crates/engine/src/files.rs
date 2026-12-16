@@ -219,7 +219,7 @@ pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenL
     if lcc_raw::probe(bytes).is_none() {
         return Err("not a raw file".into());
     }
-    let raw = lcc_raw::probe_info(bytes).map_err(|e| e.to_string())?;
+    let raw = crate::raw_decoder::probe_info(bytes).map_err(|e| e.to_string())?;
     let mut m = lcc_meta::extract(bytes);
     m.fill_missing(&raw.metadata);
     let window = lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]);
@@ -261,7 +261,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let label = m.label.as_deref().and_then(|l| lcc_catalog::ColorLabel::parse(l.trim()));
     let label_text = m.label.clone();
     if lcc_raw::probe(bytes).is_some() {
-        let mut raw = match lcc_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let mut raw = match crate::raw_decoder::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
@@ -1010,6 +1010,9 @@ fn load_bytes_now(
         let pixel_options = RawOptions::of(&options);
         let pixel_options = RawOptions { pixel_fix: pixel_options.pixel_fix && !used_reduced, ..pixel_options };
         let pixels = repair_decoded(&mut raw, &bytes, &pixel_options, options.outliers);
+        // linear data stored below the camera's scale: how much of the baseline exposure only restores it (read from the
+        // file's own tags, before a profile replaces them)
+        let data_scale = 2f32.powf(lcc_raw::color::data_scale_ev(&raw) as f32);
         // the photo's camera profile (`.dcp`), or its camera's default one, replaces the file's colour model
         // (its own look, tone curve and look table, only "As profile": under one of the app's looks its calibration only).
         // A profile without a tone curve of its own (most chart-made ones) keeps the tone the photo has without it,
@@ -1046,6 +1049,9 @@ fn load_bytes_now(
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         // (whether the photo's Profile option can start from measured colour: decided before the colour is chosen)
         let colorimetric = crate::camera_preview::colorimetric_camera(&raw).is_some();
+        // (a linear DNG that takes its camera's profile can start from its own matrices instead)
+        let linear_profiled =
+            !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
         let t_colour = web_time::Instant::now();
@@ -1101,6 +1107,33 @@ fn load_bytes_now(
         };
         // the same development from the denoised mosaic, when the photo has been denoised
         let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+        // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
+        // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
+        // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
+        // one, instead of measuring again.
+        let t_noise = web_time::Instant::now();
+        let noise_ab: Option<(f32, f32)> = (options.sensor_noise
+            && !used_reduced
+            && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
+            && raw.opcodes.list3.is_empty()
+            && (raw.pixel_aspect - 1.0).abs() < 1e-9)
+            .then(|| match options.known_noise {
+                Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
+                None => raw.normalized_sampler().map(|at| {
+                    let a = raw.active_area;
+                    lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
+                }),
+            })
+            .flatten()
+            .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
+        if lcc_pipeline::profiling() && options.sensor_noise {
+            eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
+        }
+        let develop = match clip_mask.as_ref() {
+            Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
+            None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
+            None => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        };
         // the samples aren't needed any more (the colour model below reads only the tags)
         let raw_float = matches!(raw.data, lcc_raw::RawData::F32(_));
         let raw_bits = u8::try_from(raw.bits).unwrap_or(16);
@@ -1118,17 +1151,20 @@ fn load_bytes_now(
         // What a white-balanced neutral pixel at the sensor's white (1, 1, 1 after the multipliers) reads as luminance
         // once the colour model has run (the matrix's neutral row sums, its fitted look's gain, the baseline exposure):
         // the scale a base curve divides the scene value by, so the curve sees sensor white as 1 (`SourceInfo::white_scale`).
+        // (data stored below the camera's scale have sensor white that far below 1: the gain that restores it is not
+        // divided out, so their curve input is the camera raw's)
+        let curve_gain = colour.gain / data_scale;
         let white_scale = {
             let m = colour.matrix.to_f32();
             let neutral = [m[0].iter().sum::<f32>(), m[1].iter().sum::<f32>(), m[2].iter().sum::<f32>()];
-            let y = lcc_color::luminance_2020(neutral) * colour.gain;
+            let y = lcc_color::luminance_2020(neutral) * curve_gain;
             if y.is_finite() && y > 0.0 { y } else { 1.0 }
         };
         // the raw green a developed pixel stands for: the green row of the inverse of gain · matrix · multipliers
         // (`SourceInfo::green_probe`)
         let green_probe = {
             let dev = colour.matrix.mul(&lcc_color::Mat3::diag(f64::from(colour.wb[0]), f64::from(colour.wb[1]), f64::from(colour.wb[2])));
-            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / colour.gain)).filter(|p| p.iter().all(|v| v.is_finite()))
+            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / curve_gain)).filter(|p| p.iter().all(|v| v.is_finite()))
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
@@ -1147,7 +1183,25 @@ fn load_bytes_now(
             stages.push(("orient", t0.elapsed()));
             (img, stages)
         };
+        let developed = (img.width, img.height);
         let (img, stages) = finish(img);
+        // the noise model's description of this development (the fit's resize and the orientation after it)
+        let sensor_noise = noise_ab.map(|(a, b)| {
+            let gain = colour.gain;
+            let matrix = colour.matrix.to_f32().map(|row| row.map(|v| v * gain));
+            let fitted = if raw.orientation.swaps_axes() { (img.height, img.width) } else { (img.width, img.height) };
+            let mut steps = Vec::new();
+            if fitted != developed {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Resize { from: developed, to: fitted, filter: Filter::Box });
+            }
+            if raw.orientation != lcc_raw::Orientation::Normal {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Orient(raw.orientation));
+            }
+            let n = lcc_pipeline::sensor_noise::SourceNoise { a, b, develop, multipliers: colour.wb, matrix, steps };
+            // (a demosaic's response for these multipliers, worked out here, not in a render)
+            n.prepare();
+            Arc::new(n)
+        });
         if lcc_pipeline::meter::on() {
             // (`develop` is the binning or the demosaic, the rest the colour finish of the camera RGB)
             let mut prev = std::time::Duration::ZERO;
@@ -1174,11 +1228,15 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lcc_raw::RawFormat::Dng || dcp))
-            .then(|| {
-                let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
-            });
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        // (one whose preview gave it its tone is on its own matrices already)
+        let colorimetric = colorimetric || (linear_profiled && !own_model);
+        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp)).then(|| {
+            let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
+            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
+        });
         // a fitted look's tone, else the tone a profile without a curve of its own keeps, else the file's (or profile's) curve
         let camera_tone =
             camera_look.as_ref().map(|p| p.tone).or(kept_tone).or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));
@@ -1222,6 +1280,7 @@ fn load_bytes_now(
                 space_origin: Some("raw".into()),
                 bits_per_sample: Some(raw_bits),
                 float: raw_float,
+                sensor_noise,
             },
             used_reduced,
         ));

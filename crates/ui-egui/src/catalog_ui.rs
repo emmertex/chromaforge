@@ -600,6 +600,16 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &
     });
 }
 
+/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} B"),
+    }
+}
+
 fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut Option<(String, Value)>, close: &mut bool) {
     ui.label(egui::RichText::new(crate::i18n::tr("Backup")).strong());
     combo(ui, "catalogBackup", "Back up catalog", &mut s["backup"], SCHEDULES);
@@ -614,6 +624,17 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         let r = ui.checkbox(&mut b, crate::i18n::tr(label));
         crate::widgets::register(ui.ctx(), widget, r.rect);
         s[key] = json!(b);
+    }
+    {
+        let mut b = s["backupGenfill"].as_bool().unwrap_or(true);
+        let r = ui.checkbox(&mut b, crate::i18n::tr("Include generative fills")).on_hover_text(crate::i18n::tr(
+            "Generative fills can cost money or minutes to make, and can be large. Turn this off to leave them out of backups.",
+        ));
+        crate::widgets::register(ui.ctx(), "check:catalogBackupGenfill", r.rect);
+        s["backupGenfill"] = json!(b);
+        if let Some(bytes) = s["genfillBytes"].as_u64() {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = size_text(bytes))).weak());
+        }
     }
     ui.separator();
     ui.label(egui::RichText::new(crate::i18n::tr("Library")).strong());
@@ -666,7 +687,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
             "catalog.settings".into(),
             json!({
                 "backup": s["backup"], "backupDir": s["backupDir"], "testIntegrity": s["testIntegrity"], "optimize": s["optimize"],
-                "rawJpegCompanions": s["rawJpegCompanions"],
+                "rawJpegCompanions": s["rawJpegCompanions"], "backupGenfill": s["backupGenfill"],
                 "previews": {"standardEdge": p["standardEdge"], "discardFull": p["discardFull"], "atImport": p["atImport"]},
             }),
         ));

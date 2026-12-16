@@ -480,7 +480,7 @@ pub fn map_key(key: &str) -> Mapped {
         "FullScreen" => c("view.fullScreenPreview"),
         "SlideShow" => c("view.slideshow"),
         "ShowHideViewer" => Mapped::Dropped(C1_ONLY),
-        "ShowHideBrowser" => cn("view.filmstrip", "the filmstrip"),
+        "ShowHideBrowser" => cn("panel.bottom", "the filmstrip"),
         "ToggleTools" => cn("panel.edit", "opens or closes the Edit panel"),
         "SelectTool" | "MoveTool" | "PanTool" => cn("tool.none", "no tool: click and drag pans"),
         "CropTool" | "StraightenTool" | "RotateFreehandTool" => cn("panel.crop", "Crop & Rotate (straighten there)"),

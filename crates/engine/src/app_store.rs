@@ -494,7 +494,7 @@ impl AppStore {
 /// under the library's name).
 fn backup_roots(dir: &Path) -> Vec<PathBuf> {
     #[allow(unused_mut)]
-    let mut roots = vec![dir.join("Backups"), dir.join("backups")];
+    let mut roots: Vec<PathBuf> = lcc_catalog::library_files::backup_root_names().map(|name| dir.join(name)).collect();
     // (the catalog's backup settings exist natively only; the web build has no folders to read)
     #[cfg(not(target_arch = "wasm32"))]
     {

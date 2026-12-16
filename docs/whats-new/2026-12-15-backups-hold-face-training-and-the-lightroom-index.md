@@ -1,0 +1,3 @@
+### Backups hold your face training choices and the Lightroom import index
+- A backup, the copy kept before an upgrade and the copy kept before a v3 migration now also hold `face-prototypes-<model>.json` (which of a person's confirmed faces recognition learns from, and which it was told to leave out) and `Interop/lightroom-index.json` (what a second import of the same Lightroom or Capture One catalog uses to recognise the virtual copies and albums it already brought in; without it the second import duplicates them). Restoring one brings them back with the catalog.
+- The Lightroom import archives beside the index (`Interop/lightroom-import-*.lca`) are not kept: nothing in the app reads them back.
