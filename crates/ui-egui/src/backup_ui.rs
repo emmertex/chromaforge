@@ -5,8 +5,8 @@
 //! runs in `on_exit`, after the window is gone, where nothing could show it or stop it.
 //!
 //! While it runs the library holds still ([`lcc_engine::Session::backup_running`]): the frame's background work (scans,
-//! imports' commits, the control channel's commands) waits ([`hold`]), and a command that would change the library is
-//! refused by the session. A backup is checked by reading each file back, and a file that changed meanwhile would fail it.
+//! imports' commits, finished jobs' results) waits ([`hold`], and the polls in the layout), and a command that would
+//! change the library is refused by the session, from the control channel too (which goes on answering queries). A backup is checked by reading each file back, and a file that changed meanwhile would fail it.
 
 use lcc_engine::backup_task::{BackupEvent, BackupStatus, Phase, Reason};
 

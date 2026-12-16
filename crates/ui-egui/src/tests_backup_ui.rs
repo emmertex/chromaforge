@@ -150,3 +150,19 @@ fn the_frame_logic_waits_while_the_backup_is_built() {
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An answer about the backup is for the quit it was given to: after that quit is called off, the next one asks again.
+#[test]
+fn calling_a_quit_off_forgets_what_it_answered_about_the_backup() {
+    let (dir, mut h) = app_with_backup_due("bk24-called-off", 1, None);
+    // Skip This Time, then unsaved changes hold the window open and the user cancels
+    h.app.exit_backup = Some(false);
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("2 changes couldn't be written".to_string()));
+    h.step();
+    click(&mut h, "button:quitCancel");
+    assert_eq!(h.app.exit_backup, None);
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Backup(_))), "asked again: {:?}", h.app.quit_prompt);
+    let _ = h.app.session.close_library();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1250,13 +1250,33 @@ impl Session {
         s
     }
 
+    /// Commands that are not journaled but write the library's files or its catalog all the same (a scan's record, a job's
+    /// results, another device's changes): a backup in the making holds them too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const WRITES_BESIDE_THE_JOURNAL: &'static [&'static str] = &[
+        "denoise.pump",
+        "enhance.pump",
+        "faces.pump",
+        "focus.pump",
+        "folder.metadataPump",
+        "immich.setSync",
+        "immich.sync",
+        "remote.pump",
+        "sync.answer",
+        "sync.now",
+        "sync.take",
+    ];
+
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // a backup being built is of the library as it was when it started: nothing that changes it runs meanwhile
         #[cfg(not(target_arch = "wasm32"))]
-        if self.backup.is_some() && (spec.journal || id.starts_with("catalog.")) && id != "catalog.info" {
+        if self.backup.is_some()
+            && (spec.journal || id.starts_with("catalog.") || Self::WRITES_BESIDE_THE_JOURNAL.contains(&id))
+            && id != "catalog.info"
+        {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
         }
         // the library is closed for a restore, which is the only thing that runs until it is open again
