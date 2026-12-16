@@ -171,8 +171,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
                 ui.checkbox(&mut c.keep_caches, crate::i18n::tr("Keep the caches that still match the backup's photos"));
             }
             // (a copy made before the first upgrade does not say where its catalog stood, so there is nothing to undo against)
-            let chosen = c.backups.get(c.selected);
-            if chosen.is_some_and(|b| b.field("catalogFormat").as_u64().is_some_and(|f| f < 4)) {
+            if plan.field("undoable").as_bool() == Some(false) {
                 ui.label(dim("What the catalog has now is set aside in a folder beside it and nothing is deleted. A restore of a backup from before an upgrade can't be undone."));
             } else {
                 ui.label(dim("What the catalog has now is set aside in a folder beside it, nothing is deleted, and the restore can be undone from Catalog Settings."));
@@ -218,7 +217,13 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err("`confirm: true` is needed: it replaces the catalog. `catalog.restore` without it shows what would change".into());
     }
     can_replace(app)?;
-    let library = p.field("library").as_str().filter(|d| !d.is_empty()).filter(|_| app.session.library.is_none());
+    let named = p.field("library").as_str().filter(|d| !d.is_empty());
+    if let Some(named) = named
+        && app.session.catalog_dir().is_some_and(|open| open != std::path::Path::new(named))
+    {
+        return Err("another catalog is open now; the plan shown was not of this one. Open the window again".into());
+    }
+    let library = named.filter(|_| app.session.library.is_none());
     if let Some(expect) = p.field("expect").as_str() {
         let plan = plan_of(app, library, backup)?;
         if plan.field("digest").as_str() != Some(expect) {

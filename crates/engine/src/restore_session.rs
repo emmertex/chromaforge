@@ -70,6 +70,15 @@ impl Session {
         self.restoring.as_deref().filter(|_| self.restore_left_closed)
     }
 
+    /// The user goes on without the library a restore left closed: the session is one with no library again.
+    pub fn abandon_stopped_restore(&mut self) {
+        if self.restore_stopped().is_some() {
+            self.restoring = None;
+            self.restore_left_closed = false;
+            self.restore_of_closed = false;
+        }
+    }
+
     /// Empty the session of a library that was closed for a restore and did not open again. What was in memory would look
     /// editable, and nothing would save an edit of it.
     fn leave_library_closed(&mut self) {
@@ -128,6 +137,7 @@ impl Session {
         self.library = None;
         self.restoring = Some(dir);
         self.restore_left_closed = false;
+        self.restore_of_closed = false;
         Ok((lock, point))
     }
 
@@ -226,7 +236,10 @@ impl Session {
         let (lock, result) = self.restore.take()?.end();
         Some(match result {
             Ok(done) => match self.reopen_after_restore(lock) {
-                Ok(_) => RestoreEvent::Done(done),
+                Ok(_) => {
+                    self.record_restored(&dir, &done.stamp);
+                    RestoreEvent::Done(done)
+                }
                 Err(e) => RestoreEvent::Stopped {
                     dir,
                     why: format!("The catalog was restored, but it can't be opened: {e}. The restore can be undone from the catalog's folder."),
@@ -314,7 +327,8 @@ impl Session {
         if self.library.is_some() || self.restore.is_some() {
             return Err(EngineError::Other("close the open catalog first: a restore of another one can't be made beside it".into()));
         }
-        if !dir.is_dir() {
+        let holds = |name: &str| dir.join(name).is_file();
+        if !(holds(lcc_catalog::library_files::DB_FILE) || crate::library::is_library(dir)) {
             return Err(EngineError::Other(format!("{} is not a catalog's folder", dir.display())));
         }
         lcc_catalog::restore_apply::guard(dir)?;
@@ -322,7 +336,14 @@ impl Session {
         self.forget_library_files();
         self.restoring = Some(dir.to_path_buf());
         self.restore_left_closed = false;
+        self.restore_of_closed = true;
         Ok(Some(lock))
+    }
+
+    /// Let go of a library claimed by [`Session::claim_closed`] that nothing was done to: the session holds none, as before.
+    fn release_claim(&mut self) {
+        self.restoring = None;
+        self.restore_of_closed = false;
     }
 
     /// Undo the newest restore (or `stamp`'s) of a library that is not open, and open it. Refused, with nothing moved, when
@@ -337,9 +358,12 @@ impl Session {
                     .map_err(|e| EngineError::Other(format!("The restore was undone, but the library can't be opened: {e}")))?;
                 Ok(done)
             }
-            Err(e) => {
-                // (as it was before the attempt: closed)
+            Err(e @ lcc_catalog::restore::RestoreError::Incomplete { .. }) => {
                 self.leave_library_closed();
+                Err(restore_error(e))
+            }
+            Err(e) => {
+                self.release_claim();
                 Err(restore_error(e))
             }
         }
@@ -396,12 +420,28 @@ impl Session {
         self.reopen_after_restore(lock).map_err(|e| {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
+        self.record_restored(&dir, &applied.stamp);
         Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos, caches_set_aside, undoable })
+    }
+
+    /// Say in the restore's record where the library stands now that it has been opened.
+    fn record_restored(&self, dir: &std::path::Path, stamp: &str) {
+        let Some(seq) = self.live_seq() else { return };
+        if let Err(e) = lcc_catalog::restore_apply::record_standing(dir, stamp, seq, self.catalog.next_photo_id()) {
+            // (an undo is then checked against where the backup stood, which refuses more, never less)
+            log::warn!("restore: {e}");
+        }
     }
 
     /// The library opens again as it was after a restore that did not happen; `false` if it can't, and it stays closed
     /// ([`Session::restore_stopped`]).
     fn reopen_after_failed_restore(&mut self, lock: Option<LibraryLock>) -> bool {
+        // (a library that was not open is left as it was: opening it now could make or upgrade a catalog)
+        if self.restore_of_closed {
+            drop(lock);
+            self.release_claim();
+            return true;
+        }
         match self.reopen_after_restore(lock) {
             Ok(_) => true,
             Err(e) => {

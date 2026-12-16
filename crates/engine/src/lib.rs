@@ -596,6 +596,9 @@ pub struct Session {
     /// The library of [`Session::restoring`] was left closed: nothing is restoring it any more.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restore_left_closed: bool,
+    /// The restore under way is of a library that was not open: one that does not happen leaves it closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_of_closed: bool,
     /// A restore being made on a thread of its own ([`Session::start_restore`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restore: Option<restore_task::RestoreTask>,
@@ -1102,6 +1105,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             restore_left_closed: false,
             #[cfg(not(target_arch = "wasm32"))]
+            restore_of_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
             restore: None,
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
@@ -1271,6 +1276,16 @@ impl Session {
         "sync.now",
         "sync.take",
     ];
+
+    /// The web build builds no backup beside the session and restores through its host.
+    #[cfg(target_arch = "wasm32")]
+    pub fn backup_running(&self) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn restore_running(&self) -> bool {
+        false
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn closed_for_restore(&self, id: &str) -> EngineError {

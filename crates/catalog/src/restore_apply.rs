@@ -533,6 +533,24 @@ fn retire_rolled_back(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<()
     ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())
 }
 
+/// The restored library has been opened. What the open itself wrote (records it upgrades or forgets) belongs to the
+/// restore and not to the user, so the standing an undo is checked against moves up to it.
+pub fn record_standing(dir: &Path, stamp: &str, seq: u64, next_photo: u64) -> Result<(), RestoreError> {
+    let Some(mut journal) = restore_journal::read(dir).map_err(refused)? else { return Ok(()) };
+    if journal.direction != Direction::Committed || journal.stamp != stamp {
+        return Ok(());
+    }
+    // (a standing that isn't known stays unknown: an undo of it is refused)
+    let Some(restored) = journal.restored.as_mut().filter(|r| r.seq.is_some()) else { return Ok(()) };
+    let before = *restored;
+    restored.seq = restored.seq.max(Some(seq));
+    restored.next_photo = restored.next_photo.map(|n| n.max(next_photo));
+    if *restored == before {
+        return Ok(());
+    }
+    Fs.write_journal(dir, &journal).map_err(|e| refused(format!("the restore's record can't be updated: {e}")))
+}
+
 /// A committed restore's journal goes into `before-restore <stamp>/` once the library has been reopened (a convenience: a
 /// leftover committed journal is ignored by the open, and removed by the next restore). Where the journal is not
 /// committed, or is not there, nothing happens.
@@ -547,6 +565,10 @@ fn file_committed(dir: &Path) -> Result<(), RestoreError> {
     }
     let fs = Fs;
     let aside = journal.aside_dir(dir);
+    // (the user may have deleted what was set aside: the record still has to go somewhere)
+    if !exists(&aside).map_err(|e| refused(format!("the library's folder can't be read: {e}")))? {
+        fs.create_dir(&aside).map_err(|e| refused(format!("the restore's record can't be filed: {e}")))?;
+    }
     let moved = fs.rename(&dir.join(JOURNAL_FILE), &aside.join(JOURNAL_FILE)).and_then(|()| fs.sync_dir(dir)).and_then(|()| fs.sync_dir(&aside));
     moved.map_err(|e| refused(format!("the restore's record can't be filed with what it set aside: {e}")))
 }
@@ -623,6 +645,16 @@ pub fn undo(dir: &Path, _lock: &LibraryLock, stamp: &str, now: &Restored) -> Res
             let restored = journal.restored.unwrap_or_default();
             if let Some(why) = undo_refusal(&restored, now) {
                 return Err(refused(why));
+            }
+            // (without every original it set aside, "undone" would take the restored files away and put nothing back)
+            let aside = journal.aside_dir(dir);
+            for t in journal.targets.iter().filter(|t| t.original) {
+                if !exists(&aside.join(&t.path)).map_err(|e| refused(format!("{} can't be read: {e}", t.path)))? {
+                    return Err(refused(format!(
+                        "What this restore set aside is no longer all in `before-restore {stamp}` ({} is missing), so it can't be undone. Restore a backup instead.",
+                        t.path
+                    )));
+                }
             }
             let in_library = dir.join(JOURNAL_FILE);
             if !exists(&in_library).map_err(|e| incomplete(dir, e.to_string()))? {

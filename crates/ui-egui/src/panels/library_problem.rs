@@ -1204,6 +1204,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     // (the restore window it opened, and the restore itself, go first; this comes back if the catalog still isn't open)
+    #[cfg(not(target_arch = "wasm32"))]
     if app.session.restore_running() || matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::RestoreCatalog(_))) {
         return;
     }
@@ -1384,6 +1385,8 @@ fn act(app: &mut LccApp, choice: Choice) {
             }
         }
         Choice::Temporary => {
+            #[cfg(not(target_arch = "wasm32"))]
+            app.session.abandon_stopped_restore();
             if let Some(p) = app.library_problem.as_mut() {
                 p.dismissed = true;
             }

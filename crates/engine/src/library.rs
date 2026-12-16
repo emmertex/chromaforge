@@ -1630,6 +1630,7 @@ impl Session {
     }
 
     /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_seq(&self) -> Option<u64> {
         let lib = self.library.as_ref()?;
         Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
@@ -1666,6 +1667,7 @@ impl Session {
     }
 
     /// The open library's folder is on a file system that could not lock it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_lock_unsupported(&self) -> bool {
         self.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|l| !l.held())
     }

@@ -158,14 +158,17 @@ fn outcome_name(o: lcc_catalog::restore_lineage::Outcome) -> &'static str {
 }
 
 /// Said with the plan of a library on a drive that can't be locked: confirming the restore is going on without the lock.
-fn unlocked_note(s: &Session) -> Option<String> {
-    s.library_lock_unsupported()
+fn unlocked_note(s: &Session, dir: &Path) -> Option<String> {
+    // (a library that is not open: its lock is taken and let go at once, to see whether the drive can hold one)
+    let closed_and_unlockable =
+        || s.library.is_none() && lcc_catalog::LibraryLock::acquire(dir, &crate::library::program_name()).is_ok_and(|lock| !lock.held());
+    (s.library_lock_unsupported() || closed_and_unlockable())
         .then(|| "This drive can't lock the catalog, so make sure no other program or computer has it open before restoring.".to_string())
 }
 
 /// What a restore would do, as the commands show it (no `confirm`): every path with what is done to it, the relation of the two
 /// histories, and the digest that says it is this plan.
-fn preview_json(s: &Session, pre: &lcc_catalog::restore::Preview) -> Value {
+fn preview_json(s: &Session, dir: &Path, pre: &lcc_catalog::restore::Preview) -> Value {
     let action = |a: lcc_catalog::restore::Action| match a {
         lcc_catalog::restore::Action::Replace => "replace",
         lcc_catalog::restore::Action::Add => "add",
@@ -187,7 +190,8 @@ fn preview_json(s: &Session, pre: &lcc_catalog::restore::Preview) -> Value {
             json!({"path": i.path, "action": action(i.action), "why": i.why, "cache": cache})
         }).collect::<Vec<_>>(),
         "ignored": pre.ignored,
-        "notes": pre.notes.iter().cloned().chain(unlocked_note(s)).collect::<Vec<_>>(),
+        "notes": pre.notes.iter().cloned().chain(unlocked_note(s, dir)).collect::<Vec<_>>(),
+        "undoable": pre.undoable,
         "estimate": "what the library's caches become is known once the library is closed: the ones tied to a photo id are cut down to what the backup's catalog backs (or set aside whole when the backup is another library's)",
     })
 }
@@ -229,14 +233,14 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let policy = caches_policy(p, "catalog.restore")?;
     let pre = lcc_catalog::restore::preview(&dir, &backup, is_open.then(|| s.catalog.next_photo_id())).map_err(restore_failed)?;
     if !bool_or(p, "confirm", false) {
-        return Ok(preview_json(s, &pre));
+        return Ok(preview_json(s, &dir, &pre));
     }
     if let Some(expect) = str_param(p, "expect")
         && expect != pre.digest
     {
         return Err(crate::EngineError::Other(format!(
             "the restore is not the one that was shown (digest {expect}); nothing was changed. The plan now: {}",
-            preview_json(s, &pre)
+            preview_json(s, &dir, &pre)
         )));
     }
     let ctl = lcc_catalog::upgrade_backup::CopyControl::NONE;
@@ -265,7 +269,9 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         "caches": caches,
         "photosToSearchAgain": done.rescan_photos,
         "setAside": format!("before-restore {}", done.stamp),
-        "undo": "catalog.restoreUndo",
+        "cachesSetAside": done.caches_set_aside,
+        "undoable": done.undoable,
+        "undo": done.undoable.then_some("catalog.restoreUndo"),
     }))
 }
 
@@ -280,6 +286,9 @@ fn recover(s: &mut Session, p: &Value, id: &str, finish: bool) -> Result<Value> 
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| bad(id, "missing `library`: the folder of the library whose restore did not finish"))?;
+    if s.restore_running() {
+        return Err(bad(id, "a restore is being made; wait for it to finish"));
+    }
     if s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir)) {
         return Err(bad(id, "that library is open: a restore that did not finish is in a library that can't be"));
     }
@@ -465,8 +474,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo Catalog Restore",
             [],
             None,
-            "{stamp?}: undo the newest restore of the open library (or the one with that stamp), if the library has not changed since it → {stamp, paths}; refused, with the library as it was, once it has",
-            on_disk,
+            "{library?, stamp?}: undo the newest restore of the open library (or the one with that stamp), if the library has not changed since it → {stamp, paths}; refused, with the library as it was, once it has. `library` names the folder of one to undo when none is open",
+            always,
             restore_undo
         ),
         cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null}", always, backup_if_due),

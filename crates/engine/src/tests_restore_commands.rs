@@ -195,10 +195,12 @@ fn a_library_that_is_not_open_is_planned_restored_and_undone_from_its_folder() {
     assert_eq!(other.catalog.len(), at_backup, "open, as the backup has it");
     other.close_library().unwrap();
 
-    // and undone from the folder: the damaged store comes back, so it does not open again
+    // and undone from the folder, by a session that holds no library: the damaged store comes back, so it does not open again
+    drop(other);
+    let mut other = Session::new().with_fs();
     let e = other.execute("catalog.restoreUndo", &json!({"library": library})).unwrap_err().to_string();
-    assert!(e.contains("can't be opened") || e.contains("open"), "{e}");
-    assert_eq!(std::fs::read(lib.join("catalog.redb")).unwrap(), b"not a store");
+    assert!(e.contains("undone, but the library can't be opened"), "{e}");
+    assert_eq!(std::fs::read(lib.join("catalog.redb")).unwrap(), b"not a store", "the undo ran");
     assert!(other.restore_stopped().is_some());
     std::fs::write(lib.join("catalog.redb"), store).unwrap();
 
@@ -209,4 +211,76 @@ fn a_library_that_is_not_open_is_planned_restored_and_undone_from_its_folder() {
     let e = open.execute("catalog.restoreUndo", &json!({"library": library})).unwrap_err().to_string();
     assert!(e.contains("beside"), "{e}");
     let _ = (lib2, made2);
+}
+
+/// What a restore of a library that was not open does not do, it leaves undone: the folder is not opened (which could
+/// create or upgrade a catalog), a folder that is no catalog is not touched, and the session holds nothing.
+#[test]
+fn a_restore_of_a_library_that_is_not_open_leaves_it_closed_when_it_does_not_happen() {
+    let (src, lib, mut s, made, _) = library_with_a_backup("rcmd-closed-fail");
+    s.close_library().unwrap();
+    drop(s);
+    let elsewhere = src.join("not-a-catalog");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut other = Session::new().with_fs();
+    let e =
+        other.execute("catalog.restore", &json!({"library": elsewhere.to_string_lossy(), "backup": made, "confirm": true})).unwrap_err().to_string();
+    assert!(e.contains("not a catalog"), "{e}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing was made in it");
+
+    let library = lib.path().to_string_lossy().to_string();
+    let not_a_backup = src.join("empty-backup");
+    std::fs::create_dir_all(&not_a_backup).unwrap();
+    let before = names(&lib);
+    assert!(other.restore_closed(lib.path(), &not_a_backup, &lcc_catalog::upgrade_backup::CopyControl::NONE, Default::default()).is_err());
+    assert!(other.library.is_none() && other.restoring().is_none(), "nothing is held");
+    assert_eq!(names(&lib), before);
+    // and a refused undo (there is no restore to undo) leaves the session free too
+    assert!(other.execute("catalog.restoreUndo", &json!({"library": library})).is_err());
+    assert!(other.restoring().is_none());
+    other.open_library(lib.path(), false).unwrap();
+}
+
+/// An undo whose set-aside files are gone is refused with nothing moved, and the folder that was deleted does not stop
+/// the next restore.
+#[test]
+fn an_undo_without_what_was_set_aside_is_refused_and_a_later_restore_still_runs() {
+    let (_src, lib, mut s, made, at_backup) = library_with_a_backup("rcmd-undo-deleted");
+    let done = s.execute("catalog.restore", &json!({"backup": made, "confirm": true})).unwrap();
+    assert_eq!((done["undoable"].as_bool(), done["undo"].as_str()), (Some(true), Some("catalog.restoreUndo")));
+    let aside = lib.join(format!("before-restore {}", done["stamp"].as_str().unwrap()));
+    std::fs::remove_dir_all(&aside).unwrap();
+    let e = s.execute("catalog.restoreUndo", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("is missing"), "{e}");
+    assert_eq!(s.catalog.len(), at_backup, "open, as restored");
+    assert!(!names(&lib).iter().any(|n| n.starts_with("restore-abandoned-")), "nothing moved");
+    let again = s.execute("catalog.restore", &json!({"backup": made, "confirm": true})).unwrap();
+    assert_eq!(again["restored"], true);
+}
+
+/// What opening the restored library writes of its own (here, a keyword list an older version left in one keyword, split
+/// at the open) is not a change the user made: the restore can still be undone.
+#[test]
+fn what_the_reopen_writes_does_not_count_against_the_undo() {
+    let (src, _lib, mut s) = used_library("rcmd-undo-open-writes");
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["one\ntwo".to_string()];
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let made = s.execute("catalog.backup", &json!({"dir": src.join("b").to_string_lossy()})).unwrap()["backup"].as_str().unwrap().to_string();
+    s.execute("catalog.restore", &json!({"backup": made, "confirm": true})).unwrap();
+    s.execute("catalog.restoreUndo", &json!({})).unwrap();
+}
+
+/// Going on without the library a restore left closed frees the session.
+#[test]
+fn giving_up_on_a_library_a_restore_left_closed_frees_the_session() {
+    let (_src, lib, mut s, _made, _) = library_with_a_backup("rcmd-abandon");
+    let lock = s.close_for_restore().unwrap();
+    std::fs::write(lib.join("restore.journal"), b"not a journal").unwrap();
+    assert!(s.reopen_after_restore(lock).is_err());
+    assert!(s.restore_stopped().is_some());
+    s.abandon_stopped_restore();
+    assert!(s.restoring().is_none());
+    s.execute("album.create", &json!({"name": "In memory"})).unwrap();
 }

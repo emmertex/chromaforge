@@ -605,7 +605,7 @@ fn plan_targets(dir: &Path, staged: &[Staged], backup_has: &BTreeSet<String>, ba
     }
     // (the Immich sync's bases say what the catalog held: against a restored catalog, older values would look like the
     // user's edits and be sent to the server)
-    if here("Immich/sync")? {
+    if here("Immich/sync")? && crate::upgrade_backup::inside_real_folders(dir, "Immich/sync/x") {
         aside.push("Immich/sync".to_string());
     }
     // (the album remembered for a collection is keyed by an id the restored catalog may give to another collection)
@@ -1036,6 +1036,9 @@ pub struct Preview {
     pub bytes: u64,
     /// The backup holds a manifest: what it holds is checksummed.
     pub verified: bool,
+    /// The restore can be undone afterwards: the backup says where its catalog stood (a copy of a catalog from before the
+    /// store, with no manifest or one that records no position, does not).
+    pub undoable: bool,
     pub digest: String,
 }
 
@@ -1102,6 +1105,8 @@ pub fn preview(dir: &Path, backup: &Path, library_next: Option<u64>) -> Result<P
         notes: report.notes,
         bytes,
         verified: manifest.is_some(),
+        // (as `check_catalog` will say of it: a store has a position, a v3 copy only the one its manifest records)
+        undoable: contents.sources.iter().any(|s| s.path == DB_FILE) || manifest.as_ref().is_some_and(|m| m.seq.is_some()),
         digest,
     })
 }
