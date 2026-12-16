@@ -1,0 +1,129 @@
+//! `catalog.backups`, `catalog.restore`, `catalog.restoreFinish`, `catalog.restoreRollback` and `catalog.restoreUndo`: what a
+//! headless caller (MCP, the control channel, the command line) sees of a restore.
+
+use lcc_catalog::restore_journal::{self as rj, Direction, FORMAT, Kind, RestoreJournal, Restored, Target};
+use serde_json::{Value, json};
+
+use crate::tests_library_state_files::{names, used_library, write_png};
+use crate::{EngineError, Session};
+
+fn error_text(e: EngineError) -> String {
+    e.to_string()
+}
+
+/// A library with a backup made of it and one photo more.
+fn library_with_a_backup(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session, String, usize) {
+    let (src, lib, mut s) = used_library(tag);
+    let at_backup = s.catalog.len();
+    let made = s.execute("catalog.backup", &json!({"dir": src.join("my-backups").to_string_lossy()})).unwrap();
+    let extra = src.join("extra.png");
+    write_png(&extra, 202);
+    s.execute("library.import", &json!({"paths": [extra.to_string_lossy()]})).unwrap();
+    (src, lib, s, made["backup"].as_str().unwrap().to_string(), at_backup)
+}
+
+#[test]
+fn the_backups_of_a_catalog_are_listed_newest_first_with_what_their_manifests_say() {
+    let (_src, lib, mut s, _made, _) = library_with_a_backup("rcmd-list");
+    // (the backup went to another folder than the library's own: make two in its own)
+    s.execute("catalog.backup", &json!({})).unwrap();
+    s.execute("catalog.backup", &json!({})).unwrap();
+    let r = s.execute("catalog.backups", &json!({})).unwrap();
+    let list = r["backups"].as_array().unwrap();
+    assert!(list.len() >= 2, "{r}");
+    assert!(list.windows(2).all(|w| w[0]["name"].as_str() >= w[1]["name"].as_str()), "newest first: {list:?}");
+    let newest = &list[0];
+    assert_eq!((newest["kind"].as_str(), newest["verified"].as_bool(), newest["reason"].as_str()), (Some("backup"), Some(true), Some("manual")));
+    assert!(newest["nextPhoto"].as_u64().is_some() && newest["created"].as_i64().is_some() && newest["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(r["library"].as_str().unwrap(), lib.path().to_string_lossy());
+}
+
+#[test]
+fn a_restore_without_confirm_shows_the_plan_and_changes_nothing_and_with_it_restores_and_can_be_undone() {
+    let (_src, lib, mut s, made, at_backup) = library_with_a_backup("rcmd-restore");
+    let before = names(&lib);
+    let people_before = std::fs::read(lib.join("people.json")).unwrap();
+    let plan = s.execute("catalog.restore", &json!({"backup": made})).unwrap();
+    assert_eq!((plan["confirm"].as_bool(), plan["relation"].as_str(), plan["verified"].as_bool()), (Some(false), Some("consistent"), Some(true)));
+    let digest = plan["digest"].as_str().unwrap().to_string();
+    let items = plan["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["path"] == "catalog.redb" && i["action"] == "replace"), "{plan}");
+    assert!(plan["estimate"].as_str().unwrap().contains("caches"), "the plan says what it can't know yet");
+    assert_eq!(names(&lib), before, "nothing was staged or moved");
+    assert_eq!(s.catalog.len(), at_backup + 1);
+
+    // a plan that is not the one that was shown changes nothing
+    let e = error_text(s.execute("catalog.restore", &json!({"backup": made, "confirm": true, "expect": "0000000000000000"})).unwrap_err());
+    assert!(e.contains("not the one that was shown") && e.contains(&digest), "{e}");
+    assert_eq!(names(&lib), before);
+    assert!(
+        s.execute("catalog.restore", &json!({"backup": made, "confirm": true, "caches": "everything"})).unwrap_err().to_string().contains("caches")
+    );
+
+    let done = s.execute("catalog.restore", &json!({"backup": made, "confirm": true, "expect": digest})).unwrap();
+    assert_eq!(done["restored"], true);
+    assert!(done["paths"].as_u64().unwrap() > 3 && done["stamp"].as_str().is_some() && done["undo"] == "catalog.restoreUndo");
+    assert_eq!(s.catalog.len(), at_backup, "the library is the backup's");
+    assert!(names(&lib).iter().any(|n| n.starts_with("before-restore ")), "what it had is set aside");
+
+    // undone: the library as it was, with the photo made since
+    let undone = s.execute("catalog.restoreUndo", &json!({})).unwrap();
+    assert_eq!(undone["stamp"], done["stamp"]);
+    assert_eq!(s.catalog.len(), at_backup + 1);
+    assert_eq!(std::fs::read(lib.join("people.json")).unwrap(), people_before);
+    // (nothing left to undo)
+    assert!(s.execute("catalog.restoreUndo", &json!({})).unwrap_err().to_string().contains("no restore"));
+}
+
+#[test]
+fn an_undo_is_refused_once_the_library_moved_and_leaves_it_open_as_it_was() {
+    let (src, lib, mut s, made, at_backup) = library_with_a_backup("rcmd-undo-refused");
+    s.execute("catalog.restore", &json!({"backup": made, "confirm": true})).unwrap();
+    let extra = src.join("another.png");
+    write_png(&extra, 203);
+    s.execute("library.import", &json!({"paths": [extra.to_string_lossy()]})).unwrap();
+    let e = s.execute("catalog.restoreUndo", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("changed since"), "{e}");
+    assert_eq!(s.catalog.len(), at_backup + 1, "open, with the photo made after the restore");
+    assert!(s.restoring().is_none());
+    s.execute("library.info", &json!({})).unwrap();
+    drop(lib);
+}
+
+#[test]
+fn a_restore_that_stopped_is_finished_or_rolled_back_by_command_in_a_library_that_is_not_open() {
+    let (_src, lib, mut s, _made, _) = library_with_a_backup("rcmd-recover");
+    s.close_library().unwrap();
+    drop(s);
+    let journal = |direction| RestoreJournal {
+        format: FORMAT,
+        stamp: "2026-12-15 120000".to_string(),
+        backup: "a backup".to_string(),
+        direction,
+        targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        restored: Some(Restored::default()),
+    };
+    // a record that says the restore had not begun to move: rolled back, the library is as it was and opens
+    rj::write(lib.path(), &journal(Direction::Forward)).unwrap();
+    let mut s = Session::new();
+    assert!(s.open_library(lib.path(), false).is_err(), "it will not open until it is dealt with");
+    let e = s.execute("catalog.restoreRollback", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("library"), "it says which library: {e}");
+    let r = s.execute("catalog.restoreRollback", &json!({"library": lib.path().to_string_lossy()})).unwrap();
+    assert_eq!((r["alreadyDone"].as_bool(), r["opened"].as_bool()), (Some(false), Some(true)), "{r}");
+    assert_eq!(rj::state(lib.path()), rj::JournalState::Absent);
+    assert!(!s.catalog.is_empty());
+
+    // finishing a restore that is done says so, and does nothing
+    drop(s);
+    rj::write(lib.path(), &journal(Direction::Committed)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("catalog.restoreFinish", &json!({"library": lib.path().to_string_lossy(), "open": false})).unwrap();
+    assert_eq!(r["alreadyDone"], true);
+    // and a library that is open is not one a restore stopped in
+    let mut open = Session::new();
+    open.open_library(lib.path(), false).unwrap();
+    let e = open.execute("catalog.restoreFinish", &json!({"library": lib.path().to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("is open"), "{e}");
+    let _: Value = Value::Null;
+}

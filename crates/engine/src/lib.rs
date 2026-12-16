@@ -159,6 +159,8 @@ pub mod render_dng;
 pub mod restore_caches;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_session;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_task;
 pub mod run_presets;
 pub mod scene_disk;
 pub mod sched;
@@ -590,6 +592,9 @@ pub struct Session {
     /// session holds no library, its stores forgot what they held, and no command but the restore's own runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restoring: Option<std::path::PathBuf>,
+    /// A restore being made on a thread of its own ([`Session::start_restore`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore: Option<restore_task::RestoreTask>,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -1090,6 +1095,8 @@ impl Session {
             backup_start_held: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             restoring: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore: None,
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3498,6 +3505,9 @@ mod tests_repair_defaults;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore_caches;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_commands;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore_open;

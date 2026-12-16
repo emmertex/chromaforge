@@ -696,6 +696,41 @@ pub fn guard(dir: &Path) -> crate::Result<()> {
     Err(crate::CatalogError::RestorePending(say))
 }
 
+/// The stamp of the newest restore of `dir` that can be undone: the one whose committed record is in the folder, else the newest
+/// `before-restore <stamp>` folder that holds its filed record.
+pub fn latest_restore(dir: &Path) -> io::Result<Option<String>> {
+    if let Ok(Some(j)) = restore_journal::read(dir)
+        && j.direction == Direction::Committed
+    {
+        return Ok(Some(j.stamp));
+    }
+    let mut best: Option<String> = None;
+    for (n, item) in fs::read_dir(dir)?.enumerate() {
+        if n >= MAX_LISTED {
+            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        }
+        let item = item?;
+        let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
+        let Some(stamp) = name.strip_prefix(restore_journal::SET_ASIDE_PREFIX) else { continue };
+        if crate::library::stamp_order(stamp).is_none() || !item.path().join(restore_journal::JOURNAL_FILE).is_file() {
+            continue;
+        }
+        if best.as_deref().is_none_or(|b| crate::library::stamp_order(stamp) > crate::library::stamp_order(b)) {
+            best = Some(stamp.to_string());
+        }
+    }
+    Ok(best)
+}
+
+/// Where the closed library in `dir` stands, read from its store without writing: what an undo is checked against
+/// ([`undo_refusal`]). Not known (`Restored::default()`) for a v3 library or one whose store can't be read.
+pub fn standing_of(dir: &Path) -> Restored {
+    match crate::db::CatalogDb::open(&dir.join(crate::library_files::DB_FILE)).and_then(|db| db.standing()) {
+        Ok(s) => Restored { seq: Some(s.seq), next_photo: s.head_next_photo, next_photo_exact: false },
+        Err(_) => Restored::default(),
+    }
+}
+
 /// A restore that has not finished, as the guard at the open reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {

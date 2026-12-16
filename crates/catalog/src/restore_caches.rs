@@ -191,7 +191,8 @@ impl Plan {
             self.reworked = true;
             return Ok(());
         }
-        let facts = Facts::read(&store, &|p| ops.fingerprint(p)).map_err(|why| refused(format!("the staged catalog can't be read for the caches: {why}")))?;
+        let facts =
+            Facts::read(&store, &|p| ops.fingerprint(p)).map_err(|why| refused(format!("the staged catalog can't be read for the caches: {why}")))?;
         let limit = if contradicted { self.relation.backup_next } else { self.trim_point(opts.library_next.or(self.relation.library_next)) };
         let scratch = self.staging.dir.join(".rework");
         fs::create_dir_all(&scratch).map_err(|e| refused(format!("the caches can't be reworked: {e}")))?;
@@ -236,7 +237,14 @@ impl Plan {
                     };
                 }
                 CacheResult::Unloadable(why) => {
-                    changes.push(CacheChange { path: t.path.clone(), fate: CacheFate::Unloadable, kept: 0, dropped: 0, from_backup: 0, why: Some(why) });
+                    changes.push(CacheChange {
+                        path: t.path.clone(),
+                        fate: CacheFate::Unloadable,
+                        kept: 0,
+                        dropped: 0,
+                        from_backup: 0,
+                        why: Some(why),
+                    });
                 }
             }
         }

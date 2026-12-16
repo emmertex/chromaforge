@@ -885,22 +885,9 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
 
     // the settings and the lineage are made, not copied
     let mut notes = Vec::new();
-    let backup_chain = lineage::read(backup).unwrap_or_else(|why| {
-        notes.push(format!("the backup's lineage is not used: {why}"));
-        None
-    });
-    let inplace_chain = lineage::read(dir).unwrap_or_else(|why| {
-        notes.push(format!("the library's lineage is not used: {why}"));
-        None
-    });
-    let relation = Relation {
-        library_chain: inplace_chain.clone(),
-        backup_chain: backup_chain.clone(),
-        library_id: crate::library::settings_in(dir).ok().flatten().and_then(|s| s.library_id).filter(|id| !id.is_empty()),
-        backup_id: backup_settings(backup).and_then(|s| s.library_id).filter(|id| !id.is_empty()),
-        backup_next: manifest.as_ref().and_then(|m| m.next_photo),
-        library_next: crate::db::CatalogDb::open(&dir.join(DB_FILE)).and_then(|db| db.standing()).ok().and_then(|s| s.head_next_photo),
-    };
+    // (the closed library's store, read without writing: its head record's counter, a lower bound)
+    let library_next = crate::db::CatalogDb::open(&dir.join(DB_FILE)).and_then(|db| db.standing()).ok().and_then(|s| s.head_next_photo);
+    let relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
     let assessment = relation.assess(relation.library_next);
     if has(SETTINGS_FILE) {
         match merge_settings(dir, backup, &partial, assessment.outcome == Outcome::Contradicted)? {
@@ -908,7 +895,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
             None => notes.push(format!("{SETTINGS_FILE} in the backup can't be used, so the library's own settings stay.")),
         }
     }
-    let chain = restored_lineage(backup_chain.as_ref(), inplace_chain.as_ref(), manifest.as_ref().and_then(|m| m.next_photo))
+    let chain = restored_lineage(relation.backup_chain.as_ref(), relation.library_chain.as_ref(), manifest.as_ref().and_then(|m| m.next_photo))
         .map_err(|why| refused(format!("the lineage of the restored library can't be made: {why}")))?;
     lineage::write(&partial, &chain).map_err(refused)?;
     let meta = fs::symlink_metadata(partial.join(lineage::LINEAGE_FILE)).map_err(|e| io_refused("the staged lineage can't be read", &e))?;
@@ -940,6 +927,110 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
         assessment,
         relation,
         reworked: false,
+    })
+}
+
+/// How the library and the backup are related, read from their chains, ids and counters (what could not be read is said in `notes`).
+fn relation_of(dir: &Path, backup: &Path, manifest: Option<&Manifest>, library_next: Option<u64>, notes: &mut Vec<String>) -> Relation {
+    let backup_chain = lineage::read(backup).unwrap_or_else(|why| {
+        notes.push(format!("the backup's lineage is not used: {why}"));
+        None
+    });
+    let library_chain = lineage::read(dir).unwrap_or_else(|why| {
+        notes.push(format!("the library's lineage is not used: {why}"));
+        None
+    });
+    Relation {
+        library_chain,
+        backup_chain,
+        library_id: crate::library::settings_in(dir).ok().flatten().and_then(|s| s.library_id).filter(|id| !id.is_empty()),
+        backup_id: backup_settings(backup).and_then(|s| s.library_id).filter(|id| !id.is_empty()),
+        backup_next: manifest.and_then(|m| m.next_photo),
+        library_next,
+    }
+}
+
+/// What a restore from a backup would do, worked out without staging anything: from the manifest, the names the backup holds and
+/// the library's own files. The sizes are the backup's, the cache rework (which needs the staged catalog) is not in it, and
+/// `digest` names the plan so that a caller who showed it to the user can say it is the one they saw ([`Preview::digest`]).
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub backup: PathBuf,
+    pub assessment: Assessment,
+    pub items: Vec<Item>,
+    pub ignored: Vec<String>,
+    pub notes: Vec<String>,
+    /// The bytes the restore would copy from the backup.
+    pub bytes: u64,
+    /// The backup holds a manifest: what it holds is checksummed.
+    pub verified: bool,
+    pub digest: String,
+}
+
+/// [`Preview`] of restoring the library in `dir` from `backup`. Reads the backup's manifest and names, the library's chain and its
+/// files; writes nothing, and does not open the library's store (it may be open: `library_next` is its id counter, from whoever
+/// has it open, `None` when not known).
+pub fn preview(dir: &Path, backup: &Path, library_next: Option<u64>) -> Result<Preview, RestoreError> {
+    use sha2::{Digest, Sha256};
+    match crate::restore_journal::state(dir) {
+        crate::restore_journal::JournalState::Absent => {}
+        crate::restore_journal::JournalState::Present(d) if !d.blocks_open() => {}
+        _ => return Err(refused("An earlier restore of this library did not finish. Finish it or roll it back first.")),
+    }
+    if same_path(dir, backup) {
+        return Err(refused("a library can't be restored from itself"));
+    }
+    let manifest = manifest::read_typed(backup).map_err(|e| match e {
+        manifest::ReadError::Newer(why) => RestoreError::Newer(why),
+        manifest::ReadError::Unusable(why) => refused(format!("This backup can't be used: {why}")),
+    })?;
+    let contents = read_contents(backup)?;
+    if !contents.sources.iter().any(|s| s.path == DB_FILE || s.path == crate::journal::SNAPSHOT) {
+        return Err(refused(format!("{} holds no catalog, so it is not a backup of a library.", backup.display())));
+    }
+    let mut notes = Vec::new();
+    let relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
+    let assessment = relation.assess(relation.library_next);
+    let mut bytes = 0u64;
+    let mut staged: Vec<Staged> = Vec::new();
+    for s in &contents.sources {
+        let (size, files) = if s.path == lineage::LINEAGE_FILE {
+            (0, 1)
+        } else {
+            weigh(&backup.join(&s.path), s.folder).map_err(|e| refused(format!("{} in the backup can't be used: {e}", s.path)))?
+        };
+        bytes = bytes.saturating_add(size);
+        staged.push(Staged { path: s.path.clone(), folder: s.folder, bytes: size, files });
+    }
+    if !staged.iter().any(|s| s.path == lineage::LINEAGE_FILE) {
+        staged.push(Staged { path: lineage::LINEAGE_FILE.to_string(), folder: false, bytes: 0, files: 1 });
+    }
+    let backup_has: BTreeSet<String> = contents.sources.iter().map(|s| s.path.clone()).collect();
+    let targets = plan_targets(dir, &staged, &backup_has)?;
+    let report = report_of(&targets, &Report { ignored: contents.ignored, notes, staged_bytes: bytes, ..Default::default() });
+    let mut hash = Sha256::new();
+    hash.update(
+        format!(
+            "{}\n{:?}\n{:?}\n{bytes}\n",
+            fs::canonicalize(backup).unwrap_or_else(|_| backup.to_path_buf()).display(),
+            manifest.as_ref().map(|m| m.created),
+            assessment.outcome
+        )
+        .as_bytes(),
+    );
+    for i in &report.items {
+        hash.update(format!("{}|{:?}\n", i.path, i.action).as_bytes());
+    }
+    let digest: String = hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    Ok(Preview {
+        backup: backup.to_path_buf(),
+        assessment,
+        items: report.items,
+        ignored: report.ignored,
+        notes: report.notes,
+        bytes,
+        verified: manifest.is_some(),
+        digest,
     })
 }
 

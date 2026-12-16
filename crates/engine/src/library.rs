@@ -606,7 +606,7 @@ pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// This program, for the lock owner note (the app's display name, or the executable's name).
-fn program_name() -> String {
+pub(crate) fn program_name() -> String {
     let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
     program_name_of(exe.as_deref(), marked_cli())
 }

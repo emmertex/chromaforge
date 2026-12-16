@@ -9,8 +9,8 @@ use crate::lineage;
 use crate::lock::LibraryLock;
 use crate::manifest::{self, MANIFEST_FILE};
 use crate::restore::{self, Action, RestoreError, plan_and_stage};
-use crate::restore_caches::{CacheFate, CacheJob, CacheOps, CachePolicy, CacheResult, ReworkOptions};
 use crate::restore_apply::{self, apply, finish, pending_restore, roll_back, undo, undo_refusal};
+use crate::restore_caches::{CacheFate, CacheJob, CacheOps, CachePolicy, CacheResult, ReworkOptions};
 use crate::restore_journal::{self as rj, Direction, JOURNAL_FILE, JournalState, Restored};
 use crate::restore_lineage;
 use crate::tests_v4::{Scratch, photo};
@@ -36,6 +36,12 @@ struct World {
 }
 
 impl World {
+    /// The library with a restore of it killed at its `at`th file operation.
+    fn stop_at(self, at: u64) -> World {
+        apply_and_stop(&self, at);
+        self
+    }
+
     fn fresh_copy(&self, tag: &str) -> World {
         let s = Scratch::new(tag);
         let lib = s.path().join("lib");
@@ -1226,4 +1232,83 @@ fn a_restore_with_trimmed_stores_killed_at_every_operation_can_be_finished_and_r
     REWORK.with(|r| r.set(true));
     sweep("rs-sweep-trim", &w, false);
     REWORK.with(|r| r.set(false));
+}
+
+// ---- preview, the list of backups, and where a library stands ----------------------------------------------------
+
+fn what_it_does(items: &[restore::Item]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = items.iter().map(|i| (i.path.clone(), format!("{:?}", i.action))).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_preview_writes_nothing_says_what_the_restore_will_do_and_its_digest_follows_what_it_would_do() {
+    let w = world("rs-preview");
+    let before = tree(&w.lib);
+    let a = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let b = restore::preview(&w.lib, &w.backup, None).unwrap();
+    assert_eq!(tree(&w.lib), before, "nothing is written, staged or locked");
+    assert_eq!(a.digest, b.digest, "the same look gives the same digest");
+    assert!(a.verified && a.bytes > 0);
+    let p = plan(&w);
+    assert_eq!(what_it_does(&a.items), what_it_does(&p.report().items), "it says what the plan does");
+    drop(p);
+
+    // the library moves (a file the backup has is gone): what the restore would do differs, and so does the digest
+    std::fs::remove_file(w.lib.join("people.json")).unwrap();
+    let c = restore::preview(&w.lib, &w.backup, None).unwrap();
+    assert_ne!(c.digest, a.digest);
+    assert!(c.items.iter().any(|i| i.path == "people.json" && i.action == Action::Add));
+}
+
+#[test]
+fn a_preview_of_what_can_not_be_restored_is_refused_and_writes_nothing() {
+    let w = world("rs-preview-refused");
+    let before = tree(&w.lib);
+    // the library from itself
+    assert!(restore::preview(&w.lib, &w.lib, None).is_err());
+    // a folder that holds no catalog, and one that is not there
+    let empty = w.s.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(restore::preview(&w.lib, &empty, None).is_err());
+    assert!(restore::preview(&w.lib, &w.s.path().join("nowhere"), None).is_err());
+    // a restore that stopped in the library: killed at the first operation after its record was written
+    let stopped = (1..60)
+        .map(|at| w.fresh_copy(&format!("rs-preview-stopped-{at}")).stop_at(at))
+        .find(|x| rj::unfinished(&x.lib))
+        .expect("a kill point that leaves a record");
+    let e = restore::preview(&stopped.lib, &stopped.backup, None).expect_err("an unfinished restore is dealt with first").to_string();
+    assert!(e.contains("did not finish"), "{e}");
+    assert!(!before.is_empty());
+}
+
+#[test]
+fn the_backups_of_a_library_are_listed_and_a_folder_that_is_not_there_lists_none() {
+    let w = world("rs-list");
+    // (the world keeps its backups on "another machine": this library keeps them beside it)
+    let mut settings = CatalogSettings::load(&w.lib);
+    settings.backup_dir = None;
+    settings.save(&w.lib).unwrap();
+    let listed = crate::library::list_backups(&w.lib);
+    assert!(listed.iter().any(|b| b.path == w.backup && b.has_manifest), "{listed:?}");
+    assert!(listed.windows(2).all(|p| p[0].created >= p[1].created), "newest first");
+    assert!(crate::library::list_backups(&w.s.path().join("nowhere")).is_empty());
+}
+
+#[test]
+fn the_newest_restore_and_where_a_library_stands_are_read_without_the_library_being_open() {
+    let w = world("rs-standing");
+    assert_eq!(restore_apply::latest_restore(&w.lib).unwrap(), None, "no restore yet");
+    let at = restore_apply::standing_of(&w.lib);
+    assert!(at.seq.is_some() && at.next_photo.is_some(), "{at:?}");
+    assert!(!at.next_photo_exact, "the store's head record is a lower bound, not exact");
+    assert_eq!(restore_apply::standing_of(&w.s.path().join("nowhere")), Restored::default(), "unknown, never a guess");
+
+    let p = plan(&w);
+    let stamp = p.stamp().to_string();
+    let lock_back = apply(p).unwrap().lock.unwrap();
+    assert_eq!(restore_apply::latest_restore(&w.lib).unwrap().as_deref(), Some(stamp.as_str()), "the committed record is in the folder");
+    restore_apply::retire_committed(&w.lib, &lock_back).unwrap();
+    assert_eq!(restore_apply::latest_restore(&w.lib).unwrap().as_deref(), Some(stamp.as_str()), "and once filed away");
 }
