@@ -219,7 +219,7 @@ pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenL
     if lcc_raw::probe(bytes).is_none() {
         return Err("not a raw file".into());
     }
-    let raw = lcc_raw::probe_info(bytes).map_err(|e| e.to_string())?;
+    let raw = crate::raw_decoder::probe_info(bytes).map_err(|e| e.to_string())?;
     let mut m = lcc_meta::extract(bytes);
     m.fill_missing(&raw.metadata);
     let window = lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]);
@@ -261,7 +261,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let label = m.label.as_deref().and_then(|l| lcc_catalog::ColorLabel::parse(l.trim()));
     let label_text = m.label.clone();
     if lcc_raw::probe(bytes).is_some() {
-        let mut raw = match lcc_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let mut raw = match crate::raw_decoder::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
