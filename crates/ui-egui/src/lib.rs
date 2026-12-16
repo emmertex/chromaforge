@@ -303,6 +303,8 @@ mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
 #[cfg(test)]
+mod tests_footer_tooltips;
+#[cfg(test)]
 mod tests_grading;
 #[cfg(test)]
 mod tests_grading_mode;

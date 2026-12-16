@@ -10,11 +10,11 @@ use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
 const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
-    ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid (G)"),
-    ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid (G toggles)"),
-    ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
-    ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
-    ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
+    ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid"),
+    ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid"),
+    ("detail", Icon::Single, ViewMode::Detail, "Detail"),
+    ("compare", Icon::Compare, ViewMode::Compare, "Compare"),
+    ("survey", Icon::Survey, ViewMode::Survey, "Survey"),
     ("people", Icon::People, ViewMode::People, "People"),
 ];
 
@@ -51,9 +51,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 .horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if left_rect.width() >= 270.0 {
-                        for &(id, icon, mode, tip) in VIEW_MODES {
-                            if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
-                                let _ = app.run(&format!("view.{id}"), json!({}));
+                        for &(id, icon, mode, name) in VIEW_MODES {
+                            let command = format!("view.{id}");
+                            if command_button(app, ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, name, &command).clicked() {
+                                let _ = app.run(&command, json!({}));
                             }
                         }
                         ui.add_space(10.0);
@@ -62,8 +63,17 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         ui.add_space(10.0);
                         let library_grid = library_grid(app);
                         if library_grid
-                            && icon_button(ui, "painter", Icon::Brush, vec2(30.0, 30.0), app.ui.lib.painter.is_some(), true, "Painter (⌥⌘K)")
-                                .clicked()
+                            && command_button(
+                                app,
+                                ui,
+                                "painter",
+                                Icon::Brush,
+                                vec2(30.0, 30.0),
+                                app.ui.lib.painter.is_some(),
+                                "Painter",
+                                "tool.painter",
+                            )
+                            .clicked()
                         {
                             let _ = app.run("tool.painter", json!({}));
                         }
@@ -285,14 +295,15 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
         child.add_space(10.0);
     }
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
-        && icon_button(
+        && command_button(
+            app,
             &mut child,
             "autoAdvance",
             Icon::ChevronRight,
             vec2(30.0, 30.0),
             app.ui.auto_advance,
-            true,
             "Auto Advance after rating or flagging",
+            "view.autoAdvance",
         )
         .clicked()
     {
@@ -301,18 +312,28 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
     if app.ui.view == ViewMode::Survey {
         survey_film_slider(app, &mut child, &t);
     } else if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-        if icon_button(&mut child, "beforeAfter", Icon::BeforeAfter, vec2(30.0, 30.0), app.ui.before_after.is_layout(), true, "Before/After (Y)")
-            .clicked()
+        if command_button(
+            app,
+            &mut child,
+            "beforeAfter",
+            Icon::BeforeAfter,
+            vec2(30.0, 30.0),
+            app.ui.before_after.is_layout(),
+            "Before/After",
+            "view.beforeAfter",
+        )
+        .clicked()
         {
             let _ = app.run("view.beforeAfter", json!({}));
         }
         if app.ui.view == ViewMode::Detail
-            && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked()
+            && command_button(app, &mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, "Face boxes", "view.faceBoxes")
+                .clicked()
         {
             let _ = app.run("view.faceBoxes", json!({}));
         }
-        if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
-            let _ = app.run("view.filmstrip", json!({}));
+        if command_button(app, &mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, "Filmstrip", "panel.bottom").clicked() {
+            let _ = app.run("panel.bottom", json!({}));
         }
         child.add_space(10.0);
         let zoom_label = match app.ui.zoom {
@@ -358,13 +379,29 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
                 ("rotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight"),
                 ("rotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft"),
             ] {
-                if icon_button(&mut child, id, icon, vec2(26.0, 26.0), false, true, tip).clicked() {
+                if command_button(app, &mut child, id, icon, vec2(26.0, 26.0), false, tip, command).clicked() {
                     let _ = app.run(command, json!({}));
                 }
             }
         }
     }
     (if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }, label_drawn)
+}
+
+/// A footer icon button whose tooltip is `name` plus the key `command` has in the user's keymap right now (none when unbound).
+#[allow(clippy::too_many_arguments)]
+fn command_button(
+    app: &LccApp,
+    ui: &mut egui::Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    name: &str,
+    command: &str,
+) -> egui::Response {
+    let tip = crate::widgets::command_tooltip(ui, name, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command));
+    crate::widgets::icon_button_named(ui, id, icon, size, active, true, crate::i18n::tr(name), &tip)
 }
 
 fn auto_sync_switch(ui: &mut egui::Ui, t: &Tokens, on: bool, labelled: bool) -> egui::Response {
