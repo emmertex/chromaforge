@@ -18,6 +18,10 @@ pub struct RestoreDone {
     pub stamp: String,
     /// The paths of the library it changed.
     pub targets: usize,
+    /// What became of each cache that was cut down or kept.
+    pub caches: Vec<lcc_catalog::restore_caches::CacheChange>,
+    /// How many photos will be searched for faces again (`None`: not known).
+    pub rescan_photos: Option<u64>,
 }
 
 fn restore_error(e: lcc_catalog::restore::RestoreError) -> EngineError {
@@ -79,6 +83,17 @@ impl Session {
     /// half way leaves the library closed and its record in the folder (`restore.journal`), to be finished or rolled back.
     /// `ctl` stops the staging, and says how far it has got.
     pub fn restore_library(&mut self, backup: &std::path::Path, ctl: &lcc_catalog::upgrade_backup::CopyControl) -> Result<RestoreDone> {
+        self.restore_library_with(backup, ctl, lcc_catalog::restore_caches::CachePolicy::Auto)
+    }
+
+    /// [`Session::restore_library`] with the user's choice about the library's caches: cut down to what the restored catalog backs
+    /// (the default; not for another library's backup), or all set aside.
+    pub fn restore_library_with(
+        &mut self,
+        backup: &std::path::Path,
+        ctl: &lcc_catalog::upgrade_backup::CopyControl,
+        policy: lcc_catalog::restore_caches::CachePolicy,
+    ) -> Result<RestoreDone> {
         use lcc_catalog::restore::{RestoreError, plan_and_stage_lent};
         let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()) else {
             return Err(EngineError::Other("no library is open in a folder".into()));
@@ -91,6 +106,15 @@ impl Session {
                 return Err(restore_error(e));
             }
         };
+        // (the library is closed and flushed: its caches are what they will be)
+        if let Err(e) =
+            plan.rework_caches(&crate::restore_caches::EngineCaches, &lcc_catalog::restore_caches::ReworkOptions { policy, library_next: None })
+        {
+            let lock = plan.take_lock();
+            drop(plan);
+            self.reopen_after_failed_restore(lock);
+            return Err(restore_error(e));
+        }
         let applied = match lcc_catalog::restore_apply::apply_keeping_lock(&mut plan) {
             Ok(applied) => applied,
             Err(e @ RestoreError::Incomplete { .. }) => {
@@ -107,11 +131,12 @@ impl Session {
             }
         };
         let lock = plan.take_lock();
+        let (caches, rescan_photos) = (plan.report().caches.clone(), plan.report().rescan_photos);
         drop(plan);
         self.reopen_after_restore(lock).map_err(|e| {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
-        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets })
+        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos })
     }
 
     /// The library opens again as it was after a restore that did not happen; if it can't, it stays closed and the session is no

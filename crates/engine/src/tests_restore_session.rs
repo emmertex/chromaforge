@@ -181,3 +181,71 @@ fn opening_another_library_ends_the_restoring_state() {
     assert!(s.restoring().is_none());
     s.execute("library.info", &json!({})).unwrap();
 }
+
+fn ml_store(entries: &[(u64, u64)]) -> Vec<u8> {
+    let mut s = lcc_ml::store::Store::new("clip@abc", 4).unwrap();
+    for (id, fp) in entries {
+        s.insert(*id, *fp, vec![1.0, 0.5, 0.25, 0.125]).unwrap();
+    }
+    s.encode()
+}
+
+/// The invariant of the spec, through a whole restore: what the library kept of its caches is what the restored catalog backs,
+/// the photos made after the backup have nothing left in them, and the original is set aside whole.
+#[test]
+fn a_restore_keeps_the_cache_entries_the_restored_catalog_backs_and_nothing_else() {
+    let (src, lib, mut s) = used_library("rsess-caches");
+    let photos: Vec<(u64, u64)> = s.catalog.photos().map(|p| (p.id.0, lcc_ml::fingerprint(&crate::media::content_key(p)))).collect();
+    assert!(photos.len() >= 2);
+    let scanned =
+        |ids: &[u64]| crate::faces_index::encode_scanned(*crate::faces_index::SCAN_MAGIC, crate::faces_index::SCAN_TAG, ids.iter().copied());
+    let backed: Vec<u64> = photos.iter().map(|p| p.0).collect();
+    let mut ml = photos.clone();
+    ml.push((999, 1));
+    std::fs::write(lib.join("ml-embeddings-clip.bin"), ml_store(&ml)).unwrap();
+    std::fs::write(lib.join("face-scanned.bin"), scanned(&backed[..1])).unwrap();
+    let made = s.backup_catalog(Some(&src.join("my-backups"))).unwrap();
+    assert!(made.join("face-scanned.bin").is_file(), "the scanned set is in the backup");
+
+    // the library moves on: a photo, its embedding and its scan mark; a record of a replaced file
+    let extra = src.join("extra.png");
+    write_png(&extra, 201);
+    s.execute("library.import", &json!({"paths": [extra.to_string_lossy()]})).unwrap();
+    let newest = s.catalog.photos().map(|p| (p.id.0, lcc_ml::fingerprint(&crate::media::content_key(p)))).find(|p| !backed.contains(&p.0)).unwrap();
+    let mut grown = photos.clone();
+    grown.push(newest);
+    grown[0].1 ^= 1; // photo 1's file was replaced: its record no longer fits
+    std::fs::write(lib.join("ml-embeddings-clip.bin"), ml_store(&grown)).unwrap();
+    let mut marks = backed.clone();
+    marks.push(newest.0);
+    std::fs::write(lib.join("face-scanned.bin"), scanned(&marks)).unwrap();
+    let before = std::fs::read(lib.join("ml-embeddings-clip.bin")).unwrap();
+
+    let done = s.restore_library(&made, &lcc_catalog::upgrade_backup::CopyControl::NONE).unwrap();
+    let ids = |path: &std::path::Path| lcc_ml::store::Store::decode(&std::fs::read(path).unwrap(), None, None).unwrap().ids().collect::<Vec<_>>();
+    let kept: Vec<u64> = photos.iter().skip(1).map(|p| p.0).collect();
+    assert_eq!(ids(&lib.join("ml-embeddings-clip.bin")), kept, "the photo made since and the replaced file's record are gone");
+    let aside = std::fs::read_dir(&lib)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("before-restore "))
+        .unwrap();
+    assert_eq!(std::fs::read(aside.join("ml-embeddings-clip.bin")).unwrap(), before, "the library's whole store is set aside");
+    // the scanned set: the backup's own mark, and the photo made since is not in the catalog any more
+    let marks_now = crate::faces_index::parse_scanned(
+        &std::fs::read(lib.join("face-scanned.bin")).unwrap(),
+        *crate::faces_index::SCAN_MAGIC,
+        crate::faces_index::SCAN_TAG,
+    )
+    .unwrap()
+    .unwrap()
+    .0;
+    assert!(!marks_now.contains(&newest.0) && marks_now.contains(&backed[0]), "{marks_now:?}");
+    let by = |p: &str| done.caches.iter().find(|c| c.path == p).unwrap_or_else(|| panic!("{p}: {:?}", done.caches)).clone();
+    assert_eq!(by("ml-embeddings-clip.bin").dropped, 2, "the replaced file's record and the photo made since");
+    assert!(done.caches.iter().any(|c| c.path == "face-scanned.bin"));
+    // the invariant: nothing in the caches is for a photo the catalog lacks
+    let next = s.catalog.next_photo_id();
+    assert!(ids(&lib.join("ml-embeddings-clip.bin")).iter().all(|id| *id < next));
+    assert!(marks_now.iter().all(|id| *id < next));
+}

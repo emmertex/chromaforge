@@ -279,13 +279,131 @@ fn append(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     written
 }
 
-const SCAN_MAGIC: &[u8; 4] = b"LCFS";
+pub(crate) const SCAN_MAGIC: &[u8; 4] = b"LCFS";
 const SCAN_VERSION: u8 = 1;
 /// The detector a search was made with: a record made by another one is ignored (a better detector may find more), so
 /// photos YuNet searched are searched again with the MediaPipe face model.
 pub(crate) const SCAN_TAG: &str = "mediapipe-face-landmarker-1";
 /// Largest record file we read.
 const SCAN_MAX_FILE: u64 = 64 << 20;
+
+/// The head of a scanned record: its magic, the version, and the tag of the detector that made it.
+pub(crate) fn scanned_header(magic: [u8; 4], tag: &str) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(&magic);
+    h.push(SCAN_VERSION);
+    let tag = tag.as_bytes().get(..usize::from(u16::MAX)).unwrap_or(tag.as_bytes());
+    h.extend_from_slice(&(tag.len() as u16).to_le_bytes());
+    h.extend_from_slice(tag);
+    h
+}
+
+/// The photo ids of a scanned record, read from its bytes (no state, nothing reset): `None` when the record was made by
+/// another detector (its magic, version or tag is not `magic` and `tag`: the app would ignore it), else the ids and whether a
+/// half-written id ended it. A record over [`SCAN_MAX_FILE`] is not read.
+pub(crate) fn parse_scanned(bytes: &[u8], magic: [u8; 4], tag: &str) -> Result<Option<(Vec<u64>, bool)>, String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SCAN_MAX_FILE {
+        return Err("it is larger than the app reads".into());
+    }
+    let Some(rest) = bytes.strip_prefix(scanned_header(magic, tag).as_slice()) else { return Ok(None) };
+    let (ids, tail) = rest.as_chunks::<8>();
+    Ok(Some((ids.iter().map(|c| u64::from_le_bytes(*c)).collect(), !tail.is_empty())))
+}
+
+/// A scanned record holding `ids`, as the app would write it fresh.
+pub(crate) fn encode_scanned(magic: [u8; 4], tag: &str, ids: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut out = scanned_header(magic, tag);
+    for id in ids {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+/// What an embeddings file's head says: its length in bytes and the record size after it.
+fn embeddings_layout(head: &[u8]) -> Result<(usize, usize), String> {
+    const MAX_TAG: usize = 1_024;
+    const MAX_DIM: usize = 4_096;
+    if head.get(..4) != Some(&MAGIC[..]) || head.get(4) != Some(&VERSION) {
+        return Err("it is not a face embeddings file of this version".into());
+    }
+    let tag_len = usize::from(u16::from_le_bytes([*head.get(5).ok_or("cut short")?, *head.get(6).ok_or("cut short")?]));
+    if tag_len == 0 || tag_len > MAX_TAG {
+        return Err("its tag is not one".into());
+    }
+    let dim_at = 7 + tag_len;
+    let dim = head.get(dim_at..dim_at + 4).and_then(|d| <[u8; 4]>::try_from(d).ok()).map(u32::from_le_bytes).ok_or("cut short")? as usize;
+    if dim == 0 || dim > MAX_DIM {
+        return Err("its embeddings are not of a size the app makes".into());
+    }
+    Ok((dim_at + 4, 40 + dim * 4))
+}
+
+/// Copy the face embeddings file `input` to `out`, record by record, keeping each record for which `keep(photo, region key)`
+/// is true, in the file's order (the last of two records of one face wins at load, so order is kept). A half-written last record
+/// is dropped (and counted). Returns `(kept, dropped)`. The head is copied as it is: the tag and size stay the model's.
+pub(crate) fn rewrite_embeddings(input: &Path, out: &Path, keep: &mut dyn FnMut(u64, [i32; 4]) -> bool) -> Result<(u64, u64), String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+    let mut fixed = [0u8; 7];
+    file.read_exact(&mut fixed).map_err(|_| "it is cut short".to_string())?;
+    let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
+    let mut head = fixed.to_vec();
+    head.resize(7 + tag_len + 4, 0);
+    file.read_exact(&mut head[7..]).map_err(|_| "it is cut short".to_string())?;
+    let (_, record) = embeddings_layout(&head)?;
+    let (mut kept, mut dropped) = (0u64, 0u64);
+    let mut buf = vec![0u8; record];
+    lcc_catalog::safe_file::write_atomic_with(out, &mut |w| {
+        w.write_all(&head)?;
+        loop {
+            let mut got = 0;
+            while got < record {
+                let n = file.read(&mut buf[got..])?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            if got == 0 {
+                return Ok(());
+            }
+            if got < record {
+                dropped += 1;
+                return Ok(());
+            }
+            let photo = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
+            let mut key = [0i32; 4];
+            for (i, k) in key.iter_mut().enumerate() {
+                *k = i32::from_le_bytes(buf[8 + i * 4..12 + i * 4].try_into().unwrap_or([0; 4]));
+            }
+            if keep(photo, key) {
+                w.write_all(&buf)?;
+                kept += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((kept, dropped))
+}
+
+/// The photos a face embeddings file holds records of, read record by record. A half-written last record is not counted.
+pub(crate) fn embedding_photos(input: &Path) -> Result<HashSet<u64>, String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+    let mut fixed = [0u8; 7];
+    file.read_exact(&mut fixed).map_err(|_| "it is cut short".to_string())?;
+    let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
+    let mut head = fixed.to_vec();
+    head.resize(7 + tag_len + 4, 0);
+    file.read_exact(&mut head[7..]).map_err(|_| "it is cut short".to_string())?;
+    let (_, record) = embeddings_layout(&head)?;
+    let mut photos = HashSet::new();
+    let mut buf = vec![0u8; record];
+    while file.read_exact(&mut buf).is_ok() {
+        photos.insert(u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8])));
+    }
+    Ok(photos)
+}
 
 /// The photos the detector has already searched for faces, so each is searched once, however many times the app
 /// starts. Kept beside the library (`face-scanned.bin`: a header naming the detector, then photo ids, appended to).
@@ -365,13 +483,7 @@ impl Scanned {
     }
 
     fn header(&self) -> Vec<u8> {
-        let mut h = Vec::new();
-        h.extend_from_slice(&self.magic);
-        h.push(SCAN_VERSION);
-        let tag = self.tag.as_bytes().get(..usize::from(u16::MAX)).unwrap_or(self.tag.as_bytes());
-        h.extend_from_slice(&(tag.len() as u16).to_le_bytes());
-        h.extend_from_slice(tag);
-        h
+        scanned_header(self.magic, &self.tag)
     }
 
     fn load(&mut self, path: &Path) {

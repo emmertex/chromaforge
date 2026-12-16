@@ -156,6 +156,8 @@ pub mod remote;
 pub mod rename;
 pub mod render_dng;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod restore_session;
 pub mod run_presets;
 pub mod scene_disk;
@@ -3493,6 +3495,9 @@ mod tests_remove_sel;
 mod tests_render_lens;
 #[cfg(test)]
 mod tests_repair_defaults;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_caches;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_restore_open;

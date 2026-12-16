@@ -2646,10 +2646,15 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
-        (Some(h), _) => h.clone(),
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+    match (content_hash, source) {
+        (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
+        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
     }
 }
 
