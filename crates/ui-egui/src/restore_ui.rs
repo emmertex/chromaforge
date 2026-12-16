@@ -32,15 +32,35 @@ pub fn library_replaced(app: &mut LccApp) {
     app.ui.compare = None;
 }
 
+/// A restore, an undo of one, a finish or a roll back puts another catalog under the interface, so it waits for what a
+/// switch of catalogs waits for: an import's remaining batches would be committed into the restored catalog.
+fn can_replace(app: &LccApp) -> Result<(), String> {
+    crate::panels::settings::can_switch_library(app)
+}
+
 /// The commands that replace the open library, run through the session with the interface told when they have.
 pub fn run_replacing(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
-    let r = app.session.execute(id, p).map_err(|e| e.to_string());
     // (`catalog.restore` without `confirm` only shows the plan)
-    let changed = id != "catalog.restore" || p.field("confirm").as_bool().unwrap_or(false);
-    if r.is_ok() && changed {
-        library_replaced(app);
+    let changes = id != "catalog.restore" || p.field("confirm").as_bool().unwrap_or(false);
+    if changes {
+        can_replace(app)?;
+    }
+    let r = app.session.execute(id, p).map_err(|e| e.to_string());
+    match &r {
+        Ok(_) if changes => library_replaced(app),
+        Err(why) => offer_recovery(app, why),
+        Ok(_) => {}
     }
     r
+}
+
+/// Where a restore or an undo left the library closed, the window that offers to finish it or roll it back is put up: the
+/// message alone would leave the user with no catalog and nothing to do about it.
+fn offer_recovery(app: &mut LccApp, why: &str) {
+    let Some(dir) = app.session.restore_stopped().map(|d| d.to_string_lossy().into_owned()) else { return };
+    library_replaced(app);
+    app.catalog_ui.dialog = None;
+    app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new(dir, why.to_string()));
 }
 
 /// The plan of restoring from `backup` ([`lcc_engine::Session`]'s `catalog.restore` without `confirm`: nothing is staged).
@@ -149,6 +169,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
 /// `catalog.restoreStart` (a UI command: the one thing the window's Restore button runs): start the restore beside the session.
 pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let backup = p.field("backup").as_str().filter(|b| !b.is_empty()).ok_or("missing `backup`")?;
+    can_replace(app)?;
     let policy = if p.field("keepCaches").as_bool().unwrap_or(true) {
         lcc_catalog::restore_caches::CachePolicy::Auto
     } else {
@@ -196,6 +217,7 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, event: RestoreEvent) {
         RestoreEvent::Stopped { dir, why } => {
             log::error!("catalog restore stopped: {why}");
             // the library is closed: its window says what was left and offers to finish or roll back
+            library_replaced(app);
             app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new(dir.to_string_lossy().into_owned(), why));
         }
     }

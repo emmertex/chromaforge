@@ -756,6 +756,13 @@ impl OpenStages {
     }
 }
 
+/// A revision range of its own for each catalog the session holds: caches keyed on the revision must not take one library
+/// for the one before it.
+pub(crate) fn next_load_revision() -> u64 {
+    static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32
+}
+
 impl Session {
     /// A library was opened: it is a new identity for the jobs that remember which library they
     /// started in, and what the previous library's Immich downloads were doing is forgotten (their
@@ -903,6 +910,11 @@ impl Session {
         lock: &mut Option<LibraryLock>,
         loaded: Option<(Journal, lcc_catalog::Catalog, LoadReport)>,
     ) -> Result<()> {
+        // (a restore under way has the library's files: nothing else opens in this session until it has ended)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restore.is_some() {
+            return Err(EngineError::Other("the catalog is being restored; another can be opened when it has finished".into()));
+        }
         // the old library's queued sidecar writes are made against its catalog; one still stuck (a share that stopped
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
@@ -940,8 +952,7 @@ impl Session {
         // keyword tree, the grid's list…) are keyed on the revision, so give each library loaded
         // in this process its own range: otherwise an empty library opened after one that was
         // never edited this session would look unchanged and show the old library's numbers.
-        static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
+        catalog.revision = next_load_revision();
         // (a sidecar waiting for a retry is a photo of the old library)
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
@@ -1277,6 +1288,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.restoring = None;
+            self.restore_left_closed = false;
         }
         Ok(())
     }
@@ -1615,6 +1627,12 @@ impl Session {
             self.renew_library_identity();
         }
         result
+    }
+
+    /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
+    pub(crate) fn live_seq(&self) -> Option<u64> {
+        let lib = self.library.as_ref()?;
+        Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written

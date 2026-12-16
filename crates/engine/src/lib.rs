@@ -593,6 +593,9 @@ pub struct Session {
     /// session holds no library, its stores forgot what they held, and no command but the restore's own runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restoring: Option<std::path::PathBuf>,
+    /// The library of [`Session::restoring`] was left closed: nothing is restoring it any more.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_left_closed: bool,
     /// A restore being made on a thread of its own ([`Session::start_restore`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restore: Option<restore_task::RestoreTask>,
@@ -1097,6 +1100,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             restoring: None,
             #[cfg(not(target_arch = "wasm32"))]
+            restore_left_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
             restore: None,
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
@@ -1267,6 +1272,15 @@ impl Session {
         "sync.take",
     ];
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn closed_for_restore(&self, id: &str) -> EngineError {
+        EngineError::Other(if self.restore_stopped().is_some() {
+            format!("the library is closed: its restore did not leave it open. Open it again before `{id}` can run")
+        } else {
+            format!("the library is being restored; `{id}` can run when it is open again")
+        })
+    }
+
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
@@ -1282,7 +1296,7 @@ impl Session {
         // the library is closed for a restore, which is the only thing that runs until it is open again
         #[cfg(not(target_arch = "wasm32"))]
         if self.restoring.is_some() && !id.starts_with("catalog.restore") {
-            return Err(EngineError::Other(format!("the library is being restored; `{id}` can run when it is open again")));
+            return Err(self.closed_for_restore(id));
         }
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
@@ -1308,7 +1322,7 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.restoring.is_some() && !id.starts_with("catalog.restore") {
-            return Err(EngineError::Other(format!("the library is being restored; `{id}` can run when it is open again")));
+            return Err(self.closed_for_restore(id));
         }
         self.run_command(id, None, f)
     }

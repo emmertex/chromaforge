@@ -2517,6 +2517,9 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.import.is_some() || app.scan.is_some() {
         return Err("wait for the import to finish before switching catalogs".into());
     }
+    if app.session.restore_running() {
+        return Err("wait for the restore to finish before switching catalogs".into());
+    }
     Ok(())
 }
 

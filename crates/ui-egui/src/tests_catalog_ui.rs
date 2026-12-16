@@ -468,8 +468,22 @@ fn the_restore_window_lists_the_backups_and_restores_beside_the_session() {
     assert_eq!(app.session.catalog.len(), before + 1, "showing the plan changes nothing");
 
     // its Restore button
+    // while an import is running a restore waits, as a switch of catalogs does: its batches would land in the restored one
+    crate::import::start_paths(&mut app, vec![root.to_string_lossy().into_owned()]).unwrap();
+    assert!(app.import.is_some() || app.scan.is_some(), "setup: an import is running");
+    for (id, p) in [("catalog.restoreStart", json!({"backup": backup})), ("catalog.restoreUndo", json!({}))] {
+        let e = app.run(id, p).unwrap_err();
+        assert!(e.contains("import"), "{id}: {e}");
+    }
+    assert!(!app.session.restore_running() && app.session.library.is_some());
+    (app.import, app.scan) = (None, None);
+
     app.run("catalog.restoreStart", json!({"backup": backup, "keepCaches": true})).unwrap();
     assert!(app.session.restore_running() && app.session.library.is_none(), "the library is closed while the task runs");
+    // nothing else opens in this session meanwhile
+    let e = app.run("app.openLibrary", json!({"path": root.join("another").to_string_lossy()})).unwrap_err();
+    assert!(e.contains("restore"), "{e}");
+    assert!(app.session.library.is_none() && !root.join("another/catalog.redb").exists());
     let ctx = egui::Context::default();
     let mut waited = 0;
     while crate::restore_ui::hold(&mut app, &ctx) {

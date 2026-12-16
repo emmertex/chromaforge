@@ -50,6 +50,29 @@ impl Session {
         self.restoring.as_deref()
     }
 
+    /// [`Session::restoring`] where nothing is restoring any more: the restore (or an undo) left the library half moved or
+    /// unable to open. The interface offers what can be done about that folder; opening a library ends it.
+    pub fn restore_stopped(&self) -> Option<&std::path::Path> {
+        self.restoring.as_deref().filter(|_| self.restore_left_closed)
+    }
+
+    /// Empty the session of a library that was closed for a restore and did not open again. What was in memory would look
+    /// editable, and nothing would save an edit of it.
+    fn leave_library_closed(&mut self) {
+        self.restore_left_closed = true;
+        self.catalog = lcc_catalog::Catalog::new();
+        self.catalog.revision = crate::library::next_load_revision();
+        self.selection = Default::default();
+        self.undo.clear();
+        self.redo.clear();
+        self.interaction = None;
+        self.active_mask = None;
+        self.active_spot = None;
+        self.unsaved_sidecars.clear();
+        self.refresh_view();
+        self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Step 4 of a restore: the library is saved and closed, the stores that hold what they learned about it forget it, and
     /// the lock is handed out (`None` where the library had none), for the plan to hold while its files are moved. The
     /// library's files are then closed to this process, so a rename of one works where a file cannot be renamed while
@@ -75,11 +98,14 @@ impl Session {
             return Err(EngineError::Other("a backup of the catalog is being made; the library can be restored when it is finished".into()));
         }
         let dir = lib.dir.clone();
-        // (the photo counter is the live catalog's, as a backup's manifest records it: the store's head record lags the log, so a
+        // (both counters are the live library's: the store's head record lags the log after a short session, so a rating or a
         // photo added since would not show in it)
+        let _ = self.end_interaction();
         let live_next = self.catalog.next_photo_id();
+        let live_seq = self.live_seq();
         self.close_library()?;
         let mut point = lcc_catalog::restore_apply::standing_of(&dir);
+        point.seq = point.seq.max(live_seq);
         point.next_photo = Some(live_next);
         point.next_photo_exact = true;
         self.forget_library_files();
@@ -87,6 +113,7 @@ impl Session {
         // (the journal, the files and the stores of the library are let go: its files are not open in this process)
         self.library = None;
         self.restoring = Some(dir);
+        self.restore_left_closed = false;
         Ok((lock, point))
     }
 
@@ -115,7 +142,7 @@ impl Session {
                 Ok(done)
             }
             Err(e @ lcc_catalog::restore::RestoreError::Incomplete { .. }) => {
-                self.restoring = None;
+                self.leave_library_closed();
                 Err(restore_error(e))
             }
             Err(e) => {
@@ -186,18 +213,18 @@ impl Session {
                     why: format!("The catalog was restored, but it can't be opened: {e}. The restore can be undone from the catalog's folder."),
                 },
             },
-            Err(lcc_catalog::restore::RestoreError::Cancelled) => {
-                self.reopen_after_failed_restore(lock);
-                RestoreEvent::Cancelled
-            }
+            Err(e @ lcc_catalog::restore::RestoreError::Cancelled) => match self.reopen_after_failed_restore(lock) {
+                true => RestoreEvent::Cancelled,
+                false => RestoreEvent::Stopped { dir, why: format!("{e}, but the catalog can't be opened again.") },
+            },
             Err(e @ lcc_catalog::restore::RestoreError::Incomplete { .. }) => {
-                self.restoring = None;
+                self.leave_library_closed();
                 RestoreEvent::Stopped { dir, why: e.to_string() }
             }
-            Err(e) => {
-                self.reopen_after_failed_restore(lock);
-                RestoreEvent::Failed(e.to_string())
-            }
+            Err(e) => match self.reopen_after_failed_restore(lock) {
+                true => RestoreEvent::Failed(e.to_string()),
+                false => RestoreEvent::Stopped { dir, why: format!("{e} The catalog can't be opened again either.") },
+            },
         })
     }
 
@@ -255,7 +282,7 @@ impl Session {
             Err(e @ RestoreError::Incomplete { .. }) => {
                 // the library is half moved: it stays closed, and the record in its folder says how to finish or roll back
                 drop(plan);
-                self.restoring = None;
+                self.leave_library_closed();
                 return Err(restore_error(e));
             }
             Err(e) => {
@@ -274,12 +301,15 @@ impl Session {
         Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos })
     }
 
-    /// The library opens again as it was after a restore that did not happen; if it can't, it stays closed and the session is no
-    /// longer `restoring` (the open's own error is the user's to see on the next try).
-    fn reopen_after_failed_restore(&mut self, lock: Option<LibraryLock>) {
-        if let Err(e) = self.reopen_after_restore(lock) {
-            log::error!("restore: the library could not be opened again after a restore that did not happen: {e}");
-            self.restoring = None;
+    /// The library opens again as it was after a restore that did not happen; `false` if it can't, and it stays closed
+    /// ([`Session::restore_stopped`]).
+    fn reopen_after_failed_restore(&mut self, lock: Option<LibraryLock>) -> bool {
+        match self.reopen_after_restore(lock) {
+            Ok(_) => true,
+            Err(e) => {
+                log::error!("restore: the library could not be opened again after a restore that did not happen: {e}");
+                false
+            }
         }
     }
 
@@ -289,14 +319,25 @@ impl Session {
     /// the lock is let go with it); the restored files are where the restore left them, and the problem window offers
     /// Undo.
     pub fn reopen_after_restore(&mut self, lock: Option<LibraryLock>) -> Result<&lcc_catalog::LoadReport> {
-        let Some(dir) = self.restoring.take() else {
+        let Some(dir) = self.restoring.clone() else {
             return Err(EngineError::Other("the library was not closed for a restore".into()));
         };
+        if let Err(e) = self.open_restored(dir, lock) {
+            // (the session still says it is closed for this folder: opening a library ends that)
+            self.leave_library_closed();
+            return Err(e);
+        }
+        self.loaded_report()
+    }
+
+    fn open_restored(&mut self, dir: std::path::PathBuf, mut lock: Option<LibraryLock>) -> Result<()> {
         lcc_catalog::restore_apply::guard(&dir)?;
+        // (a folder that is gone, a drive taken out: opening would make an empty catalog in its place)
+        if !dir.is_dir() {
+            return Err(EngineError::Other(format!("can't open catalog {}: the folder is not there", dir.display())));
+        }
         let open = || FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open catalog {}: {e}", dir.display())));
         let stores = LibraryStores { catalog: Box::new(open()?), files: Box::new(open()?), on_disk: true, dir: dir.clone() };
-        let mut lock = lock;
-        self.open_stores(stores, false, &mut lock, None)?;
-        self.loaded_report()
+        self.open_stores(stores, false, &mut lock, None)
     }
 }

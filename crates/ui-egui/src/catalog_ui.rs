@@ -294,14 +294,17 @@ fn new_catalog(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 }
 
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
-    let busy = crate::lightroom_import::is_running(app);
+    let busy = crate::lightroom_import::is_running(app) || app.session.restore_running();
     Some(match id {
         "catalog.new" | "catalog.open" | "catalog.chooser" | "catalog.openRecent" | "catalog.welcome" => !busy,
         "dialog.importCatalog" | crate::legacy::IMPORT_LIBRARY_ID => !busy && app.services.pick_folder.is_some(),
         "dialog.catalogSettings" => app.session.catalog_dir().is_some(),
         "dialog.exportCatalog" => !app.session.catalog.is_empty(),
         "dialog.restoreCatalog" => {
-            !busy && !app.session.restore_running() && !app.session.backup_running() && app.session.library.as_ref().is_some_and(|l| l.on_disk)
+            !busy
+                && !app.session.backup_running()
+                && crate::panels::settings::can_switch_library(app).is_ok()
+                && app.session.library.as_ref().is_some_and(|l| l.on_disk)
         }
         _ => return None,
     })

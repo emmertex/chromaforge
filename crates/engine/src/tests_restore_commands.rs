@@ -127,3 +127,46 @@ fn a_restore_that_stopped_is_finished_or_rolled_back_by_command_in_a_library_tha
     assert!(e.contains("is open"), "{e}");
     let _: Value = Value::Null;
 }
+
+/// A change that adds no photo (a collection, a rating) moves the library past its restore too. The store's own counter
+/// lags the log after a short session, so the guard must go by the session's.
+#[test]
+fn an_undo_is_refused_after_a_change_that_adds_no_photo() {
+    let (_src, lib, mut s, made, _) = library_with_a_backup("rcmd-undo-edit");
+    s.execute("catalog.restore", &json!({"backup": made, "confirm": true})).unwrap();
+    s.execute("album.create", &json!({"name": "Since the restore"})).unwrap();
+    let e = s.execute("catalog.restoreUndo", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("changed since"), "{e}");
+    assert!(s.catalog.albums().any(|a| a.name == "Since the restore"), "the change is still there");
+    // the same after the library was closed and opened again
+    s.close_library().unwrap();
+    s.open_library(lib.path(), false).unwrap();
+    let e = s.execute("catalog.restoreUndo", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("changed since"), "{e}");
+}
+
+/// A library that did not come back after a restore is closed: no command runs on what was in memory, which nothing
+/// would save.
+#[test]
+fn a_library_that_does_not_open_again_after_a_restore_takes_no_commands() {
+    let (_src, lib, mut s, _made, _) = library_with_a_backup("rcmd-closed");
+    let lock = s.close_for_restore().unwrap();
+    let journal = RestoreJournal {
+        format: FORMAT,
+        stamp: "2026-12-15 120000".to_string(),
+        backup: "a backup".to_string(),
+        direction: Direction::Forward,
+        targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        restored: Some(Restored::default()),
+    };
+    rj::write(lib.path(), &journal).unwrap();
+    assert!(s.reopen_after_restore(lock).is_err());
+    assert_eq!(s.catalog.len(), 0, "nothing of the closed library is left to edit");
+    assert!(s.execute("album.create", &json!({"name": "Lost"})).is_err());
+    assert!(s.execute("library.info", &json!({})).is_err());
+    assert!(s.restore_stopped().is_some_and(|d| crate::library::same_dir(d, lib.path())));
+    // rolled back, it opens and takes commands again
+    s.execute("catalog.restoreRollback", &json!({"library": lib.path().to_string_lossy()})).unwrap();
+    assert!(s.restore_stopped().is_none());
+    s.execute("album.create", &json!({"name": "Kept"})).unwrap();
+}

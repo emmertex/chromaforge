@@ -262,9 +262,16 @@ fn recover(s: &mut Session, p: &Value, id: &str, finish: bool) -> Result<Value> 
     if s.catalog_dir().is_some_and(|open| crate::library::same_dir(open, &dir)) {
         return Err(bad(id, "that library is open: a restore that did not finish is in a library that can't be"));
     }
+    let open = bool_or(p, "open", true);
+    if open && s.library.is_some() {
+        // (what the open library has not written is written before anything moves: a failure refuses the whole command)
+        s.persist()?;
+    }
     let done = if finish { crate::restore_session::finish_restore(&dir)? } else { crate::restore_session::roll_back_restore(&dir)? };
     let mut out = outcome_json(&done);
-    if bool_or(p, "open", true) {
+    if open {
+        // (saved and closed like any switch of library)
+        s.close_library()?;
         s.open_library(&dir, false)?;
         out["opened"] = Value::Bool(true);
     }
