@@ -944,9 +944,19 @@ pub enum LaunchPath {
     Library(String),
 }
 
-/// The library folder `path` names: a library's catalog file (`catalog.snap`, or the v4 store's `catalog.redb`; its
-/// folder), or a folder holding one. `None` for anything else (photos, folders of photos).
+/// Whether `path` names a catalog's entry file (`<name>.<catalog_ext>`, or a legacy extension), by its extension alone.
+/// What the file holds is checked when the library is opened, so a damaged one is reported then and not imported as a photo.
+pub fn is_catalog_entry(path: &str) -> bool {
+    Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
+}
+
+/// The library folder `path` names: a library's entry file (`<name>.<catalog_ext>`), its catalog file (`catalog.snap`,
+/// or the v4 store's `catalog.redb`; the folder of either), or a folder holding one. `None` for anything else (photos,
+/// folders of photos).
 pub fn library_dir_of(path: &Path) -> Option<PathBuf> {
+    if is_catalog_entry(&path.to_string_lossy()) && path.is_file() {
+        return path.parent().map(Path::to_path_buf);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let names = [lcc_catalog::journal::SNAPSHOT, lcc_catalog::db::DB_FILE];
     #[cfg(target_arch = "wasm32")]
