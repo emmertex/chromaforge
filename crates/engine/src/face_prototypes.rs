@@ -293,7 +293,7 @@ impl Prototypes {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("face-prototypes-") && name.ends_with(".json") {
+                if lcc_catalog::library_files::name_matches(lcc_catalog::library_files::FACE_PROTOTYPES, &name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }

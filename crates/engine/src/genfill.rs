@@ -36,7 +36,7 @@ use lcc_pipeline::genpatch::{GenStore, PatchSource};
 use lcc_raster::{Plane, Rgb32f};
 
 /// Name of the folder (in the library) the patches are kept in.
-pub const DIR: &str = "genfill";
+pub const DIR: &str = lcc_catalog::library_files::GENFILL_DIR;
 /// Most variations one Generate makes.
 pub const MAX_VARIATIONS: u32 = 4;
 /// Most requests one Generate sends (one per variation for some services).
@@ -854,7 +854,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
 }
 
 /// Generative fill's settings files: keys and accepted terms.
-const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
+pub(crate) const GENFILL_FILES: [&str; 2] = ["genfill-keys.json", "genfill-consent.json"];
 
 /// Copy each [`GENFILL_FILES`] entry `current` lacks from the first legacy folder having it (errors: set up again).
 pub fn migrate_genfill_files(current: &Path, legacy: &[PathBuf]) {

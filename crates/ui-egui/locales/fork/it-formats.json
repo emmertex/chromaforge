@@ -127,6 +127,7 @@
   "Generated {} variations": "Generate {} varianti",
   "Generating… {} of {}": "Generazione… {} di {}",
   "Generative Fill failed: {e}": "Riempimento generativo non riuscito: {e}",
+  "Generative fills take {size} now.": "I riempimenti generativi occupano ora {size}.",
   "Go Back to Version {version}": "Torna alla versione {version}",
   "Goes into the group “{group}” that exists already.": "Va nel gruppo «{group}», che esiste già.",
   "Healed {n} blemishes": "Imperfezioni corrette: {n}",

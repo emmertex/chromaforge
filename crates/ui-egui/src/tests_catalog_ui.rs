@@ -231,9 +231,11 @@ fn catalog_dialogs_open_and_settings_apply() {
     app.run("dialog.catalogSettings", json!({})).unwrap();
     let Some(CatalogDialog::Settings { settings }) = app.catalog_ui.dialog.clone() else { panic!("settings dialog") };
     assert_eq!(settings["backup"], "weekly", "{settings}");
-    app.run("catalog.settings", json!({"backup": "daily", "previews": {"discardFull": "week"}})).unwrap();
+    assert_eq!(settings["backupGenfill"], true, "generative fills are in backups until the user says otherwise: {settings}");
+    app.run("catalog.settings", json!({"backup": "daily", "backupGenfill": false, "previews": {"discardFull": "week"}})).unwrap();
     let info = app.run("catalog.info", json!({})).unwrap();
     assert_eq!(info["settings"]["backup"], "daily");
+    assert_eq!(info["settings"]["backupGenfill"], false);
     assert_eq!(info["settings"]["previews"]["discardFull"], "week");
 
     app.run("dialog.exportCatalog", json!({})).unwrap();

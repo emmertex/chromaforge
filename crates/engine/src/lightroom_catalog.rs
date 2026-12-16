@@ -2148,7 +2148,7 @@ pub fn import_with(s: &mut crate::Session, path: &Path, update_existing: bool, r
 
 #[cfg(test)]
 fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> crate::Result<Value> {
-    let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop"));
+    let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(lcc_catalog::library_files::INTEROP_DIR));
     let index_path = archive_dir.as_ref().map(|p| p.join("lightroom-index.json"));
     let mut index = load_index(index_path.as_deref())?;
     let archive_path = archive_dir

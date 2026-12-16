@@ -145,6 +145,7 @@
   "Generated {} variations": "შეიქმნა {} ვარიანტი",
   "Generating… {} of {}": "გენერირება… {} / {}",
   "Generative Fill failed: {e}": "გენერაციული შევსება ვერ მოხერხდა: {e}",
+  "Generative fills take {size} now.": "გენერაციული შევსებების ზომა ახლა: {size}.",
   "Go Back to Version {version}": "ვერსიაზე {version} დაბრუნება",
   "Goes into the group “{group}” that exists already.": "მოხვდება არსებულ ჯგუფში „{group}“.",
   "Healed {n} blemishes": "აღდგენილია ლაქა: {n}",
