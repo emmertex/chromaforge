@@ -1483,7 +1483,7 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
     register(ui.ctx(), format!("button:{id}"), r);
     if dense && let Some(s) = crate::look::dense(ui) {
         let is = crate::look::Is { selected: active, enabled: ui.is_enabled() };
-        crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(&label), crate::look::parts::state_of(&resp, is));
+        crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
         return resp;
     }
     let fill = if active {
@@ -1554,7 +1554,7 @@ pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
                 register(ui.ctx(), format!("button:{id}-{i}"), j.content);
                 let is = crate::look::Is { selected: on, enabled: ui.is_enabled() };
-                d.joint(j, crate::look::Mark::Text(&label), crate::look::parts::state_of(&resp, is));
+                d.joint(j, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
                 if resp.clicked() {
                     *clicked = Some(i);
                 }
@@ -1668,7 +1668,7 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
             crate::widgets::announce_selected(&resp, label.to_string(), active == Some(i));
             register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
             let is = crate::look::Is { selected: active == Some(i), enabled: ui.is_enabled() };
-            d.joint(joint, crate::look::Mark::Text(&label), crate::look::parts::state_of(&resp, is));
+            d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
             if resp.clicked() {
                 clicked = Some(i);
             }
@@ -1697,7 +1697,9 @@ pub fn icon_segmented(ui: &mut Ui, id: &str, items: &[(Icon, &str, &str)], activ
         let (track, _) = ui.allocate_exact_size(vec2(seg_w * n, s.grid.control_h), Sense::hover());
         let d = crate::look::Draw::of(ui);
         let joints = d.joined(track, &[items.len()]);
-        for (i, (icon, label, key)) in items.iter().enumerate().filter(|(i, _)| active != Some(*i)).chain(items.iter().enumerate().filter(|(i, _)| active == Some(*i))) {
+        for (i, (icon, label, key)) in
+            items.iter().enumerate().filter(|(i, _)| active != Some(*i)).chain(items.iter().enumerate().filter(|(i, _)| active == Some(*i)))
+        {
             let Some(joint) = joints.get(i) else { continue };
             let label = crate::i18n::tr(label);
             let on = active == Some(i);
@@ -1705,7 +1707,7 @@ pub fn icon_segmented(ui: &mut Ui, id: &str, items: &[(Icon, &str, &str)], activ
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
             register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
             let is = crate::look::Is { selected: on, enabled: ui.is_enabled() };
-            d.joint(joint, crate::look::Mark::Icon(*icon, &label), crate::look::parts::state_of(&resp, is));
+            d.joint(joint, crate::look::Mark::Icon(*icon, label), crate::look::parts::state_of(&resp, is));
             if resp.on_hover_text(label).clicked() {
                 clicked = Some(i);
             }

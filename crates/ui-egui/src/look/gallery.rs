@@ -198,7 +198,12 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
     });
     let two = d.prompt_h(2.0);
     sheet.line("Prompt", two, &[0, 1, 3, 5], |r, st, _| {
-        d.prompt(r.with_max_y(r.top() + two), if st == State::Focused { "A calm sea with soft evening light" } else { "" }, "What should be there", st);
+        d.prompt(
+            r.with_max_y(r.top() + two),
+            if st == State::Focused { "A calm sea with soft evening light" } else { "" },
+            "What should be there",
+            st,
+        );
     });
     sheet.line("Drop-down", h, EACH, |r, st, _| {
         d.dropdown(r, "Craft Colour", st);
@@ -603,7 +608,11 @@ pub fn lists(d: &Draw<'_>, _ui: &Ui) -> f32 {
             &Row { fold: Some(false), picture: Some(pic), name: "Shared", end: "3 photos", tail: &[eye, link], ..Row::default() },
             State::Normal,
         );
-        c.row(g.list_row + 4.0, &Row { fold: Some(false), picture: Some(pic), name: "Effect off", quiet: true, tail: &[shut], ..Row::default() }, State::Normal);
+        c.row(
+            g.list_row + 4.0,
+            &Row { fold: Some(false), picture: Some(pic), name: "Effect off", quiet: true, tail: &[shut], ..Row::default() },
+            State::Normal,
+        );
     });
     c.card("Scroll bar", &mut |c| {
         let h = 3.0 * g.list_row;
@@ -659,7 +668,14 @@ pub fn lists(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let base = Thumb { name: "", kind: "RAW", ..Thumb::default() };
     let cells = [
         Cell { name: "Plain", scene: 0, thumb: Thumb { name: "IMG_0412", ..base }, state: State::Normal, selected: false, active: false },
-        Cell { name: "Hover", scene: 2, thumb: Thumb { name: "IMG_0413", kind: "JPG", stars: 3, ..base }, state: State::Hover, selected: false, active: false },
+        Cell {
+            name: "Hover",
+            scene: 2,
+            thumb: Thumb { name: "IMG_0413", kind: "JPG", stars: 3, ..base },
+            state: State::Hover,
+            selected: false,
+            active: false,
+        },
         Cell {
             name: "Selected",
             scene: 1,

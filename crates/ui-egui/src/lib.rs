@@ -86,13 +86,13 @@ mod import_screen;
 pub mod import_tab;
 pub mod keyboard;
 pub mod legacy;
-pub mod look;
 pub mod libtools;
 pub mod lightroom_destination;
 pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
 pub mod links;
+pub mod look;
 pub mod loupe_timing;
 pub mod lrc_menus;
 pub mod machine_test;
@@ -390,6 +390,8 @@ mod tests_lightroom_destination;
 mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
+#[cfg(test)]
+mod tests_look_perf;
 #[cfg(test)]
 mod tests_loupe_area;
 #[cfg(test)]
