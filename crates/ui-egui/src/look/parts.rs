@@ -193,9 +193,17 @@ impl<'a> Draw<'a> {
     pub fn key_in(&self, faces: &Faces, [rect, content]: [Rect; 2], radius: CornerRadius, what: Mark<'_>, state: State, quiet: bool) {
         let g = &self.s.grid;
         self.face(rect, radius, faces.at(state));
+        // the default key stands on the accent: its words are the accent's ink in every theme
+        let on_accent = std::ptr::eq(faces, &self.s.go) && state != State::Disabled;
         match what {
             Mark::Text(text) => {
-                let color = if quiet && state == State::Normal { self.s.ink_dim } else { self.ink(state) };
+                let color = if on_accent {
+                    self.s.accent_ink
+                } else if quiet && state == State::Normal {
+                    self.s.ink_dim
+                } else {
+                    self.ink(state)
+                };
                 // a square key holds one letter
                 let pad = if content.width() <= g.control_h { g.step } else { g.pad };
                 let room = content.shrink2(vec2(pad, 0.0));
@@ -546,7 +554,7 @@ impl<'a> Draw<'a> {
         let w = self.badge_w(text);
         let r = Rect::from_min_size(pos2(right - w, y - g.badge_h / 2.0), vec2(w, g.badge_h));
         self.p.add(paint::plate(self.p, r, CornerRadius::same(2), self.s.badge, self.s.badge));
-        let t = self.body();
+        let t = Text { color: super::rows::ink_on(self.s.badge, self.s.ink), ..self.body() };
         self.text(r.shrink2(vec2(g.step, 0.0)), Align::Center, y, t, text);
         r.left()
     }

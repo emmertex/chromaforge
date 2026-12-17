@@ -212,7 +212,7 @@ impl Draw<'_> {
             // its drive or folder is away; the picture stays
             let at = Rect::from_min_size(pos2(from - g.step - g.badge_h, head - g.badge_h / 2.0), vec2(g.badge_h, g.badge_h));
             self.p.add(paint::plate(self.p, at, CornerRadius::same(2), self.s.alarm, self.s.alarm));
-            self.icon(at.center(), g.mark, Icon::Warning, self.s.ink);
+            self.icon(at.center(), g.mark, Icon::Warning, ink_on(self.s.alarm, self.s.ink));
             from = at.left();
         }
         if !c.stack.is_empty() {

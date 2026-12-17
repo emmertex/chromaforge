@@ -623,6 +623,19 @@ fn apply_compact(ctx: &egui::Context) {
             s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(look.text.body));
             s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(look.text.body));
             s.animation_time = 0.0;
+            // every scroll area: a thin solid bar with a grey handle (the filmstrip's)
+            let scroll = &mut s.spacing.scroll;
+            *scroll = egui::style::ScrollStyle::solid();
+            scroll.bar_width = 6.0;
+            scroll.handle_min_length = 32.0;
+            scroll.bar_inner_margin = 2.0;
+            scroll.foreground_color = false;
+            scroll.dormant_background_opacity = 1.0;
+            scroll.active_background_opacity = 1.0;
+            scroll.interact_background_opacity = 1.0;
+            scroll.dormant_handle_opacity = 1.0;
+            scroll.active_handle_opacity = 1.0;
+            scroll.interact_handle_opacity = 1.0;
             s.spacing.item_spacing = egui::vec2(4.0, 2.0);
             s.spacing.button_padding = egui::vec2(6.0, 2.0);
             s.spacing.interact_size.y = 18.0;

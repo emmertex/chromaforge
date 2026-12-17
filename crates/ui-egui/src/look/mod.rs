@@ -50,6 +50,31 @@ pub fn active(ctx: &egui::Context) -> bool {
 }
 
 /// The style when the new look is on, `None` for Classic and Modern.
+/// Makes the scroll bars of the scroll areas shown from `ui` the filmstrip's: a thin solid bar, a grey handle that
+/// lightens on hover and drag, a darker lane. One style for every scroll area of the new look.
+pub fn scroll_bars(ui: &mut egui::Ui) {
+    let s = style_of(ui);
+    let [lane, rest, hover, held] = s.scroll;
+    let style = ui.style_mut();
+    let bar = &mut style.spacing.scroll;
+    *bar = egui::style::ScrollStyle::solid();
+    bar.bar_width = 6.0;
+    bar.handle_min_length = 32.0;
+    bar.bar_inner_margin = 2.0;
+    bar.foreground_color = false;
+    let w = &mut style.visuals.widgets;
+    w.inactive.bg_fill = rest;
+    w.hovered.bg_fill = hover;
+    w.active.bg_fill = held;
+    style.visuals.extreme_bg_color = lane;
+    bar.dormant_background_opacity = 1.0;
+    bar.active_background_opacity = 1.0;
+    bar.interact_background_opacity = 1.0;
+    bar.dormant_handle_opacity = 1.0;
+    bar.active_handle_opacity = 1.0;
+    bar.interact_handle_opacity = 1.0;
+}
+
 pub fn dense(ui: &egui::Ui) -> Option<&'static Style> {
     active(ui.ctx()).then(|| style_of(ui))
 }

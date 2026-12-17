@@ -968,6 +968,24 @@ mod tests {
         }
     }
 
+    /// What stands on a colour of its own reads on it in every theme: the blue default key, a badge, the warning chip.
+    #[test]
+    fn marks_on_a_colour_of_their_own_read_in_every_theme() {
+        let luma = |c: Color32| 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+        for kind in ThemeKind::ALL {
+            let ctx = egui::Context::default();
+            theme::set_compact(&ctx, true);
+            theme::apply_kind(&ctx, kind);
+            let s = super::super::style_ctx(&ctx);
+            let blue = s.go.normal.top.lerp_to_gamma(s.go.normal.bottom, 0.5);
+            assert!((luma(s.accent_ink) - luma(blue)).abs() > 100.0, "{kind:?}: go ink {:?} on {blue:?}", s.accent_ink);
+            let badge = super::super::rows::ink_on(s.badge, s.ink);
+            assert!((luma(badge) - luma(s.badge)).abs() > 60.0, "{kind:?}: badge ink {badge:?} on {:?}", s.badge);
+            let chip = super::super::rows::ink_on(s.alarm, s.ink);
+            assert!((luma(chip) - luma(s.alarm)).abs() > 100.0, "{kind:?}: warning ink {chip:?} on {:?}", s.alarm);
+        }
+    }
+
     /// All three sheets draw in all four themes, are not empty, and are written out when `LOOK_GALLERY_DIR` is set.
     #[test]
     fn the_gallery_draws_every_part_in_every_theme() {
