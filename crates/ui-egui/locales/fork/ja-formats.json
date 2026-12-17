@@ -188,6 +188,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "オンライン検索は一度に {n} 枚までです（1 秒に 1 枚）。写真の選択を減らしてください",
   "Only {} keys": "{} のキーのみ",
   "Open in {service}: {collection}": "{service} で開く: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "または代わりにディスクを使います。処理は遅くなり、実行中は約 {mb} MB の空き容量が必要です。",
   "Orientation classifier fitted on {n} photos": "{n} 枚の写真で向きの分類器を学習しました",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "{n} 枚の写真で向きの分類器を学習しました（精度 {pct}%）",
   "Other work in progress is holding {mb} MB.": "実行中のほかの処理が {mb} MB を使用しています。",

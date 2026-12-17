@@ -198,6 +198,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Verkkohaut on rajattu {n} valokuvaan kerrallaan (yksi sekunnissa): valitse vähemmän valokuvia",
   "Only {} keys": "Vain {}-näppäimet",
   "Open in {service}: {collection}": "Avaa palvelussa {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Tai käytä sen sijaan levyä: se on hitaampaa ja tarvitsee ajon ajaksi noin {mb} Mt vapaata tilaa.",
   "Orientation classifier fitted on {n} photos": "Suuntaluokittelija sovitettu {n} kuvalla",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Suuntaluokittelija sovitettu {n} kuvalla ({pct} % tarkkuus)",
   "Other work in progress is holding {mb} MB.": "Muut käynnissä olevat työt varaavat {mb} Mt.",

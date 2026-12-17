@@ -218,6 +218,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Tra cứu trực tuyến bị giới hạn {n} ảnh mỗi lần (một ảnh mỗi giây): hãy chọn ít ảnh hơn",
   "Only {} keys": "Chỉ phím của {}",
   "Open in {service}: {collection}": "Mở trong {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Hoặc dùng đĩa thay thế: chậm hơn và cần khoảng {mb} MB dung lượng trống trong khi chạy.",
   "Orientation classifier fitted on {n} photos": "Đã khớp bộ phân loại chiều ảnh trên {n} ảnh",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Đã khớp bộ phân loại chiều ảnh trên {n} ảnh (độ chính xác {pct}%)",
   "Other work in progress is holding {mb} MB.": "Công việc khác đang chạy đang giữ {mb} MB.",

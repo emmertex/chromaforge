@@ -193,6 +193,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Online vyhledávání je omezeno na {n} fotografií najednou (jedna za sekundu): vyberte méně fotografií",
   "Only {} keys": "Jen klávesy pro {}",
   "Open in {service}: {collection}": "Otevřít v {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Nebo místo toho použijte disk: je to pomalejší a po dobu běhu je potřeba asi {mb} MB volného místa.",
   "Orientation classifier fitted on {n} photos": "Klasifikátor orientace naučen na {n} fotografiích",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Klasifikátor orientace naučen na {n} fotografiích (přesnost {pct} %)",
   "Other work in progress is holding {mb} MB.": "Ostatní probíhající práce drží {mb} MB.",

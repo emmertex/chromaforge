@@ -1196,7 +1196,9 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let refused = |e: lcc_engine::creations::PrepareError| {
         CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution"))
     };
-    lcc_engine::creations::precheck_job(&doc, dpi, depth, output, &budget).map_err(refused)?;
+    let root = app.session.scratch_dir.clone();
+    let asked = lcc_engine::creations::spill_asked(p).map_err(|e| e.to_string())?;
+    let spill = lcc_engine::creations::precheck_print(&doc, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
     let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
     lcc_engine::creations::confirmed(p, review)?;
     let path = match settings.destination {
@@ -1236,7 +1238,13 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let guard = app.session.original_guard();
 
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
-    let prepared = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth, output, &budget, "print").map_err(refused)?;
+    let mut prepared = match root.filter(|_| spill) {
+        Some(root) => lcc_engine::creations::prepare_jobs_on_disk(&mut app.session, &doc, dpi, output, &budget, "print", &root),
+        None => lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth, output, &budget, "print"),
+    }
+    .map_err(refused)?;
+    let finish = lcc_engine::creations::PrintFinish { sharpening: settings.job.sharpening, media: settings.job.media, color: color.clone() };
+    prepared.set_finish(finish);
     let pages = doc.pages.len();
     let title = app.print.template.clone().unwrap_or_else(|| "Print".into());
     let write = app.services.write_shared.clone();
@@ -1247,11 +1255,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
-        let mut src =
-            lcc_engine::creations::run_jobs_until(prepared, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| e.to_string())?;
+        let src = lcc_engine::creations::run_jobs_until(prepared, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| e.to_string())?;
         let small = src.warning().map(str::to_string);
-        src.sharpen_for_print(settings.job.sharpening, settings.job.media);
-        src.apply_print_color(&color);
         let text = lcc_print::text::ShapedText::with_system_fonts();
         let progress = &mut |page: usize, pages: usize| {
             if page.saturating_add(1) >= pages {

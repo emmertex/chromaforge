@@ -238,6 +238,12 @@ impl MemoryLedger {
         admit(&mut self.lock(), class, need, machine, override_bytes).map(|_| ())
     }
 
+    /// [`Self::precheck`] as a yes or no that leaves no refusal behind: for weighing another way to run a job.
+    pub fn fits(&self, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> bool {
+        let claimed = self.lock().claims.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(c.bytes));
+        need <= grant(class, machine, claimed, override_bytes).bytes
+    }
+
     pub fn claims(&self) -> Vec<ClaimRow> {
         self.lock().claims.iter().map(|(_, c)| *c).collect()
     }

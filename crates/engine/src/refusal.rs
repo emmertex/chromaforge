@@ -59,6 +59,16 @@ pub struct Refusal {
     pub advice: Vec<Advice>,
 }
 
+impl Refusal {
+    /// The scratch space the job needs, where the refusal offers to keep its renders on disk instead.
+    pub fn disk_offer(&self) -> Option<u64> {
+        self.advice.iter().find_map(|a| match a {
+            Advice::UseDisk { scratch_bytes, .. } => Some(*scratch_bytes),
+            _ => None,
+        })
+    }
+}
+
 /// A command that only fails, with the kind asked for, so each frontend's tests can follow a typed error from the
 /// engine to its reply. Not in the command list, and not in a build without tests.
 #[cfg(any(test, feature = "test-support"))]

@@ -202,6 +202,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Onlinesökningar är begränsade till {n} foton åt gången (ett per sekund): markera färre foton",
   "Only {} keys": "Endast tangenter för {}",
   "Open in {service}: {collection}": "Öppna i {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Eller använd disken i stället: det går långsammare och kräver cirka {mb} MB ledigt utrymme under körningen.",
   "Orientation classifier fitted on {n} photos": "Orienteringsklassificerare anpassad på {n} bilder",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Orienteringsklassificerare anpassad på {n} bilder ({pct}% träffsäkerhet)",
   "Other work in progress is holding {mb} MB.": "Annat pågående arbete upptar {mb} MB.",

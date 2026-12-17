@@ -1165,9 +1165,9 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
-    /// The command a large job's question is about, run again with its answer. Not in the dialog, which is copied
-    /// every frame and this may name very many photos.
-    pub(crate) pending_review: Option<(String, Value)>,
+    /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
+    /// Not in the dialog, which is copied every frame and this may name very many photos.
+    pub(crate) pending_job: Option<(String, Value)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1622,7 +1622,7 @@ impl LccApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
-            pending_review: None,
+            pending_job: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1824,27 +1824,38 @@ impl LccApp {
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
 
-    /// What a person is shown for a typed error that needs more than a line: a job too large for this computer opens a
-    /// dialog with its figures, so no menu, key or button drops it. Every other error is its message.
+    /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
+    /// when the person gives it.
+    fn pin_photos(&mut self, id: &str, params: &mut Value) {
+        if params.get("ids").is_none() && params.get("document").is_none() {
+            let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.insert("ids".into(), serde_json::json!(ids));
+            *params = Value::Object(object);
+        }
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a large job asks, and one too large
+    /// for this computer opens a dialog with its figures (and the disk, where that would do), so no menu, key or
+    /// button drops it. Every other error is its message.
     fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
         if e.kind == ErrorKind::NeedsConfirmation
-            && let Some(mut params) = again
             && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(mut params) = again.clone()
         {
-            // the photos asked about now, not whatever is selected when the person answers
-            if params.get("ids").is_none() && params.get("document").is_none() {
-                let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
-                let mut object = params.as_object().cloned().unwrap_or_default();
-                object.insert("ids".into(), serde_json::json!(ids));
-                params = Value::Object(object);
-            }
-            self.pending_review = Some((id.to_string(), params));
+            self.pin_photos(id, &mut params);
+            self.pending_job = Some((id.to_string(), params));
             self.ui.dialog = Some(state::Dialog::PrintReview { review });
             return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
         }
         if e.kind == ErrorKind::ResourceLimit
-            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
         {
+            // kept only where the refusal offers another way to run it
+            self.pending_job = again.filter(|_| refusal.disk_offer().is_some()).map(|mut params| {
+                self.pin_photos(id, &mut params);
+                (id.to_string(), params)
+            });
             self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
             return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
         }

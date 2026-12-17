@@ -221,6 +221,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "ონლაინ ძიება შემოიფარგლება ერთდროულად {n} ფოტოთი (წამში ერთი): აირჩიეთ ნაკლები ფოტო",
   "Only {} keys": "მხოლოდ {}-ის კლავიშები",
   "Open in {service}: {collection}": "{service}-ში გახსნა: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "ან გამოიყენეთ დისკი: ეს უფრო ნელია და მუშაობისას საჭიროა დაახლოებით {mb} მბ თავისუფალი ადგილი.",
   "Orientation classifier fitted on {n} photos": "ორიენტაციის კლასიფიკატორი მოერგო {n} ფოტოს",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "ორიენტაციის კლასიფიკატორი მოერგო {n} ფოტოს ({pct}% სიზუსტე)",
   "Other work in progress is holding {mb} MB.": "სხვა მიმდინარე სამუშაოებს უკავია {mb} მბ.",

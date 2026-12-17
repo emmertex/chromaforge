@@ -2370,6 +2370,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ChartProfile { .. } => "Close",
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_some() => "Use the Disk",
                     Dialog::LightroomResult { .. } | Dialog::JobRefusal { .. } => "Close",
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
@@ -2412,7 +2413,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 let add_label;
                 let ok = match &dlg {
                     Dialog::PrintReview { .. } => {
-                        if app.pending_review.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
+                        if app.pending_job.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
                             "Export"
                         } else {
                             "Print"
@@ -2617,7 +2618,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if confirm {
         match confirm_dialog(app, &dlg) {
             // a job that fails after the yes says why (the question itself is answered)
-            Err(e) if matches!(dlg, Dialog::PrintReview { .. }) => {
+            Err(e) if matches!(dlg, Dialog::PrintReview { .. } | Dialog::JobRefusal { .. }) => {
                 app.toast_error(ctx, e);
                 close = true;
             }
@@ -3506,14 +3507,20 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::install(app, info, *accepted),
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),
-        Dialog::AllMetadata { .. }
-        | Dialog::SystemInfo { .. }
-        | Dialog::DngValidation { .. }
-        | Dialog::WhatsNew
-        | Dialog::AiModels { .. }
-        | Dialog::JobRefusal { .. } => Ok(serde_json::Value::Null),
+        Dialog::AllMetadata { .. } | Dialog::SystemInfo { .. } | Dialog::DngValidation { .. } | Dialog::WhatsNew | Dialog::AiModels { .. } => {
+            Ok(serde_json::Value::Null)
+        }
+        Dialog::JobRefusal { refusal } => {
+            let Some((command, mut params)) = app.pending_job.take().filter(|_| refusal.disk_offer().is_some()) else {
+                return Ok(serde_json::Value::Null);
+            };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("spill".into(), true.into());
+            }
+            app.run(&command, params)
+        }
         Dialog::PrintReview { review } => {
-            let Some((command, mut params)) = app.pending_review.take() else { return Ok(serde_json::Value::Null) };
+            let Some((command, mut params)) = app.pending_job.take() else { return Ok(serde_json::Value::Null) };
             if let Some(o) = params.as_object_mut() {
                 o.insert("confirmReview".into(), serde_json::to_value(review).map_err(|e| e.to_string())?);
             }
@@ -5991,6 +5998,12 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
     if refusal.advice.contains(&Advice::CloseOtherApps) {
         lines.push(crate::i18n::tr("Close other apps and try again.").to_string());
     }
+    if let Some(scratch) = refusal.disk_offer() {
+        lines.push(crate::i18n::tr_format!(
+            "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.",
+            mb = lcc_engine::job_memory::needed_mb(scratch)
+        ));
+    }
     if refusal.advice.contains(&Advice::RaiseOverride) {
         let var = lcc_brand::env_var(lcc_engine::job_memory::RENDER_MEMORY_ENV);
         lines.push(crate::i18n::tr_format!("To allow more, set {var} to a number of gigabytes before starting the app.", var = var));
@@ -6005,10 +6018,10 @@ fn job_refusal_body(ui: &mut egui::Ui, refusal: &lcc_engine::refusal::Refusal) {
 }
 
 fn only_shows(dlg: &Dialog) -> bool {
-    matches!(
-        dlg,
-        Dialog::About
-            | Dialog::JobRefusal { .. }
+    matches!(dlg, Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none())
+        || matches!(
+            dlg,
+            Dialog::About
             | Dialog::Shortcuts
             | Dialog::ViewOptions
             | Dialog::Settings { .. }
@@ -6023,7 +6036,8 @@ fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ProfileManager { .. }
             // the updater has its own buttons in the body; the footer only closes
             | Dialog::Update
-    ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
+        )
+        || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
 }
 
 #[cfg(test)]

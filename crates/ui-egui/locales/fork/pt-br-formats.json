@@ -188,6 +188,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "As buscas on-line são limitadas a {n} fotos por vez (uma por segundo): selecione menos fotos",
   "Only {} keys": "Somente teclas de {}",
   "Open in {service}: {collection}": "Abrir em {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Ou use o disco: é mais lento e precisa de cerca de {mb} MB de espaço livre durante a execução.",
   "Orientation classifier fitted on {n} photos": "Classificador de orientação ajustado em {n} fotos",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Classificador de orientação ajustado em {n} fotos ({pct}% de precisão)",
   "Other work in progress is holding {mb} MB.": "Outros trabalhos em andamento ocupam {mb} MB.",

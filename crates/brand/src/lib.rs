@@ -97,6 +97,30 @@ fn config_root() -> Option<PathBuf> {
     }
 }
 
+/// Where files that can be made again, or are only needed while a job runs, go (`~/Library/Caches/<app>`,
+/// `%LOCALAPPDATA%\<app>`, `~/.cache/<app>`).
+pub fn cache_dir() -> Option<PathBuf> {
+    cache_root().map(|r| r.join(settings_dir_name(SETTINGS_DIR)))
+}
+
+fn cache_root() -> Option<PathBuf> {
+    if is_test_binary() {
+        return Some(test_config_root().join("cache"));
+    }
+    if let Some(d) = platform_dirs() {
+        Some(d.config_root.join("cache"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    }
+}
+
 pub fn settings_dir_name(name: &str) -> String {
     if cfg!(any(target_os = "macos", windows)) { name.to_string() } else { name.to_lowercase() }
 }

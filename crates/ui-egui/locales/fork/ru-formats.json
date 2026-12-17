@@ -188,6 +188,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Онлайн-поиск ограничен {n} фото за раз (по одному в секунду): выберите меньше фото",
   "Only {} keys": "Только клавиши модуля {}",
   "Open in {service}: {collection}": "Открыть в {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Или используйте диск: это медленнее и на время работы нужно около {mb} МБ свободного места.",
   "Orientation classifier fitted on {n} photos": "Классификатор ориентации обучен на {n} фото",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Классификатор ориентации обучен на {n} фото (точность {pct}%)",
   "Other work in progress is holding {mb} MB.": "Другие выполняемые задачи занимают {mb} МБ.",

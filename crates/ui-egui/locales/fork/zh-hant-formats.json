@@ -188,6 +188,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "線上查詢一次最多 {n} 張照片（每秒一張）：請選擇較少的照片",
   "Only {} keys": "僅顯示 {} 的按鍵",
   "Open in {service}: {collection}": "在 {service} 中開啟：{collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "或改用磁碟：速度較慢，執行期間需要約 {mb} MB 可用空間。",
   "Orientation classifier fitted on {n} photos": "已在 {n} 張照片上擬合方向分類器",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "已在 {n} 張照片上擬合方向分類器（準確率 {pct}%）",
   "Other work in progress is holding {mb} MB.": "其他進行中的工作占用了 {mb} MB。",

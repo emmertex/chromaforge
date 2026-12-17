@@ -197,6 +197,7 @@
   "Online lookups are limited to {n} photos at a time (one per second): select fewer photos": "Pencarian online dibatasi {n} foto sekaligus (satu per detik): pilih lebih sedikit foto",
   "Only {} keys": "Hanya tombol {}",
   "Open in {service}: {collection}": "Buka di {service}: {collection}",
+  "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.": "Atau gunakan disk: lebih lambat, dan memerlukan sekitar {mb} MB ruang kosong selama berjalan.",
   "Orientation classifier fitted on {n} photos": "Pengklasifikasi orientasi disesuaikan pada {n} foto",
   "Orientation classifier fitted on {n} photos ({pct}% accuracy)": "Pengklasifikasi orientasi disesuaikan pada {n} foto (akurasi {pct}%)",
   "Other work in progress is holding {mb} MB.": "Pekerjaan lain yang sedang berjalan memakai {mb} MB.",

@@ -527,14 +527,14 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
         .run("printui.set", json!({"settings": {"image": {"repeatOne": true}, "layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}}))
         .unwrap();
     h.app.session.selection.ids = vec![id];
-    h.app.pending_review.as_mut().unwrap().1["ids"] = json!(vec![id.0; 300]);
+    h.app.pending_job.as_mut().unwrap().1["ids"] = json!(vec![id.0; 300]);
     h.step();
     for confirm in ["button", "control"] {
         if confirm == "button" {
             assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
             h.step();
         } else {
-            h.app.pending_review.as_mut().unwrap().1["ids"] = json!(vec![id.0; 400]);
+            h.app.pending_job.as_mut().unwrap().1["ids"] = json!(vec![id.0; 400]);
             assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
         }
         let Some(Dialog::PrintReview { review }) = &h.app.ui.dialog else { panic!("{confirm}: {:?}", h.app.ui.dialog) };
@@ -555,5 +555,52 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
     h.step();
     let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
     assert!(shown.contains("already running"), "{shown:?}");
+    assert_eq!(h.app.ui.dialog, None);
+}
+
+/// A print too large for memory offers the disk: one button takes it, and the file is written with nothing left
+/// behind. Where the disk would not help, the dialog only closes.
+#[test]
+fn a_print_too_large_for_memory_offers_the_disk() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-spill");
+    let root = dir.join("scratch");
+    h.app.session.scratch_dir = Some(root.clone());
+    let path = dir.join("x.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72}}})).unwrap();
+    let ids: Vec<_> = h.app.session.catalog.photos().take(24).map(|p| p.id).collect();
+    h.app.session.selection.ids = ids.clone();
+    let params = json!({"path": path});
+    let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let e = h.app.run_typed("printui.print", params.clone()).unwrap_err();
+    let needed = e.data.as_ref().unwrap()["needed"].as_u64().unwrap();
+    // nothing fits: no offer, and Close is the only button
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert_eq!(refusal.disk_offer(), None);
+    assert!(h.app.pending_job.is_none());
+    h.app.ui.dialog = None;
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": gib(needed - 1024 * 1024)})).unwrap();
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert!(refusal.disk_offer().is_some(), "{refusal:?}");
+    let lines = crate::panels::dialogs::job_refusal_lines(&refusal).join("\n");
+    assert!(lines.contains("use the disk instead"), "{lines}");
+    assert!(!dir.join("x.pdf").exists());
+    // the selection moves on; the disk is taken for the photos asked about
+    h.app.session.selection.ids = vec![ids[0]];
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.ui.dialog);
+    let last = h.app.print.last.clone().unwrap();
+    assert_eq!(last["pages"], 24, "{last}");
+    assert!(dir.join("x.pdf").exists());
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "the scratch files are gone");
     assert_eq!(h.app.ui.dialog, None);
 }
