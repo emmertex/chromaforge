@@ -948,6 +948,24 @@ fn sheets() -> [(&'static str, f32, SheetFn); 4] {
 mod tests {
     use super::*;
 
+    /// The marks on the black foot of a rejected photo are light in every theme, so its flag and stars show.
+    #[test]
+    fn the_foot_of_a_rejected_photo_has_light_marks_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let ctx = egui::Context::default();
+            theme::set_compact(&ctx, true);
+            theme::apply_kind(&ctx, kind);
+            let s = super::super::style_ctx(&ctx);
+            let p = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+            let d = Draw::new(&p, s);
+            let cell = Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 120.0));
+            let foot = cell.with_min_y(cell.bottom() - 20.0);
+            let ink = d.thumb_frame(cell, foot, Some(Icon::FlagReject), State::Normal, false, false);
+            let luma = |c: Color32| 0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b());
+            assert!(luma(ink) - luma(s.rejected) > 100.0, "{kind:?}: ink {ink:?} on {:?}", s.rejected);
+        }
+    }
+
     /// All three sheets draw in all four themes, are not empty, and are written out when `LOOK_GALLERY_DIR` is set.
     #[test]
     fn the_gallery_draws_every_part_in_every_theme() {

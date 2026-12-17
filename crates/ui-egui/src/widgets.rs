@@ -7,7 +7,8 @@ use crate::theme::Tokens;
 pub fn combo_box(id: impl egui::AsIdSalt) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id)
         .icon(|ui, rect, visuals, _| {
-            paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, visuals.fg_stroke.color);
+            let side = crate::look::dense(ui).map_or(16.0, |s| s.grid.tick);
+            paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(side, side)), Icon::ChevronDown, visuals.fg_stroke.color);
         })
         .popup_style(list_style.into())
 }
@@ -1808,6 +1809,15 @@ pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Co
 }
 
 pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, max: f32) -> Response {
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the sunken drop-down (field face, chevron at its end), as wide as its words
+        let g = s.grid;
+        let d = crate::look::Draw::of(ui);
+        let want = d.wide(text) + 3.0 * g.pad + g.tick;
+        let (r, _) = ui.allocate_exact_size(vec2(want.min(max).max(g.number_w), g.control_h), Sense::hover());
+        register(ui.ctx(), format!("dropdown:{id}"), r);
+        return crate::look::parts::dropdown(ui, r, ("dropdown", id), text, crate::look::parts::PLAIN);
+    }
     let t = Tokens::get(ui.ctx());
     let galley = one_line(ui.painter(), text, font, color, max - 20.0);
     let elided = galley.elided;
