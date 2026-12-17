@@ -1,7 +1,3 @@
-//! The Profile section's Calibrated camera colour option: shown for a raw whose camera model has measured colour,
-//! it switches the photo between the look fitted to the camera's JPEG (Auto) and the measured colour
-//! (Colorimetric), and the next decode uses it.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +13,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The Edit panel on one raw whose decoder says whether measured colour is available; the decodes' options.
 fn edit_panel(colorimetric: bool) -> (Headless, Arc<Mutex<Vec<LoadOptions>>>) {
     let mut session = lcc_engine::Session::new();
     let p = Photo::new(PhotoId(1), Source::File { path: "/photos/DSC_0001.NEF".into() }, "DSC_0001.NEF", "NEF", 6048, 4032, "2026-10-18");
@@ -61,7 +56,7 @@ fn calibrated_camera_colour_switches_the_photo_and_its_decode() {
     h.settle(SETTLE);
     assert_eq!(colour(&h), CameraColour::Colorimetric);
     assert_eq!(seen.lock().unwrap().last().map(|o| o.colour), Some(CameraColour::Colorimetric), "decoded again with it");
-    // one undo step back to Auto
+
     let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -81,9 +76,6 @@ fn rect_of(h: &Headless, id: &str) -> Option<egui::Rect> {
 
 #[test]
 fn calibrated_camera_colour_stays_while_the_photo_is_decoded_again() {
-    // the row used to follow the cached decodes: a source decoded again (an edit, crop mode) or one without the
-    // decoder's facts hid it for a frame or more, and every control under it, the slider being dragged among them,
-    // jumped up and back
     let (mut h, _) = edit_panel(true);
     assert!(shown(&h));
     let below = rect_of(&h, "slider:light.exposure").expect("the Exposure slider");
@@ -116,8 +108,6 @@ fn contrast_mode_segmented_switch_toggles_between_luminance_and_rgb() {
 
 #[test]
 fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_not_yet_decoded() {
-    // issue #1272: moving to a photo not decoded yet hid the row until its first decode and showed it again, and the
-    // whole Develop panel jumped up and down while the photo rendered
     let mut session = lcc_engine::Session::new();
     for (n, name) in [(1u64, "DSC_0001.NEF"), (2, "DSC_0002.NEF")] {
         let mut p = Photo::new(PhotoId(n), Source::File { path: format!("/photos/{name}") }, name, "NEF", 6048, 4032, "2026-10-18");
@@ -127,8 +117,16 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     }
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let open = gate.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed_in = armed.clone();
     let loader: FileLoader = Arc::new(move |path, _, _| {
         if path.contains("0002") {
+            // until the test selects the second photo, a thumbnail or a preview of it that the
+            // first frame asks for is simply missing: waiting at the gate for it holds the frame
+            // that is on screen, and the settle below would run to its timeout
+            if !armed_in.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("{path}: not decoded yet"));
+            }
             let (lock, cv) = &*open;
             let mut go = lock.lock().unwrap();
             while !*go {
@@ -152,6 +150,7 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     h.settle(SETTLE);
     assert!(shown(&h));
     let below = rect_of(&h, "slider:light.exposure").expect("the Exposure slider");
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     select(&mut h, 2);
     for _ in 0..5 {
         h.step();
@@ -167,4 +166,26 @@ fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_no
     h.settle(SETTLE);
     assert!(shown(&h), "offered once the decode reports");
     assert_eq!(rect_of(&h, "slider:light.exposure"), Some(below));
+}
+
+#[test]
+fn contrast_mode_switch_never_covers_its_label() {
+    use crate::theme::UiFontSize;
+    let (mut h, _) = edit_panel(false);
+    for compact in [false, true] {
+        for size in UiFontSize::ALL {
+            for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default, crate::state::RIGHT_WIDTH.max] {
+                h.app.ui.settings.compact_layout = compact;
+                h.app.ui.settings.ui_font_size = size;
+                h.app.ui.right_width = width;
+                h.settle(SETTLE);
+                let case = format!("compact {compact}, font {size:?}, panel {width}");
+                let label = rect_of(&h, "label:contrastMode").unwrap_or_else(|| panic!("no label: {case}"));
+                for key in ["luminance", "rgb"] {
+                    let button = rect_of(&h, &format!("button:contrastMode-{key}")).unwrap_or_else(|| panic!("no {key}: {case}"));
+                    assert!(!button.intersects(label.shrink(0.5)), "{key} {button:?} covers the label {label:?}: {case}");
+                }
+            }
+        }
+    }
 }

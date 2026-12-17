@@ -1,6 +1,4 @@
-//! The derived indexes ([`crate::index`]) answer as a scan of the catalog would, through every op,
-//! inverse, failed batch, snapshot, replay and clone; and the faster query paths give the same
-//! results as before.
+//! Derived indexes (`crate::index`) match full scans across ops, undo, rollback, snapshot, replay, clone.
 
 use proptest::prelude::*;
 
@@ -17,7 +15,6 @@ fn library() -> Catalog {
     c
 }
 
-/// What the indexes must say, worked out by scanning (as the catalog did before it had them).
 fn scanned(c: &Catalog) -> (Vec<Option<StackId>>, Vec<Vec<bool>>) {
     let photos: Vec<PhotoId> = (1..=PHOTOS + 1).map(PhotoId).collect();
     let stacks = photos.iter().map(|p| c.stacks().find(|s| s.photos.contains(p)).map(|s| s.id)).collect();
@@ -32,7 +29,6 @@ fn scanned(c: &Catalog) -> (Vec<Option<StackId>>, Vec<Vec<bool>>) {
     (stacks, albums)
 }
 
-/// What the indexes say.
 fn indexed(c: &Catalog) -> (Vec<Option<StackId>>, Vec<Vec<bool>>) {
     let photos: Vec<PhotoId> = (1..=PHOTOS + 1).map(PhotoId).collect();
     let stacks = photos.iter().map(|p| c.stack_of(*p).map(|s| s.id)).collect();
@@ -47,7 +43,7 @@ fn indexed(c: &Catalog) -> (Vec<Option<StackId>>, Vec<Vec<bool>>) {
     (stacks, albums)
 }
 
-/// Photo ids from bits (the extra id names a photo that isn't there: such ops fail).
+/// Photo ids from bits; bit `PHOTOS` is an out-of-catalog id so ops fail.
 fn ids(bits: u16) -> Vec<PhotoId> {
     (0..=PHOTOS).filter(|i| bits & (1 << i) != 0).map(|i| PhotoId(i + 1)).collect()
 }
@@ -64,7 +60,6 @@ fn op(c: &Catalog, kind: u8, n: u64, bits: u16, collapsed: bool) -> Op {
         }
         4 => Op::RemoveAlbum { id: AlbumId(n % 4 + 1) },
         5 => Op::SetAlbumPhotos { id: AlbumId(n % 4 + 1), photos: ids(bits) },
-        // a batch whose last op fails half the time: what it did is rolled back
         6 => Op::Batch {
             ops: vec![
                 Op::SetAlbumPhotos { id: AlbumId(n % 4 + 1), photos: ids(bits) },
@@ -72,7 +67,6 @@ fn op(c: &Catalog, kind: u8, n: u64, bits: u16, collapsed: bool) -> Op {
                 Op::AddStack { stack: Stack { id: StackId(n % 4 + 1), photos: ids(!bits), collapsed } },
             ],
         },
-        // as the engine deletes a photo: out of its albums and stacks too, in one batch
         _ => c.delete_permanently_ops(PhotoId(n % (PHOTOS + 1) + 1)),
     }
 }
@@ -84,7 +78,7 @@ proptest! {
     fn indexes_agree_with_a_scan(steps in proptest::collection::vec((0u8..8, 0u64..16, 0u16..512, any::<bool>()), 1..40)) {
         let mut c = library();
         let start = c.to_snapshot();
-        // built before the ops, so every op has to keep them up to date
+        // warm indexes before ops
         prop_assert_eq!(indexed(&c), scanned(&c));
         let mut log = String::new();
         let mut inverses = Vec::new();
@@ -96,7 +90,6 @@ proptest! {
             }
             prop_assert_eq!(indexed(&c), scanned(&c));
         }
-        // a snapshot, a replayed journal and a clone build their own
         let snap = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
         prop_assert_eq!(indexed(&snap), scanned(&c));
         let mut replayed = Catalog::from_snapshot(&start).unwrap();
@@ -105,7 +98,6 @@ proptest! {
         prop_assert_eq!(indexed(&replayed), scanned(&c));
         prop_assert_eq!(indexed(&c.clone()), scanned(&c));
         prop_assert!(c.clone() == c, "the indexes don't take part in equality");
-        // undone step by step
         for inv in inverses.into_iter().rev() {
             c.apply(inv).unwrap();
             prop_assert_eq!(indexed(&c), scanned(&c));
@@ -125,7 +117,6 @@ fn a_photo_in_another_stack_is_refused_by_the_index() {
     assert_eq!(c.stack_of(PhotoId(3)).map(|s| s.id), Some(StackId(1)));
 }
 
-/// The sort keys are worked out once per photo now; the order is the one the comparisons gave.
 #[test]
 fn sorted_queries_keep_their_order() {
     let mut c = Catalog::new();
@@ -161,7 +152,6 @@ fn sorted_queries_keep_their_order() {
     assert_eq!(c.query(&only, &Sort { key: SortKey::FileName, ascending: true, ..Default::default() }), vec![PhotoId(3), PhotoId(1)]);
 }
 
-/// Rules name flags, labels and kinds as their variants in lower case (what `{:?}` gave).
 #[test]
 fn rule_names_are_the_variants_in_lower_case() {
     let mut c = Catalog::new();
@@ -198,9 +188,6 @@ fn rule_names_are_the_variants_in_lower_case() {
     }
 }
 
-/// A hand-edited file can put a photo in two stacks (ops refuse it): loading repairs it (the photo
-/// stays in the first) and the stack index gives the answers a scan of the stacks gives, before
-/// and after either stack goes.
 #[test]
 fn a_photo_in_two_stacks_read_from_a_file_answers_as_a_scan() {
     let mut c = library();
@@ -218,8 +205,7 @@ fn a_photo_in_two_stacks_read_from_a_file_answers_as_a_scan() {
     assert_eq!(c.stack_of(PhotoId(2)).map(|s| s.id), None, "the repair took it out of the second stack");
 }
 
-/// Issue #160: `stack_of` agrees with a scan through the user gestures (group, split, remove from
-/// stack, ungroup) and their undo.
+/// #160: `stack_of` matches scan across group/split/remove/ungroup and undo.
 #[test]
 fn stack_of_follows_group_split_remove_and_ungroup() {
     let mut c = library();

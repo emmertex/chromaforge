@@ -1,9 +1,5 @@
-//! Remote identities: which asset on which remote service (an Immich server, …) a photo is.
-//!
-//! One record per (photo, service, account), indexed both ways: from a photo to its remote
-//! assets, and from a remote asset (service, account, remote id) back to the photo. Changed
-//! through [`crate::Op::SetRemote`], so links are undoable, logged (the op log doubles as the
-//! sync change feed) and persisted in both catalog formats (v4: the `remote_identity` table).
+//! Remote asset identity links (one per `(photo, service, account)`), indexed bidirectionally.
+//! Mutated via `Op::SetRemote`.
 
 use std::collections::BTreeMap;
 
@@ -11,54 +7,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::PhotoId;
 
-/// Where a link stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncState {
-    /// Both sides match as of `last_synced_at`.
     #[default]
     Synced,
-    /// Changed locally since the last sync: to upload.
     LocalChanged,
-    /// Changed remotely: to download.
     RemoteChanged,
-    /// Both changed: needs a decision.
     Conflict,
-    /// The remote asset is gone (deleted or no longer visible to the account).
     RemoteMissing,
-    /// Matched without a checksum (file name, capture time and size agree): the user should
-    /// confirm the link before anything is synced through it.
+    /// Matched by name/time/size without checksum; needs user confirmation.
     Probable,
 }
 
-/// One link between a photo and an asset on a remote service.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteIdentity {
     pub photo_id: PhotoId,
-    /// The service kind, e.g. `immich`.
     pub service: String,
-    /// The account on it (server URL + user id, …: whatever makes remote ids unique).
     pub account_id: String,
     pub remote_id: String,
-    /// The remote's checksum of the asset (Immich: SHA-1, base64), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_checksum: Option<String>,
-    /// The remote's modification time (ISO 8601), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_updated_at: Option<String>,
-    /// When this link was last synced (ISO 8601).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<String>,
     #[serde(default)]
     pub sync_state: SyncState,
 }
 
-/// The `service` of a publish link (`lcc_publish::SERVICE`, which a test there keeps equal): its `account_id` is
-/// `<publish service id>/<album id>`.
 pub const PUBLISH_SERVICE: &str = "publish";
-
-/// The forward key: a photo's link on one account.
 pub type RemoteKey = (PhotoId, String, String);
 
 impl RemoteIdentity {
@@ -70,7 +49,6 @@ impl RemoteIdentity {
     }
 }
 
-/// All links, indexed both ways. Serialized as a plain list (the reverse index is rebuilt).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteTable {
     by_photo: BTreeMap<RemoteKey, RemoteIdentity>,
@@ -78,8 +56,7 @@ pub struct RemoteTable {
 }
 
 impl RemoteTable {
-    /// How photo `id` is linked to `service` on any account: `linked` (a confirmed link),
-    /// `probable` (only links waiting for confirmation) or `none`.
+    /// Returns `"linked"`, `"probable"`, or `"none"`.
     pub fn link_state(&self, id: PhotoId, service: &str) -> &'static str {
         let mut probable = false;
         for r in self.of_photo(id).filter(|r| r.service == service) {
@@ -104,17 +81,14 @@ impl RemoteTable {
     pub fn get(&self, key: &RemoteKey) -> Option<&RemoteIdentity> {
         self.by_photo.get(key)
     }
-    /// Every link of one photo.
     pub fn of_photo(&self, id: PhotoId) -> impl Iterator<Item = &RemoteIdentity> {
         let lo = (id, String::new(), String::new());
         self.by_photo.range(lo..).take_while(move |(k, _)| k.0 == id).map(|(_, v)| v)
     }
-    /// The photo linked to a remote asset.
     pub fn photo_of(&self, service: &str, account_id: &str, remote_id: &str) -> Option<PhotoId> {
         self.by_remote.get(&(service.to_string(), account_id.to_string(), remote_id.to_string())).copied()
     }
-    /// Insert or replace (by forward key); returns the previous record. A remote asset links to
-    /// one photo only: a record whose remote id another photo already holds is refused.
+    /// Rejects if `remote_id` is already linked to a different photo.
     pub(crate) fn upsert(&mut self, r: RemoteIdentity) -> std::result::Result<Option<RemoteIdentity>, String> {
         if let Some(other) = self.by_remote.get(&r.reverse_key())
             && *other != r.photo_id
@@ -133,7 +107,6 @@ impl RemoteTable {
         self.by_remote.remove(&old.reverse_key());
         Some(old)
     }
-    /// The forward keys of a photo's links (to drop them with the photo).
     pub fn keys_of(&self, id: PhotoId) -> Vec<RemoteKey> {
         self.of_photo(id).map(RemoteIdentity::key).collect()
     }
@@ -143,7 +116,7 @@ impl FromIterator<RemoteIdentity> for RemoteTable {
     fn from_iter<I: IntoIterator<Item = RemoteIdentity>>(it: I) -> Self {
         let mut t = RemoteTable::default();
         for r in it {
-            // a duplicate remote id in stored data: the first link wins
+            // First link wins on duplicate remote_id.
             let _ = t.upsert(r);
         }
         t
@@ -162,18 +135,13 @@ impl<'de> Deserialize<'de> for RemoteTable {
     }
 }
 
-/// The previews index: what preview the cache holds for a photo (so it can be rebuilt,
-/// discarded or checked without scanning the cache).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewEntry {
-    /// Long edge of the standard preview (pixels); 0 = none.
+    /// Long edge in px; 0 = none.
     pub size: u32,
-    /// A 1:1 preview exists.
     #[serde(default)]
     pub one_to_one: bool,
-    /// Hash of the develop settings it was rendered with.
     pub settings_hash: u64,
-    /// When it was built (ISO 8601).
     pub built_at: String,
 }

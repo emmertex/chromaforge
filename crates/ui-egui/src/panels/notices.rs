@@ -2,7 +2,7 @@
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
-use egui::{Align2, RichText, vec2};
+use egui::{Align2, vec2};
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -142,14 +142,39 @@ pub fn may_close(app: &mut LccApp) -> bool {
     }
 }
 
-/// Rows of plug-in work the quit prompt names apart: a job, a wait for a program a plug-in opened.
+/// Plug-in work rows the quit prompt names apart: a job or queued-work item, a wait for a program a plug-in opened, a
+/// background hook (watch folder, timer).
 fn is_plugin_work(t: &lcc_engine::activity::TaskInfo) -> bool {
-    matches!(t.kind, "pluginJob" | "pluginProgram")
+    matches!(t.kind, "pluginJob" | "pluginProgram" | "pluginBackground")
+}
+
+/// Plug-in whose queued work (`job.spawn`) row `t` is, if it is one.
+fn queue_of(t: &lcc_engine::activity::TaskInfo) -> Option<&str> {
+    t.templates.as_ref()?.names.iter().find(|(k, _)| *k == "queued").map(|(_, v)| v.as_str())
+}
+
+/// Quit-prompt names for plug-in rows: each label, but a plug-in's queued work once however many items; and whether a
+/// queue has items waiting (more than the running one).
+fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut queues: Vec<&str> = Vec::new();
+    let mut waiting = false;
+    for t in plugins {
+        match queue_of(t) {
+            Some(q) if queues.contains(&q) => waiting = true,
+            Some(q) => {
+                queues.push(q);
+                names.push(crate::i18n::tr_format!("queued work of {plugin}", plugin = q));
+            }
+            None => names.push(crate::panels::activity::label_text(t)),
+        }
+    }
+    (names, waiting)
 }
 
 /// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
 /// ones it can't stop and may cut off; `None` when none is running.
-fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
+pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
     let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
     let (running, must) = (activity.running_cancellable(), activity.running_must_finish());
     let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
@@ -158,18 +183,21 @@ fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
         1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names(&running))),
         n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = n, names = names(&running))),
     };
-    let told = match plugins.len() {
+    let (work, queued) = plugin_work_names(&plugins);
+    let told = match work.len() {
         0 => None,
         1 => Some(crate::i18n::tr_format!(
             "1 plug-in is still working: {names}. Quitting tells it the app is shutting down and gives it a few seconds to finish; what it hasn't saved by then is lost.",
-            names = names(&plugins)
+            names = work.join(", ")
         )),
         n => Some(crate::i18n::tr_format!(
             "{n} plug-ins are still working: {names}. Quitting tells them the app is shutting down and gives them a few seconds to finish; what they haven't saved by then is lost.",
             n = n,
-            names = names(&plugins)
+            names = work.join(", ")
         )),
     };
+    // the items not started yet never run
+    let lost = queued.then(|| crate::i18n::tr("Queued work that hasn't started yet is lost.").to_string());
     // the app never ends a program a plug-in opened (it may hold the user's work)
     let keeps = plugins
         .iter()
@@ -180,8 +208,56 @@ fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
         1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
         n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
     };
-    let parts: Vec<String> = [stops, told, keeps, cut].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, told, lost, keeps, cut].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What the host does about the system's quit request ([`system_quit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemQuit {
+    /// Nothing yet: a quit question is up (or nothing was asked).
+    Wait,
+    /// Save as Cmd-Q does and end the app, then tell the system it may terminate.
+    Terminate,
+    /// Tell the system the app stays: the user cancelled, or a quit is already under way.
+    Cancel,
+}
+
+/// The system asks the app to quit (`requested`: Dock ▸ Quit, logout, shutdown) or is still waiting for the answer
+/// to an earlier request; call once a frame. A request runs the questions Cmd-Q runs ([`may_close`]); while one is
+/// up the system waits, and once the app ends ([`SystemQuit::Terminate`]) or the user cancels
+/// ([`SystemQuit::Cancel`]) the host answers it. A request that arrives while Quit Anyway is draining doesn't
+/// restart the wait: it is refused at once. A request that has to ask brings the window forward first.
+pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> SystemQuit {
+    if requested && !app.system_quit_owed {
+        if app.quit_drain.is_some() {
+            return SystemQuit::Cancel;
+        }
+        app.system_quit_owed = true;
+        if may_close(app) {
+            app.system_quit_owed = false;
+            return SystemQuit::Terminate;
+        }
+        // the question is asked in the window: a minimized or hidden one would leave the system waiting behind a
+        // prompt nobody sees
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        return SystemQuit::Wait;
+    }
+    if !app.system_quit_owed {
+        return SystemQuit::Wait;
+    }
+    // a question's answer ended the quit (Quit Anyway, Try Saving Again…)
+    if app.ui.quit || app.quit_closing || app.app_closing {
+        app.system_quit_owed = false;
+        return SystemQuit::Terminate;
+    }
+    // no question left and no wait: the user cancelled
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+        app.system_quit_owed = false;
+        return SystemQuit::Cancel;
+    }
+    SystemQuit::Wait
 }
 
 /// The window closes now: the log names the tasks still running, which end with the process (once, and
@@ -266,6 +342,10 @@ fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
     window(ctx, "quit-draining", "Quit while tasks are running?", &text, None, &[], busy);
 }
 
+/// The card's content width, and what its frame takes either side of that (`card_frame`'s side margins).
+const CARD_WIDTH: f32 = 420.0;
+const CARD_MARGINS: f32 = 36.0;
+
 fn plain_window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
     window(ctx, id, title, text, hint, buttons, false)
 }
@@ -291,15 +371,24 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(440.0)
         .show(ctx, |ui| {
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width(420.0);
+            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame; on a
+            // narrow screen (a phone) the card's width less its margins, so it isn't wider than the screen
+            ui.set_width(CARD_WIDTH.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN - CARD_MARGINS));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
+                // (a long path has no spaces: it breaks anywhere)
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let wrapped = |text: &str, color| {
+                    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font.clone(), color));
+                    job.wrap.break_anywhere = true;
+                    egui::Label::new(job).wrap()
+                };
+                let r = ui.add(wrapped(text, t.text_label));
+                crate::widgets::register(ui.ctx(), "dialog:body", r.rect);
                 if let Some(hint) = hint {
-                    ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+                    ui.add(wrapped(hint, t.text_dim));
                 }
             });
             layout.footer(ui, |ui| {
@@ -379,8 +468,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Retry => app.exit_backup = Some(true),
             Choice::QuitAnyway => app.exit_backup = Some(false),
             Choice::Cancel | Choice::Ok => {
-                // this quit is over: a later one doesn't log that its tasks outlasted this one's wait
+                // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
+                // work restarts
                 app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
                 return;
             }
         }
@@ -415,6 +506,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Cancel | Choice::Ok => {
                 app.quit_prompt = None;
                 app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
             }
         }
         return;

@@ -112,7 +112,7 @@ fn a_scan_knows_who_has_the_contents_it_probed() {
     // (the content of /pics/006/a.jpg, which /pics/007/c.jpg has too; and one nobody has)
     let shared = format!("{:032x}", 6 * 3);
     let nobody = format!("{:032x}", 999_999);
-    let known = library_hashes(&c, [shared.as_str(), nobody.as_str()].into_iter());
+    let known = library_hashes(&c, [shared.as_str(), nobody.as_str()].into_iter(), None);
     assert_eq!(known.len(), 1);
     let whole: HashMap<String, PhotoId> = c.photos().filter_map(|p| p.content_hash.clone().map(|h| (h, p.id))).collect();
     assert_eq!(known.get(&shared), whole.get(&shared));
@@ -156,6 +156,8 @@ fn a_trashed_photo_is_not_looked_up_when_imports_replace_it() {
         job.prepare_files(Vec::new(), &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(job.by_path.len(), expected, "{on_deleted:?}");
         let its_content = s.catalog.photo(id).and_then(|p| p.content_hash.clone()).unwrap();
-        assert_eq!(job.by_hash.contains_key(&its_content), on_deleted == OnDeleted::Skip, "{on_deleted:?}");
+        // (kept apart from the library's own contents: a trashed photo's file still there is not a copy of another, #2016)
+        assert!(!job.by_hash.contains_key(&its_content), "{on_deleted:?}");
+        assert_eq!(job.trashed_hash.contains_key(&its_content), on_deleted == OnDeleted::Skip, "{on_deleted:?}");
     }
 }

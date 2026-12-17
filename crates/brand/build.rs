@@ -1,7 +1,5 @@
-//! Reads `brand.toml` (workspace root, or `$BRAND_FILE`) and writes `brand.rs` with one `pub const` per key.
-//!
-//! Only the TOML subset `brand.toml` uses is understood: `[section]` headers, `key = "string"` and
-//! `key = ["string", …]` (single line), and `#` comments. Anything else fails the build loudly.
+//! Generates `brand.rs` from `brand.toml` (or `$BRAND_FILE`).
+//! Subset: `[section]`, `key = "str"`, `key = ["str", ...]`, `#` comments.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -12,7 +10,6 @@ fn main() {
     let path = match std::env::var_os("BRAND_FILE").filter(|v| !v.is_empty()) {
         Some(p) => {
             let p = PathBuf::from(p);
-            // relative paths are relative to the workspace root, like everything else in xtask
             if p.is_relative() { manifest.join("../..").join(p) } else { p }
         }
         None => manifest.join("../../brand.toml"),
@@ -25,7 +22,6 @@ fn main() {
     for (section, key, value) in &entries {
         let name = format!("{}_{}", section, key).to_uppercase();
         let name = match section.as_str() {
-            // the common groups are flattened: brand::DISPLAY_NAME, brand::APP_ID, brand::XMP_NAMESPACE_URI
             "product" | "identity" | "stable" => key.to_uppercase(),
             _ => name,
         };
@@ -40,8 +36,6 @@ fn main() {
             panic!("{}: missing required key `{required}`", path.display());
         }
     }
-    // the repository's issues page, where feedback and bug reports go: built from `product.repository`
-    // (required, so present) so that no URL is typed in code
     if let Some((_, _, Value::Str(repository))) = entries.iter().find(|(s, k, _)| s == "product" && k == "repository") {
         let issues = format!("{}/issues", repository.trim_end_matches('/'));
         writeln!(out, "pub const REPOSITORY_ISSUES: &str = {issues:?};").unwrap();
@@ -85,31 +79,21 @@ const REQUIRED: &[&str] = &[
     "legacy.app_ids",
 ];
 
-/// Keys a brand file may leave out (a fork's, the test brand): `(key, constant, its type and value when absent)`.
+/// `(key, const_name, type_and_default)`.
 const OPTIONAL: &[(&str, &str, &str)] = &[
-    // no key: the updater checks and links to the release, but installs nothing
     ("updates.public_keys", "UPDATES_PUBLIC_KEYS", "&[&str] = &[]"),
-    // no web site or user guide of its own: the Help menu and About link to the homepage and repository
     ("product.website", "WEBSITE", "&str = HOMEPAGE"),
     ("product.docs", "DOCS", "&str = REPOSITORY"),
-    // no community chat: no Discord link in the Help menu or About
     ("product.discord", "DISCORD", "&str = \"\""),
-    // no calibration channel: contributors attach calibrations to an issue on `product.repository`
     ("product.calibration_discord", "CALIBRATION_DISCORD", "&str = \"\""),
     ("product.calibration_thread", "CALIBRATION_THREAD", "&str = \"\""),
-    // no marketplace: plug-ins install from files only
     ("plugins.marketplace", "PLUGINS_MARKETPLACE", "&str = \"\""),
     ("plugins.marketplace_index", "PLUGINS_MARKETPLACE_INDEX", "&str = \"\""),
-    // no upstream: the About window credits no upstream project
     ("upstream.name", "UPSTREAM_NAME", "&str = \"\""),
     ("upstream.repository", "UPSTREAM_REPOSITORY", "&str = \"\""),
-    // no earlier repositories: updates come only from `product.repository`
     ("legacy.repositories", "LEGACY_REPOSITORIES", "&[&str] = &[]"),
-    // no earlier display names: the macOS updater looks only for `<display_name>.app` in a disk image
     ("legacy.display_names", "LEGACY_DISPLAY_NAMES", "&[&str] = &[]"),
-    // no earlier DNG writer stamped a bare name: no DNG is read with the old CFA anchoring
     ("legacy.bare_software_names", "LEGACY_BARE_SOFTWARE_NAMES", "&[&str] = &[]"),
-    // the manifest names its files under `product.repository`
     ("product.release_repository", "RELEASE_REPOSITORY", "&str = \"\""),
 ];
 
@@ -162,7 +146,6 @@ fn parse(text: &str) -> Result<Vec<(String, String, Value)>, String> {
     Ok(out)
 }
 
-/// A basic `"…"` string with `\"` and `\\` escapes, and the rest of the input after it.
 fn string(s: &str) -> Option<(String, &str)> {
     let s = s.strip_prefix('"')?;
     let mut out = String::new();
@@ -177,7 +160,6 @@ fn string(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Drops a `#` comment that is not inside a string.
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;

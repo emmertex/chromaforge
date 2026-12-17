@@ -1,15 +1,4 @@
-//! `cargo xtask android package`: the Android app as an APK (GitHub releases, sideloading) and,
-//! with `--aab`, an Android App Bundle (the Play Store), in `<target>/android/`.
-//!
-//! `--abi` (repeatable: `arm64`, `x86_64`) picks the processors; every one is built in a single cargo run
-//! (`--target` once per ABI), which shares the host-side build and keeps all cores busy. One APK holds every
-//! ABI, or, with `--split`, one APK per ABI (what a release ships: phones take arm64, the emulator and
-//! Chromebooks x86_64); the bundle always holds them all and the Play Store hands each device its own.
-//!
-//! No Gradle: the activity is one Java file on the platform's `NativeActivity` (no AndroidX), so
-//! the SDK's own tools do it directly: `javac` + `d8` for the activity, `aapt2` for the manifest
-//! and launcher icon, the native library from `cargo build`, `zipalign -P 16` (16 KB pages, as
-//! Play requires) and `apksigner`. The bundle is built from the same parts by `bundletool`
+//! `cargo xtask android package [--aab] [--abi arm64|x86_64] [--split]`: build Android APK/AAB in `<target>/android/` without Gradle (`javac`, `d8`, `aapt2`, `zipalign -P 16`, `apksigner`, `bundletool`).
 //! (downloaded once, pinned by sha256) and signed with `jarsigner`.
 //!
 //! Two distributions differ only in the manifest ([`Store`]): the APKs are the GitHub build (`--store github`,

@@ -749,6 +749,19 @@ pub(crate) fn pool_limit(limit: u64, vram: Option<u64>, share: u64) -> u64 {
     }
 }
 
+/// Whether the GPU's memory is the system's own RAM: its buffers are taken from the same memory as
+/// the app's caches, the system and every other app, so the pool never grows past the app's limit
+/// for the card's size ([`crate::set_unified_memory`]; off by default). A phone sets it (Adreno, Mali
+/// and the rest map system memory; Vulkan reports its "device-local" heap as about the whole RAM:
+/// 7 GB on the 7 GB S23, which with the card share let the pool keep 2.3 GB, 820 MB of it idle). A
+/// computer leaves it off, an integrated GPU included, and keeps the share of its card's memory.
+pub(crate) static UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// The memory a device's pool may take a share of: the card's own (`vram`), none on unified memory.
+pub(crate) fn own_memory(vram: Option<u64>, unified: bool) -> Option<u64> {
+    if unified { None } else { vram }
+}
+
 /// Device buffers held by the renderer (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMemory {
@@ -822,7 +835,10 @@ fn vec4_const(name: &str, v: [f32; 4]) -> String {
 fn constants() -> String {
     use lcc_pipeline::finish::{GRAIN_HASH, MASK_SUMS, MASK_TERMS, MASK_TONE, SRGB_LUT_N};
     use lcc_pipeline::tone::{CHROMA_N, LUT_MAX_EV, LUT_MIN_EV, LUT_N, RGB_CONTRAST_N};
-    let mut s = String::new();
+    // Same bits on every GPU (#1938): compilers fuse multiply-adds differently per card (Blackwell vs Ada), so exports
+    // differed. This constant asks the translator (`vendor/naga`) to leave float math unfused and dot products in a
+    // fixed order.
+    let mut s = String::from("const NO_CONTRACTION: bool = true;\n");
     let [to_lms, from_lms, to_lab, from_lab] = lcc_color::perceptual::oklab_matrices();
     for (name, m) in [("OK_TO_LMS", to_lms), ("OK_FROM_LMS", from_lms), ("OK_TO_LAB", to_lab), ("OK_FROM_LAB", from_lab)] {
         s += &mat3_const(name, &m);
@@ -1250,8 +1266,15 @@ impl Gpu {
             }
         }
         if added {
-            self.trim(pool_limit(POOL_LIMIT.load(Ordering::Relaxed), self.vram, POOL_VRAM_SHARE.load(Ordering::Relaxed)));
+            self.trim(self.pool_limit());
         }
+    }
+
+    /// The most bytes this device keeps pooled while it works ([`pool_limit`]): the app's limit,
+    /// and on a card with memory of its own a share of that too (never on unified memory: [`UNIFIED_MEMORY`]).
+    pub fn pool_limit(&self) -> u64 {
+        let own = own_memory(self.vram, UNIFIED_MEMORY.load(Ordering::Relaxed));
+        pool_limit(POOL_LIMIT.load(Ordering::Relaxed), own, POOL_VRAM_SHARE.load(Ordering::Relaxed))
     }
 
     /// Free pooled buffers (oldest first) until at most `keep` bytes stay pooled; emptying the pool
@@ -1705,8 +1728,19 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&lcc_brand::env("GPU_LIMITS")?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The most bytes one buffer or storage binding may hold here: just under 4 GiB, on every backend.
+///
+/// wgpu's Metal backend passes each binding's length to the shader bounds checks as a 32-bit number, so the part
+/// of a larger buffer past 4 GiB reads as out of bounds (zeros: a very large photo came out half blue). Keeping
+/// every buffer under this size sends such a photo down the existing "too big for the GPU" path, which renders it
+/// on the CPU. Idea from upstream #5090 (issue #5086); written here independently.
+const MAX_INDEXABLE_BUFFER: u64 = u32::MAX as u64 + 1 - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`MAX_INDEXABLE_BUFFER`] and to `cap` ([`limits_override`]: storage binding bytes, buffer
+/// bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_buffer_size = limits.max_buffer_size.min(MAX_INDEXABLE_BUFFER);
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(MAX_INDEXABLE_BUFFER);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -1971,6 +2005,53 @@ fn window_frame_error(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #1938: develop kernels reach the driver with every float op marked `NoContraction` and no built-in sum of
+    /// products; a naga upgrade losing the `vendor/naga` patch fails here (needs no GPU).
+    #[test]
+    fn develop_kernels_ask_for_unfused_math() {
+        use naga::back::spv;
+        // SPIR-V opcodes: float arithmetic; and instructions the driver fuses itself (matrix products, dot, float rem)
+        const ARITHMETIC: [u32; 7] = [127, 129, 131, 133, 136, 142, 143];
+        const SUMS: [u32; 5] = [140, 144, 145, 146, 148];
+        const DECORATE: u32 = 71;
+        const NO_CONTRACTION: u32 = 42;
+        let consts = super::constants();
+        let probe = "@compute @workgroup_size(1) fn probe() {
+            var m = mat3x3<f32>(); var v = vec3<f32>(f32(P[0]));
+            v = m * v + v * m + vec3<f32>(dot(v, v) + length(v) + distance(v, v));
+            m = m * m;
+            v = v % vec3<f32>(3.0);
+        }";
+        let mut sources: Vec<String> = super::MODULES.iter().map(|m| super::module_source(m, &consts)).collect();
+        sources.push(format!(
+            "{consts}@group(0) @binding(0) var<storage, read> P: array<u32>;
+{probe}"
+        ));
+        let mut seen = 0usize;
+        for (i, source) in sources.iter().enumerate() {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+            let words = spv::write_vec(&module, &info, &spv::Options::default(), None).unwrap();
+            let (mut marked, mut results) = (std::collections::HashSet::new(), Vec::new());
+            let mut at = 5; // past the header
+            while at < words.len() {
+                let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+                assert!(len > 0, "kernel module {i}: malformed SPIR-V");
+                assert!(!SUMS.contains(&op), "kernel module {i}: the driver orders the sum in instruction {op}");
+                if op == DECORATE && words[at + 2] == NO_CONTRACTION {
+                    marked.insert(words[at + 1]);
+                } else if ARITHMETIC.contains(&op) {
+                    results.push(words[at + 2]);
+                }
+                at += len;
+            }
+            seen += results.len();
+            let loose = results.iter().filter(|id| !marked.contains(id)).count();
+            assert_eq!(loose, 0, "kernel module {i}: float operations the driver may fuse");
+        }
+        assert!(seen > 100, "only {seen} float operations found");
+    }
+
     /// On the window's device, the window's surface failing to configure is logged, not a reason to stop the GPU
     /// renderer; any other uncaptured error still stops it, and on a device of the renderer's own every one does.
     #[test]
@@ -2614,6 +2695,19 @@ mod tests {
         assert_eq!(super::pool_limit(0, Some(u64::MAX), 3), u64::MAX / 3, "no overflow");
     }
 
+    /// Only a phone, which says so ([`crate::set_unified_memory`]), sizes its pool from the app's limit
+    /// alone. A computer, an integrated GPU included, keeps the share of its card's memory: on a Ryzen
+    /// Vega with 13.6 GiB of RAM the limit is 434 MiB and the Vulkan heap 5.86 GiB, so the pool may
+    /// hold 2 GiB, as before the phone's rule.
+    #[test]
+    fn only_a_phone_sizes_its_pool_without_the_cards_memory() {
+        let mib = 1u64 << 20;
+        let (limit, heap) = (434 * mib, 6000 * mib);
+        assert!(!super::UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Relaxed), "off unless an app sets it");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), false), 3), 2000 * mib, "a computer's iGPU");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), true), 3), limit, "a phone");
+    }
+
     /// The staging pools take the smallest buffer that fits with at most 25 % to spare, and hold
     /// at most [`super::STAGING_KEEP`] bytes.
     #[test]
@@ -2813,6 +2907,24 @@ mod tests {
         assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
+    }
+
+    /// A device that reports buffers past 4 GiB is held under what a shader can index, so a photo whose float
+    /// buffer would cross 4 GiB takes the CPU path instead of rendering with its far part read as zeros.
+    #[test]
+    fn buffers_stay_where_a_shader_can_index_them() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 64 << 30, max_buffer_size: 64 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size <= u64::from(u32::MAX));
+        assert!(c.max_buffer_size <= u64::from(u32::MAX));
+        assert_eq!(c.max_buffer_size % wgpu::COPY_BUFFER_ALIGNMENT, 0, "a capped size is still a legal buffer size");
+        // A 400 MP RGB float image (about 4.8 GB) no longer fits, so it goes to the CPU.
+        let rgb_f32_400mp = 400_000_000u64 * 3 * 4;
+        assert!(rgb_f32_400mp > c.max_storage_buffer_binding_size);
+        // An adapter already under the cap keeps its own limits.
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 29, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 29, 1 << 30));
     }
 
     /// ``<PREFIX>_GPU_LIMITS`` caps the window's device as it caps a device of its own (review of

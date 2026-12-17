@@ -1,8 +1,3 @@
-//! Slow or offline drives never stall a frame (issue #104): with an injected file-system probe
-//! that takes far longer than a frame (a sleeping NAS), the grid, the Info panel, the Missing
-//! Photos view, the Rename dialog and an import keep drawing frames quickly, the probe never runs
-//! on the UI thread, and the background answers still arrive.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
@@ -16,13 +11,11 @@ use crate::headless::Headless;
 use crate::state::{RightPanel, ViewMode};
 use crate::{LccApp, Services};
 
-/// What one file-system call takes on the "NAS".
 const SLOW: Duration = Duration::from_millis(400);
-/// A frame that waited for one such call would take at least this long.
+
 const FRAME_LIMIT: Duration = Duration::from_millis(300);
 const N: u64 = 12;
 
-/// Threads the probe ran on, and how often.
 #[derive(Clone, Default)]
 struct Calls {
     threads: Arc<Mutex<Vec<ThreadId>>>,
@@ -39,8 +32,6 @@ impl Calls {
     }
 }
 
-/// `N` photos whose originals are on an unreachable share, a smart previews folder, and a probe
-/// that sleeps like a NAS waking up before saying "not there".
 fn offline_library(calls: &Calls) -> Session {
     let mut s = Session::new();
     for i in 0..N {
@@ -58,10 +49,6 @@ fn offline_library(calls: &Calls) -> Session {
     s
 }
 
-/// Wall time depends on how loaded the machine is (a full workspace test run starves this
-/// thread), so the frame budget is enforced only with `<PREFIX>_PERF_ASSERT` set; otherwise it is
-/// logged. What makes the tests deterministic is the probe's thread record: the slow call never
-/// runs on the UI thread, so no frame can wait for it.
 fn frame_budget(worst: Duration, what: &str) {
     if lcc_brand::env_is_set("PERF_ASSERT") {
         assert!(worst < FRAME_LIMIT, "{what} frame took {worst:?}");
@@ -88,23 +75,20 @@ fn offline_originals_never_block_a_frame() {
     let ui_thread = std::thread::current().id();
     h.app.ui.view = ViewMode::PhotoGrid;
     h.step();
-    // The first frame installs fonts; finish the first layout before timing the views.
+
     h.step();
     assert!(h.app.fonts_ready, "the UI is initialized before frame timing starts");
     assert!(h.app.session.media.availability.is_background(), "the app checks files off the UI thread");
 
-    // the grid: every cell asks for its thumbnail (which asks whether the original is there)
     h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
     let worst = max_frame(&mut h, 20);
     frame_budget(worst, "grid");
 
-    // the Info panel of the active photo, in the loupe
     h.app.ui.view = ViewMode::Detail;
     h.app.ui.right = RightPanel::Info;
     let worst = max_frame(&mut h, 20);
     frame_budget(worst, "Info panel");
 
-    // the Missing Photos view fills in as the background checks find the files gone
     h.app.ui.view = ViewMode::PhotoGrid;
     h.app.ui.right = RightPanel::None;
     h.app.session.execute("library.source", &json!({"kind": "missing"})).unwrap();
@@ -120,7 +104,6 @@ fn offline_originals_never_block_a_frame() {
     assert_eq!(h.app.session.visible().len(), N as usize, "every photo found missing in the end");
     frame_budget(worst, "Missing Photos");
 
-    // the Rename dialog's preview (it checks which names are taken on disk)
     h.app.session.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
     h.app.ui.dialog = Some(crate::state::Dialog::Rename { template: "Trip-{seq:3}".into(), start: 1, texts: Default::default() });
     let worst = max_frame(&mut h, 20);
@@ -130,15 +113,12 @@ fn offline_originals_never_block_a_frame() {
     assert_eq!(calls.on(ui_thread), 0, "the slow probe never ran on the UI thread");
 }
 
-/// An import whose files take long to read (probe: decoding headers and hashing on a slow drive)
-/// runs on a worker thread: frames stay quick, the probe never runs on the UI thread, and Cancel
-/// stops it with what was read so far added.
 #[test]
 fn import_reads_files_off_the_ui_thread_and_can_be_cancelled() {
     let dir = lcc_testkit::TempDir::new("lc-ui-slow-import");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // enough files that the import is still running when its activity row shows (after 0.5 s)
+
     let n = 120;
     for i in 0..n {
         std::fs::write(dir.join(format!("IMG_{i:03}.jpg")), format!("not really a jpeg {i}")).unwrap();
@@ -155,12 +135,12 @@ fn import_reads_files_off_the_ui_thread_and_can_be_cancelled() {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let ui_thread = std::thread::current().id();
     h.step();
-    // The first frame installs fonts; finish the first layout before timing the import.
+
     h.step();
     assert!(h.app.fonts_ready, "the UI is initialized before import timing starts");
     let undo0 = h.app.session.undo.len();
     crate::import::start_paths(&mut h.app, vec![dir.to_string_lossy().to_string()]).unwrap();
-    // some batches arrive; meanwhile every frame is quick
+
     let t0 = Instant::now();
     let mut worst = Duration::ZERO;
     while h.app.import.as_ref().is_some_and(|t| t.imported < 8) && t0.elapsed() < Duration::from_secs(60) {
@@ -173,7 +153,7 @@ fn import_reads_files_off_the_ui_thread_and_can_be_cancelled() {
     assert!(h.app.import.is_some(), "still importing");
     let status = h.app.import.as_ref().map(crate::import::ImportTask::status).unwrap_or_default();
     assert!(status["total"].as_u64().unwrap_or(0) >= 8, "{status}");
-    // Cancel (the ✕ of its row in the activity stack): the files being read finish, nothing new starts
+
     let id = h.app.session.activity.list().first().map(|t| t.id).expect("an import row");
     let cross = format!("activity:cancel:{id}");
     assert!(h.step_until(Duration::from_secs(10), |h| h.app.widgets.iter().any(|(w, _)| *w == cross)), "the row shows");

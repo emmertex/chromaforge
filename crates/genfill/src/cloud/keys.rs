@@ -1,14 +1,13 @@
-//! The user's API keys: kept on this machine only, never in the catalog, XMP, exports or logs.
+//! User API keys: this machine only, never in the catalog, XMP, exports or logs.
 //!
-//! A key comes from `<PREFIX>_GENFILL_<PROVIDER>_KEY` (e.g. `<PREFIX>_GENFILL_OPENAI_KEY`) when
-//! that is set, else from `genfill-keys.json` in the app's settings folder (the engine passes its
-//! path). The file is written whole to a temporary name and renamed, and on Unix it is readable by
-//! its owner only (0600). On Windows it lives in the user's own profile folder (`%APPDATA%`),
-//! which only that user (and administrators) can read; Windows Credential Manager would need a
-//! native call, which the app keeps out of everything but `crates/sysmem` (a proposed follow-up).
+//! Source order: `<PREFIX>_GENFILL_<PROVIDER>_KEY` env var (e.g. `<PREFIX>_GENFILL_OPENAI_KEY`),
+//! else `genfill-keys.json` in the app settings folder (engine passes the path). Written atomically
+//! (temp name + rename), 0600 on Unix; Windows relies on the user-profile (`%APPDATA%`) ACLs —
+//! Credential Manager would need a native call, kept out of everything but `crates/sysmem`
+//! (proposed follow-up).
 //!
-//! Nothing here ever returns a key to a caller that shows things: [`KeyStore::status`] says where a
-//! key comes from and [`KeyStore::hint`] its last four characters.
+//! Nothing returns a key to display callers: [`KeyStore::status`] gives the source, [`KeyStore::hint`]
+//! the last four characters.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,9 +18,9 @@ use super::Provider;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
     None,
-    /// The settings file.
+    /// Settings file.
     Settings,
-    /// The environment variable.
+    /// Environment variable.
     Env,
 }
 
@@ -35,7 +34,7 @@ impl KeySource {
     }
 }
 
-/// The keys file (`None`: environment variables only).
+/// The keys file (`None`: env vars only).
 #[derive(Clone, Debug, Default)]
 pub struct KeyStore {
     path: Option<PathBuf>,
@@ -44,17 +43,17 @@ pub struct KeyStore {
 /// Largest keys file read.
 const MAX_FILE: u64 = 64 * 1024;
 
-/// The environment variable for `p`'s key.
+/// Env var for `p`'s key.
 pub fn env_var(p: Provider) -> String {
     lcc_brand::env_var(&env_name(p))
 }
 
-/// [`env_var`] without the app's prefix (what [`lcc_brand::env`] takes).
+/// [`env_var`] without the app prefix (what [`lcc_brand::env`] takes).
 fn env_name(p: Provider) -> String {
     format!("GENFILL_{}_KEY", p.info().id.to_ascii_uppercase())
 }
 
-/// Whether `key` looks like an API key at all (printable ASCII without spaces, 8…512 characters).
+/// Whether `key` looks like an API key (printable ASCII, no spaces, 8…512 chars).
 pub fn plausible(key: &str) -> bool {
     (8..=512).contains(&key.len()) && key.chars().all(|c| c.is_ascii_graphic())
 }
@@ -76,7 +75,7 @@ impl KeyStore {
         std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    /// The key for `p` and where it came from.
+    /// `p`'s key and where it came from.
     pub fn get(&self, p: Provider) -> Option<(String, KeySource)> {
         if let Some(k) = lcc_brand::env(&env_name(p))
             && plausible(k.trim())
@@ -90,14 +89,14 @@ impl KeyStore {
         self.get(p).map_or(KeySource::None, |(_, s)| s)
     }
 
-    /// The key's last four characters (`abcd`), to tell keys apart in Settings. Plain ASCII: an
-    /// ellipsis here came out as mojibake ("â€¦") wherever the text was read as Latin-1.
+    /// Key's last four chars (`abcd`), to tell keys apart in Settings. Plain ASCII: an ellipsis
+    /// mojibakes ("â€¦") wherever text is read as Latin-1.
     pub fn hint(&self, p: Provider) -> Option<String> {
         let (k, _) = self.get(p)?;
         Some(k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect())
     }
 
-    /// Store (`Some`) or forget (`None`) the key for `p` in the settings file.
+    /// Store (`Some`) or forget (`None`) `p`'s key in the settings file.
     pub fn set(&self, p: Provider, key: Option<&str>) -> Result<(), String> {
         let path = self.path.as_ref().ok_or("there is no settings folder to keep the key in; set the environment variable instead")?;
         let mut all = self.read();
@@ -163,7 +162,7 @@ mod tests {
             let mode = std::fs::metadata(dir.join("genfill-keys.json")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        // a damaged file is no key, not a crash
+        // damaged file: no key, not a crash
         std::fs::write(dir.join("genfill-keys.json"), b"{not json").unwrap();
         assert_eq!(store.status(Provider::Bfl), KeySource::None);
         let _ = std::fs::remove_dir_all(&dir);

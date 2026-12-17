@@ -91,6 +91,9 @@ fn create_new_mask_offers_a_depth_tile() {
     let before = develop(&h).masks.len();
     click(&mut h, "maskNew:depthRange");
     h.step();
+    assert_eq!(develop(&h).masks.len(), before, "the tile arms; the click on the photo makes the mask");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
     if h.app.session.segmenter.open_model_installed("depth") {
         assert_eq!(develop(&h).masks.len(), before + 1);
         assert!(matches!(develop(&h).masks.last().map(|m| &m.components[0].shape), Some(MaskShape::DepthRange { .. })));
@@ -111,22 +114,36 @@ fn create_new_mask_menu_items_start_the_tiles_tools() {
     assert!(h.app.ui.people_pick.is_none(), "one picker or tool at a time");
     assert_eq!((h.app.ui.tool.as_str(), h.app.ui.mask_new.as_ref().map(|(_, k)| k.as_str())), ("colorRange", Some("colorRange")));
     let before = develop(&h).masks.len();
+    // armed like the Colour Range: the first click on the photo makes the mask (a press of the key makes none)
     exec(&mut h, "tool.luminanceRange", json!({}));
+    exec(&mut h, "tool.luminanceRange", json!({}));
+    assert_eq!(develop(&h).masks.len(), before, "the tool key makes no mask by itself");
+    assert_eq!((h.app.ui.tool.as_str(), h.app.ui.mask_new.as_ref().map(|(_, k)| k.as_str())), ("luminanceRange", Some("luminanceRange")));
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
     let d = develop(&h);
-    assert_eq!(d.masks.len(), before + 1);
+    assert_eq!(d.masks.len(), before + 1, "the click made the mask");
     assert!(matches!(d.masks.last().map(|m| &m.components[0].shape), Some(MaskShape::LuminanceRange { .. })));
-    // Depth Range: without the depth model no empty mask is left behind (the AI Models settings
-    // offer the download instead)
+    assert_eq!(h.app.ui.tool, "lumRange", "its picker is on");
+    // Depth Range arms the same way; without the depth model the click leaves no empty mask behind (the AI Models
+    // settings offer the download instead)
     let before = develop(&h).masks.len();
     exec(&mut h, "tool.depthRange", json!({}));
     h.step();
+    assert_eq!(develop(&h).masks.len(), before, "the tool key makes no mask by itself");
     if h.app.session.segmenter.open_model_installed("depth") {
         lcc_testkit::skip!(Model, "the depth model is installed here");
     } else {
+        let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
         assert_eq!(develop(&h).masks.len(), before, "no mask without the depth model");
     }
-    h.app.ui.dialog = None;
-    // Tools ▸ Point Color Selector opens Color Mixer ▸ Point Color with its picker armed
+}
+
+/// Tools ▸ Point Color Selector opens Color Mixer ▸ Point Color with its picker armed.
+#[test]
+fn point_color_selector_opens_the_point_color_tab_with_its_picker() {
+    let mut h = masking();
     exec(&mut h, "tool.pointColor", json!({}));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit);
     assert!(h.app.ui.flyout_open("pointColor"));

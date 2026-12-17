@@ -1,6 +1,3 @@
-//! Headless tests of Library ▸ View's switches: Lock Zoom Position, Scroll By Row, Mirror Image
-//! Mode (`crate::view_state`).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -38,12 +35,12 @@ fn unlocked_zoom_is_remembered_per_photo() {
     let ids = h.app.session.visible_cloned();
     let (a, b) = (ids[0].0, ids[1].0);
     select(&mut h, a);
-    // locked (default): the zoom follows to the next photo
+
     h.app.ui.zoom = Zoom::Percent(200.0);
     h.app.ui.pan = (0.2, 0.7);
     select(&mut h, b);
     assert_eq!((h.app.ui.zoom, h.app.ui.pan), (Zoom::Percent(200.0), (0.2, 0.7)));
-    // unlocked: each photo keeps its own
+
     exec(&mut h, "view.lockZoomPosition");
     select(&mut h, a);
     h.app.ui.zoom = Zoom::Percent(100.0);
@@ -78,10 +75,10 @@ fn scroll_by_row_lands_on_a_row_top_and_mirror_mode_flips_only_the_view() {
     }
     let y = h.app.grid_scroll.expect("grid drawn");
     assert!(y > 0.0, "scrolled down");
-    // a notch scrolls one row: not the third of the view a plain notch moves
+
     let plain = view.height() * crate::theme::WHEEL_STRIP_SHARE;
     assert!((y - 2.0 * plain).abs() > 1.0, "offset {y} is not two plain notches");
-    // Mirror Image Mode flips the view, not the library
+
     h.step();
     let before = h.paint();
     exec(&mut h, "view.mirrorImage");
@@ -90,6 +87,6 @@ fn scroll_by_row_lands_on_a_row_top_and_mirror_mode_flips_only_the_view() {
     let ids = h.app.session.visible_cloned();
     let after = h.paint();
     assert_ne!(before.pixels, after.pixels, "the grid is painted differently when mirrored");
-    // catalog contents are untouched by the view mode
+
     assert_eq!(h.app.session.visible_cloned(), ids);
 }

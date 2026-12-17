@@ -1,12 +1,5 @@
-//! Opt-in quality check of the built-in denoiser on one public Bayer raw (CC0, from `cargo xtask corpus --download`).
-//!
-//! Noise of a known level is added to the raw's own mosaic, the built-in denoiser runs over it, and the result is
-//! scored against the untouched mosaic demosaiced the same way. PSNR is measured on gamma-encoded camera RGB; the
-//! detail figure is the gradient energy of the result over that of the truth (1 = as sharp, below 1 = smoother).
-//!
-//! LC_DENOISE_RAW=../../corpus/raw/arw-sony-a7m3-compressed.arw LC_DENOISE_OUT=/tmp/dn \
-//!   cargo test --release -p lcc-engine --test denoise_builtin_quality -- --ignored --nocapture
-//! LC_DENOISE_OUT, when set, receives side-by-side PNGs (truth | noisy | denoised) of a 100 % crop per level.
+//! Opt-in denoiser quality benchmark on a public Bayer raw (`LC_DENOISE_RAW`).
+//! Optional `LC_DENOISE_OUT=<dir>` writes truth|noisy|denoised PNGs.
 
 use lcc_codecs::encode::{EncodeImage, EncodeMeta, Samples, encode_png};
 use lcc_denoise_core::bayer::Layout;

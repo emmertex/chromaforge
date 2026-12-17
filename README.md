@@ -20,7 +20,6 @@
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="https://emmertex.github.io/chromaforge/">Manual</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
   <a href="#licence-and-credits">Licence</a>
 </p>
 
@@ -49,8 +48,7 @@ UI, the CLI, a control channel and an MCP server all share.
 - [Features](#features): [modules](#seven-modules-one-catalog) · [editing](#editing) · [masking](#masking) ·
   [library & culling](#library-and-culling) · [video](#video) · [beyond the darkroom](#beyond-the-darkroom)
 - [Install](#install) · [Keyboard](#keyboard) · [Licence and credits](#licence-and-credits)
-- [Manual](https://emmertex.github.io/chromaforge/): [contributing](CONTRIBUTING.md) ·
-  [roadmap](ROADMAP.md)
+- [Manual](https://emmertex.github.io/chromaforge/): [contributing](CONTRIBUTING.md)
 
 # Features
 
@@ -280,8 +278,8 @@ Settings → Shortcuts → Keymap switches to the *Alternative* set.
 ## Licence and credits
 
 The app and every `lcc-*` crate are licensed under the [GNU GPL v3 or later](LICENSE-GPL-3.0.txt).
-Code adopted from other sources must be GPL-3.0-compatible or Apache-2.0; MIT is allowed only as a complete,
-isolated module/library or plugin. Adopted code keeps its original licence (see [NOTICE](NOTICE)); the combined
+Code adopted from other sources must be under a GPL-3.0-compatible licence (GPL, LGPL, Apache-2.0, MIT, BSD,
+ISC, Zlib); there is no CLA or copyright assignment, so contributions stay GPL. Adopted code keeps its original licence (see [NOTICE](NOTICE)); the combined
 work is distributed under GPL-3.0-or-later. It is a fork of an
 open-source project; that project's copyright notices and required third-party notices are in
 [LICENSE](LICENSE) and [NOTICE](NOTICE).

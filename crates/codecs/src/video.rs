@@ -1,25 +1,15 @@
-//! Video: AV1 encoding of RGBA frames (`rav1e`, native targets with the `avif` feature) and two
-//! small muxers of our own, written from the public specifications only:
+//! AV1 video encoding (`rav1e`, native + `avif` feature) and spec-built MP4/WebM muxers.
 //!
-//! - **MP4** (ISO/IEC 14496-12 ISO base media file format + the AOM "AV1 Codec ISO Media File
-//!   Format Binding"): `ftyp`, one `mdat` (64-bit size, patched at the end) holding the samples,
-//!   then `moov` with one video track whose sample entry is `av01` + `av1C` + `colr` (`nclx`).
-//! - **WebM** (Matroska / EBML as restricted by WebM, codec mapping `V_AV1`): EBML header,
-//!   Segment (size patched at the end) with SeekHead, Info, Tracks, Clusters of SimpleBlocks (the
-//!   last frame a BlockGroup with its duration) and Cues.
+//! - **MP4** (ISO/IEC 14496-12 + AV1 ISOBMFF): `ftyp`, 64-bit `mdat` (patched on finish), `moov` (`av01`+`av1C`+`colr`).
+//! - **WebM** (EBML/Matroska `V_AV1`): EBML header, Segment (patched), SeekHead, Info, Tracks, Clusters, Cues.
 //!
-//! Frames may last several frame periods: a picture held on screen is one sample with a long
-//! duration (variable frame rate), so a still slide costs one encoded frame however long it
-//! stays up. Durations are counted in frame periods of the nominal rate.
-//!
-//! Samples are AV1 temporal units without temporal delimiter OBUs (both bindings ask for that);
-//! the configuration record carries the sequence header OBU. No audio track.
+//! Variable frame rate via per-sample `duration` in nominal frame periods (still slides = 1 frame).
+//! Samples are AV1 temporal units without temporal delimiter OBUs; no audio track.
 
 use std::io::{Seek, SeekFrom, Write};
 
 use crate::{Error, Result};
 
-/// The container a video is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Container {
     Mp4,
@@ -43,8 +33,7 @@ impl Container {
     }
 }
 
-/// One encoded picture: an AV1 temporal unit (no temporal delimiter), whether it is a key frame
-/// (a sync sample), and how many frame periods it stays on screen (≥ 1).
+/// Encoded AV1 temporal unit (no temporal delimiter) + `duration` in frame periods (>= 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub data: Vec<u8>,
@@ -248,7 +237,6 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Ok(())
     }
 
-    /// Frame periods written so far.
     pub fn periods(&self) -> u64 {
         self.durations.iter().sum()
     }
@@ -715,7 +703,6 @@ fn el_int_into(out: &mut Vec<u8>, id: u32, v: i64) {
 
 // ---------------------------------------------------------------- either container
 
-/// An MP4 or WebM writer.
 pub enum VideoWriter<W: Write + Seek> {
     Mp4(Mp4Writer<W>),
     WebM(WebmWriter<W>),
@@ -760,8 +747,7 @@ impl<W: Write + Seek> VideoWriter<W> {
 
 // ---------------------------------------------------------------- AV1 encoder
 
-/// How to encode: frame size (even numbers; odd ones are rounded down), nominal frame rate,
-/// quality 1–100 and rav1e speed 1 (slow) – 10 (fast).
+/// Frame size (odd dimensions rounded down), nominal fps, quality 1-100, rav1e speed 1 (slow)-10 (fast).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoConfig {
     pub width: u32,
@@ -771,7 +757,6 @@ pub struct VideoConfig {
     pub speed: u8,
 }
 
-/// Is AV1 video encoding in this build (native, `avif` feature)?
 pub const AV1_AVAILABLE: bool = cfg!(all(feature = "avif", not(target_arch = "wasm32")));
 
 /// BT.709 limited-range 4:2:0 planes of an sRGB RGBA image (alpha ignored), `w × h` (even).
@@ -892,9 +877,7 @@ impl Av1Encoder {
         self.seq_header.as_ref().map(|s| av1_config(s))
     }
 
-    /// Encode `rgba` (`width × height` of [`Self::size`]) shown for `periods` frame periods;
-    /// `key` forces a key frame (a picture that doesn't lean on earlier ones: a held slide is
-    /// then clean of the slide before it, and seeking lands on it).
+    /// Encode `rgba` (`width × height` of [`Self::size`]) for `periods` frame periods; `key` forces a key frame.
     pub fn push(&mut self, rgba: &[[u8; 4]], periods: u64, key: bool) -> Result<Vec<Sample>> {
         let (y, u, v) = yuv420(rgba, self.width, self.height)?;
         #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
@@ -918,7 +901,6 @@ impl Av1Encoder {
         }
     }
 
-    /// Flush the encoder: the samples still inside.
     pub fn finish(&mut self) -> Result<Vec<Sample>> {
         #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
         {

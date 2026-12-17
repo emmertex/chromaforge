@@ -104,8 +104,7 @@ impl<'a> Bits<'a> {
     pub fn consumed_bits(&self) -> usize {
         self.pos * 8 - self.n as usize
     }
-    /// Whether more bits were handed out than the source holds (the zeros read past its end are lookahead padding,
-    /// not data; using them would fabricate samples).
+    /// More bits handed out than the source holds; its lookahead zeros would fabricate samples.
     pub fn overrun(&self) -> bool {
         self.consumed_bits() > self.src.len() * 8
     }
@@ -130,7 +129,6 @@ pub(crate) fn diff(bits: &mut Bits, h: &Huffman) -> Option<i32> {
     Some(if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v })
 }
 
-/// Parse the maker-note Huffman table.
 pub(crate) fn table(b: &[u8], order: ByteOrder) -> Result<Huffman> {
     let u16_at = |i: usize| b.get(i..i + 2).map(|s| order.u16([s[0], s[1]]));
     let d = u16_at(0).ok_or_else(|| RawError::Corrupt("PEF Huffman table too short".into()))? as usize;
@@ -142,7 +140,6 @@ pub(crate) fn table(b: &[u8], order: ByteOrder) -> Result<Huffman> {
     Huffman::new(&codes)
 }
 
-/// Decode a `w × h` Huffman-coded image.
 pub(crate) fn decode_huffman(src: &[u8], h: &Huffman, w: usize, hgt: usize, bits_per: u32) -> Result<Vec<u16>> {
     // every sample takes at least one bit: a stream too short for the declared size is refused before its picture
     // is allocated, so a few bytes can't ask for gigabytes (issue #1512)
@@ -180,10 +177,9 @@ pub(crate) fn decode_huffman(src: &[u8], h: &Huffman, w: usize, hgt: usize, bits
     Ok(out)
 }
 
-/// The image area without leading/trailing lines that hold no picture (masked or empty), kept at even offsets. With
-/// the maker-note `black` level, a line is dark when its mean is at most 1/256 of the remaining range (at least 16)
-/// above it, the tolerance `cr2::masked_columns` uses: masked lines sit at the black level plus noise, while dark
-/// real content (a night sky) is well above. Without it, below 5% of the interior's mean.
+/// Image area without masked/empty leading/trailing lines, at even offsets. With the maker-note `black`: a line is
+/// dark when its mean is ≤ (white−black)/256 (min 16) above black — the `cr2::masked_columns` tolerance (masked
+/// lines sit at black + noise; dark real content, a night sky, is well above). Without it: below 5% of the interior.
 fn dark_trimmed(d: &[u16], w: usize, h: usize, black: Option<f64>, white: f32) -> Rect {
     if w < 256 || h < 256 {
         return Rect::new(0, 0, w, h);
@@ -223,10 +219,8 @@ fn dark_trimmed(d: &[u16], w: usize, h: usize, black: Option<f64>, white: f32) -
     Rect::new(left, top, width, height)
 }
 
-/// Whether every strip or tile of a one-sample-per-pixel image holds exactly the bytes that its rows need when
-/// the samples are packed MSB-first at the declared bit depth, rows starting on byte boundaries (TIFF 6.0
-/// section 7). A real PackBits stream of such an image has a different length (almost always shorter), so the
-/// exact match is what tells plain samples under a compression tag that says otherwise.
+/// Strip holds exactly its MSB-first packed row size (TIFF 6.0 §7). A real PackBits stream is a different (almost
+/// always shorter) length, so the exact match identifies plain samples mislabelled as PackBits.
 fn is_exactly_packed(info: &ImageInfo, file_len: u64) -> bool {
     let bits = u64::from(info.bits());
     if info.samples_per_pixel != 1 || info.planar != 1 || !(1..=16).contains(&bits) || info.byte_counts.len() != info.offsets.len() {
@@ -236,10 +230,9 @@ fn is_exactly_packed(info: &ImageInfo, file_len: u64) -> bool {
     !chunks.is_empty() && chunks.iter().all(|c| c.len == (u64::from(c.width) * bits).div_ceil(8) * u64::from(c.height))
 }
 
-/// The Kelvin presets of maker note `0x0221` (tag number and layout from `exiftool -v3` run as a black-box tool on
-/// the files, then checked against the files' own bytes): a `u16`, then 8-byte entries of four `u16`, the first
-/// the temperature as `53190 - K`, then 0, then the red and blue multipliers in units of 8192 (green 1). The first
-/// entry is the daylight white (5205 K) and the rest run from 2500 K up. `None` unless they make a curve.
+/// Kelvin presets of maker note `0x0221` (layout from `exiftool -v3` black-box, checked against file bytes): a
+/// `u16`, then entries of (53190 − K, 0, red·8192, blue·8192); daylight (5205 K) first, then 2500 K up. `None`
+/// unless they make a curve.
 fn kelvin_presets(mn: Option<&makernote::MakerNote>) -> Option<crate::kelvin_presets::KelvinPresets> {
     let mn = mn?;
     let lcc_tiff::Value::Undefined(b) = mn.ifd.value(KELVIN_WB)? else { return None };
@@ -297,8 +290,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
             let packing = if strip >= (w * hgt * 2) as u64 { Packing::Word16 } else { Packing::Msb };
             read_image_in(read, bytes, &info, tiff.order, packing)?
         }
-        // Some bodies tag plain packed samples as PackBits (32773). Only a strip that holds exactly the packed
-        // size of its rows is read, as the uncompressed MSB-first samples it is; any other size stays unsupported.
+        // Some bodies tag plain packed samples as PackBits (32773); only exactly-packed strips are read as such.
         32773 if is_exactly_packed(&info, bytes.len() as u64) => {
             let packed = ImageInfo { compression: 1, ..info.clone() };
             read_image_in(read, bytes, &packed, tiff.order, Packing::Msb)?
@@ -392,7 +384,7 @@ mod tests {
     }
     use super::*;
 
-    /// Our own prefix code for categories 0..=14: lengths 2,2,3,3,4,5,..., codes assigned canonically.
+    /// Prefix code for categories 0..=14, canonically assigned codes.
     fn test_table() -> (Vec<u8>, Vec<(u16, u8)>) {
         let lens: [u8; 15] = [3, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12];
         let mut order: Vec<usize> = (0..15).collect();
@@ -415,8 +407,7 @@ mod tests {
         (b, codes)
     }
 
-    /// A compressed PEF declaring far more samples than its data could hold (one bit each at least) is refused
-    /// before its picture is allocated (issue #1512).
+    /// Too-short stream refused before allocation (issue #1512).
     #[test]
     fn a_stream_too_short_for_its_size_is_refused_before_allocating() {
         let (tb, _) = test_table();
@@ -465,8 +456,7 @@ mod tests {
         assert!(table(&tb[..20], ByteOrder::Big).is_err());
     }
 
-    /// Zero-padded lookahead past the end must not be decoded as samples: with no entropy at all, the zero bits
-    /// are a valid code (category 1) in this table, so a reader that only limits the refill position accepts them.
+    /// Padding past the end must not decode as samples: the zero bits are a valid code (category 1) here.
     #[test]
     fn symbols_decoded_from_padding_past_the_end_are_rejected() {
         let (tb, codes) = test_table();
@@ -480,8 +470,7 @@ mod tests {
         assert!(decode_huffman(&src[..src.len() - 1], &h, 2, 1, 14).is_err());
     }
 
-    /// A long run of the largest difference drove a predictor past i32: a panic in builds with overflow checks,
-    /// wrapped values otherwise (issue #1515). Both the row and the column predictors now stop with an error.
+    /// Largest-difference run drove a predictor past i32 (panic/wrap, issue #1515); both predictors error now.
     #[test]
     fn predictor_overflow_is_an_error_not_a_panic() {
         let (tb, codes) = test_table();
@@ -508,8 +497,7 @@ mod tests {
         assert!(matches!(err, RawError::Corrupt(ref m) if m.contains("predictor")), "{err}");
     }
 
-    /// A big-endian one-strip PEF-style TIFF of `w × h` 12-bit samples with the given compression tag and strip
-    /// byte count, around `payload`.
+    /// Big-endian one-strip PEF-style TIFF of `w × h` 12-bit samples, given compression, around `payload`.
     fn tiny_pef(w: u16, h: u16, compression: u16, strip_len: u32, payload: &[u8]) -> Vec<u8> {
         let entries: [(u16, u16, u32); 9] = [
             (0x0100, 3, w as u32 * 0x1_0000),           // ImageWidth
@@ -535,7 +523,7 @@ mod tests {
         f
     }
 
-    /// Eight 12-bit samples, two rows of four, packed MSB-first: 0x123 0x456 0x789 0xabc / 0xdef 0x012 0x345 0x678.
+    /// Two rows of four 12-bit samples packed MSB-first: 0x123 456 789 abc / def 012 345 678.
     const PACKED: [u8; 12] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78];
 
     #[test]
@@ -563,9 +551,8 @@ mod tests {
         }
     }
 
-    /// A 16 x 8 big-endian 12-bit PEF-style file with a 12 x 6 image area at the odd origin (3, 1), the Exif
-    /// `CFAPattern` `pattern` and an AOC maker note with the area tags (and, for 65535, a Huffman table). The samples
-    /// are plain 16-bit words (1), packed 12-bit (32773) or Huffman coded (65535).
+    /// 16×8 12-bit PEF-style file, 12×6 image area at odd origin (3,1), Exif `CFAPattern` `pattern`, AOC maker
+    /// note with area tags (+ Huffman table for 65535). Samples: 16-bit words (1), packed 12-bit (32773), Huffman.
     fn pef_with_pattern(compression: u16, pattern: [u8; 4]) -> Vec<u8> {
         use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
         let (w, h) = (16usize, 8usize);
@@ -630,8 +617,7 @@ mod tests {
         assert_eq!(img.cfa, Some(Cfa::bayer_static("BGGR")));
     }
 
-    /// A `w x h` big-endian 14-bit PEF of plain 16-bit words without area tags, whose maker note has only a
-    /// BlackPoint of `black`, with `px(x, y)` as the samples.
+    /// `w × h` 14-bit PEF, 16-bit words, no area tags; maker note holds only BlackPoint `black`; `px(x, y)` samples.
     fn pef_with_black_point(w: usize, h: usize, black: u16, px: impl Fn(usize, usize) -> u16) -> Vec<u8> {
         use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
         let strip: Vec<u8> = (0..w * h).flat_map(|i| px(i % w, i / w).to_be_bytes()).collect();
@@ -659,8 +645,7 @@ mod tests {
         build((at + 6 + 2 + 12 + 4) as u32)
     }
 
-    /// The K-3 Mark III / KP / KF layout (issue #1271): masked columns and rows at the black level, an empty band
-    /// at zero, around an interior less than 20 times as bright as the black level.
+    /// K-3 III / KP / KF layout (issue #1271): masked lines at black, empty band at zero, dim interior.
     #[test]
     fn masked_rows_and_columns_at_the_black_level_are_trimmed_without_crop_tags() {
         let (w, h) = (512, 384);
@@ -680,8 +665,7 @@ mod tests {
         assert_eq!(img.active_area, Rect::new(24, 28, w - 40, h - 42));
     }
 
-    /// A night frame (bright centre, dark sky): 20 lines of real content 100 DN above the black level inside the
-    /// masked border stay in the picture, whatever the interior's brightness.
+    /// Night frame: 20 lines of real content 100 DN above black inside the mask stay in the picture.
     #[test]
     fn dark_real_content_next_to_the_masked_border_is_kept() {
         let (w, h) = (512, 384);
@@ -702,8 +686,7 @@ mod tests {
         assert_eq!(img.active_area, Rect::new(24, 28, w - 40, h - 42));
     }
 
-    /// The K-70 (and K-1) layout: masked lines 65 DN over BlackPoint 64, just above the tolerance over black, and
-    /// empty rows at the bottom.
+    /// K-70/K-1 layout: masked lines 65 DN over BlackPoint 64 (just above tolerance), empty bottom rows.
     #[test]
     fn masked_lines_a_little_above_the_black_level_are_trimmed() {
         let (w, h) = (320, 288);
@@ -735,7 +718,7 @@ mod tests {
         assert_eq!(decode(&file, Mode::Full).unwrap().active_area, Rect::new(0, 0, w - 58, h));
     }
 
-    /// A blown-out edge with the picture right behind it is picture: nothing is trimmed.
+    /// Blown-out edge with picture behind it: nothing trimmed.
     #[test]
     fn a_saturated_edge_followed_by_picture_stays() {
         let (w, h) = (400, 288);
@@ -743,8 +726,7 @@ mod tests {
         assert_eq!(decode(&file, Mode::Full).unwrap().active_area, Rect::new(0, 0, w, h));
     }
 
-    /// A frame at the black level everywhere (a lens-cap shot) has no picture to tell masked lines from: it keeps
-    /// its whole area.
+    /// Lens-cap shot (all at black): keeps its whole area.
     #[test]
     fn a_frame_at_the_black_level_keeps_its_whole_area() {
         let (w, h) = (320, 288);
@@ -752,8 +734,7 @@ mod tests {
         assert_eq!(decode(&file, Mode::Full).unwrap().active_area, Rect::new(0, 0, w, h));
     }
 
-    /// Strip byte counts that add up past `u64::MAX` (LONG8 `[u64::MAX, 1]`) are an error or a picture, not an overflow,
-    /// for the Huffman-coded and the uncompressed samples.
+    /// Strip counts summing past `u64::MAX` (LONG8 `[u64::MAX, 1]`): error or picture, never overflow.
     #[test]
     fn strip_byte_counts_past_u64_max_do_not_overflow() {
         for compression in [65535u16, 1] {

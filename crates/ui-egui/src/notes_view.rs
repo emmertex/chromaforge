@@ -1,15 +1,7 @@
-//! Release notes on screen: Help ▸ What's New and the update panel's notes.
-//!
-//! The notes are the app's Markdown subset: `## heading`, `### heading`, `- item`, prose, and inline `code`,
-//! `**bold**` and `[text](url)`. [`flat`] draws a block of them; [`whats_new`] groups the joined What's New text
-//! by its `## <date>` headings, one disclosure per date, and builds only as many as the window shows, adding a
-//! batch when the scroll reaches the end of what is built.
-
 use crate::theme::Tokens;
 use egui::text::{LayoutJob, TextFormat};
 use std::sync::OnceLock;
 
-/// What a line of notes is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Span<'a> {
     Text(&'a str),
@@ -18,8 +10,6 @@ pub enum Span<'a> {
     Link { label: &'a str, url: &'a str },
 }
 
-/// `text` cut into its inline spans. Markup that isn't closed (a lone `**`, a backtick with no partner, `[a](`) stays
-/// in the text as written.
 pub fn spans(text: &str) -> Vec<Span<'_>> {
     let mut out = Vec::new();
     let (mut plain, mut i) = (0, 0);
@@ -49,15 +39,12 @@ pub fn spans(text: &str) -> Vec<Span<'_>> {
     out
 }
 
-/// The non-empty text from `from` up to the next `close`, and the index after `close`.
 fn closed<'a>(text: &'a str, from: usize, close: &str) -> Option<(&'a str, usize)> {
     let rest = text.get(from..)?;
     let n = rest.find(close).filter(|n| *n > 0)?;
     Some((rest.get(..n)?, from + n + close.len()))
 }
 
-/// `[label](url)` starting at `i`, with a label and a URL that aren't empty. The URL has no spaces and may hold
-/// balanced parentheses (`…/Foo_(bar)`); it ends at the first `)` that closes none of them.
 fn link_at(text: &str, i: usize) -> Option<(Span<'_>, usize)> {
     let (label, after_label) = closed(text, i + 1, "](")?;
     let rest = text.get(after_label..)?;
@@ -79,7 +66,6 @@ fn link_at(text: &str, i: usize) -> Option<(Span<'_>, usize)> {
     Some((Span::Link { label, url: rest.get(..n)? }, after_label + n + 1))
 }
 
-/// `span`, or its label as text when it is a link the host won't open: not something that fails when clicked.
 fn openable(span: Span<'_>) -> Span<'_> {
     match span {
         Span::Link { label, url } if crate::links::check_browser_url(url).is_err() => Span::Text(label),
@@ -87,33 +73,28 @@ fn openable(span: Span<'_>) -> Span<'_> {
     }
 }
 
-/// Opens a link the notes' reader clicked, through the host; a host that can't says so in a toast.
 pub fn open_link(app: &mut crate::LccApp, ctx: &egui::Context, url: &str) {
     if let Err(e) = crate::links::open(app, url) {
         app.toast_error(ctx, e);
     }
 }
 
-/// Sizes and gaps a block of notes is drawn with.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
-    /// `## ` heading size, and the gap above it.
     pub h2: (f32, f32),
-    /// `### ` heading size, and the gap above it.
+
     pub h3: (f32, f32),
 }
 
-/// What's New's own look.
 pub const WHATS_NEW_LOOK: Look = Look { h2: (14.0, 8.0), h3: (12.5, 6.0) };
-/// The update panel's, a little tighter.
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const UPDATE_LOOK: Look = Look { h2: (13.5, 6.0), h3: (12.5, 4.0) };
 
-/// Draws lines of notes and collects the link a click opened.
 struct Drawer<'a> {
     t: &'a Tokens,
     look: Look,
-    /// How many links were drawn (their `link:notes:<n>` ids).
+
     links: &'a mut u32,
     clicked: Option<String>,
 }
@@ -137,8 +118,6 @@ impl Drawer<'_> {
         }
     }
 
-    /// One item or paragraph with its inline spans. Without a link it is one label; with one, a wrapped row of
-    /// labels and links (a label can't hold a clickable part).
     fn inline(&mut self, ui: &mut egui::Ui, text: &str, bullet: bool) {
         let t = self.t;
         let body = egui::TextStyle::Body.resolve(ui.style());
@@ -199,7 +178,6 @@ impl Drawer<'_> {
     }
 }
 
-/// `lines` of notes drawn one after the other (the update panel's). Returns the URL of a link that was clicked.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn flat<'a>(ui: &mut egui::Ui, t: &Tokens, look: Look, lines: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut links = 0;
@@ -212,16 +190,12 @@ pub fn flat<'a>(ui: &mut egui::Ui, t: &Tokens, look: Look, lines: impl Iterator<
     d.clicked
 }
 
-/// One `## <date>` section of the joined What's New: its heading and the lines under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section<'a> {
-    /// The text after `## `: a date, or whatever upstream's file titled an undated section; empty for lines
-    /// that come before any `## ` heading.
     pub heading: &'a str,
     pub lines: Vec<&'a str>,
 }
 
-/// `text` cut at its `## ` headings. The `# ` title and blank lines are left out; nothing else is lost.
 pub fn sections(text: &str) -> Vec<Section<'_>> {
     let mut out: Vec<Section<'_>> = Vec::new();
     for line in text.lines().map(str::trim_end) {
@@ -240,35 +214,29 @@ pub fn sections(text: &str) -> Vec<Section<'_>> {
     out
 }
 
-/// What's New's sections, cut once.
 pub(crate) fn parsed() -> &'static [Section<'static>] {
     static SECTIONS: OnceLock<Vec<Section<'static>>> = OnceLock::new();
     SECTIONS.get_or_init(|| sections(crate::panels::dialogs::WHATS_NEW))
 }
 
-/// How many sections are built when the dialog opens.
 pub const FIRST_BATCH: usize = 8;
-/// How many more are built when the scroll reaches the end of the built ones.
+
 pub const NEXT_BATCH: usize = 8;
 
 fn loaded_id(open: u64) -> egui::Id {
     egui::Id::new(("whats-new-loaded", open))
 }
 
-/// How many What's New sections are built in the dialog opened as `open` (what [`whats_new`] last drew).
 #[cfg(test)]
 pub fn loaded(ctx: &egui::Context, open: u64) -> usize {
     ctx.data(|d| d.get_temp::<usize>(loaded_id(open))).unwrap_or(0)
 }
 
-/// How many sections What's New holds.
 #[cfg(test)]
 pub fn total() -> usize {
     parsed().len()
 }
 
-/// Help ▸ What's New: a disclosure per date, the newest open, built a batch at a time as the scroll reaches the
-/// end. `open` tells one opening of the dialog from the next (each starts over). Returns the URL of a clicked link.
 pub fn whats_new(ui: &mut egui::Ui, t: &Tokens, open: u64) -> Option<String> {
     sections_view(ui, t, open, parsed())
 }
@@ -286,9 +254,7 @@ pub(crate) fn sections_view(ui: &mut egui::Ui, t: &Tokens, open: u64, all: &[Sec
             continue;
         }
         let title = egui::RichText::new(crate::i18n::tr(section.heading)).font(t.semibold(WHATS_NEW_LOOK.h2.0)).color(t.text);
-        // whether the section is open is kept here, under an id of its own: the header's own state
-        // is keyed by the ui it is drawn in, and the dialog's body is another ui once it scrolls
-        // (closing a section taller than the window would open it again in the body that then fits)
+
         let open_id = id.with(("open", n));
         let is_open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(n == 0);
         let r = egui::CollapsingHeader::new(title).id_salt((id, n)).open(Some(is_open)).show(ui, |ui| {
@@ -304,7 +270,6 @@ pub(crate) fn sections_view(ui: &mut egui::Ui, t: &Tokens, open: u64, all: &[Sec
     }
     let mut now = built;
     if built < all.len() {
-        // the end of what is built: once it is in view, build more
         let (end, _) = ui.allocate_exact_size(egui::vec2(1.0, 1.0), egui::Sense::hover());
         if ui.is_rect_visible(end) {
             now = (built + NEXT_BATCH).min(all.len());
@@ -351,7 +316,6 @@ mod tests {
         }
     }
 
-    /// The spans, written back with their markers.
     fn rewritten(s: &str) -> String {
         spans(s)
             .iter()

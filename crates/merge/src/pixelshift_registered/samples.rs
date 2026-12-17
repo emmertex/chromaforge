@@ -57,8 +57,8 @@ impl Mosaics {
         for (i, t) in table.iter_mut().enumerate() {
             *t = cfa.color_at(a.x + (i & 1), a.y + (i >> 1));
         }
-        let c = first.crop.clipped(a.width, a.height);
-        let crop = if c.width == 0 || c.height == 0 { [0, 0, a.width, a.height] } else { [c.x, c.y, c.width, c.height] };
+        let c = first.crop.default_crop(a.width, a.height, 1);
+        let crop = [c.x, c.y, c.width, c.height];
         Ok(Mosaics {
             frames: Vec::new(),
             stride: first.width,
@@ -265,6 +265,24 @@ mod tests {
         let mut m = Mosaics::new(first).expect("a plain Bayer frame");
         m.push(first.clone()).expect("the first frame itself");
         m
+    }
+
+    /// The default crop of the mosaics is the first frame's as `RawImage::develop_crop` takes it: a crop one pixel wide or
+    /// high, or an empty one, is none and the whole active area stands; two pixels is a crop.
+    #[test]
+    fn a_one_pixel_crop_is_the_whole_area_and_a_two_pixel_one_is_kept() {
+        for (crop, want) in [
+            (Rect::new(2, 1, 1, 9), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 12, 1), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 2, 9), [2, 1, 2, 9]),
+            (Rect::new(2, 1, 12, 2), [2, 1, 12, 2]),
+            (Rect::new(2, 1, 0, 9), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 12, 0), [0, 0, RW, RH]),
+            (Rect::new(0, 0, 0, 0), [0, 0, RW, RH]),
+        ] {
+            let first = RawImage { crop, ..raw("RGGB") };
+            assert_eq!(series_of(&first).crop(), want, "{crop:?}");
+        }
     }
 
     #[test]

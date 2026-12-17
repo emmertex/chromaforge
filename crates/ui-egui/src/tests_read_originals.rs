@@ -1,5 +1,3 @@
-//! Issue #1303: originals a Lightroom import committed without reading are read in the background.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,8 +14,6 @@ impl Drop for Dir {
     }
 }
 
-/// An app on a library at `dir/lib` whose photos (PNG files) have not had their originals read: no content hash, as
-/// a Lightroom import that reads them later leaves them. The last photo's file is gone (an offline drive).
 fn app_with_unread_photos(dir: &Path, count: usize) -> (LccApp, Vec<PhotoId>) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("files")).unwrap();
@@ -68,12 +64,26 @@ fn unread_originals_are_read_in_the_background_and_an_offline_one_is_not_retried
         assert!(p.content_hash.is_some() && p.file_size > 0, "photo {id:?} was read");
     }
     assert!(app.session.catalog.photo(ids[2]).unwrap().content_hash.is_none(), "the offline original stays unread");
-    // while the library stays open, the offline original isn't tried again every frame
+
     crate::read_originals::tick(&mut app);
     assert!(app.tasks.is_empty());
     crate::read_originals::wake(&mut app);
     crate::read_originals::tick(&mut app);
     assert!(app.tasks.is_empty(), "an import's wake-up doesn't retry it either");
+
+    // issue #2236: nor does the next launch (the library is opened again: its reader starts afresh, and the record
+    // of the original that is away is read back from the library folder)
+    app.session.close_library().unwrap();
+    app.session.open_library(dir.0.join("lib"), false).unwrap();
+    let started = std::time::Instant::now();
+    while !app.ui.originals.settled() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the record was never read back");
+        crate::read_originals::tick(&mut app);
+        assert!(app.tasks.is_empty(), "the original that is away is not read again at every launch");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.ui.originals.tried(ids[2]), "left out because it was away when last tried");
+    assert!(app.session.catalog.photo(ids[2]).unwrap().content_hash.is_none());
 }
 
 #[test]
@@ -82,7 +92,7 @@ fn a_stopped_run_does_not_start_again_by_itself() {
     let (mut app, _ids) = app_with_unread_photos(&dir.0, 2);
     let ctx = egui::Context::default();
     crate::read_originals::tick(&mut app);
-    // the user stops the row
+
     let row = app.session.activity.list().into_iter().find(|r| r.kind == "readOriginals").expect("a row");
     app.session.activity.cancel(row.id).unwrap();
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
@@ -90,9 +100,6 @@ fn a_stopped_run_does_not_start_again_by_itself() {
     assert!(app.tasks.is_empty(), "a stopped run doesn't start again by itself");
 }
 
-/// The files read ahead while one batch is read are used by the batches after it: across the
-/// run's batches (one task each), every original is read once. With a cancel flag per batch the
-/// reader dropped its reads ahead at every batch and read those files again.
 #[test]
 fn files_read_ahead_are_used_by_the_next_batches_each_read_once() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-read-originals-ahead-{}", std::process::id())));
@@ -114,7 +121,7 @@ fn files_read_ahead_are_used_by_the_next_batches_each_read_once() {
         }
         batches += 1;
         assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
-        // (the reads ahead of this batch have time to end before the next one starts)
+
         std::thread::sleep(Duration::from_millis(150));
     }
     assert_eq!(batches, 5, "batches of two");

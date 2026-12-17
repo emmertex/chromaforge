@@ -1,7 +1,3 @@
-//! In an album, the Delete key takes the selected photos out of the album only (issue #1805): they
-//! stay in the library and in their folder, as in Lightroom. Photo ▸ Delete Photo still moves them
-//! to Recently Deleted, from everywhere.
-
 use std::time::Duration;
 
 use lcc_catalog::PhotoId;
@@ -32,7 +28,6 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// The Photo menu's items: (id, shortcut).
 fn photo_menu(h: &Headless) -> Vec<(String, Option<String>)> {
     let bar = crate::menubar::menu_bar(&h.app);
     let photo = &bar.iter().find(|(t, _)| t == "Photo").expect("Photo menu").1;
@@ -53,8 +48,6 @@ fn in_album(h: &Headless, album: u64, photo: PhotoId) -> bool {
     h.app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|a| a.photos.contains(&photo))
 }
 
-/// Given an album, when a photo is selected in it and Delete is pressed, then the photo leaves the
-/// album and nothing else: it is not deleted, nothing asks, and All Photos still shows it.
 #[test]
 fn the_delete_key_in_an_album_removes_from_the_album_only() {
     let mut h = demo();
@@ -74,14 +67,11 @@ fn the_delete_key_in_an_album_removes_from_the_album_only() {
     exec(&mut h, "library.source", json!({"kind": "all"}));
     assert!(h.app.session.visible_cloned().contains(&photo), "All Photos still shows it");
 
-    // the view's change is a step of its own (Undo takes it back first), then one undo brings the photo back into the album
     exec(&mut h, "edit.undo", json!({}));
     exec(&mut h, "edit.undo", json!({}));
     assert!(in_album(&h, album, photo));
 }
 
-/// In an album the Photo menu offers Remove from Album with the Delete key, and Delete Photo (no
-/// key) still deletes from the library, after asking; outside albums there is no Remove from Album.
 #[test]
 fn the_photo_menu_in_an_album_has_remove_from_album_on_the_delete_key() {
     let mut h = demo();
@@ -99,12 +89,10 @@ fn the_photo_menu_in_an_album_has_remove_from_album_on_the_delete_key() {
     assert!(items.iter().any(|(id, sc)| id == "album.removePhotos" && sc.as_deref() == Some("Delete")), "{items:?}");
     assert!(items.iter().any(|(id, sc)| id == "photo.delete" && sc.is_none()), "{items:?}");
 
-    // Photo ▸ Remove from Album (no params: the album on screen)
     crate::menubar::run_item(&mut h.app, "album.removePhotos", json!({})).unwrap();
     assert!(!in_album(&h, album, photo));
     assert!(!h.app.session.catalog.photo(photo).unwrap().deleted);
 
-    // Photo ▸ Delete Photo still deletes from the library: it asks, then OK deletes
     let other = h.app.session.visible_cloned()[0];
     exec(&mut h, "library.select", json!({"ids": [other.0]}));
     crate::menubar::run_item(&mut h.app, "photo.delete", json!({})).unwrap();
@@ -116,7 +104,6 @@ fn the_photo_menu_in_an_album_has_remove_from_album_on_the_delete_key() {
     assert!(!h.app.session.visible_cloned().contains(&other));
 }
 
-/// A smart album's photos follow its rules: Delete there neither removes nor deletes anything.
 #[test]
 fn the_delete_key_in_a_smart_album_deletes_nothing() {
     let mut h = demo();

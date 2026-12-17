@@ -70,6 +70,11 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
 /// raw reader's equivalent of the camera's correction, e.g. Panasonic / Leica RW2 distortion), re-expressed for the
 /// default-cropped, EXIF-oriented image. These are the only "profile" corrections the app applies.
+///
+/// What the lens keeps is not the whole list: without a `WarpRectilinear2` the first `WarpRectilinear` and the first
+/// `FixVignetteRadial`, with one up to `WARP_STAGES` warp stages in list order (the rest are not drawn), and the
+/// vignette is read at the source position whatever its place in the list. `lcc_raw::opcodes::apply_list3` applies
+/// every opcode in list order instead; `tests_lens_parity.rs` pins where the two agree and where they do not.
 pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens> {
     use lcc_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
     use lcc_geom::Point;
@@ -78,19 +83,13 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if aw < 2.0 || ah < 2.0 {
         return None;
     }
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let (cx0, cy0, cw, ch) =
-        if c.width == 0 || c.height == 0 { (0.0, 0.0, aw, ah) } else { (c.x as f64, c.y as f64, c.width as f64, c.height as f64) };
-    let long = cw.max(ch);
-    // opcode centres are relative to the (uncropped) active area, in pixel-index units
+    let c = raw.default_crop();
+    let (cx0, cy0, cw, ch) = (c.x as f64, c.y as f64, c.width as f64, c.height as f64);
+    // opcode centres are relative to the (uncropped) active area; the lens keeps them in the cropped image's pixel-edge units
     let centre = |rel: [f64; 2]| -> (Point, f64) {
-        let (px, py) = (rel[0] * (aw - 1.0), rel[1] * (ah - 1.0));
-        let m = [(0.0, 0.0), (aw - 1.0, 0.0), (0.0, ah - 1.0), (aw - 1.0, ah - 1.0)]
-            .iter()
-            .map(|&(x, y)| (x - px).hypot(y - py))
-            .fold(0.0, f64::max)
-            .max(1e-9);
-        (Point::new((px + 0.5 - cx0) / cw, (py + 0.5 - cy0) / ch), m / long)
+        let frame = lcc_raw::opcodes::OpticalFrame::new(raw.active_area.width, raw.active_area.height, rel);
+        let (c, radius) = frame.in_edge_units([cx0, cy0], [cw, ch]);
+        (Point::new(c[0], c[1]), radius)
     };
     let mut lens = EmbeddedLens::default();
     // opcodes in list order, minus the ones the DNG 1.6 skip rule drops (a WarpRectilinear that follows an optional
@@ -107,29 +106,18 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: *reciprocal });
             }
-            Opcode::WarpRectilinear { planes, center } if chain && !planes.is_empty() => {
-                // WarpRectilinear is the even-power case: kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶, no radius limit
+            Opcode::WarpRectilinear { planes, center, .. } if chain && !planes.is_empty() => {
+                // WarpRectilinear is the even-power case of the WarpRectilinear2 set, with no radius limit
                 let (center, radius) = centre(*center);
-                let p = |i: usize| {
-                    let k = planes[i.min(planes.len() - 1)];
-                    let mut s = [0.0; lcc_raw::opcodes::WR2_LEN];
-                    s[0] = k[0];
-                    s[2] = k[1];
-                    s[4] = k[2];
-                    s[6] = k[3];
-                    s[15] = k[4];
-                    s[16] = k[5];
-                    s[18] = 1e6;
-                    s
-                };
+                let p = |i: usize| lcc_raw::opcodes::rectilinear_as_rectilinear2(&planes[i.min(planes.len() - 1)]);
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: false });
             }
-            Opcode::WarpRectilinear { planes, center } if !chain && !planes.is_empty() && lens.warp.is_none() => {
+            Opcode::WarpRectilinear { planes, center, .. } if !chain && !planes.is_empty() && lens.warp.is_none() => {
                 let (center, radius) = centre(*center);
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 lens.warp = Some(EmbeddedWarp { planes: [p(0), p(1), p(2)], center, radius });
             }
-            Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
+            Opcode::FixVignetteRadial { k, center, .. } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
                 lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
             }
@@ -231,7 +219,7 @@ pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenL
     if lcc_raw::probe(bytes).is_none() {
         return Err("not a raw file".into());
     }
-    let raw = lcc_raw::probe_info(bytes).map_err(|e| e.to_string())?;
+    let raw = crate::raw_decoder::probe_info(bytes).map_err(|e| e.to_string())?;
     let mut m = lcc_meta::extract(bytes);
     m.fill_missing(&raw.metadata);
     let window = lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]);
@@ -273,7 +261,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let label = m.label.as_deref().and_then(|l| lcc_catalog::ColorLabel::parse(l.trim()));
     let label_text = m.label.clone();
     if lcc_raw::probe(bytes).is_some() {
-        let mut raw = match lcc_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let mut raw = match crate::raw_decoder::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
@@ -431,8 +419,9 @@ pub(crate) fn preview_reason(bytes: &[u8], e: lcc_raw::RawError) -> Result<Strin
     }
 }
 
-/// Sensor clip level (normalised) for highlight reconstruction.
-const HIGHLIGHT_CLIP: f32 = 0.99;
+/// Sensor clip level (normalised) for highlight reconstruction: [`lcc_raw::SENSOR_CLIP_LEVEL`], the one level the
+/// preview, the export, the denoiser and the merge frames all call clipped.
+pub(crate) const HIGHLIGHT_CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
 
 /// How a raw's camera RGB becomes the linear Rec.2020 the pipeline takes.
 pub(crate) struct CameraColourModel<'a> {
@@ -440,7 +429,6 @@ pub(crate) struct CameraColourModel<'a> {
     pub wb: [f32; 3],
     /// White-balanced camera RGB → linear Rec.2020: the camera matrix, or a look fitted to the camera's JPEG on top.
     pub matrix: lcc_color::Mat3,
-    /// Baseline exposure, as a gain.
     pub gain: f32,
     /// A DNG profile's hue/saturation map and look table.
     pub tables: Option<&'a lcc_raw::profile::ProfileTables>,
@@ -564,11 +552,20 @@ pub(crate) fn clipped_white(model: &lcc_color::Mat3) -> [f32; 3] {
 /// instead of a ~1.2 s full demosaic; zooming in still uses the full-size source).
 /// `None` = demosaic at full size.
 pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
     let need = (max_edge.saturating_mul(9) / 10).max(1);
     let need3 = (max_edge.saturating_mul(3) / 4).max(1);
-    [8usize, 6, 4, 3, 2].into_iter().find(|&k| raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3)))
+    [8usize, 6, 4, 3, 2].into_iter().find(|&k| {
+        let long = binned_long_edge(raw, k);
+        raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3))
+    })
+}
+
+/// The long side, before binning, of the picture a `k`-binned develop of `raw` bins: its default crop, or the whole active
+/// area when the crop does not hold a block ([`lcc_raw::Rect::default_crop`] with the block size, the rule
+/// `RawImage::develop_binned` itself applies), so the factor a caller picks is for the picture it gets.
+fn binned_long_edge(raw: &lcc_raw::RawImage, k: usize) -> usize {
+    let c = raw.crop.default_crop(raw.active_area.width, raw.active_area.height, k);
+    c.width.max(c.height)
 }
 
 /// The block an export bins a raw by ([`crate::media::LoadOptions::keep_binned`], #1377): the smallest that the
@@ -576,9 +573,7 @@ pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
 /// block aliases the detail between its own Nyquist limit and the output's (the `bin_sharpness` example's zone
 /// plate: SSIM 0.96 against a full demosaic with a block of 4 at 1024 px from 45 MP, 0.998 with a block of 2).
 pub fn export_bin_factor(raw: &lcc_raw::RawImage, edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
-    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| long / k >= edge.max(1))
+    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| binned_long_edge(raw, k) / k >= edge.max(1))
 }
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
@@ -651,6 +646,16 @@ fn reduced_matches_full(bytes: &[u8]) -> bool {
     lcc_raw::probe(bytes) != Some(lcc_raw::RawFormat::Cr3) || crate::raw_decoder::reads_with_lcc(bytes)
 }
 
+/// [`load_vec_reduced`] only where the raw decodes at a reduced size for `max_edge` (a C-RAW CR3's coarsest wavelet
+/// levels, [`lcc_raw::reduces_for`]): the loupe's quick picture between its thumbnail and its sharp render. `Err` for
+/// every other file, before anything is decoded, so no second full decode runs beside the sharp render's.
+pub fn load_vec_reduced_only(bytes: Vec<u8>, max_edge: usize, options: LoadOptions) -> Result<(Rgb32f, SourceInfo, bool), String> {
+    if !lcc_raw::reduces_for(&bytes, max_edge) || !reduced_matches_full(&bytes) {
+        return Err("no reduced decode for this file".into());
+    }
+    load_vec_reduced(bytes, max_edge, options)
+}
+
 /// [`load_vec`] that also develops the photo's cached denoised picture (`spec`) from the same decode: the plain
 /// picture, the denoised one (`None` when it cannot be read or does not fit this raw: the plain one is then all
 /// there is) and the source facts. Both pictures are the same size.
@@ -674,13 +679,19 @@ pub struct RawOptions {
     /// Where the file is (remembered with its body: `crate::sensor_maps::body_of_path`).
     pub path: Option<String>,
     /// Correct hot, dead and stuck pixels (the photo's `sensor.pixelFix`): the camera body's known ones and the clear
-    /// ones this photo shows, and add what it shows to the body's map.
+    /// ones this photo shows, and add what it shows to the body's map (`learn`).
     pub pixel_fix: bool,
+    /// Add what the photo shows to its camera body's map. Off for the frames of a merge: they use the body's confirmed
+    /// pixels, but a merge learns nothing (a burst of frames is one scene, and a merge must not write the app's maps).
+    pub learn: bool,
+    /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
+    /// is only used and added to for the same place. `None`: read it from the file.
+    pub place: Option<crate::sensor_maps::Place>,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
     }
 }
 
@@ -696,8 +707,131 @@ impl RawOptions {
     /// The options for the file at `path`.
     pub fn for_path(path: &str, pixel_fix: bool) -> RawOptions {
         let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).map(str::to_string);
-        RawOptions { file_name: name, path: Some(path.to_string()), pixel_fix }
+        RawOptions { file_name: name, path: Some(path.to_string()), pixel_fix, ..RawOptions::default() }
     }
+}
+
+/// What decides a raw's repaired mosaic beyond its bytes: the photo's `sensor.pixelFix` and `detail.nrOutliers`
+/// settings, which decoder reads its camera, and the corrections of its camera body's map. The plain development, the
+/// denoiser's input (and so the denoised product's name, [`crate::denoise::product_key`]) and the frames of a merge
+/// (and so the preview cache's key) must agree on all of them, or the denoised picture shows what the plain one has
+/// already left out, or the other way round, or a cached frame outlives the setting it was made under.
+///
+/// It is a snapshot: whoever names a product or a cached frame by it decodes with the same value
+/// ([`decode_repaired`], [`repair_for_merge`], [`crate::raw_decoder::decode_with`]), so a setting changed between the
+/// two cannot leave a picture named for one repair holding another's.
+///
+/// [`MosaicRepair::default`] is the repair a photo nobody has edited gets: made from [`LoadOptions::default`], which is
+/// made from the develop settings of a fresh raw ([`LoadOptions::fresh_raw`]); a test pins that these agree.
+/// (`lcc_raw::defects::MergeRepair::default` is the library's own variant without a body map, a different algorithm:
+/// see `tests_repair_defaults`.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MosaicRepair {
+    /// [`RawOptions::pixel_fix`].
+    pub pixel_fix: bool,
+    /// Replace single outlier photosites ([`lcc_raw::RawImage::suppress_hot_pixels`], `LoadOptions::outliers`).
+    pub outliers: bool,
+    /// What reads the photo's camera: the choice for that camera and not the other cameras' ([`crate::raw_decoder::reader_for`]).
+    pub reader: crate::raw_decoder::Reader,
+    /// The corrections of the photo's camera body that its decode applies ([`crate::media::corrections_term`]): it moves
+    /// when a pixel is confirmed or the body's map takes another place, and not when another body's does, nor when the
+    /// body's map first appears or learns a candidate. 0: no confirmed pixel can touch the photo.
+    pub sensor: u64,
+}
+
+impl Default for MosaicRepair {
+    /// The repair of a raw nobody has edited, of no particular camera or body: [`LoadOptions::default`]'s.
+    fn default() -> Self {
+        MosaicRepair::from_options(&LoadOptions::default(), crate::raw_decoder::Reader::default(), 0)
+    }
+}
+
+impl MosaicRepair {
+    fn from_options(options: &LoadOptions, reader: crate::raw_decoder::Reader, sensor: u64) -> MosaicRepair {
+        MosaicRepair { pixel_fix: options.pixel_fix, outliers: options.outliers, reader, sensor }
+    }
+
+    /// What a decode of photo `p` with `options` repairs, reads with and corrects by: its camera's decoder and its
+    /// body's corrections as they are now.
+    pub fn of(options: &LoadOptions, p: &lcc_catalog::Photo) -> MosaicRepair {
+        MosaicRepair::from_options(options, crate::raw_decoder::reader_for(&p.meta.camera), crate::media::photo_corrections(p))
+    }
+
+    /// Mix everything that changes the mosaic into a cache key.
+    pub(crate) fn hash_into(&self, h: &mut lcc_preview::Hasher128) {
+        h.str("mosaic").u64(u64::from(self.pixel_fix)).u64(u64::from(self.outliers)).u64(self.reader.key()).u64(self.sensor);
+    }
+}
+
+/// Where a raw file's stored frame sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
+/// and only a window of the size of the active area or of the stored frame counts (`lcc_raw::read_sensor_window`).
+/// What the file did say decides:
+/// - a window of the active area's size: [`Place::At`] its origin;
+/// - a window of the stored frame's size, when the decoder trimmed the active area inside the frame (trailing masked
+///   columns: the D5100 and D7000 write 8, and a dark right edge can be taken for them on any body): [`Place::At`] the
+///   frame's origin. The maps' pixel coordinates are in the stored frame, so a trim that varies from file to file must
+///   not change a photo's place (5 of 38 D7100 files in one catalog were refused before);
+/// - nothing (a camera that doesn't record one): [`Place::Unstated`], and a map is matched by size alone, as before
+///   windows were read ([`crate::sensor_maps::BodyMap::origin`]);
+/// - a window of another size than both, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop
+///   mode, so no map is applied to it and nothing is taught from it.
+///
+/// `raw` is the file decoded. Everything that places a photo on a body's maps asks
+/// [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
+pub(crate) fn window_place(raw: &lcc_raw::RawImage, bytes: &[u8]) -> crate::sensor_maps::Place {
+    use crate::sensor_maps::Place;
+    use lcc_raw::WindowRead;
+    let a = raw.active_area;
+    match lcc_raw::read_sensor_window(bytes, [a.width, a.height]) {
+        WindowRead::Window(w) => Place::At(w.origin),
+        WindowRead::NotStated => Place::Unstated,
+        WindowRead::DoesNotMatchTheActiveArea(_) => {
+            // (the active area must lie inside the stored frame: both ends checked, the numbers are the file's)
+            let inside = a.x.checked_add(a.width).is_some_and(|e| e <= raw.width) && a.y.checked_add(a.height).is_some_and(|e| e <= raw.height);
+            match lcc_raw::read_sensor_window(bytes, [raw.width, raw.height]) {
+                WindowRead::Window(w) if inside => Place::At(w.origin),
+                _ => Place::Unplaced,
+            }
+        }
+        WindowRead::Unparsed => Place::Unplaced,
+    }
+}
+
+/// A decoded raw's mosaic as every consumer of its samples must have it, before anything reads them: hot, dead and
+/// stuck pixels corrected ([`repair_pixels`], when `opts.pixel_fix`), then the single outlier photosites replaced
+/// (`outliers`, #1345). The plain development, the denoiser's input ([`decode_repaired`]) and the frames of a merge
+/// ([`repair_for_merge`]) all repair through this one function, so a photo's denoised picture and its plain one start
+/// from the same mosaic and a merge never carries a defect into every one of its frames. `bytes` are the file's, for the
+/// place of its frame on the sensor. Readers that deliberately do not repair (the learning commands, DNG export, the
+/// measuring tools) and why: `docs/sensor-defects.md`, "Who repairs, and who deliberately does not".
+pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &RawOptions, outliers: bool) -> lcc_pipeline::PixelRepair {
+    let opts = RawOptions { place: Some(opts.place.unwrap_or_else(|| crate::sensor_maps::PhotoSensor::of_file(raw, bytes).place)), ..opts.clone() };
+    let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
+    // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
+    if outliers {
+        let t = std::time::Instant::now();
+        let n = raw.suppress_hot_pixels();
+        lcc_pipeline::meter::add("raw hot pixels", t.elapsed());
+        if lcc_pipeline::profiling() {
+            eprintln!("[profile] raw outliers: {n} photosites replaced in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    pixels
+}
+
+/// Decode `bytes` (the file at `path`) with its camera's decoder and repair the mosaic as `repair` says
+/// ([`repair_decoded`]): the denoiser's input, the same mosaic the plain development of that photo starts from.
+pub(crate) fn decode_repaired(bytes: &[u8], path: &str, repair: &MosaicRepair) -> lcc_raw::Result<(lcc_raw::RawImage, lcc_pipeline::PixelRepair)> {
+    let mut raw = crate::raw_decoder::decode_with(bytes, &repair.reader)?;
+    let pixels = repair_decoded(&mut raw, bytes, &RawOptions::for_path(path, repair.pixel_fix), repair.outliers);
+    Ok((raw, pixels))
+}
+
+/// [`repair_decoded`] for a frame of a merge (a Pixel Shift frame, an HDR or panorama frame, a photo being enhanced):
+/// the photo's own pixel repair and outlier settings, the body's confirmed pixels, and nothing learnt.
+pub(crate) fn repair_for_merge(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: &str, repair: &MosaicRepair) {
+    let opts = RawOptions { learn: false, ..RawOptions::for_path(path, repair.pixel_fix) };
+    repair_decoded(raw, bytes, &opts, repair.outliers);
 }
 
 /// What a photo tells the maps: a fingerprint of its samples and capture facts, and those facts.
@@ -727,50 +861,85 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
         crate::sensor_maps::remember_path(p, b);
     }
     let c = raw.develop_crop(raw.active_area.width, raw.active_area.height);
+    // (a caller that did not place the photo from its file leaves the place unstated: matched by size alone)
+    let photo = crate::sensor_maps::PhotoSensor::of(raw, opts.place.unwrap_or(crate::sensor_maps::Place::Unstated));
     let base = lcc_pipeline::PixelRepair {
         on: false,
         body: body.clone(),
         orientation: raw.orientation,
         developed: [c.width, c.height],
-        sensor: [raw.width, raw.height],
-        model: m.model.clone().unwrap_or_default(),
+        sensor: photo.sensor,
+        model: photo.model.clone(),
+        origin: photo.place.origin(),
+        unplaced: photo.place == crate::sensor_maps::Place::Unplaced,
         ..Default::default()
     };
     if !opts.pixel_fix {
         return base;
     }
     let t0 = web_time::Instant::now();
-    let (make, model) = (m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default());
     let found = detect(raw, &Thresholds::LEARN);
     let strict = refine(raw, &found, &Thresholds::CORRECT);
-    let sensor = [raw.width, raw.height];
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
-    if let Some(b) = &body {
-        if !found.overflow {
-            let _ = crate::sensor_maps::record_pixels(b, &make, &model, sensor, &shot_of(raw), &found.defects);
+    let mut grow_truncated = false;
+    let mut map_refusal = None;
+    // (a body's map is of its sensor's mosaic at one place on its sensor: what it takes from the photo and gives to it
+    // is decided by `sensor_maps` for every caller alike, three-sample data, another model or size and another crop
+    // mode included, whatever body the name or serial number points at)
+    if let Some(b) = body.as_ref() {
+        if opts.learn {
+            let outcome = crate::sensor_maps::learn_pixels_from(b, &photo, || shot_of(raw), &found.defects, found.overflow);
+            if let crate::sensor_maps::PixelOutcome::Refused(why) = outcome {
+                map_refusal = Some(why.key());
+            }
         }
-        let known = crate::sensor_maps::fixes_for(b, &model, sensor);
-        from_map = known.len();
-        fixes.extend(known.iter().copied());
-        // a known pixel's cluster mates (they fail the single-photo checks one by one)
-        if !known.is_empty() {
-            fixes.extend(lcc_raw::defects::grow(raw, &known));
+        match crate::sensor_maps::fixes_for_photo_checked(b, &photo) {
+            Ok(known) => {
+                from_map = known.len();
+                fixes.extend(known.iter().copied());
+                // a known pixel's cluster mates (they fail the single-photo checks one by one)
+                if !known.is_empty() {
+                    let grown = lcc_raw::defects::grow(raw, &known, &found);
+                    grow_truncated = grown.truncated;
+                    fixes.extend(grown.fixes);
+                }
+            }
+            Err(why) => map_refusal = map_refusal.or(Some(why.key())),
         }
     }
     fixes.sort_by_key(|f| (f.y, f.x, f.s));
     fixes.dedup();
     let n = correct(raw, &fixes);
     if lcc_pipeline::profiling() {
-        eprintln!("[profile] pixels: {} found, {from_map} from the map, {n} corrected in {:.1} ms", strict.len(), t0.elapsed().as_secs_f64() * 1e3);
+        let cut = if grow_truncated { " (cluster growth cut short)" } else { "" };
+        eprintln!(
+            "[profile] pixels: {} found, {from_map} from the map, {n} corrected in {:.1} ms{cut}",
+            strict.len(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
     }
-    lcc_pipeline::PixelRepair { on: true, from_map: from_map as u32, found: strict.len() as u32, ..base }
+    lcc_pipeline::PixelRepair { on: true, from_map: from_map as u32, found: strict.len() as u32, map_refusal, ..base }
 }
 
 /// The denoised camera RGB of `raw` from its cached product, as the plain development would have it: the default
 /// crop, and `factor` × `factor` blocks averaged into one pixel when the plain one was binned (plain means: the
 /// plain development's clip mask tells highlight reconstruction which of them held clipped samples). `None` when
 /// the product is missing, damaged, made from something else or not the size of this raw's active area.
+/// A denoised picture read for `spec`, or `None` when it cannot be (the photo is then rendered plain). A damaged file
+/// (a strip failing its checksum) is also reported to the session through `spec.damage`, which stops counting the
+/// photo as denoised (issue #1947); a missing or stale file is an ordinary cache miss and is not.
+fn noted<T>(spec: &DenoiseSpec, r: Result<T, lcc_denoise::product::ProductError>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e @ lcc_denoise::product::ProductError::Damaged { .. }) => {
+            spec.damage.report(&spec.product, e.to_string());
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usize) -> Option<Rgb32f> {
     use lcc_denoise::product::{self, Window};
     let a = raw.active_area;
@@ -781,11 +950,19 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
     if raw.opcodes.list3.is_empty() {
         let c = raw.develop_crop(a.width, a.height);
         let window = Window { x: c.x, y: c.y, width: c.width, height: c.height };
-        product::read_window(&spec.product, &spec.key, Some(window), factor, None).ok()
+        noted(spec, product::read_window(&spec.product, &spec.key, Some(window), factor, None))
+    } else if factor <= 1 {
+        // (full size: the opcodes work on the whole demosaiced area, then the default crop)
+        let whole = noted(spec, product::read(&spec.product, &spec.key, 1))?;
+        // (no memory for a warp: no twin; the plain development, which reports it, is what the caller falls back on)
+        raw.finish_demosaiced(whole).ok()
     } else {
-        // (the plain development is not binned either when the file has opcodes of this kind: `factor` is 1)
-        let whole = product::read(&spec.product, &spec.key, 1).ok()?;
-        Some(raw.finish_demosaiced(whole))
+        // Binned (`OpcodeList3` operations that scale to a block, gain maps and tables, are binned with the mosaic): the
+        // plain development bins the whole area, applies the list at the binned scale, then crops there. The same here,
+        // from the product's block means of the whole area.
+        let whole = Window { x: 0, y: 0, width: a.width, height: a.height };
+        let binned = noted(spec, product::read_window(&spec.product, &spec.key, Some(whole), factor, None))?;
+        raw.finish_binned_demosaiced(binned, factor)
     }
 }
 
@@ -832,16 +1009,10 @@ fn load_bytes_now(
         // learned into the body's sensor map)
         let pixel_options = RawOptions::of(&options);
         let pixel_options = RawOptions { pixel_fix: pixel_options.pixel_fix && !used_reduced, ..pixel_options };
-        let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(&mut raw, &pixel_options));
-        // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
-        if options.outliers {
-            let t = std::time::Instant::now();
-            let n = raw.suppress_hot_pixels();
-            lcc_pipeline::meter::add("raw hot pixels", t.elapsed());
-            if lcc_pipeline::profiling() {
-                eprintln!("[profile] raw outliers: {n} photosites replaced in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-            }
-        }
+        let pixels = repair_decoded(&mut raw, &bytes, &pixel_options, options.outliers);
+        // linear data stored below the camera's scale: how much of the baseline exposure only restores it (read from the
+        // file's own tags, before a profile replaces them)
+        let data_scale = 2f32.powf(lcc_raw::color::data_scale_ev(&raw) as f32);
         // the photo's camera profile (`.dcp`), or its camera's default one, replaces the file's colour model
         // (its own look, tone curve and look table, only "As profile": under one of the app's looks its calibration only).
         // A profile without a tone curve of its own (most chart-made ones) keeps the tone the photo has without it,
@@ -878,6 +1049,9 @@ fn load_bytes_now(
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         // (whether the photo's Profile option can start from measured colour: decided before the colour is chosen)
         let colorimetric = crate::camera_preview::colorimetric_camera(&raw).is_some();
+        // (a linear DNG that takes its camera's profile can start from its own matrices instead)
+        let linear_profiled =
+            !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
         let t_colour = web_time::Instant::now();
@@ -933,6 +1107,33 @@ fn load_bytes_now(
         };
         // the same development from the denoised mosaic, when the photo has been denoised
         let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+        // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
+        // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
+        // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
+        // one, instead of measuring again.
+        let t_noise = web_time::Instant::now();
+        let noise_ab: Option<(f32, f32)> = (options.sensor_noise
+            && !used_reduced
+            && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
+            && raw.opcodes.list3.is_empty()
+            && (raw.pixel_aspect - 1.0).abs() < 1e-9)
+            .then(|| match options.known_noise {
+                Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
+                None => raw.normalized_sampler().map(|at| {
+                    let a = raw.active_area;
+                    lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
+                }),
+            })
+            .flatten()
+            .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
+        if lcc_pipeline::profiling() && options.sensor_noise {
+            eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
+        }
+        let develop = match clip_mask.as_ref() {
+            Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
+            None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
+            None => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        };
         // the samples aren't needed any more (the colour model below reads only the tags)
         let raw_float = matches!(raw.data, lcc_raw::RawData::F32(_));
         let raw_bits = u8::try_from(raw.bits).unwrap_or(16);
@@ -950,17 +1151,20 @@ fn load_bytes_now(
         // What a white-balanced neutral pixel at the sensor's white (1, 1, 1 after the multipliers) reads as luminance
         // once the colour model has run (the matrix's neutral row sums, its fitted look's gain, the baseline exposure):
         // the scale a base curve divides the scene value by, so the curve sees sensor white as 1 (`SourceInfo::white_scale`).
+        // (data stored below the camera's scale have sensor white that far below 1: the gain that restores it is not
+        // divided out, so their curve input is the camera raw's)
+        let curve_gain = colour.gain / data_scale;
         let white_scale = {
             let m = colour.matrix.to_f32();
             let neutral = [m[0].iter().sum::<f32>(), m[1].iter().sum::<f32>(), m[2].iter().sum::<f32>()];
-            let y = lcc_color::luminance_2020(neutral) * colour.gain;
+            let y = lcc_color::luminance_2020(neutral) * curve_gain;
             if y.is_finite() && y > 0.0 { y } else { 1.0 }
         };
         // the raw green a developed pixel stands for: the green row of the inverse of gain · matrix · multipliers
         // (`SourceInfo::green_probe`)
         let green_probe = {
             let dev = colour.matrix.mul(&lcc_color::Mat3::diag(f64::from(colour.wb[0]), f64::from(colour.wb[1]), f64::from(colour.wb[2])));
-            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / colour.gain)).filter(|p| p.iter().all(|v| v.is_finite()))
+            dev.inverse().map(|i| i.0[1].map(|v| v as f32 / curve_gain)).filter(|p| p.iter().all(|v| v.is_finite()))
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
@@ -979,7 +1183,25 @@ fn load_bytes_now(
             stages.push(("orient", t0.elapsed()));
             (img, stages)
         };
+        let developed = (img.width, img.height);
         let (img, stages) = finish(img);
+        // the noise model's description of this development (the fit's resize and the orientation after it)
+        let sensor_noise = noise_ab.map(|(a, b)| {
+            let gain = colour.gain;
+            let matrix = colour.matrix.to_f32().map(|row| row.map(|v| v * gain));
+            let fitted = if raw.orientation.swaps_axes() { (img.height, img.width) } else { (img.width, img.height) };
+            let mut steps = Vec::new();
+            if fitted != developed {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Resize { from: developed, to: fitted, filter: Filter::Box });
+            }
+            if raw.orientation != lcc_raw::Orientation::Normal {
+                steps.push(lcc_pipeline::sensor_noise::Resample::Orient(raw.orientation));
+            }
+            let n = lcc_pipeline::sensor_noise::SourceNoise { a, b, develop, multipliers: colour.wb, matrix, steps };
+            // (a demosaic's response for these multipliers, worked out here, not in a render)
+            n.prepare();
+            Arc::new(n)
+        });
         if lcc_pipeline::meter::on() {
             // (`develop` is the binning or the demosaic, the rest the colour finish of the camera RGB)
             let mut prev = std::time::Duration::ZERO;
@@ -1006,11 +1228,15 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lcc_raw::RawFormat::Dng || dcp))
-            .then(|| {
-                let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
-            });
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        // (one whose preview gave it its tone is on its own matrices already)
+        let colorimetric = colorimetric || (linear_profiled && !own_model);
+        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp)).then(|| {
+            let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
+            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
+        });
         // a fitted look's tone, else the tone a profile without a curve of its own keeps, else the file's (or profile's) curve
         let camera_tone =
             camera_look.as_ref().map(|p| p.tone).or(kept_tone).or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));
@@ -1046,12 +1272,15 @@ fn load_bytes_now(
                 pixels: Some(pixels),
                 // (the catalog knows which photo this is: `media::source_info`)
                 identity: None,
+                // (the session adds it: `media::Media::analysis_source`)
+                analysis: None,
                 placement: Some(placement),
                 // (the session adds the catalog's maps: `media`, as it adds the generated patches)
                 vignetting_maps: None,
                 space_origin: Some("raw".into()),
                 bits_per_sample: Some(raw_bits),
                 float: raw_float,
+                sensor_noise,
             },
             used_reduced,
         ));
@@ -1104,7 +1333,7 @@ fn denoised_finished(d: &lcc_codecs::Decoded, spec: &DenoiseSpec) -> Option<Rgb3
         return None;
     }
     let factor = (header.width / w).min(header.height / h).max(1);
-    let encoded = product::read(&spec.product, &spec.key, factor).ok()?;
+    let encoded = noted(spec, product::read(&spec.product, &spec.key, factor))?;
     let encoded = if (encoded.width, encoded.height) == (w, h) { encoded } else { lcc_raster::resample::resize(&encoded, w, h, Filter::Mitchell) };
     let linear = encoded.map(|p| p.map(lcc_color::transfer::srgb_to_linear));
     let m = lcc_codecs::SourceSpace::named(lcc_codecs::NamedSpace::Srgb, lcc_codecs::SpaceOrigin::Untagged).to_working().to_f32();
@@ -1226,7 +1455,7 @@ fn source_placement(
 }
 
 /// [`source_placement`] from the parts of a raw's facts it reads (the decode's and a header read's alike).
-fn placement_from(
+pub(crate) fn placement_from(
     a: lcc_raw::Rect,
     crop: lcc_raw::Rect,
     orientation: lcc_geom::Orientation,
@@ -1235,8 +1464,7 @@ fn placement_from(
 ) -> lcc_raw::gaintable::SourcePlacement {
     let (aw, ah) = (a.width.max(1) as f64, a.height.max(1) as f64);
     // (the default crop within the active area, the whole area without one: `RawImage::develop_crop`)
-    let c = crop.clipped(a.width, a.height);
-    let c = if c.width == 0 || c.height == 0 { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = crop.default_crop(a.width, a.height, 1);
     let rect = [c.x as f64 / aw, c.y as f64 / ah, c.width as f64 / aw, c.height as f64 / ah];
     let window = window.filter(|w| Some(w.size) == full_active);
     lcc_raw::gaintable::SourcePlacement { active_size: full_active, window, ..lcc_raw::gaintable::SourcePlacement::new(rect, orientation) }
@@ -1421,7 +1649,6 @@ pub fn fs_preview_loader() -> PreviewLoader {
 /// What [`preview_window`] read from a file, so a caller can see what a preview cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRead {
-    /// Bytes read.
     pub read: u64,
     /// The file's size.
     pub total: u64,
@@ -1571,8 +1798,10 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
                     let Some(dst) = buf.get_mut(a..b) else { return Ok(None) };
                     file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
                     file.read_exact(dst).map_err(|e| format!("{path}: {e}"))?;
-                    loaded.insert(start, end);
                 }
+                // all of the round's ranges in one merge: an insert apiece moves every span after it (a file of a
+                // million strips names a million ranges a round)
+                loaded.extend(ranges.spans().iter().copied());
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 // the plan loads every preview's strips, so the JPEG picked for `max_edge` is the whole file's pick
@@ -1731,6 +1960,14 @@ pub fn fs_reduced_loader() -> ReducedLoader {
     Arc::new(|path: &str, max_edge: usize, options: LoadOptions| fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, options.at(path))))
 }
 
+/// The filesystem loader of the loupe's quick picture: [`load_vec_reduced_only`] of the file, gated like
+/// [`fs_hooks`]' loader.
+pub fn fs_draft_loader() -> ReducedLoader {
+    Arc::new(|path: &str, max_edge: usize, options: LoadOptions| {
+        fs_load(path, max_edge, |bytes| load_vec_reduced_only(bytes, max_edge, options.at(path)))
+    })
+}
+
 /// Bytes per pixel a plain (non-raw) decode holds at its peak: the 8-bit samples plus the whole image widened to
 /// float (13 for grey, 15 for RGB; measured in #1476). 16-bit samples add a few more.
 const DECODE_BYTES_PER_PIXEL: u64 = 18;
@@ -1826,6 +2063,7 @@ impl crate::Session {
         let (l, p) = fs_hooks();
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
+        self.media.draft_loader = Some(fs_draft_loader());
         self.media.file_probe = Some(p);
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
@@ -2561,7 +2799,7 @@ pub(crate) mod tests {
         let key = "synthetic-color-finish";
         let path = dir.join("same.lcdn");
         product::write(&path, &camera_rgb, key).unwrap();
-        let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+        let spec = DenoiseSpec { product: path, key: key.into(), ..Default::default() };
         let (ordinary, _) = load_bytes(&bytes, 2048).unwrap();
         let (plain, cached, _) = load_vec_pair(bytes, 2048, &spec, LoadOptions::default()).unwrap();
         assert_eq!(plain.data, ordinary.data, "requesting a twin must not change the ordinary path");
@@ -2842,7 +3080,7 @@ pub(crate) mod tests {
         let mut raw = lcc_raw::decode(&plain).unwrap();
         raw.color.profile.tone_curve = lcc_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
         let before = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
-        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let corrected = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         let (before, expected) = load_bytes(&before, 64).unwrap();
         let (after, info) = load_bytes(&corrected, 64).unwrap();
@@ -2880,8 +3118,8 @@ pub(crate) mod tests {
         };
         let plain = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         raw.opcodes.list3 = vec![
-            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
         ];
         let t = lcc_raw::color::camera_transform(&raw, lcc_raw::color::as_shot_white_xy(&raw));
         let corrected = raw.develop(lcc_raw::Method::Bilinear).unwrap();
@@ -3509,6 +3747,7 @@ pub(crate) mod tests {
         // agents see it
         let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
         assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
+        assert_eq!(q["photos"][0]["path"], json!(path.to_string_lossy()), "the result names the file: {q}");
         let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
         assert_eq!(i["preview_only"], json!(why), "{i}");
         // a library reopen keeps it
@@ -3753,76 +3992,52 @@ pub(crate) mod tests {
         assert!(preview_reason(cr3, RawError::Corrupt("bad".into())).is_ok_and(|w| w.starts_with("CR3 ")));
     }
 
+    /// A raw, browsed in the Import tab or imported, shows only renders in the loupe and the grid: never its camera
+    /// JPEG nor a draft made from it. Once rendered, the loupe shows the cached render (any size), the grid its cached
+    /// thumbnail, and after an edit the latest render with a look close enough.
     #[test]
-    fn quick_jobs_show_embedded_previews_then_cached_renders() {
+    fn quick_jobs_show_only_renders_then_cached_ones() {
         use crate::media::QuickSource;
-        let dir = std::env::temp_dir().join(format!("lc-quick-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.cr3");
-        std::fs::write(&path, cr3_with_preview(96, 64)).unwrap();
-        let mut s = crate::Session::new().with_fs();
-        let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
-        let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-        // loupe: an unedited raw opens on its embedded preview…
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Embedded));
-        let img = q.rendered.unwrap().image;
-        assert_eq!((img.width, img.height), (96, 64));
-        // …and once the loupe has rendered it, on that render (any size)
-        let full = s.loupe_job(id, 48, 32, true).unwrap().run();
-        assert!(full.rendered.is_ok() && full.quick.is_none());
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Cached));
-        assert_eq!(q.rendered.unwrap().image.width, 48);
-        // grid: embedded first, then the real thumbnail (final, with the thumbnail job's key)
-        let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Embedded), job.key));
-        drop(job.clone().run());
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Cached));
-        // an edited raw never shows its camera JPEG (unedited, uncropped), nor a render made as
-        // shot: the fast draft with its settings…
-        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.3})).unwrap();
-        let job = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Draft));
-        assert!(!s.embedded_thumb_is_final(s.catalog.photo(id).unwrap()));
-        // …and once an edit of it is rendered, that render, with the settings before the next edit
-        drop(job.clone().run());
-        let full = s.loupe_job(id, 48, 32, true).unwrap().run();
-        assert!(full.rendered.is_ok());
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.6})).unwrap();
-        let job = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Last));
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Last));
-        assert_eq!(q.rendered.unwrap().image.width, 48, "the loupe's last render");
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 3.0})).unwrap();
-        let far = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&far).unwrap().run().quick, Some(QuickSource::Draft), "a look far from the last render");
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.6})).unwrap();
-        // a raw edited before anything of it was rendered: a fast draft with its settings from the
-        // camera JPEG, in the grid and the loupe (cropped as edited, never the camera JPEG itself)
-        s.media.rendered.clear();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Draft), job.key));
-        assert!(q.rendered.is_ok());
-        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
-        d.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 };
-        s.set_develop(id, d, "Crop").unwrap();
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Draft));
-        let img = q.rendered.unwrap().image;
-        assert!(img.width * 2 < img.height * 2 && img.width > 0, "the crop applied: {}x{}", img.width, img.height);
-        let _ = std::fs::remove_dir_all(&dir);
+        let camera = |q: &crate::media::QuickJob| q.embedded.is_some() || q.draft.is_some();
+        for local in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lc-quick-{}-{local}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.cr3");
+            std::fs::write(&path, cr3_with_preview(96, 64)).unwrap();
+            let mut s = crate::Session::new().with_fs();
+            let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+            let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+            s.catalog.apply(lcc_catalog::Op::SetLocal { id, local }).unwrap();
+            // loupe: before any render, no camera JPEG
+            let q = s.quick_view_job(id, 1600, true).unwrap();
+            assert!(!camera(&q), "local {local}: the loupe's first picture is a render");
+            assert!(!matches!(q.run().quick, Some(QuickSource::Embedded | QuickSource::Draft)), "local {local}");
+            // …and once the loupe has rendered it, that render (any size)
+            let full = s.loupe_job(id, 48, 32, true).unwrap().run();
+            assert!(full.rendered.is_ok() && full.quick.is_none());
+            let q = s.quick_view_job(id, 1600, true).unwrap().run();
+            assert_eq!(q.quick, Some(QuickSource::Cached), "local {local}");
+            assert_eq!(q.rendered.unwrap().image.width, 48);
+            // grid: the thumbnail is rendered (no camera JPEG first), then served from the cache
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)), "local {local}: the grid's");
+            assert!(job.clone().run().rendered.is_ok());
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)));
+            // an edit: never a draft from the camera JPEG; the latest render with a close look stands in
+            s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.3})).unwrap();
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)), "local {local}: an edit's grid stand-in");
+            assert!(!s.quick_view_job(id, 1600, true).is_some_and(|q| camera(&q)), "local {local}: an edit's loupe stand-in");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
-    /// Issue #1448: the grid renders nothing behind an unedited raw's quick thumbnail, so when the
-    /// embedded preview can't be read (and nothing is cached) the quick job itself must render the
-    /// raw, or the cell stays empty for good ("no quick preview").
+    /// Issue #1448: a raw's grid cell must never stay empty. No view shows the camera JPEG first, so the grid renders
+    /// the raw's thumbnail itself, whether or not its embedded preview can be read.
     #[test]
-    fn a_quick_thumbnail_without_an_embedded_preview_renders_the_raw() {
-        use crate::media::QuickSource;
+    fn a_raw_thumbnail_is_rendered_whether_or_not_its_preview_reads() {
         let dir = std::env::temp_dir().join(format!("lc-quick-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.cr3");
@@ -3830,19 +4045,22 @@ pub(crate) mod tests {
         let mut s = crate::Session::new().with_fs();
         let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
         let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        // (browsed, not imported)
+        s.catalog.apply(lcc_catalog::Op::SetLocal { id, local: true }).unwrap();
         s.media.preview_loader = Some(std::sync::Arc::new(|_: &str, _| None));
+        assert!(!s.embedded_thumb_is_final(s.catalog.photo(id).unwrap()), "the grid queues the render");
         let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Small), job.key));
+        assert!(s.quick_thumb_job(&job).is_none(), "nothing stands in: the render is the first picture");
+        let q = job.run();
         assert!(q.rendered.is_ok(), "{:?}", q.rendered.err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An unedited raw's grid thumbnail is its camera JPEG, never rendered: that JPEG is what the photo keeps showing
-    /// once its original is missing and an update has changed the thumbnails' keys; with the file back, the camera
-    /// JPEG is read from it again.
+    /// An imported raw's grid thumbnail is its render (never its camera JPEG): that render is what the photo keeps
+    /// showing once its original is missing and an update has changed the thumbnails' keys; with the file back, the
+    /// thumbnail is rendered from it again.
     #[test]
-    fn a_missing_raw_keeps_its_camera_jpeg_thumbnail_through_an_update() {
+    fn a_missing_raw_keeps_its_thumbnail_through_an_update() {
         use crate::media::QuickSource;
         let dir = std::env::temp_dir().join(format!("lc-kept-raw-{}", std::process::id()));
         let (src, lib) = (dir.join("card"), dir.join("lib"));
@@ -3856,7 +4074,8 @@ pub(crate) mod tests {
             let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
             let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
             let job = s.thumb_job(id, 128).unwrap();
-            assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Embedded));
+            assert!(s.quick_thumb_job(&job).is_none(), "an imported raw's first thumbnail is its render");
+            assert!(job.run().rendered.is_ok());
             let t = std::time::Instant::now();
             while s.media.rendered.queued_bytes() > 0 && t.elapsed() < std::time::Duration::from_secs(30) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3870,16 +4089,16 @@ pub(crate) mod tests {
         s.open_library(&lib, false).unwrap();
         s.media.thumb_version += crate::media::KEPT_VERSIONS + 1;
         let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
+        let q = job.clone().run();
         assert_eq!((q.quick, q.placement), (Some(QuickSource::Kept), None), "the kept thumbnail, claiming no placement");
-        let img = q.rendered.expect("the kept camera JPEG").image;
-        assert_eq!((img.width, img.height), (96, 64), "the camera JPEG it showed before");
-        // the card is back with another picture in the file: its camera JPEG is read again
+        let img = q.rendered.expect("the kept thumbnail").image;
+        assert_eq!(img.width.max(img.height), 128, "the thumbnail it showed before");
+        // the card is back with another picture in the file: its thumbnail is rendered from it again
         std::fs::rename(dir.join("card-out"), &src).unwrap();
         std::fs::write(&path, cr3_with_preview(80, 40)).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Embedded));
-        assert_eq!(q.rendered.unwrap().image.width, 80, "read from the file, not the kept thumbnail");
+        let q = job.run();
+        assert_ne!(q.quick, Some(QuickSource::Kept), "read from the file, not the kept thumbnail");
+        assert!(q.rendered.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,7 +1,3 @@
-//! Control-surface icons (`assets/surface-icons`, the same pack the surface plugins draw on keys)
-//! as egui textures, for Settings ▸ Controls and the on-screen readout. Rasterised once per name
-//! and size and kept for the session.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -9,21 +5,17 @@ use lcc_surface as ls;
 
 type Cache = Arc<Mutex<HashMap<(String, u32), Option<egui::TextureHandle>>>>;
 
-/// The most icon textures kept (names × sizes); beyond it the cache starts over.
 const MAX_CACHED: usize = 1024;
 
 fn cache(ctx: &egui::Context) -> Cache {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(egui::Id::new("surfaceIcons")).clone())
 }
 
-/// Rasterise an SVG to `px` × `px` straight RGBA (`None`: not an SVG resvg reads).
 #[cfg(target_arch = "wasm32")]
 pub fn rasterize(_svg: &str, _px: u32) -> Option<egui::ColorImage> {
-    // the browser build has no control surfaces (and no SVG rasteriser)
     None
 }
 
-/// Rasterise an SVG to `px` × `px` straight RGBA (`None`: not an SVG resvg reads).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rasterize(svg: &str, px: u32) -> Option<egui::ColorImage> {
     let px = px.clamp(8, 512);
@@ -38,13 +30,12 @@ pub fn rasterize(svg: &str, px: u32) -> Option<egui::ColorImage> {
     let dx = (px as f32 - w * s) / 2.0;
     let dy = (px as f32 - h * s) / 2.0;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_row(s, 0.0, 0.0, s, dx, dy), &mut pixmap.as_mut());
-    // tiny-skia keeps premultiplied alpha, as egui's textures do
+
     let pixels: Vec<egui::Color32> =
         pixmap.pixels().iter().map(|p| egui::Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha())).collect();
     Some(egui::ColorImage { size: [px as usize, px as usize], source_size: egui::vec2(px as f32, px as f32), pixels })
 }
 
-/// The texture of icon `name` at `points` (sized for the screen's pixels).
 pub fn texture(ctx: &egui::Context, name: &str, points: f32) -> Option<egui::TextureHandle> {
     let svg = ls::icons::svg(name)?;
     let px = (points * ctx.pixels_per_point()).round().clamp(8.0, 512.0) as u32;
@@ -61,12 +52,10 @@ pub fn texture(ctx: &egui::Context, name: &str, points: f32) -> Option<egui::Tex
     tex
 }
 
-/// Paint icon `name` into `rect` (nothing when there's no such icon).
 pub fn paint(ui: &egui::Ui, name: &str, rect: egui::Rect, tint: egui::Color32) -> bool {
     paint_with(ui.ctx(), ui.painter(), name, rect, tint)
 }
 
-/// [`paint`] with any painter (the readout draws on its own layer).
 pub fn paint_with(ctx: &egui::Context, painter: &egui::Painter, name: &str, rect: egui::Rect, tint: egui::Color32) -> bool {
     let side = rect.width().min(rect.height());
     let Some(t) = texture(ctx, name, side) else { return false };
@@ -87,15 +76,13 @@ mod tests {
         assert!(img.pixels.iter().any(|p| p.a() > 0), "something is drawn");
         assert!(rasterize("not svg", 32).is_none());
         assert!(rasterize("<svg xmlns='http://www.w3.org/2000/svg' width='0' height='0'/>", 32).is_none());
-        // every icon of the pack reads
+
         for n in ls::icons::names() {
             assert!(rasterize(ls::icons::svg(n).unwrap_or_default(), 16).is_some(), "{n}");
         }
     }
 }
 
-/// Where an icon really draws, in its own viewBox units, found on a canvas twice its size (so a
-/// drawing that spills over the viewBox shows): (left, top, right, bottom, viewBox width, height).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn drawn_box(svg: &str) -> Option<(f32, f32, f32, f32, f32, f32)> {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
@@ -105,7 +92,7 @@ pub fn drawn_box(svg: &str) -> Option<(f32, f32, f32, f32, f32, f32)> {
     }
     let px = 256u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
-    // the viewBox in the middle half of the canvas
+
     let s = (px as f32 / 2.0) / w.max(h);
     let off = px as f32 / 4.0;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_row(s, 0.0, 0.0, s, off, off), &mut pixmap.as_mut());
@@ -128,8 +115,7 @@ pub fn drawn_box(svg: &str) -> Option<(f32, f32, f32, f32, f32, f32)> {
 
 #[cfg(test)]
 mod placement {
-    /// Every icon draws fully inside its key with a margin, horizontally centred, and not tiny:
-    /// the keys show the whole drawing at about the same size (`assets/surface-icons`).
+
     #[test]
     fn every_icon_is_inside_centred_and_full_size() {
         let mut bad = Vec::new();

@@ -50,7 +50,6 @@ fn file_store_round_trip_and_wrong_passphrase() {
     assert!(!s.delete(&Key::new("other", "x")).unwrap());
     assert_eq!(s.get(&key).unwrap().unwrap().expose(), SECRET);
 
-    // the file never holds the plaintext
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(!raw.contains(SECRET) && !raw.contains("photos.home"));
     #[cfg(unix)]
@@ -72,7 +71,6 @@ fn hostile_files_are_errors() {
     s.set(&Key::new("a", "b"), &Secret::new("v")).unwrap();
     let good = std::fs::read_to_string(&path).unwrap();
 
-    // flipped ciphertext byte
     let mut env: serde_json::Value = serde_json::from_str(&good).unwrap();
     let data = env["data"].as_str().unwrap().to_string();
     let flipped = format!("{}{}", if data.starts_with('0') { "1" } else { "0" }, &data[1..]);
@@ -80,7 +78,6 @@ fn hostile_files_are_errors() {
     std::fs::write(&path, env.to_string()).unwrap();
     assert_eq!(FileStore::open(&path, &pass).unwrap_err(), CredError::WrongPassphrase);
 
-    // absurd KDF cost
     let mut env: serde_json::Value = serde_json::from_str(&good).unwrap();
     env["m_kib"] = (u32::MAX).into();
     std::fs::write(&path, env.to_string()).unwrap();
@@ -109,7 +106,6 @@ fn secrets_never_reach_debug_output_or_logs() {
     s.delete(&key).unwrap();
     let wrong = FileStore::open(&path, &Secret::new("nope")).err();
     let debug = format!("{s:?} {got:?} {wrong:?}");
-    // the OS store may or may not exist here; either way its output must not leak
     let os = os_store().map(|st| st.name()).map_err(|e| e.to_string());
     let logs = LOGS.lock().unwrap().clone();
     assert!(logs.contains("credentials: stored a secret"), "logging works: {logs}");
@@ -127,7 +123,6 @@ fn file_written_with_other_kdf_cost_survives_updates() {
     let path = dir.join("c.json");
     let pass = Secret::new("p");
     FileStore::open(&path, &pass).unwrap().set(&Key::new("a", "b"), &Secret::new("v")).unwrap();
-    // re-encrypt the store under a cheaper cost, as another build or version might have written it
     let mut env: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let salt_hex = env["salt"].as_str().unwrap().to_string();
     let salt: Vec<u8> = (0..salt_hex.len() / 2).map(|i| u8::from_str_radix(&salt_hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
@@ -151,7 +146,6 @@ fn file_written_with_other_kdf_cost_survives_updates() {
     let s = FileStore::open(&path, &pass).unwrap();
     assert_eq!(s.get(&Key::new("a", "b")).unwrap().unwrap().expose(), "v");
     s.set(&Key::new("c", "d"), &Secret::new("w")).unwrap();
-    // reopening must still work: the saved header has to describe the key actually used
     let again = FileStore::open(&path, &pass).unwrap();
     assert_eq!(again.get(&Key::new("a", "b")).unwrap().unwrap().expose(), "v");
     assert_eq!(again.get(&Key::new("c", "d")).unwrap().unwrap().expose(), "w");
@@ -169,7 +163,6 @@ fn wrong_passphrase_leaves_the_file_untouched() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Exercises the real keychain only when asked (it may prompt or touch the user's keyring).
 #[test]
 fn os_store_round_trip_when_enabled() {
     if std::env::var_os("LCC_TEST_OS_KEYCHAIN").is_none() {

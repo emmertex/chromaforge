@@ -1,6 +1,4 @@
-//! Convert to DNG: a raw photo's original is re-encoded as a lossless DNG (its develop settings
-//! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
-//! disk; undo relinks the photo to it.
+//! Convert to DNG: re-encodes raw original as lossless DNG (with XMP) next to it and relinks; undo relinks back to original.
 
 use std::path::Path;
 
@@ -19,24 +17,12 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
-/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
-/// returns the new path. An empty `packet` writes no XMP.
-///
-/// The DNG is checked before anyone relies on it (Convert to DNG relinks the photo to it, Copy as
-/// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
-/// written to a temp file, synced, read back identical and only then given its name — never
-/// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
+/// Writes lossless DNG for `path` (with `packet` XMP if non-empty) to a temp file, verifies round-trip decode + read-back, then atomically renames.
 pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
     write_dng_with(s.media.file_bytes.as_ref(), path, packet)
 }
 
-/// [`write_dng_with`] without the session (imports convert on a worker thread).
-///
-/// The raw is read as any media file (a regular file of at most
-/// [`crate::bounded_read::MAX_MEDIA_BYTES`]). Run as an I/O scheduler job (Copy as DNG, where the
-/// raw is the copy just made), its reads and writes count as progress on the destination, the
-/// decode, encode and check between them as computing, and the DNG's flush as flushing (§5.2 of
-/// the I/O spec).
+/// [`write_dng_for`] without session (for worker-thread imports); reports I/O scheduler phases (§5.2).
 pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
     write_dng_to(file_bytes, path, packet, &mut dng_names(path))
 }
@@ -60,8 +46,12 @@ pub(crate) fn write_dng_to(
         let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
         crate::camera_preview::with_starting_colour(&mut raw, &bytes);
         drop(bytes);
+        // the raw's own geometry is written as it is, so its look (a gain table map included) goes with it whole: `write_dng`
+        // takes it through `for_picture(ActiveArea)`
+        // (a raw whose opcode lists were damaged or too long to be read whole is refused here, `RawError::OpcodesUnread`: the
+        // copy would silently lose the opcodes that were not read; nothing is written and the original is untouched)
         let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{path}: {e}"))?;
         check_written(&raw, &dng, path)?;
         dng
     };
@@ -71,11 +61,6 @@ pub(crate) fn write_dng_to(
     Ok(out.to_string_lossy().to_string())
 }
 
-/// Check that `dng`, written from `raw`, decodes to the same raw data: size, samples per pixel and every sample (floats by
-/// their bits). The DNG is read back with [`lcc_raw::decode_unlifted`], the samples as stored: [`lcc_raw::decode`] raises a
-/// colour that piles up below the white level to the white (the saturation lift), so for a raw with a channel that clips
-/// early (a Nikon whose white comes from the data) it is not the samples that were written, and comparing that with the raw
-/// refused a conversion that was right.
 fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result::Result<(), String> {
     let back = lcc_raw::decode_unlifted(dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
     let same = match (&back.data, &raw.data) {
@@ -88,10 +73,6 @@ fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result
     }
     Ok(())
 }
-
-/// The DNG's write as the thread's I/O job sees it: bytes written and read back on the
-/// destination, and the temp file's flush as [`crate::memory::while_flushing`], as a copy's own
-/// flush is (a large DNG flushed to a slow drive or a share is not a stall).
 struct JobWrites;
 
 impl lcc_catalog::safe_file::WriteProgress for JobWrites {
@@ -191,9 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// Edit in an external editor, the engine half: render the photo with its edits as a 16-bit
-/// TIFF (or PSD, or 8-bit) next to the original (`<name>-Edit.tif`, never overwriting), add it to
-/// the library and stack it on top of the original. The host opens the file in the editor.
+/// Render edit copy next to original (`<name>-Edit.tif`), import, and stack on top; host opens file.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let mut ids = s.targets(p)?;
@@ -238,11 +217,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
 }
 
-/// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
 const MAX_EDIT_COPIES: usize = 50;
 
-/// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
-/// photo into `dir`), added to the library and stacked on top of the original, expanded.
 fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate::export::ExportOptions, cmd: &'static str) -> Result<Value> {
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, format!("no photo {}", id.0)))?;
     let dir = match &ph.source {
@@ -724,7 +700,7 @@ fn flat_field(s: &mut Session, p: &Value) -> Result<Value> {
             crate::camera_preview::with_starting_colour(&mut raw, &bytes);
             drop(bytes);
             lcc_raw::flatfield::apply(&ff, &mut raw).map_err(|e| format!("{path}: {e}"))?;
-            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| e.to_string())?;
+            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| format!("{path}: {e}"))?;
             lcc_raw::decode(&dng).map_err(|e| format!("{path}: the corrected DNG doesn't decode ({e})"))?;
             let pp = Path::new(&path);
             let dir = pp.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -775,15 +751,18 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!(
-            "photo.reload",
-            "Reload from Disk",
-            ["Photo", "File"],
-            None,
-            "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded, failed: [{id, error}] (files that couldn't be read, left unchanged)}",
-            has_selection,
-            reload
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reload",
+                "Reload from Disk",
+                ["Photo", "File"],
+                None,
+                "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded, failed: [{id, error}] (files that couldn't be read, left unchanged)}",
+                has_selection,
+                reload
+            )
+        },
         cmd!(
             "photo.editExternal",
             "Edit Copy for External Editor",
@@ -1234,6 +1213,62 @@ mod tests {
         assert!(got.as_ref().is_err_and(|e| e.contains("not a regular file")), "{got:?}");
         assert!(!dir.join("a.dng").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Convert / Copy as DNG writes the raw's own geometry as it is, so the gain table map of a raw that carries one (positioned
+    /// on its active area) goes into the DNG with the rest of its look, and a raw without one gets none.
+    #[test]
+    fn a_converted_dng_keeps_the_gain_table_map() {
+        let dir = crate::tests_xmp::temp_dir("convert-gain-map");
+        let (with, map) = crate::tests_xmp::synthetic_dng_with_gain_table_map();
+        let source = dir.join("a.nef");
+        std::fs::write(&source, &with).unwrap();
+        let out = write_dng_with(None, &source.to_string_lossy(), String::new()).unwrap();
+        let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "the map is kept");
+        let plain = dir.join("b.nef");
+        std::fs::write(&plain, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let out = write_dng_with(None, &plain.to_string_lossy(), String::new()).unwrap();
+        assert!(lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap().color.profile.gain_table_map.is_none(), "no map in, none out");
+    }
+
+    /// Convert / Copy as DNG / the import's conversion / a plug-in's `convert.toDng` all write through [`write_dng_with`]: a raw
+    /// whose opcode list was cut by the reader (past its cap of 4096 opcodes, or truncated) is refused with the message that
+    /// says what is wrong and that the original is untouched, and nothing is written; the boundary is the first opcode not read
+    /// (4095 and 4096 are converted, 4097 is not). The source is byte for byte what it was and the folder holds no other file.
+    #[test]
+    fn a_raw_whose_opcode_list_was_not_read_whole_is_not_converted() {
+        let dir = crate::tests_xmp::temp_dir("convert-unread");
+        let base = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        for (what, ops, declared, unread) in [
+            ("one below the cap", 4095, None, 0usize),
+            ("exactly the cap", 4096, None, 0),
+            ("one past the cap", 4097, None, 1),
+            ("truncated", 3, Some(10u32), 7),
+        ] {
+            let sub = dir.join(what.replace(' ', "-"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let source = sub.join("a.nef");
+            let bytes = crate::tests_xmp::with_opcode_list3(&base, ops, declared);
+            std::fs::write(&source, &bytes).unwrap();
+            let path = source.to_string_lossy().to_string();
+            let got = write_dng_with(None, &path, String::new());
+            let mut names: Vec<String> = std::fs::read_dir(&sub).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            if unread == 0 {
+                let out = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(names, ["a.dng", "a.nef"], "{what}");
+                let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+                assert_eq!((back.opcodes.list3.len(), back.opcodes.unread), (ops, 0), "{what}");
+            } else {
+                let e = got.expect_err(what);
+                assert!(e.starts_with(&format!("{path}: ")), "{what}: names the file: {e}");
+                assert!(e.contains(&format!("{unread} of its opcodes could not be read")), "{what}: {e}");
+                assert!(e.contains("damaged or longer than") && e.contains("original file is untouched"), "{what}: {e}");
+                assert_eq!(names, ["a.nef"], "{what}: nothing is left behind");
+                assert_eq!(std::fs::read(&source).unwrap(), bytes, "{what}: the raw is untouched");
+            }
+        }
     }
 
     /// A 64 x 64 RGGB mosaic (12-bit, black 528) whose samples stop at `clip`: a sensor that saturates before its stated white.

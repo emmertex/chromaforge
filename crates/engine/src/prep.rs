@@ -155,7 +155,6 @@ impl PrepSettings {
         if p.scope == Scope::OnScreen { 0 } else { usize::from(p.eye_ahead) }
     }
 
-    /// The scope that applies in `mode`.
     pub fn scope(&self, mode: Mode) -> Scope {
         match mode {
             Mode::Develop => self.develop.scope,
@@ -237,7 +236,6 @@ const RESYNC_QUIET_MS: u64 = 600;
 /// The background preparation's state in a session.
 #[derive(Default)]
 pub struct PrepState {
-    /// App-wide settings.
     pub app: PrepSettings,
     /// This library's own (`None`: it uses the app-wide ones).
     pub library: Option<PrepSettings>,
@@ -355,7 +353,6 @@ impl PrepState {
         self.settle.unwrap_or(if cfg!(test) { std::time::Duration::ZERO } else { SETTLE_AFTER })
     }
 
-    /// The settings in use.
     pub fn settings(&self) -> PrepSettings {
         self.library.unwrap_or(self.app)
     }
@@ -936,7 +933,12 @@ impl Session {
     /// Whether the photos changed off screen are to be rendered again now: there are some, no edit
     /// is in progress and nothing changed for a moment.
     fn resync_due(&self) -> bool {
-        !self.prep.changed.is_empty() && self.interaction.is_none() && clock_ms().saturating_sub(self.prep.changed_at) >= RESYNC_QUIET_MS
+        // (not while Smooth Skin / teeth analyses are still being stored: each changes its photo, so the running build
+        // would restart for every photo and never get on; one pass after the last)
+        !self.prep.changed.is_empty()
+            && self.interaction.is_none()
+            && !self.segmenter.analyses_in_flight()
+            && clock_ms().saturating_sub(self.prep.changed_at) >= RESYNC_QUIET_MS
     }
 
     /// Render the previews of the photos changed off screen again, nearest the photo on screen
@@ -1005,7 +1007,6 @@ impl Session {
 mod tests {
     use super::*;
 
-    /// A session (no library) holding `n` photos.
     fn photos(n: usize) -> Session {
         let mut s = Session::new();
         for i in 0..n {

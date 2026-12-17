@@ -188,12 +188,10 @@ pub fn reorder(list: &[PanelId], p: PanelId, slot: usize) -> Option<Vec<PanelId>
     Some(out)
 }
 
-/// The window edge a side's panels sit on: a module's declared left column (Library's, Develop's)
-/// is drawn on the left, any other group of panels on the right. Callers pass the module's own
-/// declared list, so which list it is tells the two sides apart (by content: a `const` slice has
-/// no guaranteed single address, so `std::ptr::eq` could miss it).
+/// Window edge a side's panels sit on: a module's declared left column (Library/Develop/Map) is left, any other
+/// group right. Compared by content: a `const` slice has no guaranteed single address, so `std::ptr::eq` could miss.
 fn side_edge(side: &[PanelId]) -> crate::module::Edge {
-    let left = side == crate::module::LIBRARY_LEFT || side == crate::module::DEVELOP_LEFT;
+    let left = side == crate::module::LIBRARY_LEFT || side == crate::module::DEVELOP_LEFT || side == crate::module::MAP_LEFT;
     if left { crate::module::Edge::Left } else { crate::module::Edge::Right }
 }
 
@@ -262,16 +260,15 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
     let reserve = if app.ui.left_panel { crate::state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
     let declared = crate::module::get(app.ui.module).right_panels();
-    let resized = super::resizable_side(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, reserve, |ui| {
+    let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, reserve, |ui| {
         // Library: Sync Metadata / Sync Settings under the panels, as Lightroom Classic has them
         let full = ui.available_rect_before_wrap();
         let bar = egui::Rect::from_min_max(pos2(full.left(), full.bottom() - 44.0), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| library_sync_bar(app, ui, bar));
         let mut rest = egui::Rect::from_min_max(full.min, pos2(full.right(), bar.top()));
-        // the histogram pinned above the scrolling panels, as in Develop's Edit panel
-        if app.ui.histogram
-            && let Some(id) = app.session.active()
-        {
+        // the histogram pinned above the scrolling panels, as in Develop's Edit panel (folded or
+        // floating: the bar that brings it back)
+        if let Some(id) = app.session.active() {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 super::edit::pinned_histogram(app, ui, id);
@@ -301,8 +298,8 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
             });
         });
     });
-    if let Some(w) = resized {
-        app.ui.right_width = w;
+    if let Some(d) = drag {
+        app.ui.set_side_width(false, d);
     }
 }
 
@@ -360,5 +357,20 @@ mod tests_ordered {
         );
         app.ui.panel_order.clear();
         assert_eq!(ordered(&app, crate::module::LIBRARY_RIGHT), crate::module::LIBRARY_RIGHT);
+    }
+}
+
+#[cfg(test)]
+mod side_edge_tests {
+    use crate::module::{DEVELOP_LEFT, Edge, LIBRARY_LEFT, MAP_LEFT};
+
+    /// Header-menu hiding mode follows the column's own edge: every module's left column is `Left`, so a pick in
+    /// Map's column never changes the right one.
+    #[test]
+    fn every_modules_left_column_is_the_left_edge() {
+        for side in [LIBRARY_LEFT, DEVELOP_LEFT, MAP_LEFT] {
+            assert_eq!(super::side_edge(side), Edge::Left, "{side:?} is a left column");
+        }
+        assert_eq!(super::side_edge(&[crate::module::PanelId::Keywording]), Edge::Right);
     }
 }

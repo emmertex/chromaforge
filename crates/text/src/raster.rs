@@ -1,7 +1,3 @@
-//! Anti-aliased path rasterizer: exact signed-area accumulation (the "font-rs" technique), f32
-//! coverage, nonzero-ish fill (|winding| clamped to 1). Curves are flattened to lines.
-
-/// A 2D affine map `[a c e; b d f]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Xform(pub [f64; 6]);
 
@@ -11,25 +7,21 @@ impl Xform {
         let [a, b, c, d, e, f] = self.0;
         (a * x + c * y + e, b * x + d * y + f)
     }
-    /// `self ∘ o` (apply `o` first).
     pub fn mul(&self, o: &Xform) -> Xform {
         let [a, b, c, d, e, f] = self.0;
         let [oa, ob, oc, od, oe, of] = o.0;
         Xform([a * oa + c * ob, b * oa + d * ob, a * oc + c * od, b * oc + d * od, a * oe + c * of + e, b * oe + d * of + f])
     }
-    /// Largest scale factor (for flattening tolerance).
     pub fn max_scale(&self) -> f64 {
         let [a, b, c, d, ..] = self.0;
         (a * a + b * b).sqrt().max((c * c + d * d).sqrt())
     }
 }
 
-/// Receives flattened line segments.
 pub trait LineSink {
     fn line(&mut self, p0: (f64, f64), p1: (f64, f64));
 }
 
-/// Collects the bounding box of everything drawn.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bounds {
     pub rect: Option<[f64; 4]>,
@@ -60,7 +52,6 @@ impl LineSink for Coverage {
     }
 }
 
-/// Adds a transformed axis-aligned rectangle.
 pub fn rect_to(sink: &mut impl LineSink, xf: &Xform, x0: f64, y0: f64, x1: f64, y1: f64) {
     let p = [xf.apply(x0, y0), xf.apply(x1, y0), xf.apply(x1, y1), xf.apply(x0, y1)];
     for i in 0..4 {
@@ -68,7 +59,6 @@ pub fn rect_to(sink: &mut impl LineSink, xf: &Xform, x0: f64, y0: f64, x1: f64, 
     }
 }
 
-/// Coverage accumulation buffer of `width × height` pixels.
 pub struct Coverage {
     pub width: usize,
     pub height: usize,
@@ -80,7 +70,6 @@ impl Coverage {
         Self { width, height, acc: vec![0.0; width * height + 2] }
     }
 
-    /// Adds a line segment (pixel coordinates, y down).
     pub fn line(&mut self, p0: (f64, f64), p1: (f64, f64)) {
         let (w, h) = (self.width as f32, self.height as f32);
         if p0.1 == p1.1 || !(p0.0.is_finite() && p0.1.is_finite() && p1.0.is_finite() && p1.1.is_finite()) {
@@ -143,7 +132,6 @@ impl Coverage {
         }
     }
 
-    /// Resolves the accumulation into per-pixel coverage in 0..=1.
     pub fn finish(self) -> Vec<f32> {
         let n = self.width * self.height;
         let mut out = Vec::with_capacity(n);
@@ -156,13 +144,11 @@ impl Coverage {
     }
 }
 
-/// Outline pen that transforms font-space points (y up) and flattens curves into a [`Coverage`].
 pub struct Pen<'a, S: LineSink> {
     pub cov: &'a mut S,
     pub xf: Xform,
     start: (f64, f64),
     last: (f64, f64),
-    /// Flattening tolerance in output pixels.
     tol: f64,
 }
 
@@ -175,7 +161,6 @@ impl<'a, S: LineSink> Pen<'a, S> {
         self.last = p;
     }
     fn segments(&self, a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> usize {
-        // Deviation of the control polygon from the chord bounds the flattening error.
         let dd = ((a.0 - 2.0 * b.0 + c.0).powi(2) + (a.1 - 2.0 * b.1 + c.1).powi(2)).sqrt();
         ((0.75 * dd / self.tol).sqrt().ceil() as usize).clamp(1, 100)
     }
@@ -247,14 +232,11 @@ mod tests {
     #[test]
     fn triangle_area_and_clipping() {
         let mut c = Coverage::new(8, 8);
-        // Right triangle partly outside on the left and bottom.
         let pts = [(-4.0, 2.0), (6.0, 2.0), (-4.0, 12.0)];
         for i in 0..3 {
             c.line(pts[i], pts[(i + 1) % 3]);
         }
         let v = c.finish();
-        // Visible part: region x in [0,6], y in [2,8] under the hypotenuse x + y <= 8.
-        // Area = ∫_{y=2}^{8} (8 - y) dy = 18.
         assert!((sum(&v) - 18.0).abs() < 1e-3, "{}", sum(&v));
         assert!(v.iter().all(|x| (0.0..=1.0).contains(x)));
     }
@@ -265,7 +247,6 @@ mod tests {
         let mut c = Coverage::new(40, 40);
         {
             let mut p = Pen::new(&mut c, Xform([1.0, 0.0, 0.0, -1.0, 20.0, 20.0]));
-            // Cubic circle approximation, r = 15.
             let (r, k) = (15.0f32, 0.552_284_8f32 * 15.0);
             p.move_to(r, 0.0);
             p.curve_to(r, k, k, r, 0.0, r);

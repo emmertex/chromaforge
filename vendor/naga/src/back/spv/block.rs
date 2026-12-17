@@ -1136,6 +1136,24 @@ impl BlockContext<'_> {
                                     self.cached[expr_handle] = id;
                                     return Ok(());
                                 }
+                                // Patch (no contraction): the matrix products are sums of
+                                // products too, so their order is written out.
+                                (Dimension::Vector, Dimension::Matrix)
+                                | (Dimension::Matrix, Dimension::Vector)
+                                | (Dimension::Matrix, Dimension::Matrix)
+                                    if self.writer.no_contraction =>
+                                {
+                                    self.write_ordered_matrix_product(
+                                        block,
+                                        id,
+                                        result_type_id,
+                                        (left_id, left_ty_inner),
+                                        (right_id, right_ty_inner),
+                                    );
+
+                                    self.cached[expr_handle] = id;
+                                    return Ok(());
+                                }
                                 (Dimension::Vector, Dimension::Matrix) => {
                                     spirv::Op::VectorTimesMatrix
                                 }
@@ -1177,6 +1195,47 @@ impl BlockContext<'_> {
                             Some(crate::ScalarKind::Float) => spirv::Op::FDiv,
                             _ => unimplemented!(),
                         },
+                        // Patch (no contraction): `OpFRem` is `a - b * trunc(a / b)` to the
+                        // driver, a multiply-add it may fuse, so it is written out.
+                        crate::BinaryOperator::Modulo
+                            if self.writer.no_contraction
+                                && left_ty_inner.scalar_kind()
+                                    == Some(crate::ScalarKind::Float) =>
+                        {
+                            let (quotient_id, whole_id, product_id) =
+                                (self.gen_id(), self.gen_id(), self.gen_id());
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FDiv,
+                                result_type_id,
+                                quotient_id,
+                                left_id,
+                                right_id,
+                            ));
+                            block.body.push(Instruction::ext_inst_gl_op(
+                                self.writer.gl450_ext_inst_id,
+                                spirv::GlslStd450Op::Trunc,
+                                result_type_id,
+                                whole_id,
+                                &[quotient_id],
+                            ));
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FMul,
+                                result_type_id,
+                                product_id,
+                                right_id,
+                                whole_id,
+                            ));
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FSub,
+                                result_type_id,
+                                id,
+                                left_id,
+                                product_id,
+                            ));
+
+                            self.cached[expr_handle] = id;
+                            return Ok(());
+                        }
                         crate::BinaryOperator::Modulo => match left_ty_inner.scalar_kind() {
                             Some(crate::ScalarKind::Float) => spirv::Op::FRem,
                             Some(crate::ScalarKind::Sint) => {
@@ -1293,6 +1352,60 @@ impl BlockContext<'_> {
                 };
 
                 let id = self.gen_id();
+
+                // Patch (no contraction): `OpDot` and the extended `Length` / `Distance` leave the
+                // order of their multiply-adds to the driver's compiler, which differs by card.
+                if self.writer.no_contraction && matches!(fun, Mf::Dot | Mf::Length | Mf::Distance)
+                {
+                    if let crate::TypeInner::Vector {
+                        size,
+                        scalar:
+                            scalar @ crate::Scalar {
+                                kind: crate::ScalarKind::Float,
+                                ..
+                            },
+                    } = *arg_ty
+                    {
+                        let scalar_type_id = self.get_numeric_type_id(NumericType::Scalar(scalar));
+                        let (left_id, right_id, sum_id) = match fun {
+                            Mf::Dot => (arg0_id, arg1_id, id),
+                            Mf::Length => (arg0_id, arg0_id, self.gen_id()),
+                            _ => {
+                                let vector_type_id =
+                                    self.get_numeric_type_id(NumericType::Vector { size, scalar });
+                                let diff_id = self.gen_id();
+                                block.body.push(Instruction::binary(
+                                    spirv::Op::FSub,
+                                    vector_type_id,
+                                    diff_id,
+                                    arg0_id,
+                                    arg1_id,
+                                ));
+                                (diff_id, diff_id, self.gen_id())
+                            }
+                        };
+                        self.write_float_dot(
+                            sum_id,
+                            scalar_type_id,
+                            left_id,
+                            right_id,
+                            size as u32,
+                            block,
+                        );
+                        if fun != Mf::Dot {
+                            block.body.push(Instruction::ext_inst_gl_op(
+                                self.writer.gl450_ext_inst_id,
+                                spirv::GlslStd450Op::Sqrt,
+                                result_type_id,
+                                id,
+                                &[sum_id],
+                            ));
+                        }
+                        self.cached[expr_handle] = id;
+                        return Ok(());
+                    }
+                }
+
                 let math_op = match fun {
                     // comparison
                     Mf::Abs => {
@@ -3085,6 +3198,226 @@ impl BlockContext<'_> {
             vector_id,
             operand_id,
         ));
+    }
+
+    /// Patch (no contraction): `result_id = ((a.x * b.x + a.y * b.y) + a.z * b.z) + a.w * b.w`.
+    fn write_float_dot(
+        &mut self,
+        result_id: Word,
+        scalar_type_id: Word,
+        arg0_id: Word,
+        arg1_id: Word,
+        size: u32,
+        block: &mut Block,
+    ) {
+        let mut sum_id = 0;
+        for index in 0..size {
+            let a_id = self.gen_id();
+            block.body.push(Instruction::composite_extract(
+                scalar_type_id,
+                a_id,
+                arg0_id,
+                &[index],
+            ));
+            let b_id = self.gen_id();
+            block.body.push(Instruction::composite_extract(
+                scalar_type_id,
+                b_id,
+                arg1_id,
+                &[index],
+            ));
+            // the first product is the first sum; the last sum is the result
+            let product_id = if size == 1 { result_id } else { self.gen_id() };
+            block.body.push(Instruction::binary(
+                spirv::Op::FMul,
+                scalar_type_id,
+                product_id,
+                a_id,
+                b_id,
+            ));
+            if index == 0 {
+                sum_id = product_id;
+                continue;
+            }
+            let id = if index == size - 1 {
+                result_id
+            } else {
+                self.gen_id()
+            };
+            block.body.push(Instruction::binary(
+                spirv::Op::FAdd,
+                scalar_type_id,
+                id,
+                sum_id,
+                product_id,
+            ));
+            sum_id = id;
+        }
+    }
+
+    /// Patch (no contraction): `result_id = (m[0] * v.x + m[1] * v.y) + …`, in column order.
+    #[allow(clippy::too_many_arguments)]
+    fn write_float_matrix_vector(
+        &mut self,
+        result_id: Word,
+        column_type_id: Word,
+        scalar_type_id: Word,
+        matrix_id: Word,
+        vector_id: Word,
+        columns: u32,
+        block: &mut Block,
+    ) {
+        let mut sum_id = 0;
+        for index in 0..columns {
+            let column_id = self.gen_id();
+            block.body.push(Instruction::composite_extract(
+                column_type_id,
+                column_id,
+                matrix_id,
+                &[index],
+            ));
+            let scale_id = self.gen_id();
+            block.body.push(Instruction::composite_extract(
+                scalar_type_id,
+                scale_id,
+                vector_id,
+                &[index],
+            ));
+            // a matrix has two columns or more, so the last sum is the result
+            let product_id = self.gen_id();
+            block.body.push(Instruction::binary(
+                spirv::Op::VectorTimesScalar,
+                column_type_id,
+                product_id,
+                column_id,
+                scale_id,
+            ));
+            if index == 0 {
+                sum_id = product_id;
+                continue;
+            }
+            let id = if index == columns - 1 {
+                result_id
+            } else {
+                self.gen_id()
+            };
+            block.body.push(Instruction::binary(
+                spirv::Op::FAdd,
+                column_type_id,
+                id,
+                sum_id,
+                product_id,
+            ));
+            sum_id = id;
+        }
+    }
+
+    /// Patch (no contraction): `vector * matrix`, `matrix * vector` and `matrix * matrix`, each
+    /// sum of products in a fixed order.
+    fn write_ordered_matrix_product(
+        &mut self,
+        block: &mut Block,
+        result_id: Word,
+        result_type_id: Word,
+        (left_id, left): (Word, &crate::TypeInner),
+        (right_id, right): (Word, &crate::TypeInner),
+    ) {
+        use crate::TypeInner as Ti;
+        match (left, right) {
+            (
+                &Ti::Matrix {
+                    columns, scalar, ..
+                },
+                &Ti::Vector { .. },
+            ) => {
+                let scalar_type_id = self.get_numeric_type_id(NumericType::Scalar(scalar));
+                self.write_float_matrix_vector(
+                    result_id,
+                    result_type_id,
+                    scalar_type_id,
+                    left_id,
+                    right_id,
+                    columns as u32,
+                    block,
+                );
+            }
+            (&Ti::Vector { size, scalar }, &Ti::Matrix { columns, .. }) => {
+                let scalar_type_id = self.get_numeric_type_id(NumericType::Scalar(scalar));
+                let column_type_id = self.get_numeric_type_id(NumericType::Vector { size, scalar });
+                let mut parts = Vec::new();
+                for index in 0..columns as u32 {
+                    let column_id = self.gen_id();
+                    block.body.push(Instruction::composite_extract(
+                        column_type_id,
+                        column_id,
+                        right_id,
+                        &[index],
+                    ));
+                    let part_id = self.gen_id();
+                    self.write_float_dot(
+                        part_id,
+                        scalar_type_id,
+                        left_id,
+                        column_id,
+                        size as u32,
+                        block,
+                    );
+                    parts.push(part_id);
+                }
+                block.body.push(Instruction::composite_construct(
+                    result_type_id,
+                    result_id,
+                    &parts,
+                ));
+            }
+            (
+                &Ti::Matrix {
+                    columns,
+                    rows,
+                    scalar,
+                },
+                &Ti::Matrix {
+                    columns: out_columns,
+                    rows: inner,
+                    ..
+                },
+            ) => {
+                let scalar_type_id = self.get_numeric_type_id(NumericType::Scalar(scalar));
+                let in_type_id = self.get_numeric_type_id(NumericType::Vector {
+                    size: inner,
+                    scalar,
+                });
+                let out_type_id =
+                    self.get_numeric_type_id(NumericType::Vector { size: rows, scalar });
+                let mut parts = Vec::new();
+                for index in 0..out_columns as u32 {
+                    let column_id = self.gen_id();
+                    block.body.push(Instruction::composite_extract(
+                        in_type_id,
+                        column_id,
+                        right_id,
+                        &[index],
+                    ));
+                    let part_id = self.gen_id();
+                    self.write_float_matrix_vector(
+                        part_id,
+                        out_type_id,
+                        scalar_type_id,
+                        left_id,
+                        column_id,
+                        columns as u32,
+                        block,
+                    );
+                    parts.push(part_id);
+                }
+                block.body.push(Instruction::composite_construct(
+                    result_type_id,
+                    result_id,
+                    &parts,
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// Build the instructions for the arithmetic expression of a dot product

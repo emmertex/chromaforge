@@ -1,6 +1,5 @@
-//! Hot-path cost of the recorder: ns per call for leaf spans (1 and 8 threads), top spans (begin + end, with a real
-//! directory) and events.
-//! usage: `cargo run --release -p lcc-diag --example bench -- [CONFIG]` (CONFIG e.g. trace, normal, critical)
+//! Hot-path recorder cost: ns/call for leaf spans (1 and 8 threads), µs/pair for top spans (real dir) and events.
+//! usage: `cargo run --release -p lcc-diag --example bench -- [CONFIG]` (e.g. trace, normal, critical)
 use lcc_diag::*;
 use std::time::Instant;
 
@@ -15,7 +14,7 @@ fn leaf_ns(threads: usize, n: u64, sub: Subsystem) -> f64 {
             });
         }
     });
-    t.elapsed().as_nanos() as f64 / n as f64 // wall per call, every thread doing n calls at once
+    t.elapsed().as_nanos() as f64 / n as f64 // Wall per call; every thread does n calls concurrently.
 }
 
 fn main() {
@@ -24,7 +23,7 @@ fn main() {
     let (config, _) = Config::parse(&cfg);
     println!("config: {cfg}, start: {:?}", start(dir.clone(), &config));
     for _ in 0..2 {
-        // warm-up pass, then the numbers
+        // Warm-up pass, then the numbers.
         leaf_ns(1, 20_000, Subsystem::Probe);
     }
     println!("leaf span, 1 thread:   {:8.1} ns/call", leaf_ns(1, 400_000, Subsystem::Probe));

@@ -1,12 +1,3 @@
-//! The grouped Template Browser shared by the Print and Slideshow modules: built-in templates, the
-//! user's templates in "User Templates" and one collapsible group per folder, with a template's
-//! context menu moving it between folders and a folder's context menu renaming or deleting it.
-//!
-//! The model (folders, names, limits) is [`lcc_engine::template_folders`]; [`folder_command`] runs
-//! the folder commands (`create`, `rename`, `delete`, `move`) for any module's template list, so a
-//! module's `*.createTemplateFolder`, `*.renameTemplateFolder`, `*.deleteTemplateFolder` and
-//! `*.moveTemplate` commands are one-liners over it.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::RichText;
@@ -16,17 +7,15 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::widgets::register;
 
-/// One template row.
 pub struct Row {
     pub name: String,
-    /// The text shown (built-in templates show in the UI language, the user's own as named).
+
     pub shown: String,
     pub builtin: bool,
-    /// The folder of a user template; `None`: User Templates.
+
     pub folder: Option<String>,
 }
 
-/// What the person did in the browser.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Apply(String),
@@ -37,17 +26,14 @@ pub enum Action {
     DeleteFolder(String),
 }
 
-/// The ids the browser registers for the control channel and keys its open/closed state with.
 pub struct Ids<'a> {
-    /// Prefix of a template row's id (`<prefix><name>`).
     pub template: &'a str,
-    /// Prefix of a folder header's id (`<prefix><folder>`); `<prefix>` alone is the New Folder button.
+
     pub folder: &'a str,
-    /// Salt of the folder groups' open state.
+
     pub salt: &'a str,
 }
 
-/// The commands a module's browser runs.
 pub struct Cmds {
     pub apply: &'static str,
     pub delete: &'static str,
@@ -91,12 +77,10 @@ fn row_ui(ui: &mut egui::Ui, ids: &Ids, r: &Row, current: Option<&str>, listed: 
     });
 }
 
-/// The user's templates in `folder` (`None`: User Templates).
 fn user_rows<'a>(rows: &'a [Row], folder: Option<&'a str>) -> impl Iterator<Item = &'a Row> {
     rows.iter().filter(move |r| !r.builtin && r.folder.as_deref() == folder)
 }
 
-/// Draws the browser; the actions are for [`dispatch`].
 pub fn show(ui: &mut egui::Ui, ids: &Ids, rows: &[Row], listed: &[String], current: Option<&str>) -> Vec<Action> {
     let mut out = Vec::new();
     if rows.iter().any(|r| r.builtin) {
@@ -139,17 +123,14 @@ pub fn show(ui: &mut egui::Ui, ids: &Ids, rows: &[Row], listed: &[String], curre
     out
 }
 
-/// Opens the dialog that asks for a new folder's name and then runs `create` (`{name}`).
 pub fn prompt_new_folder(app: &mut LccApp, create: &str) {
     crate::panels::dialogs::prompt(app, crate::i18n::tr("New Template Folder"), "Folder name", "", create, json!({}), "name");
 }
 
-/// Opens the dialog that asks for `folder`'s new name and then runs `rename` (`{name, to}`).
 pub fn prompt_rename_folder(app: &mut LccApp, rename: &str, folder: &str) {
     crate::panels::dialogs::prompt(app, crate::i18n::tr("Rename Folder"), "Folder name", folder, rename, json!({"name": folder}), "to");
 }
 
-/// Runs what the person did in the browser; a command's error is shown as a toast.
 pub fn dispatch(app: &mut LccApp, ctx: &egui::Context, actions: Vec<Action>, c: &Cmds) {
     for a in actions {
         let r = match a {
@@ -172,8 +153,6 @@ pub fn dispatch(app: &mut LccApp, ctx: &egui::Context, actions: Vec<Action>, c: 
     }
 }
 
-/// `{folders: [{name, default, templates}], templates: [{name, folder}]}` for a module's user
-/// templates, the way `print.template.list` lists them ("User Templates" first).
 pub fn listing<T: Foldered>(listed: &[String], templates: &[T]) -> Value {
     let folders_json = std::iter::once(json!({"name": DEFAULT_FOLDER, "default": true, "templates": folders::count_in(templates, None)}))
         .chain(listed.iter().map(|f| json!({"name": f, "default": false, "templates": folders::count_in(templates, Some(f))})));
@@ -183,8 +162,6 @@ pub fn listing<T: Foldered>(listed: &[String], templates: &[T]) -> Value {
     })
 }
 
-/// The folder a command's `folder` parameter names: `None` (not given), `Some(None)` for User
-/// Templates, `Some(Some(spelling))` for a listed folder. Anything but a string is refused.
 pub fn folder_param(listed: &[String], p: &Value) -> Result<Option<Option<String>>, String> {
     match p.get("folder") {
         None => Ok(None),
@@ -193,9 +170,6 @@ pub fn folder_param(listed: &[String], p: &Value) -> Result<Option<Option<String
     }
 }
 
-/// Runs a folder command over a module's list: `op` is `create {name}`, `rename {name, to}`,
-/// `delete {name}` or `move {name, folder}`. The folder named by `name` must be a listed folder
-/// (User Templates can't be renamed or deleted). → [`listing`] plus what the operation says.
 pub fn folder_command<T: Foldered>(op: &str, listed: &mut Vec<String>, templates: &mut [T], p: &Value) -> Result<Value, String> {
     let text = |key: &str| p.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing `{key}`"));
     let user_folder = |listed: &[String]| -> Result<String, String> {

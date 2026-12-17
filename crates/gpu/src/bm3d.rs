@@ -1,11 +1,4 @@
-//! The built-in denoiser's block-matching filter ([`lcc_denoise::bm3d`], which is the reference) on the GPU:
-//! three WGSL kernels (`wgsl/bm3d_*.wgsl`) that group alike blocks, filter each group's blocks together and put them
-//! back, run twice (a hard threshold, then a Wiener filter built from its result) in one command buffer per tile.
-//!
-//! Only the filter stage runs here. Measuring the noise, the variance-stabilising transform and its inverse and the
-//! demosaic stay on the processor ([`Builtin::run_with`]), so a tile differs from the processor's only by the rounding
-//! of the filter itself. Like [`crate::nn`], the runner has a device of its own, respects the same switches and the same
-//! crash sentinel, never panics, and a failure is an `Err` that makes the caller run that tile on the CPU.
+//! GPU BM3D block-matching/collaborative filter (`wgsl/bm3d_*.wgsl`, twin of `lcc_denoise::bm3d`); VST/demosaic stay on CPU.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -18,14 +11,10 @@ use lcc_denoise::run::{Error, TileRunner};
 
 use crate::nn::{Card, Dev, TIMEOUT, dev, dev_on, entry, mark_broken, pipeline, storage};
 
-/// Tiles that can be on the GPU at once (each has buffers of its own).
 const WORKSPACES: usize = 2;
-/// The largest tile side (in cells) the buffers and dispatch sizes are made for.
 const MAX_TILE: usize = 512;
-/// The block side and the group size the kernels are written for.
 const BLOCK: usize = 4;
 const GROUP: usize = 16;
-/// Invocations in a workgroup (the kernels' `@workgroup_size`).
 const WORKGROUP: u32 = 64;
 
 #[repr(C)]
@@ -52,11 +41,9 @@ struct Pipes {
     collab_layout: wgpu::BindGroupLayout,
     agg: wgpu::ComputePipeline,
     agg_layout: wgpu::BindGroupLayout,
-    /// How long each kernel took to build (the driver compiles them), for the log and the tests.
     built: Vec<(String, f64)>,
 }
 
-/// Compile the three kernels (match, filter, put back) and make their bind-group layouts, timing each build.
 fn build_pipes(d: &Dev) -> Pipes {
     use wgpu::BufferBindingType::{Storage, Uniform};
     let (ro, rw) = (Storage { read_only: true }, Storage { read_only: false });

@@ -1,10 +1,4 @@
-//! `brand.toml` for xtask: a small reader (the same TOML subset `crates/brand/build.rs` accepts), `{{key}}`
-//! template rendering, and the two brand commands:
-//!
-//! - `cargo xtask brand check`: no product name (current or legacy) in any source file outside the allowlist;
-//!   Markdown files may use the current names (display name, binary, CLI and env prefix);
-//! - `cargo xtask brand test`: build the CLI with the throw-away brand `xtask/test-brand.toml` and check that its
-//!   help, UI snapshot, MCP `serverInfo` and config/log folders use that brand only.
+//! `brand.toml` reader, `{{key}}` template rendering, and `cargo xtask brand check|test`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,8 +46,6 @@ pub const LEGACY_FILES: &[&str] = &[
     "crates/ui-egui/src/legacy.rs",
     // thumbnail-cache marker file written into existing preview folders
     "crates/preview/src/legacy.rs",
-    // built-in slideshow templates carry the slideshow-template format tag (`crates/engine/src/legacy.rs`)
-    "crates/engine/src/slideshow_templates/*.json",
     // the intake ledger quotes upstream PR titles verbatim, and upstream titles name upstream
     "docs/upstream-pr-reviews/ledger.md",
     // docs quoting the fixed web-storage and preset format tags they describe (same tags as the

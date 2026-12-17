@@ -576,9 +576,8 @@ fn fill_service(
     // A smart collection keeps its rules only where the app can express them and they still find the photos
     // Lightroom published in it (at least half): rules that convert but match differently here (text in another
     // Unicode form, a folder named differently) would otherwise take those photos off the service on the first run.
-    // Tried on a copy of the catalog; a collection that fails holds the photos published in it.
+    // Tried without making the album (`Catalog::smart_photos`); a collection that fails holds the photos published in it.
     let mut kept_rules: HashMap<i64, Value> = HashMap::new();
-    let mut probe = s.catalog.clone();
     for c in plan.collections.iter().filter(|c| c.smart && !c.set) {
         let fallback = |why: String| format!("collection `{}`: {why}; it holds the photos published in it", c.name);
         let rs = match c.rules.as_deref().map(|r| crate::lightroom_smart::smart_rules(r, &named)) {
@@ -599,16 +598,8 @@ fn fill_service(
                 continue;
             }
         };
-        let id = probe.alloc_album_id();
-        let album = lcc_catalog::Album {
-            smart: Some(Box::new(lcc_catalog::Filter { rule_set: Some(rs), ..Default::default() })),
-            ..lcc_catalog::Album::new(id, c.name.clone())
-        };
-        if let Err(e) = probe.apply(Op::AddAlbum { album }) {
-            warnings.push(fallback(e.to_string()));
-            continue;
-        }
-        let matched: HashSet<PhotoId> = probe.album_photos(id).into_iter().collect();
+        let filter = lcc_catalog::Filter { rule_set: Some(rs), ..Default::default() };
+        let matched: HashSet<PhotoId> = s.catalog.smart_photos(&filter).into_iter().collect();
         let linked: HashSet<PhotoId> = data.links.iter().filter(|l| l.collection == c.id).filter_map(|l| photos.get(&l.image).copied()).collect();
         let hit = linked.iter().filter(|p| matched.contains(p)).count();
         if hit.saturating_mul(2) < linked.len() {
@@ -617,7 +608,6 @@ fn fill_service(
         }
         kept_rules.insert(c.id, rules);
     }
-    drop(probe);
     let mut made = Vec::new();
     let mut member_ops = Vec::new();
     let mut link_ops = Vec::new();

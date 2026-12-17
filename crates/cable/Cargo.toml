@@ -1,0 +1,15 @@
+[package]
+name = "lcc-cable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cable remover: finds wires and cables of any kind (a multi-scale thin-line detector), snaps a brush stroke to one, and fills the thin line smoothly with the photo's own grain (L1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+lcc-inpaint = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true }

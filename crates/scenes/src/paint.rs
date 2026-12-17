@@ -1,6 +1,3 @@
-//! Scene painters. Coordinates: `x` = u·aspect (isotropic), `v` = 0 (top) .. 1 (bottom).
-//! Colours are authored as linear sRGB and converted to linear Rec.2020 at the end.
-
 use lcc_color::{REC2020, SRGB};
 use lcc_raster::Rgb32f;
 use rayon::prelude::*;
@@ -10,8 +7,6 @@ use crate::noise::{fbm, hash, noise, rand01, ridged};
 
 type C = [f32; 3];
 
-/// What a pixel shows, for [`render_labels`]: the reference masks an evaluation of the Sky /
-/// Subject / Landscape masks compares against. Painters set it as they decide what a sample is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Label {
     Other = 0,
@@ -57,7 +52,6 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Per-scene random parameters.
 struct P {
     seed: u32,
     aspect: f32,
@@ -128,7 +122,6 @@ struct Layer {
     seed: u32,
 }
 
-/// Low-octave height, for shading (slopes of the detailed crest alias into vertical streaks).
 fn layer_h_lo(l: &Layer, x: f32) -> f32 {
     let n = if l.ridged {
         0.75 * ridged(x * l.freq, 0.37, l.seed, 2) + 0.25 * (fbm(x * l.freq * 0.5, 1.7, l.seed, 2) * 0.5 + 0.5)
@@ -147,20 +140,13 @@ fn layer_h(l: &Layer, x: f32) -> f32 {
     l.base + l.amp * n
 }
 
-/// Terrain shading for a layer hit at (x, v) whose crest is at `top`.
 fn terrain(l: &Layer, x: f32, v: f32, top: f32, sun_x: f32, sun_col: C, haze_col: C) -> C {
     let depth = (v - top).max(0.0);
-    // Facets: slope of the low-octave crest, sampled with a wide stencil (ridged noise has creases
-    // whose slope jumps would otherwise become full-height vertical stripes) at an x warped with
-    // depth so faces lean and break up instead of running straight down.
     let e = 0.035;
     let xs = x + fbm(x * 7.0, v * 7.0, l.seed ^ 31, 2) * 0.03 + depth * 0.15 * (sun_x - x).signum();
     let slope = (layer_h_lo(l, xs + e) - layer_h_lo(l, xs - e)) / (2.0 * e);
-    // Light direction blends smoothly through the sun's x (no hard flip).
     let dir = ((sun_x - x) * 10.0).tanh();
-    let face = (slope * dir * 1.6).clamp(-1.0, 1.0) * (1.0 - smooth(0.0, 0.6, depth) * 0.5)
-        // aerial perspective: distant (hazy) ranges have little facet contrast
-        * (1.0 - l.haze * 1.6).max(0.15);
+    let face = (slope * dir * 1.6).clamp(-1.0, 1.0) * (1.0 - smooth(0.0, 0.6, depth) * 0.5) * (1.0 - l.haze * 1.6).max(0.15);
     let tex = fbm(x * 38.0, v * 38.0, l.seed ^ 77, 4) * 0.12;
     let light = (0.62 + 0.38 * face + tex).max(0.05);
     let mut c = mul(l.col, light * (1.0 - (depth * 2.5).min(0.45)));
@@ -203,7 +189,6 @@ fn pine(p: &P, x: f32, v: f32, ground: f32, height: f32, density: f32) -> Option
 
 fn water(p: &P, x: f32, v: f32, wl: f32, calm: f32, above: &dyn Fn(f32, f32) -> C, tint: C, sun: (f32, f32), sun_col: C) -> C {
     let c = water_px(p, x, v, wl, calm, above, tint, sun, sun_col);
-    // the reflection painted sky: the pixel is water
     set_label(Label::Water);
     c
 }
@@ -216,7 +201,6 @@ fn water_px(p: &P, x: f32, v: f32, wl: f32, calm: f32, above: &dyn Fn(f32, f32) 
     let refl = above(rx, rv);
     let fres = 0.55 + 0.4 * (1.0 - (d * 3.0).min(1.0));
     let mut c = add(mul(refl, fres), mul(tint, 0.25));
-    // glitter along the sun path
     let path = (-(x - sun.0).abs() * (14.0 - d * 8.0).max(3.0)).exp();
     let g = rand01((x * 700.0) as i32, (v * 1400.0) as i32, p.seed ^ 0x61);
     if g > 0.93 - 0.1 * path && path > 0.02 && sun.1 < wl {
@@ -229,8 +213,6 @@ pub fn render(kind: Kind, seed: u32, w: usize, h: usize) -> Rgb32f {
     render_rows(kind, seed, w, h, true)
 }
 
-/// [`render`] on the calling thread alone, without rayon: the same pixels, for a caller that must
-/// not run other queued work while it waits for rows (see `lcc_engine::demo`).
 pub fn render_serial(kind: Kind, seed: u32, w: usize, h: usize) -> Rgb32f {
     render_rows(kind, seed, w, h, false)
 }
@@ -271,14 +253,11 @@ fn render_rows(kind: Kind, seed: u32, w: usize, h: usize, parallel: bool) -> Rgb
     img
 }
 
-/// Linear sRGB variant (for tests/tools that don't want Rec.2020).
 pub fn render_srgb_linear(kind: Kind, seed: u32, w: usize, h: usize) -> Rgb32f {
     let to709 = REC2020.to_space(&SRGB);
     render(kind, seed, w, h).map(|c| to709.apply_f32(c).map(|v| v.max(0.0)))
 }
 
-/// The reference labels of a scene at `w × h`: per pixel, the share (0..1) of its 4×4 samples
-/// showing each [`Label`] (index = `Label as usize`), so edges are fractional like a matte.
 pub fn render_labels(kind: Kind, seed: u32, w: usize, h: usize) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0f32; 4]; w.saturating_mul(h)];
     if w == 0 || h == 0 {
@@ -419,7 +398,6 @@ fn dunes(p: &P, x: f32, v: f32) -> C {
         cloud_col: hex(0xffffff),
         stars: 0.0,
     };
-    // Dune layers from near (low) to far (high). Crest = sharp ridge via |sin|.
     for i in 0..5 {
         let fi = i as f32;
         let freq = 1.3 + fi * 0.6;
@@ -462,7 +440,6 @@ fn ocean(p: &P, x: f32, v: f32) -> C {
         cloud_col: hex(0x5a4a6a),
         stars: 0.0,
     };
-    // Headland silhouette on one side.
     let side = if p.r(5) > 0.5 { x } else { p.aspect - x };
     let head = 0.18 * (1.0 - smooth(0.0, 0.35 * p.aspect, side)) * (0.8 + 0.4 * fbm(x * 4.0, 0.0, p.seed, 4));
     let above = |x: f32, v: f32| -> C {
@@ -554,7 +531,6 @@ fn forest(p: &P, x: f32, v: f32) -> C {
             set_label(Label::Other);
         }
     }
-    // volumetric light shafts in front of everything, strongest in the fog
     let (dx, dy) = (x - sun.0, v - sun.1);
     let ang = dy.atan2(dx);
     let rays = (fbm(ang * 9.0, 0.0, p.seed ^ 0x9a, 4) * 0.5 + 0.5).powf(3.0);
@@ -578,7 +554,6 @@ fn lavender(p: &P, x: f32, v: f32) -> C {
         cloud_col: hex(0xa89ab8),
         stars: 0.0,
     };
-    // lone tree
     let tx = p.aspect * (0.22 + 0.1 * p.r(2));
     let (dx, dy) = ((x - tx) / 0.09, (v - (hz - 0.11)) / 0.075);
     let blob = dx * dx + dy * dy + 0.35 * fbm(x * 30.0, v * 30.0, p.seed, 3);
@@ -609,7 +584,6 @@ fn lavender(p: &P, x: f32, v: f32) -> C {
 fn macro_flower(p: &P, x: f32, v: f32) -> C {
     let ymax = 1.0;
     let mut c = mix(hex(0x0c2a10), hex(0x3e6a1a), (1.0 - v / ymax).powf(1.2));
-    // bokeh discs
     for i in 0..36u32 {
         let cx = p.r(100 + i) * p.aspect;
         let cy = p.r(200 + i);
@@ -625,7 +599,6 @@ fn macro_flower(p: &P, x: f32, v: f32) -> C {
     }
     let center = (p.aspect * (0.45 + 0.1 * p.r(1)), 0.46);
     let rr = 0.28;
-    // stem
     if (x - center.0 - (v - center.1) * 0.15).abs() < 0.008 && v > center.1 {
         set_label(Label::Subject);
         return mix(hex(0x2a5a1a), hex(0x4a8a2a), 0.5);
@@ -642,7 +615,6 @@ fn macro_flower(p: &P, x: f32, v: f32) -> C {
         let t = (r / edge).clamp(0.0, 1.0);
         let mut col = mix(mul(pc, 0.55), tip, t.powf(1.5));
         col = mul(col, 0.85 + vein + 0.25 * (1.0 - petal));
-        // centre
         if r < 0.2 {
             let dots = rand01((x * 900.0) as i32, (v * 900.0) as i32, p.seed) * 0.4;
             col = mul(mix(hex(0xffb000), hex(0xffe060), 1.0 - r * 5.0), 0.8 + dots);
@@ -669,7 +641,6 @@ fn canyon(p: &P, x: f32, v: f32) -> C {
         cloud_col: hex(0xe8eef4),
         stars: 0.0,
     };
-    // Two walls meeting in a V-shaped gap.
     let mid = p.aspect * (0.5 + 0.1 * (p.r(1) - 0.5));
     let gap = (x - mid).abs() / p.aspect;
     let wall_top = hz + 0.25 - gap * 0.9 + 0.08 * fbm(x * 3.0, 0.0, p.seed, 5);
@@ -705,7 +676,6 @@ fn beach(p: &P, x: f32, v: f32) -> C {
         cloud_col: hex(0xffffff),
         stars: 0.0,
     };
-    // palm silhouette (right side)
     let px0 = p.aspect * 0.86;
     let trunk_x = |v: f32| px0 - (1.0 - v) * 0.25 * (1.0 - v);
     if v > 0.18 && (x - trunk_x(v)).abs() < 0.012 * (0.6 + v * 0.6) {
@@ -715,7 +685,6 @@ fn beach(p: &P, x: f32, v: f32) -> C {
     for f in 0..9 {
         let a0 = -2.9 + f as f32 * 0.7 + 0.2 * p.r(50 + f);
         let len = 0.22 + 0.06 * p.r(60 + f);
-        // parametric droop
         let steps = 24;
         for s in 0..steps {
             let t = s as f32 / steps as f32;

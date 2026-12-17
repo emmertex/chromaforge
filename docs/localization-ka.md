@@ -1,34 +1,17 @@
 # The app in Georgian
 
-Choose **Edit → Language → ქართული** or **Settings → General → Language**. The choice applies at once
-and is saved for the next launch (`language: "ka"` in `ui.json`); the control command is
-`app.language.georgian`. `CHROMAFORGE_LANGUAGE` selects it for headless runs and accepts `ka`, `ka-GE`
-and `ka_GE.UTF-8`; the saved value is always `ka`. The app does not follow the system language,
-for Georgian as for every other language.
+- **Activation:** **Edit → Language → ქართული** or **Settings → General → Language** (`language: "ka"` in `ui.json`, command `app.language.georgian`). `CHROMAFORGE_LANGUAGE` accepts `ka`, `ka-GE`, `ka_GE.UTF-8` (saved as `ka`). Never follows OS locale.
+- **Coverage:** all existing catalog keys + all command/slider labels (menus, shortcuts, library, editing, crop, masks, people, import/export, settings, built-in presets/profiles, history, versions, date headings, status, smart-album rule editor, unsaved-changes dialog, embedded release notes). Written from English label meanings without proprietary translation resources.
+- **Untranslated:** lower-layer technical errors, file names, command IDs, template placeholders, user-named albums/presets/metadata, SAM 3 descriptions.
 
-The Georgian catalogs cover every key of the other catalogs plus all command and slider labels:
-menus, shortcuts, library, editing, crop, masks, people, import/export, settings, built-in presets and
-profiles, history, versions, date headings, status messages, the smart-album rule editor and the
-unsaved-changes dialog. The embedded release notes are translated too. Technical errors from lower
-layers stay in English, as in the other languages. They were written from the meaning of the English
-labels; no proprietary translation resources were consulted.
+## Script & fonts
 
-File names, command ids, template placeholders and albums, presets or metadata you named yourself are
-not translated. Descriptions for SAM 3 go to the model unchanged.
+- Mkhedruli is unicameral: `i18n::upper_first` leaves Georgian unchanged; Mtavruli is never used.
+- Commands use verbal nouns; counts are noun-first (`იმპორტირებულია ფოტო: 3`) with English plural suffixes dropped via `{:.0}`.
+- Dates: `{weekday}, {day:02}.{month:02}.{year}` (`კვირა, 20.09.2026`), months `09.2026`.
+- Font: Inter lacks Georgian; UI uses `craft-fonts` Noto Sans Georgian (`Geor`). Desktop release builds embed it; WASM builds keep it when `CRAFT_FONTS_DIR` is set (`crates/engine/build.rs`), while release web builds currently lack `craft-fonts` (renders boxes without `CRAFT_FONTS_DIR`).
 
-## Georgian script
-
-Mkhedruli has no upper and lower case: `i18n::upper_first` leaves Georgian letters alone, and the
-interface never uses Mtavruli. Commands are verbal nouns. Counts
-are count-neutral, noun first (`იმპორტირებულია ფოტო: 3`); English plural endings are dropped with
-`{:.0}`. Dates read `კვირა, 20.09.2026` (`{weekday}, {day:02}.{month:02}.{year}`), months `09.2026`.
-
-Inter has no Georgian letters, so the UI draws Georgian with craft-fonts' Noto Sans Georgian (`Geor`),
-like the Thai and Arabic faces: desktop release builds embed it, and a web build made with
-`CRAFT_FONTS_DIR` keeps it in the WASM (`crates/engine/build.rs`). The release web build doesn't use
-craft-fonts yet, and a build without `CRAFT_FONTS_DIR` has no Georgian face and shows boxes.
-
-## Terminology
+## Terminology (align additions with shared upstream Georgian glossary)
 
 | Source | Georgian |
 |---|---|
@@ -60,20 +43,13 @@ craft-fonts yet, and a build without `CRAFT_FONTS_DIR` has no Georgian face and 
 | Reset / Revert | ჩამოყრა / წინა ვერსიაზე დაბრუნება |
 | Undo / Redo | დაბრუნება / გამეორება |
 
-Please follow this table and the shared upstream Georgian glossary when you add strings.
+## Maintenance & checks
 
-## Maintenance and checks
-
-Fixed texts: `crates/ui-egui/locales/ka.json` (2,719 entries). Messages with values:
-`crates/ui-egui/locales/ka-formats.json` (249 entries). The English keys stay unchanged; Rust checks
-the placeholders at build time. Strings not yet in the plain catalog show in English.
+- **Files:** `crates/ui-egui/locales/ka.json` (2,719 entries), `ka-formats.json` (249 entries). Rust validates placeholders at build time.
 
 ```sh
 cargo test -p lcc-ui-egui i18n::tests -- --nocapture
 CHROMAFORGE_LANGUAGE=ka chromaforge-cli snapshot --demo -o georgian.png --size 1600x1000
 ```
 
-The tests check placeholders, switching language by menu and control channel, saving, the `ka`
-locale tags, dates and that sentence case keeps Georgian lowercase. Messages Georgian lacks show in
-English; `i18n::tests::translation_gaps_report` lists them. More notes are in
-[localization.md](localization.md).
+- Tests verify placeholders, menu/control switching, persistence, `ka` locale tags, dates, and lowercase preservation. `i18n::tests::translation_gaps_report` lists missing strings. See [localization.md](localization.md).

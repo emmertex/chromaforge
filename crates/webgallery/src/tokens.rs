@@ -1,9 +1,7 @@
-//! Caption templates: text with `{field}` tokens replaced by a photo's metadata.
-//!
-//! Known fields are whatever the caller puts in the photo's field map (the engine fills `title`,
-//! `caption`, `filename`, `date`, `camera`, `lens`, `copyright`, `creator`, `keywords`, `rating`,
-//! `iso`, `aperture`, `shutter`, `focal`). An unknown token expands to nothing; `{{` and `}}` are
-//! literal braces. A template that expands to only whitespace is empty.
+//! Caption templates: `{field}` tokens replaced from a photo's metadata. Fields are whatever the
+//! caller's map holds (the engine fills `title`, `caption`, `filename`, `date`, `camera`, `lens`,
+//! `copyright`, `creator`, `keywords`, `rating`, `iso`, `aperture`, `shutter`, `focal`). An unknown
+//! token expands to nothing, `{{`/`}}` are literal braces, and whitespace-only output is empty.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +9,6 @@ use std::collections::BTreeMap;
 pub const KNOWN: &[&str] =
     &["title", "caption", "filename", "date", "camera", "lens", "copyright", "creator", "keywords", "rating", "iso", "aperture", "shutter", "focal"];
 
-/// Expands `{field}` tokens in `template` from `fields`.
 pub fn expand(template: &str, fields: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
     let mut chars = template.chars().peekable();

@@ -1,7 +1,3 @@
-//! Headless tests of the Crop panel's aspect menu with the user's own ratios (issue #1854): saved
-//! ratios listed by name, hidden built-ins left out, the Custom row saving a named ratio, and the
-//! Edit List mode reordering, deleting and hiding.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -35,7 +31,6 @@ fn click(h: &mut Headless, id: &str) {
     h.step();
 }
 
-/// Ids of the widgets on screen whose id contains `filter`.
 fn widgets(h: &mut Headless, filter: &str) -> Vec<String> {
     let r = h.request("ui.widgets", json!({"filter": filter}), T);
     r["result"].as_array().map(|a| a.iter().filter_map(|w| w["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
@@ -46,7 +41,6 @@ fn open_menu(h: &mut Headless) {
     assert!(!widgets(h, "cropAspectPreset:").is_empty(), "the aspect menu is open");
 }
 
-/// Replace the text of a field with `text`.
 fn type_into(h: &mut Headless, field: &str, text: &str) {
     click(h, field);
     for key in ["a", "Backspace"] {
@@ -75,8 +69,7 @@ fn the_aspect_button_names_a_saved_ratio() {
     assert_eq!(label(Some((100, 100))), "1 × 1");
     assert_eq!(label(Some((300, 200))), "Original");
     assert_eq!(label(None), "Free");
-    // CodeRabbit on #3762: the saved ratio whose rounded value is the lock, not the first one within the label's
-    // tolerance
+
     let custom = [
         lcc_engine::cmd::crop_aspects::CustomAspect { name: "Close".into(), aspect: [3.01, 2.0] },
         lcc_engine::cmd::crop_aspects::CustomAspect { name: "Exact".into(), aspect: [1.5, 1.0] },
@@ -85,11 +78,10 @@ fn the_aspect_button_names_a_saved_ratio() {
     assert_eq!(crate::panels::right::aspect_label(Some((100, 150)), None, &custom), "Exact", "either orientation");
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn a_saved_ratio_is_in_the_menu_and_a_hidden_built_in_leaves_it() {
     let mut h = crop_panel();
-    // a saved ratio is in the menu and locks the crop
+
     {
         exec(&mut h, "crop.saveAspect", json!({"name": "Instagram Portrait", "aspect": [4, 5]}));
         open_menu(&mut h);
@@ -98,7 +90,7 @@ fn a_saved_ratio_is_in_the_menu_and_a_hidden_built_in_leaves_it() {
         assert_eq!(h.app.crop_tool_aspect(), Some((400, 500)));
         assert!(widgets(&mut h, "cropAspectSaved:").is_empty(), "picking a ratio closes the menu");
     }
-    // a hidden built in ratio leaves the menu
+
     {
         exec(&mut h, "crop.hideAspect", json!({"aspect": "16x9"}));
         open_menu(&mut h);
@@ -121,15 +113,13 @@ fn the_custom_row_saves_a_named_ratio_and_uses_it() {
     assert_eq!(custom_names(&h), ["Instagram"]);
     assert_eq!(h.app.session.crop_aspects.custom[0].aspect, [1080.0, 1350.0]);
     assert_eq!(h.app.crop_tool_aspect(), Some((108000, 135000)), "and the crop is locked to it");
-    // without a name, Save does nothing
+
     open_menu(&mut h);
     type_into(&mut h, "field:cropCustomName", "");
     click(&mut h, "button:cropCustomSave");
     assert_eq!(custom_names(&h), ["Instagram"]);
 }
 
-/// A Save that can't be done says why and leaves the menu open, rather than closing as if it
-/// had worked: a ratio too small to apply, a built-in name (#1856 review).
 #[test]
 fn a_custom_save_that_fails_says_why_and_keeps_the_menu_open() {
     let mut h = crop_panel();
@@ -169,10 +159,10 @@ fn edit_list_reorders_deletes_and_hides_without_closing_the_menu() {
     assert_eq!(custom_names(&h), ["A4", "Print"]);
     click(&mut h, "check:cropAspectShow:4x5");
     assert_eq!(h.app.session.crop_aspects.hidden, ["4x5"]);
-    // Free and Original can't be hidden: no checkbox for them
+
     assert!(widgets(&mut h, "check:cropAspectShow:free").is_empty());
     assert!(widgets(&mut h, "check:cropAspectShow:original").is_empty());
-    // the menu stayed open through all of it; Done leaves the edit mode
+
     click(&mut h, "button:cropAspectEdit");
     let shown = widgets(&mut h, "cropAspectPreset:");
     assert!(!shown.iter().any(|w| w == "cropAspectPreset:4x5"), "{shown:?}");

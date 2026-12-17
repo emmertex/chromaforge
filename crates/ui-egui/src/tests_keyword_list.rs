@@ -1,5 +1,4 @@
-//! The Keyword List in the right panel's Keywords (Lightroom Classic's Keyword List panel),
-//! driven through the control channel.
+//! Keyword List panel tests via control channel.
 
 use std::time::Duration;
 
@@ -11,12 +10,11 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The demo library in the Library grid with the Keywords panel open, two photos selected.
 fn keywords_panel() -> (Headless, Vec<u64>) {
     keywords_panel_at([1400.0, 1000.0])
 }
 
-/// [`keywords_panel`] in a window of `size` (rows below the window are listed, not drawn).
+/// [`keywords_panel`] at `size` (off-screen rows are not drawn).
 fn keywords_panel_at(size: [f32; 2]) -> (Headless, Vec<u64>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, size, 1.0);
@@ -53,8 +51,6 @@ fn keywords_of(h: &Headless, id: u64) -> Vec<String> {
     h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.keywords.clone()
 }
 
-/// The list shows every keyword with its photo count, a keyword without photos too; the triangle
-/// opens a level.
 #[test]
 fn the_keyword_list_shows_every_keyword() {
     let (mut h, _) = keywords_panel();
@@ -64,14 +60,12 @@ fn the_keyword_list_shows_every_keyword() {
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordRowToggle:Events"}));
     assert!(has(&h, "keywordRow:Events|Weddings"));
     assert!(has(&h, "keywordCount:aurora"), "photo counts are shown");
-    // typing in the filter box keeps the keywords whose name holds the text, with their parents
     ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordFilter"}));
     ask(&mut h, "ui.text", json!({"text": "wed"}));
     let rows: Vec<String> = h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("keywordRow:").map(str::to_string)).collect();
     assert_eq!(rows, ["Events", "Events|Weddings"]);
 }
 
-/// Group by Word Count is available from the Keyword List and is a view-only toggle.
 #[test]
 fn the_keyword_list_can_group_existing_tags_by_word_count() {
     let (mut h, _) = keywords_panel();
@@ -87,13 +81,10 @@ fn the_keyword_list_can_group_existing_tags_by_word_count() {
     assert_eq!(h.app.ui.keyword_list_grouping, crate::state::KeywordListGrouping::Tree);
 }
 
-/// The tick box gives the keyword to every selected photo, then takes it away; with only some of
-/// them having it, a click gives it to all.
 #[test]
 fn the_tick_box_gives_a_keyword_to_the_selection() {
     let (mut h, ids) = keywords_panel();
     run(&mut h, "keyword.create", json!({"name": "Weddings"}));
-    // the demo has many keywords: find it with the filter box
     ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordFilter"}));
     ask(&mut h, "ui.text", json!({"text": "wedd"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordCheck:Weddings"}));
@@ -105,8 +96,6 @@ fn the_tick_box_gives_a_keyword_to_the_selection() {
     assert!(ids.iter().all(|id| keywords_of(&h, *id).contains(&"Weddings".to_string())), "some had it: now all do");
 }
 
-/// A photo with only a keyword below another gives the parent's box a dash; clicking the dash
-/// adds the parent itself, and only then is it ticked.
 #[test]
 fn a_keyword_below_gives_its_parent_a_dash() {
     let (mut h, ids) = keywords_panel();
@@ -119,10 +108,9 @@ fn a_keyword_below_gives_its_parent_a_dash() {
     assert!(ids.iter().all(|id| keywords_of(&h, *id).iter().any(|k| k == "Events|Weddings")), "the child stays");
 }
 
-/// The arrow on a row shows the photos with that keyword.
 #[test]
 fn the_arrow_shows_the_photos_with_the_keyword() {
-    // tall: "mountains" lies far down the alphabetical list, below the header rows
+    // Tall window so "mountains" is visible without scrolling.
     let (mut h, _) = keywords_panel_at([1400.0, 1200.0]);
     ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:mountains"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordShow:mountains"}));

@@ -1,28 +1,16 @@
-//! TIFF writer: IFD trees with strips / tiles, `SubIFDs` and pointer IFDs (Exif, GPS, Interop, …).
-//!
-//! Layout: header, then for each IFD of the main chain its image chunks, child IFDs, out-of-line values
-//! and finally the IFD itself (all word-aligned). Children are written before their parent so every
-//! pointer is known when the parent's entries are emitted; only the chain's next-IFD pointers are patched.
-
 use crate::{ByteOrder, Result, TiffError, Value, tags};
 use std::collections::BTreeMap;
 
-/// Pixel data attached to an IFD. The writer fills in the offset / byte-count tags.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageData {
-    /// Strips (each already compressed as the IFD's `Compression` says). Sets `RowsPerStrip`.
     Strips { rows_per_strip: u32, strips: Vec<Vec<u8>> },
-    /// Tiles in row-major tile order. Sets `TileWidth` / `TileLength`.
     Tiles { tile_width: u32, tile_height: u32, tiles: Vec<Vec<u8>> },
 }
 
-/// An IFD to be written.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IfdBuilder {
     pub entries: BTreeMap<u16, Value>,
-    /// Written and referenced through the `SubIFDs` (330) tag.
     pub sub_ifds: Vec<IfdBuilder>,
-    /// Pointer IFDs keyed by the pointer tag (e.g. [`tags::EXIF_IFD`], [`tags::GPS_IFD`], [`tags::INTEROP_IFD`]).
     pub children: BTreeMap<u16, IfdBuilder>,
     pub image: Option<ImageData>,
 }
@@ -35,7 +23,6 @@ impl IfdBuilder {
         self.entries.insert(tag, value);
         self
     }
-    /// Builder-style [`IfdBuilder::set`].
     pub fn with(mut self, tag: u16, value: Value) -> Self {
         self.entries.insert(tag, value);
         self
@@ -54,7 +41,6 @@ impl IfdBuilder {
     }
 }
 
-/// Serialises IFD chains.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiffWriter {
     pub order: ByteOrder,
@@ -66,7 +52,6 @@ impl TiffWriter {
         Self { order, bigtiff }
     }
 
-    /// Write `chain` (IFD0, IFD1, …) as a complete TIFF stream.
     pub fn write(&self, chain: &[IfdBuilder]) -> Result<Vec<u8>> {
         if chain.is_empty() {
             return Err(TiffError::Invalid("no IFDs to write".into()));
@@ -120,7 +105,6 @@ impl TiffWriter {
         }
     }
 
-    /// Writes the IFD (and everything it references); returns (IFD offset, position of its next-IFD pointer).
     fn write_ifd(&self, buf: &mut Vec<u8>, ifd: &IfdBuilder, depth: usize) -> Result<(u64, usize)> {
         if depth > 16 {
             return Err(TiffError::Limit("IFD nesting depth"));
@@ -166,7 +150,6 @@ impl TiffWriter {
             entries.insert(tag, self.offset_value(vec![off])?);
         }
         let inline = if self.bigtiff { 8 } else { 4 };
-        // out-of-line values
         let mut encoded: Vec<(u16, &Value, Vec<u8>, Option<u64>)> = Vec::with_capacity(entries.len());
         for (&tag, v) in &entries {
             let bytes = encode(o, v);
@@ -228,7 +211,6 @@ fn align(buf: &mut Vec<u8>) {
     }
 }
 
-/// Serialise a value's bytes in `o` order.
 pub fn encode(o: ByteOrder, v: &Value) -> Vec<u8> {
     let mut b = Vec::new();
     match v {
@@ -258,7 +240,6 @@ pub fn encode(o: ByteOrder, v: &Value) -> Vec<u8> {
     b
 }
 
-/// Convenience: approximate `v` by an unsigned rational with denominator up to 1e6 (for writing Exif rationals).
 pub fn rational(v: f64) -> (u32, u32) {
     if !v.is_finite() || v <= 0.0 {
         return (0, 1);
@@ -275,7 +256,6 @@ pub fn rational(v: f64) -> (u32, u32) {
     (0, 1)
 }
 
-/// Signed variant of [`rational`].
 pub fn srational(v: f64) -> (i32, i32) {
     if !v.is_finite() {
         return (0, 1);

@@ -1,7 +1,3 @@
-//! The profile browser (the profile menu's "Browse…", or the grid button next to it): every
-//! profile as a live thumbnail of the current photo, grouped (Favorites first), with a favourite
-//! star, the applied profile's amount, a temporary loupe preview while hovering and apply on click.
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -15,20 +11,15 @@ use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line, register};
 use crate::{HoverPreview, LccApp};
 
-/// Long edge of the variant thumbnails (px).
 const THUMB_EDGE: usize = 256;
-/// Thumbnail columns.
 const COLUMNS: usize = 2;
 
-/// The raw's camera profile: its camera's default, the built-in colour, or one of
-/// the imported `.dcp` files for its camera, or one of its calibrated looks. Hidden for photos that aren't developed from raw data.
 fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     if !photo.develops_raw() {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    // a DNG of rendered RGB (Photo Merge, Render to DNG): no camera profile describes its pixels, so none is offered
     if app.session.media.profile_facts(id).rendered_rgb {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
@@ -43,10 +34,7 @@ fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
         return;
     }
     let camera = photo.meta.camera.clone();
-    // (with the camera's Lightroom-matched calibrated looks: Lightroom's "Adobe Color" shown as "Eboda Colour",
-    // `lcc_camdb::calibration::display_name`)
     let current = d.profile.camera.clone();
-    // the ones the Profile Manager hides are left out (the photo's own stays)
     let options = super::edit::shown_camera_profile_options(&app.session.profile_hidden, &camera, &current);
     let shown = options.iter().find(|(o, _)| *o == current).map(|(_, n)| n.clone()).unwrap_or_else(|| current.clone());
     let mut choice = current.clone();
@@ -61,11 +49,9 @@ fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
         register(ui.ctx(), "cameraProfile", r.response.rect);
     });
     if choice != current {
-        // a camera profile with a look of its own comes with it ("As profile"); the camera's default keeps the look
         let c = if choice.is_empty() { "develop.cameraProfile" } else { "develop.profile" };
         let _ = app.run(c, json!({"id": choice}));
     }
-    // a camera profile chosen for this photo can become its body's own (OneSlips, LR-PROF-BODY)
     if !current.is_empty()
         && let Some(body) = lcc_engine::profile_bodies::key_of(&photo)
     {
@@ -81,11 +67,8 @@ fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
     ui.add_space(4.0);
 }
 
-/// The look the "None" choice sets: the default look, which adds nothing of its own, so the camera
-/// profile applies alone, with its own look when it has one ("As profile", `DevelopSettings::keeps_camera_look`).
 pub const NO_LOOK: &str = lcc_develop::DEFAULT_LOOK;
 
-/// "None": no creative profile, so only the camera profile applies (one click; LR-PROF-MANAGE).
 fn none_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     let none = d.keeps_camera_look();
@@ -103,26 +86,21 @@ fn none_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
-    // header: back + title
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     let mut back = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(hr.min + vec2(12.0, 9.0), vec2(28.0, 28.0))));
     if icon_button(&mut back, "profilesBack", Icon::ChevronLeft, vec2(28.0, 28.0), false, true, "Back to Edit").clicked() {
         app.ui.right = RightPanel::Edit;
     }
     ui.painter().text(pos2(hr.left() + 46.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Profiles"), t.semibold(15.0), t.text);
-    // Manage…: the Profile Manager (hide, delete, rename, import; LR-PROF-MANAGE)
     let manage_rect = Rect::from_min_max(pos2(hr.right() - 130.0, hr.top() + 9.0), pos2(hr.right() - 12.0, hr.bottom() - 9.0));
     let mut manage = ui.new_child(egui::UiBuilder::new().max_rect(manage_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
     if crate::widgets::text_button(&mut manage, "profilesManage", crate::i18n::tr("Manage…"), false).clicked() {
         let _ = app.run("dialog.profileManager", json!({}));
     }
     divider(ui);
-    // the applied profile and its amount
     let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    // (a photo developing with its camera profile's own look names the camera profile, "As profile")
     let (name, _) = super::edit::profile_row_names(app, id, &d);
     ui.painter().text(pos2(cr.left() + 12.0, cr.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Profile"), t.font(13.0), t.text_dim);
-    // a long name is cut short (with …) at the panel's edge
     let g = one_line(ui.painter(), &name, t.font(14.0), t.text_label, cr.width() - 84.0 - 24.0);
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
     if d.profile.id != "lc.color" {
@@ -133,7 +111,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     camera_profile_row(app, ui, &d, id);
     divider(ui);
     let shown_groups = app.session.shown_groups();
-    // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
     let favs: Vec<(String, String, String)> = app
         .session
@@ -144,14 +121,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     if !favs.is_empty() {
         sections.push(("Favorites", "fav", false, favs));
     }
-    // every group with the Profile Manager's names, groups and order (hidden and removed ones left out)
     for g in &shown_groups {
         sections.push((g.name.as_str(), "", g.imported, g.profiles.iter().map(|p| (p.id.clone(), p.name.clone(), p.group.clone())).collect()));
     }
-    // (a group whose profiles the Profile Manager all hides is left out)
     sections.retain(|s| !s.3.is_empty());
     for (title, tag, imported, list) in sections {
-        // an imported folder named like a built-in group still opens and closes on its own
         let key = if imported { format!("lut:{title}") } else { format!("profile:{title}") };
         let holds_current = list.iter().any(|p| p.0 == d.profile.id);
         let open = app.ui.group_is_open(&key, holds_current);
@@ -183,9 +157,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         let th = (cw * 0.75).round();
         for row in list.chunks(COLUMNS) {
             let (rr, _) = ui.allocate_exact_size(vec2(ui.available_width(), th + 30.0), Sense::hover());
-            // only the cells in view ask for their thumbnail: every cell asking re-rendered the
-            // photo once per profile at every edit (hundreds of imported profiles, hundreds of
-            // renders queued at once)
             let in_view = ui.is_rect_visible(rr.expand(th));
             for (i, p) in row.iter().enumerate() {
                 let cell = Rect::from_min_size(pos2(rr.left() + 22.0 + i as f32 * (cw + gap), rr.top()), vec2(cw, th + 24.0));
@@ -214,7 +185,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
-/// `d` with profile `profile_id` (at 100 % unless it is the applied one).
 fn with_profile_id(d: &DevelopSettings, profile_id: &str) -> DevelopSettings {
     let mut s = d.clone();
     if s.profile.id != profile_id {
@@ -243,7 +213,6 @@ fn cell_ui(
     crate::widgets::announce(&resp, p_name.to_string());
     register(ui.ctx(), key, cell);
     let thumb = Rect::from_min_size(cell.min, vec2(cell.width(), th));
-    // (the photo's settings with this profile: only for a cell in view or under the pointer)
     let s = (in_view || resp.hovered()).then(|| with_profile_id(d, p_id));
     let painter = ui.painter();
     painter.rect_filled(thumb, 3.0, t.canvas);
@@ -261,10 +230,8 @@ fn cell_ui(
         painter.rect_stroke(thumb, 3.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
     }
     let name_color = if applied { t.text } else { t.text_label };
-    // cut short (with …) to the cell, so it never runs into its neighbour; the full name on hover
     let g = one_line(painter, crate::i18n::profile_label(p_id, p_name), t.font(12.0), name_color, cell.width() - 2.0);
     painter.galley(pos2(cell.left() + 2.0, thumb.bottom() + 12.0 - g.size().y / 2.0), g, name_color);
-    // favourite star (always shown when set, on hover otherwise)
     let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
     let star = Rect::from_center_size(pos2(thumb.right() - 13.0, thumb.top() + 13.0), vec2(20.0, 20.0));
     register(ui.ctx(), format!("profileStar:{}{}", if tag.is_empty() { "" } else { "fav:" }, p_id), star);
@@ -282,7 +249,6 @@ fn cell_ui(
             Some(HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(p_id, p_name)), settings: s });
         ui.data_mut(|m| m.insert_temp(egui::Id::new("last-profile-hover"), (id, p_id.to_string())));
     } else if resp.hovered() && applied {
-        // resting on the applied profile shows it (no preview), not the last other profile hovered
         ui.data_mut(|m| m.remove::<(PhotoId, String)>(egui::Id::new("last-profile-hover")));
     }
     let resp = resp.on_hover_text(format!(

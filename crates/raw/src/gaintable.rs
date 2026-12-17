@@ -393,6 +393,66 @@ mod tests {
         assert!(GainTableMap::parse(&neg, order, true).is_none());
     }
 
+    /// The gamma range is `0.25..=4`, closed at both ends (`<` vs `<=` is the contract): the ends and the next float inside
+    /// are read, the next float outside, a zero, a negative and a NaN are not. Literal values, not the code's own constants.
+    #[test]
+    fn the_gamma_range_is_closed_at_a_quarter_and_four() {
+        let order = ByteOrder::Big;
+        let parse =
+            |gamma: f32| GainTableMap::parse(&tag(order, [1, 1, 4], [1.0, 1.0], [0.0, 0.0], GREEN, Some((0, gamma, 0.0, 1.0)), &[0; 4]), order, true);
+        let (down, up) = (|g: f32| f32::from_bits(g.to_bits() - 1), |g: f32| f32::from_bits(g.to_bits() + 1));
+        for (gamma, what) in [(0.25, "0.25"), (up(0.25), "just above 0.25"), (1.0, "1"), (down(4.0), "just below 4"), (4.0, "4")] {
+            assert_eq!(parse(gamma).map(|m| m.gamma), Some(gamma), "{what} is read");
+        }
+        for (gamma, what) in [
+            (down(0.25), "just below 0.25"),
+            (0.2, "0.2"),
+            (up(4.0), "just above 4"),
+            (4.5, "4.5"),
+            (0.0, "0"),
+            (-1.0, "-1"),
+            (f32::NAN, "NaN"),
+            (f32::INFINITY, "infinity"),
+        ] {
+            assert!(parse(gamma).is_none(), "{what} is refused");
+        }
+    }
+
+    /// The dimension caps: at the cap is read, one past and twice the cap are refused, on each way of reaching it (all the
+    /// tables in one row, one column, a square grid; all the points in one table, split across two). The blobs are the real
+    /// size the dimensions say, so only the cap, not the length check, can refuse them. `MAX_GAINS` (4 Mi gains) is reached
+    /// with u8 samples (a 4 MiB blob), so the 16 MiB an f32 blob would take is not built.
+    #[test]
+    fn the_table_and_gain_caps_are_read_at_the_cap_and_refused_past_it() {
+        let order = ByteOrder::Big;
+        let floats_of = |dims: [u32; 3]| {
+            let n = dims.iter().map(|&d| d as usize).product::<usize>();
+            tag(order, dims, [0.5, 0.5], [0.0, 0.0], GREEN, None, &floats(order, &vec![1.0; n]))
+        };
+        let tables = MAX_TABLES as u32;
+        assert_eq!(tables, 4096, "the cap this test is written for");
+        for dims in [[1, tables, 1], [tables, 1, 1], [64, 64, 1], [2, tables / 2, 1]] {
+            assert!(GainTableMap::parse(&floats_of(dims), order, false).is_some(), "{dims:?} is at the cap");
+        }
+        for dims in [[1, tables + 1, 1], [tables + 1, 1, 1], [65, 64, 1], [1, 2 * tables, 1], [2 * tables, 1, 1], [64, 129, 1]] {
+            assert!(GainTableMap::parse(&floats_of(dims), order, false).is_none(), "{dims:?} is past the cap");
+        }
+        // the gain cap: u8 samples (data type 0), GainMin 0, GainMax 1, gamma 1
+        let gains = MAX_GAINS as u32;
+        assert_eq!(gains, 4 * 1024 * 1024, "the cap this test is written for");
+        let bytes_of = |dims: [u32; 3]| {
+            let n = dims.iter().map(|&d| d as usize).product::<usize>();
+            tag(order, dims, [0.5, 0.5], [0.0, 0.0], GREEN, Some((0, 1.0, 0.0, 1.0)), &vec![0u8; n])
+        };
+        for dims in [[1, 1, gains], [2, 1, gains / 2], [1, 4096, gains / 4096]] {
+            let m = GainTableMap::parse(&bytes_of(dims), order, true);
+            assert_eq!(m.map(|m| m.gains.len()), Some(gains as usize), "{dims:?} is at the cap");
+        }
+        for dims in [[1, 1, gains + 1], [1, 1, 2 * gains], [2, 1, gains / 2 + 1], [1, 4096, gains / 4096 + 1]] {
+            assert!(GainTableMap::parse(&bytes_of(dims), order, true).is_none(), "{dims:?} is past the cap");
+        }
+    }
+
     #[test]
     fn malformed_tags_are_rejected() {
         let order = ByteOrder::Big;
@@ -524,32 +584,101 @@ mod tests {
         assert!((m.gain([0.2; 3], 0.5, 0.25) - 1.25).abs() < 1e-5);
     }
 
+    /// The two-table-by-two grid of `n = 2` points `[5 + k, 50 + 10 k]` for table `k = row × 2 + column`, the first entry of
+    /// each not 1.0 (the gain a map that can't be evaluated answers with), so a value assertion tells a table's gain from that
+    /// fallback.
+    fn distinct_tables(spacing: f64) -> GainTableMap {
+        let gains = (0..4).flat_map(|k| [5.0 + k as f32, 50.0 + 10.0 * k as f32]).collect();
+        map([2, 2, 2], [spacing, spacing], [0.0, 0.0], LUMA, gains)
+    }
+
+    /// Hand-built maps (the fields are public and the struct deserialises) never panic, and answer with a stated value: 1.0 for
+    /// sizes that disagree, else the table the grid arithmetic lands on. Review on #273: `(i0 + 1).min(points - 1)` overflowed
+    /// for `points_v = usize::MAX` at +infinity.
     #[test]
     fn hand_built_maps_never_panic() {
-        // review on #273: `(i0 + 1).min(points - 1)` overflowed for points_v = usize::MAX at +inf
+        let hostile_p = [[0.5; 3], [f32::NAN; 3], [f32::INFINITY, 0.0, -1.0], [1e30; 3]];
         let mut m = map([usize::MAX, 1, 1], [1.0, 1.0], [0.0, 0.0], LUMA, vec![2.0]);
         assert_eq!(m.gain([0.5; 3], 0.5, f64::INFINITY), 1.0, "inconsistent sizes: no gain");
+        // sizes that disagree with the gains: no evaluator, so exactly 1.0 whatever the spacing, colour and position
         for (v, h, n, len) in [(usize::MAX, 1, 1, 1), (1, usize::MAX, usize::MAX, 3), (0, 0, 0, 0), (2, 2, 0, 0), (1, 1, 2, 1)] {
             m.points_v = v;
             m.points_h = h;
             m.points_n = n;
             m.gains = vec![2.0; len];
+            assert!(m.evaluator().is_none(), "{v} x {h} x {n} for {len} gains");
             for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-300] {
                 m.spacing_v = spacing;
                 m.spacing_h = spacing;
-                for p in [[0.5; 3], [f32::NAN; 3], [f32::INFINITY, 0.0, -1.0], [1e30; 3]] {
+                for p in hostile_p {
                     for (x, y) in [(0.5, 0.5), (f64::INFINITY, f64::NEG_INFINITY), (f64::NAN, f64::NAN)] {
-                        assert!(m.gain(p, x, y).is_finite());
+                        assert_eq!(m.gain(p, x, y), 1.0, "{v} x {h} x {n}, spacing {spacing}, {p:?} at {x} {y}");
                     }
                 }
             }
         }
+        // sizes that agree. A colour's table input is the first point for NaN (also for `[inf, 0, -1]`, whose zero-weighted
+        // `max` term is 0 × inf = NaN) and the last point for anything that passes 1
+        let at_end = |p: [f32; 3]| !(p.iter().any(|v| v.is_nan()) || p == [f32::INFINITY, 0.0, -1.0]);
+        let close = |got: f32, want: f32, what: &dyn Fn() -> String| assert!((got - want).abs() <= want * 1e-4, "{}: {got} for {want}", what());
+        // a spacing that is no spacing (zero, negative, NaN, infinite) replicates the first table at any position
+        for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let m = distinct_tables(spacing);
+            assert!(m.evaluator().is_some());
+            for p in hostile_p {
+                for (x, y) in [(0.5, 0.5), (f64::INFINITY, f64::NEG_INFINITY), (f64::NAN, f64::NAN)] {
+                    let want = if at_end(p) { 50.0 } else { 5.0 };
+                    close(m.gain(p, x, y), want, &|| format!("spacing {spacing}, {p:?} at {x} {y}"));
+                }
+            }
+        }
+        // a spacing so small that any position past the origin is far beyond the grid: the last table there, the first at or
+        // before the origin (infinities and NaN included), and each axis on its own
+        let m = distinct_tables(1e-300);
+        for p in hostile_p {
+            // (x, y) → the table (v, h) the cell arithmetic picks: k = v × 2 + h
+            for (x, y, k) in [(0.5, 0.5, 3), (f64::INFINITY, f64::NEG_INFINITY, 1), (f64::NEG_INFINITY, f64::INFINITY, 2), (f64::NAN, f64::NAN, 0)] {
+                let (first, last) = (5.0 + k as f32, 50.0 + 10.0 * k as f32);
+                close(m.gain(p, x, y), if at_end(p) { last } else { first }, &|| format!("{p:?} at {x} {y}"));
+            }
+        }
+        // a gain that is not a usable number is not passed on: NaN and infinity read as no gain (1.0), a negative one as 0
+        for (gain, want) in [(f32::NAN, 1.0), (f32::INFINITY, 1.0), (f32::NEG_INFINITY, 1.0), (-2.0, 0.0), (0.0, 0.0)] {
+            let m = map([1, 1, 1], [1.0, 1.0], [0.0, 0.0], LUMA, vec![gain]);
+            assert_eq!(m.gain([0.5; 3], 0.5, 0.5), want, "gain {gain}");
+        }
         // the grid cell itself saturates (the reviewer's case, reached directly)
         assert_eq!(cell(f64::INFINITY, 0.0, 1.0, usize::MAX), (usize::MAX - 1, usize::MAX - 1, 0.0));
         assert_eq!(cell(f64::NEG_INFINITY, 0.0, 1.0, usize::MAX).0, 0);
-        // a consistent map with a huge grid and positions far outside it
+        // a consistent map with a huge grid and positions far outside it: one table, colour weights that overflow the input
+        // to +infinity, which is held to 1 (the last point)
         let m = map([1, 1, 2], [1e-300, 1e-300], [0.0, 0.0], [f32::MAX; 5], vec![1.0, 4.0]);
-        assert!(m.gain([1e30; 3], f64::INFINITY, -f64::INFINITY).is_finite());
+        assert_eq!(m.gain([1e30; 3], f64::INFINITY, -f64::INFINITY), 4.0);
+    }
+
+    /// `to_bytes` validates nothing `parse` enforces (current behaviour, documented rather than redesigned): a hand-built map
+    /// with a gamma out of range, a NaN gain or a gain count that disagrees with its dimensions is written, and read back as
+    /// no map.
+    #[test]
+    fn to_bytes_writes_what_parse_then_refuses() {
+        let good = map([1, 1, 2], [1.0, 1.0], [0.0, 0.0], GREEN, vec![1.0, 2.0]);
+        let with_gamma = |gamma: f32| GainTableMap { gamma, ..good.clone() };
+        let cases = [
+            ("a gamma past the range", with_gamma(5.0)),
+            ("a NaN gamma", with_gamma(f32::NAN)),
+            ("a NaN gain", GainTableMap { gains: vec![1.0, f32::NAN], ..good.clone() }),
+            ("a negative gain", GainTableMap { gains: vec![1.0, -2.0], ..good.clone() }),
+            ("a gain too few", GainTableMap { gains: vec![1.0], ..good.clone() }),
+            ("a gain too many", GainTableMap { gains: vec![1.0, 2.0, 3.0], ..good.clone() }),
+        ];
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            let (_, ok) = good.to_bytes(order);
+            assert_eq!(GainTableMap::parse(&ok, order, false).as_ref(), Some(&good), "the control reads back");
+            for (what, m) in &cases {
+                let (version2, bytes) = m.to_bytes(order);
+                assert!(GainTableMap::parse(&bytes, order, version2).is_none(), "{what}, {order:?}");
+            }
+        }
     }
 
     #[test]

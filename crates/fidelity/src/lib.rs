@@ -1,19 +1,4 @@
-//! Render-fidelity measures for the SIL fidelity suite (`docs/testing-sil.md`, gap 3).
-//!
-//! - [`delta_e2000`] and [`compare`]: CIEDE2000 between two 8-bit sRGB renders (mean, 95th
-//!   percentile, maximum) and [`ssim`] on their luma.
-//! - [`chart`]: a synthetic ColorChecker Classic in any linear RGB space, and [`measure_chart`],
-//!   which reads each patch back from a render and gives its ΔE2000 against the published value:
-//!   the per-body colour check of plan item 3.1 uses it on charts rendered through a camera profile.
-//! - [`RefStore`]: the local, gitignored folder of reference renders the suite compares against,
-//!   in a small own file format read defensively.
-//!
-//! Sources: CIEDE2000 from G. Sharma, W. Wu, E. N. Dalal, "The CIEDE2000 Color-Difference
-//! Formula: Implementation Notes, Supplementary Test Data, and Mathematical Observations" (2005),
-//! own implementation checked against that paper's test pairs; SSIM from Z. Wang, A. C. Bovik,
-//! H. R. Sheikh, E. P. Simoncelli, "Image Quality Assessment: From Error Visibility to Structural
-//! Similarity" (IEEE TIP 2004), own implementation with uniform 8 × 8 windows. The ColorChecker
-//! values are `lcc_camprof::reference::COLORCHECKER_CLASSIC` (X-Rite's published values).
+//! Render-fidelity metrics: CIEDE2000, Rec.709 luma SSIM (8x8 windows), synthetic ColorChecker Classic, and local reference store.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -23,16 +8,11 @@ use std::path::{Path, PathBuf};
 use lcc_color::{D50, RgbSpace, bradford, lab::srgb8_to_lab};
 use lcc_raster::{Rgb32f, Rgba8};
 
-/// What went wrong measuring (never a panic).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FidelityError {
-    /// The two images differ in size.
     SizeMismatch { a: (usize, usize), b: (usize, usize) },
-    /// An image is empty or smaller than one measuring window.
     TooSmall,
-    /// A reference file is malformed.
     BadReference(String),
-    /// Reading or writing the reference store failed.
     Io(String),
 }
 
@@ -49,8 +29,7 @@ impl std::fmt::Display for FidelityError {
 
 impl std::error::Error for FidelityError {}
 
-/// CIEDE2000 colour difference between two L*a*b* colours (kL = kC = kH = 1). Non-finite input
-/// gives `f64::INFINITY` rather than NaN, so a broken render never passes a tolerance.
+/// CIEDE2000 (kL=kC=kH=1). Non-finite input returns `f64::INFINITY`.
 pub fn delta_e2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
     if lab1.iter().chain(lab2.iter()).any(|v| !v.is_finite()) {
         return f64::INFINITY;
@@ -109,13 +88,11 @@ pub fn delta_e2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
     if de.is_finite() { de } else { f64::INFINITY }
 }
 
-/// The aggregate difference between two renders.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Comparison {
     pub mean_de2000: f64,
     pub p95_de2000: f64,
     pub max_de2000: f64,
-    /// Mean SSIM of the luma (1 = identical structure).
     pub ssim: f64,
 }
 
@@ -130,7 +107,7 @@ fn check_sizes(a: &Rgba8, b: &Rgba8) -> Result<(), FidelityError> {
     Ok(())
 }
 
-/// ΔE2000 (pixel by pixel, sRGB → L*a*b* D50) and luma SSIM between two same-size renders.
+/// Per-pixel ΔE2000 (sRGB→Lab D50) and luma SSIM.
 pub fn compare(a: &Rgba8, b: &Rgba8) -> Result<Comparison, FidelityError> {
     check_sizes(a, b)?;
     let mut des: Vec<f64> =
@@ -143,8 +120,7 @@ pub fn compare(a: &Rgba8, b: &Rgba8) -> Result<Comparison, FidelityError> {
     Ok(Comparison { mean_de2000: mean, p95_de2000: p95, max_de2000: max, ssim: ssim(a, b)? })
 }
 
-/// Mean SSIM of the Rec. 709 luma of two same-size 8-bit renders, over 8 × 8 windows every 4
-/// pixels (images smaller than a window are measured as one window).
+/// Mean Rec.709 luma SSIM (8×8 windows, stride 4; whole image if smaller).
 pub fn ssim(a: &Rgba8, b: &Rgba8) -> Result<f64, FidelityError> {
     check_sizes(a, b)?;
     let luma = |p: &[u8; 4]| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
@@ -184,24 +160,23 @@ pub fn ssim(a: &Rgba8, b: &Rgba8) -> Result<f64, FidelityError> {
     if count == 0 { Err(FidelityError::TooSmall) } else { Ok(sum / count as f64) }
 }
 
-/// One patch of the synthetic chart.
+/// One synthetic-chart patch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartPatch {
     pub name: String,
-    /// The published value, L*a*b* D50.
+    /// Published L*a*b* D50.
     pub lab: [f64; 3],
 }
 
-/// The ColorChecker Classic patches in reading order (6 columns × 4 rows).
+/// ColorChecker Classic patches in reading order (6 × 4).
 pub fn chart_patches() -> Vec<ChartPatch> {
     lcc_camprof::reference::COLORCHECKER_CLASSIC.patches.iter().map(|p| ChartPatch { name: p.name.to_string(), lab: p.lab }).collect()
 }
 
-/// Chart columns and rows.
 pub const CHART_COLUMNS: usize = 6;
 pub const CHART_ROWS: usize = 4;
 
-/// L*a*b* D50 → linear RGB in `space` (its white Bradford-adapted from D50), not clipped.
+/// L*a*b* D50 → linear RGB in `space` (Bradford-adapted from D50), unclipped.
 pub fn lab_to_linear(lab: [f64; 3], space: &RgbSpace) -> [f64; 3] {
     const EPS: f64 = 216.0 / 24389.0;
     const KAPPA: f64 = 24389.0 / 27.0;
@@ -215,8 +190,8 @@ pub fn lab_to_linear(lab: [f64; 3], space: &RgbSpace) -> [f64; 3] {
     to_space.apply(xyz)
 }
 
-/// The synthetic chart in linear `space`: a dark grey surround and 24 patches on a 6 × 4 grid,
-/// each cell's outer sixth left as surround. Sizes are clamped to at least 6 × 4 pixels per cell.
+/// Dark-grey surround with 24 patches on a 6 × 4 grid, each cell's outer sixth left as surround.
+/// Size clamps to at least 6 × 4 px per cell.
 pub fn chart(space: &RgbSpace, width: usize, height: usize) -> Rgb32f {
     let (w, h) = (width.max(CHART_COLUMNS * 6), height.max(CHART_ROWS * 6));
     let colours: Vec<[f32; 3]> = chart_patches().iter().map(|p| lab_to_linear(p.lab, space).map(|v| v.max(0.0) as f32)).collect();
@@ -232,17 +207,17 @@ pub fn chart(space: &RgbSpace, width: usize, height: usize) -> Rgb32f {
     })
 }
 
-/// Per-patch ΔE2000 of a render of [`chart`] against the published values.
+/// Per-patch ΔE2000 of a render of [`chart`] against published values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartDe {
-    /// Patch name, measured L*a*b* D50, ΔE2000.
+    /// (name, measured L*a*b* D50, ΔE2000).
     pub patches: Vec<(String, [f64; 3], f64)>,
     pub mean: f64,
     pub max: f64,
 }
 
-/// Reads each patch of a render of [`chart`] (any size, the same framing) from the middle third of
-/// its cell, averages it in L*a*b*, and gives its ΔE2000 against the published value.
+/// Reads each patch from the middle third of its cell (any render size, same framing), averages
+/// in L*a*b*, and returns ΔE2000 against the published value.
 pub fn measure_chart(img: &Rgba8) -> Result<ChartDe, FidelityError> {
     let (w, h) = (img.width, img.height);
     if w < CHART_COLUMNS * 3 || h < CHART_ROWS * 3 || img.data.len() != w.saturating_mul(h) {
@@ -275,10 +250,10 @@ pub fn measure_chart(img: &Rgba8) -> Result<ChartDe, FidelityError> {
 }
 
 const MAGIC: &[u8; 8] = b"LCCFREF1";
-/// Largest reference accepted (pixels); the suite renders far smaller.
+/// Largest accepted reference in pixels; the suite renders far smaller.
 pub const MAX_REF_PIXELS: usize = 16 << 20;
 
-/// Encodes a render as a reference file: magic, width and height (u32 LE), RGBA bytes.
+/// Reference layout: magic, width, height (u32 LE), RGBA bytes.
 pub fn encode_reference(img: &Rgba8) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + img.data.len() * 4);
     out.extend_from_slice(MAGIC);
@@ -290,7 +265,6 @@ pub fn encode_reference(img: &Rgba8) -> Vec<u8> {
     out
 }
 
-/// Decodes a reference file; malformed input is an error, never a panic or a huge allocation.
 pub fn decode_reference(bytes: &[u8]) -> Result<Rgba8, FidelityError> {
     let bad = |m: &str| FidelityError::BadReference(m.to_string());
     if bytes.get(..8) != Some(MAGIC.as_slice()) {
@@ -308,7 +282,7 @@ pub fn decode_reference(bytes: &[u8]) -> Result<Rgba8, FidelityError> {
     Ok(Rgba8 { width: w, height: h, data })
 }
 
-/// The local folder of reference renders: `<root>/<tool>/<case>.ref`. Never committed.
+/// Gitignored reference-render store: `<root>/<tool>/<case>.ref`.
 #[derive(Debug, Clone)]
 pub struct RefStore {
     root: PathBuf,
@@ -335,7 +309,6 @@ impl RefStore {
         self.root.join(safe_part(tool)).join(format!("{}.ref", safe_part(case)))
     }
 
-    /// The stored reference, `Ok(None)` when there is none yet.
     pub fn load(&self, tool: &str, case: &str) -> Result<Option<Rgba8>, FidelityError> {
         match std::fs::read(self.path(tool, case)) {
             Ok(b) => decode_reference(&b).map(Some),
@@ -360,7 +333,7 @@ mod tests {
 
     #[test]
     fn de2000_matches_sharma_test_pairs() {
-        // pairs 1, 7, 13, 17, 25 and 34 of Sharma, Wu and Dalal (2005), table 1
+        // Sharma, Wu & Dalal (2005) table 1: pairs 1, 7, 13, 17, 25, 34
         let pairs = [
             ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
             ([50.0, 0.0, 0.0], [50.0, -1.0, 2.0], 2.3669),
@@ -389,7 +362,7 @@ mod tests {
     fn the_synthetic_chart_reads_back_as_the_published_values() {
         let de = measure_chart(&encode(&chart(&SRGB, 240, 160))).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(de.patches.len(), CHART_COLUMNS * CHART_ROWS);
-        // only 8-bit rounding and the one patch (cyan) outside sRGB stand between them
+        // Only 8-bit rounding and the one out-of-sRGB patch (cyan) separate them.
         assert!(de.mean < 1.5, "mean ΔE {}", de.mean);
         let in_gamut = de.patches.iter().filter(|p| p.2 < 1.0).count();
         assert!(in_gamut >= 22, "{in_gamut} patches within ΔE 1: {:?}", de.patches);

@@ -1,27 +1,13 @@
-//! Version numbers as release tags spell them (`v1.2.3`, `1.2.3-rc.1`, `1.2.3+build.5`), and the
-//! comparison that decides whether a release is newer than the running build.
-//!
-//! Semantic Versioning 2.0.0 precedence: numeric identifiers compare numerically, a prerelease is
-//! lower than the release it leads to, and build metadata is ignored. A tag that is not a version
-//! is not a candidate (see [`crate::release::Release::version_of`]).
-
-/// A parsed version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
     major: u64,
     minor: u64,
     patch: u64,
-    /// Dot-separated prerelease identifiers (`rc.1` → `["rc", "1"]`); empty for a release.
     pre: Vec<String>,
-    /// Dot-separated build metadata (`+build.5`); ignored by the ordering.
     build: Vec<String>,
 }
 
 impl Version {
-    /// Parse `1.2.3`, `1.2.3-rc.1`, `1.2.3+build`, with an optional leading `v`/`V`.
-    ///
-    /// `major.minor.patch` is required: a tag whose shape we do not understand is not guessed at,
-    /// it is refused (`"1.2"`, `"nightly"`, `"1.2.3.4"`).
     pub fn parse(text: &str) -> Result<Version, String> {
         let s = text.trim();
         let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
@@ -39,7 +25,6 @@ impl Version {
         let mut parts = core.split('.');
         let mut next = |what: &str| -> Result<u64, String> {
             let part = parts.next().ok_or_else(|| format!("`{text}` has no {what} number"))?;
-            // leading zeros and huge numbers are not versions we would ever publish
             if part.is_empty() || part.len() > 18 || !part.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!("`{text}`: `{part}` is not a {what} number"));
             }
@@ -57,12 +42,10 @@ impl Version {
         Ok(Version { major, minor, patch, pre, build })
     }
 
-    /// The running build's version, from the crate that was compiled.
     pub fn current() -> Version {
         Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version { major: 0, minor: 0, patch: 0, pre: Vec::new(), build: Vec::new() })
     }
 
-    /// `1.2.3`, or `1.2.3-rc.1` (build metadata is not shown: it never orders anything).
     pub fn to_text(&self) -> String {
         let mut out = format!("{}.{}.{}", self.major, self.minor, self.patch);
         if !self.pre.is_empty() {
@@ -72,12 +55,10 @@ impl Version {
         out
     }
 
-    /// A release (`1.2.3`), not a prerelease (`1.2.3-rc.1`).
     pub fn is_release(&self) -> bool {
         self.pre.is_empty()
     }
 
-    /// The prerelease identifiers (`["rc", "1"]`), empty for a release.
     pub fn prerelease(&self) -> &[String] {
         &self.pre
     }
@@ -110,7 +91,6 @@ impl PartialOrd for Version {
 }
 
 impl Ord for Version {
-    /// SemVer precedence: numbers, then "a prerelease is lower", then the identifiers.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         let core = (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
         if core != std::cmp::Ordering::Equal {
@@ -125,8 +105,6 @@ impl Ord for Version {
     }
 }
 
-/// Identifier by identifier: numeric ones compare as numbers and rank below alphanumeric ones; a
-/// shorter list of otherwise equal identifiers ranks lower (`1.0.0-rc` < `1.0.0-rc.1`).
 fn pre_cmp(a: &[String], b: &[String]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b) {
         let nx = x.bytes().all(|c| c.is_ascii_digit());
@@ -157,7 +135,6 @@ mod tests {
 
     #[test]
     fn versions_parse_or_are_refused() {
-        // parses the shapes we publish
         {
             assert_eq!(v("1.2.3").to_text(), "1.2.3");
             assert_eq!(v("v1.2.3").to_text(), "1.2.3");
@@ -168,7 +145,6 @@ mod tests {
             assert_eq!(v("1.2.0-rc.1+sha.abc").to_text(), "1.2.0-rc.1");
             assert_eq!(v("0.7.0").to_text(), "0.7.0");
         }
-        // refuses what is not a version
         {
             for bad in [
                 "",

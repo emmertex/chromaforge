@@ -1,9 +1,4 @@
-//! A full, bounded read of a small ONNX model: its nodes, attributes and weights.
-//!
-//! The detector and installed recognisers share this reader and [`crate::net`]. Files are capped at
-//! 512 MiB, with at most 64 million weight elements. The bytes are still treated as hostile: the
-//! number of nodes, weight tensors and elements is capped, every length is checked against its parent,
-//! and a weight blob whose size disagrees with its shape is an error.
+//! Bounded ONNX graph reader (nodes, attributes, weights; <=512 MiB, <=64M weight elements). Hostile-input safe.
 
 use std::collections::HashMap;
 use std::io::Cursor;

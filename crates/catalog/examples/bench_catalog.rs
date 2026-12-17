@@ -1,15 +1,5 @@
-//! Catalog scale benchmark (`cargo xtask bench-catalog --photos 250000,1000000`).
-//!
-//! For each size: build a synthetic library (import throughput: ops applied + appended in batches
-//! of 1000, as an import does), compact it (snapshot time), then reopen it **in a fresh process**
-//! so its peak RSS is the open's alone, and time the filter bar's queries on it.
-//!
-//! ```text
-//! bench_catalog [--backend v3|v4] [--dir DIR] [--photos N,N…]
-//! bench_catalog --phase open --backend v3|v4 --dir DIR      (child: prints one JSON line)
-//! ```
-//!
-//! Output: one JSON line per size (`{"backend":…,"photos":…,"import_per_s":…,…}`), then a table.
+//! Catalog scale benchmark: `cargo xtask bench-catalog --photos 250000,1000000`.
+//! Usage: `bench_catalog [--backend v3|v4] [--dir DIR] [--photos N,N…]` (or `--phase open` child).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,8 +17,6 @@ fn ms(t: Instant) -> f64 {
 const CAMERAS: [&str; 6] = ["Camera A1", "Camera B2", "Camera C3", "Phone X", "Camera D4", "Camera E5"];
 const KEYWORDS: [&str; 8] = ["travel", "family", "travel|italy", "birds", "street", "portrait", "landscape", "night"];
 
-/// A plausible library photo: 1 in 5 edited (with two history steps), ratings, flags, labels,
-/// keywords, a capture date spread over 15 years.
 fn photo(c: &mut Catalog, i: u64) -> Photo {
     let id = c.alloc_photo_id();
     let year = 2010 + (i % 15);
@@ -74,7 +62,6 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
     p
 }
 
-/// The filter bar's typical queries.
 fn filters() -> Vec<(&'static str, Filter)> {
     vec![
         ("all", Filter::default()),
@@ -87,12 +74,10 @@ fn filters() -> Vec<(&'static str, Filter)> {
     ]
 }
 
-/// Peak resident set size of this process (MB), where the OS says it.
 fn peak_rss_mb() -> Option<f64> {
     status_mb("VmHWM:")
 }
 
-/// Current resident set size of this process (MB), where the OS says it.
 fn rss_mb() -> Option<f64> {
     status_mb("VmRSS:")
 }
@@ -117,8 +102,6 @@ fn open_journal(backend: &str, dir: &Path) -> R<(Journal, Catalog)> {
     Ok((j, c))
 }
 
-/// Build `n` photos into `dir`: returns (import photos/s, first snapshot ms, bytes on disk,
-/// snapshot ms after 1000 rating changes).
 fn build(backend: &str, dir: &Path, n: u64) -> R<(f64, f64, u64, f64)> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
@@ -160,7 +143,6 @@ fn child(backend: &str, d: &Path) -> R<serde_json::Value> {
     Ok(serde_json::from_slice(out.stdout.trim_ascii())?)
 }
 
-/// Child process: open, query, print one JSON line.
 fn open_phase(backend: &str, dir: &Path) -> R<()> {
     let t = Instant::now();
     let (_j, cat) = open_journal(backend, dir)?;

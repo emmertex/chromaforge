@@ -1,65 +1,35 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/detect.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Locating a chart in a photograph.
-//!
-//! [`find_by_pattern`] is the search the application uses. It recognises the
-//! chart by its colours: a grid of sample points is slid over a small copy of
-//! the frame, and at each place the 24 cells' colours are correlated with the
-//! chart's published ones — their lightness and two colour ratios, each over
-//! the whole grid, so neither the exposure nor the white balance matters. Grass,
-//! a wall or the other page of a ColorChecker Passport cannot imitate a grey
-//! ramp beside eighteen hues in the right order, and the correlation also says
-//! which way round the chart lies. The winner is then fitted precisely by making
-//! every patch as even as possible.
-//!
-//! The older searches below it — [`detect`] and [`candidates`] — look only at
-//! edges in a grey thumbnail. They are kept for the grids this crate has no
-//! reference colours for, but on a textured background they lock onto the
-//! texture.
+//! Chart detection: colour-pattern correlation (`find_by_pattern`, preferred) and edge-energy fallback (`detect`, `candidates`).
 
 use crate::frame::RawFrame;
 use crate::linalg::Vec3;
 use crate::reference::{Chart, ChartCorners, chart_cell};
 
-// ---------------------------------------------------------------------------
-// Finding a chart by its colours
-// ---------------------------------------------------------------------------
-
-/// A chart found in a frame by its colour pattern.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PatternMatch {
-    /// The outer corners of the patch grid, in half-resolution pixels and
-    /// screen order.
+    /// Patch-grid corners in half-resolution pixels, screen order.
     pub corners: ChartCorners,
-    /// How the chart lies, counted as [`crate::reference::chart_cell`] counts.
+    /// Clockwise quarter turns (0..4) per [`chart_cell`].
     pub quarter_turns: u8,
-    /// How closely the cells' colours follow the chart's, as a mean correlation
-    /// from -1 to 1. See [`PATTERN_THRESHOLD`].
+    /// Mean feature correlation in `[-1, 1]`; see [`PATTERN_THRESHOLD`].
     pub score: f64,
 }
 
-/// The pattern score below which a match is not believed to be the chart.
-///
-/// On the three test photographs the chart scores 0.95 and 0.96, the best
-/// placement anywhere else in the frame 0.45 to 0.55, and the chart itself
-/// read the wrong way round 0.35 at most.
+/// Minimum pattern correlation for a valid match.
 pub const PATTERN_THRESHOLD: f64 = 0.75;
 
-/// Width of the working copy the coarse search runs on, in blocks.
 const SEARCH_WIDTH: usize = 480;
-
-/// A patch spacing, in blocks, the fine fit works at.
 const FINE_PITCH: f64 = 24.0;
 
-/// Block-averaged camera RGB with summed-area tables of the values and of their
-/// squares, so the mean and variance of any rectangle cost four look-ups.
+/// Block-averaged RGB with summed-area tables (`sum`, `sum^2`) in block coords.
 struct Summed {
     width: usize,
     height: usize,
     /// Half-resolution pixels per block.
     factor: usize,
-    /// Half-resolution position of block (0, 0).
+    /// Half-resolution `(x, y)` of block `(0, 0)`.
     origin: [usize; 2],
     sum: Vec<[f64; 3]>,
     square: Vec<[f64; 3]>,
@@ -87,9 +57,7 @@ impl Summed {
         Self { width, height, factor: factor.max(1), origin: [window[0], window[1]], sum, square }
     }
 
-    /// The summed-area table at a fractional position. The image is constant
-    /// over each block, so its integral is bilinear inside each block and this
-    /// interpolation is exact.
+    /// Exact bilinear interpolation of SAT over piecewise-constant blocks.
     fn integral_at(table: &[[f64; 3]], stride: usize, x: f64, y: f64) -> [f64; 3] {
         let (xi, yi) = (x.floor() as usize, y.floor() as usize);
         let (fx, fy) = (x - xi as f64, y - yi as f64);
@@ -107,10 +75,7 @@ impl Summed {
         out
     }
 
-    /// Mean and summed variance over the box of half-size `half` around
-    /// `centre`, exactly, edges and all, in blocks; `None` when the box leaves
-    /// the copy. Unlike [`Summed::cell`] this changes smoothly as the box
-    /// moves by fractions of a block, which a fine fit needs.
+    /// Sub-block exact `(mean, sum_channel_var)` over box of half-size `half` blocks; `None` if out of bounds.
     fn cell_exact(&self, centre: [f64; 2], half: f64) -> Option<([f64; 3], f64)> {
         let (x0, y0, x1, y1) = (centre[0] - half, centre[1] - half, centre[0] + half, centre[1] + half);
         if !(x0 >= 0.0 && y0 >= 0.0 && x1 <= self.width as f64 && y1 <= self.height as f64) || half <= 0.0 {
@@ -135,8 +100,7 @@ impl Summed {
         Some((mean, variance))
     }
 
-    /// Mean and summed variance of the box of half-size `half` around
-    /// `centre`, in blocks; `None` when the box leaves the copy.
+    /// Integer-rounded `(mean, sum_channel_var)` over box of half-size `half` blocks; `None` if out of bounds.
     fn cell(&self, centre: [f64; 2], half: f64) -> Option<([f64; 3], f64)> {
         let x0 = (centre[0] - half).round();
         let y0 = (centre[1] - half).round();
@@ -161,8 +125,6 @@ impl Summed {
     }
 }
 
-/// A grid of cells: centre, spacing across and down, rotation, and shape, in
-/// the blocks of a [`Summed`] copy.
 #[derive(Debug, Clone, Copy)]
 struct Grid {
     centre: [f64; 2],
@@ -190,8 +152,7 @@ impl Grid {
     }
 }
 
-/// Lightness and two colour ratios of a colour, in logarithms, so that an
-/// exposure or a white balance is a constant added to each.
+/// `[ln(R+G+B), ln(R/G), ln(B/G)]` (exposure/WB shift by additive constants).
 fn pattern_features(rgb: [f64; 3]) -> [f64; 3] {
     let r = rgb[0].max(1.0e-6);
     let g = rgb[1].max(1.0e-6);
@@ -199,7 +160,6 @@ fn pattern_features(rgb: [f64; 3]) -> [f64; 3] {
     [(r + g + b).ln(), (r / g).ln(), (b / g).ln()]
 }
 
-/// Remove the mean of each feature over the cells and scale it to unit length.
 fn standardise(features: &mut [[f64; 3]]) -> bool {
     let n = features.len() as f64;
     for k in 0..3 {
@@ -220,16 +180,13 @@ fn standardise(features: &mut [[f64; 3]]) -> bool {
     true
 }
 
-/// The chart's features in frame order for each quarter turn: what the cells
-/// of a frame grid of that orientation should read, cell by cell.
+/// Standardised expected ProPhoto features for each quarter-turn orientation.
 fn expected_patterns(chart: &Chart) -> Option<[Vec<[f64; 3]>; 4]> {
     let (rows, columns) = (chart.layout.rows, chart.layout.columns);
     if chart.patches.len() != rows * columns || rows < 2 || columns < 2 {
         return None;
     }
-    // A wide-gamut RGB stands in for the camera: every chart colour is
-    // positive in ProPhoto, and a correlation does not need the camera's own
-    // primaries, only colours in the right order.
+    // ProPhoto keeps all chart patches positive; correlation only depends on channel order.
     let to_rgb = crate::color::prophoto_to_xyz().inverted_or_identity();
     let chart_features: Vec<[f64; 3]> = chart
         .patches
@@ -258,8 +215,6 @@ fn expected_patterns(chart: &Chart) -> Option<[Vec<[f64; 3]>; 4]> {
     Some(out)
 }
 
-/// The cells' standardised features, or `None` when a cell leaves the copy or
-/// the grid is flat.
 fn observed_pattern(image: &Summed, grid: &Grid, half: f64, out: &mut Vec<[f64; 3]>) -> bool {
     out.clear();
     for row in 0..grid.rows {
@@ -273,7 +228,6 @@ fn observed_pattern(image: &Summed, grid: &Grid, half: f64, out: &mut Vec<[f64; 
     standardise(out)
 }
 
-/// Mean correlation of observed and expected features.
 fn correlation(observed: &[[f64; 3]], expected: &[[f64; 3]]) -> f64 {
     let mut total = 0.0;
     for k in 0..3 {
@@ -282,13 +236,7 @@ fn correlation(observed: &[[f64; 3]], expected: &[[f64; 3]]) -> f64 {
     total / 3.0
 }
 
-/// How uneven the patches are: the variance inside the sampled boxes over the
-/// spread between them. A grid that sits on the patches samples flat colour
-/// and scores near zero; one that straddles a patch edge picks up the edge. The
-/// spread in the denominator stops a blank surface, which is perfectly even,
-/// from scoring well. Each box has half-size `half`, in blocks; it is fixed
-/// rather than a fraction of the grid's own spacing, because a box that
-/// shrinks with the grid takes in less of every edge and so rewards shrinking.
+/// `sum(within_var) / between_var` over fixed-size boxes (`half` blocks); `None` if out of bounds or flat.
 fn unevenness(image: &Summed, grid: &Grid, half: f64) -> Option<f64> {
     let n = (grid.rows * grid.columns) as f64;
     let mut means = Vec::with_capacity(grid.rows * grid.columns);
@@ -310,9 +258,7 @@ fn unevenness(image: &Summed, grid: &Grid, half: f64) -> Option<f64> {
     (between > 0.0).then(|| within / between)
 }
 
-/// Move, stretch and turn a grid to make its patches as even as possible with
-/// boxes covering `box_fraction` of the starting cell, from steps of `scale`
-/// times the default ones.
+/// Coordinate descent on `(cx, cy, pitch_x, pitch_y, angle)` minimizing [`unevenness`].
 fn fit_grid(image: &Summed, start: Grid, box_fraction: f64, scale: f64) -> Option<Grid> {
     let half = 0.5 * box_fraction * start.pitch[0].min(start.pitch[1]);
     let mut grid = start;
@@ -331,7 +277,6 @@ fn fit_grid(image: &Summed, start: Grid, box_fraction: f64, scale: f64) -> Optio
                     3 => candidate.pitch[1] += sign * steps[3],
                     _ => candidate.angle += sign * steps[4],
                 }
-                // Square patches, and a camera roughly facing the chart.
                 let ratio = candidate.pitch[0] / candidate.pitch[1];
                 if !(0.8..=1.25).contains(&ratio) || candidate.angle.abs() > 0.3 || candidate.pitch[0] < 2.0 {
                     continue;
@@ -357,17 +302,12 @@ fn fit_grid(image: &Summed, start: Grid, box_fraction: f64, scale: f64) -> Optio
     Some(grid)
 }
 
-/// Whether [`find_by_pattern`] can look for this chart: it needs every patch's
-/// reference colour and a grid of at least two by two.
+/// True if `chart` has >= 2x2 patches with valid reference patterns.
 pub fn find_by_pattern_possible(chart: &Chart) -> bool {
     expected_patterns(chart).is_some()
 }
 
-/// Find a chart by its colour pattern. See the module documentation.
-///
-/// Returns `None` when nothing in the frame follows the chart's pattern well
-/// enough ([`PATTERN_THRESHOLD`]), or when the chart has no reference colours
-/// to look for.
+/// Coarse-to-fine colour-pattern search in half-res frame; `None` if below [`PATTERN_THRESHOLD`].
 pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> {
     let expected = expected_patterns(chart)?;
     let (half_width, half_height) = (frame.width, frame.height);
@@ -376,10 +316,6 @@ pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> 
     }
     let (rows, columns) = (chart.layout.rows, chart.layout.columns);
 
-    // Coarse: every place, size and orientation on a small copy. Each row of
-    // places is a task of its own, and the tasks are shared out over the
-    // processor's cores; a chart of 140 patches is six times the work of one of
-    // 24, all of it independent.
     let factor = (half_width as f64 / SEARCH_WIDTH as f64).round().max(1.0) as usize;
     let coarse = Summed::new(frame, factor, [0, 0, half_width, half_height]);
     let mut tasks: Vec<(usize, usize, f64, f64)> = Vec::new();
@@ -400,8 +336,7 @@ pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> 
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32).min(tasks.len().max(1));
-    // The best score, and the task and column it came from so that equal
-    // scores resolve the same way whichever thread found them.
+    // Deterministic tie-breaker across worker threads: (score, task_idx, place_idx).
     type Best = (f64, usize, usize, Grid, u8);
     let better = |a: &Best, b: &Best| a.0 > b.0 || (a.0 == b.0 && (a.1, a.2) < (b.1, b.2));
     let best: Option<Best> = std::thread::scope(|scope| {
@@ -450,8 +385,6 @@ pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> 
         return None;
     }
 
-    // Fine: a sharper copy of the chart's neighbourhood, where the grid is fitted
-    // so every sampled box sits inside its patch.
     let pitch_half = coarse_grid.pitch[0] * factor as f64;
     let fine_factor = (pitch_half / FINE_PITCH).round().max(1.0) as usize;
     let centre_half = [coarse_grid.centre[0] * factor as f64, coarse_grid.centre[1] * factor as f64];
@@ -465,14 +398,10 @@ pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> 
     let fine = Summed::new(frame, fine_factor, window);
     let to_fine = |p: f64, axis: usize| (p - fine.origin[axis] as f64) / fine.factor as f64;
     let start = Grid { centre: [to_fine(centre_half[0], 0), to_fine(centre_half[1], 1)], pitch: [pitch_half / fine.factor as f64; 2], ..coarse_grid };
-    // First with boxes well inside the patches, which converges from a rough
-    // start but leaves each box free to slide wherever it stays inside; then
-    // with boxes a little larger than a patch, which reach into the gaps and are
-    // evenest exactly when centred.
+    // 0.6x boxes for basin convergence, then 0.9x reaching patch edges for centering.
     let grid = fit_grid(&fine, start, 0.6, 1.0)?;
     let grid = fit_grid(&fine, grid, 0.9, 0.3)?;
 
-    // The fitted grid must still read as the chart, the same way round.
     let half = 0.3 * grid.pitch[0].min(grid.pitch[1]);
     if !observed_pattern(&fine, &grid, half, &mut observed) {
         return None;
@@ -486,13 +415,7 @@ pub fn find_by_pattern(frame: &RawFrame, chart: &Chart) -> Option<PatternMatch> 
     Some(PatternMatch { corners: ChartCorners { top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl }, quarter_turns: turns, score })
 }
 
-/// [`find_by_pattern`] for a chart whose reference may not say which way its
-/// grid is read ([`Chart::reading_known`]): the chart is looked for as given and
-/// transposed, and the better match wins. A photograph cannot show the mirror
-/// image the wrong reading describes, so it scores well below the threshold.
-///
-/// Returns the match and, when the transposed reading won, that chart, which is
-/// the one the match's corners and orientation refer to.
+/// Run [`find_by_pattern`], also trying `chart.transposed()` if `!chart.reading_known`; returns `(match, Some(transposed))` if transposed wins.
 pub fn find_by_pattern_either_way(frame: &RawFrame, chart: &Chart) -> Option<(PatternMatch, Option<Chart>)> {
     let as_given = find_by_pattern(frame, chart);
     if chart.reading_known {
@@ -508,29 +431,21 @@ pub fn find_by_pattern_either_way(frame: &RawFrame, chart: &Chart) -> Option<(Pa
     }
 }
 
-/// What a search found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detection {
-    /// The best corners found, in preview coordinates.
+    /// Corners in preview pixels, screen order.
     pub corners: ChartCorners,
-    /// How strongly the patches differ from each other, per unit of signal.
-    ///
-    /// A chart in a photograph gives roughly 0.2 and up. A blank surface gives
-    /// close to zero. The number is not calibrated, so it is used for comparing
-    /// candidate positions and for warning, not as a probability.
+    /// Normalised inter-cell edge score (uncalibrated).
     pub score: f64,
-    /// How many candidates were considered, for diagnostics.
     pub tried: usize,
-    /// Quarter turns clockwise applied to the corners to match the chart's
-    /// orientation in the frame, zero to three.
+    /// Clockwise quarter turns (0..4); `detect` returns 0 or 1.
     pub quarter_turns: u8,
 }
 
-/// A low resolution grey copy of a preview, which is all the search needs.
 struct Thumbnail {
     width: usize,
     height: usize,
-    /// Rec. 709 luminance.
+    /// Rec. 709 luma.
     luma: Vec<f64>,
 }
 
@@ -540,7 +455,6 @@ impl Thumbnail {
         Self { width, height, luma }
     }
 
-    /// Bilinear sample, clamped at the edges.
     fn at(&self, x: f64, y: f64) -> f64 {
         if self.width == 0 || self.height == 0 {
             return 0.0;
@@ -559,17 +473,7 @@ impl Thumbnail {
     }
 }
 
-/// Score how well a candidate rectangle lines up with a patch grid.
-///
-/// The measure is the luminance change across each cell boundary. A grid that
-/// sits on the patches has a strong transition at every internal edge, because
-/// that is where one patch meets the next. A grid that is offset, or that
-/// straddles the card's outer edge, has flat interiors and weak internal edges.
-///
-/// An earlier version scored the spread of the cell means instead. That rewards
-/// any dark-against-light boundary, so it locked onto the edge of the dark card
-/// against a bright wall and produced a confidently wrong placement. Edge energy
-/// between neighbouring cells cannot be satisfied that way.
+/// Normalised mean luma step across internal cell boundaries.
 fn score_cells(thumb: &Thumbnail, corners: &ChartCorners, chart: &Chart) -> f64 {
     let layout = chart.layout;
     let columns = layout.columns.max(1);
@@ -577,15 +481,12 @@ fn score_cells(thumb: &Thumbnail, corners: &ChartCorners, chart: &Chart) -> f64 
     if layout.patches() == 0 {
         return f64::NEG_INFINITY;
     }
-    // The cell size, and a probe that stays inside the cells either side of a
-    // boundary so the gap between patches is not sampled.
     let extent = corners.patch_extent(layout, 0.30);
 
     let mut total = 0.0f64;
     let mut count = 0usize;
     let mut absolute = 0.0f64;
 
-    // Compare neighbouring cells across each internal vertical boundary.
     for row in 0..rows {
         for column in 0..columns.saturating_sub(1) {
             let left = corners.patch_centre(layout, row * columns + column);
@@ -600,7 +501,6 @@ fn score_cells(thumb: &Thumbnail, corners: &ChartCorners, chart: &Chart) -> f64 
             count += 1;
         }
     }
-    // And across each internal horizontal boundary.
     for row in 0..rows.saturating_sub(1) {
         for column in 0..columns {
             let top = corners.patch_centre(layout, row * columns + column);
@@ -618,12 +518,8 @@ fn score_cells(thumb: &Thumbnail, corners: &ChartCorners, chart: &Chart) -> f64 
     if count == 0 || absolute <= 1e-9 {
         return 0.0;
     }
-    // Normalise by the overall level so a dim photograph scores like a bright
-    // one and the number is comparable between frames.
     total / count as f64 / (absolute / (count as f64 * 2.0)).max(1e-6)
 }
-/// The chart as it appears in the frame: its own layout when upright, the
-/// transposed layout when it lies on its side.
 fn oriented(chart: &Chart, on_side: bool) -> Chart {
     let mut shape = chart.clone();
     if on_side {
@@ -632,7 +528,6 @@ fn oriented(chart: &Chart, on_side: bool) -> Chart {
     shape
 }
 
-/// Score an axis-aligned grid of `shape` centred at `centre`, `width` wide.
 fn evaluate_at(thumb: &Thumbnail, centre: (f64, f64), width: f64, shape: &Chart) -> Option<(f64, ChartCorners)> {
     let aspect = shape.layout.rows as f64 / shape.layout.columns.max(1) as f64;
     let height = width * aspect;
@@ -644,14 +539,7 @@ fn evaluate_at(thumb: &Thumbnail, centre: (f64, f64), width: f64, shape: &Chart)
     score.is_finite().then_some((score, corners))
 }
 
-/// Search a preview for a chart of the given shape.
-///
-/// `preview_width` is the width the pixels are laid out at; the returned corners
-/// use the same units and are in screen order. The chart may lie upright or on
-/// its side, and both are searched; [`Detection::quarter_turns`] is 0 for an
-/// upright grid and 1 for one on its side. Which of the two orientations of
-/// that shape is right needs the colours, so [`crate::align::resolve_orientation`]
-/// decides it.
+/// Edge-based grid search on preview pixels (`preview_width` units); returns `quarter_turns` in `{0, 1}`.
 pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_size: Option<f64>) -> Option<Detection> {
     if preview_width == 0 || pixels.is_empty() {
         return None;
@@ -661,8 +549,6 @@ pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_siz
         return None;
     }
 
-    // Work at a reduced size: the search only needs the patch layout, and this
-    // keeps a full sweep cheap.
     let target_width = preview_width.clamp(8, 180);
     let target_height = (preview_height * target_width / preview_width).max(8);
     let mut small = Vec::with_capacity(target_width * target_height);
@@ -682,9 +568,6 @@ pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_siz
     for on_side in [false, true] {
         let shape = oriented(chart, on_side);
         let aspect = shape.layout.rows as f64 / shape.layout.columns.max(1) as f64;
-        // The chart is expected to fill a decent part of the frame, so widths
-        // around the expected size are swept. A chart on its side is narrower
-        // for the same physical size.
         let base = if on_side { base_width * aspect.recip().min(1.0) } else { base_width };
         for width in [base * 0.7, base * 0.85, base, base * 1.15, base * 1.3] {
             if width < 6.0 {
@@ -715,7 +598,6 @@ pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_siz
     let (mut best_score, mut best_corners, on_side) = best?;
     let shape = oriented(chart, on_side);
 
-    // Refine around the winner, halving the step each time.
     let mut step = (base_width / 12.0).max(0.5);
     for _ in 0..10 {
         let (cx, cy) = ((best_corners.top_left[0] + best_corners.top_right[0]) / 2.0, (best_corners.top_left[1] + best_corners.bottom_left[1]) / 2.0);
@@ -742,7 +624,6 @@ pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_siz
         }
     }
 
-    // Return to preview units.
     let scale = preview_width as f64 / target_width as f64;
     let rescale = |p: [f64; 2]| [p[0] * scale, p[1] * scale];
     Some(Detection {
@@ -758,17 +639,7 @@ pub fn detect(pixels: &[Vec3], preview_width: usize, chart: &Chart, expected_siz
     })
 }
 
-/// The best few placements, rather than only the best one.
-///
-/// A single winner is not enough when the frame holds more than one target: the
-/// search optimises for how strongly the cells differ, which a chart edge against
-/// a bright background can satisfy better than the chart itself. Returning
-/// several candidates lets the caller try each and decide with a criterion that
-/// knows what a chart is — the evenness of the patch interiors.
-///
-/// Candidates are spread out: a later one is only kept if it is not centred
-/// within `separation` of one already chosen, so the list covers distinct
-/// regions instead of many near-copies of the same answer.
+/// Up to `wanted` top-scoring upright detections separated by `separation * max_width`.
 pub fn candidates(
     pixels: &[Vec3],
     preview_width: usize,
@@ -807,8 +678,6 @@ pub fn candidates(
     let width_of = |c: &ChartCorners| (c.top_right[0] - c.top_left[0]).abs();
 
     let base_width = expected_size.unwrap_or(0.6) * target_width as f64;
-    // A wider range than the single-best search uses: the chart may be much
-    // smaller than the frame, which is exactly the case that fails today.
     for scale in [0.25, 0.4, 0.55, 0.7, 0.85, 1.0, 1.15] {
         let width = base_width * scale;
         if width < 6.0 {
@@ -848,8 +717,6 @@ pub fn candidates(
         let too_close = chosen.iter().any(|existing| {
             let other = centre_of(&existing.corners);
             let distance = ((other[0] - centre[0]).powi(2) + (other[1] - centre[1]).powi(2)).sqrt();
-            // Relative to the grid's own size, so a large chart and a small one
-            // are separated on their own terms.
             distance < separation * width.max(width_of(&existing.corners))
         });
         if too_close {
@@ -874,7 +741,7 @@ pub fn candidates(
     chosen
 }
 
-/// Detect a chart directly from a frame, rendering the preview it needs.
+/// Run [`detect`] on a 700px-wide preview of `frame`.
 pub fn detect_in_frame(frame: &RawFrame, chart: &Chart) -> Option<Detection> {
     let preview_width = 700usize;
     let half_w = frame.width;
@@ -889,16 +756,11 @@ mod tests {
     use super::*;
     use crate::reference::COLORCHECKER_CLASSIC;
 
-    /// A frame holding a ColorChecker in its published colours, as a camera
-    /// with a strong colour cast would record it, on a busy textured
-    /// background — grass, more or less — with the frame grid's outer corners
-    /// at `corners` (half-resolution pixels) and the chart lying `turns`
-    /// quarter turns round.
+    /// Synthetic chart frame on textured background; `corners` in half-res px.
     fn chart_on_grass(half_width: usize, half_height: usize, corners: &ChartCorners, turns: u8) -> RawFrame {
         chart_on_grass_of(&COLORCHECKER_CLASSIC, half_width, half_height, corners, turns)
     }
 
-    /// [`chart_on_grass`] for any chart.
     fn chart_on_grass_of(chart: &Chart, half_width: usize, half_height: usize, corners: &ChartCorners, turns: u8) -> RawFrame {
         let (width, height) = (half_width * 2, half_height * 2);
         let to_rgb = crate::color::prophoto_to_xyz().inverted_or_identity();
@@ -908,8 +770,6 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((seed >> 33) as f64) / (1u64 << 31) as f64
         };
-        // Texture in blobs a few pixels across, so it has edges at every scale
-        // the search looks at.
         let mut half = vec![[0.0f64; 3]; half_width * half_height];
         let blob = 3;
         for by in (0..half_height).step_by(blob) {
@@ -926,8 +786,6 @@ mod tests {
         let (chart_rows, chart_columns) = (chart.layout.rows, chart.layout.columns);
         let (rows, columns) = if turns.is_multiple_of(2) { (chart_rows, chart_columns) } else { (chart_columns, chart_rows) };
         let layout = crate::reference::Layout { columns, rows };
-        // The card behind the patches is a dark grey; a patch covers 84% of its
-        // cell, as on a real ColorChecker.
         let extent = corners.patch_extent(layout, 0.84);
         let card = corners.patch_extent(layout, 0.5);
         let (x0, x1) = (corners.top_left[0] - card[0] * 0.2, corners.top_right[0] + card[0] * 0.2);
@@ -971,7 +829,6 @@ mod tests {
     fn the_chart_is_found_by_its_colours_in_every_orientation() {
         let (hw, hh) = (900usize, 600usize);
         for turns in 0..4u8 {
-            // A small chart off centre, as a ColorChecker on the grass is.
             let (w, h) = if turns % 2 == 0 { (150.0, 100.0) } else { (100.0, 150.0) };
             let truth = ChartCorners::from_rect(520.0, 210.0, w, h);
             let frame = chart_on_grass(hw, hh, &truth, turns);
@@ -980,7 +837,6 @@ mod tests {
             assert!(found.score > 0.9, "score {}", found.score);
             for (a, b) in found.corners.points().iter().zip(truth.points().iter()) {
                 let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
-                // Within a twentieth of a patch spacing (25 pixels).
                 assert!(d < 0.05 * 25.0 + 1.0, "turns {turns}: corner {a:?} is {d:.2} px from {b:?}");
             }
         }
@@ -988,9 +844,6 @@ mod tests {
 
     #[test]
     fn a_reference_read_the_wrong_way_round_is_turned_back() {
-        // A reference file that only names patches by letter and number is
-        // read with the letters down the rows; for this chart that is wrong,
-        // and the search has to find it the other way.
         let mut misread = COLORCHECKER_CLASSIC.transposed();
         misread.reading_known = false;
         let truth = ChartCorners::from_rect(520.0, 210.0, 100.0, 150.0);
@@ -1005,21 +858,17 @@ mod tests {
 
     #[test]
     fn grass_alone_is_not_a_chart() {
-        // The same texture with the chart painted nowhere visible.
         let off = ChartCorners::from_rect(5000.0, 5000.0, 150.0, 100.0);
         let frame = chart_on_grass(900, 600, &off, 0);
         assert!(find_by_pattern(&frame, &COLORCHECKER_CLASSIC).is_none());
     }
 
-    /// Paint a chart into a grey image: each cell gets its own level, on a
-    /// background that has none of that structure.
     fn paint_chart(width: usize, height: usize, corners: &ChartCorners, chart: &Chart) -> Vec<Vec3> {
         let mut pixels = vec![Vec3::new(0.5, 0.5, 0.5); width * height];
         let layout = chart.layout;
         for index in 0..layout.patches() {
             let centre = corners.patch_centre(layout, index);
             let extent = corners.patch_extent(layout, 0.8);
-            // A different level per patch, cycling so neighbours differ.
             let level = 0.15 + 0.7 * ((index * 7 % 11) as f64 / 10.0);
             let x0 = (centre[0] - extent[0]).max(0.0) as usize;
             let x1 = ((centre[0] + extent[0]) as usize).min(width);
@@ -1043,12 +892,8 @@ mod tests {
 
         let found = detect(&pixels, width, &COLORCHECKER_CLASSIC, None).expect("a chart was painted");
         assert!(found.score > 0.05, "score {} should be well clear of a blank frame", found.score);
-        // The corners should land within a few pixels of the truth.
         for (a, b) in found.corners.points().iter().zip(truth.points().iter()) {
             let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
-            // The sweep is coarse by design: the interface's draggable pins are
-            // how a user gets the last pixel, so the search only has to land on
-            // the right chart. A few percent of a chart width is close enough.
             assert!(d < 10.0, "corner {a:?} is {d:.1} from the truth {b:?}");
         }
     }
@@ -1058,12 +903,9 @@ mod tests {
         let width = 180usize;
         let height = 120usize;
         let pixels = vec![Vec3::new(0.45, 0.45, 0.45); width * height];
-        // Finding nothing at all is also an acceptable answer for a blank
-        // frame, and better than a confident wrong one.
         if let Some(found) = detect(&pixels, width, &COLORCHECKER_CLASSIC, None) {
             assert!(found.score < 0.02, "blank frame scored {}", found.score);
         }
-        // an empty input is handled
         {
             assert!(detect(&[], 0, &COLORCHECKER_CLASSIC, None).is_none());
         }
@@ -1071,8 +913,6 @@ mod tests {
 
     #[test]
     fn the_score_is_scale_invariant() {
-        // The same contrast on a dark chart and a bright one should score alike,
-        // otherwise a dark photograph would never be detected.
         let width = 180usize;
         let height = 120usize;
         let corners = ChartCorners::from_rect(40.0, 25.0, 100.0, 66.0);

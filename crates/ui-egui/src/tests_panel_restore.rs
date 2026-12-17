@@ -1,7 +1,3 @@
-//! The panel a tool takes the place of comes back when the tool closes (item 12 of the evening
-//! retest): open Edit → Masking (or Crop) → close it → Edit again, at the same width and scroll
-//! position, with the photo where it was; a hidden panel stays hidden.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -34,7 +30,6 @@ fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
 }
 
-/// The Edit panel's first slider on show (its id and where it is: it moves when the panel scrolls).
 fn first_slider(h: &Headless) -> (String, egui::Rect) {
     let panel = widget(h, "panel:right_panel").expect("the right panel");
     h.app
@@ -49,7 +44,7 @@ fn first_slider(h: &Headless) -> (String, egui::Rect) {
 #[test]
 fn the_panel_a_tool_replaced_comes_back_where_it_was_and_a_hidden_one_stays_hidden() {
     let mut h = detail();
-    // scroll the Edit panel down a little (the wheel scrolls what the pointer is over)
+
     let panel = widget(&h, "panel:right_panel").expect("the right panel");
     h.request("ui.move", json!({"x": panel.center().x, "y": panel.center().y}), T);
     let r = h.request("ui.scroll", json!({"dy": -300.0}), T);
@@ -63,23 +58,23 @@ fn the_panel_a_tool_replaced_comes_back_where_it_was_and_a_hidden_one_stays_hidd
         exec(&mut h, tool);
         assert!(h.app.ui.right.is_tool(), "{tool}: {:?}", h.app.ui.right);
         assert_eq!(widget(&h, "panel:right_panel"), Some(panel), "{tool}: the panel keeps its place and width");
-        // the same button again closes the tool: Edit is back, as it was
+
         exec(&mut h, tool);
         assert_eq!(h.app.ui.right, RightPanel::Edit, "{tool}: the Edit panel comes back");
         assert_eq!(widget(&h, "panel:right_panel"), Some(panel), "{tool}: same place and width");
         assert_eq!(widget(&h, "canvas:image"), Some(photo), "{tool}: the photo didn't move");
         assert_eq!(widget(&h, &slider), Some(at), "{tool}: Edit kept its scroll position");
     }
-    // Masking, then Crop from it, then Crop closed: still Edit
+
     exec(&mut h, "panel.masking");
     exec(&mut h, "panel.crop");
     exec(&mut h, "panel.crop");
     assert_eq!(h.app.ui.right, RightPanel::Edit);
-    // Return (Done) in a tool also goes back
+
     exec(&mut h, "panel.masking");
     exec(&mut h, "tool.done");
     assert_eq!(h.app.ui.right, RightPanel::Edit);
-    // a hidden panel stays hidden after a tool
+
     exec(&mut h, "panel.close");
     assert_eq!(h.app.ui.right, RightPanel::None);
     let photo = widget(&h, "canvas:image").expect("the photo");
@@ -94,7 +89,7 @@ fn the_panel_a_tool_replaced_comes_back_where_it_was_and_a_hidden_one_stays_hidd
     exec(&mut h, "panel.masking");
     exec(&mut h, "tool.done");
     assert_eq!(h.app.ui.right, RightPanel::None, "Done: hidden as before");
-    // a panel picked meanwhile is what comes back: Info → Masking → closed = Info
+
     exec(&mut h, "panel.info");
     exec(&mut h, "panel.masking");
     exec(&mut h, "panel.masking");

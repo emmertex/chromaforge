@@ -1,9 +1,5 @@
-//! The CLIP text encoder (24 layers, 1024 wide, causal) that turns a prompt into the token
-//! features SAM 3's detector attends to.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/modeling_sam3.py`, CLIP text model), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use candle_core::{Device, Module, Tensor};
 use candle_nn::{Embedding, LayerNorm, VarBuilder};
@@ -33,7 +29,6 @@ pub struct TextEncoder {
 }
 
 impl TextEncoder {
-    /// `vb` at `detector_model.text_encoder.text_model`.
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("embeddings");
         let mut layers = Vec::with_capacity(LAYERS);
@@ -55,11 +50,10 @@ impl TextEncoder {
         })
     }
 
-    /// `[1, 32, 1024]` features for token `ids` (`valid` marks real tokens).
     pub fn forward(&self, ids: &[u32], valid: &[bool]) -> Result<Tensor> {
         let ids = Tensor::from_slice(ids, (1, ids.len()), &self.device)?;
         let mut x = self.tokens.forward(&ids)?.broadcast_add(&self.positions)?;
-        // causal, and padding keys masked
+
         let n = valid.len();
         let mut bias = vec![0f32; n * n];
         for (q, row) in bias.chunks_mut(n).enumerate() {

@@ -147,6 +147,7 @@ impl Session {
         self.segmenter.models_root = config_dir().map(|d| d.join("models"));
         self.segmenter.load_prefs();
         self.segmenter.scene_sync(&self.activity);
+        self.segmenter.fill_sync();
         self
     }
 

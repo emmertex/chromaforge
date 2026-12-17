@@ -20,10 +20,16 @@
 //!
 //! Design and what is not built yet: `docs/sync.md`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod build;
 pub(crate) mod catalog;
+pub(crate) mod kept;
+pub(crate) mod progress;
 pub(crate) mod record;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod roll;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -53,6 +59,10 @@ const EXCHANGE_EVERY: Duration = Duration::from_secs(20);
 const SOON: Duration = Duration::from_secs(2);
 /// How long changes to the replica may wait to be written.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How many opened photos wait for their preview at most ([`Lib::opened`]).
+const OPENED_KEEP: usize = 16;
+/// How soon a device is tried again for opened photos it hasn't sent yet.
+const OPEN_RETRY: Duration = Duration::from_secs(5);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -62,8 +72,22 @@ pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+pub use lcc_peer::{AddressProblem, parse_address};
+
 fn other(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+
+/// Where the smart preview of a photo that holds only its thumbnail stands (the editor's badge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewFetch {
+    /// The thumbnail is all there is here; the preview hasn't been asked for.
+    Thumbnail,
+    /// Asked for from a device that is reachable.
+    Fetching,
+    /// No device that could send it is reachable (or none has it): edits go on the thumbnail and sync back;
+    /// the preview is asked for again when a device is reachable.
+    Offline,
 }
 
 /// A file the session wants from a device.
@@ -131,11 +155,45 @@ pub(crate) struct Hub {
     pub moving: Mutex<HashSet<String>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
+    /// Called when a job is queued so the app runs `sync.tick` at once, not at its next timer (UI wakes next frame).
+    /// `None` (headless, CLI): jobs wait for the next tick.
+    waker: Mutex<Option<Waker>>,
+    /// A job was queued since the last tick began.
+    pending: AtomicBool,
+    /// A photo was opened since the files being fetched were planned ([`Session::sync_open`]): the fetch
+    /// asks again before its next files, so the photo on screen doesn't wait behind the rest.
+    pub replan: AtomicBool,
 }
 
+/// App-registered job-queued callback ([`Session::set_sync_waker`]). Runs on exchange threads: keep it cheap; no
+/// calls back into the session.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
 impl Hub {
+    fn new(me: String, activity: Activity, waker: Option<Waker>) -> Hub {
+        Hub {
+            me,
+            activity,
+            jobs: Mutex::new(Vec::new()),
+            running: Mutex::new(HashSet::new()),
+            links: Mutex::new(HashMap::new()),
+            moving: Mutex::new(HashSet::new()),
+            offers: Mutex::new(Vec::new()),
+            tried: Mutex::new(HashMap::new()),
+            waker: Mutex::new(waker),
+            pending: AtomicBool::new(false),
+            replan: AtomicBool::new(false),
+        }
+    }
+
     pub(crate) fn ask(&self, job: Job) {
         lock(&self.jobs).push(job);
+        self.pending.store(true, Ordering::SeqCst);
+        // (outside the lock: the waker may be slow or re-enter)
+        let waker = lock(&self.waker).clone();
+        if let Some(w) = waker {
+            w();
+        }
     }
 }
 
@@ -173,18 +231,122 @@ pub(crate) struct Lib {
     pub base: HashMap<String, BTreeSet<String>>,
     /// The photos this device should hold more of than it does.
     pub wanting: BTreeSet<String>,
+    /// Photos opened in the editor while only their thumbnail is here, most recent first (at most
+    /// [`OPENED_KEEP`]): each is wanted at a smart preview, whatever the collection takes, and
+    /// fetched ahead of the rest ([`Session::sync_open`]). Memory only; a photo leaves it once the
+    /// preview (or better) is held.
+    pub opened: Vec<String>,
+    /// The devices of the group that were reachable at the last tick.
+    pub online: Vec<String>,
     /// Files a device said it doesn't have (not asked again for a while).
     pub missing: HashMap<(String, String), Instant>,
     pub dirty: bool,
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
     pub generation: u64,
+    /// Catalogue revision and [`Lib::generation`] at the last `catalog::reconcile`; an empty exchange with both
+    /// unchanged has nothing to reconcile.
+    pub reconciled: Option<(u64, u64)>,
     /// When something last changed here that a device is owed.
     pub changed_at: Option<Instant>,
     /// Each collection's size and a sum of its photo ids when last compared (a cheap "did it change").
     pub album_sig: HashMap<u64, (usize, u64)>,
     pub unfiled_at: Option<Instant>,
     pills: Mutex<(u64, HashMap<PhotoId, Option<Pill>>, HashMap<u64, Option<Pill>>)>,
+    /// What this device holds against what it wants (see [`progress`]), for the Sync screen.
+    progress: Mutex<progress::Progress>,
+    /// The catalogue's revision and its photo count and unkeyed count at that revision: what the
+    /// status shows without walking the catalogue on every call.
+    catalogue_counts: Mutex<Option<(u64, usize, usize)>>,
+    /// Builds the thumbnails and smart previews other devices take ([`build`]); started on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub builder: Option<Arc<build::Builder>>,
+    /// The [`Lib::generation`] and catalogue revision the builder's last plan was made at, and when.
+    pub planned: Option<((u64, u64), Instant)>,
+    /// The builder's count of smart previews written when the catalogue last listed them.
+    pub smart_listed: u64,
+    /// The proxies (thumbnail, smart preview) each photo was planned for, so planning again skips it.
+    pub planned_ids: HashMap<PhotoId, (bool, bool)>,
+    /// The smart previews held only because their photos were opened, under a disk budget ([`kept`]).
+    pub kept: kept::Kept,
+}
+
+impl Drop for Lib {
+    fn drop(&mut self) {
+        // (another catalogue opens, or sync stops: its queue goes, the workers end)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(b) = &self.builder {
+            b.close();
+        }
+    }
+}
+
+impl Lib {
+    /// How much of photo `key` this device should hold: what its collections take, and a smart preview
+    /// for a photo opened in the editor ([`Lib::opened`]).
+    pub(crate) fn depth_wanted(&self, key: &str) -> Depth {
+        let d = self.replica.depth_wanted(key);
+        if self.opened.iter().any(|k| k == key) { d.max(Depth::Preview) } else { d }
+    }
+
+    /// [`Lib::depth_wanted`] of what other devices send (not Immich).
+    pub(crate) fn depth_from_peers(&self, key: &str) -> Depth {
+        let d = self.replica.depth_from_peers(key);
+        if d >= Depth::Thumb && self.opened.iter().any(|k| k == key) { d.max(Depth::Preview) } else { d }
+    }
+
+    /// `key` was opened: first of [`Lib::opened`], which keeps the latest [`OPENED_KEEP`].
+    pub(crate) fn push_opened(&mut self, key: &str) {
+        self.opened.retain(|k| k != key);
+        self.opened.insert(0, key.to_string());
+        self.opened.truncate(OPENED_KEEP);
+    }
+
+    /// Whether an opened photo is still to be asked of `peer` (not held, and `peer` hasn't said it lacks it).
+    fn open_pending(&self, peer: &str) -> bool {
+        self.opened.iter().any(|k| self.wanting.contains(k) && !self.missing.contains_key(&(peer.to_string(), k.clone())))
+    }
+
+    fn new(dir: PathBuf, replica: Replica) -> Lib {
+        Lib {
+            dir,
+            replica,
+            revision: None,
+            keys: HashMap::new(),
+            ids: HashMap::new(),
+            alias: HashMap::new(),
+            hints: HashMap::new(),
+            immich_here: BTreeSet::new(),
+            immich_out: Vec::new(),
+            share_out: None,
+            share_sent: HashSet::new(),
+            held_told: HashSet::new(),
+            share_in: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            roll: Default::default(),
+            base: HashMap::new(),
+            wanting: BTreeSet::new(),
+            opened: Vec::new(),
+            online: Vec::new(),
+            missing: HashMap::new(),
+            dirty: false,
+            saved_at: Instant::now(),
+            generation: 1,
+            reconciled: None,
+            changed_at: None,
+            album_sig: HashMap::new(),
+            unfiled_at: None,
+            pills: Mutex::new((0, HashMap::new(), HashMap::new())),
+            progress: Mutex::new(progress::Progress::default()),
+            catalogue_counts: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            builder: None,
+            planned: None,
+            smart_listed: 0,
+            planned_ids: HashMap::new(),
+            kept: kept::Kept::default(),
+        }
+    }
 }
 
 /// The session's sync state.
@@ -192,6 +354,9 @@ pub(crate) struct Lib {
 pub struct State {
     /// `<settings>/sync/peers.json`; `None` keeps the feature off (tests, `--memory`).
     pub store_path: Option<PathBuf>,
+    /// Who can reach the service: 127.0.0.1 only unless [`Session::with_default_peers`] (the app)
+    /// asked for the local network, so a test never opens a listener a firewall asks about.
+    pub reach: lcc_peer::Reach,
     /// The multicast DNS port; `None` = [`lcc_peer::beacon::PORT`] (5353; tests use their own).
     pub port: Option<u16>,
     /// How often exchanges start; `None` = [`EXCHANGE_EVERY`] (tests go faster).
@@ -200,7 +365,13 @@ pub struct State {
     /// The activity row while looking for devices, and its cancel flag.
     finding: Option<(TaskGuard, Arc<AtomicBool>)>,
     hub: Option<Arc<Hub>>,
+    /// Notified when an exchange queues a job (kept for a hub started later).
+    waker: Option<Waker>,
     pub(crate) lib: Option<Lib>,
+    /// The photo the loupe shows and since when (the frame clock, seconds): [`Session::sync_view`].
+    pub(crate) viewing: Option<(PhotoId, f64)>,
+    /// MB the previews fetched on open may take (0: automatic, [`kept::automatic_bytes`]).
+    pub(crate) keep_mb: u32,
 }
 
 impl std::fmt::Debug for State {
@@ -231,21 +402,31 @@ pub fn default_device_name() -> String {
 }
 
 impl State {
+    /// Sets (`None` removes) the waker called when a job is queued.
+    pub fn set_waker(&mut self, waker: Option<Waker>) {
+        if let Some(h) = &self.hub {
+            *lock(&h.waker) = waker.clone();
+        }
+        self.waker = waker;
+    }
+
+    /// Registered waker, if any.
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
+    }
+
+    /// An exchange queued a job no `sync.tick` has answered yet.
+    pub fn jobs_pending(&self) -> bool {
+        self.hub.as_ref().is_some_and(|h| h.pending.load(Ordering::SeqCst))
+    }
+
     /// The service, started if needed (with the hub answering paired devices).
     fn ensure(&mut self, activity: &Activity) -> Result<&Arc<lcc_peer::Service>> {
         if self.service.is_none() {
             let path = self.store_path.clone().ok_or_else(|| EngineError::Other("sync needs a settings folder".into()))?;
-            let svc = Arc::new(lcc_peer::Service::start(path, &default_device_name(), self.port.unwrap_or(lcc_peer::beacon::PORT)).map_err(other)?);
-            let hub = Arc::new(Hub {
-                me: svc.device_id(),
-                activity: activity.clone(),
-                jobs: Mutex::new(Vec::new()),
-                running: Mutex::new(HashSet::new()),
-                links: Mutex::new(HashMap::new()),
-                moving: Mutex::new(HashSet::new()),
-                offers: Mutex::new(Vec::new()),
-                tried: Mutex::new(HashMap::new()),
-            });
+            let port = self.port.unwrap_or(lcc_peer::beacon::PORT);
+            let svc = Arc::new(lcc_peer::Service::start(path, &default_device_name(), port, self.reach).map_err(other)?);
+            let hub = Arc::new(Hub::new(svc.device_id(), activity.clone(), self.waker.clone()));
             let h = hub.clone();
             svc.set_hello_handler(Arc::new(move |peer, ch| wire::answer(&h, peer, ch)));
             self.hub = Some(hub);
@@ -285,8 +466,10 @@ impl State {
 }
 
 impl Session {
-    /// Keep the sync identity and paired devices in `<settings>/sync/peers.json`.
+    /// Keep the sync identity and paired devices in `<settings>/sync/peers.json`, and find other
+    /// devices on the local network.
     pub fn with_default_peers(mut self) -> Self {
+        self.device_sync.reach = lcc_peer::Reach::Lan;
         self.device_sync.store_path = crate::config::config_dir().map(|d| d.join("sync").join("peers.json"));
         self
     }
@@ -307,6 +490,105 @@ impl Session {
         with_moving(p, self.device_sync.hub.as_deref(), lib.ids.get(&id))
     }
 
+    /// How much of photo `id` device sync brought here and holds: [`Depth::Thumb`] for a photo that has
+    /// only a thumbnail (device sync's Thumbnails; it renders and edits from that), `None` when the
+    /// photo isn't in a shared collection. Cheap (a map lookup): for the grid and the editor, to
+    /// tell a thumbnail-only photo apart (and later fetch more of it when it is opened).
+    pub fn sync_holds(&self, id: PhotoId) -> Option<Depth> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let key = lib.ids.get(&id)?;
+        lib.replica.photos.get(key).map(|e| e.have)
+    }
+
+    /// Whether photo `id` holds only a thumbnail from another device ([`Session::sync_holds`]).
+    pub fn sync_thumbnail_only(&self, id: PhotoId) -> bool {
+        self.sync_holds(id) == Some(Depth::Thumb)
+    }
+
+    /// Photo `id` was opened in the editor. When this device holds only its thumbnail, a smart preview
+    /// is wanted from a device that has it, ahead of the bulk transfer and whatever the collection
+    /// takes (not written to the collection's take or the replica), and an exchange is started now. Up to
+    /// [`OPENED_KEEP`] such photos wait, the latest first. Cheap (map lookups) and safe to call every
+    /// frame: a photo already first, or not thumbnail-only, changes nothing.
+    pub fn sync_open(&mut self, id: PhotoId) {
+        let Some(lib) = self.device_sync.lib.as_mut() else { return };
+        let Some(key) = open_candidate(lib, id) else { return };
+        lib.push_opened(&key);
+        // (asked afresh: what a device said it lacked is tried again)
+        lib.missing.retain(|(_, k), _| *k != key);
+        lib.wanting.insert(key);
+        lib.generation = lib.generation.wrapping_add(1);
+        // a fetch under way asks again before its next files: this photo goes first
+        if let Some(h) = &self.device_sync.hub {
+            h.replan.store(true, Ordering::SeqCst);
+        }
+        sync_now(self);
+    }
+
+    /// Photo `id` is the one the loupe shows, called every frame with the frame clock `now` (seconds).
+    /// Its smart preview is asked for ([`Session::sync_open`]) once it has been on screen for `after`
+    /// without a break, or at once when it is `zoomed` in: a photo swiped past sooner is never fetched.
+    /// Says how long is left to wait, when the photo waits for that (the app draws a frame then); `None`
+    /// when there is nothing to wait for. The photo becomes the most recently viewed of the previews kept
+    /// on open ([`kept`]). Cheap (map lookups).
+    pub fn sync_view(&mut self, id: PhotoId, zoomed: bool, after: Duration, now: f64) -> Option<Duration> {
+        let since = match self.device_sync.viewing {
+            Some((v, at)) if v == id && at <= now => at,
+            _ => {
+                self.device_sync.viewing = Some((id, now));
+                if let Some(lib) = self.device_sync.lib.as_mut()
+                    && let Some(key) = lib.ids.get(&id)
+                {
+                    lib.kept.viewed(key, now_ms());
+                }
+                now
+            }
+        };
+        let lib = self.device_sync.lib.as_ref()?;
+        open_candidate(lib, id)?;
+        let waited = Duration::from_secs_f64((now - since).max(0.0));
+        if zoomed || waited >= after {
+            self.sync_open(id);
+            None
+        } else {
+            Some(after - waited)
+        }
+    }
+
+    /// The most the previews fetched on open may take, in MB (0: automatic, a share of the drive). A
+    /// lower one removes previews at once. Cheap when unchanged: the app calls it every frame.
+    pub fn set_sync_preview_keep_mb(&mut self, mb: u32) {
+        if self.device_sync.keep_mb == mb {
+            return;
+        }
+        self.device_sync.keep_mb = mb;
+        kept::evict(self);
+    }
+
+    /// The previews fetched on open: (bytes they take, the budget, what Automatic would make it). `None`
+    /// when no catalogue syncs.
+    pub fn sync_previews_kept(&mut self) -> Option<(u64, u64, u64)> {
+        let mut lib = self.device_sync.lib.take()?;
+        let out = kept::usage(self, &mut lib);
+        self.device_sync.lib = Some(lib);
+        Some(out)
+    }
+
+    /// What photo `id` is waiting for, when this device holds only its thumbnail ([`PreviewFetch`]); `None`
+    /// for any other photo. Cheap (map lookups): for the editor's badge.
+    pub fn sync_preview_state(&self, id: PhotoId) -> Option<PreviewFetch> {
+        let lib = self.device_sync.lib.as_ref()?;
+        let key = lib.ids.get(&id)?;
+        if lib.replica.photos.get(key)?.have != Depth::Thumb {
+            return None;
+        }
+        if !lib.opened.contains(key) {
+            return Some(PreviewFetch::Thumbnail);
+        }
+        let asked = |peer: &String| !lib.missing.contains_key(&(peer.clone(), key.clone()));
+        Some(if lib.online.iter().any(asked) { PreviewFetch::Fetching } else { PreviewFetch::Offline })
+    }
+
     /// The pill of the catalogue's collection `album`: `None` when it isn't shared.
     pub fn sync_collection_pill(&self, album: lcc_catalog::AlbumId) -> Option<Pill> {
         let lib = self.device_sync.lib.as_ref()?;
@@ -324,6 +606,16 @@ impl Session {
     }
 }
 
+/// The key of photo `id` when opening it would ask for its preview: it holds only its thumbnail, a device
+/// sends it, and it isn't the latest opened already.
+fn open_candidate(lib: &Lib, id: PhotoId) -> Option<String> {
+    let key = lib.ids.get(&id)?;
+    if lib.opened.first() == Some(key) || lib.replica.photos.get(key).map(|e| e.have) != Some(Depth::Thumb) {
+        return None;
+    }
+    (lib.replica.depth_from_peers(key) >= Depth::Thumb).then(|| key.clone())
+}
+
 fn with_moving(p: Option<Pill>, hub: Option<&Hub>, key: Option<&String>) -> Option<Pill> {
     let mut p = p?;
     if let (Some(h), Some(k)) = (hub, key) {
@@ -333,8 +625,13 @@ fn with_moving(p: Option<Pill>, hub: Option<&Hub>, key: Option<&String>) -> Opti
 }
 
 fn photo_pill(r: &Replica, key: &str) -> Option<Pill> {
-    let (location, depth) = pill::of_photo(r.collections_of(key), &r.device)?;
+    let (location, mut depth) = pill::of_photo(r.collections_of(key), &r.device)?;
     let have = r.photos.get(key).map_or(Depth::None, |e| e.have);
+    // a photo from elsewhere shows what this device holds if that is more than the collection takes (a
+    // preview fetched on open); here the depth is the grant, which is not what is held
+    if location != Location::Local {
+        depth = depth.max(have);
+    }
     let status = if have < r.depth_wanted(key) {
         Status::RemoteAhead
     } else if r.photo_ahead(key) {
@@ -426,6 +723,8 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
         json!({"id": g.id, "mode": g.mode, "keeper": g.keeper, "devices": devices, "invited": r.invited})
     });
     let mut collections = Vec::new();
+    // (counted once per replica change, not per call)
+    let progress = progress::current(lib);
     if let Some(g) = r.group.as_ref().filter(|g| g.has(me)) {
         for (id, e) in &r.collections {
             let c = &e.c;
@@ -450,21 +749,40 @@ fn catalogue_status(s: &Session, online: &HashSet<String>, paired: &[lcc_peer::P
                 "most": if c.is_immich() { c.grant.v.most().min(Take::FullQuality) } else { c.grant.v.most() },
                 "private": r.is_private(c),
                 "takes": takes,
-                "photos": r.members_of(id).count(),
+                "photos": progress.colls.get(id).map_or(0, |n| n.photos),
+                "progress": progress.colls.get(id).map_or_else(|| json!([]), progress::Counts::json),
                 "letters": format!("{}{}", location.letter(), depth.letter()),
                 "pill": collection_pill(lib, id, s.device_sync.hub.as_deref()),
             }));
         }
     }
+    let total = progress.total.json();
+    drop(progress);
+    let (photos, unkeyed) = catalogue_counts(s, lib);
     json!({
         "name": name,
         "group": group,
         "collections": collections,
         "undecided": catalog::undecided(s, lib),
-        "unkeyed": catalog::unkeyed(s),
+        "unkeyed": unkeyed,
         "cameraRoll": r.camera_roll,
-        "photos": s.catalog.photos().count(),
+        "photos": photos,
+        // what this device takes of other devices' collections: held / wanted at each depth
+        "progress": total,
     })
+}
+
+/// The catalogue's photo count and how many can't sync yet, recounted only when the catalogue changed.
+fn catalogue_counts(s: &Session, lib: &Lib) -> (usize, usize) {
+    let mut c = lock(&lib.catalogue_counts);
+    match *c {
+        Some((rev, photos, unkeyed)) if rev == s.catalog.revision => (photos, unkeyed),
+        _ => {
+            let (photos, unkeyed) = (s.catalog.photos().count(), catalog::unkeyed(s));
+            *c = Some((s.catalog.revision, photos, unkeyed));
+            (photos, unkeyed)
+        }
+    }
 }
 
 fn base_status(s: &mut Session) -> Result<Value> {
@@ -486,8 +804,10 @@ fn base_status(s: &mut Session) -> Result<Value> {
         "name": stored.as_ref().map_or_else(default_device_name, |s| s.identity.name.clone()),
         "finding": false,
         "found": [],
-        "paired": stored.map(|s| s.peers.iter().map(|p| json!({"deviceId": p.device_id, "name": p.name, "online": false, "pairedAt": p.paired_at})).collect::<Vec<_>>()).unwrap_or_default(),
+        "paired": stored.map(|s| s.peers.iter().map(|p| json!({"deviceId": p.device_id, "name": p.name, "online": false, "pairedAt": p.paired_at, "address": p.address})).collect::<Vec<_>>()).unwrap_or_default(),
         "pairing": null,
+        "port": null,
+        "addresses": [],
     }))
 }
 
@@ -578,6 +898,24 @@ pub(crate) fn unpair(s: &mut Session, device: &str) -> Result<Value> {
     status(s)
 }
 
+/// The address ("host:port") a paired device is tried at when the network doesn't announce it, as typed (empty
+/// clears it). Refused if it isn't a host and a port from 1 to 65535.
+pub(crate) fn set_address(s: &mut Session, device: &str, typed: &str) -> Result<Value> {
+    let address = lcc_peer::parse_address(typed).map_err(other)?;
+    match &s.device_sync.service {
+        Some(svc) => svc.set_address(device, address).map_err(other)?,
+        None => {
+            let path = s.device_sync.store_path.clone().ok_or_else(|| EngineError::Other("sync needs a settings folder".into()))?;
+            let mut store = s.device_sync.stored().ok_or_else(|| EngineError::Other("no device is paired".into()))?;
+            if !store.set_address(device, address) {
+                return Err(EngineError::Other(format!("no paired device `{device}`")));
+            }
+            store.save_merged(&path, None).map_err(other)?;
+        }
+    }
+    status(s)
+}
+
 /// This device's name: what other devices show, unique among the devices it syncs with.
 pub(crate) fn rename(s: &mut Session, name: &str) -> Result<Value> {
     ensure_lib(s);
@@ -646,6 +984,7 @@ fn load_replica(dir: &Path, device: &str) -> Replica {
 
 fn save_replica(lib: &mut Lib) {
     lib.saved_at = Instant::now();
+    lib.kept.save(&lib.dir);
     if !lib.dirty {
         return;
     }
@@ -685,35 +1024,13 @@ pub(crate) fn ensure_lib(s: &mut Session) {
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
     let replica = load_replica(&dir, &device);
-    let mut lib = Lib {
-        dir,
-        replica,
-        revision: None,
-        keys: HashMap::new(),
-        ids: HashMap::new(),
-        alias: HashMap::new(),
-        hints: HashMap::new(),
-        immich_here: BTreeSet::new(),
-        immich_out: Vec::new(),
-        share_out: None,
-        share_sent: HashSet::new(),
-        held_told: HashSet::new(),
-        share_in: Vec::new(),
-        #[cfg(not(target_arch = "wasm32"))]
-        roll: Default::default(),
-        base: HashMap::new(),
-        wanting: BTreeSet::new(),
-        missing: HashMap::new(),
-        dirty: false,
-        saved_at: Instant::now(),
-        generation: 1,
-        changed_at: None,
-        album_sig: HashMap::new(),
-        unfiled_at: None,
-        pills: Mutex::new((0, HashMap::new(), HashMap::new())),
-    };
+    let mut lib = Lib::new(dir, replica);
     catalog::index(s, &mut lib);
+    // the previews fetched on open: listed as the replica says, and back under their budget
+    lib.kept = kept::Kept::load(&lib.dir);
+    kept::sweep(s, &mut lib);
     s.device_sync.lib = Some(lib);
+    kept::evict(s);
 }
 
 /// Writes the replica now (the catalogue is being closed, or the app quits).
@@ -928,17 +1245,34 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     roll::tick(s);
+    // (cleared before taking, so a job queued meanwhile re-sets it)
+    hub.pending.store(false, Ordering::SeqCst);
     let jobs = std::mem::take(&mut *lock(&hub.jobs));
     let mut handled = 0;
     for job in jobs {
         handled += 1;
         answer_job(s, &hub, job);
     }
+    // the proxies other devices take, built ahead of their asking
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(mut lib) = s.device_sync.lib.take() {
+        build::tick(s, &mut lib);
+        s.device_sync.lib = Some(lib);
+    }
     let me = svc.device_id();
     let every = s.device_sync.exchange_every.unwrap_or(EXCHANGE_EVERY);
     let soon = s.device_sync.exchange_every.map_or(SOON, |e| e.min(SOON));
     let mut started = 0;
-    for peer in svc.online_peers() {
+    let online = svc.online_peers();
+    if let Some(lib) = &mut s.device_sync.lib {
+        let ids: Vec<String> = online.iter().filter(|p| lib.replica.in_group_with(&p.device_id)).map(|p| p.device_id.clone()).collect();
+        if ids != lib.online {
+            lib.online = ids;
+            // (the editor's badge reads it)
+            lib.generation = lib.generation.wrapping_add(1);
+        }
+    }
+    for peer in online {
         let Some(lib) = &s.device_sync.lib else { break };
         let r = &lib.replica;
         let member = r.in_group_with(&peer.device_id);
@@ -951,10 +1285,12 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         let owes = relevant
             && lib.changed_at.is_some_and(|t| t.elapsed() >= soon)
             && (r.has_outgoing(&peer.device_id) || r.invited.contains(&peer.device_id) || (member && !lib.wanting.is_empty()));
+        // photos opened in the editor wait for their preview: asked at once, and again whenever a device is reachable
+        let opened = member && lib.open_pending(&peer.device_id);
         let since = lock(&hub.tried).get(&peer.device_id).map(Instant::elapsed);
         let due = match since {
-            None => me < peer.device_id || owes,
-            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))),
+            None => me < peer.device_id || owes || opened,
+            Some(t) => (me < peer.device_id && t >= every) || (owes && t >= soon.max(Duration::from_millis(500))) || (opened && t >= OPEN_RETRY),
         };
         if !due {
             continue;
@@ -978,11 +1314,28 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
         if lib.changed_at.is_some_and(|t| t.elapsed() > every.max(Duration::from_secs(60))) {
             lib.changed_at = None;
         }
-        if lib.dirty && lib.saved_at.elapsed() >= SAVE_EVERY {
+        if (lib.dirty || lib.kept.dirty) && lib.saved_at.elapsed() >= SAVE_EVERY {
             save_replica(lib);
         }
     }
     Ok(json!({"running": true, "jobs": handled, "started": started}))
+}
+
+/// A thumbnail or smart preview of `p` came from another device: the cache of what is there learns of it at
+/// once (not at its next look), and the decoded sources of a photo that had only its thumbnail go, so the
+/// open editor renders from the better file (`old`: what the photo held; `depth`: what came).
+fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, old: Depth, depth: Depth) {
+    let dir = match depth {
+        Depth::Thumb => media.thumb_dir.clone(),
+        Depth::Preview => media.smart_dir.clone(),
+        _ => None,
+    };
+    if let Some(dir) = dir {
+        media.availability.found(&crate::smart::sharded_file_path(&dir, p).to_string_lossy());
+    }
+    if old == Depth::Thumb && depth >= Depth::Preview {
+        media.forget(p.id);
+    }
 }
 
 fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
@@ -1078,6 +1431,8 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 }
                 _ => Vec::new(),
             };
+            // (the list is planned now: a photo opened from here on asks for another)
+            hub.replan.store(false, Ordering::SeqCst);
             let _ = reply.send(wants);
         }
         Job::Locate { peer, wants, reply } => {
@@ -1092,13 +1447,34 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
             let _ = reply.send(found);
         }
         Job::Got { key, depth } => {
-            if let Some(lib) = &mut s.device_sync.lib {
-                let have = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have).max(depth);
+            let mut on_open = false;
+            if let Some(mut lib) = s.device_sync.lib.take() {
+                let old = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                let have = old.max(depth);
                 lib.replica.set_have(&key, have);
-                if have >= lib.replica.depth_wanted(&key) {
+                // (an opened photo's preview is held now: it stays, and the photo is no longer waited for)
+                if have >= Depth::Preview {
+                    lib.opened.retain(|k| *k != key);
+                }
+                if have >= lib.depth_wanted(&key) {
                     lib.wanting.remove(&key);
                 }
-                touched(lib);
+                // a grid cell that failed while the preview (or the original) was not there asks again
+                if let Some(id) = lib.keys.get(&key) {
+                    s.media.note_arrived(*id);
+                    if let Some(p) = s.catalog.photo(*id) {
+                        arrived_file(&mut s.media, p, old, depth);
+                    }
+                }
+                // (what the replica holds: it may not know the photo)
+                let held = lib.replica.photos.get(&key).map_or(Depth::None, |e| e.have);
+                progress::got(&mut lib, &key, old, held);
+                // a preview no collection takes (the photo was opened): kept under the budget for those
+                on_open = depth == Depth::Preview && kept::arrived(s, &mut lib, &key);
+                s.device_sync.lib = Some(lib);
+            }
+            if on_open {
+                kept::evict(s);
             }
         }
         Job::Missing { peer, key } => {

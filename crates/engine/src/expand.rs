@@ -279,7 +279,16 @@ fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &Atomic
             *m = 255;
         }
     }
-    let req = Request { width: send.0, height: send.1, rgb: neutral.encode(&crop), mask, prompt: cl.prompt.clone(), variations: 1, seed };
+    let req = Request {
+        width: send.0,
+        height: send.1,
+        rgb: neutral.encode(&crop),
+        mask,
+        prompt: cl.prompt.clone(),
+        intent: lcc_genfill::cloud::Intent::of(!cl.prompt.trim().is_empty(), &cl.prompt),
+        variations: 1,
+        seed,
+    };
     let ctl = Control { cancel, stall: std::time::Duration::from_secs(180), deadline: std::time::Duration::from_secs(600), accepted: None };
     let out = generate(cl.provider, &cl.key, &cl.endpoint, &req, &ctl).map_err(|e| e.to_string())?;
     let img = out.first().ok_or("the provider sent no image")?;
@@ -293,7 +302,6 @@ fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &Atomic
     patch(&c, lin, rect, src.width, src.height, k, info.id, neutral)
 }
 
-/// A running or finished Fill Edges job.
 pub struct Job {
     pub photo: PhotoId,
     pub kind: EdgeFillKind,
@@ -351,13 +359,13 @@ impl crate::Session {
                 let (pid, prompt) = g.unwrap_or_default();
                 let pid = if pid.is_empty() { lcc_genfill::cloud::DEFAULT.info().id } else { pid };
                 let provider = lcc_genfill::cloud::Provider::from_id(pid).ok_or_else(|| format!("unknown provider `{pid}`"))?;
-                if !self.genfill.consented(provider.info().id) {
+                if !provider.is_local() && !self.genfill.consented(provider.info().id) {
                     return Err(format!("accept {}'s terms first (Settings ▸ Generative Fill)", provider.info().name));
                 }
                 if prompt.chars().count() > 1000 {
                     return Err("the prompt is too long (at most 1000 characters)".into());
                 }
-                let (key, _) = self.genfill.keys.get(provider).ok_or_else(|| lcc_genfill::cloud::GenError::NoKey.to_string())?;
+                let key = self.genfill.credentials(provider)?;
                 let endpoint = match &self.genfill.mock {
                     Some(m) => lcc_genfill::cloud::Endpoint::mock(m)?,
                     None => lcc_genfill::cloud::Endpoint::for_provider(provider),

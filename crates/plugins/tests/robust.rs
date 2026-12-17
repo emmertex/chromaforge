@@ -349,7 +349,7 @@ fn plugin_state_and_store_files_never_panic() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("test.wasm"), module(MANIFEST, "{}")).unwrap();
-    let state = r#"{"plugins":{"test.plugin":{"enabled":true,"grant":{"catalog":true,"fs":[{"path":"/x","write":true}]},"checkUpdates":true,
+    let state = r#"{"plugins":{"test.plugin":{"enabled":true,"grant":{"catalog":true,"fs":[{"path":"/x","write":true}]},"checkUpdates":true,"autoUpdate":true,
         "lastCheck":{"at":5,"version":"1.0.0","offer":{"version":"1.1.0","url":"https://x.org/a.wasm","sha256":"00","permissions":["catalog"],"notes":"n"}}}}}"#;
     lcc_fuzzkit::run_json("plugins.state", &[state], 200, |s| {
         std::fs::write(dir.join("plugins.json"), s).unwrap();
@@ -377,7 +377,7 @@ fn plugin_state_and_store_files_never_panic() {
 /// panics.
 #[test]
 fn hostile_update_feeds_never_panic() {
-    let feed = json!({"geo": {"id": "test.plugin", "version": "1.1.0", "url": "https://x.org/geo.wasm",
+    let feed = json!({"format": 1, "geo": {"id": "test.plugin", "version": "1.1.0", "url": "https://x.org/geo.wasm",
         "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "requires": ["settings"],
         "permissions": ["catalog", "network"], "changelog": "https://x.org/CHANGELOG.md", "notes": "Faster \u{e9}t\u{e9} lookups."}})
     .to_string();

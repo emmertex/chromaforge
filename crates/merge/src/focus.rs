@@ -104,6 +104,8 @@ pub struct FocusResult {
     pub baseline_exposure: f64,
     /// The reference frame's lens corrections ([`Frame::lens`]).
     pub lens: Vec<lcc_raw::Opcode>,
+    /// The reference frame's unread opcodes ([`Frame::unread_opcodes`]): the DNG written from `image` refuses them.
+    pub unread_opcodes: usize,
 }
 
 /// What [`stack_focus`] asks its loader for. Frames are never turned to their orientation.
@@ -352,6 +354,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         metadata: r.metadata,
         baseline_exposure: r.baseline_exposure,
         lens: r.lens,
+        unread_opcodes: r.unread_opcodes,
     })
 }
 
@@ -603,6 +606,20 @@ mod tests {
             *v += sigma * ((0..4).map(|_| unit()).sum::<f32>() - 2.0) * 1.7;
         }
         out
+    }
+
+    /// The reference frame's unread opcodes reach the result (only that frame's: it is the one whose lens corrections the
+    /// stack's DNG carries), for the DNG written from it to refuse.
+    #[test]
+    fn the_reference_frames_unread_opcodes_reach_the_stack() {
+        let t = texture(64, 48);
+        let load = |_: usize, what: Load| {
+            let mut f = Frame::from_linear_rec2020(t.clone(), None);
+            f.unread_opcodes = if what == Load::Reference { 3 } else { 100 };
+            Ok(f)
+        };
+        let r = stack_focus(3, &load, &FocusOptions { align: false }, &crate::no_progress).unwrap();
+        assert_eq!(r.unread_opcodes, 3);
     }
 
     #[test]

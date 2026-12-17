@@ -149,6 +149,9 @@ struct LogicalLayout {
     function_definitions: Vec<Word>,
 }
 
+/// Patch (no contraction): the name of the module constant that asks for unfused float arithmetic.
+const NO_CONTRACTION: &str = "NO_CONTRACTION";
+
 #[derive(Clone)]
 struct Instruction {
     op: spirv::Op,
@@ -985,6 +988,11 @@ pub struct Writer {
 
     /// Non semantic debug printf extension `OpExtInstImport`
     debug_printf: Option<Word>,
+
+    /// Patch (no contraction): the module declares a constant named [`NO_CONTRACTION`], so its
+    /// float arithmetic is written in a fixed order and never fused into multiply-adds by the
+    /// driver's compiler.
+    no_contraction: bool,
     pub(crate) ray_query_initialization_tracking: bool,
 
     /// Whether the arguments to trace ray should be validated

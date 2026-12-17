@@ -1,20 +1,17 @@
-//! Photo books: the Book module's document and everything it does that isn't drawing the UI.
+//! Photo books: the `Book` document and everything but the UI.
 //!
-//! - [`Book`]: settings (type PDF/JPEG, size, cover, paper, JPEG quality, resolution,
-//!   sharpening), the cover and the pages, guides, page numbers, backgrounds, favourite templates
-//!   and text style presets. Saved as JSON ([`Book::to_json`] / [`Book::from_json`]).
-//! - Pages hold [`BookCell`]s in **normalized** trim coordinates (0–1), so changing the book size
-//!   refits every page; padding, text sizes and offsets are in points.
-//! - [`templates`]: built-in page templates by photo count (1–4+, with or without text), our own
-//!   designs.
-//! - [`auto`]: Auto Layout presets (one photo per page, left blank, with text, fill) and
-//!   Clear Layout.
-//! - [`ops`]: every edit as a JSON operation (`book.addPage`, `book.cell`, …) so the UI, the
-//!   control channel, MCP and the CLI share one implementation.
-//! - [`render`]: a page as pixels (preview, JPEG export) through a
-//!   [`lcc_layout::render::PhotoSource`], text shaped with `lcc-text`.
-//! - [`export`]: a PDF (cover plus pages, spreads as single pages, photos as JPEG with an sRGB
-//!   ICC profile, text as embedded subset fonts) or one JPEG per page.
+//! - [`Book`]: settings (kind, size, cover, paper, JPEG quality, resolution, sharpening), pages,
+//!   guides, numbers, backgrounds, favourite templates, text presets; JSON via
+//!   [`Book::to_json`]/[`Book::from_json`].
+//! - Pages hold [`BookCell`]s in **normalized** trim coordinates (0–1), so resizing refits every
+//!   page; padding, text sizes and offsets are in points.
+//! - [`templates`]: built-in page templates by photo count (1–4+, text, blank, cover), own designs.
+//! - [`auto`]: Auto Layout presets and Clear Layout.
+//! - [`ops`]: every edit as a JSON op (`book.addPage`, `book.cell`, …) shared by UI, control
+//!   channel, MCP and CLI.
+//! - [`render`]: page → pixels via [`lcc_layout::render::PhotoSource`]; text via `lcc-text`.
+//! - [`export`]: PDF (cover + pages, spreads as single pages, photos as sRGB JPEG, text as
+//!   embedded subset fonts) or one JPEG per page.
 //!
 //! Every input is validated; nothing panics on hostile values.
 //!
@@ -34,7 +31,6 @@ pub mod text;
 
 pub use model::*;
 
-/// Errors from editing, validating or exporting a book.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum BookError {
     #[error("invalid book: {0}")]
@@ -59,5 +55,4 @@ impl From<lcc_layout::LayoutError> for BookError {
 
 /// Most pages in a book (covers excluded).
 pub const MAX_PAGES: usize = 500;
-/// Most cells on one page.
 pub const MAX_CELLS: usize = 64;

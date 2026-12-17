@@ -17,7 +17,7 @@ use std::sync::mpsc::{TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lcc_catalog::{Photo, PhotoId};
+use lcc_catalog::{Photo, PhotoId, Source};
 #[cfg(not(target_arch = "wasm32"))]
 use lcc_develop::DevelopSettings;
 use lcc_ml::{
@@ -37,6 +37,17 @@ use crate::cmd::bad;
 #[path = "ml_orient.rs"]
 pub(crate) mod orient;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_tags.rs"]
+pub(crate) mod tags;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_aesthetic.rs"]
+pub(crate) mod aesthetic;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_captions.rs"]
+pub(crate) mod captions;
+
 /// What a job hands back; its owner (known by the job's key) downcasts it.
 pub(crate) type Output = Box<dyn Any + Send>;
 
@@ -53,7 +64,6 @@ fn row_controls(paused: bool) -> crate::activity::Controls {
 /// Staging folder inside `ml_models_dir` for in-progress model downloads.
 pub const STAGING_DIR: &str = ".downloads";
 
-/// Settings file inside `ml_models_dir` recording the chosen models.
 const SETTINGS_FILE: &str = "settings.json";
 
 /// Long edge of the preview decoded for CLIP embedding (more than 2× the 224 px input).
@@ -67,6 +77,9 @@ const MIN_RAW_PREVIEW_EDGE: usize = 224;
 /// How often dirty embeddings are flushed to disk while a batch is running.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SAVE_EVERY: Duration = Duration::from_secs(3);
+
+/// What a count of the photos left to index was made for ([`State`]'s `unindexed_count`).
+type UnindexedKey = (u64, Option<(String, usize)>, u64, (u64, u64));
 
 /// How long the cached model check is reused by per-frame `ml.pump`.
 const MODEL_RECHECK: Duration = Duration::from_secs(1);
@@ -82,6 +95,10 @@ pub(crate) const PAUSE_POLL: Duration = Duration::from_millis(25);
 /// Photos in a row that fail to index, with none indexed between them, before background indexing pauses itself: a
 /// fault that fails every photo (a model or device that can't run here) would otherwise read and decode the whole
 /// library, at full speed, on every start. Resuming (the row's button, `ml.resume`) tries again.
+///
+/// Only failures of the model count. A photo whose picture can't be read (a corrupt or unsupported original, a file
+/// that has gone) is skipped and indexing goes on (#2066): such photos come in runs of thousands in a large library
+/// (one bad card, one old camera), and pausing on them stopped overnight indexing for nothing the model could fix.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const FAIL_STREAK_PAUSE: u32 = 25;
 
@@ -218,7 +235,7 @@ fn group_keyword_vectors(paths: &[String], vectors: &[Vec<f32>], threshold: f32)
         .filter(|group| group.len() >= 2)
         .map(|group| {
             let mut members: Vec<String> = group.into_iter().filter_map(|index| paths.get(index).cloned()).collect();
-            members.sort_by_key(|path| path.to_lowercase());
+            members.sort_by_cached_key(|path| lcc_catalog::names::name_key(path));
             members
         })
         .collect()
@@ -391,6 +408,15 @@ pub(crate) struct State {
     /// Orientation detection runs (`photo.autoOrient`, `ml.orientation.fit`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) orient: orient::State,
+    /// AI keyword runs (`photo.aiKeywords`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) tags: tags::State,
+    /// AI caption runs (`photo.aiCaption`) and the caption model.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) captions: captions::State,
+    /// The AI aesthetic score (#488): its heads, the photos left to score, a fit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) aesthetic: aesthetic::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -421,14 +447,11 @@ pub(crate) struct State {
     paused_row: Option<TaskGuard>,
     /// Bumped whenever the library or active model changes so stale in-flight results are ignored.
     pub epoch: u64,
-    /// Current pace set by `ml.pump`.
     pace: Arc<AtomicU8>,
-    /// Active or completed model downloads.
     pub downloads: Downloads,
     /// Loaded encoder (`(tag, encoder)`).
     #[cfg(not(target_arch = "wasm32"))]
     encoder: Option<(String, Arc<dyn Encoder>)>,
-    /// Active model's embedding store.
     pub store: Option<Store>,
     /// Path to `ml-embeddings-<id>.bin` when the library is on disk.
     pub store_path: Option<PathBuf>,
@@ -438,6 +461,11 @@ pub(crate) struct State {
     pub failed_photos: HashSet<(u64, u64)>,
     /// Photos that failed in a row since one was last indexed ([`FAIL_STREAK_PAUSE`]).
     fail_streak: u32,
+    /// Photos whose job failed because their picture couldn't be read, not because of the model, and whether their
+    /// original was away: their failures don't count towards [`FAIL_STREAK_PAUSE`], and they are remembered across
+    /// launches ([`crate::skip_record`], issue #2236). Jobs add to it, `drain_ml_results` takes from it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    unreadable: Arc<Mutex<HashMap<u64, bool>>>,
     /// Failures this session (for [`FAILURES_LOGGED`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     failures_seen: u32,
@@ -452,6 +480,10 @@ pub(crate) struct State {
     pub(crate) last_query: Option<CachedQuery>,
     /// The result channel for an off-thread keyword-category suggestion run.
     keyword_suggestions: Option<Receiver<Result<Vec<Vec<String>>, String>>>,
+    /// The last count of photos left to index and what it was counted for (the catalog's revision, the store's model
+    /// and length, and the indexing epoch): the per-second `ml.pump` counts again only when one of them moved, not
+    /// through every photo of a large library each time (issue #2245).
+    unindexed_count: Mutex<Option<(UnindexedKey, usize)>>,
 }
 
 impl Default for State {
@@ -460,6 +492,12 @@ impl Default for State {
             queue: None,
             #[cfg(not(target_arch = "wasm32"))]
             orient: orient::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tags: tags::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            captions: captions::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            aesthetic: aesthetic::State::default(),
             query_queue: None,
             preference: None,
             device_choice: Arc::new(Mutex::new(None)),
@@ -482,12 +520,14 @@ impl Default for State {
             in_flight: HashSet::new(),
             failed_photos: HashSet::new(),
             fail_streak: 0,
+            unreadable: Arc::default(),
             failures_seen: 0,
             last_saved: None,
             last_checked: None,
             query_seq: 0,
             last_query: None,
             keyword_suggestions: None,
+            unindexed_count: Mutex::new(None),
         }
     }
 }
@@ -545,6 +585,8 @@ impl State {
     /// Flush dirty embeddings and reset per-library indexing state when opening or closing a library.
     pub fn library_changed(&mut self) {
         self.save_store_now();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.captions.library_changed();
         if let Some(q) = &self.queue {
             for id in self.in_flight.drain() {
                 q.cancel(&format!("embed:{}", id.0));
@@ -955,6 +997,14 @@ impl Session {
 
     /// `ml.status {preference?, device?}`.
     pub(crate) fn ml_status(&mut self, p: &Value) -> crate::Result<Value> {
+        if let Some(value) = p.get("onnxBackend") {
+            let backend = value.as_str().ok_or_else(|| bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`"))?.trim();
+            match backend.to_ascii_lowercase().as_str() {
+                "auto" => lcc_onnxrt::set_tensorrt_preferred(false),
+                "tensorrt" => lcc_onnxrt::set_tensorrt_preferred(true),
+                _ => return Err(bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`")),
+            }
+        }
         // Adopt saved device preference from MlSettings once per models dir if unset in memory and not pinned by environment.
         if let Some(models_dir) = self.ml_models_dir.clone()
             && self.ml.device_adopted_dir.as_deref() != Some(models_dir.as_path())
@@ -977,7 +1027,7 @@ impl Session {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(parsed) = lcc_gpu::cards::AdapterKey::parse(&saved)
-                    && lcc_gpu::adapters().iter().any(|a| a.usable && (a.key == parsed || a.key.same_model(&parsed)))
+                    && lcc_gpu::cards::find_card(&lcc_gpu::adapters(), &parsed, |a| a.usable).is_some()
                 {
                     self.ml.set_chosen_device(Some(saved));
                     self.ml.preference = Some(Preference::Auto);
@@ -1027,9 +1077,8 @@ impl Session {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(dev_str).ok_or_else(|| bad("ml.status", format!("unknown device `{dev_str}`")))?;
                     let adapters = lcc_gpu::adapters();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad("ml.status", format!("unknown graphics card `{dev_str}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
@@ -1115,6 +1164,7 @@ impl Session {
                         "backend": a.backend,
                         "kind": "gpu",
                         "usable": a.usable,
+                        "nvidia": a.key.vendor == 0x10de,
                         "whyNot": a.why_not,
                     })
                 })
@@ -1147,6 +1197,7 @@ impl Session {
             obj.insert("indexedPhotos".into(), json!(indexed));
             obj.insert("unindexedPhotos".into(), json!(unindexed));
             obj.insert("deviceChoice".into(), json!(device_choice.as_deref().unwrap_or("auto")));
+            obj.insert("onnxBackendPreference".into(), json!(if lcc_onnxrt::tensorrt_preferred() { "tensorrt" } else { "auto" }));
             obj.insert("availableDevices".into(), Value::Array(available_devices));
             // ONNX Runtime (#491): where the AI models can run on the graphics card; never loaded by this query
             obj.insert("onnxRuntime".into(), json!(lcc_onnxrt::status()));
@@ -1154,11 +1205,59 @@ impl Session {
         Ok(base)
     }
 
-    fn unindexed_photo_count(&self) -> usize {
-        let Some(store) = &self.ml.store else {
-            return self.catalog.photos().filter(|p| p.in_library()).count();
+    /// Configure and optionally probe an externally installed ONNX Runtime library or its containing bundle folder.
+    pub(crate) fn ml_onnx_runtime_configure(&mut self, p: &Value) -> crate::Result<Value> {
+        let path = p
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("ml.onnxRuntime.configure", "`path` must be a library file, a folder, or an empty string for automatic discovery"))?;
+        let path = if path.trim().is_empty() { None } else { Some(std::path::PathBuf::from(path.trim())) };
+        lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
+        let probe = match p.get("probe") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(bad("ml.onnxRuntime.configure", "`probe` must be true or false")),
         };
-        self.catalog.photos().filter(|p| p.in_library()).filter(|p| !store.has(p.id.0, photo_fingerprint(p))).count()
+        let load_error = probe.then(|| lcc_onnxrt::runtime().err()).flatten();
+        let status = lcc_onnxrt::status();
+        let runtime = lcc_onnxrt::peek().and_then(|runtime| runtime.ok());
+        #[cfg(not(target_arch = "wasm32"))]
+        let nvidia_gpu_detected = lcc_gpu::faces::available_devices().iter().any(|device| device.key.vendor == 0x10de);
+        #[cfg(target_arch = "wasm32")]
+        let nvidia_gpu_detected = false;
+        let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
+        let cuda_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::Cuda));
+        Ok(json!({
+            "libraryOrFolder": path.as_ref().map(|p| p.display().to_string()),
+            "runtime": status,
+            "probeError": load_error.map(|error| error.to_string()),
+            "nvidiaGpuDetected": nvidia_gpu_detected,
+            "tensorRtAvailable": tensor_rt_available,
+            "cudaAvailable": cuda_available,
+            "checked": probe,
+        }))
+    }
+
+    fn unindexed_photo_count(&self) -> usize {
+        let key = (self.catalog.revision, self.ml.store.as_ref().map(|st| (st.tag().to_string(), st.len())), self.ml.epoch, self.skips.stamp());
+        let mut cached = self.ml.unindexed_count.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((k, n)) = cached.as_ref()
+            && *k == key
+        {
+            return *n;
+        }
+        let n = match &self.ml.store {
+            None => self.catalog.photos().filter(|p| p.in_library()).count(),
+            // (a photo left out for good, its picture unreadable or its original away, is not one left to do: issue #2236)
+            Some(store) => self
+                .catalog
+                .photos()
+                .filter(|p| p.in_library())
+                .filter(|p| !store.has(p.id.0, photo_fingerprint(p)) && !self.skips.skips(crate::skip_record::Work::Index, p))
+                .count(),
+        };
+        *cached = Some((key, n));
+        n
     }
 
     /// `ml.enable {enabled: bool}`.
@@ -1224,6 +1323,7 @@ impl Session {
             store.retain(|_| false);
         }
         self.ml.failed_photos.clear();
+        self.skip_record().clear(crate::skip_record::Work::Index);
         self.ml.paused_row = None;
         if let Some(dir) = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
             && let Ok(entries) = std::fs::read_dir(&dir)
@@ -1231,7 +1331,7 @@ impl Session {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("ml-embeddings-") && name.ends_with(".bin") {
+                if lcc_catalog::library_files::name_matches(lcc_catalog::library_files::ML_EMBEDDINGS, &name) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1714,6 +1814,29 @@ impl Session {
         let mut last_failure = None;
         for f in finished {
             #[cfg(not(target_arch = "wasm32"))]
+            if f.key == tags::WORDS_KEY {
+                self.tags_words_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rest) = f.key.strip_prefix(captions::KEY)
+                && let Some((run, id)) = rest.split_once(':')
+                && let (Ok(serial), Ok(raw_id)) = (run.parse::<u64>(), id.parse::<u64>())
+            {
+                self.caption_finished(serial, PhotoId(raw_id), f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if f.key == aesthetic::PROMPTS_KEY {
+                self.aesthetic_prompts_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if f.key == aesthetic::FIT_KEY {
+                self.aesthetic_fit_finished(f.outcome);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if f.key == orient::FIT_TRAIN_KEY {
                 self.orient_fit_train_finished(f.outcome);
                 continue;
@@ -1743,11 +1866,24 @@ impl Session {
                         {
                             added += 1;
                             self.ml.fail_streak = 0;
+                            self.skips.forget(crate::skip_record::Work::Index, out.photo_id);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            self.ml.aesthetic.embedded(out.photo_id);
                         }
                     }
                     Outcome::Failed(why) => {
                         failed += 1;
-                        self.ml.fail_streak = self.ml.fail_streak.saturating_add(1);
+                        let unreadable = self.ml.unreadable.lock().unwrap_or_else(PoisonError::into_inner).remove(&raw_id);
+                        match unreadable {
+                            // the photo's own fault (a picture that can't be read, an original that is away): it is
+                            // skipped, at this launch and the next ones, and never pauses indexing (#2066, #2236)
+                            Some(offline) => {
+                                if let Some(photo) = self.catalog.photo(pid) {
+                                    self.skips.remember(crate::skip_record::Work::Index, photo, offline);
+                                }
+                            }
+                            None => self.ml.fail_streak = self.ml.fail_streak.saturating_add(1),
+                        }
                         self.ml.failures_seen = self.ml.failures_seen.saturating_add(1);
                         let n = self.ml.failures_seen;
                         if n <= FAILURES_LOGGED || n.is_multiple_of(100) {
@@ -1767,6 +1903,12 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.orient_check_cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tags_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.captions_check_cancel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.aesthetic_check_cancel();
         if self.ml.fail_streak >= FAIL_STREAK_PAUSE && !self.ml.paused {
             log::warn!(
                 "ml: {} photos in a row could not be indexed; background indexing pauses until it is resumed (last: {})",
@@ -1777,6 +1919,7 @@ impl Session {
                 log::warn!("ml: could not save the pause: {e}");
             }
         }
+        self.skips.save_if_due();
         let should_save =
             self.ml.store.as_ref().is_some_and(Store::is_dirty) && (!busy || self.ml.last_saved.is_none_or(|t| t.elapsed() >= SAVE_EVERY));
         if should_save {
@@ -1815,6 +1958,11 @@ impl Session {
 
     /// Submit unindexed photos to `ml_queue`.
     fn queue_ml_photos(&mut self, encoder: &Arc<dyn Encoder>, targets: Option<&[PhotoId]>, priority: Priority) -> usize {
+        // (loaded for this library, with what the look at originals that were away found); the automatic run waits for
+        // it, so the photos it can't do aren't tried while it is read (issue #2236)
+        if !self.skip_record().ready() && targets.is_none() && priority == Priority::Background {
+            return 0;
+        }
         let Some(store) = &self.ml.store else {
             return 0;
         };
@@ -1840,7 +1988,7 @@ impl Session {
             if self.ml.store.as_ref().is_some_and(|st| st.has(id.0, fp)) {
                 continue;
             }
-            if targets.is_none() && self.ml.failed_photos.contains(&(id.0, fp)) {
+            if targets.is_none() && (self.ml.failed_photos.contains(&(id.0, fp)) || self.skips.skips(crate::skip_record::Work::Index, photo)) {
                 continue;
             }
             to_submit.push((id, fp, photo.file_name.clone()));
@@ -1857,6 +2005,15 @@ impl Session {
             let mut render_job = Some(render_job);
             let mut decoded: Option<RgbImage> = None;
             let preview = self.scan_preview_of(&photo);
+            let place = match &photo.source {
+                Source::File { path } => path.clone(),
+                Source::Demo { .. } => photo.file_name.clone(),
+            };
+            let original = match &photo.source {
+                Source::File { path } => Some(path.clone()),
+                Source::Demo { .. } => None,
+            };
+            let unreadable = Arc::clone(&self.ml.unreadable);
             let enc = Arc::clone(encoder);
             let job_tag = tag.clone();
             let pace_ref = Arc::clone(&self.ml.pace);
@@ -1877,12 +2034,26 @@ impl Session {
                 let rgb_img = if let Some(img) = decoded.as_ref() {
                     img.clone()
                 } else {
-                    let rgba = preview
+                    let embedded = preview
                         .as_ref()
                         .and_then(|(path, load)| load(path, EMBED_PREVIEW_EDGE))
-                        .filter(|img| img.width.max(img.height) >= MIN_RAW_PREVIEW_EDGE)
-                        .or_else(|| render_job.take().and_then(|j| j.run().rendered.ok().map(|r| r.image)))
-                        .ok_or_else(|| JobError::Failed(format!("cannot decode preview for photo {}", id.0)))?;
+                        .filter(|img| img.width.max(img.height) >= MIN_RAW_PREVIEW_EDGE);
+                    let rgba = match embedded {
+                        Some(img) => img,
+                        None => {
+                            let rendered = render_job.take().map_or_else(|| Err("it was tried already".to_string()), |j| j.run().rendered);
+                            match rendered {
+                                Ok(r) => r.image,
+                                Err(why) => {
+                                    // the photo's fault, not the model's: skip it and go on (#2066), and say whether its
+                                    // original is away, so it is tried again once it is back (#2236)
+                                    let offline = original.as_deref().is_some_and(|p| !cfg!(target_arch = "wasm32") && !Path::new(p).exists());
+                                    unreadable.lock().unwrap_or_else(PoisonError::into_inner).insert(id.0, offline);
+                                    return Err(JobError::Failed(format!("cannot read the picture of photo {} ({place}): {why}", id.0)));
+                                }
+                            }
+                        }
+                    };
                     ctx.check()?;
 
                     let mut rgb = Vec::with_capacity(rgba.data.len() * 3);
@@ -1932,16 +2103,24 @@ impl Session {
         // a background Auto Orient run (or fit) follows the spare capacity, not the indexing pause switch
         #[cfg(not(target_arch = "wasm32"))]
         self.ml.orient.pace.store(spare as u8, Ordering::Relaxed);
+        // (the photos it can't do, remembered across launches: issue #2236)
+        self.skip_record();
         let (added, _) = self.drain_ml_results();
 
         let mut ready = false;
+        let mut aesthetic_scored = 0usize;
         if self.ml_enabled()
             && !self.ml.paused_by_user
             && let Ok(enc) = self.ensure_ml_encoder(false)
         {
             ready = true;
+            // (a library with every photo indexed is not looked through again each second: issue #2245)
             if pace != Pace::Pause {
-                let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                if self.unindexed_photo_count() > 0 {
+                    let _ = self.queue_ml_photos(&enc, None, Priority::Background);
+                }
+                // the AI aesthetic score keeps up with the index (#488)
+                aesthetic_scored = self.aesthetic_pump(&enc);
             }
         }
         let indexed = self.ml.store.as_ref().map_or(0, Store::len);
@@ -1977,7 +2156,19 @@ impl Session {
         let oriented = std::mem::take(&mut self.ml.orient.turned_unseen);
         let orient_busy = self.ml.orient.busy();
         let orient_fit_done = self.ml.orient.fit_done_unseen.take();
+        let captions_busy = self.ml.captions.busy();
+        let captions_done = self.ml.captions.done_unseen.take();
+        let keywords_busy = self.ml.tags.busy();
+        let keywords_done = self.ml.tags.done_unseen.take();
+        let aesthetic_fit_done = self.ml.aesthetic.fit_done_unseen.take();
         Ok(json!({
+            "keywordsBusy": keywords_busy,
+            "keywordsDone": keywords_done,
+            "captionsBusy": captions_busy,
+            "captionsDone": captions_done,
+            "aestheticScored": aesthetic_scored,
+            "aestheticBusy": self.ml.aesthetic.busy(),
+            "aestheticFitDone": aesthetic_fit_done,
             "oriented": oriented,
             "orientBusy": orient_busy,
             "orientFitDone": orient_fit_done,
@@ -2020,9 +2211,13 @@ impl Session {
             Some(ids) => {
                 for id in ids {
                     self.ml.failed_photos.retain(|&(pid, _)| pid != id.0);
+                    self.skip_record().forget(crate::skip_record::Work::Index, *id);
                 }
             }
-            None => self.ml.failed_photos.clear(),
+            None => {
+                self.ml.failed_photos.clear();
+                self.skip_record().clear(crate::skip_record::Work::Index);
+            }
         }
         self.drain_ml_results();
         let priority = if wait { Priority::Interactive } else { Priority::Background };
@@ -2351,6 +2546,10 @@ impl Session {
     }
     pub(crate) fn ml_pump(&mut self, _p: &Value) -> crate::Result<Value> {
         Ok(json!({
+            "keywordsBusy": false,
+            "keywordsDone": null,
+            "captionsBusy": false,
+            "captionsDone": null,
             "oriented": 0,
             "orientBusy": false,
             "orientFitDone": null,
@@ -2386,12 +2585,67 @@ impl Session {
         Err(bad("photo.autoOrient", "AI orientation detection is not available in the web build"))
     }
 
+    pub(crate) fn photo_ai_keywords(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("photo.aiKeywords", "AI keywords are not available in the web build"))
+    }
+
+    pub(crate) fn ml_keywords_settings(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.keywords.settings", "AI keywords are not available in the web build"))
+    }
+
+    pub(crate) fn photo_ai_caption(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("photo.aiCaption", "AI captions are not available in the web build"))
+    }
+
+    pub(crate) fn ml_captions_enabled(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.captions.enabled", "AI captions are not available in the web build"))
+    }
+
+    pub(crate) fn ml_captions_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(
+            json!({"installed": false, "onnxRuntime": {"available": false, "reason": "AI captions are not available in the web build"}, "download": null, "running": null, "last": null}),
+        )
+    }
+
+    pub(crate) fn ml_captions_download(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.captions.download", "AI captions are not available in the web build"))
+    }
+
+    pub(crate) fn ml_captions_remove(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.captions.remove", "AI captions are not available in the web build"))
+    }
+
     pub(crate) fn ml_orientation_fit(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("ml.orientation.fit", "AI orientation detection is not available in the web build"))
     }
 
     pub(crate) fn ml_orientation_clear(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("ml.orientation.clear", "AI orientation detection is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_score(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.score", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_fit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.fit", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_clear(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("ml.aesthetic.clear", "the AI aesthetic score is not available in the web build"))
+    }
+
+    pub(crate) fn ml_aesthetic_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(json!({
+            "modelInstalled": false,
+            "head": {"available": false, "reason": "the AI aesthetic score is not available in the web build"},
+            "scoredPhotos": 0,
+            "ratedPhotos": 0,
+            "minRatedPhotos": 20,
+            "backlog": 0,
+            "fitting": false,
+            "lastFit": null,
+        }))
     }
 
     pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {

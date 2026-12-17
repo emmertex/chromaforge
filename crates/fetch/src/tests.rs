@@ -1,5 +1,4 @@
-//! The downloader against a local HTTP server (std `TcpListener`; never the internet): mirror
-//! fallback, redirects, resuming, chunked bodies, stalls, hash mismatches, size caps, cancel.
+//! Downloader tests against local `TcpListener`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// The served file: 300 kB of a deterministic pattern.
 fn payload() -> Vec<u8> {
     (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
 }
@@ -32,7 +30,7 @@ struct Server {
     hits: Arc<AtomicUsize>,
 }
 
-/// Serve on 127.0.0.1; the first path segment picks the behaviour.
+/// 127.0.0.1 test server; first path segment selects behavior.
 fn server() -> Server {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());

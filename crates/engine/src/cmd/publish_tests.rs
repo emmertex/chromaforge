@@ -13,6 +13,13 @@ fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-pub-{tag}-{n}"))
 }
 
+/// A shot written by studio capture software some time ago: the watched-folder rule waits for a
+/// file to be left alone for `lcc_watch::QUIET`, and these tests scan twice in a row.
+fn aged(path: &Path) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+}
+
 fn png(path: &Path, seed: u8) {
     let (w, h) = (40usize, 30usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
@@ -125,6 +132,48 @@ fn hard_drive_publish_cycle() {
     assert_eq!(files(&out.join("Web")).len(), 2);
     s2.execute("publish.deleteService", &json!({"service": sid})).unwrap();
     assert!(s2.catalog.album(lcc_catalog::AlbumId(set)).is_none());
+}
+
+/// Moving a service to another folder forgets its links: they are names relative to the old folder.
+/// Photos then read as not published there, the old files are left alone, and a re-publish writes
+/// into the new folder. Changing something that is not the destination keeps the links.
+#[test]
+fn moving_a_service_forgets_its_links_and_leaves_the_old_files() {
+    let (root, mut s) = library("move");
+    let ids = import(&mut s, &root, 2);
+    let (old, new) = (root.join("old"), root.join("new"));
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": old.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap();
+    let sid = svc["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(files(&old.join("Web")), vec!["p0.jpg"]);
+    // a same-named file the user already has in the new folder
+    std::fs::create_dir_all(new.join("Web")).unwrap();
+    std::fs::write(new.join("Web").join("p0.jpg"), b"the user's own file").unwrap();
+    // renaming the service is not a move: the links stay
+    let r = s.execute("publish.updateService", &json!({"service": sid, "name": "Disk 2"})).unwrap();
+    assert_eq!(r["linksCleared"], false, "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+    // moving it is
+    let r = s.execute("publish.updateService", &json!({"service": sid, "dir": new.to_string_lossy()})).unwrap();
+    assert_eq!(r["linksCleared"], true, "{r}");
+    assert_eq!(s.catalog.remote_links().iter().filter(|r| r.service == lcc_publish::SERVICE).count(), 0, "no link to a place that is gone");
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["new"], json!([ids[0]]), "the photo is not published at the new place: {st}");
+    assert_eq!(files(&old.join("Web")), vec!["p0.jpg"], "the old files stay");
+    assert_eq!(std::fs::read(new.join("Web").join("p0.jpg")).unwrap(), b"the user's own file", "and the user's own file is untouched");
+    // keepLinks keeps them
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let r = s.execute("publish.updateService", &json!({"service": sid, "dir": old.to_string_lossy(), "keepLinks": true})).unwrap();
+    assert_eq!(r["linksCleared"], false);
+    assert_eq!(s.catalog.remote_links().iter().filter(|r| r.service == lcc_publish::SERVICE).count(), 1);
 }
 
 /// A smart published collection (Lightroom: Create Smart Collection… in a publish service) publishes the photos its
@@ -317,6 +366,30 @@ fn immich_album_names_follow_renames_and_sets() {
     assert!(s.execute("publish.createCollection", &p).is_err());
 }
 
+/// An import that fails as a whole (a preset deleted meanwhile) doesn't lose the shots of its batch: they are
+/// offered again, and arrive once the import can run.
+#[test]
+fn studio_capture_offers_shots_of_a_failed_import_again() {
+    let (root, mut s) = library("studio-retry");
+    let watch = root.join("camera");
+    std::fs::create_dir_all(&watch).unwrap();
+    let preset = s.presets.first().cloned().expect("a built-in preset");
+    s.execute("tether.start", &json!({"folder": watch.to_string_lossy(), "session": "Shoot", "preset": preset.id})).unwrap();
+    png(&watch.join("IMG_1.png"), 2);
+    aged(&watch.join("IMG_1.png"));
+    s.presets.retain(|p| p.id != preset.id);
+    s.execute("tether.scan", &json!({})).unwrap();
+    let r = s.execute("tether.scan", &json!({})).unwrap();
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("preset")), "the import failed: {r}");
+    assert_eq!(r["imported"], json!([]));
+    // the preset is back: the shot settles again and arrives
+    s.presets.push(preset);
+    s.execute("tether.scan", &json!({})).unwrap();
+    let r = s.execute("tether.scan", &json!({})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(s.catalog.len(), 1);
+}
+
 #[test]
 fn studio_capture_imports_new_shots() {
     let (root, mut s) = library("studio");
@@ -332,6 +405,7 @@ fn studio_capture_imports_new_shots() {
     assert_eq!((r["name"].as_str(), r["collection"].as_str(), r["active"].as_bool()), (Some("Shoot"), Some("Shoot"), Some(true)));
     // a shot arrives: imported on the scan after its size held still
     png(&watch.join("IMG_1.png"), 2);
+    aged(&watch.join("IMG_1.png"));
     let r = s.execute("tether.scan", &json!({})).unwrap();
     assert_eq!(r["imported"], json!([]));
     let r = s.execute("tether.scan", &json!({})).unwrap();
@@ -352,6 +426,7 @@ fn studio_capture_imports_new_shots() {
     assert!(s.catalog.albums().any(|a| a.name == "Shoot" && a.photos.contains(&id)));
     // the next shot continues the numbering
     png(&watch.join("IMG_2.png"), 3);
+    aged(&watch.join("IMG_2.png"));
     s.execute("tether.scan", &json!({})).unwrap();
     let r = s.execute("tether.scan", &json!({})).unwrap();
     let id2 = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
@@ -562,6 +637,37 @@ fn plugin_batch_service_hears_the_run_and_its_context_travels() {
     );
 }
 
+/// A run stopped partway (its row's ✕, Quit Anyway) still reaches a plug-in's `publish.end`, which says
+/// `cancelled` and lists only the photos reached.
+#[test]
+fn a_stopped_run_still_sends_the_plugin_publish_end_with_cancelled_and_the_reached_photos() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let manifest = r#"{"id":"test.stopper","name":"Stop Site","version":"1.0.0","requires":["publishBatch"],"publish":{"id":"site","name":"Stop Site","batch":true}}"#;
+    s_install(&logging_plugin(manifest, r#"{"ok":{"remoteId":"remote-1","context":{"run":"r-9"}}}"#));
+    let (root, mut s) = library("plugin-stop");
+    let ids = import(&mut s, &root, 3);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.stopper", "name": "Stop", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Stop", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    // stopped once the first photo is sent
+    let out = plan.execute(&mut |done, _| done < 1);
+    assert!(out.cancelled);
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true, "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+
+    let log = s.execute("plugin.log", &json!({"id": "test.stopper"})).unwrap();
+    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
+    assert_eq!(lines.iter().filter(|l| l.contains("\"hook\":\"publish.upload\"")).count(), 1, "{lines:?}");
+    let end = lines.iter().find(|l| l.contains("\"hook\":\"publish.end\"")).unwrap_or_else(|| panic!("no publish.end in {lines:?}"));
+    assert!(end.contains("\"cancelled\":true") && end.contains("\"remoteId\":\"remote-1\"") && end.contains("r-9"), "{end}");
+    assert_eq!(end.matches("\"photo\"").count(), 1, "only the photo reached is listed: {end}");
+}
+
 /// A plug-in publish service whose `publish.upload` copies the render it is lent into `dest`
 /// with `fs.copy` (the `"path"` of its request, copied as it stands into the call), the way the
 /// publish-folder example does. `dest` is in its `gallery` folder setting.
@@ -679,6 +785,8 @@ struct RunRecorder {
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fail_begin: bool,
     fail_finish: bool,
+    /// Set once the first photo is sent: the run's row being stopped mid-run.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl lcc_publish::PublishService for RunRecorder {
@@ -687,6 +795,9 @@ impl lcc_publish::PublishService for RunRecorder {
     }
     fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
         self.log.lock().unwrap().push(format!("publish {}", up.photo.0));
+        if let Some(stop) = &self.stop {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(lcc_publish::Published::new(format!("r{}", up.photo.0)))
     }
     fn remove(&mut self, remote_id: &str) -> Result<(), lcc_publish::PublishError> {
@@ -727,7 +838,8 @@ fn recorded_plan(
     let mut plan = super::plan(&mut s, coll).unwrap();
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let l = log.clone();
-    plan.open = Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish }) as Box<dyn lcc_publish::PublishService>)));
+    plan.open =
+        Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish, stop: None }) as Box<dyn lcc_publish::PublishService>)));
     (root, s, plan, log)
 }
 
@@ -761,6 +873,85 @@ fn a_cancelled_run_still_finishes() {
     let r = super::apply(&mut s, out).unwrap();
     assert_eq!(r["cancelled"], true);
     assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// A run with an activity row stops when the row is stopped, still tells its service, and keeps what it sent.
+#[test]
+fn stopping_a_runs_row_ends_it_between_photos_and_finishes() {
+    let (_root, mut s, mut plan, log) = recorded_plan("run-row-stop", 3, false, false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let row = s.activity.start("publish", "Web", crate::activity::Cancel::Flag(flag.clone()));
+    let handle = row.handle();
+    // the service stops the row as it sends the first photo, so exactly one is reached
+    let (l, f) = (log.clone(), flag.clone());
+    plan.open = Some(Box::new(move || {
+        Ok(Box::new(RunRecorder { log: l, fail_begin: false, fail_finish: false, stop: Some(f) }) as Box<dyn lcc_publish::PublishService>)
+    }));
+    let out = plan.execute_tracked(&handle);
+    assert!(out.cancelled);
+    let log = log.lock().unwrap().clone();
+    assert!(log.last().unwrap().ends_with("cancelled=true"), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 1, "{log:?}");
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true);
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 2, "the rest is sent next run");
+    assert!(handle.is_cancelled(), "the row was the one stopped");
+}
+
+/// A run's row names the collection and counts up to every photo of the run, whether it is the panel's or the
+/// `publish.run` command's; `publish.run` leaves no row behind.
+#[test]
+fn a_runs_row_counts_its_photos_and_publish_run_leaves_none() {
+    let (_root, s, plan, _log) = recorded_plan("run-row-counts", 3, false, false);
+    let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
+    let out = plan.execute_tracked(&row.handle());
+    assert!(!out.cancelled);
+    let t = s.activity.list().into_iter().find(|t| t.id == row.id()).unwrap();
+    assert_eq!((t.done, t.total), (3, 3), "{t:?}");
+    assert_eq!(t.detail, "Web", "the row says which collection");
+    drop(row);
+
+    let (_root, mut s) = library("run-row-gone");
+    let ids = import(&mut s, &_root, 2);
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": _root.join("p").to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert!(s.activity.list().is_empty(), "the command's row ended with the run");
+}
+
+/// What a run sent can be recorded before its service is told the run is over, so a `finish` that is cut off
+/// (Quit Anyway's timer) loses no link.
+#[test]
+fn a_run_can_be_recorded_before_its_service_finishes() {
+    let (_root, mut s, plan, log) = recorded_plan("run-record-first", 2, false, false);
+    let sent = plan.send_photos(&mut |_, _| true);
+    assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("finish")), "not told yet");
+    let warnings = super::record(&mut s, &sent.out).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let coll = sent.out.album.0;
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0, "recorded while finish is still to come");
+    let out = sent.finish();
+    assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("finish sent=2 removed=0 cancelled=false"));
+    let r = super::report(&out, warnings);
+    assert_eq!(r["url"], "https://gallery.test/web", "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 2, "{r}");
+
+    // a service that never began is told nothing, as in `execute`
+    let (_root, mut s, plan, log) = recorded_plan("run-record-nobegin", 2, true, false);
+    let sent = plan.send_photos(&mut |_, _| true);
+    super::record(&mut s, &sent.out).unwrap();
+    let out = sent.finish();
+    assert_eq!(log.lock().unwrap().clone(), ["begin 2 0 0"]);
+    assert_eq!(out.failed.len(), 2);
 }
 
 /// A service that can't begin fails every photo of the run, and isn't asked to finish one that
@@ -867,4 +1058,392 @@ fn smart_collections_match_publish_services_and_collections() {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     assert_eq!(held(&s, via_archive), vec![ids[0]]);
+}
+
+/// What `publish.status` lists, as photo ids, beside a count made afresh from the catalog.
+fn kept_and_fresh(s: &mut Session, service: &str, coll: u64) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    let kept = ["new", "modified", "published", "toRemove"]
+        .iter()
+        .map(|k| st[*k].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect())
+        .collect();
+    let f = lcc_publish::status(&s.catalog, service, lcc_catalog::AlbumId(coll));
+    let ids = |v: &[lcc_catalog::PhotoId]| v.iter().map(|i| i.0).collect::<Vec<u64>>();
+    (kept, vec![ids(&f.new), ids(&f.modified), ids(&f.published), ids(&f.to_remove)])
+}
+
+/// The Publish Services panel asks for every collection's counts every two seconds and its status line every frame:
+/// asking again with nothing changed counts nothing, an edit fingerprints again only the photos it touched, and
+/// what is kept always equals a count made afresh.
+#[test]
+fn publish_counts_are_kept_until_the_catalog_changes() {
+    let (root, mut s) = library("counts");
+    let ids = import(&mut s, &root, 4);
+    let out = root.join("published");
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1], ids[2]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    let before = s.publish_count_work();
+    for _ in 0..3 {
+        s.execute("publish.status", &json!({"collection": coll})).unwrap();
+        s.execute("publish.services", &json!({})).unwrap();
+    }
+    lcc_catalog::rules::set_now(Some("2031-01-01T00:00:00".to_string()));
+    s.execute("publish.services", &json!({})).unwrap();
+    lcc_catalog::rules::set_now(None);
+    assert_eq!(s.publish_count_work(), before, "nothing changed (a regular collection doesn't follow the clock): nothing is counted");
+
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[1], vec![ids[0]], "the rated photo is modified");
+    let after = s.publish_count_work();
+    assert_eq!(after.collections, before.collections + 1, "the edit counts the collection again");
+    assert_eq!(after.fingerprints, before.fingerprints + 1, "only the photo the edit touched is fingerprinted again");
+
+    // edits that change membership, links and history: what is kept still equals a fresh count
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": [ids[3]]})).unwrap();
+    assert_eq!(kept_and_fresh(&mut s, &svc, coll).0, kept_and_fresh(&mut s, &svc, coll).1);
+    s.execute("publish.markUpToDate", &json!({"collection": coll})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert!(kept[1].is_empty(), "marked up to date: {kept:?}");
+    s.execute("album.removePhotos", &json!({"id": coll, "ids": [ids[1]]})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[3], vec![ids[1]], "taken out of the collection: to remove");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert!(kept[3].is_empty(), "undone: {kept:?}");
+
+    // another library: nothing kept from this one is used
+    let other = temp_dir("counts-other");
+    s.open_library(other.join("lib"), false).unwrap();
+    assert!(s.execute("publish.status", &json!({"collection": coll})).is_err(), "the other library has no such collection");
+}
+
+/// A smart collection whose rules use today's date ("captured in the last day") changes without an edit: its count
+/// is made again when the minute changes.
+#[test]
+fn a_smart_collection_on_todays_date_is_counted_again_when_the_minute_changes() {
+    let (root, mut s) = library("counts-clock");
+    let ids = import(&mut s, &root, 2);
+    // the clock smart rules count back from (this test's thread only)
+    lcc_catalog::rules::set_now(Some("2026-10-24T12:00:00".to_string()));
+    s.execute("photo.setCaptureTime", &json!({"ids": [ids[0]], "time": "2026-10-23T12:00:30"})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"ids": [ids[1]], "time": "2020-01-01T00:00:00"})).unwrap();
+    let out = root.join("published");
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rules = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    let coll =
+        s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Recent", "rules": rules})).unwrap()["collection"].as_u64().unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[2], vec![ids[0]], "the photo from the last day is published: {kept:?}");
+
+    let revision = s.catalog.revision;
+    lcc_catalog::rules::set_now(Some("2026-10-24T12:01:00".to_string()));
+    let (kept, fresh) = kept_and_fresh(&mut s, &svc, coll);
+    lcc_catalog::rules::set_now(None);
+    assert_eq!(s.catalog.revision, revision, "no edit");
+    assert_eq!(kept, fresh);
+    assert_eq!(kept[3], vec![ids[0]], "a minute later the photo is older than a day: to remove: {kept:?}");
+}
+
+/// Mark to Republish: a published photo counts as modified again and the next run sends it; new photos and photos
+/// outside the collection are left alone, and the collection defaults to the one on screen.
+#[test]
+fn mark_to_republish_sends_a_published_photo_again() {
+    let (root, mut s) = library("republish");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    std::fs::remove_file(out.join("Web").join("p0.jpg")).unwrap(); // gone on the service
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": [ids[2]]})).unwrap(); // a new photo
+
+    // explicit collection and ids: only the published one counts; the new photo and an outsider are skipped
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0], ids[2], 999_999]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    assert_eq!((st["modified"].clone(), st["new"].clone(), st["published"].clone()), (json!([ids[0]]), json!([ids[2]]), json!([ids[1]])));
+    // marking it again changes nothing: it is already modified
+    assert_eq!(s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[0]]})).unwrap()["marked"], 0);
+
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p1.jpg", "p2.jpg"]);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+
+    // without parameters: the collection on screen and the selection
+    s.execute("library.source", &json!({"kind": "album", "id": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({})).unwrap();
+    assert_eq!((st["marked"].clone(), st["modified"].clone()), (json!(1), json!([ids[1]])));
+
+    // not a published collection: an error, not a panic
+    assert!(s.execute("publish.markToRepublish", &json!({"collection": 999_999, "ids": [ids[0]]})).is_err());
+}
+
+/// The menus ask on every frame whether the album on screen is a published collection and whether the photos under
+/// the menu are published: a lookup kept in memory, right after creating and deleting collections and after the
+/// library is opened again, and no count when nothing changed.
+#[test]
+fn published_collection_lookups_follow_the_publish_settings() {
+    let (root, mut s) = library("lookup");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plain = s.execute("album.create", &json!({"name": "Plain"})).unwrap()["id"].as_u64().unwrap();
+    let (coll_id, plain_id) = (lcc_catalog::AlbumId(coll), lcc_catalog::AlbumId(plain));
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(!super::is_published_collection(&s, plain_id), "a plain collection isn't published");
+
+    let p = |i: u64| lcc_catalog::PhotoId(i);
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]), "new photos aren't published yet");
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert!(super::any_published(&s, coll_id, &[p(ids[0])]));
+    assert!(!super::any_published(&s, coll_id, &[p(ids[2])]), "a photo outside the collection");
+    assert!(!super::any_published(&s, plain_id, &[p(ids[0])]));
+    let before = s.publish_count_work();
+    for _ in 0..5 {
+        assert!(super::is_published_collection(&s, coll_id));
+        assert!(super::any_published(&s, coll_id, &[p(ids[0]), p(ids[1])]));
+    }
+    assert_eq!(s.publish_count_work(), before, "asking again with nothing changed counts nothing");
+
+    // opened again: read from publish.json
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert!(super::is_published_collection(&s, coll_id));
+    assert!(super::any_published(&s, coll_id, &[p(ids[1])]));
+
+    s.execute("publish.deleteCollection", &json!({"collection": coll})).unwrap();
+    assert!(!super::is_published_collection(&s, coll_id), "deleted");
+    assert!(!super::any_published(&s, coll_id, &[p(ids[0])]));
+}
+
+/// Called with `ids`, Mark to Republish works with nothing selected (an agent or the CLI); with no `ids` and nothing
+/// selected there is nothing to mark, and it says so.
+#[test]
+fn mark_to_republish_takes_ids_without_a_selection() {
+    let (root, mut s) = library("republish-ids");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    let st = s.execute("publish.markToRepublish", &json!({"collection": coll, "ids": [ids[1]]})).unwrap();
+    assert_eq!(st["marked"], 1, "{st}");
+    let err = s.execute("publish.markToRepublish", &json!({"collection": coll})).unwrap_err().to_string();
+    assert!(err.contains("no photos"), "{err}");
+}
+
+/// A run's sent photos can be recorded while it goes on (the app does it about once a second, so the grid's sections
+/// follow photo by photo): they count as published at once, and the run's end records only the rest.
+#[test]
+fn photos_sent_are_recorded_while_the_run_goes_on() {
+    let (root, mut s) = library("live");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    let live = plan.live.clone();
+    let mut waiting = Vec::new();
+    let sent = plan.send_photos(&mut |_, _| {
+        waiting.push(live.waiting());
+        true
+    });
+    assert_eq!(waiting.first(), Some(&0));
+    assert_eq!(waiting.last(), Some(&3), "each photo is handed over as it is sent: {waiting:?}");
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 3);
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["published"].as_array().map(Vec::len), Some(3), "published before the run's end: {st}");
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 0, "nothing twice");
+
+    let revision = s.catalog.revision;
+    let outcome = sent.finish();
+    super::record(&mut s, &outcome).unwrap();
+    assert_eq!(s.catalog.revision, revision, "the run's end has no link left to write");
+    assert_eq!(files(&out.join("Web")).len(), 3);
+}
+
+/// A run cut short keeps the links of the photos it sent, recorded while it went on; the others stay new.
+#[test]
+fn a_run_cut_short_keeps_what_it_recorded() {
+    let (root, mut s) = library("live-cut");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    let live = plan.live.clone();
+    let sent = plan.send_photos(&mut |done, _| done < 1);
+    assert!(sent.out.cancelled);
+    assert_eq!(super::record_live(&mut s, &live).unwrap(), 1);
+    super::record(&mut s, &sent.finish()).unwrap();
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!((st["published"].as_array().map(Vec::len), st["new"].as_array().map(Vec::len)), (Some(1), Some(2)), "{st}");
+}
+
+/// Where a photo is published: each publish link with what shows it, a Hard Drive service's published file and an
+/// Immich service's page for the rendered copy (the grid's published badge and the Metadata panel open these).
+#[test]
+fn a_photos_destinations_name_the_published_file_and_the_immich_page() {
+    let (root, mut s) = library("destinations");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    for name in ["Web", "Best"] {
+        s.execute("publish.createCollection", &json!({"service": "Disk", "name": name, "addSelected": true})).unwrap();
+    }
+    s.execute("publish.run", &json!({"service": "Disk"})).unwrap();
+
+    // an Immich service whose collection holds the photo's rendered copy
+    let account = "https://photos.example#u1";
+    s.immich_accounts().unwrap().upsert(lcc_immich::accounts::Account {
+        id: account.into(),
+        url: "https://photos.example".into(),
+        ..Default::default()
+    });
+    s.execute("publish.createService", &json!({"kind": "immich", "name": "Family", "settings": {"account": account}})).unwrap();
+    let album = s.execute("publish.createCollection", &json!({"service": "Family", "name": "Album", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let link = lcc_catalog::RemoteIdentity {
+        photo_id: lcc_catalog::PhotoId(ids[0]),
+        service: lcc_publish::SERVICE.into(),
+        account_id: lcc_publish::account_id("svc-2", lcc_catalog::AlbumId(album)),
+        remote_id: "r:asset-1+o:asset-0".into(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: None,
+        sync_state: lcc_catalog::SyncState::Synced,
+    };
+    s.commit("link", lcc_catalog::Catalog::link_remote_op(link)).unwrap();
+
+    let d = s.execute("publish.destinations", &json!({"id": ids[0]})).unwrap();
+    let names: Vec<&str> = d.as_array().unwrap().iter().map(|x| x["collectionName"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Best", "Web", "Album"], "the panel's order: each service's collections by name: {d}");
+    assert_eq!(d[0]["file"], json!(out.join("Best").join("p0.jpg").to_string_lossy()));
+    assert!(std::path::Path::new(d[1]["file"].as_str().unwrap()).is_file(), "{d}");
+    assert_eq!(
+        (d[2]["url"].clone(), d[2]["file"].clone()),
+        (json!("https://photos.example/photos/asset-1"), json!(null)),
+        "the rendered copy's page"
+    );
+    // a photo published nowhere
+    assert_eq!(s.execute("publish.destinations", &json!({"id": ids[1]})).unwrap(), json!([]));
+}
+
+/// A service set to publish only the top photo of each stack sends the stack's top and leaves the photos under
+/// it (a merge's sources) off the service: one already sent is removed on the next run. The setting is kept in
+/// `publish.json`, and the counts follow it when it changes.
+#[test]
+fn a_service_can_publish_only_the_top_photo_of_each_stack() {
+    let (root, mut s) = library("stack-tops");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p1.jpg", "p2.jpg"]);
+
+    // p0 on top of p1: with the setting on, p1 is to remove and goes on the next run
+    s.execute("stack.group", &json!({"ids": [ids[0], ids[1]], "top": ids[0]})).unwrap();
+    let svc = s.execute("publish.updateService", &json!({"service": "Disk", "stackTopsOnly": true})).unwrap();
+    assert_eq!(svc["stackTopsOnly"], true);
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!((st["toRemove"].clone(), st["published"].as_array().unwrap().len()), (json!([ids[1]]), 2), "{st}");
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["removed"], json!([ids[1]]));
+    assert_eq!(files(&out.join("Web")), vec!["p0.jpg", "p2.jpg"]);
+
+    // kept across a reopen
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.execute("publish.services", &json!({})).unwrap()["services"][0]["stackTopsOnly"], true);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+
+    // off again: the photo under the top is new
+    s.execute("publish.updateService", &json!({"service": "Disk", "stackTopsOnly": false})).unwrap();
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["new"], json!([ids[1]]));
 }

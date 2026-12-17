@@ -54,6 +54,9 @@ pub(crate) fn note_dialog_bottom(ui: &egui::Ui) {
     }
 }
 
+/// The largest number the import dialog's "Start at" takes (as Rename Photos').
+pub(crate) const RENAME_START_MAX: u32 = 999_999;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportDialog {
@@ -101,6 +104,9 @@ pub struct ImportDialog {
     pub folder_template: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
+    /// Copy, with a rename template: the number `{seq}` starts at (0 = 1, the engine's default). The
+    /// last import with renaming leaves the next number here; an import preset does not keep it.
+    pub rename_start: u32,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// When true, an inline creator for a new metadata preset is shown.
@@ -386,7 +392,7 @@ impl ImportDialog {
             }
             if !self.rename.trim().is_empty() {
                 *params.field_mut("rename") = json!(self.rename.trim());
-                *params.field_mut("renameStart") = json!(1);
+                *params.field_mut("renameStart") = json!(self.rename_start.clamp(1, RENAME_START_MAX));
             }
             if self.dng && !self.move_files {
                 *params.field_mut("dng") = json!(true);
@@ -432,6 +438,9 @@ pub struct ImportTask {
     pub done: usize,
     params: Value,
     pub imported: usize,
+    /// With a rename template: the number the next file would get for `{seq}`, as the batches added so far
+    /// left it ([`lcc_engine::import::ImportReport::rename_next`]).
+    pub rename_next: Option<u32>,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
     pub duplicates: usize,
@@ -468,6 +477,9 @@ pub struct ImportTask {
     camera_roll: bool,
     /// Auto Import: the files it was handed (tried again later when the import can't start).
     auto_paths: Vec<String>,
+    /// Auto Import: files the import left undone for a reason outside the file (still being copied in,
+    /// a drive that stopped responding): offered again by a later scan when it ends.
+    auto_unfinished: Vec<String>,
     /// Auto Import: the selection to keep.
     keep_selection: Option<lcc_engine::Selection>,
     /// The selection and source as the import last left them: a change between frames is the
@@ -957,6 +969,8 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             let mut d = ImportDialog::new(out.candidates);
             // the preset stack and camera profiles used last (the Import tab's, kept between sessions)
             d.take_stack_of(&app.ui.settings.import_tab.opts);
+            // and where the last import with renaming left the numbering
+            d.rename_start = app.ui.settings.import_tab.opts.rename_start;
             d
         }
     };
@@ -1230,6 +1244,39 @@ pub fn drop_paths(app: &mut LccApp, ctx: &egui::Context, paths: Vec<String>) {
     }
 }
 
+/// Photos or folders dropped while the import dialog is open: they replace its source, exactly as Choose Folder… /
+/// Choose Files… do (`file.addPhotos` with the paths, the dialog's Include subfolders setting), and always go through
+/// the review, since the dialog is already open. Returns false when the drop is not only photos (a preset, a face
+/// model), which the caller refuses like any other dialog's drop.
+pub fn take_drop_on_dialog(app: &mut LccApp, ctx: &egui::Context, dropped: &[String]) -> bool {
+    let drop = crate::drop_overlay::classify(dropped.to_vec());
+    if drop.photos.is_empty() || !drop.models.is_empty() || !drop.presets.is_empty() {
+        return false;
+    }
+    ctx.request_repaint();
+    if app.lightroom.is_some() {
+        app.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+        return true;
+    }
+    if running(app) {
+        app.toast(ctx, crate::i18n::tr("An import is running"));
+        return true;
+    }
+    // dropped files are shown under Files & folders, so the dialog leaves its Immich source
+    let subfolders = match &mut app.ui.dialog {
+        Some(crate::state::Dialog::Import { opts }) => {
+            opts.immich = false;
+            opts.subfolders
+        }
+        _ => true,
+    };
+    if let Err(e) = app.run("file.addPhotos", json!({"paths": drop.photos, "subfolders": subfolders})) {
+        log::warn!("drop: {e}");
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+    }
+    true
+}
+
 /// The activity kind of a browse's folder read (`library.browse` in the Import tab): a scan, not
 /// [`lcc_engine::activity::Activity::user_work`].
 pub(crate) const BROWSE_READ_KIND: &str = "scan";
@@ -1323,6 +1370,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
+    // should the library fail to add the batch: the files of it Auto Import offers again
+    let retry_if_not_added = if task.auto { prepared.retry_if_not_added() } else { Vec::new() };
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = app.session.execute_fn("library.import", |s| {
         let report = lcc_engine::import::commit_prepared(s, opts, now, prepared)?;
@@ -1336,10 +1385,17 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
             }
             let len = |k: &str| v.field(k).as_array().map_or(0, Vec::len);
             task.imported += len("imported");
+            // the number the next file would get: the highest the import has given out, plus one
+            if let Some(next) = v.field("renameNext").as_u64().and_then(|n| u32::try_from(n).ok()) {
+                task.rename_next = task.rename_next.max(Some(next));
+            }
             task.restored += len("restored");
             task.duplicates += len("duplicates");
             task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
             tally_failures(task, &v);
+            if task.auto {
+                task.auto_unfinished.extend(lcc_engine::cmd::library::retryable_files(&v));
+            }
             task.moved += len("moved");
             task.kept += len("kept");
             task.warnings
@@ -1352,8 +1408,17 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
                 task.first = ["imported", "restored"].iter().find_map(|k| v.field(k).as_array().and_then(|a| a.first()).and_then(Value::as_u64));
             }
         }
-        Err(e) => not_added(task, n, &e.to_string()),
+        Err(e) => {
+            not_added(task, n, &e.to_string());
+            task.auto_unfinished.extend(retry_if_not_added);
+        }
     }
+}
+
+/// `paths` without repeats, in order: a file is charged one failed try however often it was noted.
+fn once_each(paths: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().filter(|p| seen.insert(p.as_str())).cloned().collect()
 }
 
 /// A batch of `n` files the library couldn't add (a commit or save error `e`): the files
@@ -1428,7 +1493,27 @@ fn interruptions(task: &ImportTask) -> String {
 fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     // a cancelled Auto Import: the files it never read are tried again by the next scans (#1302)
     if task.auto && task.cancelled {
-        app.session.auto_import_retry(&task.auto_paths);
+        app.session.auto_import_release(&task.auto_paths);
+    }
+    // files it left undone for a reason outside the file (still being copied, a drive that stopped
+    // responding), and the files of a batch the library couldn't add that would have come in: tried
+    // again after a wait, and given up on after a few tries (not for ever). Each file is charged one
+    // failure a round, and a file that failed for its own reasons is not offered again.
+    if task.auto && !task.cancelled {
+        let gave_up = app.session.auto_import_retry(&once_each(&task.auto_unfinished)).len();
+        if gave_up > 0 {
+            log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
+        }
+    }
+    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing
+    // was added, nor for an Auto Import: its numbering is its own and starts at 1, so storing it
+    // would move the Import dialog's Start at, possibly backwards)
+    if !task.cancelled
+        && !task.auto
+        && task.imported > 0
+        && let Some(next) = task.rename_next
+    {
+        app.ui.settings.import_tab.opts.rename_start = next.clamp(1, RENAME_START_MAX);
     }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -1875,6 +1960,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
         unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
+        // where {seq} starts; the last import with renaming leaves the next number here
+        if !d.rename.trim().is_empty() {
+            d.rename_start = d.rename_start.clamp(1, RENAME_START_MAX);
+            field(ui, "Start at", |ui| {
+                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=RENAME_START_MAX));
+                register(ui.ctx(), "field:importRenameStart", r.rect);
+            });
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -2392,7 +2485,11 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lcc_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() {
+        c.name.clone()
+    } else {
+        lcc_engine::rename::expand(d.rename.trim(), &q, d.rename_start.clamp(1, RENAME_START_MAX) as usize)
+    };
     let root = if d.destination.trim().is_empty() {
         app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
     } else {
@@ -2534,7 +2631,7 @@ pub(crate) fn camera_profile_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
         }
     };
     row(ui, "Camera Profile", &mut |ui| profile_combo(ui, "importCameraProfile", &camera_profile_options(None), &mut d.camera_profile));
-    // browsed photos preview the choice as the import will apply it (`Session::browse_profile`)
+    // for Add to My Photos; browsed photos never render with it (`Session::browse_profile`)
     app.session.import_profile_choice = if d.camera_profile.is_empty() {
         lcc_engine::profile_bodies::ImportProfile::PerBody(d.per_body.clone())
     } else {
@@ -2705,7 +2802,8 @@ pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
     let paths: Vec<String> =
         params.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
     if app.import.is_some() {
-        app.session.auto_import_retry(&paths);
+        // (no failure: another import was running)
+        app.session.auto_import_release(&paths);
         return;
     }
     if let Some(o) = params.as_object_mut() {
@@ -2774,6 +2872,7 @@ mod tests {
         // a report with no `interrupted` (none): every failure is the file's own
         tally_failures(&mut task, &json!({"failed": [["/card/e.nef", "bad"]]}));
         assert_eq!(task.failed, 3);
+        assert_eq!(once_each(&["/a".into(), "/b".into(), "/a".into()]), vec!["/a".to_string(), "/b".to_string()]);
         not_added(&mut task, 64, "disk full");
         not_added(&mut task, 3, "another error");
         assert_eq!((task.failed, task.not_added), (3, 67), "not counted as unreadable");

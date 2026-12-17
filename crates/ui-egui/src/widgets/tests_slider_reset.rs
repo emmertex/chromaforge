@@ -1,4 +1,3 @@
-//! Real egui pointer frames on a disabled slider: its name doesn't reset it (issue #1436).
 use super::{SliderOut, slider, take_registry};
 use crate::headless::HeadlessView;
 use egui::{Event, Modifiers, PointerButton, Rect, vec2};
