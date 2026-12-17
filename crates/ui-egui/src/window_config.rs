@@ -127,6 +127,12 @@ pub fn apply_catalog_record(ui: &mut UiState, windows: &Value) -> Applied {
         if let Some(view) = secondary.view {
             ui.second_mode = view;
         }
+        // Grid is in one place (`second_swap`): a record holding it for the Secondary while the main window shows it
+        // doesn't take it from there
+        if ui.second_window && ui.second_mode == crate::module::SecondMode::Grid && ui.module == crate::module::ModuleId::Library && ui.view.is_grid()
+        {
+            ui.second_mode = crate::module::SecondMode::Loupe;
+        }
     }
     if !ui.second_window {
         applied.secondary = None;
