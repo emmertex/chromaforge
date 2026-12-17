@@ -7187,10 +7187,6 @@ mod tests {
         }
     }
 
-    /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`
-    /// clamp with its lower bound above its upper one, which panics, in the export and in the
-    /// Export dialog's preview on the UI thread. The encoders' limit wins, the short edge keeps a
-    /// pixel.
     #[test]
     fn a_resize_past_a_limit_is_said_and_one_within_it_is_not() {
         let enlarge = |value: f32| Resize { mode: ResizeMode::Percent, value, dont_enlarge: false, ..Default::default() };
@@ -7214,6 +7210,10 @@ mod tests {
         assert!(job.notes.is_empty(), "{:?}", job.notes);
     }
 
+    /// A photo more than 65535 times as long as it is short (a 70000 × 1 strip) made `scale`
+    /// clamp with its lower bound above its upper one, which panics, in the export and in the
+    /// Export dialog's preview on the UI thread. The encoders' limit wins, the short edge keeps a
+    /// pixel.
     #[test]
     fn resize_survives_photos_too_long_for_the_encoders() {
         let modes = [
