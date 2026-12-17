@@ -730,6 +730,10 @@ pub struct CatalogSettings {
     /// back up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<serde_json::Value>,
+    /// The widths of this catalog's side columns, one per module and side. Interface-owned and kept opaque, like
+    /// [`CatalogSettings::windows`] and for the same reason (a dragged column is not a change to back up).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panels: Option<serde_json::Value>,
 }
 
 impl Default for CatalogSettings {
@@ -753,6 +757,7 @@ impl CatalogSettings {
             raw_jpeg_companions: false,
             backup_genfill: false,
             windows: None,
+            panels: None,
         }
     }
 
