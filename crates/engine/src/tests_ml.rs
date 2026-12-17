@@ -661,6 +661,82 @@ fn search_indexing_pauses_resumes_clears_restarts_and_semantic_search_switches_o
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The search index takes what the computer can hold: a full one takes no more photos and says so; one too large to
+/// load is left exactly as it is; and with room again it loads whole.
+#[test]
+fn a_search_index_beyond_the_memory_bound_stops_growing_and_is_never_overwritten() {
+    let d = temp_dir("memory-bound");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let src = d.join("synthetic-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let record = lcc_ml::store::resident_record_bytes(lcc_ml::ModelManifest::read_dir(&src).unwrap().embed_dim);
+    let photos: Vec<String> = [[240, 30, 20, 255], [20, 50, 240, 255], [30, 220, 40, 255]]
+        .iter()
+        .enumerate()
+        .map(|(i, rgba)| {
+            let p = d.join("photos").join(format!("p{i}.png"));
+            write_solid_png(&p, *rgba);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let open = |limit: Option<u64>| {
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models_dir.clone());
+        s.ml.store_limit = limit;
+        s.open_library(&lib_dir, false).unwrap();
+        s
+    };
+
+    // room for two of the three
+    let mut s = open(Some(2 * record));
+    s.execute("library.import", &json!({"paths": photos})).unwrap();
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    pump_ml_until(&mut s, |v| v["indexedPhotos"] == 2);
+    for _ in 0..40 {
+        let v = s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
+        assert_eq!(v["indexedPhotos"], 2, "{v}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = s.execute("ml.indexStatus", &json!({})).unwrap();
+    assert_eq!((st["state"].clone(), st["done"].clone(), st["total"].clone()), (json!("idle"), json!(2), json!(3)), "{st}");
+    assert!(st["problem"].as_str().unwrap().contains("full at 2 photos"), "{st}");
+    s.ml.save_store_now();
+    drop(s);
+    let file = lib_dir.join(lcc_ml::store::store_file_name("test-clip"));
+    let saved = std::fs::read(&file).unwrap();
+
+    // room for one only: the file is not loaded, searches say why, and nothing is written over it
+    let mut small = open(Some(record));
+    let _ = small.execute("ml.status", &json!({}));
+    let err = small.execute("search.semantic", &json!({"text": "red"})).unwrap_err().to_string();
+    assert!(err.contains("left as it is"), "{err}");
+    for _ in 0..10 {
+        let _ = small.execute("ml.pump", &json!({"pace": "full"}));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = small.execute("ml.indexStatus", &json!({})).unwrap();
+    assert!(st["problem"].as_str().unwrap().contains("left as it is"), "{st}");
+    drop(small);
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+    // Restart on a refused index clears it, and indexing starts over within the bound
+    let mut restarted = open(Some(record));
+    let _ = restarted.execute("ml.status", &json!({}));
+    restarted.execute("ml.restart", &json!({})).unwrap();
+    let v = pump_ml_until(&mut restarted, |v| v["indexedPhotos"] == 1);
+    assert_eq!(v["indexedPhotos"], 1, "{v}");
+    assert!(restarted.execute("ml.indexStatus", &json!({})).unwrap()["problem"].as_str().unwrap().contains("full at 1"));
+    restarted.ml.save_store_now();
+    drop(restarted);
+
+    // no override: this computer holds it, and the third photo is indexed
+    let mut again = open(None);
+    let v = pump_ml_until(&mut again, |v| v["indexedPhotos"] == 3);
+    assert_eq!(v["indexedPhotos"], 3, "{v}");
+    assert!(again.execute("ml.indexStatus", &json!({})).unwrap()["problem"].is_null());
+}
+
 /// A fault that fails every photo (here: a model whose weights have gone) pauses background indexing after a run of
 /// failures instead of going through the whole library, on every start; the row says why on hover, and resuming tries
 /// again.

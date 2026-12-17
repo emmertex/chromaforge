@@ -1607,7 +1607,7 @@ fn splitting_a_face_is_persistent_reversible_and_box_specific() {
     let faces = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
     s.execute("faces.splitUnknown", &json!({"faces": faces})).unwrap();
     let saved = s.people_store().to_bytes();
-    let restored = crate::people_store::PeopleStore::from_bytes(&saved).unwrap();
+    let restored = crate::people_store::PeopleStore::from_bytes(&saved, crate::memory::OWN_FILE_MIN).unwrap();
     assert_eq!(restored.cluster_exclusions.len(), 1);
     assert_eq!(s.execute("faces.unnamed", &json!({})).unwrap()["faces"][0]["split"], true);
     s.execute("faces.splitUnknown", &json!({"faces": faces, "split": false})).unwrap();

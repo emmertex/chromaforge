@@ -43,6 +43,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, ix: &Indexer, statu
         let r = ui.label(egui::RichText::new(text).color(t.text));
         register(ui.ctx(), format!("{}:status", ix.key), r.rect);
     });
+    // (why the index can't hold the library, in the engine's words)
+    if let Some(problem) = status["problem"].as_str() {
+        let r = ui.add(egui::Label::new(egui::RichText::new(problem).font(t.font(11.5)).color(t.caution)).wrap());
+        register(ui.ctx(), format!("{}:problem", ix.key), r.rect);
+    }
     if total > 0 && matches!(state, "indexing" | "paused") {
         let fraction = (done.min(total) as f64 / total as f64) as f32;
         crate::progress::Progress::new(Some(fraction)).widget(format!("{}:progress", ix.key)).dimmed(paused).show(ui);
