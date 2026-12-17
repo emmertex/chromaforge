@@ -839,6 +839,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         },
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
+            crate::crs::keep_own_lens_correction(&mut v, crate::files::photo_corrects_lens(p));
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
@@ -5239,5 +5240,41 @@ mod tests_write_guards {
         let target = sidecar_target(candidates, preferred, Path::new(&orig));
         assert_eq!(find_sidecar(&orig, SidecarNaming::Full), None, "a read leaves the raw's sidecar to the raw");
         assert_eq!(target, base.join("IMG_1.xmp"), "a save merges into it");
+    }
+
+    /// Lightroom writes "Enable Profile Corrections" off for a camera whose own correction it applies anyway, so that
+    /// "off" is ignored there; its "on" carries over, and the app's own sidecar is applied as written.
+    #[test]
+    fn an_adobe_sidecar_does_not_turn_off_a_cameras_own_correction() {
+        let adobe = |switch: u8| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""
+                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="15.0" crs:ProcessVersion="11.0" crs:HasSettings="True"
+                crs:Exposure2012="+0.50" crs:LensProfileEnable="{switch}"/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let photo = |marked: bool, model: &str, on: bool| {
+            let source = lcc_catalog::Source::File { path: "/x.nef".into() };
+            let mut p = lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), source, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+            p.embedded_lens = Some(Box::new(lcc_develop::EmbeddedLens { on_by_default: marked, ..Default::default() }));
+            p.meta.camera_model = model.into();
+            std::sync::Arc::make_mut(&mut p.develop).optics.lens_profile = on;
+            p
+        };
+        let merge = |mut p: lcc_catalog::Photo, xmp: &str| {
+            let sc = super::parse_sidecar(xmp, crate::crs::Target::RawAbsolute).unwrap();
+            super::merge_into(&mut p, &sc, "2026-10-07T00:00:00");
+            p
+        };
+        // a catalog import's unread original (marked, no model), a photo already in the library (the model, unmarked),
+        // and a camera that doesn't correct its own
+        for (marked, model, own) in [(true, "", true), (false, "NIKON Z 6_2", true), (false, "NIKON D850", false)] {
+            let p = merge(photo(marked, model, true), &adobe(0));
+            assert_eq!(p.develop.light.exposure, 0.5);
+            assert_eq!(p.develop.optics.lens_profile, own, "{marked} {model}");
+            assert!(merge(photo(marked, model, false), &adobe(1)).develop.optics.lens_profile, "on carries over: {model}");
+        }
+        let ours = super::sidecar_packet(&photo(true, "NIKON Z 9", false), &lcc_catalog::Catalog::default());
+        assert!(!merge(photo(true, "NIKON Z 9", true), &ours).develop.optics.lens_profile, "{ours}");
     }
 }

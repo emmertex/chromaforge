@@ -113,6 +113,10 @@ const UNREAD_TABLES: [(&str, &str); 5] = [
     ("AgPhotoComment", "comments from publish services"),
 ];
 
+/// The key an image row carries its Exif camera model under, where that camera corrects its lens itself
+/// ([`Reader::own_lens_cameras`]). Not `cameraModel`: that fills the record's camera fields.
+const EXIF_CAMERA_MODEL: &str = "exifCameraModel";
+
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 14 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
 const READ_COLUMNS: [(&str, &[&str]); 10] = [
@@ -506,6 +510,34 @@ impl Reader {
             let (Some(image), Some(name)) = (image_of(&r), names.get(&number(&r, "creatorDataRef"))) else { continue };
             out.try_reserve(1).map_err(|_| "AgHarvestedIptcMetadata: unable to reserve creators".to_string())?;
             out.push((image, name.clone()));
+        }
+        Ok(out)
+    }
+
+    /// Each image whose camera corrects its lens itself (a checked Nikon Z body), with its Exif model:
+    /// `AgHarvestedExifMetadata.cameraModelRef` into `AgInternedExifCameraModel.value`. Streamed, keeping only those
+    /// images (a catalog holds millions of rows). A catalog without the tables gives none.
+    fn own_lens_cameras(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<HashMap<i64, String>, String> {
+        let models: HashMap<i64, String> = self
+            .optional_table("AgInternedExifCameraModel", warnings, cancel)?
+            .into_iter()
+            .filter(|r| lcc_raw::nikon_corrects_lens(text(r, "value")))
+            .map(|r| (number(&r, "id_local"), text(&r, "value").trim().to_string()))
+            .collect();
+        let mut out = HashMap::new();
+        if models.is_empty() {
+            return Ok(out);
+        }
+        let read = self.each_row("AgHarvestedExifMetadata", false, false, cancel, |r, _| {
+            if let (Some(image), Some(model)) = (image_of(&r), id_of(&r, "cameraModelRef").and_then(|id| models.get(&id))) {
+                self.memory.charge(model.len().saturating_add(64))?;
+                out.try_reserve(1).map_err(|_| "AgHarvestedExifMetadata: unable to reserve camera models".to_string())?;
+                out.insert(image, model.clone());
+            }
+            Ok(())
+        });
+        if let Err(e) = read {
+            self.skip_optional("AgHarvestedExifMetadata", e, warnings, cancel)?;
         }
         Ok(out)
     }
@@ -1653,6 +1685,7 @@ pub(crate) fn read_lightroom(
     let mut snapshots = reader.grouped("Adobe_libraryImageDevelopSnapshot", &mut warnings, cancel)?;
     done.fetch_add(1, Ordering::Relaxed);
     let as_shot_whites = custom_as_shot(&reader, &develops, cancel, &mut warnings);
+    let own_lens_cameras = reader.own_lens_cameras(&mut warnings, cancel)?;
     ensure_read_active(cancel)?;
     let collections = optional_table("AgLibraryCollection", &mut warnings)?;
     // members stay as read (the archive keeps them); the ones that name no photo join no album
@@ -1731,6 +1764,10 @@ pub(crate) fn read_lightroom(
                 String::new()
             }
         };
+        let mut image = image;
+        if let Some(model) = own_lens_cameras.get(&id) {
+            image.insert(EXIF_CAMERA_MODEL.into(), Value::String(model.clone()));
+        }
         out.photos.push(CatalogPhoto {
             source_id: id,
             uuid: text(&image, "id_global").into(),
@@ -2430,6 +2467,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // import defaults (Constrain Crop, a default preset, copyright), so reading its original later changes nothing
         if catalog_only {
             fill_camera(&mut p.meta, &src.image);
+            // a camera's own correction starts on before the file is read, so these defaults, Lightroom's settings,
+            // History and snapshots, and Reset all have it
+            let model = Some(text(&src.image, EXIF_CAMERA_MODEL)).filter(|m| !m.is_empty()).unwrap_or(&p.meta.camera_model);
+            if p.kind == lcc_catalog::MediaKind::Raw && crate::files::camera_corrects_lens(p.extension(), model) {
+                p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            }
             crate::import::apply_import_defaults(s, &mut p);
         }
         ids.insert(src.source_id, p.id);
@@ -2579,7 +2622,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let target = crate::crs::Target::for_photo(&p);
             let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
             let base = p.develop.clone();
-            match apply_mapped(&base, mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect)) {
+            // (the current settings, every History step and every snapshot alike)
+            let own_lens = crate::files::photo_corrects_lens(&p);
+            let own = |mapped: Result<(Value, Vec<String>), String>| {
+                mapped.map(|(mut partial, unknown)| {
+                    crate::crs::keep_own_lens_correction(&mut partial, own_lens);
+                    (partial, unknown)
+                })
+            };
+            match apply_mapped(&base, own(mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect))) {
                 Ok((develop, unknown)) => {
                     p.develop = Arc::new(develop);
                     if touched.is_none() {
@@ -2594,7 +2645,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
             }
             let (steps, skipped, left_out) =
-                history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
+                history_steps(&src.history, &base, &p.develop, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
             if skipped > 0 {
                 warnings
                     .push(format!("image {}: {skipped} Lightroom history step(s) could not be read or applied; left out of History", src.source_id));
@@ -2611,7 +2662,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 p.history = steps;
             }
             let (versions, skipped) =
-                snapshot_versions(&src.snapshots, &base, &now, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
+                snapshot_versions(&src.snapshots, &base, &now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
             if skipped > 0 {
                 warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read or applied; left out of Versions", src.source_id));
             }
@@ -6375,6 +6426,70 @@ pub(crate) mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.catalog.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Lightroom applies a camera's own correction whatever "Enable Profile Corrections" says, so a photo from such a
+    /// camera imports with it on, in its settings, History and Versions, whether its original is read with the import
+    /// or later; a switch the user turns off before that read stays off. Another camera follows Lightroom's switch.
+    #[test]
+    fn a_catalog_switch_does_not_turn_off_a_cameras_own_correction() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        for (model, later) in [("NIKON Z 9", false), ("NIKON Z 9", true), ("NIKON D850", false), ("NIKON D850", true)] {
+            let own = model == "NIKON Z 9";
+            let dir = std::env::temp_dir().join(format!("lcc-lrcat-own-lens-{own}-{later}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let source = dir.join("source.lrcat");
+            std::fs::write(dir.join("Photos/test.NEF"), b"original").unwrap();
+            let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+            tables.retain(|t| t.0 != "AgLibraryFile");
+            tables.push(("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", vec![N, I(1), T("test.NEF".into())]));
+            let off = |exposure: &str| T(format!("s = {{ LensProfileEnable = 0, Exposure2012 = {exposure} }}"));
+            tables.extend([
+                ("Adobe_imageDevelopSettings", "image INTEGER, text", vec![I(1), off("0.5")]),
+                (
+                    "Adobe_libraryImageDevelopHistoryStep",
+                    "image INTEGER, text, name, dateCreated",
+                    vec![I(1), off("0.25"), T("Exposure".into()), I(1)],
+                ),
+                ("Adobe_libraryImageDevelopSnapshot", "image INTEGER, text, name", vec![I(1), off("0.1"), T("Before".into())]),
+                ("AgHarvestedExifMetadata", "image INTEGER, cameraModelRef INTEGER", vec![I(1), I(1)]),
+                ("AgInternedExifCameraModel", "id_local INTEGER PRIMARY KEY, value", vec![N, T(model.into())]),
+            ]);
+            std::fs::write(&source, native_catalog(&tables)).unwrap();
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(move |_| {
+                let lens = own.then(|| lcc_develop::EmbeddedLens { on_by_default: true, warp: Some(Default::default()), ..Default::default() });
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("read".into()),
+                    embedded_lens: lens,
+                    meta: lcc_catalog::Meta { camera_model: model.into(), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap().read_originals_later(later);
+            let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
+            crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
+            let check = |s: &crate::Session, when: &str| {
+                let photo = s.catalog.photos().next().unwrap();
+                assert_eq!(photo.develop.light.exposure, 0.5);
+                assert_eq!(photo.develop.optics.lens_profile, own, "{model}, later = {later}, {when}");
+                assert!(!photo.history.is_empty() && !photo.versions.is_empty());
+                assert!(photo.history.iter().all(|h| h.settings.optics.lens_profile == own), "History: {model}, {later}, {when}");
+                assert!(photo.versions.iter().all(|v| v.settings.optics.lens_profile == own), "Versions: {model}, {later}, {when}");
+                assert_eq!(photo.import_defaults().optics.lens_profile, own, "Reset: {model}, {later}, {when}");
+            };
+            check(&s, "imported");
+            if later {
+                s.execute("library.readOriginals", &serde_json::json!({})).unwrap();
+                check(&s, "read");
+                let photo = s.catalog.photos().next().unwrap();
+                assert_eq!(photo.embedded_lens.as_deref().map(|l| (l.on_by_default, l.warp.is_some())), own.then_some((true, true)));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

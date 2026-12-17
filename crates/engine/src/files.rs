@@ -131,7 +131,28 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() {
         return None;
     }
-    Some(lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
+    let mut lens = lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch);
+    // Nikon's in-file correction is one the camera applies to its own JPEGs, as Lightroom does whatever its switch says
+    lens.on_by_default = matches!(raw.format, lcc_raw::RawFormat::Nef);
+    Some(lens)
+}
+
+/// Whether the camera corrects this photo's lens itself (a raw of a checked Nikon Z body): it starts with that
+/// correction, and Adobe's "profile corrections off" does not apply to it.
+pub(crate) fn camera_corrects_lens(extension: &str, model: &str) -> bool {
+    (extension.eq_ignore_ascii_case("nef") || extension.eq_ignore_ascii_case("nefx")) && lcc_raw::nikon_corrects_lens(model)
+}
+
+/// [`camera_corrects_lens`] of a catalogued photo. A catalog import's unread original has no camera model yet: its
+/// record's default says it.
+pub(crate) fn photo_corrects_lens(p: &lcc_catalog::Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.on_by_default) || camera_corrects_lens(p.extension(), &p.meta.camera_model)
+}
+
+/// The lens record of such a photo before its file has been read (offline, read later, or a raw that can't be decoded
+/// yet): no geometry, on by default. The read replaces it, keeping the default.
+pub(crate) fn unread_camera_lens() -> lcc_develop::EmbeddedLens {
+    lcc_develop::EmbeddedLens { on_by_default: true, ..Default::default() }
 }
 
 /// Probe a video clip on disk (native): the content hash and SHA-1 of the whole file, streamed in
@@ -2857,6 +2878,81 @@ pub(crate) mod tests {
             }
         }
         Some((best.1, best.0))
+    }
+
+    /// A smaller image area than the sensor (DX on a full-frame body) was never checked against the camera's JPEG: its
+    /// correction is read, but does not start on.
+    #[test]
+    fn a_cropped_image_area_does_not_start_on() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        raw.format = lcc_raw::RawFormat::Nef;
+        let window = |origin: [usize; 2], size: [usize; 2]| lcc_raw::SensorWindow { sensor: [8288, 5520], origin, size };
+        for (stated, on) in [(None, true), (Some(window([0, 0], [8288, 5520])), true), (Some(window([1440, 960], [5408, 3600])), false)] {
+            let (lens, _) = crate::lens_profiles::resolve_raw(&raw, stated, Default::default, None).unwrap();
+            assert_eq!(lens.on_by_default, on, "{stated:?}");
+        }
+    }
+
+    /// A checked body's raw that can't be decoded yet imports with the camera's correction on, as its read will confirm.
+    #[test]
+    fn an_undecodable_raw_of_a_checked_body_starts_with_the_correction_on() {
+        for (model, preview_only, on) in [("NIKON Z 9", true, true), ("NIKON Z 9", false, false), ("NIKON D850", true, false)] {
+            let dir = std::env::temp_dir().join(format!("lcc-pending-lens-{preview_only}-{on}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    preview_only: preview_only.then(|| "not decodable yet".to_string()),
+                    meta: lcc_catalog::Meta { camera_model: model.into(), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let p = s.catalog.photos().next().unwrap();
+            assert_eq!(p.develop.optics.lens_profile, on, "{model}, preview only = {preview_only}");
+            assert_eq!(p.embedded_lens.is_some(), on);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_camera_corrects_its_own_lens_only_in_its_raw_from_a_checked_body() {
+        for (extension, model, own) in [
+            ("NEF", "NIKON Z 9", true),
+            ("nef", "NIKON Z 9 ", true),
+            ("NEFX", "NIKON Z f", true),
+            ("JPG", "NIKON Z 9", false),
+            ("", "NIKON Z 9", false),
+            ("NEF", "NIKON D850", false),
+            ("NEF", "", false),
+        ] {
+            assert_eq!(camera_corrects_lens(extension, model), own, "{extension} {model:?}");
+        }
+    }
+
+    /// Only Nikon's own in-file correction is marked as one the camera applies itself.
+    #[test]
+    fn a_nef_correction_starts_on_and_a_dngs_is_not_marked() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        for (format, orientation, marked) in [
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Normal, true),
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Rotate90, true),
+            (lcc_raw::RawFormat::Dng, lcc_geom::Orientation::Normal, false),
+        ] {
+            (raw.format, raw.orientation) = (format, orientation);
+            assert_eq!(embedded_lens(&raw).unwrap().on_by_default, marked, "{format:?} {orientation:?}");
+        }
     }
 
     #[test]

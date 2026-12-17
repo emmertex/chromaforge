@@ -3539,6 +3539,11 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     .and_then(lcc_raw::merge_provenance::Provenance::from_packet)
                     .map(|prov| Box::new(s.restored_merge_sources(&merged_path, &prov)));
                 p.set_preview_only(info.preview_only.clone());
+                // a raw that can't be decoded yet: its camera's own correction still starts on
+                if p.embedded_lens.is_none() && info.preview_only.is_some() && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
+                {
+                    p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+                }
                 // a clip's stream facts land with the photo record: one undo step with the import
                 p.video = info.video;
                 p.duration = info.duration;
