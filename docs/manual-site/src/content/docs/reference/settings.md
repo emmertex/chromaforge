@@ -43,6 +43,7 @@ sidebar:
 - **Auto Advance**: move to the next photo after rating or flagging.
 - Confirm before moving photos to **Recently Deleted**, and before moving them to another folder on disk.
 - **Close a dialog by clicking outside it**.
+- **Closing the window quits the app** (macOS only; off by default). Off: **⌘W** and the window's close button open Open Catalog and leave the app running. On: they quit the app, after the usual questions about unsaved changes and running tasks, as closing the window does on Windows and Linux. **⌘Q** quits either way.
 
 ### External editing
 Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, in one list.

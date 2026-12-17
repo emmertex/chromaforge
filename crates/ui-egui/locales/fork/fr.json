@@ -625,6 +625,7 @@
   "Close {app} or the other program that has it open, then try again.": "Fermez {app} ou l’autre programme qui l’a ouvert, puis réessayez.",
   "Closed": "Fermés",
   "Closed eyes": "Yeux fermés",
+  "Closing the window quits the app": "Fermer la fenêtre quitte l’app",
   "Clothes": "Vêtements",
   "Clumping": "Agglomération",
   "Cmd+Shift+R, keeps the photo and clears its edits.)": "Cmd+Maj+R, conserve la photo et efface ses retouches.)",

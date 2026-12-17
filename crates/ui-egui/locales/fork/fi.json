@@ -670,6 +670,7 @@
   "Close {app} or the other program that has it open, then try again.": "Sulje {app} tai muu ohjelma, jossa se on auki, ja yritä uudelleen.",
   "Closed": "Suljettu",
   "Closed eyes": "Suljetut silmät",
+  "Closing the window quits the app": "Ikkunan sulkeminen sulkee sovelluksen",
   "Clothes": "Vaatteet",
   "Clumping": "Paakkuuntuminen",
   "Coarse": "Karkea",

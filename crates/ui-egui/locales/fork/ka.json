@@ -705,6 +705,7 @@
   "Close {app} or the other program that has it open, then try again.": "დახურეთ {app} ან სხვა პროგრამა, რომელშიც ის გახსნილია, და სცადეთ ხელახლა.",
   "Closed": "დახუჭული",
   "Closed eyes": "დახუჭული თვალები",
+  "Closing the window quits the app": "ფანჯრის დახურვა აპს ხურავს",
   "Clothes": "ტანსაცმელი",
   "Clumping": "შეჯგუფება",
   "Coarse": "უხეში",
