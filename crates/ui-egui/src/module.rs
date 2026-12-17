@@ -1411,7 +1411,7 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
 
             if ip.show_status && !busy && !app.ui.status.is_empty() {
                 let w = (full.width() * 0.3).max(120.0);
-                let status: String = app.ui.status.chars().take(120).collect();
+                let status: String = crate::state::plain_toast_text(app.ui.status.clone()).chars().take(120).collect();
                 let g = ui.painter().layout(status, t.font(12.0), t.text_dim, w);
                 let at = pos2(plate.right() + 28.0, full.center().y - g.size().y / 2.0);
 

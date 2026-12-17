@@ -651,6 +651,19 @@ fn index_memory_limit() -> Option<u64> {
     crate::memory::total_ram().map(|bytes| bytes as u64 / 2)
 }
 
+/// Why the index file wasn't loaded, with what can be done about it (the store can't know what the app offers).
+fn refused_index(why: &lcc_ml::store::StoreError) -> String {
+    use lcc_ml::store::StoreError;
+    const CLEAR: &str = "delete it with Clear… under Settings ▸ AI Models ▸ Semantic search, then press Resume";
+    match why {
+        StoreError::OverMachineLimit { .. } => {
+            format!("{why}. To search again, {CLEAR} (as many photos as fit are indexed), or open this library on a computer with more memory")
+        }
+        StoreError::Read { .. } => format!("{why}. Check that the file can be read, or {CLEAR}"),
+        _ => why.to_string(),
+    }
+}
+
 /// The preference from `{ENV_PREFIX}_ML_DEVICE` (`auto` when unset or not understood).
 fn env_preference() -> Preference {
     lcc_brand::env("ML_DEVICE").and_then(|v| Preference::parse(&v.to_lowercase())).unwrap_or_default()
@@ -1832,7 +1845,7 @@ impl Session {
             self.ml.store_path = None;
             let limit = self.ml.store_limit.or_else(index_memory_limit);
             let store = match &expected_path {
-                Some(path) => Store::load(path, tag, dim, limit).map_err(|e| e.to_string()),
+                Some(path) => Store::load(path, tag, dim, limit).map_err(|e| refused_index(&e)),
                 None => Store::new(tag, dim)
                     .map(|mut s| {
                         s.set_limit(limit);

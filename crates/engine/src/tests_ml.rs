@@ -712,6 +712,18 @@ fn a_search_index_beyond_the_memory_bound_stops_growing_and_is_never_overwritten
     let _ = small.execute("ml.status", &json!({}));
     let err = small.execute("search.semantic", &json!({"text": "red"})).unwrap_err().to_string();
     assert!(err.contains("left as it is"), "{err}");
+    // it says what to do
+    assert!(err.contains("Clear…") && err.contains("Resume") && err.contains("more memory"), "{err}");
+    // the grid's search fails the same way and leaves the filter as it was: no search is shown that didn't happen
+    small.execute("library.filter", &json!({"text": "p"})).unwrap();
+    let shown = small.visible().len();
+    for params in [json!({"semantic": "red"}), json!({"semantic": "red", "text": "", "rating": 5})] {
+        let err = small.execute("library.filter", &params).unwrap_err().to_string();
+        assert!(err.contains("left as it is"), "{err}");
+        assert_eq!((small.filter.semantic.as_deref(), small.filter.text.as_str(), small.filter.rating), (None, "p", 0));
+        assert_eq!(small.visible().len(), shown);
+    }
+    small.execute("library.clearFilter", &json!({})).unwrap();
     assert!(small.execute("ml.index", &json!({})).unwrap_err().to_string().contains("left as it is"));
     // the model itself is still there for what needs no index
     assert!(small.ensure_encoder_for_test().is_ok());

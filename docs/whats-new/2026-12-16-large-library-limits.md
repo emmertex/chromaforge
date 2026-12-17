@@ -3,3 +3,4 @@
 - **Trained faces and the people list** have a limit that follows the computer's memory instead of 32 MB, are never saved too large to be read back, and a trained-faces file that cannot be read is no longer replaced by the next training.
 - **Export Collection Definition** refuses, instead of writing a file that the import would reject or bring back only in part.
 - **Settings ▸ AI Models shows the search index's status again**, with its Pause, Clear and Restart buttons; they never appeared before.
+- **A search that cannot run** is no longer shown as applied, an index too large to load says what to do, and the message at the top no longer starts with a command's name.
