@@ -472,7 +472,7 @@ fn small(ui: &mut egui::Ui, text: &str) {
 
 fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.5), t.text_dim);
         let (text, color) = match v {
@@ -480,7 +480,11 @@ fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
             Some("") => (String::new(), t.text_dim),
             Some(v) => (v.to_string(), t.text_label),
         };
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
+        // on as many lines as it needs: a lens name with a teleconverter ends in the part that tells it apart
+        ui.vertical(|ui| {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+        });
     });
     ui.add_space(2.0);
 }
@@ -1382,6 +1386,26 @@ mod tests {
         let with = [Arc::new(p)];
         let shown: Vec<String> = keys.iter().map(|k| common(&with, k).unwrap_or_default()).collect();
         assert_eq!(shown, ["STANDARD", "Off", "Continuous", "1234", "2.50 m", "On (2), 0", "-3.5°", "12.0°", "-05:00", "Yes"]);
+    }
+
+    /// A value too long for the panel takes more lines instead of being cut off.
+    #[test]
+    fn a_long_value_wraps_instead_of_being_cut_off() {
+        let size = |value: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::apply(&ctx);
+            let screen = egui::Rect::from_min_size(Default::default(), egui::vec2(280.0, 400.0));
+            let mut size = egui::Vec2::ZERO;
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| size = ui.scope(|ui| info_row(ui, "Lens", Some(value))).response.rect.size());
+            out.textures_delta.clear();
+            size
+        };
+        let short = size("50mm f/1.8");
+        let long = size("NIKKOR Z 400mm f/2.8 TC VR S Z TC-2.0x");
+        assert!(long.y > short.y + 10.0, "{long:?} against {short:?}");
+        assert!(long.x <= 280.0, "{long:?}");
     }
 
     #[test]
