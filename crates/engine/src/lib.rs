@@ -150,6 +150,7 @@ pub mod profile_refs;
 pub mod proof;
 pub mod quality_scan;
 pub mod raw_decoder;
+pub mod refusal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod rename;
@@ -195,7 +196,7 @@ use std::sync::Arc;
 
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
-pub use errors::{AiModel, ErrorKind};
+pub use errors::{AiModel, ErrorKind, add_error_fields};
 pub use fonts::{CraftFont, craft_fonts};
 use lcc_catalog::{Catalog, Filter, Op, PhotoId, Sort};
 use lcc_develop::DevelopSettings;
@@ -252,13 +253,24 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// The job needs more than this computer can give it; `refusal` has the figures.
+    #[error("{msg}")]
+    ResourceLimit { refusal: refusal::Refusal, msg: String },
+    /// The job is large enough to ask about first; nothing ran. `review` says how large.
+    #[error("{msg}")]
+    NeedsConfirmation { review: lcc_print::review::Review, msg: String },
     #[error("{0}")]
     Other(String),
 }
 
-/// The diagnostics outcome of an engine error (issue #1363): a cancel is `cancelled`, anything else `failed`.
+/// The diagnostics outcome of an engine error (issue #1363): a cancel, or a job that waits for a yes, is
+/// `cancelled` (nothing ran); anything else `failed`.
 pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
-    if matches!(e, EngineError::Cancelled(_)) { lcc_diag::Outcome::Cancelled } else { lcc_diag::Outcome::Failed }
+    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. }) {
+        lcc_diag::Outcome::Cancelled
+    } else {
+        lcc_diag::Outcome::Failed
+    }
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -1223,6 +1235,10 @@ impl Session {
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
+        #[cfg(any(test, feature = "test-support"))]
+        if id == refusal::TEST_COMMAND {
+            return Err(refusal::test_error(params));
+        }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;

@@ -9,6 +9,24 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 ← {"id": 1, "ok": true, "result": {"changed": 1}}
 ```
 
+## Error replies
+
+A failed request is `{"id", "ok": false, "error": "<message>"}`. The message is for people and gets reworded: don't decide on it.
+
+For the errors a caller acts on, `engine.execute` and `command` also send `errorKind` and, for some kinds, `errorData`. Every other error has neither, and neither does a `ui.menu.invoke` reply (it stands for a person's click).
+
+| `errorKind` | `errorData` | Meaning |
+|---|---|---|
+| `cancelled` | — | The work was cancelled: not a failure |
+| `modelMissing` | `{model}`: `faceDetector`, `people`, `sam3`, `sam2`, `describe`, `scene`, `depth`, `clip`, `orientationClassifier` or `captioner` | The command needs a model that isn't installed |
+| `resourceLimit` | `{needed, granted, basis, holder, advice}`: bytes; `basis` `poolShare`, `poolReducedByPressure`, `cgroupHeadroom`, `freeMemoryVeto`, `minimumGrant`, `assumedTotal`, `override` or `pressureStop`; `holder` `null` or `{kind: render\|cacheBudget, bytes}` or `{kind: pressure}`; `advice` a list of `{kind}`: `fewerPhotos`, `smallerOutput`, `useDisk` (with `scratchBytes`, `freeBytes`), `raiseOverride`, `closeOtherApps` | The job needs more than this computer can give it. No command returns this yet |
+| `needsConfirmation` | `{destination, photos, pages, sheets, paperAreaMm2, wholeLibrary, triggers}` | A large job waits for a yes; nothing ran. No command returns this yet |
+
+```text
+→ {"id": 2, "method": "engine.execute", "params": {"command": "faces.detect", "params": {}}}
+← {"id": 2, "ok": false, "error": "…", "errorKind": "modelMissing", "errorData": {"model": "faceDetector"}}
+```
+
 ## Embedded JPEG XMP import (partial)
 
 `engine.execute` can first run `photo.previewEmbeddedJpegMetadata` with `{ "ids": [<photo id>], "onlyChanged": true }` to list catalog fields that an import would change. This is not a complete mismatch check: unstated fields are not compared and the newer side is unknown. Preview does not lock the file or the catalog, so they may change before import.
