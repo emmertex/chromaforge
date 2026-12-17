@@ -2370,8 +2370,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ChartProfile { .. } => "Close",
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
-                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_some() => "Use the Disk",
-                    Dialog::LightroomResult { .. } | Dialog::JobRefusal { .. } => "Close",
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none() => "Close",
+                    Dialog::LightroomResult { .. } => "Close",
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
                     _ => "Cancel",
@@ -2412,6 +2412,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 let add_label;
                 let ok = match &dlg {
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_some() => "Use the Disk",
                     Dialog::PrintReview { .. } => {
                         if app.pending_job.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
                             "Export"

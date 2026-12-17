@@ -584,6 +584,9 @@ fn a_print_too_large_for_memory_offers_the_disk() {
     let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
     assert_eq!(refusal.disk_offer(), None);
     assert!(h.app.pending_job.is_none());
+    h.step();
+    assert_eq!(button_text(&mut h, "button:dialogOk"), "Close");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:dialogCancel"), "nothing to cancel");
     h.app.ui.dialog = None;
 
     h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": gib(needed - 1024 * 1024)})).unwrap();
@@ -593,6 +596,13 @@ fn a_print_too_large_for_memory_offers_the_disk() {
     let lines = crate::panels::dialogs::job_refusal_lines(&refusal).join("\n");
     assert!(lines.contains("use the disk instead"), "{lines}");
     assert!(!dir.join("x.pdf").exists());
+    // the button that takes the disk says so, and the other one cancels
+    h.step();
+    assert_eq!((button_text(&mut h, "button:dialogOk"), button_text(&mut h, "button:dialogCancel")), ("Use the Disk".into(), "Cancel".into()));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogCancel"}), t)["ok"], true);
+    h.step();
+    assert!(h.app.ui.dialog.is_none() && !h.app.print.busy && !dir.join("x.pdf").exists(), "Cancel writes nothing");
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
     // the selection moves on; the disk is taken for the photos asked about
     h.app.session.selection.ids = vec![ids[0]];
     h.step();
@@ -624,4 +634,17 @@ fn a_print_is_finished_with_the_print_adjustment() {
         files.push(std::fs::read(path).unwrap());
     }
     assert_ne!(files[0], files[1]);
+}
+
+/// The words painted on a dialog's button.
+fn button_text(h: &mut Headless, id: &str) -> String {
+    let rect = h.app.widgets.iter().find(|(w, _)| w.as_str() == id).map(|(_, r)| *r).unwrap_or(egui::Rect::NOTHING);
+    h.view
+        .painted_shapes()
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::Text(t) if rect.contains(t.visual_bounding_rect().center()) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
 }
