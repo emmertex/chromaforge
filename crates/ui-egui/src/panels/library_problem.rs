@@ -670,6 +670,13 @@ pub fn hold_dropped(app: &mut LccApp, ctx: &egui::Context, photos: Vec<String>) 
     None
 }
 
+/// A catalog chosen in this window is open (at once, or after Switch Anyway): the problem is over, and photos held for
+/// it are imported, in the background like files dropped on the window (issue #374).
+pub(crate) fn opened(app: &mut LccApp) {
+    let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
+    app.waiting_import.extend(files);
+}
+
 /// Open `path` (`None`: ask for a folder) through `app.openLibrary`, seeding a library created
 /// by the open with the demo photos when `demo`; on success the problem is over (and
 /// command-line files are imported), else it shows the new error.
@@ -680,34 +687,36 @@ fn open(app: &mut LccApp, path: Option<String>, demo: bool) {
     };
     match app.run("app.openLibrary", params) {
         Ok(serde_json::Value::Null) => {} // folder dialog cancelled
-        Ok(_) => {
-            let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-            // in the background, like files dropped on the window (issue #374)
-            app.waiting_import.extend(files);
-        }
-        Err(e) => {
-            // a failed switch reopens the library that was open behind the launch list
-            let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
-            if let Some(path) = path.as_deref() {
-                app.recent_checks.failed(path);
+        // tasks are running in the catalog open behind the list: the question about them is up, and the list stays
+        // until the switch is made ([`opened`]) or cancelled
+        Ok(v) if v.get("asking").and_then(serde_json::Value::as_bool) == Some(true) => {}
+        Ok(_) => opened(app),
+        Err(e) => open_failed(app, path, e),
+    }
+}
+
+/// A catalog chosen in this window didn't open (at once, or after Switch Anyway): the window shows why, and marks its
+/// row. A failed switch reopens the library that was open behind the launch list, so the list stays over that one.
+pub(crate) fn open_failed(app: &mut LccApp, path: Option<String>, e: String) {
+    let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
+    if let Some(path) = path.as_deref() {
+        app.recent_checks.failed(path);
+    }
+    if let Some(p) = app.library_problem.as_mut() {
+        if let Some(c) = p.chooser.as_mut() {
+            if c.over.is_some() {
+                c.over = generation;
             }
-            if let Some(p) = app.library_problem.as_mut() {
-                if let Some(c) = p.chooser.as_mut() {
-                    if c.over.is_some() {
-                        c.over = generation;
-                    }
-                    if let Some(l) = c.libraries.iter_mut().find(|l| path.as_deref() == Some(l.path.as_str())) {
-                        l.unavailable = Some(e.clone());
-                        l.checking = false;
-                    }
-                }
-                if let Some(path) = path {
-                    p.set_path(path);
-                }
-                p.error = e;
-                p.dismissed = false;
+            if let Some(l) = c.libraries.iter_mut().find(|l| path.as_deref() == Some(l.path.as_str())) {
+                l.unavailable = Some(e.clone());
+                l.checking = false;
             }
         }
+        if let Some(path) = path {
+            p.set_path(path);
+        }
+        p.error = e;
+        p.dismissed = false;
     }
 }
 

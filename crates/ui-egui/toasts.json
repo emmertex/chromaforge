@@ -1883,6 +1883,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/notices.rs::switch_now::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/notifications.rs::settings_tab::toast_as::<e>",
    "class": "failure"
   },
