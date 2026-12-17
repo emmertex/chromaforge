@@ -152,6 +152,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "Jego manifest zawiera wartości, których ta wersja nie może użyć, więc je pomija: {values}",
   "JPEG quality {q} to fit the size limit": "Jakość JPEG {q}, aby zmieścić się w limicie rozmiaru",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "Jakość JPEG {q}, aby zmieścić się w limicie rozmiaru (mniejszy rozmiar lub większy limit zachowuje więcej jakości)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Przechowywanie zdjęć na dysku wymaga {needed} MB wolnego miejsca, a wolne jest {free} MB.",
   "Kept with {raw} as its companion: not a photo of its own.": "Przechowywany z {raw} jako plik towarzyszący: to nie jest osobne zdjęcie.",
   "Kept. Groups left: {left}": "Zachowano. Pozostało grup: {left}",
   "Key from the environment variable {}": "Klucz ze zmiennej środowiskowej {}",

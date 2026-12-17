@@ -79,7 +79,7 @@ ls ~/PDF/ /var/spool/cups-pdf/*/
 
 ## Renders on disk (`spill`)
 
-A job too large for memory is refused with `resourceLimit`. Where keeping its renders in scratch files would let this computer do it, `errorData.advice` carries `{kind: "useDisk", scratchBytes, freeBytes}`, and running the same call with `spill: true` does so (printing, the contact sheet and `print.render` to PDF). `spill` is ignored for a job that fits in memory.
+A job too large for memory is refused with `resourceLimit`. Where keeping its renders in scratch files would let this computer do it, `errorData.advice` carries `{kind: "useDisk", scratchBytes, freeBytes}`, and running the same call with `spill: true` does so (printing, the contact sheet and `print.render` to PDF). `spill` is ignored for a job that fits in memory. Asked for where the disk would do but hasn't the room, the refusal is the same `resourceLimit`, with `{kind: "freeDiskSpace", neededBytes, freeBytes}` in its advice.
 
 - **Offered only** for 8-bit output whose pages are made one at a time (PDF, JPEG, a printer), when the need on disk is below the need in memory and fits, and the cache folder's disk has the scratch space and 1 GiB besides. `lcc_engine::creations::spill_need` is the figure: the renders being made or read at once, each photo's picture as a PDF keeps it, and the pages.
 - **What is on disk:** one raw RGBA file a photo, already sharpened and colour-converted, in a folder for the job under `<cache>/spill` (`lcc_brand::cache_dir`), readable by this user only. Never in the library. Not in the system's temporary folder, which on many Linux systems is held in memory.

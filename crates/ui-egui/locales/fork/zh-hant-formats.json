@@ -148,6 +148,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "其資訊清單包含此版本無法使用並省略的值：{values}",
   "JPEG quality {q} to fit the size limit": "為符合大小限制，JPEG 品質為 {q}",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "為符合大小限制，JPEG 品質為 {q}（縮小尺寸或放寬限制可保留更多品質）",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "將照片保存在磁碟上需要 {needed} MB 可用空間，目前可用 {free} MB。",
   "Kept with {raw} as its companion: not a photo of its own.": "與 {raw} 一起作為伴隨檔案保留:不是單獨的照片。",
   "Kept. Groups left: {left}": "已保留。剩餘組數：{left}",
   "Last checked {n} hours ago": "上次檢查：{n} 小時前",

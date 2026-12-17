@@ -39,6 +39,11 @@ pub enum Advice {
         scratch_bytes: u64,
         free_bytes: u64,
     },
+    /// The disk was asked for and would do, with this much free (the scratch files and the spare).
+    FreeDiskSpace {
+        needed_bytes: u64,
+        free_bytes: u64,
+    },
     RaiseOverride,
     /// The caches are set to keep so much that little is left for a job.
     SmallerCache,

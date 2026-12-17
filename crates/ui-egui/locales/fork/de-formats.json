@@ -148,6 +148,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "Sein Manifest hat Werte, die diese Version nicht verwenden kann und weglässt: {values}",
   "JPEG quality {q} to fit the size limit": "JPEG-Qualität {q}, damit die Datei in die Größengrenze passt",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "JPEG-Qualität {q}, damit die Datei in die Größengrenze passt (eine kleinere Größe oder eine höhere Grenze erhält mehr Qualität)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Die Fotos auf dem Datenträger zu halten, braucht {needed} MB freien Speicherplatz; frei sind {free} MB.",
   "Kept with {raw} as its companion: not a photo of its own.": "Zusammen mit {raw} als Begleitdatei aufbewahrt: kein eigenes Foto.",
   "Kept. Groups left: {left}": "Behalten. Verbleibende Gruppen: {left}",
   "Last checked {n} hours ago": "Zuletzt geprüft: vor {n} Stunden",

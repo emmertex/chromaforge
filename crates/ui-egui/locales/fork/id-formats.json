@@ -153,6 +153,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "Manifesnya berisi nilai yang tidak dapat digunakan versi ini, yang dilewatinya: {values}",
   "JPEG quality {q} to fit the size limit": "Kualitas JPEG {q} agar sesuai batas ukuran",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "Kualitas JPEG {q} agar sesuai batas ukuran (ukuran lebih kecil atau batas lebih besar mempertahankan lebih banyak kualitas)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Menyimpan foto di disk memerlukan {needed} MB ruang kosong, sedangkan yang kosong {free} MB.",
   "Kept with {raw} as its companion: not a photo of its own.": "Disimpan dengan {raw} sebagai pendamping: bukan foto tersendiri.",
   "Kept. Groups left: {left}": "Disimpan. Grup tersisa: {left}",
   "Key from the environment variable {}": "Kunci dari variabel lingkungan {}",

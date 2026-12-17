@@ -156,6 +156,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "Dess manifest har värden som den här versionen inte kan använda och utelämnar: {values}",
   "JPEG quality {q} to fit the size limit": "JPEG-kvalitet {q} för att rymmas inom storleksgränsen",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "JPEG-kvalitet {q} för att rymmas inom storleksgränsen (en mindre storlek eller en högre gräns behåller mer kvalitet)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Att hålla fotona på disken kräver {needed} MB ledigt utrymme, och {free} MB är ledigt.",
   "Kept with {raw} as its companion: not a photo of its own.": "Följer {raw} som tillhörande bild: inte ett eget foto.",
   "Kept. Groups left: {left}": "Behållet. Grupper kvar: {left}",
   "Key from the environment variable {}": "Nyckel från miljövariabeln {}",

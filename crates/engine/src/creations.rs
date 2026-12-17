@@ -315,7 +315,8 @@ fn disk_for(
 }
 
 /// [`precheck_job`] for a job that can keep its renders on disk: `Ok(true)` to do so (`asked`, and it helps),
-/// `Ok(false)` to hold them; a refusal offers the disk where it would do.
+/// `Ok(false)` to hold them; a refusal offers the disk where it would do, and where it was asked for without the
+/// room says what is missing.
 pub fn precheck_print(
     doc: &Document,
     dpi: f32,
@@ -325,21 +326,34 @@ pub fn precheck_print(
     root: Option<&std::path::Path>,
     asked: bool,
 ) -> std::result::Result<bool, PrepareError> {
+    precheck_print_with(doc, dpi, depth, output, budget, root, asked, &lcc_sysmem::free_disk_space)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precheck_print_with(
+    doc: &Document,
+    dpi: f32,
+    depth: OutputDepth,
+    output: JobOutput,
+    budget: &JobBudget,
+    root: Option<&std::path::Path>,
+    asked: bool,
+    free_space: &dyn Fn(&std::path::Path) -> Option<u64>,
+) -> std::result::Result<bool, PrepareError> {
+    use crate::refusal::Advice;
     match precheck_job(doc, dpi, depth, output, budget) {
         Ok(()) => Ok(false),
-        Err(PrepareError::Refusal(mut refusal)) => match disk_for(doc, dpi, depth, output, budget, root, &lcc_sysmem::free_disk_space) {
-            Disk::Offer { .. } if asked => Ok(true),
-            Disk::Offer { scratch, free } => {
-                refusal.advice.push(crate::refusal::Advice::UseDisk { scratch_bytes: scratch, free_bytes: free });
-                Err(PrepareError::Refusal(refusal))
+        Err(PrepareError::Refusal(mut refusal)) => {
+            match disk_for(doc, dpi, depth, output, budget, root, free_space) {
+                Disk::Offer { .. } if asked => return Ok(true),
+                Disk::Offer { scratch, free } => refusal.advice.push(Advice::UseDisk { scratch_bytes: scratch, free_bytes: free }),
+                Disk::NoRoom { scratch, free } if asked => {
+                    refusal.advice.push(Advice::FreeDiskSpace { needed_bytes: scratch.saturating_add(DISK_SPARE), free_bytes: free });
+                }
+                Disk::NoRoom { .. } | Disk::NoUse => {}
             }
-            Disk::NoRoom { scratch, free } if asked => Err(PrepareError::Failed(format!(
-                "keeping the renders on disk needs {} MB of free space beside the spare and there is {} MB: free some, or print fewer photos",
-                crate::job_memory::needed_mb(scratch),
-                free >> 20
-            ))),
-            Disk::NoRoom { .. } | Disk::NoUse => Err(PrepareError::Refusal(refusal)),
-        },
+            Err(PrepareError::Refusal(refusal))
+        }
         Err(e) => Err(e),
     }
 }
@@ -1818,6 +1832,17 @@ mod tests {
         assert_eq!(with(scratch + DISK_SPARE - 1), Disk::NoRoom { scratch, free: scratch + DISK_SPARE - 1 });
         let unknown = disk_for(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| None);
         assert_eq!(unknown, Disk::NoUse);
+        // asked for without the room: still the refusal, with what is missing; not asked, nothing about the disk
+        let advice = |asked: bool| match precheck_print_with(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), asked, &|_| {
+            Some(scratch)
+        }) {
+            Err(PrepareError::Refusal(refusal)) => (refusal.disk_offer(), refusal.advice),
+            other => panic!("{asked}: {:?}", other.map_err(|e| e.into_engine("x", "y").to_string())),
+        };
+        let missing = crate::refusal::Advice::FreeDiskSpace { needed_bytes: scratch + DISK_SPARE, free_bytes: scratch };
+        let (offer, list) = advice(true);
+        assert!(offer.is_none() && list.contains(&missing), "{list:?}");
+        assert!(!advice(false).1.contains(&missing));
         // weighing the disk clears what a cut-off job left
         let left = dir.join("spill-1-0");
         std::fs::create_dir(&left).unwrap();

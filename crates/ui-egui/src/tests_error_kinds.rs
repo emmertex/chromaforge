@@ -685,3 +685,18 @@ fn a_large_job_keeps_the_disk_through_the_question_and_the_save_window() {
     assert_eq!(h.app.print.last.as_ref().unwrap()["pages"], 201);
     assert!(dir.join("chain.pdf").exists() && dir.join("scratch").exists());
 }
+
+#[test]
+fn a_refusal_says_how_much_disk_is_missing() {
+    use lcc_engine::refusal::{Advice, Basis, Refusal};
+    let refusal = Refusal {
+        needed: 2 << 30,
+        granted: 1 << 30,
+        basis: Basis::PoolShare,
+        holder: None,
+        advice: vec![Advice::FreeDiskSpace { needed_bytes: 3 << 30, free_bytes: 1 << 30 }],
+    };
+    let lines = crate::panels::dialogs::job_refusal_lines(&refusal).join("\n");
+    assert!(lines.contains("needs 3072 MB of free space, and 1024 MB is free"), "{lines}");
+    assert_eq!(refusal.disk_offer(), None, "nothing to take yet");
+}

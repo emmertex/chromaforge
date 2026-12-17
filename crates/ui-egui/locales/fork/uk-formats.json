@@ -145,6 +145,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "У його маніфесті є значення, які ця версія не може використати й пропускає: {values}",
   "JPEG quality {q} to fit the size limit": "Якість JPEG {q}, щоб вкластися в обмеження розміру",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "Якість JPEG {q}, щоб вкластися в обмеження розміру (менший розмір або більше обмеження зберігають більше якості)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Щоб тримати фотографії на диску, потрібно {needed} МБ вільного місця, а вільно {free} МБ.",
   "Kept with {raw} as its companion: not a photo of its own.": "Зберігається разом із {raw} як супутник: не окрема фотографія.",
   "Kept. Groups left: {left}": "Залишено. Лишилось груп: {left}",
   "Last checked {n} hours ago": "Остання перевірка: {n} год тому",

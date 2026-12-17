@@ -171,6 +171,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "Manifest của nó có các giá trị mà phiên bản này không dùng được và sẽ bỏ qua: {values}",
   "JPEG quality {q} to fit the size limit": "Chất lượng JPEG {q} để vừa giới hạn kích thước",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "Chất lượng JPEG {q} để vừa giới hạn kích thước (kích thước nhỏ hơn hoặc giới hạn lớn hơn giữ được nhiều chất lượng hơn)",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "Giữ ảnh trên đĩa cần {needed} MB dung lượng trống, hiện còn trống {free} MB.",
   "Kept with {raw} as its companion: not a photo of its own.": "Được giữ cùng {raw} như một ảnh đồng hành: không phải một ảnh riêng.",
   "Kept. Groups left: {left}": "Đã giữ. Số nhóm còn lại: {left}",
   "Key from the environment variable {}": "Khóa từ biến môi trường {}",

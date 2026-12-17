@@ -148,6 +148,7 @@
   "Its manifest has values this version can't use, which it leaves out: {values}": "マニフェストに、このバージョンが使えず省く値があります: {values}",
   "JPEG quality {q} to fit the size limit": "サイズ制限に収めるため JPEG 画質 {q}",
   "JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)": "サイズ制限に収めるため JPEG 画質 {q}（サイズを小さくするか制限を大きくすると画質を保てます）",
+  "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.": "写真をディスクに置くには {needed} MB の空き容量が必要ですが、空きは {free} MB です。",
   "Kept with {raw} as its companion: not a photo of its own.": "{raw} のコンパニオンとして一緒に保管されています。単独の写真ではありません。",
   "Kept. Groups left: {left}": "保持しました。残りのグループ: {left}",
   "Last checked {n} hours ago": "最後の確認: {n}時間前",

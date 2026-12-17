@@ -6005,6 +6005,16 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
             mb = lcc_engine::job_memory::needed_mb(scratch)
         ));
     }
+    if let Some((needed, free)) = refusal.advice.iter().find_map(|a| match a {
+        Advice::FreeDiskSpace { needed_bytes, free_bytes } => Some((*needed_bytes, *free_bytes)),
+        _ => None,
+    }) {
+        lines.push(crate::i18n::tr_format!(
+            "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.",
+            needed = lcc_engine::job_memory::needed_mb(needed),
+            free = mb(free)
+        ));
+    }
     if refusal.advice.contains(&Advice::RaiseOverride) {
         let var = lcc_brand::env_var(lcc_engine::job_memory::RENDER_MEMORY_ENV);
         lines.push(crate::i18n::tr_format!("To allow more, set {var} to a number of gigabytes before starting the app.", var = var));
