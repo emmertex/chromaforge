@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
     ("view.clickZoom", "Click Zoom Ratio", None, ""),
+    // the zoom control's levels as percentages or as ratios
+    ("view.zoomLabels", "Zoom Level Labels", None, ""),
     ("view.navigate", "Set Image Zoom and Pan", None, ""),
     ("view.zoomLevel", "Zoom Level", None, ""),
     ("view.zoomIn", "Zoom In", Some("Cmd+="), "View>Zoom"),
@@ -1604,18 +1606,45 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.zoomFit" => {
-            app.ui.zoom = Zoom::Fit;
+            // the zoom control's Fit choice (and what a click on a zoomed photo goes back to)
+            app.ui.zoom = app.ui.choose_zoom_level("fit").unwrap_or(Zoom::Fit);
             Ok(Value::Null)
         }
         "view.zoom100" => {
-            app.ui.zoom = Zoom::Percent(100.0);
+            // the zoom control's 100 % button; the level its list remembers is left alone
+            app.ui.zoom = app.ui.choose_zoom_level(crate::state::HUNDRED_LEVEL).unwrap_or(Zoom::Percent(100.0));
             Ok(Value::Null)
         }
         "view.zoomToggle" => {
-            // the same ratio a click on the photo zooms to; zooming in centres on the camera's focus
-            // point when the photo has one (View ▸ Zoom to Focus Point)
-            let zoom_in = app.ui.zoom == Zoom::Fit;
-            app.ui.zoom = if zoom_in { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+            // {space?: true}: Space rather than Z. As in Lightroom: in a grid it opens the active photo in the
+            // loupe, Z at the zoom last used and Space at the Fit/Fill choice; the next Z goes back to the
+            // grid, the next Space toggles to the percentage and stays. In the loupe it does what a click on
+            // the photo does: Fit or Fill → the control's percentage, a percentage → its Fit/Fill choice;
+            // zooming in centres on the camera's focus point when the photo has one (View ▸ Zoom to Focus Point)
+            let space = p.get("space").and_then(Value::as_bool).unwrap_or(false);
+            if app.ui.view.is_grid() {
+                if app.session.active().is_none() {
+                    return Some(Ok(Value::Null));
+                }
+                let grid = app.ui.view;
+                let opened = app.run("view.loupe", json!({}));
+                if opened.is_ok() {
+                    app.ui.grid_style = grid;
+                    app.ui.z_opened = !space;
+                    if space {
+                        app.ui.zoom = app.ui.fit_fill_target();
+                    }
+                    app.ui.zoom_anim = false;
+                }
+                return Some(opened.map(|_| Value::Null));
+            }
+            if app.ui.z_opened && !space && app.ui.view == ViewMode::Detail && app.ui.module == crate::module::ModuleId::Library {
+                loupe_to_grid(app);
+                return Some(Ok(Value::Null));
+            }
+            app.ui.z_opened = false;
+            let zoom_in = matches!(app.ui.zoom, Zoom::Fit | Zoom::Fill);
+            app.ui.zoom = app.ui.click_zoom_next();
             app.ui.zoom_anim = true;
             if zoom_in
                 && app.ui.settings.zoom_to_focus
@@ -1627,15 +1656,41 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.clickZoom" => {
-            // {ratio?: 1|2|3|4|8|11} → {ratio}
-            if let Some(r) = p.get("ratio").and_then(Value::as_f64) {
-                let pct = (r * 100.0).round() as u32;
-                if !crate::state::CLICK_ZOOMS.contains(&pct) {
-                    return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4, 8 or 11)")));
+            // {ratio?: 1|2|3|4|8|16, level?: a level name} → {ratio, level}: the control's percentage component,
+            // what a click on the photo zooms to (the level most recently chosen in the control)
+            let level = match (p.get("level"), p.get("ratio")) {
+                (Some(l), _) if !l.is_null() => match l.as_str() {
+                    Some(n) if !matches!(n, "fit" | "fill" | "Fit" | "Fill") && crate::state::zoom_level(n).is_some() => Some(n.to_string()),
+                    _ => return Some(Err(format!("view.clickZoom: level {l} is not a level (1:16 … 16:1)"))),
+                },
+                (_, Some(r)) if !r.is_null() => {
+                    let level = r.as_f64().and_then(|r| {
+                        crate::state::ZOOM_LEVELS.iter().find(|l| l.1 >= 100.0 && (f64::from(l.1) - r * 100.0).abs() < 0.5).map(|l| l.0.to_string())
+                    });
+                    match level {
+                        Some(l) => Some(l),
+                        None => return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4, 8 or 16)"))),
+                    }
                 }
-                app.ui.click_zoom = pct;
+                _ => None,
+            };
+            if let Some(level) = level {
+                app.ui.choose_zoom_level(&level);
             }
-            Ok(json!({"ratio": app.ui.click_zoom / 100}))
+            let pct = app.ui.click_zoom;
+            let level = crate::state::nearest_level(pct).0;
+            Ok(json!({"ratio": if pct >= 100.0 { json!((pct / 100.0).round() as u32) } else { json!(pct / 100.0) }, "level": level}))
+        }
+        "view.zoomLabels" => {
+            // {format?: "percent"|"ratio"} → {format}: how the zoom control names its levels
+            match p.get("format") {
+                None | Some(Value::Null) => {}
+                Some(v) => match v.as_str().and_then(crate::state::ZoomLabels::parse) {
+                    Some(f) => app.ui.settings.zoom_ratio_labels = f == crate::state::ZoomLabels::Ratio,
+                    None => return Some(Err(format!("view.zoomLabels: format {v} (percent or ratio)"))),
+                },
+            }
+            Ok(json!({"format": app.ui.zoom_labels().id()}))
         }
         "view.zoomIn" | "view.zoomOut" if app.ui.view.is_grid() && (id == "view.zoomOut" || app.session.active().is_some()) => {
             // as in Lightroom: in a grid Cmd+= opens the active photo in the loupe at Fit, and Cmd+- does nothing.
@@ -1654,9 +1709,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
         }
         "view.zoomIn" | "view.zoomOut" => {
-            // the fixed levels 1:4 … 11:1 (state::ZOOM_LEVELS); out of the first one is Fit
+            // the fixed levels 1:16 … 16:1 (state::ZOOM_LEVELS); out of the first one is Fit
             let cur = match app.ui.zoom {
                 Zoom::Percent(p) => p,
+                // zooming out of Fit or Fill stays at Fit; zooming in starts from 1:4
+                _ if id == "view.zoomOut" => crate::state::ZOOM_LEVELS[0].1,
                 _ => 25.0,
             };
             app.ui.zoom = match crate::state::zoom_step(cur, id == "view.zoomIn") {
@@ -1693,7 +1750,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let zoom = match p.get("zoom") {
                 Some(v) => match serde_json::from_value::<Zoom>(v.clone()) {
                     Ok(Zoom::Percent(p)) if !p.is_finite() || p <= 0.0 || p > crate::state::MAX_ZOOM => {
-                        return Some(Err("view.navigate: zoom percent must be greater than 0 and at most 1100".into()));
+                        return Some(Err("view.navigate: zoom percent must be greater than 0 and at most 1600".into()));
                     }
                     Ok(z) => z,
                     Err(e) => return Some(Err(format!("view.navigate: {e}"))),
@@ -3973,10 +4030,19 @@ fn thumb_size_view(app: &LccApp) -> bool {
         || (app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail)
 }
 
+/// Leave the loupe for the grid it was opened from, as Lightroom does for a second Z, a double-click on the
+/// photo and a second click on Fit (`view.photoGrid` / `view.squareGrid`).
+pub(crate) fn loupe_to_grid(app: &mut LccApp) {
+    app.ui.z_opened = false;
+    let id = if grid_to_return_to(app) == ViewMode::SquareGrid { "view.squareGrid" } else { "view.photoGrid" };
+    let _ = app.run(id, json!({}));
+}
+
 /// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
+
 /// `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye, Masking) or Guided
 /// Upright (Transform section) is armed, no dialog. Otherwise Return is free (a loupe clip takes it:
 /// `video_ui::handle_keys`).

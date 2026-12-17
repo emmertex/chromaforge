@@ -1,0 +1,4 @@
+### One zoom control, like Lightroom Classic's
+- The Navigator and the footer toolbar show the same zoom control: a Fit/Fill choice, a 100% button and a list of levels from 6% to 1600% (the deepest level was 1100%). A click on the photo, or Z or Space, switches between the Fit/Fill choice and the percentage choice, so the footer's Click menu is gone: pick a level in the control and a click zooms there. The choices are kept when the app restarts.
+- As in Lightroom Classic, in a grid Z opens the active photo in the loupe at the zoom you last used and the next Z goes back to the grid; Space opens it at Fit and the next Space toggles to the zoom level; a double-click on the loupe's photo goes back to the grid, and so does a second click on Fit in the Navigator.
+- Right-click the zoom control to show levels as ratios (1:1, 2:1) instead of percentages. Scripts can read and set it with `view.zoomLabels`.

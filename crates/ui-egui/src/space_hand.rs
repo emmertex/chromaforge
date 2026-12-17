@@ -51,7 +51,7 @@ pub(crate) fn tick(app: &mut LccApp, ctx: &egui::Context) {
     }
     app.space_hand = None;
     if tool && !hand.used && now - hand.since <= TAP {
-        let _ = app.run("view.zoomToggle", json!({}));
+        let _ = app.run("view.zoomToggle", json!({"space": true}));
     }
 }
 

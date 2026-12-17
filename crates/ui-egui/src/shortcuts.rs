@@ -303,7 +303,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Cmd+Ctrl+F", "view.enterFullScreen", "{}"),
     ("Shift+E", "file.export", "{}"),
     ("Cmd+E", "app.exportPrevious", "{}"),
-    ("Space", "view.zoomToggle", "{}"),
+    ("Space", "view.zoomToggle", "{\"space\":true}"),
     // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
     ("F7", "view.leftPanel", "{}"),
