@@ -3993,7 +3993,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Tämä lyhyt viesti näkyy kunkin kuvan metatietojen tai kuvakirjaston muutoksen jälkeen.",
   "This short message appears during and after each change to a develop setting.": "Tämä lyhyt viesti näkyy kunkin kehitysasetuksen muutoksen aikana ja sen jälkeen.",
   "This spot has no colour to defringe: click on the fringe itself": "Tässä kohdassa ei ole poistettavaa väriä: napsauta itse värireunaa",
-  "This takes in every photo, not a chosen selection.": "Mukana ovat kaikki kuvat, ei valittu joukko.",
+  "This takes in everything shown, not a few chosen photos.": "Mukana on kaikki näkyvä, ei muutama valittu kuva.",
   "This version doesn't come with an AI Denoise model, and none can be downloaded from here yet.": "Tämän version mukana ei tule tekoälykohinanpoiston mallia, eikä sellaista voi vielä ladata täältä.",
   "This version has no AI features to download.": "Tässä versiossa ei ole ladattavia tekoälyominaisuuksia.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Tämä versio on jo Immichissä. Immich ei voi korvata tiedostoa, joten uusi tallennus lähetetään uutena kohteena pinon päällimmäiseksi.",

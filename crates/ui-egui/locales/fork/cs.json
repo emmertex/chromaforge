@@ -3804,7 +3804,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Tato krátká zpráva se zobrazí po každé změně metadat snímku nebo knihovny snímků.",
   "This short message appears during and after each change to a develop setting.": "Tato krátká zpráva se zobrazí během každé změny nastavení vyvolání a po ní.",
   "This spot has no colour to defringe: click on the fringe itself": "Toto místo nemá barvu k odstranění lemu: klikněte přímo na lem",
-  "This takes in every photo, not a chosen selection.": "Zahrnuje všechny fotografie, ne vybraný výběr.",
+  "This takes in everything shown, not a few chosen photos.": "Zahrnuje vše zobrazené, ne několik vybraných fotografií.",
   "This version has no AI features to download.": "Tato verze nemá žádné funkce AI ke stažení.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Tato verze už v Immich je. Immich neumí nahradit soubor, takže nové uložení se nahraje jako nová položka navrch sady.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Tato verze zapisuje jen bezeztrátový WebP: ztrátový WebP je v desktopové aplikaci",

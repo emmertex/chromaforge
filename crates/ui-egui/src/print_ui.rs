@@ -254,10 +254,13 @@ fn job_count(app: &mut LccApp, one: bool) -> usize {
     if selected > 0 { selected } else { app.session.visible().len() }
 }
 
-/// Refuses a print or saved print of more photos than one job holds, rather than leaving some out.
-fn check_job_count(count: usize, what: &str) -> Result<(), String> {
-    if count > MAX_JOB_PHOTOS {
-        return Err(format!("{count} photos are selected and {what} takes at most {MAX_JOB_PHOTOS}: select fewer photos"));
+/// Most photos in a saved print: its pages are kept in the catalog, which holds a layout up to a set size.
+const MAX_SAVED_PHOTOS: usize = 5_000;
+
+/// Refuses a print or saved print of more photos than it holds (`max`), rather than leaving some out.
+fn check_job_count(count: usize, what: &str, max: usize) -> Result<(), String> {
+    if count > max {
+        return Err(format!("{count} photos are selected and {what} takes at most {max}: select fewer photos"));
     }
     Ok(())
 }
@@ -316,7 +319,7 @@ fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
 /// listed, so a job of the whole catalog costs no more to preview than a short one.
 fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usize), String> {
     let count = job_count(app, false);
-    check_job_count(count, "a print")?;
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
     let pages = app.print.settings.page_count(count).map_err(|e| e.to_string())?;
     let page = page.min(pages.saturating_sub(1));
     let settings = &app.print.settings;
@@ -334,7 +337,7 @@ fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usiz
 /// How many pages the job has, and how many photos.
 fn job_size(app: &mut LccApp) -> Result<(usize, usize), String> {
     let count = job_count(app, false);
-    check_job_count(count, "a print")?;
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
     Ok((app.print.settings.page_count(count).map_err(|e| e.to_string())?, count))
 }
 
@@ -1081,7 +1084,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         }
         "printui.saveCreation" => {
             let count = job_count(app, false);
-            check_job_count(count, "a saved print")?;
+            check_job_count(count, "a saved print", MAX_SAVED_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let (mut doc, ids) = document(app)?;
             if ids.is_empty() {
@@ -1153,7 +1156,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
         settings.destination = serde_json::from_value(d.clone()).map_err(|e| format!("destination: {e}"))?;
     }
     let named = named_ids(p)?;
-    check_job_count(named.as_ref().map_or_else(|| job_count(app, one), Vec::len), "a print")?;
+    check_job_count(named.as_ref().map_or_else(|| job_count(app, one), Vec::len), "a print", MAX_JOB_PHOTOS)?;
     let basis = if one {
         SelectionBasis::One
     } else if named.is_some() || !app.session.selection.ids.is_empty() {
@@ -1167,6 +1170,9 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     };
     if ids.is_empty() {
         return Err("no photos to print".into());
+    }
+    if let Some(gone) = ids.iter().find(|id| app.session.catalog.photo(**id).is_none()) {
+        return Err(format!("no photo {}", gone.0).into());
     }
     let printer = p.get("printer").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
     let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;

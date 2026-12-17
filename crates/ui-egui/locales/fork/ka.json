@@ -4195,7 +4195,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "ეს მოკლე შეტყობინება ჩნდება გამოსახულების მეტამონაცემების ან გამოსახულებების ბიბლიოთეკის თითოეული ცვლილების შემდეგ.",
   "This short message appears during and after each change to a develop setting.": "ეს მოკლე შეტყობინება ჩნდება დამუშავების პარამეტრის თითოეული ცვლილების დროს და მის შემდეგ.",
   "This spot has no colour to defringe: click on the fringe itself": "ამ წერტილს ფერი არ აქვს დეფრინჯისთვის: დააწკაპუნეთ თვით ფერად კიდეზე",
-  "This takes in every photo, not a chosen selection.": "ეს მოიცავს ყველა ფოტოს და არა შერჩეულ ნაწილს.",
+  "This takes in everything shown, not a few chosen photos.": "ეს მოიცავს ყველაფერს, რაც ჩანს, და არა რამდენიმე შერჩეულ ფოტოს.",
   "This version doesn't come with an AI Denoise model, and none can be downloaded from here yet.": "ეს ვერსია AI ხმაურის მოცილების მოდელს არ შეიცავს და აქედან ჩამოტვირთვა ჯერ შეუძლებელია.",
   "This version has no AI features to download.": "ამ ვერსიას ჩამოსატვირთი AI ფუნქციები არ აქვს.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "ეს ვერსია უკვე Immich-შია. Immich-ს ფაილის ჩანაცვლება არ შეუძლია, ამიტომ ახალი შენახვა დასტის თავზე ახალ ფაილად აიტვირთება.",

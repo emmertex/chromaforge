@@ -4068,7 +4068,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Det här korta meddelandet visas efter varje ändring av en bilds metadata eller av bildbiblioteket.",
   "This short message appears during and after each change to a develop setting.": "Det här korta meddelandet visas under och efter varje ändring av en framkallningsinställning.",
   "This spot has no colour to defringe: click on the fringe itself": "Den här punkten har ingen färg att ta bort: klicka på själva färgkanten",
-  "This takes in every photo, not a chosen selection.": "Det omfattar alla foton, inte ett valt urval.",
+  "This takes in everything shown, not a few chosen photos.": "Det omfattar allt som visas, inte några valda foton.",
   "This version doesn't come with an AI Denoise model, and none can be downloaded from here yet.": "Den här versionen levereras inte med någon modell för AI-brusreducering, och ingen kan hämtas härifrån än.",
   "This version has no AI features to download.": "Den här versionen har inga AI-funktioner att ladda ned.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Den här versionen finns redan på Immich. Immich kan inte ersätta en fil, så det nya sparandet laddas upp som ett nytt objekt överst i stapeln.",

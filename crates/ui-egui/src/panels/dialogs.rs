@@ -2412,7 +2412,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 let add_label;
                 let ok = match &dlg {
                     Dialog::PrintReview { .. } => {
-                        if app.pending_review.as_ref().is_some_and(|(command, _)| command.contains("contactSheet") || command == "print.render") {
+                        if app.pending_review.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
                             "Export"
                         } else {
                             "Print"
@@ -2616,6 +2616,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if confirm {
         match confirm_dialog(app, &dlg) {
+            // a job that fails after the yes says why (the question itself is answered)
+            Err(e) if matches!(dlg, Dialog::PrintReview { .. }) => {
+                app.toast_error(ctx, e);
+                close = true;
+            }
             // the import review stays open on an error (e.g. an unusable folder template), and so
             // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
             // (a time that isn't a date, or a shift it refuses)
@@ -5943,7 +5948,7 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 /// Folder is one when its folder turned out up to date.)
 /// The lines of the dialog that asks about a large job.
 pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<String> {
-    let mut lines = vec![crate::i18n::tr_format!("{photos} photos on {pages} pages.", photos = review.photos, pages = review.pages)];
+    let mut lines = vec![crate::i18n::tr_format!("Photos: {photos}. Pages: {pages}.", photos = review.photos, pages = review.pages)];
     if review.sheets != review.pages {
         lines.push(crate::i18n::tr_format!("{sheets} sheets of paper, with the copies.", sheets = review.sheets));
     }
@@ -5952,7 +5957,7 @@ pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<Stri
         lines.push(crate::i18n::tr_format!("About {area} m² of paper.", area = area));
     }
     if review.whole_library {
-        lines.push(crate::i18n::tr("This takes in every photo, not a chosen selection.").to_string());
+        lines.push(crate::i18n::tr("This takes in everything shown, not a few chosen photos.").to_string());
     }
     lines
 }

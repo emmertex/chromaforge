@@ -3785,7 +3785,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Це коротке повідомлення з’являється після кожної зміни метаданих зображення або бібліотеки зображень.",
   "This short message appears during and after each change to a develop setting.": "Це коротке повідомлення з’являється під час і після кожної зміни параметра проявлення.",
   "This spot has no colour to defringe: click on the fringe itself": "У цій точці немає кольору для усунення каймки: клацніть саме на каймці",
-  "This takes in every photo, not a chosen selection.": "Сюди входять усі фотографії, а не вибрані.",
+  "This takes in everything shown, not a few chosen photos.": "Сюди входить усе показане, а не кілька вибраних фотографій.",
   "This version has no AI features to download.": "У цій версії немає функцій ШІ для завантаження.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Ця версія вже є в Immich. Immich не вміє замінювати файл, тож нове збереження завантажується як новий об’єкт нагору стосу.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Ця версія записує лише WebP без втрат: WebP із втратами є в настільному застосунку",

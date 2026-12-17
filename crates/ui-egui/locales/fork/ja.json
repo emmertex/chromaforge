@@ -3930,7 +3930,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "この短いメッセージは、画像のメタデータまたは画像ライブラリを変更した後に表示されます。",
   "This short message appears during and after each change to a develop setting.": "この短いメッセージは、現像設定を変更している間と変更した後に表示されます。",
   "This spot has no colour to defringe: click on the fringe itself": "この位置には色のにじみがありません。にじみそのものをクリックしてください",
-  "This takes in every photo, not a chosen selection.": "選んだ写真ではなく、すべての写真が対象です。",
+  "This takes in everything shown, not a few chosen photos.": "選んだ数枚ではなく、表示中のすべてが対象です。",
   "This version has no AI features to download.": "このバージョンにはダウンロードできる AI 機能はありません。",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "このバージョンはすでに Immich にあります。Immich はファイルを置き換えられないため、新しい保存はスタックの一番上に新しいアセットとしてアップロードされます。",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "このバージョンはロスレス WebP のみ書き出します。非可逆 WebP はデスクトップアプリにあります",

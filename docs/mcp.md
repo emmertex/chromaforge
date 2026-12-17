@@ -129,7 +129,7 @@ chromaforge-cli calibrate --max 300 ~/Pictures/2026
 
 | Variable | Effect |
 |---|---|
-| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `clipboard`, `import` `move`, export `addToPhotos` |
+| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `app.printConfirmArea`, `clipboard`, `import` `move`, export `addToPhotos` |
 | `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses listed command IDs (exact / `prefix.*`) & tool names |
 | `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | Allowlist for `tools/list` and `tools/call` |
 | `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |

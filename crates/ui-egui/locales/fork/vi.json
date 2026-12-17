@@ -4235,7 +4235,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Tin nhắn ngắn này hiện sau mỗi thay đổi siêu dữ liệu ảnh hoặc thư viện ảnh.",
   "This short message appears during and after each change to a develop setting.": "Tin nhắn ngắn này hiện trong và sau mỗi thay đổi của một thiết lập develop.",
   "This spot has no colour to defringe: click on the fringe itself": "Điểm này không có màu để khử viền: hãy nhấp vào chính viền màu",
-  "This takes in every photo, not a chosen selection.": "Việc này gồm mọi ảnh, không phải một lựa chọn cụ thể.",
+  "This takes in everything shown, not a few chosen photos.": "Việc này gồm mọi thứ đang hiển thị, không phải vài ảnh được chọn.",
   "This version doesn't come with an AI Denoise model, and none can be downloaded from here yet.": "Phiên bản này không kèm mô hình Khử nhiễu AI, và hiện chưa thể tải mô hình nào từ đây.",
   "This version has no AI features to download.": "Phiên bản này không có tính năng AI để tải về.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Phiên bản này đã có trên Immich. Immich không thay thế được tệp, nên lần lưu mới được tải lên như một tài nguyên mới ở đầu chồng.",

@@ -3928,7 +3928,7 @@
   "This short message appears after each change to image metadata, or to the image library.": "Este mensaje breve aparece después de cada cambio en los metadatos de una imagen o en la biblioteca de imágenes.",
   "This short message appears during and after each change to a develop setting.": "Este mensaje breve aparece durante y después de cada cambio en un ajuste de revelado.",
   "This spot has no colour to defringe: click on the fringe itself": "Este punto no tiene color que corregir: haz clic en el propio borde de color",
-  "This takes in every photo, not a chosen selection.": "Incluye todas las fotos, no una selección elegida.",
+  "This takes in everything shown, not a few chosen photos.": "Incluye todo lo que se muestra, no unas pocas fotos elegidas.",
   "This version has no AI features to download.": "Esta versión no tiene funciones de IA para descargar.",
   "This version is already on Immich. Immich can't replace a file, so the new save is uploaded as a new asset on top of the stack.": "Esta versión ya está en Immich. Immich no puede sustituir un archivo, así que el nuevo guardado se sube como un recurso nuevo encima de la pila.",
   "This version writes lossless WebP only: lossy WebP is in the desktop app": "Esta versión solo escribe WebP sin pérdida: el WebP con pérdida está en la aplicación de escritorio",

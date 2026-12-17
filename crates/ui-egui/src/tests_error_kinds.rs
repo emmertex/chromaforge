@@ -331,8 +331,8 @@ fn a_print_of_too_many_photos_is_refused_not_cut() {
     h.app.run("module.print", json!({})).unwrap();
     let id = h.app.session.catalog.photos().next().unwrap().id;
     let max = lcc_print::job::MAX_PHOTOS;
-    h.app.session.selection.ids = vec![id; max + 1];
-    for (command, what) in [("printui.print", "a print"), ("printui.saveCreation", "a saved print")] {
+    for (command, what, max) in [("printui.print", "a print", max), ("printui.saveCreation", "a saved print", 5_000)] {
+        h.app.session.selection.ids = vec![id; max + 1];
         let e = h.app.run(command, json!({"destination": "printer", "name": "x"})).unwrap_err();
         assert!(e.contains(&format!("{} photos are selected and {what} takes at most {max}", max + 1)), "{command}: {e}");
     }
@@ -457,7 +457,7 @@ fn a_review_says_how_large_the_job_is() {
         triggers: vec![Trigger::Sheets],
     };
     let all = crate::panels::dialogs::print_review_lines(&review).join("\n");
-    for part in ["120 photos on 60 pages", "180 sheets", "7.9 m²", "every photo"] {
+    for part in ["Photos: 120. Pages: 60.", "180 sheets", "7.9 m²", "everything shown"] {
         assert!(all.contains(part), "{part}: {all}");
     }
     let file = Review { destination: lcc_print::job::Destination::Pdf, sheets: 60, paper_area_mm2: 0, whole_library: false, ..review };
@@ -481,4 +481,78 @@ fn a_print_below_its_resolution_says_so() {
     assert!(last["warnings"].to_string().contains("below the resolution"), "{last}");
     let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
     assert!(shown.contains("1 warning") && shown.contains("below the resolution"), "{shown}");
+}
+
+/// What can't be done is refused before anything is asked: a printer address that is none, a job the computer can't
+/// hold, a photo that isn't there; and an error after the yes is said.
+#[test]
+fn nothing_is_asked_about_a_print_that_cannot_run() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-order");
+    let path = dir.join("x.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "printer", "job": {"dpi": 72}}})).unwrap();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    h.app.session.selection.ids = vec![id; 51];
+
+    // large enough to be asked about
+    let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p"})).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NeedsConfirmation, "{e}");
+    assert_eq!(e.data.as_ref().unwrap()["sheets"], 51, "{e}");
+    let e = h.app.run_typed("printui.print", json!({"printer": "not a printer"})).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Other, "the address comes first: {e}");
+    let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p", "ids": [id.0, u64::MAX]})).unwrap_err();
+    assert!(e.message.contains("no photo"), "{e}");
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let many = vec![id.0; 201];
+    for (command, params) in [
+        ("printui.print", json!({"destination": "pdf", "path": path, "ids": many})),
+        ("export.contactSheet", json!({"path": path, "columns": 1, "rows": 1, "ids": many})),
+        ("print.render", json!({"path": path, "template": "1 Large, Letter", "ids": many})),
+    ] {
+        let e = h.app.run_typed(command, params).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ResourceLimit, "{command} is refused before it is asked about: {e}");
+    }
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+
+    // a yes to figures that have changed since asks again, with the new ones
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf"}})).unwrap();
+    h.app.session.selection.ids = vec![id; 201];
+    assert_eq!(h.app.run("printui.print", json!({"path": path})).unwrap()["dialog"], "printReview");
+    h.app
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": true}, "layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}}))
+        .unwrap();
+    h.app.session.selection.ids = vec![id];
+    h.app.pending_review.as_mut().unwrap().1["ids"] = json!(vec![id.0; 300]);
+    h.step();
+    for confirm in ["button", "control"] {
+        if confirm == "button" {
+            assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+            h.step();
+        } else {
+            h.app.pending_review.as_mut().unwrap().1["ids"] = json!(vec![id.0; 400]);
+            assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+        }
+        let Some(Dialog::PrintReview { review }) = &h.app.ui.dialog else { panic!("{confirm}: {:?}", h.app.ui.dialog) };
+        assert_eq!(review.pages, if confirm == "button" { 300 } else { 400 }, "{confirm}");
+        assert!(!dir.join("x.pdf").exists(), "{confirm}");
+    }
+    h.app.ui.dialog = None;
+    h.app
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": false}, "layout": {"singleImage": {"grid": {"rows": 1, "cols": 1}}}}}))
+        .unwrap();
+
+    // the yes, then something is wrong: it is said
+    h.app.session.selection.ids = vec![id; 201];
+    assert_eq!(h.app.run("printui.print", json!({"path": path})).unwrap()["dialog"], "printReview");
+    h.app.print.busy = true;
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    h.step();
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains("already running"), "{shown:?}");
+    assert_eq!(h.app.ui.dialog, None);
 }
