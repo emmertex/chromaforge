@@ -374,6 +374,9 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     m.iso = m.iso.or(src.iso);
     m.image_number = m.image_number.or(src.image_number);
     m.mechanical_shutter_count = m.mechanical_shutter_count.or(src.mechanical_shutter_count);
+    if m.camera_notes.is_none() {
+        m.camera_notes.clone_from(&src.camera_notes);
+    }
     m.flash = m.flash.or(src.flash);
     m.exposure_bias = m.exposure_bias.or(src.exposure_bias);
     m.gps = m.gps.or(src.gps);
@@ -903,6 +906,7 @@ mod tests {
             info.meta.maker_serial = "2000123".into();
             info.meta.image_number = Some(4321);
             info.meta.mechanical_shutter_count = Some(1234);
+            info.meta.camera_notes = Some(Box::new(lcc_meta::CameraNotes { burst_group: Some(7), ..Default::default() }));
             for had in [range, ""] {
                 ph.meta.lens = had.into();
                 let ops = fill_missing_meta(PhotoId(1), &ph, &info);
@@ -912,6 +916,7 @@ mod tests {
                     (name, "2000123", Some(4321), Some(1234))
                 );
                 assert_eq!((meta.profile_lens(), meta.camera_serial.as_str()), (range, ""), "profiles and bodies go as before");
+                assert_eq!(meta.camera_notes, info.meta.camera_notes);
             }
             ph.meta = info.meta.clone();
             ph.meta.lens = "My lens".into();

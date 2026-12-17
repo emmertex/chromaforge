@@ -45,7 +45,7 @@ Reads focus data for previously imported libraries on launch without full-file r
 - **Cipher (`0x94xx`):** Bytes `p < 249` encode as `p³ mod 249` (249–255 unchanged); bijective mod `249 = 3 × 83`, inverted via lookup table.
 
 ### Nikon Z (`crates/meta/src/focus_nikon.rs`)
-- **Bodies:** `Z 5`, `Z 7`, `Z 7_2`, `Z 9`, `Z6_3` (`NIKON_MODELS`). Z 9, Z6_3 and Z 7 bytes read directly; boxes drawn on camera JPEGs for all five, 12 of them portrait Z 9 shots. Z 6, Z 6II, Z 8, Z f, Z 50 and the rest are omitted until their files are checked.
+- **Bodies:** `Z 5`, `Z 6`, `Z 6_2`, `Z 7`, `Z 7_2`, `Z 8`, `Z 9`, `Z6_3`, `Z f`, `Z fc`, `Z 30`, `Z 50` (`NIKON_MODELS`). Every record version read (`0300`, `0301`, `0400`, `0401`) has an off-centre box checked on a picture. The samples of `Z 6_2`, `Z f` and `Z 50` (CC0, raw.pixls.us) focus on the centre, so for those three the position read is checked against ExifTool and not an off-centre box. `Z 6` samples are Medium and Small raws; no raw taken in a DX crop on a full-frame body has been checked. `ZR` (version `0402`, only manual-focus files seen), `Z50_2`, `Z5_2` and the rest are omitted until their files are checked.
 - **Record:** maker-note `0x00b7` AFInfo2, versions `0300`/`0301` and `0400`/`0401`, not enciphered; offsets in the module docs. `0x0007` FocusMode gives the mode.
 - **No point:** manual focus (`MANUAL`: the camera still records a parked frame), no coordinates (nothing focused on, or only a set of grid points), zero size, centre outside the image.
 - **Not covered:** DSLRs (phase-detect records point numbers, not positions). DX crop mode on a Z body has not been checked against a file.

@@ -80,7 +80,7 @@
 //! | 28 | checksummed records in the v4 store: every JSON value carries a CRC32 over table, key and value, so a bit flipped on disk is caught on open and on import (issue #1903); upgrading seals the older records in the same transaction | `crate::sealed` (store layout, no new field) |
 //! | 29 | a folder made in the app is listed in Folders before a photo is in it (issue #2000) | `FolderRecord.kept` |
 //! | 30 | the colour noise reduction of process V14 filters the sensor's noise, measured once per raw file by its decode and kept with the photo and its virtual copies | `Op::SetSensorNoise`, `Photo.sensor_noise` |
-//! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, and the serial and lens name it states | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
+//! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a

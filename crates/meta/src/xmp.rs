@@ -1190,6 +1190,7 @@ mod tests {
             mechanical_shutter_count: None,
             maker_note_serial: None,
             maker_note_lens: None,
+            camera_notes: None,
             maker_note_iso: None,
             make: Some("Maker & Sons".into()),
             model: Some("X <1>".into()),

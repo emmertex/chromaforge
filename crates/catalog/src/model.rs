@@ -297,6 +297,10 @@ pub struct Meta {
     /// The mechanical shutter's own count, where the body records one. As [`Meta::image_number`]. Catalog format 31.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_shutter_count: Option<u32>,
+    /// The settings and readings a Nikon body recorded for this frame, shown in the Info panel. Boxed: most photos
+    /// have none. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_notes: Option<Box<lcc_meta::CameraNotes>>,
     /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
     /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
     /// [`Meta::camera_serial`] and the file name. Catalog format 31.

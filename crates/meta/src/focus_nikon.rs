@@ -3,7 +3,8 @@
 //!
 //! Tag identities, offsets and area names come from the public ExifTool tag-name documentation and
 //! `Image/ExifTool/Nikon.pm` (Nikon AFInfo2V0300 and V0400 tables). Confirmed on real Z 9, Z6_3 and Z 7 NEFs
-//! (bytes read directly) and against ExifTool's output as a black box on Z 5 and Z 7_2 ones.
+//! (bytes read directly) and against ExifTool's output as a black box on Z 5, Z 7_2 and Z 8 ones,
+//! and on CC0 samples (raw.pixls.us) from Z 6, Z 6_2, Z f, Z fc, Z 30 and Z 50.
 //!
 //! | Offset | Value |
 //! |---|---|
@@ -29,7 +30,7 @@ pub(crate) const AF_INFO2: u16 = 0x00b7;
 
 /// Bodies whose boxes have been checked on real files. Another body may store the same version differently: it shows
 /// no focus point until its files are checked. Named as after `NIKON ` in the Exif Model.
-pub const NIKON_MODELS: &[&str] = &["Z 5", "Z 7", "Z 7_2", "Z 9", "Z6_3"];
+pub const NIKON_MODELS: &[&str] = &["Z 30", "Z 5", "Z 50", "Z 6", "Z 6_2", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z6_3"];
 
 /// Whether `name` (an Exif Model, `NIKON Z 9`, or a camera as the catalog names it, make then model) is one of
 /// [`NIKON_MODELS`].
@@ -206,10 +207,10 @@ mod tests {
         for model in NIKON_MODELS {
             assert!(model_verified(&format!("NIKON {model}")) && model_verified(&format!("NIKON CORPORATION NIKON {model}")), "{model}");
         }
-        for other in ["NIKON Z 8", "NIKON Z 6", "NIKON D850", "Z 9", "SONY Z 9", "NIKON Z 90", "", "NIKON "] {
+        for other in ["NIKON ZR", "NIKON Z50_2", "NIKON D850", "Z 9", "SONY Z 9", "NIKON Z 90", "", "NIKON "] {
             assert!(!model_verified(other), "{other}");
         }
-        assert_eq!(point("NIKON Z 8", 1, "AF-C", &record(b"0400", 197, 1, GOOD)), None);
+        assert_eq!(point("NIKON ZR", 1, "AF-C", &record(b"0400", 197, 1, GOOD)), None);
     }
 
     #[test]

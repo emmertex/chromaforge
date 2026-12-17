@@ -77,6 +77,7 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         source_colour: None,
         image_number: m.image_number,
         mechanical_shutter_count: m.mechanical_shutter_count,
+        camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -2168,9 +2169,15 @@ pub(crate) mod tests {
             maker_note_iso: Some(50),
             image_number: Some(4321),
             mechanical_shutter_count: Some(1234),
+            camera_notes: Some(Box::new(lcc_meta::CameraNotes { active_d_lighting: Some(3), roll_degrees: Some(-1.5), ..Default::default() })),
             ..Default::default()
         };
         let meta = super::meta_of(&m).0;
+        assert_eq!(meta.camera_notes, m.camera_notes);
+        // the catalog keeps them, and a record without them reads back with none
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<lcc_catalog::Meta>(&json).unwrap().camera_notes, m.camera_notes);
+        assert!(!serde_json::to_string(&super::meta_of(&lcc_meta::Metadata::default()).0).unwrap().contains("camera_notes"));
         assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso), ("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR", "2000123", Some(50)));
         assert_eq!((meta.image_number, meta.mechanical_shutter_count), (Some(4321), Some(1234)));
         assert_eq!((meta.camera_serial.as_str(), meta.profile_lens()), ("", "70.0-300.0 mm f/4.5-6.3"));

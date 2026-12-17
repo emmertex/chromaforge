@@ -22,9 +22,11 @@
 //!
 //! **LensData.** A four-digit version, then a block that from `0201` on is enciphered from byte 4, with a key made of the
 //! body's serial number and its image number. Layouts read: `0100` (D100, D1X), `0101` (D70, D2H), `0201`–`0203`
-//! (D2X, D200, D300, D3) and `0204` (D5, D500, D810, D850, D7000, D90). Not read: `0400`–`0403` (Nikon 1, no files
-//! to check) and `0800`–`0802` (Z bodies, which write the lens name in Exif). Of the block only the seven bytes that
-//! identify the lens are read; exit pupil, apertures, focus position and distance and focal length are not kept.
+//! (D2X, D200, D300, D3), `0204` (D5, D500, D810, D850, D7000, D90) and `0800`–`0802` (Z bodies, which write the name of
+//! most lenses in Exif but not of every F-mount lens on an adapter; there the seven bytes are all zero for a lens of
+//! the Z mount's own kind). Not read: `0400`–`0403` (Nikon 1, no files to check), and of a Z block the part that
+//! describes a Z-mount lens. Of the block only the seven bytes that identify an F-mount lens are read; exit pupil,
+//! apertures, focus position and distance and focal length are not kept.
 //!
 //! Tag identities, layouts, the cipher and its two tables are from `Image/ExifTool/Nikon.pm` of ExifTool 13.44
 //! (Copyright 2003-2025 Phil Harvey; GPL-1.0-or-later or the Artistic License, used here under the GPL; see `NOTICE`).
@@ -76,6 +78,7 @@ pub(crate) fn read_maker_note(m: &mut Metadata, exif: Option<&Ifd>, order: lcc_t
     let recorded = count(ifd, SHUTTER_COUNT);
     m.maker_note_lens = lens_name(ifd, serial.as_deref(), recorded, m.model.as_deref()).map(str::to_string);
     m.maker_note_iso = iso(ifd);
+    m.camera_notes = crate::nikon_notes::read(ifd, mn.order, m.model.as_deref(), serial.as_deref(), recorded);
     m.maker_note_serial = serial.or_else(|| text(ifd, SERIAL_NUMBER_D2H));
     m.image_number = recorded.filter(|&c| c != NO_COUNT);
     m.mechanical_shutter_count = count(ifd, MECHANICAL_SHUTTER_COUNT).filter(|&c| c > 0 && c != NO_COUNT);
@@ -131,6 +134,7 @@ fn lens_layout(version: &[u8]) -> Option<(usize, bool)> {
         b"0101" => Some((0x0b, false)),
         b"0201" | b"0202" | b"0203" => Some((0x0b, true)),
         b"0204" => Some((0x0c, true)),
+        b"0800" | b"0801" | b"0802" => Some((0x0d, true)),
         _ => None,
     }
 }
@@ -156,7 +160,7 @@ fn lens_name(ifd: &Ifd, serial: Option<&str>, count: Option<u32>, model: Option<
 
 /// The cipher's serial key (only its low byte counts): the serial number when it is all digits; else a constant that
 /// depends on the body.
-fn serial_key(serial: &str, model: Option<&str>) -> u8 {
+pub(crate) fn serial_key(serial: &str, model: Option<&str>) -> u8 {
     if !serial.is_empty() && serial.bytes().all(|b| b.is_ascii_digit()) {
         serial.bytes().fold(0u8, |n, d| n.wrapping_mul(10).wrapping_add(d.wrapping_sub(b'0')))
     } else if model.is_some_and(|m| m.trim().ends_with(" D50")) {
@@ -167,7 +171,7 @@ fn serial_key(serial: &str, model: Option<&str>) -> u8 {
 }
 
 /// Undo (or apply: it is its own inverse) Nikon's cipher over a block, from its first enciphered byte.
-fn decrypt(block: &mut [u8], serial_key: u8, count: u32) {
+pub(crate) fn decrypt(block: &mut [u8], serial_key: u8, count: u32) {
     let [a, b, c, d] = count.to_le_bytes();
     let at = |table: &[u8; 256], i: u8| table.get(usize::from(i)).copied().unwrap_or(0);
     let ci = at(&XLAT_SERIAL, serial_key);
@@ -278,7 +282,7 @@ mod tests {
     #[test]
     fn every_layout_names_the_lens_and_fills_the_rest() {
         let (id, name) = NIKON_LENS_IDS[NIKON_LENS_IDS.len() / 2];
-        for version in [b"0100", b"0101", b"0201", b"0202", b"0203", b"0204"] {
+        for version in [b"0100", b"0101", b"0201", b"0202", b"0203", b"0204", b"0800", b"0801", b"0802"] {
             for (serial, count) in [("2000123", 4321), ("2000000", 0x0102_0304)] {
                 let m = read_exif(&file("NIKON D500", full(version, id, serial, count), Vec::new()));
                 assert_eq!(m.maker_note_lens.as_deref(), Some(name), "{version:?}");
@@ -296,7 +300,7 @@ mod tests {
         tags[3] = (SHUTTER_COUNT, Value::Long(vec![4322]));
         assert_eq!(lens(tags), None, "another count is another key");
         let mut tags = full(b"0204", id, "2000123", 4321);
-        tags[2] = (LENS_DATA, Value::Undefined(b"0802 and then whatever follows".to_vec()));
+        tags[2] = (LENS_DATA, Value::Undefined(b"0900 and then whatever follows".to_vec()));
         assert_eq!(lens(tags), None);
         // exactly long enough is enough
         let mut tags = full(b"0204", id, "2000123", 4321);
@@ -362,6 +366,23 @@ mod tests {
             [lens_layout(b"0100"), lens_layout(b"0101"), lens_layout(b"0203"), lens_layout(b"0204")],
             [Some((6, false)), Some((11, false)), Some((11, true)), Some((12, true))]
         );
+    }
+
+    /// A Z body with a Z-mount lens leaves the F-mount part of its block all zeros: no lens is read from it.
+    #[test]
+    fn a_z_block_without_f_mount_data_names_nothing() {
+        let mut block = b"0800".to_vec();
+        block.resize(0x50, 0);
+        decrypt(&mut block[4..], serial_key("2000123", None), 4321);
+        for lens_type in [0, 0x0e, 0xff] {
+            let tags = vec![
+                (SERIAL_NUMBER, Value::Ascii("2000123".into())),
+                (LENS_TYPE, Value::Byte(vec![lens_type])),
+                (LENS_DATA, Value::Undefined(block.clone())),
+                (SHUTTER_COUNT, Value::Long(vec![4321])),
+            ];
+            assert_eq!(read_exif(&file("NIKON Z 9", tags, Vec::new())).maker_note_lens, None, "{lens_type:#04x}");
+        }
     }
 
     /// An unchipped lens names no lens, so its range still shows.

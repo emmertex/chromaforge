@@ -65,6 +65,16 @@ pub fn rows(preset: &str) -> Vec<Row> {
         Recorded("imageNumber", "Image Number"),
         Recorded("mechanicalShutterCount", "Mechanical Shutter Count"),
         Focus,
+        Recorded("pictureControl", "Picture Control"),
+        Recorded("activeDLighting", "Active D-Lighting"),
+        Recorded("shootingMode", "Shooting Mode"),
+        Recorded("burstGroup", "Burst Group"),
+        Recorded("focusDistance", "Focus Distance"),
+        Recorded("afFineTune", "AF Fine-Tune"),
+        Recorded("rollAngle", "Roll Angle"),
+        Recorded("pitchAngle", "Pitch Angle"),
+        Recorded("timeZone", "Time Zone"),
+        Recorded("daylightSaving", "Daylight Saving"),
     ];
     let mut v = match preset {
         "exif" => {
@@ -160,6 +170,23 @@ pub fn rows(preset: &str) -> Vec<Row> {
     v
 }
 
+/// One per-frame value of a Nikon body, in the camera's own words; `key` is its row's.
+fn camera_note(n: &lcc_meta::CameraNotes, key: &str) -> Option<String> {
+    match key {
+        "pictureControl" => n.picture_control.clone(),
+        "activeDLighting" => n.active_d_lighting_text(),
+        "shootingMode" => n.shooting_mode_text(),
+        "burstGroup" => n.burst_group.map(|g| g.to_string()),
+        "focusDistance" => n.focus_distance_text(),
+        "afFineTune" => n.af_fine_tune_text(),
+        "rollAngle" => n.roll_text(),
+        "pitchAngle" => n.pitch_text(),
+        "timeZone" => n.time_zone_text(),
+        "daylightSaving" => n.daylight_saving.map(|yes| crate::i18n::tr(if yes { "Yes" } else { "No" }).to_string()),
+        _ => None,
+    }
+}
+
 pub fn value(p: &Photo, key: &str) -> String {
     let m = &p.meta;
     match key {
@@ -208,6 +235,8 @@ pub fn value(p: &Photo, key: &str) -> String {
         "lens" => m.lens.clone(),
         "imageNumber" => m.image_number.map(|n| n.to_string()).unwrap_or_default(),
         "mechanicalShutterCount" => m.mechanical_shutter_count.map(|n| n.to_string()).unwrap_or_default(),
+        "pictureControl" | "activeDLighting" | "shootingMode" | "burstGroup" | "focusDistance" | "afFineTune" | "rollAngle" | "pitchAngle"
+        | "timeZone" | "daylightSaving" => m.camera_notes.as_deref().and_then(|n| camera_note(n, key)).unwrap_or_default(),
         "format" => p.format.to_uppercase(),
         "fileSize" => human_size(p.file_size),
         "videoDuration" | "frameRate" | "codec" | "resolution" | "audio" | "trim" => video_value(p, key),
@@ -1314,6 +1343,45 @@ mod tests {
         let some = [with(1, Some(0), Some(7)), with(2, Some(0), None)];
         assert_eq!(common(&some, "imageNumber").as_deref(), Some("0"));
         assert_eq!(common(&some, "mechanicalShutterCount"), None, "mixed");
+    }
+
+    /// The per-frame rows: each shows its recorded value in the camera's words, and none shows for a photo without it.
+    #[test]
+    fn nikon_frame_values_show_only_when_recorded() {
+        let keys = [
+            "pictureControl",
+            "activeDLighting",
+            "shootingMode",
+            "burstGroup",
+            "focusDistance",
+            "afFineTune",
+            "rollAngle",
+            "pitchAngle",
+            "timeZone",
+            "daylightSaving",
+        ];
+        let plain = [Arc::new((*photo(1)).clone())];
+        for key in keys {
+            assert!(rows("exif").iter().any(|r| matches!(r, Row::Recorded(k, _) if *k == key)), "{key}");
+            assert_eq!(common(&plain, key).as_deref(), Some(""), "{key}");
+        }
+        let mut p = (*photo(2)).clone();
+        p.meta.camera_notes = Some(Box::new(lcc_meta::CameraNotes {
+            picture_control: Some("STANDARD".into()),
+            active_d_lighting: Some(0),
+            shooting_mode: Some(1),
+            burst_group: Some(1234),
+            focus_distance_m: Some(2.5),
+            af_fine_tune: Some(2),
+            af_fine_tune_adjust: Some(0),
+            roll_degrees: Some(-3.5),
+            pitch_degrees: Some(12.0),
+            time_zone_minutes: Some(-300),
+            daylight_saving: Some(true),
+        }));
+        let with = [Arc::new(p)];
+        let shown: Vec<String> = keys.iter().map(|k| common(&with, k).unwrap_or_default()).collect();
+        assert_eq!(shown, ["STANDARD", "Off", "Continuous", "1234", "2.50 m", "On (2), 0", "-3.5°", "12.0°", "-05:00", "Yes"]);
     }
 
     #[test]

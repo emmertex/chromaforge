@@ -34,6 +34,7 @@ mod legacy;
 pub mod mrw;
 mod nikon;
 mod nikon_lens_ids;
+mod nikon_notes;
 mod psd;
 pub mod tags;
 mod xmp;
@@ -52,6 +53,7 @@ pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
 pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
+pub use nikon_notes::CameraNotes;
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
     CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
@@ -289,6 +291,9 @@ pub struct Metadata {
     pub maker_note_lens: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker_note_iso: Option<u32>,
+    /// The settings and readings a Nikon body records per frame. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_notes: Option<Box<CameraNotes>>,
     /// Fujifilm in-camera film recipe from the MakerNote. Not written back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuji_recipe: Option<FujiRecipe>,
@@ -337,6 +342,7 @@ impl Metadata {
             maker_note_serial,
             maker_note_lens,
             maker_note_iso,
+            camera_notes,
             software,
             lens_make,
             lens_model,
