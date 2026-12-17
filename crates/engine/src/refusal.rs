@@ -88,6 +88,7 @@ pub fn test_error(params: &serde_json::Value) -> crate::EngineError {
                 sheets: 120,
                 paper_area_mm2: 7_484_400,
                 whole_library: false,
+                reduced: 0,
                 triggers: vec![lcc_print::review::Trigger::Sheets, lcc_print::review::Trigger::Photos],
             },
             msg: msg("confirm this print"),
@@ -130,7 +131,7 @@ mod tests {
         assert_eq!(
             e.wire_data().unwrap(),
             json!({"destination": "printer", "photos": 120, "pages": 120, "sheets": 120, "paperAreaMm2": 7_484_400,
-                "wholeLibrary": false, "triggers": ["sheets", "photos"]})
+                "wholeLibrary": false, "reduced": 0, "triggers": ["sheets", "photos"]})
         );
         assert_eq!(crate::diag_outcome(&e), lcc_diag::Outcome::Cancelled);
         assert_eq!(crate::diag_outcome(&refused("resourceLimit")), lcc_diag::Outcome::Failed);

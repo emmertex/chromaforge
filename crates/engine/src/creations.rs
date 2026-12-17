@@ -200,7 +200,7 @@ pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutp
 }
 
 /// A warning when some photo would have to be rendered larger than one can be, so prints below `dpi`.
-fn below_resolution(doc: &Document, dpi: f32) -> Option<String> {
+fn below_resolution(doc: &Document, dpi: f32) -> u64 {
     let k = dpi / lcc_layout::PT_PER_INCH;
     let mut over: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for c in doc.pages.iter().flat_map(|p| &p.cells) {
@@ -213,7 +213,11 @@ fn below_resolution(doc: &Document, dpi: f32) -> Option<String> {
             }
         }
     }
-    let n = over.len();
+    over.len() as u64
+}
+
+fn below_resolution_warning(doc: &Document, dpi: f32) -> Option<String> {
+    let n = below_resolution(doc, dpi);
     (n > 0).then(|| format!("{n} photo(s) print below the resolution asked for: a photo is rendered at most {MAX_SIDE} pixels on its long side"))
 }
 
@@ -286,8 +290,15 @@ pub fn precheck_job(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOut
     budget.ledger.precheck(JobClass::Render, need, &budget.machine, budget.override_bytes).map_err(PrepareError::Refusal)
 }
 
-/// The review a print of `doc` is confirmed with, or `None` for one small enough to run unasked.
-pub fn review_of(s: &Session, doc: &Document, destination: lcc_print::job::Destination, copies: u32, basis: SelectionBasis) -> Option<Review> {
+/// The review a print of `doc` at `dpi` is confirmed with, or `None` for one small enough to run unasked.
+pub fn review_of(
+    s: &Session,
+    doc: &Document,
+    dpi: f32,
+    destination: lcc_print::job::Destination,
+    copies: u32,
+    basis: SelectionBasis,
+) -> Option<Review> {
     let photos: std::collections::HashSet<&str> = doc
         .pages
         .iter()
@@ -305,6 +316,7 @@ pub fn review_of(s: &Session, doc: &Document, destination: lcc_print::job::Desti
         pages: doc.pages.len() as u64,
         library_size: s.catalog.photos().count() as u64,
         basis,
+        reduced: below_resolution(doc, dpi),
         area_limit_mm2: s.print_confirm_area_mm2,
     })
 }
@@ -365,7 +377,7 @@ pub fn prepare_jobs_depth(
         infos.insert(key.clone(), photo_info(photo));
         jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
     }
-    Ok(Prepared { jobs, infos, claim, warning: below_resolution(doc, dpi) })
+    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi) })
 }
 
 /// Runs the jobs from [`prepare_jobs`].
@@ -534,7 +546,7 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let destination = if pdf { lcc_print::job::Destination::Pdf } else { lcc_print::job::Destination::Jpeg };
         let named = p.get("ids").is_some() || p.get("document").is_some() || !s.selection.ids.is_empty();
         let basis = if named { SelectionBasis::Selection } else { SelectionBasis::AllVisible };
-        if let Some(review) = review_of(s, &doc, destination, 1, basis) {
+        if let Some(review) = review_of(s, &doc, at, destination, 1, basis) {
             precheck_job(&doc, at, OutputDepth::U8, output, &budget).map_err(|e| render_refused(c, e))?;
             confirmed(p, Some(review)).map_err(|e| match e {
                 EngineError::Other(msg) => bad(c, msg),
@@ -930,7 +942,7 @@ fn admit_contact_sheet(s: &mut Session, p: &Value, budget: &JobBudget) -> Result
         .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
     let basis =
         if p.get("ids").is_some() || p.get("id").is_some() || !s.selection.ids.is_empty() { SelectionBasis::Selection } else { SelectionBasis::One };
-    confirmed(p, review_of(s, &doc, lcc_print::job::Destination::Pdf, 1, basis))?;
+    confirmed(p, review_of(s, &doc, settings.job.dpi, lcc_print::job::Destination::Pdf, 1, basis))?;
     Ok((doc, settings, photos))
 }
 
@@ -1414,8 +1426,9 @@ mod tests {
     #[test]
     fn a_photo_over_the_render_limit_is_said() {
         // 120 in at 100 dpi is 12,000 px, the most one render is; a little more prints below the resolution
-        assert_eq!(below_resolution(&square(1, 120.0), 100.0), None);
-        let over = below_resolution(&square(2, 120.0), 100.1).unwrap();
+        assert_eq!((below_resolution(&square(1, 120.0), 100.0), below_resolution_warning(&square(1, 120.0), 100.0)), (0, None));
+        assert_eq!(below_resolution(&square(2, 120.0), 100.1), 2);
+        let over = below_resolution_warning(&square(2, 120.0), 100.1).unwrap();
         assert!(over.starts_with("2 photo(s)") && over.contains("12000"), "{over}");
     }
 

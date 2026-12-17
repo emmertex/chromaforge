@@ -200,6 +200,7 @@
   "Photo {n} has no valid pixel-shift frame number": "La photo {n} n’a pas de numéro de vue Pixel Shift valide",
   "Photo {n} lacks camera or exposure information that the other photos have": "La photo {n} n’a pas les informations d’appareil ou d’exposition que les autres photos ont",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Les photos de {folder} vont dans la collection « Camera Roll - nom de cet appareil ».",
+  "Photos printing below the resolution asked for: {count}.": "Photos imprimées sous la résolution demandée : {count}.",
   "Photos: {photos}. Pages: {pages}.": "Photos : {photos}. Pages : {pages}.",
   "Picks to unflag: {n}": "Retenues à déflaguer : {n}",
   "Pixel Shift: {reason}": "Pixel Shift : {reason}",

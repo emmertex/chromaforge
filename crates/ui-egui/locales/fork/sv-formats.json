@@ -219,6 +219,7 @@
   "Photo {n} has no valid pixel-shift frame number": "Foto {n} har inget giltigt Pixel Shift-bildnummer",
   "Photo {n} lacks camera or exposure information that the other photos have": "Foto {n} saknar kamera- eller exponeringsuppgifter som de andra fotona har",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Bilder i {folder} hamnar i samlingen ”Camera Roll - den här enhetens namn”.",
+  "Photos printing below the resolution asked for: {count}.": "Foton som skrivs ut under begärd upplösning: {count}.",
   "Photos: {photos}. Pages: {pages}.": "Foton: {photos}. Sidor: {pages}.",
   "Picks to unflag: {n}": "Val att avflagga: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",

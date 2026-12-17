@@ -239,6 +239,7 @@
   "Photo {n} has no valid pixel-shift frame number": "ფოტოს {n} არ აქვს Pixel Shift-ის სწორი კადრის ნომერი",
   "Photo {n} lacks camera or exposure information that the other photos have": "ფოტოს {n} აკლია კამერის ან ექსპოზიციის ინფორმაცია, რომელიც დანარჩენ ფოტოებს აქვს",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "{folder}-ის ფოტოები გადადის კოლექციაში „Camera Roll - ამ მოწყობილობის სახელი“.",
+  "Photos printing below the resolution asked for: {count}.": "მოთხოვნილ გარჩევადობაზე დაბლა დასაბეჭდი ფოტოები: {count}.",
   "Photos: {photos}. Pages: {pages}.": "ფოტოები: {photos}. გვერდები: {pages}.",
   "Picks to unflag: {n}": "ნიშნის მოსახსნელი არჩეულები: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",

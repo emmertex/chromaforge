@@ -1197,7 +1197,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
         CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution"))
     };
     lcc_engine::creations::precheck_job(&doc, dpi, depth, output, &budget).map_err(refused)?;
-    let review = lcc_engine::creations::review_of(&app.session, &doc, settings.destination.clone(), settings.job.copies, basis);
+    let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
     lcc_engine::creations::confirmed(p, review)?;
     let path = match settings.destination {
         Destination::Printer => String::new(),

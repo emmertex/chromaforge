@@ -28,6 +28,8 @@ pub struct Review {
     pub paper_area_mm2: u64,
     /// Changes the wording only.
     pub whole_library: bool,
+    /// Distinct photos that will print below the resolution asked for.
+    pub reduced: u64,
     /// Sorted, each once.
     pub triggers: Vec<Trigger>,
 }
@@ -64,6 +66,8 @@ pub struct ReviewInput {
     pub pages: u64,
     pub library_size: u64,
     pub basis: SelectionBasis,
+    /// Distinct photos that will print below the resolution asked for.
+    pub reduced: u64,
     pub area_limit_mm2: u64,
 }
 
@@ -100,6 +104,7 @@ pub fn review(input: &ReviewInput) -> Option<Review> {
         pages: input.pages,
         sheets,
         paper_area_mm2,
+        reduced: input.reduced,
         whole_library: input.basis == SelectionBasis::AllVisible || (input.photos > 0 && input.photos == input.library_size),
         triggers,
     })
@@ -126,6 +131,7 @@ mod tests {
             pages: 1,
             library_size: 1_000_000,
             basis: SelectionBasis::Selection,
+            reduced: 0,
             area_limit_mm2: CONFIRM_AREA_MM2,
         }
     }
@@ -183,6 +189,7 @@ mod tests {
             Review { sheets: 52, ..shown.clone() },
             Review { photos: 2, ..shown.clone() },
             Review { paper_area_mm2: 1, ..shown.clone() },
+            Review { reduced: 1, ..shown.clone() },
             Review { destination: Destination::Pdf, ..shown.clone() },
             Review { triggers: vec![], ..shown.clone() },
         ] {

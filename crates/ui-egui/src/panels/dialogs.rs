@@ -5956,6 +5956,9 @@ pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<Stri
         let area = format!("{:.1}", review.paper_area_mm2 as f64 / 1e6);
         lines.push(crate::i18n::tr_format!("About {area} m² of paper.", area = area));
     }
+    if review.reduced > 0 {
+        lines.push(crate::i18n::tr_format!("Photos printing below the resolution asked for: {count}.", count = review.reduced));
+    }
     if review.whole_library {
         lines.push(crate::i18n::tr("This takes in everything shown, not a few chosen photos.").to_string());
     }

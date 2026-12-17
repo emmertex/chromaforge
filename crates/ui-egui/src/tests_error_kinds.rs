@@ -454,13 +454,14 @@ fn a_review_says_how_large_the_job_is() {
         sheets: 180,
         paper_area_mm2: 7_900_000,
         whole_library: true,
+        reduced: 3,
         triggers: vec![Trigger::Sheets],
     };
     let all = crate::panels::dialogs::print_review_lines(&review).join("\n");
-    for part in ["Photos: 120. Pages: 60.", "180 sheets", "7.9 m²", "everything shown"] {
+    for part in ["Photos: 120. Pages: 60.", "180 sheets", "7.9 m²", "below the resolution asked for: 3.", "everything shown"] {
         assert!(all.contains(part), "{part}: {all}");
     }
-    let file = Review { destination: lcc_print::job::Destination::Pdf, sheets: 60, paper_area_mm2: 0, whole_library: false, ..review };
+    let file = Review { destination: lcc_print::job::Destination::Pdf, sheets: 60, paper_area_mm2: 0, whole_library: false, reduced: 0, ..review };
     assert_eq!(crate::panels::dialogs::print_review_lines(&file).len(), 1);
 }
 

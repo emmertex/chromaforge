@@ -204,6 +204,7 @@
   "Photo {n} has no valid pixel-shift frame number": "写真 {n} には有効なピクセルシフトのコマ番号がありません",
   "Photo {n} lacks camera or exposure information that the other photos have": "写真 {n} には、ほかの写真にあるカメラまたは露出の情報がありません",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "{folder} の写真はコレクション「Camera Roll - このデバイスの名前」に入ります。",
+  "Photos printing below the resolution asked for: {count}.": "指定した解像度より低くプリントされる写真：{count}。",
   "Photos: {photos}. Pages: {pages}.": "写真：{photos}。ページ：{pages}。",
   "Picks to unflag: {n}": "フラグを外す採用写真: {n}",
   "Pixel Shift: {reason}": "ピクセルシフト: {reason}",

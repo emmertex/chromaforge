@@ -209,6 +209,7 @@
   "Photo {n} has no valid pixel-shift frame number": "Fotografie {n} nemá platné číslo snímku Pixel Shift",
   "Photo {n} lacks camera or exposure information that the other photos have": "Fotografii {n} chybí údaje o fotoaparátu nebo expozici, které mají ostatní fotografie",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Fotky ve složce {folder} jdou do sbírky „Camera Roll - název tohoto zařízení“.",
+  "Photos printing below the resolution asked for: {count}.": "Fotografie tištěné pod požadovaným rozlišením: {count}.",
   "Photos: {photos}. Pages: {pages}.": "Fotografie: {photos}. Stránky: {pages}.",
   "Picks to unflag: {n}": "Vybrané k odznačení: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",

@@ -204,6 +204,7 @@
   "Photo {n} has no valid pixel-shift frame number": "照片 {n} 沒有有效的像素位移影格編號",
   "Photo {n} lacks camera or exposure information that the other photos have": "照片 {n} 缺少其他照片具有的相機或曝光資訊",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "{folder} 中的照片會放入收藏集「Camera Roll - 此裝置名稱」。",
+  "Photos printing below the resolution asked for: {count}.": "將以低於要求解析度列印的照片：{count}。",
   "Photos: {photos}. Pages: {pages}.": "照片：{photos}。頁數：{pages}。",
   "Picks to unflag: {n}": "將取消標記的選用相片：{n}",
   "Pixel Shift: {reason}": "像素位移：{reason}",

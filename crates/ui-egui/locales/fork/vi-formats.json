@@ -235,6 +235,7 @@
   "Photo {n} has no valid pixel-shift frame number": "Ảnh {n} không có số khung hình Pixel Shift hợp lệ",
   "Photo {n} lacks camera or exposure information that the other photos have": "Ảnh {n} thiếu thông tin máy ảnh hoặc phơi sáng mà các ảnh khác có",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Ảnh trong {folder} được đưa vào bộ sưu tập “Camera Roll - tên thiết bị này”.",
+  "Photos printing below the resolution asked for: {count}.": "Ảnh in dưới độ phân giải yêu cầu: {count}.",
   "Photos: {photos}. Pages: {pages}.": "Ảnh: {photos}. Trang: {pages}.",
   "Picks to unflag: {n}": "Ảnh chọn sẽ bỏ cờ: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",

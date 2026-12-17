@@ -204,6 +204,7 @@
   "Photo {n} has no valid pixel-shift frame number": "Foto {n} hat keine gültige Pixel-Shift-Bildnummer",
   "Photo {n} lacks camera or exposure information that the other photos have": "Foto {n} fehlen Kamera- oder Belichtungsangaben, die die anderen Fotos haben",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Fotos in {folder} kommen in die Sammlung „Camera Roll - Name dieses Geräts“.",
+  "Photos printing below the resolution asked for: {count}.": "Fotos unterhalb der gewünschten Auflösung: {count}.",
   "Photos: {photos}. Pages: {pages}.": "Fotos: {photos}. Seiten: {pages}.",
   "Picks to unflag: {n}": "Auswahlen zum Entfernen der Markierung: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",

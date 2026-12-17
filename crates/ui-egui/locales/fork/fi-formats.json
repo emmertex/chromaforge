@@ -215,6 +215,7 @@
   "Photo {n} has no valid pixel-shift frame number": "Valokuvalla {n} ei ole kelvollista Pixel Shift -kuvanumeroa",
   "Photo {n} lacks camera or exposure information that the other photos have": "Valokuvalta {n} puuttuvat kameran tai valotuksen tiedot, jotka muilla valokuvilla on",
   "Photos in {folder} go into the collection “Camera Roll - this device's name”.": "Kansion {folder} kuvat menevät kokoelmaan ”Camera Roll - tämän laitteen nimi”.",
+  "Photos printing below the resolution asked for: {count}.": "Pyydettyä tarkkuutta alemmalla tarkkuudella tulostuvat kuvat: {count}.",
   "Photos: {photos}. Pages: {pages}.": "Kuvia: {photos}. Sivuja: {pages}.",
   "Picks to unflag: {n}": "Liputuksen poistettavat valinnat: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
