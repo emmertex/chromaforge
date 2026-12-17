@@ -267,7 +267,7 @@ fn a_menu_command_on_a_very_large_selection_says_what_was_left_out() {
     let ids: Vec<lcc_catalog::PhotoId> = (0..many)
         .map(|i| {
             let id = h.app.session.catalog.alloc_photo_id();
-            let source = lcc_catalog::Source::File { path: format!("no/such/{i}.jpg").into() };
+            let source = lcc_catalog::Source::File { path: format!("no/such/{i}.jpg") };
             let photo = lcc_catalog::Photo::new(id, source, "p.jpg", "JPEG", 6, 4, "2026-10-09T00:00:00");
             h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
             id
