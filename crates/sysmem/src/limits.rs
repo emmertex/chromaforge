@@ -53,6 +53,39 @@ pub fn available() -> Option<u64> {
     }
 }
 
+/// The system's `MemAvailable` alone (bytes), with no cgroup headroom (Linux/Android only): a second, independent
+/// check beside [`available`], never a figure to size by.
+pub fn mem_available() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        meminfo_bytes(&read(Path::new("/proc/meminfo")).unwrap_or_default(), "MemAvailable")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// The pressure-stall file that speaks for this process (Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn pressure_file() -> Option<PathBuf> {
+    pressure_file_of(cgroup_limit().is_some(), own_dirs())
+}
+
+/// Without a memory limit, the system's file. Under one, the system's says nothing about the limit: the process's own
+/// cgroup v2 file, and nothing where the limit is a v1 one (which has no such file).
+#[cfg(any(target_os = "linux", test))]
+fn pressure_file_of(limited: bool, dirs: &[CgroupDir]) -> Option<PathBuf> {
+    if !limited {
+        return Some(PathBuf::from("/proc/pressure/memory"));
+    }
+    if dirs.iter().any(|d| d.v1) {
+        return None;
+    }
+    // (deepest first: the first is the process's own)
+    Some(dirs.first()?.path.join("memory.pressure"))
+}
+
 pub fn cgroup_memory() -> CgroupMemory {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -407,6 +440,19 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_stall_file_is_the_systems_without_a_limit_and_the_own_cgroups_under_one() {
+        let dir = |path: &str, v1| CgroupDir { path: PathBuf::from(path), v1 };
+        let system = Some(PathBuf::from("/proc/pressure/memory"));
+        assert_eq!(pressure_file_of(false, &[]), system);
+        assert_eq!(pressure_file_of(false, &[dir("/c/a", true)]), system);
+        let v2 = [dir("/c/a/b", false), dir("/c/a", false)];
+        assert_eq!(pressure_file_of(true, &v2), Some(PathBuf::from("/c/a/b/memory.pressure")));
+        assert_eq!(pressure_file_of(true, &[dir("/c/a", true)]), None);
+        assert_eq!(pressure_file_of(true, &[dir("/u/a", false), dir("/m/a", true)]), None, "hybrid: the limit is v1's");
+        assert_eq!(pressure_file_of(true, &[]), None);
+    }
 
     #[test]
     fn limit_files_parse_numbers_and_treat_max_and_garbage_as_no_limit() {
