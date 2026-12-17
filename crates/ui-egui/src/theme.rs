@@ -811,6 +811,7 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
                 s.spacing.icon_width = d.icon_width;
                 s.spacing.icon_width_inner = d.icon_width_inner;
                 s.spacing.icon_spacing = d.icon_spacing;
+                s.spacing.scroll = d.scroll;
             });
         }
     }
