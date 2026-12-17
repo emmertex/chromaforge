@@ -8,6 +8,7 @@
 
 use egui::{Align, Color32, ColorImage, CornerRadius, Painter, RawInput, Rect, Ui, pos2, vec2};
 
+use super::forms::{Column, Foot, Part};
 use super::paint;
 use super::parts::{Draw, Mark, Text};
 use super::rows::{Item, Row, Tail, Thumb};
@@ -21,6 +22,7 @@ const CELL: f32 = 156.0;
 const CONDITIONS: [&str; 7] = ["Normal", "Hover", "Pressed", "Focused, typing", "Selected", "Disabled", "Error"];
 pub const CONTROLS_W: f32 = 12.0 + NAMES + 12.0 + 7.0 * CELL;
 pub const SLIDERS_W: f32 = 3.0 * 450.0;
+pub const WINDOWS_W: f32 = 1044.0;
 pub const LISTS_W: f32 = 12.0 + 2.0 * (268.0 + 12.0) + 504.0 + 12.0 + 320.0 + 12.0;
 
 type SheetFn = fn(&Draw<'_>, &Ui) -> f32;
@@ -813,8 +815,133 @@ pub fn lists(d: &Draw<'_>, _ui: &Ui) -> f32 {
     bottom.max(y)
 }
 
-fn sheets() -> [(&'static str, f32, SheetFn); 3] {
-    [("parts-1", CONTROLS_W, controls), ("parts-2", SLIDERS_W, sliders), ("parts-3", LISTS_W, lists)]
+/// What windows need beyond the panels' parts: the kit's fourth parts sheet.
+pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
+    let g = d.s.grid;
+    let half = (WINDOWS_W - g.gutter) / 2.0;
+    let (x, w) = (g.margin, half - 2.0 * g.margin);
+    // a part's name; returns where the part starts
+    let title = |x: f32, y: f32, w: f32, text: &str| -> f32 {
+        d.text(Rect::from_min_size(pos2(x, y), vec2(w, g.control_h)), Align::Min, y + g.control_h / 2.0, d.strong(), text);
+        y + g.control_h + g.step
+    };
+
+    // ---- left ----
+    let y = title(x, g.pad, w, "Pages: chosen, hover, normal") + g.control_h;
+    let names = ["Performance", "Display", "Generative Fill", "Sync"];
+    d.tray_under_tabs(Rect::from_min_size(pos2(x, y), vec2(w, g.control_h)));
+    let cells = d.named_tab_cells([x, x + w], y, &names);
+    for i in (1..names.len()).chain([0]) {
+        if let (Some(cell), Some(name)) = (cells.get(i), names.get(i)) {
+            d.tab(*cell, i, y, name, i == 0, if i == 1 { State::Hover } else { State::Normal });
+        }
+    }
+
+    let y = title(x, y + g.control_h + g.pad, w, "Device: name and what it does now");
+    let devices = Rect::from_min_size(pos2(x, y), vec2(w, g.footer_h));
+    d.state_keys(devices, &[("Keypad", "Offline"), ("MIDI controllers", "Connected"), ("Tangent panels", "Coming later")], 1, "Coming later", |i| match i {
+        1 => State::Selected,
+        2 => State::Disabled,
+        _ => State::Normal,
+    });
+
+    let y = title(x, devices.bottom() + g.pad, w, "Table row");
+    let columns: [Column<'_>; 3] = [("Control", w / 3.0), ("Action", w / 3.0), ("Range", w / 3.0 - g.margin)];
+    let from = x + g.gutter;
+    let table = d.p.add(egui::Shape::Noop);
+    d.table_head(pos2(from, y + g.step), &columns);
+    let mut row = y + g.step + g.list_row;
+    let list = [x - g.step, w + 2.0 * g.step, from];
+    for (name, st) in [
+        ("Normal", State::Normal),
+        ("Hover", State::Hover),
+        ("Focused", State::Focused),
+        ("Selected", State::Selected),
+        ("Disabled", State::Disabled),
+    ] {
+        d.table_row(list, [row, g.list_row], &columns, &[name, "Exposure", "0 to 100 %"], st);
+        row += g.list_row;
+    }
+    d.p.set(table, paint::face(d.p, Rect::from_min_max(pos2(x, y), pos2(x + w, row + g.step)), d.round(), &d.s.tray));
+
+    let y = title(x, row + g.gutter, w, "Row on its way to another place");
+    let half_w = w / 2.0;
+    let place = d.p.add(egui::Shape::Noop);
+    for (i, name) in ["Weddings", "Portrait Clients", "Film Scans"].into_iter().enumerate() {
+        let at = y + g.step + i as f32 * g.list_row;
+        d.row(Rect::from_min_size(pos2(x - g.step, at), vec2(half_w, g.list_row)), &Row { icon: Some(Icon::Folder), name, ..Row::default() }, State::Normal);
+    }
+    let end = y + 2.0 * g.step + 3.0 * g.list_row;
+    d.p.set(place, paint::face(d.p, Rect::from_min_max(pos2(x, y), pos2(x + half_w - 2.0 * g.step, end)), d.round(), &d.s.tray));
+    d.drop_line(x + g.line, x + half_w - 2.0 * g.step - g.line, y + g.step + g.list_row);
+    d.lifted(pos2(x + half_w, y + g.list_row), half_w, &Row { icon: Some(Icon::Folder), name: "B&W", end: "4", ..Row::default() });
+
+    let y = title(x, end + g.pad, w, "Running job");
+    let left = d.job(pos2(x, y), w, "Exporting 412 photos", 0.43, "177 of 412, about 6 min left", State::Normal);
+
+    // ---- right ----
+    let rx = half + g.gutter;
+    let rw = half;
+    let y = title(rx + g.margin, g.pad, rw - 2.0 * g.margin, "File name made of blocks, and a field being typed in");
+    // the export form's wider label column
+    let mut cols = d.s.cols(rw);
+    cols.label_w = 136.0;
+    cols.control_x = cols.margin + cols.label_w + cols.gutter;
+    cols.control_w = rw - cols.control_x - cols.margin;
+    let control = |y: f32| Rect::from_min_size(pos2(rx + cols.control_x, y), vec2(cols.control_w, g.control_h));
+    let label = |y: f32, text: &str| {
+        d.label(&cols, rx, y + g.control_h / 2.0, text, d.s.ink);
+    };
+    label(y, "Name");
+    d.blocks(
+        control(y),
+        &[Part::Block("Couple"), Part::Word("-"), Part::Block("2026"), Part::Word("-"), Part::Block("0001")],
+        State::Normal,
+    );
+    let y = y + g.form_row;
+    label(y, "Couple");
+    d.field(control(y), "Smith-Jones", false, State::Focused);
+    let y = y + g.form_row;
+    d.more(rx + cols.control_x, Rect::from_min_size(pos2(rx + cols.control_x, y), vec2(cols.control_w, g.control_h)), "File size limit, HDR");
+    let mut y = y + g.control_h + g.pad;
+    for (name, says, st) in [("Size and sharpening", "Full size, no sharpening", State::Normal), ("Watermark", "Off", State::Hover)] {
+        let bar = Rect::from_min_size(pos2(rx, y), vec2(rw, g.header_h));
+        d.header(bar, name, false, st);
+        d.summary(bar, 257.0 - g.pad, says);
+        y += g.header_h;
+    }
+    let y = y + g.pad;
+
+    let room = rx + g.margin;
+    let rw_in = rw - 2.0 * g.margin;
+    let y = title(room, y, rw_in, "Changed since it was saved");
+    let line = Rect::from_min_size(pos2(room, y), vec2(rw_in, g.control_h));
+    d.dot(pos2(line.left() + g.step, line.center().y), d.s.ink);
+    d.text(line.with_min_x(line.left() + g.gutter), Align::Min, line.center().y, d.body(), "Client full size");
+
+    let y = title(room, line.bottom() + g.pad, rw_in, "Menu with named groups");
+    let items = [
+        Item::Head("Favorites"),
+        Item::Pick { name: "Craft Colour", keys: "", ticked: true, more: false, is: State::Normal },
+        Item::Line,
+        Item::Head("Recent"),
+        Item::Pick { name: "Warm Print", keys: "", ticked: false, more: false, is: State::Hover },
+    ];
+    d.menu(pos2(room, y), 4.0 * g.number_w, &items);
+
+    let y = title(room, y + d.menu_h(&items) + g.gutter, rw_in, "Window, its keys as wide as the longest");
+    let foot = Foot {
+        apart: Some(("Delete from Disk", State::Normal)),
+        keys: &[("Cancel", State::Normal)],
+        go: Some(("Remove from Catalog", State::Normal)),
+    };
+    let win = Rect::from_min_size(pos2(room, y), vec2(rw_in, g.header_h + g.gutter + g.footer_key + 2.0 * g.gutter + g.step));
+    d.window_keys(win, "Delete Photos", &foot);
+    left.max(win.bottom()) + g.gutter
+}
+
+fn sheets() -> [(&'static str, f32, SheetFn); 4] {
+    [("parts-1", CONTROLS_W, controls), ("parts-2", SLIDERS_W, sliders), ("parts-3", LISTS_W, lists), ("parts-4", WINDOWS_W, windows)]
 }
 
 #[cfg(test)]

@@ -46,6 +46,8 @@ pub struct Tail<'a> {
 #[derive(Clone, Copy)]
 pub enum Item<'a> {
     Line,
+    /// The name of the group below it.
+    Head(&'a str),
     Pick { name: &'a str, keys: &'a str, ticked: bool, more: bool, is: State },
 }
 
@@ -318,6 +320,12 @@ impl Draw<'_> {
         self.float(rect);
         let (mut y, mut open) = (rect.top() + g.step, rect.top());
         for item in items {
+            if let Item::Head(name) = *item {
+                let room = Rect::from_min_max(pos2(rect.left() + 1.5 * g.pad + g.tick + g.line, y), pos2(rect.right() - g.pad, y + g.control_h));
+                self.text(room, Align::Min, room.center().y, self.strong(), name);
+                y += g.control_h;
+                continue;
+            }
             let Item::Pick { name, keys, ticked, more, is } = *item else {
                 self.divider(rect.left() + g.line, rect.right() - g.line, y + g.step - g.line);
                 y += g.pad;
@@ -380,14 +388,7 @@ impl Draw<'_> {
     /// Returns the body.
     pub fn window(&self, rect: Rect, title: &str, keys: &[(&str, State)], go: (&str, State)) -> Rect {
         let g = &self.s.grid;
-        self.float(rect);
-        let bar = Rect::from_min_size(rect.min + vec2(g.line, g.line), vec2(rect.width() - 2.0 * g.line, g.header_h));
-        let face = Face { under: Color32::TRANSPARENT, ..self.s.header.normal };
-        self.face(bar, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, &face);
-        self.block(Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), g.line)), self.s.seam);
-        let t = Text { size: self.s.text.window, ..self.body() };
-        self.text(bar.shrink2(vec2(g.gutter - g.line, 0.0)).with_max_x(bar.right() - 3.0 * g.gutter), Align::Min, bar.center().y, t, title);
-        self.icon(pos2(bar.right() - g.gutter - g.tick / 2.0 + g.line, bar.center().y), g.icon, Icon::Close, self.s.icon);
+        let bar = self.window_bar(rect, title);
         let w = 2.0 * g.number_w;
         let low = rect.bottom() - g.gutter - g.footer_key;
         let mut x = rect.right() - g.gutter - w;
@@ -397,6 +398,20 @@ impl Draw<'_> {
             self.key(Rect::from_min_size(pos2(x, low), vec2(w, g.footer_key)), Mark::Text(name), *state);
         }
         Rect::from_min_max(pos2(rect.left() + g.gutter, bar.bottom() + g.gutter), pos2(rect.right() - g.gutter, low - g.gutter))
+    }
+
+    /// A window's float and title bar (with its close mark). Returns the bar.
+    pub fn window_bar(&self, rect: Rect, title: &str) -> Rect {
+        let g = &self.s.grid;
+        self.float(rect);
+        let bar = Rect::from_min_size(rect.min + vec2(g.line, g.line), vec2(rect.width() - 2.0 * g.line, g.header_h));
+        let face = Face { under: Color32::TRANSPARENT, ..self.s.header.normal };
+        self.face(bar, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, &face);
+        self.block(Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), g.line)), self.s.seam);
+        let t = Text { size: self.s.text.window, ..self.body() };
+        self.text(bar.shrink2(vec2(g.gutter - g.line, 0.0)).with_max_x(bar.right() - 3.0 * g.gutter), Align::Min, bar.center().y, t, title);
+        self.icon(pos2(bar.right() - g.gutter - g.tick / 2.0 + g.line, bar.center().y), g.icon, Icon::Close, self.s.icon);
+        bar
     }
 
     /// The keys at the end of a section's bar, from the right, joined.

@@ -9,6 +9,7 @@
 //! The look is on when the Compact layout is: [`active`]. Reading the style is one cheap call from any
 //! `Ui`: [`style_of`].
 
+pub mod forms;
 pub mod paint;
 pub mod parts;
 pub mod rows;

@@ -254,6 +254,9 @@ pub struct Style {
     pub window: Face,
     pub shadow: Color32,
     pub labels: [Color32; 5],
+    /// A thin line on the photo (a mask's outline, a handle): light, with a dark line either side.
+    pub guide: Color32,
+    pub guide_shade: Color32,
 }
 
 const GRID: Grid = Grid {
@@ -410,6 +413,8 @@ const CHARCOAL: Style = Style {
     window: Face::raised(0x36, 0x30, 0x10, 0x50, 0x10),
     shadow: Color32::from_black_alpha(0x78),
     labels: [rgb(0xc04545), rgb(0xc8a038), rgb(0x4e9a50), rgb(0x4678c4), rgb(0x8c5cb8)],
+    guide: Color32::WHITE,
+    guide_shade: Color32::from_black_alpha(0x90),
 };
 
 /// The look's style for a theme: built once, shared for the life of the app.
