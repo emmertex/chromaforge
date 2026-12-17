@@ -144,7 +144,7 @@ impl Module for WebModule {
         egui::ScrollArea::vertical().id_salt("web-settings-scroll").auto_shrink([false, false]).show(&mut col, |ui| {
             settings_column(ui, app, &mut st);
         });
-        if let Some(d) = crate::panels::side_handle(ui, col_rect, false, "web:settings", crate::state::RIGHT_WIDTH, col_max) {
+        if let Some(d) = crate::panels::side_handle(ui, col_rect, false, "web:settings", crate::state::RIGHT_WIDTH, col_max, false) {
             app.ui.set_side_width(false, d);
         }
         ui.allocate_rect(area, Sense::hover());

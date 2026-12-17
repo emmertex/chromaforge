@@ -95,11 +95,14 @@ use crate::LccApp;
 use crate::theme::Tokens;
 
 /// A drag of a side column's inner edge: the width it asks for (within the limits and leaving the photo area), and
-/// whether Shift was held (nothing acts on it yet: [`crate::UiState::set_side_width`] stores only the dragged column).
+/// whether Shift was held while the other column is shown too (then [`crate::UiState::set_side_width`] gives both
+/// columns the width).
 #[derive(Clone, Copy, Debug)]
 pub struct SideDrag {
     pub width: f32,
     pub shift: bool,
+    /// The other column is shown too, so a Shift-drag has one to mirror to.
+    pub both: bool,
 }
 
 /// Show a side column of `width` (in [`crate::UiState`], which survives navigation and restarts) taking the `left` or
@@ -130,7 +133,7 @@ pub fn side_column(
         add(&mut content);
         ui.allocate_rect(inner, egui::Sense::hover());
     });
-    side_handle(ui, col, left, id, limits, max)
+    side_handle(ui, col, left, id, limits, max, pair.is_some())
 }
 
 /// The widest a side column may be: with the other column shown too (`pair`: the width both share, the photo area
@@ -165,7 +168,8 @@ pub fn side_rect(area: &mut Rect, left: bool, width: f32, limits: crate::state::
 
 /// The drag of a side column's inner edge, `col` from [`side_rect`]: a module whose contents reach the column's inner
 /// edge calls it after drawing them, so the handle is the later widget and takes the drag.
-pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: crate::state::PanelWidth, max: f32) -> Option<SideDrag> {
+/// `both`: the module shows the other column too, so holding Shift while dragging sets both to the width.
+pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: crate::state::PanelWidth, max: f32, both: bool) -> Option<SideDrag> {
     let edge_x = if left { col.right() } else { col.left() };
     let handle = Rect::from_min_max(pos2(edge_x - 3.0, col.top()), pos2(edge_x + 3.0, col.bottom()));
     let pid = egui::Id::new(id).with("__resize");
@@ -183,7 +187,7 @@ pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: c
     }
     let x = ui.ctx().pointer_interact_pos()?;
     let outer = if left { x.x - col.left() } else { col.right() - x.x };
-    outer.is_finite().then(|| SideDrag { width: outer.round().clamp(limits.min, max.max(limits.min)), shift: ui.input(|i| i.modifiers.shift) })
+    outer.is_finite().then(|| SideDrag { width: outer.round().clamp(limits.min, max.max(limits.min)), shift: ui.input(|i| i.modifiers.shift), both })
 }
 
 /// The HUD toasts at the bottom centre of the canvas: the newest where a single toast always was, the older ones
