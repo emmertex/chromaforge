@@ -1,0 +1,65 @@
+# The new look: parts for screen builders
+
+Code: `crates/ui-egui/src/look/`. The look is on when the Compact - Dense layout is (`look::active(ctx)`); Classic and
+Modern draw as before. Read the style from any `Ui` with `look::style_of(ui)` (one lookup). Gallery of every part in
+every condition: `LOOK_GALLERY_DIR=<folder> cargo test -p lcc-ui-egui look::gallery` writes `parts-1/2/3.png`
+(plus `-2x`, and `-midnight`, `-silver`, `-paper`).
+
+Two ways to use a part:
+
+- **Ready-made** (`look::parts::*`, `look::rows::*`): you give a rectangle and an id; it reads the pointer, paints and
+  returns the `Response`. Ids are any `Hash + Debug` value; register your widget id with `widgets::register` as usual.
+- **Painter** (`Draw`): `let d = look::Draw::of(ui);` then `d.key(rect, mark, state)`. You own the interaction; use it
+  when a widget has its own (sliders, thumbnails with drag, text fields).
+
+`Is` says what the part knows about itself: `PLAIN`, `CHOSEN` (selected), `OFF` (disabled), `Is::when(enabled)`.
+`State` is `Normal, Hover, Pressed, Focused, Selected, Disabled`. `Mark` is `Text(&str)`, `Icon(Icon, name)`,
+`Both(Icon, text)`, `Chip(colour, name)`. Sizes come from `style.grid`; do not type numbers that can be seen.
+Columns for a panel of width `w`: `style.cols(w)` gives margin 12, label 70, gutter 12, control, number 44, track.
+
+| Part | Function | Arguments | When to use | Example |
+|---|---|---|---|---|
+| Key (button, tool) | `parts::key` | `ui, rect, id, Mark, Is` | Any raised button | `parts::key(ui, r, "auto", Mark::Text("Auto"), PLAIN).clicked()` |
+| Default key (blue) | `parts::go` | `ui, rect, id, text, Is` | The one key Enter presses | `parts::go(ui, r, "ok", "Export", PLAIN)` |
+| Joined keys, tool strip, flags, labels | `parts::segments` | `ui, rect, id, &[Mark], chosen, enabled` -> `Option<usize>` | One choice of a few | `parts::segments(ui, r, "mode", &[Mark::Text("HSL"), Mark::Text("Color")], Some(0), true)` |
+| Joined keys in rows | `parts::array` | `ui, rect, id, &[&[Mark]], chosen, enabled` | A grid of choices | `parts::array(ui, r, "grid", &[&a, &b], None, true)` |
+| Tabs on a card | `parts::tabs` | `ui, [from, to], card_top, id, &[&str], chosen` -> `Option<usize>` | Mixer / Point Color style tabs | `parts::tabs(ui, [x0, x1], top, "tabs", &["Mixer", "Points"], 0)` |
+| Section header | `parts::header` | `ui, rect (grid.header_h), id, title, open, Is` | Collapsing section bar | `parts::header(ui, r, "basic", "Basic", open, PLAIN).clicked()` |
+| Drop-down (the face) | `parts::dropdown` | `ui, rect, id, text, Is` | Choice from a list; open the list with `rows::menu` | `parts::dropdown(ui, r, "profile", "Craft Colour", PLAIN)` |
+| Tick box | `parts::tick` / `tick_as` / `check` | `ui, left, y, id, text, strong, &mut bool, Is`; `check(ui, &mut bool, text)` for a row of its own | Yes/no; `tick_as` takes a mark (tick, `Minus` for mixed, none) | `parts::check(ui, &mut on, "Original Photo")` |
+| Radio | `parts::radio` | `ui, left, y, id, text, on, Is` | One of several, exactly one holds | `parts::radio(ui, x, y, "sel", "Selected photos", on, PLAIN)` |
+| Switch | `parts::switch` | `ui, rect, id, name, &mut bool, Is` | An on/off that acts at once | `parts::switch(ui, r, "snap", "Snap", &mut on, PLAIN)` |
+| Number | `parts::number` | `ui, cell, id, text, Is` | The face of a value; the edit is yours | `parts::number(ui, cell, "n", "+12", PLAIN)` |
+| Text field | `parts::field` | `ui, rect, id, text, hint, Is` | Sunken one-line text (draw the `TextField` inside) | `parts::field(ui, r, "name", "Album", false, PLAIN)` |
+| Search | `parts::search` | `ui, rect, id, text, hint, Is` | Sunken search box | `parts::search(ui, r, "q", "", "Search photos", PLAIN)` |
+| Prompt | `parts::prompt` | `ui, rect, id, text, hint, Is` | Several lines (height `d.prompt_h(lines)`) | `parts::prompt(ui, r, "p", "", "What should be there", PLAIN)` |
+| Error on a field | `Draw::alarm` | `rect, advice` | Outline a field that holds a bad value | `d.alarm(field, "Type 0 to 100")` |
+| Stars | `parts::stars` | `ui, rect, id, lit, under, Is` | Rating | `parts::stars(ui, r, "rate", 3, 0, PLAIN)` |
+| Chip (keyword) | `parts::chip` | `ui, at, id, text, Is` | A word with a cross | `parts::chip(ui, pos, "kw", "Harbour", PLAIN)` |
+| Type badge / count | `Draw::badge` | `right, y, text` | RAW, JPG, 3 | `d.badge(x, y, "RAW")` |
+| Slider (panel) | `widgets::slider` | unchanged: `ui, spec, value, enabled, label` | Every develop control; draws track with trail from default and Bold wheel when dense | `widgets::slider(ui, spec, v, true, None)` |
+| Slider (own interaction) | `Draw::slider` | `cols, row, label, stops, rest, at, moved, state, number` | A slider outside `widgets::slider` | `d.slider(&cols, row, "Hue", &stops, Some(0.5), 0.7, true, State::Normal, "+36")` |
+| Card (sunken tray, group name) | `rows::card` | `ui, Option<name>, add` | A group of sliders or rows | `rows::card(ui, Some("Presence"), \|ui\| { ... })` |
+| Trailing tray | `parts::under` / `fill_under` | `ui` / `ui, place, rect` | Fill a tray once its height is known | `let p = parts::under(ui); ...; parts::fill_under(ui, p, r)` |
+| List, tree, drive, preset, history, mask row | `rows::row` | `ui, rect, id, &Row, Is` | Any row; `Row` has depth, fold, icon, tick, picture, name, end, tail, quiet | `rows::row(ui, r, id, &Row { name: "2026", fold: Some(true), ..Row::default() }, PLAIN)` |
+| Row tail (star, eye, link) | `rows::tail` | `ui, rect, id, index, name` | Click answer of a tail icon | `rows::tail(ui, r, id, 0, "Hide").clicked()` |
+| Thumbnail cell (flag style A, active border) | `rows::thumbnail` | `ui, rect, id, &Thumb, active, picture, Is` | Library grid, filmstrip, Import | `rows::thumbnail(ui, r, id, &thumb, active, &\|p, r\| draw(p, r), PLAIN)` |
+| Scroll bar | `rows::scroll` | `ui, lane, id, [from, to]` | A list or strip longer than its room | `rows::scroll(ui, lane, "sb", [0.1, 0.4])` |
+| Menu | `Draw::menu` / `menu_h` | `at, width, &[Item]` -> top of the open item | Menus and drop-down lists | `d.menu(pos, 220.0, &items)` |
+| Tooltip | `Draw::tip` | `at, text, keys` | What a part is for | `d.tip(pos, "Pick on photo", "T")` |
+| Notice / error | `Draw::notice` | `at, width, alarm, [title, line], action` -> bottom | Message over the photo | `d.notice(pos, 320.0, false, ["Moved", ""], "Undo")` |
+| Progress | `Draw::progress` | `rect, share` | A running job | `d.progress(bar, 0.43)` |
+| Divider | `parts::divider` | `ui, x0, x1, y` | Between parts of a window or menu | `parts::divider(ui, x0, x1, y)` |
+| Window frame | `rows::window_frame` / `menu_frame` | `&Style` -> `egui::Frame` | Dialog / popup frame | `rows::window_frame(look::style_of(ui)).show(ui, ...)` |
+| Window with title bar and keys | `Draw::window` | `rect, title, &[(name, State)], (go, State)` -> body | Painted dialog (the gallery) | `d.window(r, "New Collection", &[("Cancel", State::Normal)], ("Create", State::Normal))` |
+| On-photo pick | `Icon::PhotoTarget` | with `parts::key(.., Mark::Icon(Icon::PhotoTarget, name), ..)` | Pick a point or area on the photo; white balance keeps `Icon::Picker` | `Mark::Icon(Icon::PhotoTarget, "Pick on photo")` |
+
+Existing app widgets keep their names, signatures and registered ids and call the look when it is on:
+`widgets::{text_button, segments, segmented, icon_segmented, icon_button, section_header, divider, slider}`,
+`button::Button` (Primary is the blue key, Secondary a key), `dialog_frame::{form_check, checkbox}` and
+`panels::edit::sub_title`. Raw `ui.checkbox`, `selectable_label` and `ComboBox` take the look's faces through egui
+visuals (`theme::apply_compact`).
+
+Other themes: Midnight, Silver and Paper derive their faces from their tokens with the same rule (light from above:
+raised parts light on top with a shadow under, sunken parts dark on top with a light lip). Ask `style.dark` when a
+colour must differ.

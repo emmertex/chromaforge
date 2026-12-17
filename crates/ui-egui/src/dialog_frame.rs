@@ -286,14 +286,15 @@ pub fn help(ui: &mut Ui, text: &str) {
 pub fn form_check(ui: &mut Ui, id: &str, value: &mut bool, label: &str) -> bool {
     let label = crate::i18n::tr(label).to_string();
     in_control_column(ui, |ui| {
-        let r = ui.checkbox(value, label);
+        let r = if crate::look::active(ui.ctx()) { crate::look::parts::check(ui, value, &label) } else { ui.checkbox(value, label) };
         crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
         r.changed()
     })
 }
 
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
-    in_control_column(ui, |ui| ui.checkbox(value, text))
+    let text = text.into();
+    in_control_column(ui, |ui| if crate::look::active(ui.ctx()) { crate::look::parts::check(ui, value, text.text()) } else { ui.checkbox(value, text) })
 }
 
 pub fn note(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {

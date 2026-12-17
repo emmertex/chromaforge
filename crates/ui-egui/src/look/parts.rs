@@ -874,3 +874,16 @@ pub fn fill_under(ui: &Ui, place: egui::layers::ShapeIdx, rect: Rect) {
     let d = Draw::of(ui);
     ui.painter().set(place, paint::face(d.p, rect, d.round(), &d.s.tray));
 }
+
+/// A tick box with its name on a row of its own, as wide as the room it is given: a click flips `value`
+/// (and marks the response changed). The one tick for dialogs, settings and panels.
+pub fn check(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
+    let s = super::style_of(ui);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), s.grid.tick_row), Sense::hover());
+    let id = ui.auto_id_with(("look-check", text));
+    let mut resp = tick(ui, row.left(), row.center().y, id, text, false, value, PLAIN);
+    if resp.clicked() {
+        resp.mark_changed();
+    }
+    resp
+}

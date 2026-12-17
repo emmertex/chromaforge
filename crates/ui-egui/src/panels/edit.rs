@@ -989,19 +989,13 @@ pub(crate) fn camera_profile_options(camera: &str) -> Vec<(String, String)> {
 pub fn sub_title(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
     if t.dense {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), crate::widgets::DENSE_ROW_H - 2.0), Sense::hover());
-        let left = r.left() + crate::widgets::PAD_L;
-        let right = r.right() - crate::widgets::PAD_R;
-        let mut job = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(title).to_string(), t.semibold(11.0), t.text_dim);
-        job.wrap =
-            egui::text::TextWrapping { max_width: (right - left).max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-        let g = ui.painter().layout_job(job);
-        let y = r.center().y + 2.0;
-        let text_right = left + g.size().x;
-        ui.painter().galley(pos2(left, y - g.size().y / 2.0), g, t.text_dim);
-        if right > text_right + 12.0 {
-            ui.painter().hline((text_right + 6.0)..=right, y.round() + 0.5, Stroke::new(1.0, t.text_dim.gamma_multiply(0.3)));
-        }
+        // Compact: a quiet caption (dim 11 pt) on the rows' left margin, a hairline after it to the
+        // right margin, so a group reads as one without a loud label (LAYOUT-DENSE, ported from OneSlips)
+        // the new look: the group's name at the head of the control column, no line after it
+        let s = crate::look::style_of(ui);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), s.grid.caption_first), Sense::hover());
+        let cols = s.cols(r.width());
+        crate::look::Draw::of(ui).caption(&cols, r.left(), r.top(), crate::i18n::tr(title));
         return;
     }
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
