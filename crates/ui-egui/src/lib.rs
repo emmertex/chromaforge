@@ -59,6 +59,7 @@ pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
+pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
 mod drop_overlay;
