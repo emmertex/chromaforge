@@ -364,6 +364,53 @@ fn a_second_click_on_fit_in_the_navigator_goes_back_to_the_grid() {
 }
 
 #[test]
+fn zoom_in_and_out_step_the_levels_and_set_the_percentage_choice() {
+    let (mut h, _) = library_grid();
+    run(&mut h, "view.detail", json!({}));
+    run(&mut h, "view.zoomLevel", json!({"level": "1:1"}));
+    run(&mut h, "view.zoomIn", json!({}));
+    assert_eq!(
+        (h.app.ui.zoom, h.app.ui.click_zoom, h.app.ui.zoom_list.as_str()),
+        (Zoom::Percent(200.0), 200.0, "2:1"),
+        "the step is the percentage choice"
+    );
+    run(&mut h, "view.zoomIn", json!({}));
+    assert_eq!((h.app.ui.zoom, h.app.ui.click_zoom), (Zoom::Percent(300.0), 300.0));
+    // a toggle now goes to Fit and back to the level the key stopped at
+    run(&mut h, "view.zoomToggle", json!({}));
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    run(&mut h, "view.zoomToggle", json!({}));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(300.0));
+    // out: 200%, then 100% (the 100% button: the list's own choice stays), then 66%
+    run(&mut h, "view.zoomOut", json!({}));
+    run(&mut h, "view.zoomOut", json!({}));
+    assert_eq!((h.app.ui.zoom, h.app.ui.click_zoom, h.app.ui.zoom_list.as_str()), (Zoom::Percent(100.0), 100.0, "2:1"));
+    run(&mut h, "view.zoomOut", json!({}));
+    assert_eq!(h.app.ui.zoom_list, "2:3");
+    assert!((h.app.ui.click_zoom - 66.67).abs() < 0.1, "{}", h.app.ui.click_zoom);
+}
+
+#[test]
+fn zoom_steps_from_fit_out_of_the_first_level_and_past_the_ends_keep_the_fill_choice() {
+    let (mut h, _) = library_grid();
+    run(&mut h, "view.detail", json!({}));
+    run(&mut h, "view.zoomLevel", json!({"level": "fill"}));
+    run(&mut h, "view.zoomOut", json!({}));
+    assert_eq!((h.app.ui.zoom, h.app.ui.zoom_fill), (Zoom::Fill, true), "out of Fill stays on the Fill choice");
+    run(&mut h, "view.zoomIn", json!({}));
+    assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "in from Fill reaches a level");
+    run(&mut h, "view.zoomLevel", json!({"level": "1:16"}));
+    run(&mut h, "view.zoomOut", json!({}));
+    assert_eq!((h.app.ui.zoom, h.app.ui.zoom_fill), (Zoom::Fill, true), "out of the first level, the Fill choice is kept");
+    run(&mut h, "view.zoomLevel", json!({"level": "16:1"}));
+    run(&mut h, "view.zoomIn", json!({}));
+    assert_eq!((h.app.ui.zoom, h.app.ui.click_zoom), (Zoom::Percent(1600.0), 1600.0), "1600% is the top");
+    run(&mut h, "view.navigate", json!({"zoom": {"percent": 150.0}}));
+    run(&mut h, "view.zoomIn", json!({}));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0), "from between levels, the next level up");
+}
+
+#[test]
 fn a_click_on_fit_in_a_loupe_opened_another_way_stays_in_the_loupe() {
     let (mut h, _) = library_grid();
     run(&mut h, "view.detail", json!({}));

@@ -1716,9 +1716,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 _ if id == "view.zoomOut" => crate::state::ZOOM_LEVELS[0].1,
                 _ => 25.0,
             };
-            app.ui.zoom = match crate::state::zoom_step(cur, id == "view.zoomIn") {
-                Some(p) => Zoom::Percent(p),
-                None => Zoom::Fit,
+            // the step is a choice in the zoom control: it lands on a level, which becomes the percentage
+            // choice (the control shows it, and a click then toggles to it); out of the first level is Fit
+            let level = crate::state::zoom_step(cur, id == "view.zoomIn")
+                .and_then(|p| crate::state::ZOOM_LEVELS.iter().find(|l| (l.1 - p).abs() < 0.01).map(|l| l.0));
+            // (out of the first level goes to the Fit/Fill choice, which the step leaves as it is)
+            app.ui.zoom = match level.and_then(|name| app.ui.choose_zoom_level(name)) {
+                Some(z) => z,
+                None => app.ui.fit_fill_target(),
             };
             Ok(Value::Null)
         }
