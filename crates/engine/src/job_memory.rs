@@ -310,7 +310,7 @@ pub fn gib_bytes(gib: f64) -> Option<u64> {
 /// The figure that replaces a render's grant: the one set in the session, else `<PREFIX>_RENDER_MEMORY`, else
 /// `also` (a job's own older variable). One that isn't a positive number is passed over.
 pub fn render_override(session: Option<u64>, also: Option<&str>) -> Option<u64> {
-    override_from(session, also, |name| lcc_brand::env(name))
+    override_from(session, also, lcc_brand::env)
 }
 
 fn override_from(session: Option<u64>, also: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Option<u64> {
