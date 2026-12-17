@@ -2501,6 +2501,7 @@
   "Optimize catalog after backing up": "Po zálohování optimalizovat katalog",
   "Optional: a chart photo under another light, such as tungsten, makes a dual-illuminant profile.": "Volitelné: fotografie terče pod jiným světlem, např. žárovkovým, vytvoří profil se dvěma osvětleními.",
   "Optional: where downloads go": "Volitelné: kam se ukládají stažené soubory",
+  "Or lower Memory for caches in Settings → Performance.": "Nebo v Nastavení → Výkon snižte hodnotu „Paměť pro mezipaměti“.",
   "Orientation Detection Status": "Stav zjišťování orientace",
   "Orientation classifier": "Klasifikátor orientace",
   "Orientation classifier fit cancelled": "Učení klasifikátoru orientace zrušeno",

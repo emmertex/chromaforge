@@ -89,7 +89,7 @@ fn binding(memory: Option<u64>, cgroup: CgroupMemory) -> Option<(u64, Option<u64
 /// The pressure-stall file that speaks for this process (Linux).
 #[cfg(target_os = "linux")]
 pub(crate) fn pressure_file() -> Option<PathBuf> {
-    pressure_file_of(cgroup_limit().is_some(), own_dirs())
+    pressure_file_of(binding_cgroup().is_some(), own_dirs())
 }
 
 /// Without a memory limit, the system's file. Under one, the system's says nothing about the limit: the process's own

@@ -2530,6 +2530,7 @@
   "Optimize Catalog": "优化目录",
   "Optimize catalog after backing up": "备份后优化目录",
   "Optional: where downloads go": "可选：下载文件存放位置",
+  "Or lower Memory for caches in Settings → Performance.": "或在“设置 → 性能”中调低“缓存内存”。",
   "Orientation Detection Status": "方向检测状态",
   "Orientation classifier": "方向分类器",
   "Orientation classifier fit cancelled": "已取消方向分类器拟合",

@@ -2571,6 +2571,7 @@
   "Optimize Catalog": "最佳化目錄",
   "Optimize catalog after backing up": "備份後最佳化目錄",
   "Optional: where downloads go": "選用：下載檔案存放位置",
+  "Or lower Memory for caches in Settings → Performance.": "或在「設定 → 效能」中調低「快取記憶體」。",
   "Orientation Detection Status": "方向偵測狀態",
   "Orientation classifier": "方向分類器",
   "Orientation classifier fit cancelled": "已取消方向分類器擬合",

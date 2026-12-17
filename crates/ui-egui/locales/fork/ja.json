@@ -2572,6 +2572,7 @@
   "Optimize Catalog": "カタログを最適化",
   "Optimize catalog after backing up": "バックアップ後にカタログを最適化",
   "Optional: where downloads go": "任意：ダウンロード先",
+  "Or lower Memory for caches in Settings → Performance.": "または、設定 → パフォーマンスで「キャッシュ用メモリ」を減らしてください。",
   "Orientation Detection Status": "向き判定の状態",
   "Orientation classifier": "向きの分類器",
   "Orientation classifier fit cancelled": "向きの分類器の学習をキャンセルしました",

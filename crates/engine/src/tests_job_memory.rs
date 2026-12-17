@@ -56,7 +56,7 @@ fn free_memory_only_takes_away_and_only_outside_a_container() {
     m.mem_available = Some(64 * GIB);
     assert_eq!(render(&m, 0), (16 * GIB, Basis::PoolShare), "never raises");
     m.mem_available = Some(GIB);
-    assert_eq!(render(&m, 0), (512 * MIB, Basis::MinimumGrant), "saturates at nothing, then the floor");
+    assert_eq!(render(&m, 0), (512 * MIB, Basis::FreeMemoryVeto), "saturates at nothing; the floor lifts it, the reason stays");
     m.mem_available = Some(0);
     m.container = Some(Container { limit: 16 * GIB, headroom: Some(12 * GIB) });
     assert_eq!(render(&m, 0).0, 12 * GIB, "a container's own headroom is the bound there");
@@ -137,18 +137,48 @@ fn close_other_apps_is_advised_only_when_they_are_the_reason() {
     let ledger = MemoryLedger::new();
     let advised = |m: MachineMemory| {
         let no = ledger.try_claim(JobClass::Render, 100 * GIB, "job", &m, None).unwrap_err();
-        (no.advice.contains(&Advice::CloseOtherApps), no.holder)
+        (no.advice.contains(&Advice::CloseOtherApps), no.advice.contains(&Advice::SmallerCache), no.holder)
     };
     let m = desktop(16);
-    assert_eq!(advised(m), (false, None), "the class's own share is what is short");
-    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Advisory)), (true, None));
-    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Trusted)), (true, Some(Holder::Pressure)));
+    assert_eq!(advised(m), (false, false, None), "the class's own share is what is short");
+    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Advisory)), (false, false, None), "a reading only reported");
+    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Trusted)), (true, false, Some(Holder::Pressure)));
     let mut free = m;
     free.mem_available = Some(2 * GIB);
-    assert_eq!(advised(free), (true, None));
+    assert_eq!(advised(free), (true, false, None));
+    free.mem_available = Some(GIB + GIB / 4);
+    assert_eq!(advised(free), (true, false, None), "also when the floor lifts the figure");
     let mut cache = m;
     cache.standing = 8 * GIB;
-    assert_eq!(advised(cache), (false, Some(Holder::CacheBudget { bytes: 8 * GIB })));
+    assert_eq!(advised(cache), (false, true, Some(Holder::CacheBudget { bytes: 8 * GIB })));
+}
+
+#[test]
+fn the_larger_holder_is_named() {
+    // caches set to fill the pool: a small job elsewhere is not what holds the memory
+    let ledger = MemoryLedger::new();
+    let mut m = desktop(64);
+    m.standing = 48 * GIB;
+    let _small = ledger.try_claim(JobClass::Render, 40 * MIB, "sheet", &m, None).unwrap();
+    let no = ledger.try_claim(JobClass::Render, GIB, "job", &m, None).unwrap_err();
+    assert_eq!(no.holder, Some(Holder::CacheBudget { bytes: 48 * GIB }));
+    let text = refusal_message("this sheet", "select fewer photos", &no);
+    assert!(text.contains("memory for caches") && !text.contains("other apps"), "{text}");
+}
+
+#[test]
+fn a_set_figure_comes_from_the_session_then_the_render_variable_then_the_jobs_own() {
+    let env = |name: &str| match name {
+        "RENDER_MEMORY" => Some("2".to_string()),
+        "OWN" => Some("3".to_string()),
+        "BAD" => Some("lots".to_string()),
+        _ => None,
+    };
+    assert_eq!(override_from(Some(7), Some("OWN"), env), Some(7));
+    assert_eq!(override_from(None, Some("OWN"), env), Some(2 * GIB));
+    assert_eq!(override_from(None, Some("OWN"), |n| (n == "OWN").then(|| "3".to_string())), Some(3 * GIB));
+    assert_eq!(override_from(None, None, |n| (n == "OWN").then(|| "3".to_string())), None);
+    assert_eq!(override_from(None, Some("BAD"), |n| env(n).filter(|_| n == "BAD")), None);
 }
 
 #[test]

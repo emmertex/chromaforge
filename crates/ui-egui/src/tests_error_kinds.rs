@@ -267,11 +267,17 @@ fn a_contact_sheet_too_large_is_explained_in_a_dialog() {
     assert_eq!(click["result"]["dialog"], "jobRefusal", "{click}");
     h.app.ui.dialog = None;
 
-    // from the contact sheet's dialog, with the path already chosen by a file dialog's answer
+    // from the contact sheet's dialog: OK asks where to save, and the file dialog's answer runs the command again
+    let answer = path.clone();
+    h.app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
     h.app.ui.dialog = Some(Dialog::ContactSheet { options: Default::default() });
     h.step();
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
-    h.step();
+    assert!(h.step_until(t, |h| matches!(h.app.ui.dialog, Some(Dialog::JobRefusal { .. }))), "{:?}", h.app.ui.dialog);
     assert!(!dir.join("sheet.pdf").exists(), "nothing was written");
     assert!(h.app.export.is_none(), "and nothing started");
 }

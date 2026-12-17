@@ -2597,6 +2597,7 @@
   "Optimize catalog after backing up": "Optimoi katalogi varmuuskopioinnin jälkeen",
   "Optional: a chart photo under another light, such as tungsten, makes a dual-illuminant profile.": "Valinnainen: värikarttakuva toisessa valossa, kuten hehkulampun valossa, tuottaa kahden valaistuksen profiilin.",
   "Optional: where downloads go": "Valinnainen: latausten sijainti",
+  "Or lower Memory for caches in Settings → Performance.": "Tai pienennä kohtaa ”Välimuistien muisti” kohdassa Asetukset → Suorituskyky.",
   "Orientation Detection Status": "Suunnan tunnistuksen tila",
   "Orientation classifier": "Suuntaluokittelija",
   "Orientation classifier fit cancelled": "Suuntaluokittelijan sovitus peruttiin",

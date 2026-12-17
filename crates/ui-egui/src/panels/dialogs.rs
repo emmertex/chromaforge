@@ -5941,6 +5941,9 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
     if refusal.advice.contains(&Advice::FewerPhotos) {
         lines.push(crate::i18n::tr("Select fewer photos, or use a bigger grid.").to_string());
     }
+    if refusal.advice.contains(&Advice::SmallerCache) {
+        lines.push(crate::i18n::tr("Or lower Memory for caches in Settings → Performance.").to_string());
+    }
     if refusal.advice.contains(&Advice::CloseOtherApps) {
         lines.push(crate::i18n::tr("Close other apps and try again.").to_string());
     }

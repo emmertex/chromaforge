@@ -2571,6 +2571,7 @@
   "Optimize Catalog": "Оптимизировать каталог",
   "Optimize catalog after backing up": "Оптимизировать каталог после копирования",
   "Optional: where downloads go": "Необязательно: куда сохранять загрузки",
+  "Or lower Memory for caches in Settings → Performance.": "Или уменьшите «Память для кэшей» в разделе «Настройки» → «Производительность».",
   "Orientation Detection Status": "Состояние определения ориентации",
   "Orientation classifier": "Классификатор ориентации",
   "Orientation classifier fit cancelled": "Обучение классификатора ориентации отменено",

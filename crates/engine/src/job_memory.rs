@@ -150,7 +150,12 @@ pub fn grant(class: JobClass, machine: &MachineMemory, claimed: u64, override_by
     }
     let floor = MIN_GRANT.min(total / 4);
     if grant.bytes < floor {
-        grant = Grant { bytes: floor, basis: Basis::MinimumGrant };
+        // the floor lifts the figure; a reason outside the pool stays, so that a refusal can still give it
+        let basis = match grant.basis {
+            Basis::PoolShare | Basis::AssumedTotal => Basis::MinimumGrant,
+            other => other,
+        };
+        grant = Grant { bytes: floor, basis };
     }
     // (a container wins over the floor: overcommitting there gets the process killed)
     if let Some(h) = headroom
@@ -245,17 +250,23 @@ impl MemoryLedger {
 fn refusal(class: JobClass, need: u64, grant: Grant, claimed: u64, machine: &MachineMemory) -> Refusal {
     let cap = class.cap(machine.total_or_assumed(), machine.android);
     let room = machine.pool().saturating_sub(machine.standing.saturating_add(claimed));
-    // what holds the memory, only where the pool (not a container or free memory) is what fell short
+    // what holds the memory, only where the pool (not a container or free memory) is what fell short: the larger of the
+    // running jobs and the caches
     let holder = match grant.basis {
         Basis::PoolReducedByPressure => Some(Holder::Pressure),
-        Basis::PoolShare | Basis::AssumedTotal | Basis::MinimumGrant if room < cap => {
-            Some(if claimed > 0 { Holder::Render { bytes: claimed } } else { Holder::CacheBudget { bytes: machine.standing } })
-        }
+        Basis::PoolShare | Basis::AssumedTotal | Basis::MinimumGrant if room < cap => Some(if claimed > 0 && claimed >= machine.standing {
+            Holder::Render { bytes: claimed }
+        } else {
+            Holder::CacheBudget { bytes: machine.standing }
+        }),
         _ => None,
     };
     let mut advice = vec![Advice::FewerPhotos, Advice::SmallerOutput];
-    let pressed = machine.pressure.is_some_and(|p| p.level != Pressure::Normal);
-    if grant.basis == Basis::FreeMemoryVeto || pressed {
+    if matches!(holder, Some(Holder::CacheBudget { .. })) {
+        advice.push(Advice::SmallerCache);
+    }
+    // (only pressure that is acted on, or free memory running out, is other apps' doing)
+    if grant.basis == Basis::FreeMemoryVeto || machine.trusted_pressure() != Pressure::Normal {
         advice.push(Advice::CloseOtherApps);
     }
     advice.push(Advice::RaiseOverride);
@@ -274,7 +285,13 @@ pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
         (None, Basis::FreeMemoryVeto) => ", as little memory is free".to_string(),
         (None, _) => String::new(),
     };
-    let close = if refusal.advice.contains(&Advice::CloseOtherApps) { "close other apps, " } else { "" };
+    let mut close = String::new();
+    if refusal.advice.contains(&Advice::SmallerCache) {
+        close.push_str("lower the memory for caches (app.memoryBudget), ");
+    }
+    if refusal.advice.contains(&Advice::CloseOtherApps) {
+        close.push_str("close other apps, ");
+    }
     format!(
         "{what} needs about {} MB of renders (this computer can give it {} MB{why}): {shrink}, {close}or set {}=<GiB> (or run \
          app.jobMemoryOverride) to allow more",
@@ -293,8 +310,12 @@ pub fn gib_bytes(gib: f64) -> Option<u64> {
 /// The figure that replaces a render's grant: the one set in the session, else `<PREFIX>_RENDER_MEMORY`, else
 /// `also` (a job's own older variable). One that isn't a positive number is passed over.
 pub fn render_override(session: Option<u64>, also: Option<&str>) -> Option<u64> {
-    let env = |name: &str| lcc_brand::env(name).and_then(|v| v.trim().parse::<f64>().ok()).and_then(gib_bytes);
-    session.or_else(|| env(RENDER_MEMORY_ENV)).or_else(|| also.and_then(env))
+    override_from(session, also, |name| lcc_brand::env(name))
+}
+
+fn override_from(session: Option<u64>, also: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let set = |name: &str| env(name).and_then(|v| v.trim().parse::<f64>().ok()).and_then(gib_bytes);
+    session.or_else(|| set(RENDER_MEMORY_ENV)).or_else(|| also.and_then(set))
 }
 
 /// What a job is admitted against: the ledger, the machine and the person's own figure.

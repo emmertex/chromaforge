@@ -40,7 +40,9 @@ pub enum Advice {
         free_bytes: u64,
     },
     RaiseOverride,
-    /// Only when pressure or another holder is the reason.
+    /// The caches are set to keep so much that little is left for a job.
+    SmallerCache,
+    /// Only when pressure or running short of free memory is the reason.
     CloseOtherApps,
 }
 
