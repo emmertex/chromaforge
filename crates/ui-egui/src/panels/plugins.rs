@@ -1662,8 +1662,11 @@ fn say_left_out(app: &mut LccApp, ctx: &egui::Context, v: &Value) -> bool {
         given = lcc_engine::cmd::plugins::MAX_BATCH,
         left = left
     );
-    if let Some(m) = v.get("message").and_then(Value::as_str) {
-        text = format!("{text} · {m}");
+    // the command's message, or what it answered when that was no object
+    let own = v.get("message").and_then(Value::as_str).map(str::to_string);
+    let own = own.or_else(|| v.get("result").map(|r| r.as_str().map_or_else(|| r.to_string(), str::to_string)));
+    if let Some(own) = own {
+        text = format!("{text} · {own}");
     }
     app.toast_error(ctx, text);
     true

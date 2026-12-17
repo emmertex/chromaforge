@@ -947,13 +947,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 /// A command's reply, with `selectionLeftOut` when the selection was larger than the plug-in was given.
 fn noting_left_out(mut reply: Value, selected: usize) -> Value {
     let left_out = selected.saturating_sub(lcc_plugins::MAX_BATCH);
-    // (a command that answers nothing still has this to say)
-    if left_out > 0 && reply.is_null() {
-        reply = json!({});
+    if left_out == 0 {
+        return reply;
     }
-    if left_out > 0
-        && let Some(o) = reply.as_object_mut()
-    {
+    // (a plug-in may answer any JSON: what is not an object is kept beside the note, as `result`)
+    reply = match reply {
+        Value::Object(o) => Value::Object(o),
+        Value::Null => json!({}),
+        other => json!({"result": other}),
+    };
+    if let Some(o) = reply.as_object_mut() {
         o.insert("selectionLeftOut".into(), json!(left_out));
     }
     reply
@@ -2763,7 +2766,7 @@ pub(crate) mod tests {
         let ids: Vec<u64> = std::iter::once(id).chain(1..=batch as u64).collect();
         let many = json!({"plugin": "test.pub", "field": "job", "value": "J-10", "ids": ids});
         let e = s.execute("plugin.setField", &many).unwrap_err().to_string();
-        assert!(e.contains("at most 10000 photos") && e.contains("10001 given"), "{e}");
+        assert!(e.contains("at most 10000 photos") && e.contains("10001 given") && e.contains("select fewer"), "{e}");
         assert_eq!(field(&mut s, json!(id))["value"], "J-9", "nothing written");
         assert!(s.execute("plugin.metadataFields", &json!({"ids": ids})).is_err());
         s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": "J-9", "ids": [id]})).unwrap();
@@ -2774,6 +2777,8 @@ pub(crate) mod tests {
         assert_eq!(noting_left_out(json!({"message": "m"}), batch + 1), json!({"message": "m", "selectionLeftOut": 1}));
         assert_eq!(noting_left_out(json!(null), batch + 1), json!({"selectionLeftOut": 1}));
         assert_eq!(noting_left_out(json!(null), batch), json!(null));
+        assert_eq!(noting_left_out(json!("done"), batch), json!("done"));
+        assert_eq!(noting_left_out(json!([1, 2]), batch + 1), json!({"result": [1, 2], "selectionLeftOut": 1}));
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.pub").unwrap();
     }
 

@@ -246,7 +246,7 @@ fn an_unfinished_import_is_taken_up_after_a_restart() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         assert!(s.finish_pending.is_none(), "nothing left to take up");
-        assert!(kept_plan(&mut s).is_some_and(|p| p.ids.is_empty()), "and it is forgotten");
+        assert_eq!(kept_plan(&mut s).map(|p| p.ids), Some(vec![999_999_998, 999_999_999]), "opening doesn't rewrite it");
         s.library.as_mut().unwrap().files.write_atomic(crate::finishing::FILE, b"{not json").unwrap();
         s.close_library().unwrap();
     }

@@ -169,10 +169,9 @@ impl Session {
                 // large import is finished whole (no count of its own cuts it)
                 let mut seen = std::collections::HashSet::new();
                 plan.ids.retain(|&id| self.catalog.photo(lcc_catalog::PhotoId(id)).is_some() && seen.insert(id));
-                if plan.ids.is_empty() {
-                    // nothing of it is left to finish: forgotten
-                    self.save_finishing(None);
-                } else {
+                // (opening a library writes nothing: a plan with none of its photos left stays as it is on disk,
+                // and is taken up again if they come back)
+                if !plan.ids.is_empty() {
                     self.finish_pending = Some(plan);
                 }
             }

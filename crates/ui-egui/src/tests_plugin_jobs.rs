@@ -258,13 +258,28 @@ fn an_already_installed_module_is_noted_in_the_plug_ins_log_not_shown_over_the_w
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uisame").unwrap();
 }
 
-/// A menu command on more photos than a plug-in is given says how many were left out.
-#[test]
-fn a_menu_command_on_a_very_large_selection_says_what_was_left_out() {
-    let mut h = demo_with(&job_module("test.many", &[], r#"{"ok":{}}"#));
-    let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
-    // (the selection is of photos the catalog has: that many of them)
-    let ids: Vec<lcc_catalog::PhotoId> = (0..many)
+/// A plug-in whose one command (`go`, not a job) gets `reply` to every call; `prepare`: it is asked first.
+fn command_module(id: &str, prepare: bool, reply: &str) -> Vec<u8> {
+    let manifest = format!(r#"{{"id":"{id}","name":"Command Test","version":"1.0.0","commands":[{{"id":"go","label":"Go","prepare":{prepare}}}]}}"#);
+    let esc = |s: &str| s.replace('"', "\\\"");
+    let src = format!(
+        r#"(module (memory (export "memory") 4)
+  (data (i32.const 16) "{m}") (data (i32.const 4096) "{r}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (i64.or (i64.shl (i64.const {rl}) (i64.const 32)) (i64.const 4096))))"#,
+        m = esc(&manifest),
+        r = esc(reply),
+        ml = manifest.len(),
+        rl = reply.len()
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+/// Select `n` photos the catalog has.
+fn select_many(h: &mut Headless, n: usize) {
+    let ids: Vec<lcc_catalog::PhotoId> = (0..n)
         .map(|i| {
             let id = h.app.session.catalog.alloc_photo_id();
             let source = lcc_catalog::Source::File { path: format!("no/such/{i}.jpg") };
@@ -274,9 +289,42 @@ fn a_menu_command_on_a_very_large_selection_says_what_was_left_out() {
         })
         .collect();
     h.app.session.selection.ids = ids;
-    let r = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": "test.many", "command": "go"}}), T);
+}
+
+fn said(h: &Headless, what: &str) -> bool {
+    h.app.ui.toasts.iter().any(|t| t.text.contains("selected photos; 2 were not") && t.text.contains(what))
+}
+
+fn run(h: &mut Headless, command: &str, plugin: &str) -> Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": {"plugin": plugin, "command": "go"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["result"]["selectionLeftOut"], 2, "{r}");
-    let said = |h: &Headless| h.app.ui.toasts.iter().any(|t| t.text.contains("selected photos; 2 were not"));
-    until(&mut h, "the note", |h| said(h));
+    r["result"].clone()
+}
+
+/// A command on more photos than a plug-in is given says how many were left out: a job, a message from the prepare
+/// step (nothing runs, and the message may rest on part of the selection), and an answer that is no object.
+#[test]
+fn a_command_on_a_very_large_selection_says_what_was_left_out() {
+    let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
+
+    let mut h = demo_with(&job_module("test.many", &[], r#"{"ok":{}}"#));
+    select_many(&mut h, many);
+    assert_eq!(run(&mut h, "plugins.runItem", "test.many")["selectionLeftOut"], 2);
+    until(&mut h, "the job's note", |h| said(h, ""));
+
+    let mut h = demo_with(&command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
+    select_many(&mut h, many);
+    assert_eq!(run(&mut h, "plugin.prepare", "test.asks")["selectionLeftOut"], 2);
+    let r = run(&mut h, "plugin.run", "test.asks");
+    assert!(r["ran"] == false && r["selectionLeftOut"] == 2, "{r}");
+    assert_eq!(run(&mut h, "plugins.runItem", "test.asks")["selectionLeftOut"], 2);
+    until(&mut h, "the note with the message", |h| said(h, "Nothing to do"));
+
+    let mut h = demo_with(&command_module("test.text", false, r#"{"ok":"All done"}"#));
+    assert_eq!(run(&mut h, "plugin.run", "test.text"), "All done", "nothing left out, nothing added");
+    select_many(&mut h, many);
+    let r = run(&mut h, "plugin.run", "test.text");
+    assert!(r["result"] == "All done" && r["selectionLeftOut"] == 2, "{r}");
+    run(&mut h, "plugins.runItem", "test.text");
+    until(&mut h, "the note with the answer", |h| said(h, "All done"));
 }
