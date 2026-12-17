@@ -16,18 +16,22 @@ fn a_compact_develop_frame_is_timed() {
     h.settle(std::time::Duration::from_secs(120));
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    run(&mut h, "view.compactLayout", json!({"on": true}));
-    for _ in 0..10 {
-        h.step();
-    }
-    let mut ms: Vec<f64> = (0..60)
-        .map(|_| {
-            let t = std::time::Instant::now();
+    // Classic first and Compact after, in one process under the same load: the numbers to compare are the two
+    // medians (the first Compact result before the look was 5.07 ms against Classic's frame on an idle machine)
+    for (name, on) in [("CLASSIC", false), ("COMPACT", true), ("CLASSIC", false), ("COMPACT", true)] {
+        run(&mut h, "view.compactLayout", json!({"on": on}));
+        for _ in 0..10 {
             h.step();
-            t.elapsed().as_secs_f64() * 1000.0
-        })
-        .collect();
-    ms.sort_by(f64::total_cmp);
-    let mean = ms.iter().sum::<f64>() / ms.len() as f64;
-    println!("DEVELOP-FRAME median {:.2} ms, mean {:.2} ms, min {:.2} ms, max {:.2} ms", ms[ms.len() / 2], mean, ms[0], ms[ms.len() - 1]);
+        }
+        let mut ms: Vec<f64> = (0..60)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                h.step();
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+        println!("DEVELOP-FRAME {name} median {:.2} ms, mean {:.2} ms, min {:.2} ms, max {:.2} ms", ms[ms.len() / 2], mean, ms[0], ms[ms.len() - 1]);
+    }
 }

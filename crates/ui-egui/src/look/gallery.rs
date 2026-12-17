@@ -839,10 +839,12 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
 
     let y = title(x, y + g.control_h + g.pad, w, "Device: name and what it does now");
     let devices = Rect::from_min_size(pos2(x, y), vec2(w, g.footer_h));
-    d.state_keys(devices, &[("Keypad", "Offline"), ("MIDI controllers", "Connected"), ("Tangent panels", "Coming later")], 1, "Coming later", |i| match i {
-        1 => State::Selected,
-        2 => State::Disabled,
-        _ => State::Normal,
+    d.state_keys(devices, &[("Keypad", "Offline"), ("MIDI controllers", "Connected"), ("Tangent panels", "Coming later")], 1, "Coming later", |i| {
+        match i {
+            1 => State::Selected,
+            2 => State::Disabled,
+            _ => State::Normal,
+        }
     });
 
     let y = title(x, devices.bottom() + g.pad, w, "Table row");
@@ -869,7 +871,11 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let place = d.p.add(egui::Shape::Noop);
     for (i, name) in ["Weddings", "Portrait Clients", "Film Scans"].into_iter().enumerate() {
         let at = y + g.step + i as f32 * g.list_row;
-        d.row(Rect::from_min_size(pos2(x - g.step, at), vec2(half_w, g.list_row)), &Row { icon: Some(Icon::Folder), name, ..Row::default() }, State::Normal);
+        d.row(
+            Rect::from_min_size(pos2(x - g.step, at), vec2(half_w, g.list_row)),
+            &Row { icon: Some(Icon::Folder), name, ..Row::default() },
+            State::Normal,
+        );
     }
     let end = y + 2.0 * g.step + 3.0 * g.list_row;
     d.p.set(place, paint::face(d.p, Rect::from_min_max(pos2(x, y), pos2(x + half_w - 2.0 * g.step, end)), d.round(), &d.s.tray));
@@ -893,11 +899,7 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
         d.label(&cols, rx, y + g.control_h / 2.0, text, d.s.ink);
     };
     label(y, "Name");
-    d.blocks(
-        control(y),
-        &[Part::Block("Couple"), Part::Word("-"), Part::Block("2026"), Part::Word("-"), Part::Block("0001")],
-        State::Normal,
-    );
+    d.blocks(control(y), &[Part::Block("Couple"), Part::Word("-"), Part::Block("2026"), Part::Word("-"), Part::Block("0001")], State::Normal);
     let y = y + g.form_row;
     label(y, "Couple");
     d.field(control(y), "Smith-Jones", false, State::Focused);

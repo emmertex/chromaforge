@@ -31,6 +31,18 @@ pub fn plate_into(mesh: &mut Mesh, px: f32, rect: Rect, radius: CornerRadius, to
     if (top.a() == 0 && bottom.a() == 0) || !rect.is_positive() {
         return;
     }
+    // a square rectangle on whole pixels is four vertices: no fade, no ring
+    let whole = |v: f32| ((v * px) - (v * px).round()).abs() < 1e-3;
+    if radius == CornerRadius::ZERO && whole(rect.left()) && whole(rect.right()) && whole(rect.top()) && whole(rect.bottom()) {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(rect.left_top(), top);
+        mesh.colored_vertex(rect.right_top(), top);
+        mesh.colored_vertex(rect.right_bottom(), bottom);
+        mesh.colored_vertex(rect.left_bottom(), bottom);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+        return;
+    }
     let fade = 0.5 / px;
     let limit = rect.width().min(rect.height()) / 2.0;
     let corners = [
@@ -57,7 +69,7 @@ pub fn plate_into(mesh: &mut Mesh, px: f32, rect: Rect, radius: CornerRadius, to
         }
         let centre = corner + inward * r;
         // as many segments as the pixels can show
-        let parts = ((r * px / 2.0).ceil() as u32 + 1).clamp(2, 6);
+        let parts = ((r * px / 3.0).ceil() as u32 + 1).clamp(2, 6);
         for i in 0..=parts {
             let a = (start + 90.0 * i as f32 / parts as f32).to_radians();
             let n = vec2(a.cos(), a.sin());

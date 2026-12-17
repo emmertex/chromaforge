@@ -48,7 +48,13 @@ pub enum Item<'a> {
     Line,
     /// The name of the group below it.
     Head(&'a str),
-    Pick { name: &'a str, keys: &'a str, ticked: bool, more: bool, is: State },
+    Pick {
+        name: &'a str,
+        keys: &'a str,
+        ticked: bool,
+        more: bool,
+        is: State,
+    },
 }
 
 /// What a photo's thumbnail says about it.
@@ -428,7 +434,13 @@ impl Draw<'_> {
 /// The ink that reads on a `ground` of any theme: `ink` on a light one, white on a dark one.
 pub fn ink_on(ground: Color32, ink: Color32) -> Color32 {
     let luma = 0.2126 * f32::from(ground.r()) + 0.7152 * f32::from(ground.g()) + 0.0722 * f32::from(ground.b());
-    if luma < 128.0 { Color32::from_gray(0xf0) } else if ink_luma(ink) < 128.0 { ink } else { Color32::from_gray(0x20) }
+    if luma < 128.0 {
+        Color32::from_gray(0xf0)
+    } else if ink_luma(ink) < 128.0 {
+        ink
+    } else {
+        Color32::from_gray(0x20)
+    }
 }
 
 fn ink_luma(c: Color32) -> f32 {

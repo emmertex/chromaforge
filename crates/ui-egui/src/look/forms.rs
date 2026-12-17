@@ -288,7 +288,14 @@ pub fn job(ui: &Ui, at: Pos2, w: f32, id: impl std::hash::Hash + std::fmt::Debug
 }
 
 /// Tabs as wide as their names that together reach from one side of their page to the other, standing on `top`.
-pub fn named_tabs(ui: &Ui, span: [f32; 2], top: f32, id: impl std::hash::Hash + std::fmt::Debug + Copy, names: &[&str], chosen: usize) -> Option<usize> {
+pub fn named_tabs(
+    ui: &Ui,
+    span: [f32; 2],
+    top: f32,
+    id: impl std::hash::Hash + std::fmt::Debug + Copy,
+    names: &[&str],
+    chosen: usize,
+) -> Option<usize> {
     let d = Draw::of(ui);
     let cells = d.named_tab_cells(span, top, names);
     let mut clicked = None;
