@@ -570,30 +570,6 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 // ------------------------------------------------------------------------------------- General
 
 fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    // Classic, Compact (Classic drawn denser) or Modern (Android's default), Classic and its denser
-    // twin first; on each, this row switches back (`button:settingsLayout-{0,1,2}`)
-    row(ui, t, crate::i18n::tr("Layout"), |ui| {
-        let now = if app.ui.modern.enabled {
-            2
-        } else if app.compact() {
-            1
-        } else {
-            0
-        };
-        let mut layout = now;
-        let changed = choices(ui, "settingsLayout", &[(0, "Classic – Advanced"), (1, "Compact – Dense"), (2, "Modern – Simple")], &mut layout);
-        crate::help_link::icon(ui, "layout");
-        if changed {
-            let _ = match layout {
-                2 => app.run("view.modernLayout", json!({"on": true})),
-                1 => app.run("view.compactLayout", json!({"on": true})),
-                _ => {
-                    let _ = app.run("view.modernLayout", json!({"on": false}));
-                    app.run("view.compactLayout", json!({"on": false}))
-                }
-            };
-        }
-    });
     // where the Settings window lists its categories: Classic and Compact each keep their own
     // (Modern always lists them down the left of its full-window sheet: no choice there)
     if let Some(mut now) = crate::settings_screen::categories(app) {
@@ -2109,6 +2085,30 @@ fn background_clicks_row(ui: &mut egui::Ui, t: &Tokens, s: &mut crate::state::Ap
 }
 
 fn interface_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    // Classic, Compact (Classic drawn denser) or Modern (Android's default), Classic and its denser
+    // twin first; on each, this row switches back (`button:settingsLayout-{0,1,2}`)
+    row(ui, t, crate::i18n::tr("Layout"), |ui| {
+        let now = if app.ui.modern.enabled {
+            2
+        } else if app.compact() {
+            1
+        } else {
+            0
+        };
+        let mut layout = now;
+        let changed = choices(ui, "settingsLayout", &[(0, "Classic – Advanced"), (1, "Compact – Dense"), (2, "Modern – Simple")], &mut layout);
+        crate::help_link::icon(ui, "layout");
+        if changed {
+            let _ = match layout {
+                2 => app.run("view.modernLayout", json!({"on": true})),
+                1 => app.run("view.compactLayout", json!({"on": true})),
+                _ => {
+                    let _ = app.run("view.modernLayout", json!({"on": false}));
+                    app.run("view.compactLayout", json!({"on": false}))
+                }
+            };
+        }
+    });
     let system = app.system_theme(ui.ctx());
     let forced = forced_slider_layout(app);
     appearance(ui, t, &mut app.ui.settings, system, forced);

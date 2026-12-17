@@ -20,7 +20,7 @@ sidebar:
 ## General
 
 ### Layout and settings categories
-- **Layout**: **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
+- **Layout** (the first row of **Interface**): **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
   and Develop on screen, the rest in the ☰ menu). See [Layouts](../../start/layouts/).
 - **Settings Categories** (Classic and Compact): the Settings window lists its pages down its **Left** side (Classic's
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
