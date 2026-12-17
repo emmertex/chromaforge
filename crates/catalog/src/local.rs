@@ -165,6 +165,10 @@ impl Photo {
             country_code: _,
             focus: _,
             source_colour: _,
+            image_number: _,
+            mechanical_shutter_count: _,
+            maker_serial: _,
+            maker_lens: _,
             // what the user writes (an IPTC field the file already had counts as theirs too: the record is kept)
             location,
             city,

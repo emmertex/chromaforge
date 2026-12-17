@@ -17,7 +17,7 @@ Reads camera AF focus point metadata and overlays/zooms to it for sharpness cull
 ## Background Backfill (`focus.pump` / `photo.readFocusPoints`)
 
 Reads focus data for previously imported libraries on launch without full-file reads:
-- **Eligibility:** Catalog photos with no `meta.focus`, not in `focus-scanned.bin`, supported camera (`SONY ILCE-1`, `SONY ILCE-7SM3`, any Canon), extension ARW/CR3/CR2/JPEG.
+- **Eligibility:** Catalog photos with no `meta.focus`, not in `focus-scanned.bin`, supported camera (the Sony bodies in `SONY_MODELS`, any Canon, the Nikon bodies in `NIKON_MODELS`), extension ARW/CR3/CR2/NEF/JPEG.
 - **Header-only read (`lcc_meta::focus::read_header`):** Walks TIFF/IFD0 → Exif IFD → MakerNote IFD (or JPEG EXIF segments; CR3 `moov` box ≈ 35 KB on EOS R5 C) via ranged byte requests. Bounded to 12 rounds and 2 MB total (exceeding treats as no point). α1 / A7S III metadata sits in first 16 KB (one 32 KB read vs. 50–120 MB). Verified identical to whole-file reads on 109 α1 / A7S III ARWs (83 with points).
 - **Pacing & UI:** Single worker thread in path order; pauses during UI drag/type/scroll and yields to preview renders. Activity row **Reading focus points** (`n of N`, `✕` cancels). Manual trigger: **Metadata ▸ Read Focus Points** (`photo.readFocusPoints`). Measured on 5400 rpm USB disk (cold cache, 200 α1/A7S III ARWs): `1.9 s` (~100 photos/s, 32 KB each).
 - **Persistence:** Commits every 200 photos or 3 s without undo step or XMP write, guarded against deleted/moved/relinked files. Photos with no focus point are recorded in `<library>/focus-scanned.bin` keyed by decoder version tag (resets when new camera support is added); offline/unreadable files are retried next launch.
@@ -43,6 +43,12 @@ Reads focus data for previously imported libraries on launch without full-file r
 | `0x9402` bytes `0x16`/`0x17` | Enciphered: focus mode (low 7 bits) + AF area mode (0 Multi, 2 Spot, 3 Flexible Spot, 11 Zone, 14 Tracking, 15 Face Tracking, 20 Animal Eye, 21 Human Eye, 255 Manual…) | Read only when `0x9402` focus mode matches `0x201b` |
 
 - **Cipher (`0x94xx`):** Bytes `p < 249` encode as `p³ mod 249` (249–255 unchanged); bijective mod `249 = 3 × 83`, inverted via lookup table.
+
+### Nikon Z (`crates/meta/src/focus_nikon.rs`)
+- **Bodies:** `Z 5`, `Z 7`, `Z 7_2`, `Z 9`, `Z6_3` (`NIKON_MODELS`). Z 9, Z6_3 and Z 7 bytes read directly; boxes drawn on camera JPEGs for all five, 12 of them portrait Z 9 shots. Z 6, Z 6II, Z 8, Z f, Z 50 and the rest are omitted until their files are checked.
+- **Record:** maker-note `0x00b7` AFInfo2, versions `0300`/`0301` and `0400`/`0401`, not enciphered; offsets in the module docs. `0x0007` FocusMode gives the mode.
+- **No point:** manual focus (`MANUAL`: the camera still records a parked frame), no coordinates (nothing focused on, or only a set of grid points), zero size, centre outside the image.
+- **Not covered:** DSLRs (phase-detect records point numbers, not positions). DX crop mode on a Z body has not been checked against a file.
 
 ### Suppression Rules (No Focus Point Stored)
 - Unsupported body, missing/malformed tags, zero frame size, or center outside frame.

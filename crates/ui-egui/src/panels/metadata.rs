@@ -30,6 +30,8 @@ pub const MIXED: &str = "< mixed >";
 pub enum Row {
     Text(&'static str, &'static str, usize),
     Info(&'static str, &'static str),
+    /// Like [`Row::Info`], left out when no selected photo has the value.
+    Recorded(&'static str, &'static str),
     Section(&'static str),
     CopyrightStatus,
     FileName,
@@ -60,6 +62,8 @@ pub fn rows(preset: &str) -> Vec<Row> {
         Info("iso", "ISO Speed Rating"),
         Info("camera", "Camera"),
         Info("lens", "Lens"),
+        Recorded("imageNumber", "Image Number"),
+        Recorded("mechanicalShutterCount", "Mechanical Shutter Count"),
         Focus,
     ];
     let mut v = match preset {
@@ -202,6 +206,8 @@ pub fn value(p: &Photo, key: &str) -> String {
         "iso" => m.iso.map(|i| format!("ISO {i}")).unwrap_or_default(),
         "camera" => m.camera.clone(),
         "lens" => m.lens.clone(),
+        "imageNumber" => m.image_number.map(|n| n.to_string()).unwrap_or_default(),
+        "mechanicalShutterCount" => m.mechanical_shutter_count.map(|n| n.to_string()).unwrap_or_default(),
         "format" => p.format.to_uppercase(),
         "fileSize" => human_size(p.file_size),
         "videoDuration" | "frameRate" | "codec" | "resolution" | "audio" | "trim" => video_value(p, key),
@@ -310,6 +316,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             match row {
                 Row::Text(key, label, lines) => text_field(app, ui, &photos, &ids, label, key, lines),
                 Row::Info(key, label) => info_row(ui, label, common(&photos, key).as_deref()),
+                // a value most cameras don't record: no row unless a selected photo has it
+                Row::Recorded(key, label) => {
+                    let value = common(&photos, key);
+                    if value.as_deref() != Some("") {
+                        info_row(ui, label, value.as_deref());
+                    }
+                }
                 Row::Section(title) => {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(12.5)).color(t.text));
@@ -1282,6 +1295,25 @@ mod tests {
         assert!(rows("location").contains(&Row::Gps));
         assert!(rows("iptc").contains(&Row::Text("countryCode", "Country Code", 1)));
         assert!(rows("exif").contains(&Row::Info("lens", "Lens")));
+    }
+
+    /// The camera counters: a row for one is left out when no selected photo has it (an empty common value), says
+    /// mixed when they differ, and shows the recorded number when they agree.
+    #[test]
+    fn camera_counters_show_only_when_recorded() {
+        for key in ["imageNumber", "mechanicalShutterCount"] {
+            assert!(rows("exif").iter().any(|r| matches!(r, Row::Recorded(k, _) if *k == key)), "{key}");
+        }
+        let with = |id: u64, image: Option<u32>, mechanical: Option<u32>| {
+            let mut p = (*photo(id)).clone();
+            (p.meta.image_number, p.meta.mechanical_shutter_count) = (image, mechanical);
+            Arc::new(p)
+        };
+        let none = [with(1, None, None), with(2, None, None)];
+        assert_eq!(common(&none, "imageNumber").as_deref(), Some(""));
+        let some = [with(1, Some(0), Some(7)), with(2, Some(0), None)];
+        assert_eq!(common(&some, "imageNumber").as_deref(), Some("0"));
+        assert_eq!(common(&some, "mechanicalShutterCount"), None, "mixed");
     }
 
     #[test]

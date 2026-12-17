@@ -345,8 +345,11 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     if (before.camera_make.is_empty() || before.camera_model.is_empty()) && (!m.camera_make.is_empty() || !m.camera_model.is_empty()) {
         m.camera = lcc_catalog::camera_label(&m.camera_make, &m.camera_model);
     }
-    if m.lens.is_empty() {
+    // a lens named only by its range, from before the maker note's name for it was read, takes that name
+    let range_only = src.maker_lens.as_ref().is_some_and(|l| !l.profile_name.is_empty() && l.profile_name == m.lens);
+    if m.lens.is_empty() || range_only {
         m.lens = src.lens.clone();
+        m.maker_lens = src.maker_lens.clone();
     }
     if m.lens_make.is_empty() {
         m.lens_make = src.lens_make.clone();
@@ -355,6 +358,9 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     // none of these (its catalog gives make, model and lens only)
     if m.camera_serial.is_empty() {
         m.camera_serial = src.camera_serial.clone();
+    }
+    if m.maker_serial.is_empty() {
+        m.maker_serial = src.maker_serial.clone();
     }
     m.lens_range = m.lens_range.or(src.lens_range);
     if m.shutter.is_empty() {
@@ -366,6 +372,8 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
     m.iso = m.iso.or(src.iso);
+    m.image_number = m.image_number.or(src.image_number);
+    m.mechanical_shutter_count = m.mechanical_shutter_count.or(src.mechanical_shutter_count);
     m.flash = m.flash.or(src.flash);
     m.exposure_bias = m.exposure_bias.or(src.exposure_bias);
     m.gps = m.gps.or(src.gps);
@@ -881,6 +889,35 @@ mod tests {
             assert_eq!(meta.focus, Some(fp(0.3)));
             ph.meta.focus = Some(fp(0.1));
             assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a known focus point is kept");
+        }
+        // Reload from Disk gives a photo imported earlier the maker note's values and, over the range it was named by,
+        // the lens's name; a lens named any other way is kept.
+        {
+            let range = "70.0-300.0 mm f/4.5-6.3";
+            let name = "AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR";
+            let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+            ph.captured = Some("2026-10-04T08:16:11".into());
+            let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
+            info.meta.lens = name.into();
+            info.meta.maker_lens = Some(lcc_catalog::MakerLens { name: name.into(), profile_name: range.into() });
+            info.meta.maker_serial = "2000123".into();
+            info.meta.image_number = Some(4321);
+            info.meta.mechanical_shutter_count = Some(1234);
+            for had in [range, ""] {
+                ph.meta.lens = had.into();
+                let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+                let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+                assert_eq!(
+                    (meta.lens.as_str(), meta.serial(), meta.image_number, meta.mechanical_shutter_count),
+                    (name, "2000123", Some(4321), Some(1234))
+                );
+                assert_eq!((meta.profile_lens(), meta.camera_serial.as_str()), (range, ""), "profiles and bodies go as before");
+            }
+            ph.meta = info.meta.clone();
+            ph.meta.lens = "My lens".into();
+            ph.meta.image_number = Some(1);
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty());
+            assert_eq!(ph.meta.profile_lens(), "My lens");
         }
     }
 

@@ -289,6 +289,46 @@ pub struct Meta {
     /// when unread, so older catalogs read unchanged. Catalog format 25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_colour: Option<lcc_meta::SourceColour>,
+    /// The camera body's running image number when this photo was taken, as its maker note records it (Nikon
+    /// ShutterCount). Read at import or Reload from Disk. Left out of the catalog JSON when unknown, so older catalogs
+    /// read unchanged. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_number: Option<u32>,
+    /// The mechanical shutter's own count, where the body records one. As [`Meta::image_number`]. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_shutter_count: Option<u32>,
+    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
+    /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
+    /// [`Meta::camera_serial`] and the file name. Catalog format 31.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub maker_serial: String,
+    /// Set when [`Meta::lens`] is the name a maker note gives: see [`Meta::profile_lens`]. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_lens: Option<MakerLens>,
+}
+
+/// A lens named by a maker note, and what lens profiles go by instead (the range Exif gives, or nothing).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MakerLens {
+    pub name: String,
+    pub profile_name: String,
+}
+
+impl Meta {
+    /// The camera body's serial number, from Exif or else the maker note.
+    pub fn serial(&self) -> &str {
+        if self.camera_serial.is_empty() { &self.maker_serial } else { &self.camera_serial }
+    }
+
+    /// The lens name lens profiles are matched by: [`Meta::lens`], except that a name only the maker note gives does
+    /// not take part (the file's correction is looked up without it too).
+    pub fn profile_lens(&self) -> &str {
+        match &self.maker_lens {
+            Some(m) if m.name == self.lens => &m.profile_name,
+            _ => &self.lens,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

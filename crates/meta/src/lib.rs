@@ -22,6 +22,7 @@ mod exif;
 pub mod fits;
 pub mod focus;
 mod focus_canon;
+mod focus_nikon;
 mod focus_read;
 mod fuji;
 mod gpx;
@@ -31,10 +32,15 @@ mod jpeg_xmp_write;
 pub mod jxl;
 mod legacy;
 pub mod mrw;
+mod nikon;
+mod nikon_lens_ids;
 mod psd;
 pub mod tags;
 mod xmp;
 mod xmp_merge;
+
+/// The longest camera serial number kept.
+pub const MAX_SERIAL: usize = 64;
 
 pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
@@ -262,9 +268,27 @@ pub struct Metadata {
     pub label: Option<String>,
     /// Face/pet/focus/barcode regions (`mwg-rs:Regions`), read from XMP only.
     pub regions: Vec<Region>,
-    /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
+    /// Where the camera focused, from its maker notes ([`focus`]; Sony, Canon and Nikon Z), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
+    /// The body's running image number when the photo was taken, as recorded (Nikon: maker note `0x00a7`
+    /// ShutterCount). Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_number: Option<u32>,
+    /// The mechanical shutter's count, where a body records it apart from the image number (Nikon: `0x0037`);
+    /// `None` when zero. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_shutter_count: Option<u32>,
+    /// The body serial, lens name and ISO a maker note states (Nikon). Kept apart from [`Metadata::serial_number`],
+    /// [`Metadata::lens_model`] and [`Metadata::iso`], which hold what Exif or XMP say: camera bodies (sensor maps,
+    /// default profiles) and lens profiles go by those alone. The catalog shows and searches these where the others
+    /// are empty ([`Metadata::lens_name`]). Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_lens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_iso: Option<u32>,
     /// Fujifilm in-camera film recipe from the MakerNote. Not written back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuji_recipe: Option<FujiRecipe>,
@@ -278,6 +302,11 @@ macro_rules! overlay {
 }
 
 impl Metadata {
+    /// What to call the lens: the name Exif or XMP states, else the maker note's, else its focal and aperture range.
+    pub fn lens_name(&self) -> Option<String> {
+        self.lens_model.clone().or_else(|| self.maker_note_lens.clone()).or_else(|| self.lens_spec.and_then(lens_spec_name))
+    }
+
     /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
     fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
@@ -303,6 +332,11 @@ impl Metadata {
             make,
             model,
             serial_number,
+            image_number,
+            mechanical_shutter_count,
+            maker_note_serial,
+            maker_note_lens,
+            maker_note_iso,
             software,
             lens_make,
             lens_model,

@@ -1,6 +1,7 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 //! Where the camera focused: the autofocus point a camera records in its maker notes, as a box on the
-//! upright photo ([`FocusPoint`]). Sony (below) and Canon ([`crate::focus_canon`]: CR3, CR2, JPEG).
+//! upright photo ([`FocusPoint`]). Sony (below), Canon ([`crate::focus_canon`]: CR3, CR2, JPEG) and Nikon Z
+//! (`focus_nikon`: NEF, JPEG).
 //!
 //! **Sony** (the MakerNote IFD: header-less in ARWs, after a `SONY DSC` header in JPEGs). Tag identities and value names come from the public ExifTool
 //! tag-name documentation (Sony table); every layout below was confirmed on real ILCE-1 (α1) and
@@ -31,6 +32,7 @@
 //!   the wide area reports the centre when it picked no particular spot. A centred Spot, Zone or
 //!   Flexible Spot frame is a real choice and is kept.
 
+pub use crate::focus_nikon::{NIKON_MODELS, synthetic_af_info, synthetic_nef};
 pub use crate::focus_read::{HEADER_PREFIX, HeaderRead, MAX_HEADER_BYTES, read_header};
 use crate::{Orientation, Rect};
 use lcc_tiff::{ByteOrder, Ifd, Tiff, makernote, tags as t};
@@ -143,7 +145,7 @@ pub const SONY_MODELS: &[&str] = &[
 /// one whose files can carry a focus point, so a photo from any other camera is never opened to look.
 pub fn camera_supported(camera: &str) -> bool {
     let camera = camera.trim();
-    if is_canon(camera) {
+    if is_canon(camera) || crate::focus_nikon::model_verified(camera) {
         return true;
     }
     camera.get(..4).is_some_and(|m| m.eq_ignore_ascii_case("SONY")) && camera.rsplit(' ').next().is_some_and(|model| SONY_MODELS.contains(&model))
@@ -152,7 +154,7 @@ pub fn camera_supported(camera: &str) -> bool {
 /// Names what [`read`] decodes (its bodies), so a record of "looked, found nothing" made by this
 /// decoder is not trusted by one that knows more bodies.
 pub fn decoder_tag() -> String {
-    format!("sony-v1:{};canon-v1", SONY_MODELS.join(","))
+    format!("sony-v1:{};canon-v1;nikon-v1:{}", SONY_MODELS.join(","), NIKON_MODELS.join(","))
 }
 
 const FOCUS_MODE: u16 = 0x201b;
@@ -178,6 +180,17 @@ pub fn read(data: &[u8], tiff: &Tiff, make: Option<&str>, model: Option<&str>, o
             return None;
         }
         return crate::focus_canon::canon(&mn.ifd, orientation.unwrap_or_default());
+    }
+    if crate::nikon::is_nikon(make) {
+        if !crate::focus_nikon::model_verified(model?) {
+            return None;
+        }
+        let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+        let mn = makernote::parse_makernote(data, e.offset, e.count() as u64, tiff.order, make)?;
+        if mn.kind != makernote::MakerNoteKind::NikonV3 {
+            return None;
+        }
+        return crate::focus_nikon::focus(&mn.ifd, mn.order, orientation.unwrap_or_default());
     }
     if !make.to_ascii_uppercase().starts_with("SONY") || !SONY_MODELS.contains(&model?.trim()) {
         return None;

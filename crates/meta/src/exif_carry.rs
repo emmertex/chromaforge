@@ -35,6 +35,11 @@ pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
         stabilization: _,
         regions: _,
         focus: _,
+        image_number: _,
+        mechanical_shutter_count: _,
+        maker_note_serial: _,
+        maker_note_lens: _,
+        maker_note_iso: _,
         fuji_recipe: _,
         // XMP only
         serial_number,
