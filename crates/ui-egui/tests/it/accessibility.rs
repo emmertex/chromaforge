@@ -1,6 +1,3 @@
-//! Accessibility audit: walks the AccessKit tree egui exposes to screen readers (VoiceOver,
-//! Narrator, AT-SPI) in each main view and Develop tool, headless, and fails on an interactive
-//! node with no name, a slider without its value and range, or a canvas tool no key can reach.
 use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::NodeT};
@@ -15,7 +12,7 @@ fn harness(view: ViewMode, right: RightPanel) -> Harness<'static, LccApp> {
     app.ui.left_panel = true;
     app.ui.view = view;
     app.ui.right = right;
-    // the editing tools are Develop's (in the fork, Library's right column is its Classic panels)
+
     if matches!(right, RightPanel::Edit | RightPanel::Profiles | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye) {
         app.ui.module = lcc_ui_egui::module::ModuleId::Develop;
     }
@@ -53,18 +50,17 @@ fn interactive(role: Role) -> bool {
     )
 }
 
-/// Every problem found in the harness's current tree, one line each.
 fn audit(h: &Harness<'_, LccApp>, place: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let mut count = 0;
     for node in h.root().children_recursive() {
         let n = node.accesskit_node();
         let role = n.role();
-        // egui's own scroll bars are announced by their role, as native ones are
+
         if role == Role::ScrollBar {
             continue;
         }
-        // a widget that takes the focus or a click is interactive whatever its role
+
         let acts = |a| n.data().supports_action(a);
         if !interactive(role) && !acts(egui::accesskit::Action::Focus) && !acts(egui::accesskit::Action::Click) {
             continue;
@@ -86,7 +82,7 @@ fn audit(h: &Harness<'_, LccApp>, place: &str) -> Vec<String> {
 #[test]
 fn every_interactive_node_has_a_name_in_every_view_and_tool() {
     let mut problems = Vec::new();
-    // (one app per module, switched from view to view and panel to panel: a demo session per place cost 30 of them)
+
     let mut h = harness(ViewMode::PhotoGrid, RightPanel::None);
     for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid, ViewMode::Detail, ViewMode::Compare, ViewMode::Survey, ViewMode::Reference] {
         h.state_mut().ui.view = view;
@@ -109,7 +105,7 @@ fn every_interactive_node_has_a_name_in_every_view_and_tool() {
     h.state_mut().ui.view = ViewMode::PhotoGrid;
     h.state_mut().ui.right = RightPanel::None;
     h.run_steps(4);
-    // the dialogs: each a window with a title, every control in it named
+
     for dialog in [
         "dialog.export",
         "dialog.copySettings",
@@ -158,7 +154,6 @@ fn slider_value(h: &Harness<'_, LccApp>, name: &str) -> Option<f64> {
         .and_then(|n| n.numeric_value())
 }
 
-/// A screen reader's Increment on a develop slider moves it one step, as an arrow key does.
 #[test]
 fn screen_reader_increment_moves_a_slider() {
     let mut h = harness(ViewMode::Detail, RightPanel::Edit);
@@ -181,14 +176,11 @@ fn screen_reader_increment_moves_a_slider() {
     assert!(after > before, "{before} -> {after}");
 }
 
-/// The canvas tools' settings (crop angle and offsets, spot size, mask amount) are reachable with
-/// Tab alone, and the arrow keys then adjust them. In the Alternative keymap set: the Classic set
-/// gives Tab to Hide/Show Side Panels, as Lightroom does.
 #[test]
 fn canvas_handles_are_named_and_tool_sliders_are_reachable_with_tab() {
     for right in [RightPanel::Crop, RightPanel::Remove] {
         let mut h = harness(ViewMode::Detail, right);
-        // the canvas handles are in the tree by name, with their position as the value
+
         if right == RightPanel::Crop {
             let found: Vec<(String, String)> = h
                 .root()
@@ -223,25 +215,22 @@ fn canvas_handles_are_named_and_tool_sliders_are_reachable_with_tab() {
     }
 }
 
-/// Tab walks each right panel from top to bottom (rows left to right): the order a sighted user
-/// reads it in. Each step down may not jump back up by more than a row.
 #[test]
 fn tab_walks_the_right_panels_top_to_bottom() {
     for right in [RightPanel::Edit, RightPanel::Crop, RightPanel::Remove, RightPanel::Masking] {
         let mut h = harness(ViewMode::Detail, right);
-        // the Classic keymap's Tab hides the side panels (and never moves the focus in the app): walk
-        // with the Alternative set, where Tab is focus navigation
+
         h.state_mut().ui.settings.keymap_set = lcc_ui_egui::shortcuts::KeymapSet::Alternative;
         h.run_steps(2);
         // the panel's edges as drawn, not derived from the window width (it differs in the fork, which
-        // has no tool strip beside the panel: the right panel folds from the top bar)
+
         let panel = h.state().widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("a right panel");
         let strip = panel.right() + 1.0;
         let panel_left = panel.left() - 1.0;
         let mut seen: Vec<(String, f32)> = Vec::new();
         for _ in 0..120 {
             h.key_press(egui::Key::Tab);
-            // (a control the focus scrolls into view is drawn there on the pass after)
+
             h.run_steps(2);
             let Some(n) = h.root().children_recursive().map(|n| n.accesskit_node()).find(|n| n.is_focused()) else { continue };
             let Some(b) = n.bounding_box() else { continue };
@@ -249,11 +238,10 @@ fn tab_walks_the_right_panels_top_to_bottom() {
                 continue;
             }
             let name = n.label().unwrap_or_default();
-            // the focus is never left on a control scrolled out of view (the top bar above is not the panel's)
+
             let in_panel = b.y0 as f32 >= panel.top() - 1.0;
             assert!(!in_panel || b.y1 as f32 <= panel.bottom() + 1.0, "{right:?}: {name:?} has the focus out of view at {b:?}");
-            // a tall control (a colour wheel) scrolls the panel to fit when it takes the focus, which moves every
-            // position after it: it is checked for being in view above, but not for its place in the order
+
             if (b.y1 - b.y0) as f32 > 60.0 {
                 continue;
             }

@@ -1,11 +1,3 @@
-//! Private SAM 3 transport. Bind the worker to loopback and forward it over SSH.
-//!
-//! Both ends know a token ([`TOKEN_ENV`]) and prove it to each other before any pixels move
-//! (issue #2134): the editor sends a random nonce, the worker answers with its own nonce and an
-//! HMAC-SHA256 of both under the token, the editor checks it and answers with its own HMAC. The
-//! token never crosses the socket, so neither a local process that connects to the worker nor one
-//! listening on the editor's port while the tunnel is down learns it, gets the worker's GPU, or
-//! receives the photo.
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -19,18 +11,17 @@ use serde::{Deserialize, Serialize};
 const CONTROL_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(9 * 60);
-/// Environment variable (name after the app prefix, see `lcc_brand::env`) with the remote worker address.
+
 pub const ENV: &str = "SAM3_REMOTE";
-/// The token both ends share (the worker prints a new one when it isn't set). Not
-/// `<PREFIX>_SAM3_TOKEN`: that is the bearer token for a gated download mirror.
+
 pub const TOKEN_ENV: &str = "SAM3_WORKER_TOKEN";
-/// Shortest token accepted.
+
 pub const MIN_TOKEN: usize = 16;
-/// How long a peer has to complete the handshake.
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Handshakes the worker runs at once; connections past that are closed.
+
 const MAX_HANDSHAKES: usize = 32;
-/// Pause after a failed accept before the worker listens again.
+
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Serialize, Deserialize)]
@@ -76,7 +67,6 @@ pub fn configured() -> Option<String> {
     lcc_brand::env(ENV).filter(|v| !v.trim().is_empty())
 }
 
-/// The shared token from [`TOKEN_ENV`], at least [`MIN_TOKEN`] characters.
 pub fn token() -> Result<String, String> {
     let t = lcc_brand::env(TOKEN_ENV).unwrap_or_default().trim().to_string();
     if t.chars().count() < MIN_TOKEN {
@@ -85,9 +75,6 @@ pub fn token() -> Result<String, String> {
     Ok(t)
 }
 
-/// 128 unpredictable bits as hex. Std's `RandomState` is keyed from the operating system's random
-/// source; hashing a counter and the time under fresh keys gives values nobody else can predict,
-/// without a random-number crate.
 pub fn random_hex() -> String {
     use std::hash::{BuildHasher, Hasher};
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -100,7 +87,6 @@ pub fn random_hex() -> String {
     format!("{:016x}{:016x}", word(), word())
 }
 
-/// HMAC-SHA256 (RFC 2104) under `key` of `parts`, each prefixed by its length; as hex.
 fn hmac(key: &str, parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut k = [0u8; 64];
@@ -122,7 +108,6 @@ fn hmac(key: &str, parts: &[&str]) -> String {
     outer.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Constant-time comparison (a proof must not leak through timing).
 fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut d = a.len() ^ b.len();
@@ -153,7 +138,6 @@ fn receive<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> Result<T, Strin
     serde_json::from_slice(&frame).map_err(|_| "unexpected handshake".to_string())
 }
 
-/// The editor's side of the handshake: the worker must prove it knows `token` before any pixels go.
 pub fn client_handshake(stream: &mut (impl Read + Write), token: &str) -> Result<(), String> {
     let mine = random_hex();
     send(stream, &Hello { nonce: mine.clone() })?;
@@ -164,7 +148,6 @@ pub fn client_handshake(stream: &mut (impl Read + Write), token: &str) -> Result
     send(stream, &Proof { nonce: String::new(), proof: hmac(token, &["editor", &mine, &reply.nonce]) })
 }
 
-/// The worker's side: the editor must prove it knows `token` before a request is read.
 pub fn server_handshake(stream: &mut (impl Read + Write), token: &str) -> Result<(), String> {
     let hello: Hello = receive(stream)?;
     if hello.nonce.len() < 32 {
@@ -265,10 +248,6 @@ fn predict(model: &mut Sam3, enc: &mut Encoded, operation: Operation) -> Result<
     }
 }
 
-/// The worker's accept loop: hand every connection to `handle`. A failed accept (out of file
-/// descriptors, a connection reset while queued) is logged, followed by a pause, and the loop
-/// goes on — one bad accept must not stop the worker (issue #2134). `retry_sleep` is injected so
-/// tests run without waiting.
 fn serve_connections<I, C, H, S>(incoming: I, mut handle: H, mut retry_sleep: S)
 where
     I: IntoIterator<Item = io::Result<C>>,
@@ -286,10 +265,6 @@ where
     }
 }
 
-/// Accept connections on `listener` and hand over those that complete the handshake. Handshakes
-/// run on their own threads (at most [`MAX_HANDSHAKES`]) with a short deadline, so a peer without
-/// the token can't hold the worker; the sessions themselves, which share the one model and device,
-/// are served one at a time by the receiver.
 pub fn accept_authenticated(listener: TcpListener, token: String) -> std::sync::mpsc::Receiver<TcpStream> {
     let (authed, sessions) = std::sync::mpsc::channel::<TcpStream>();
     let pending = Arc::new(AtomicUsize::new(0));
@@ -412,8 +387,6 @@ mod tests {
         (c, s)
     }
 
-    /// Both ends prove the token; a wrong one fails on both sides, and the token itself never
-    /// crosses the socket (issue #2134).
     #[test]
     fn the_handshake_proves_the_token_both_ways() {
         for (client_token, ok) in [(TOKEN, true), ("another-token-of-32-characters!!", false)] {
@@ -423,7 +396,7 @@ mod tests {
             drop(c);
             assert_eq!((client.is_ok(), server.join().unwrap().is_ok()), (ok, ok), "{client:?}");
         }
-        // something else listening on the editor's port: it learns nothing, and the editor stops
+
         let (mut c, mut s) = pair();
         let impostor = std::thread::spawn(move || {
             let hello = read_frame(&mut s, CONTROL_LIMIT).unwrap();
@@ -439,8 +412,6 @@ mod tests {
         assert!(rest.is_empty(), "nothing more is sent to a peer that failed the handshake");
     }
 
-    /// Peers that connect and say nothing don't keep an editor with the token waiting: handshakes
-    /// run side by side, and only completed ones reach the session loop.
     #[test]
     fn silent_peers_dont_block_the_editor() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -454,7 +425,7 @@ mod tests {
         let served = sessions.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(started.elapsed() < HANDSHAKE_TIMEOUT, "{:?}", started.elapsed());
         assert_eq!(served.peer_addr().unwrap(), editor.local_addr().unwrap());
-        // a wrong token never reaches the sessions
+
         let mut wrong = TcpStream::connect(addr).unwrap();
         wrong.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert!(client_handshake(&mut wrong, "another-token-of-32-characters!!").is_err());
@@ -476,7 +447,6 @@ mod tests {
         Err(io::Error::new(io::ErrorKind::ConnectionAborted, "injected accept failure"))
     }
 
-    /// One failed accept before any client must not stop the worker (upstream #3023).
     #[test]
     fn sam_accept_error_before_client_keeps_serving() {
         let mut handled = Vec::new();
@@ -484,7 +454,6 @@ mod tests {
         assert_eq!(handled, [1]);
     }
 
-    /// A failed accept between clients leaves the later ones served (upstream #3023).
     #[test]
     fn sam_accept_error_between_clients_keeps_serving() {
         let mut handled = Vec::new();
@@ -492,7 +461,6 @@ mod tests {
         assert_eq!(handled, [1, 2]);
     }
 
-    /// Repeated failures pause after each one instead of spinning (upstream #3023).
     #[test]
     fn sam_accept_repeated_errors_back_off() {
         let mut handled = Vec::new();

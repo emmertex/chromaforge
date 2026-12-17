@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Drive the running app over its control channel and time the cull-before-import flow.
+"""Time the cull-before-import flow by driving a running app over its control channel.
 
 usage: tools/cull-bench.py PORT FOLDER [--steps N] [--hold-ms 33] [--label NAME] [--size WxH] [--skip-browse]
 
-Start the app with its own library and settings first, e.g.
+Start the app first with its own library/settings:
   <PREFIX>_CONFIG_DIR=/tmp/cull-cfg <app> --control 18920 --library /tmp/cull-lib --no-demo
-(<PREFIX> is brand.toml's env_prefix, <app> its binary)
-It browses FOLDER into the Local view (with XMP auto-write off, the default, nothing is written
-next to the photos), opens the first photo, steps, holds the arrow key, zooms to 100 % and rates,
-and writes LABEL.json. The headless counterpart is `<cli> bench-cull FOLDER`.
+(PREFIX = brand.toml env_prefix; <app> = its binary). Browses FOLDER into the Local view (XMP
+auto-write off by default: nothing written next to photos), opens the first photo, steps, holds
+the arrow key, zooms 100 %, rates; writes LABEL.json. Headless counterpart: `<cli> bench-cull FOLDER`.
 
-Browse times are wall clock from this client (polling; each control call costs ~85 ms on this
-machine, so they are good to ~0.1 s). Loupe times come from the app itself (`perf.loupeSteps`,
-measured on the frames it draws), so they exclude the control channel's round trip.
+Browse times: client wall clock (polling; each control call ~85 ms here, good to ~0.1 s).
+Loupe times: app-side `perf.loupeSteps` (frames it draws), excluding the control round trip.
 """
 import json, socket, statistics, sys, threading, time
 
@@ -81,7 +79,7 @@ for _ in range(10):
     t = time.perf_counter(); inspect(); rtt.append((time.perf_counter() - t) * 1000)
 out["control_rtt_ms"] = stats(rtt)
 
-# --- browse -------------------------------------------------------------------------------------
+# browse
 if "--skip-browse" not in args:
     t0 = time.perf_counter()
     ex("library.browse", {"path": FOLDER})
@@ -108,7 +106,7 @@ if "--skip-browse" not in args:
     out["browse_all_s"] = allp
     out["photos"] = shown
 
-# --- loupe on the first photo ----------------------------------------------------------------------
+# loupe on the first photo
 ex("library.selectAll")
 ids = inspect().get("selection") or []
 ex("library.select", {"ids": [ids[0]]})
@@ -118,7 +116,7 @@ wait(lambda s: loupe(s).get("source") in ("render", "cached") and not loupe(s).g
 first_cur = inspect()["perf"]["loupeSteps"]["current"]
 out["loupe_first"] = first_cur
 
-# --- deliberate stepping: a step, then rest until it is sharp ---------------------------------------
+# deliberate stepping: a step, then rest until sharp
 n0 = len(inspect()["perf"]["loupeSteps"]["steps"])
 for i in range(10):
     ex("library.next")
@@ -135,7 +133,7 @@ out["step_rest"] = {
     "fullSources": sorted({d["fullSource"] for d in done}),
 }
 
-# --- held arrow: a key every HOLD_MS ---------------------------------------------------------------
+# held arrow: a key every HOLD_MS
 wait(lambda s: loupe(s).get("source") in ("render", "cached") and not loupe(s).get("pending"), 60)
 n0 = len(inspect()["perf"]["loupeSteps"]["steps"])
 conns = [Conn() for _ in range(4)]
@@ -170,7 +168,7 @@ out["hold"] = {
     "release_to_sharp_s_client": rel_t,
 }
 
-# --- zoom to 100 % ------------------------------------------------------------------------------
+# zoom to 100 %
 wait(lambda s: loupe(s).get("source") in ("render", "cached") and not loupe(s).get("pending"), 60)
 t0 = time.perf_counter()
 ex("view.zoom100")
@@ -187,7 +185,7 @@ out["zoom100_s_client"] = t
 out["zoom100_region"] = loupe(st).get("region")
 ex("view.zoomFit")
 
-# --- rating / flagging latency (control round trip; the app's own time is in persistence) --------
+# rating / flagging latency (control round trip; app-side time in persistence)
 rate = []
 for i in range(20):
     t0 = time.perf_counter()
@@ -200,7 +198,6 @@ p = inspect()["perf"]
 out["perf"] = {k: p.get(k) for k in ("fps", "maxUpdateMs", "gpu", "rendersDone", "thumbTextures")}
 print(json.dumps(out, indent=1, default=str))
 open(LABEL + ".json", "w", encoding="utf-8").write(json.dumps(out, indent=1, default=str))
-
 
 
 

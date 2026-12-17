@@ -1,20 +1,9 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/data/cmf.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! CIE standard colour-matching functions sampled every 5 nm.
-//!
-//! Only the CIE 1931 2° standard observer is carried here (CIE 015:2018,
-//! ISO/CIE 11664-1): the observer DNG profiles and the ColorChecker reference
-//! values are defined with. (RADcamProfiles also tabulates the 1964 10°, 2006
-//! and Judd-Vos observers; the app does not need them.)
-//!
-//! Values are transcribed from the published CIE tables without
-//! re-rounding and are stored at the published normalised amplitude, so the
-//! `ȳ` maximum sits close to (but not exactly at) one for every set. Each row
-//! is one flat record so callers can slice the three curves out without
-//! copying.
+//! CIE 1931 2° standard observer CMFs (CIE 015:2018 / ISO/CIE 11664-1), 5 nm step, published normalised amplitude (max `ȳ` ≈ 1).
 
-/// Colour-matching function rows: `[wavelength_nm, x̄, ȳ, z̄]`.
+/// `[wavelength_nm, x̄, ȳ, z̄]`.
 pub(crate) type CmfRow = [f64; 4];
 
 /// CIE 1931 2° standard observer, 360-830 nm in 5 nm steps.
@@ -128,28 +117,21 @@ pub(crate) static CMF_1931_2: [CmfRow; 95] = [
     [830.0, 1.251141e-06, 4.51810e-07, 0.0e+00],
 ];
 
-/// One tabulated colour-matching function set.
 #[derive(Clone, Copy)]
 pub(crate) struct CmfTable {
-    /// First sampled wavelength in nanometres.
+    /// Start wavelength (nm).
     pub start: f64,
-    /// Distance between neighbouring samples in nanometres.
+    /// Sample step (nm).
     pub spacing: f64,
-    /// The tabulated rows.
     pub rows: &'static [CmfRow],
 }
 
-/// Every tabulated set, keyed by its canonical name.
 #[rustfmt::skip]
 pub(crate) static TABLES: [(&str, CmfTable); 1] = [
     ("1931_2", CmfTable { start: 360.0, spacing: 5.0, rows: &CMF_1931_2 }),
 ];
 
-/// Look up a set by name.
-///
-/// Matching is case-insensitive, `-` is accepted where `_` is written, and a
-/// leading `cie` prefix is ignored, so `"CIE_1931_2"`, `"1931-2"` and
-/// `"1931_2"` all name the same table.
+/// Case-insensitive lookup (`-` → `_`, optional `cie_` prefix stripped).
 pub(crate) fn lookup(name: &str) -> Option<CmfTable> {
     let mut wanted = name.trim().to_ascii_lowercase().replace('-', "_");
     if let Some(rest) = wanted.strip_prefix("cie") {
@@ -170,20 +152,17 @@ mod tests {
                 assert_eq!(pair[1][0] - pair[0][0], table.spacing, "{name}");
             }
         }
-        // all four components are present and finite
         {
             for (name, table) in TABLES.iter() {
                 for row in table.rows {
                     assert!(row.iter().all(|v| v.is_finite()), "{name}");
-                    // The wavelength dwarfs every amplitude, so a swapped
-                    // column would show up here immediately.
+                    // Wavelength > all amplitudes; catches swapped columns.
                     assert!(row[1] < row[0], "{name}");
                     assert!(row[2] < row[0], "{name}");
                     assert!(row[3] < row[0], "{name}");
                 }
             }
         }
-        // ybar peaks in the green
         {
             for (name, table) in TABLES.iter() {
                 let mut peak = table.rows[0];
@@ -196,7 +175,6 @@ mod tests {
                 assert!((500.0..=600.0).contains(&peak_nm), "{name}: luminance peaks at {peak_nm} nm");
             }
         }
-        // row counts match nominal ranges
         {
             for (name, table) in TABLES.iter() {
                 let last = table.start + table.spacing * (table.rows.len() - 1) as f64;

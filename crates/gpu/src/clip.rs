@@ -1,16 +1,5 @@
-//! Full CLIP vision and text towers (AI semantic search) on the GPU through wgpu, so search runs on the graphics card
-//! on every OS (Vulkan, DX12, Metal) with the same code. [`ClipVisionTower`] and [`ClipTextTower`] keep a tower's
-//! embeddings, layer norms, transformer blocks and final projection on the device and run a whole batch in one
-//! submission (`wgsl/clip.wgsl`: patch/token embeddings, layer norm, linear with GELU and residual add fused in,
-//! multi-head attention, pooling gather), reading back only `[batch, embed_dim]` floats.
-//!
-//! The CPU encoder in `lcc-ml` is the reference: it checks a tower against itself on a test input before using it, and
-//! falls back to the CPU on any error. The device is a separate one (like the face models'), on the second graphics card
-//! when there is one, else the card for editing; it respects the same switches as GPU rendering and the crash sentinel
-//! around device creation. Every failure is an `Err`, never a panic.
-//!
-//! Sources: own design, after the CLIP paper (Radford et al., "Learning Transferable Visual Models From Natural
-//! Language Supervision", 2021) and the faces accelerator's device handling (`faces.rs`).
+//! GPU CLIP vision/text towers (`wgsl/clip.wgsl`); falls back to `lcc-ml` CPU on any error or self-test mismatch.
+//! Sources: Radford et al. (2021) CLIP; device handling after `faces.rs`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +12,9 @@ pub use crate::ai::Card;
 use crate::cards::AdapterKey;
 use crate::ctx::sat_u32;
 
-/// Longest wait for one batch before the device is given up on.
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// The longest sequence the attention kernel holds in workgroup memory (`MAX_SEQ` in the shader).
+/// `MAX_SEQ` in `wgsl/clip.wgsl` (workgroup memory limit).
 pub const MAX_SEQ: usize = 1024;
-/// Most weights one tower may keep on the device.
 const MAX_RESIDENT: u64 = 2 << 30;
 
 struct Dev {
@@ -182,10 +169,7 @@ fn make_named_device(backends: wgpu::Backends, key: &AdapterKey) -> Result<Dev, 
     let instance = crate::new_instance(desc);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = crate::remember_adapters(&adapters);
-    let idx = entries
-        .iter()
-        .position(|e| e.usable && e.key == *key)
-        .or_else(|| entries.iter().position(|e| e.usable && e.key.same_model(key)))
+    let idx = crate::cards::find_card(&entries, key, |e| e.usable)
         .ok_or_else(|| format!("selected graphics card ({}) is not available or not usable", key.name))?;
     let adapter = adapters.into_iter().nth(idx).ok_or_else(|| format!("selected graphics card ({}) is not available", key.name))?;
     build_dev_from_adapter(adapter, Card::Editing, Some(key))

@@ -1,8 +1,3 @@
-//! The Histogram panel's display modes and scales (issue #206): `view.histogram.mode` and
-//! `view.histogram.scale` select the distribution the plot draws and how tall its bins are, the
-//! panel's own selector and context menu dispatch the same two commands, the choice is saved with
-//! the UI state, and the clipping indicators are colour-coded and preview the overlay on hover.
-
 use std::time::Duration;
 
 use egui::Color32;
@@ -16,7 +11,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The demo library in Detail with the Edit panel (the histogram sits first) on a selected photo.
 fn edit_panel() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -37,8 +31,6 @@ fn rect(h: &Headless, id: &str) -> egui::Rect {
     widget(h, id).unwrap_or_else(|| panic!("no widget {id} on screen"))
 }
 
-/// Every colour the histogram painted inside its plot last frame. Its curves are meshes and its
-/// hairlines are paths, so both are read.
 fn plot_colors(h: &Headless) -> Vec<Color32> {
     let plot = rect(h, "histogram:plot");
     let mut out: Vec<Color32> = Vec::new();
@@ -67,13 +59,10 @@ fn plot_colors(h: &Headless) -> Vec<Color32> {
     out
 }
 
-/// Set a mode (or scale) through the app, as the panel's own menu does.
 fn set(h: &mut Headless, id: &str, key: &str, value: &str) {
     h.app.run(id, json!({key: value})).unwrap_or_else(|e| panic!("{id} {value}: {e}"));
 }
 
-/// Selecting a mode or a scale sets it and names it back; with no parameter the command steps to
-/// the next one, wrapping; anything else is refused with the values it does take.
 fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
     assert_eq!(h.app.ui.histogram_mode, "rgb", "the panel opens on the target app's own overlay");
     assert_eq!(h.app.ui.histogram_scale, "linear");
@@ -84,7 +73,7 @@ fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
         assert_eq!(h.app.ui.histogram_mode, mode);
         h.step();
     }
-    // no parameter: the next mode, wrapping at the end
+
     for (from, to) in [
         ("rgb", "luminance"),
         ("luminance", "channels"),
@@ -108,7 +97,6 @@ fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
     assert_eq!(h.app.run("view.histogram.scale", json!({})).expect("a step")["scale"], "logarithmic");
     assert_eq!(h.app.run("view.histogram.scale", json!({})).expect("a step")["scale"], "linear");
 
-    // anything else is an error naming the values it takes, and changes nothing
     for bad in ["LUMINANCE", "waves", "", "rgb "] {
         let e = h.app.run("view.histogram.mode", json!({"mode": bad})).expect_err("an unknown mode");
         assert!(e.contains("rgb|luminance|channels|chroma|vectorscope|waveform|parade"), "{bad}: {e}");
@@ -118,7 +106,6 @@ fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
     assert!(e.contains("linear|logarithmic"), "{e}");
     assert_eq!(h.app.ui.histogram_scale, "linear");
 
-    // the commands reach the app through the control channel too, and selecting one shows the panel
     h.app.ui.histogram = false;
     let r = h.request("engine.execute", json!({"command": "view.histogram.mode", "params": {"mode": "chroma"}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -126,7 +113,6 @@ fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
     assert_eq!(h.app.ui.histogram_mode, "chroma");
     h.step();
 
-    // …and a key the user gives one fires it, the way any other command's does
     set(h, "view.histogram.mode", "mode", "rgb");
     let r = h.app.run("app.setShortcut", json!({"id": "view.histogram.mode", "shortcut": "Shift+U"})).expect("a free key");
     assert_eq!(r["shortcut"], "Shift+U", "{r}");
@@ -136,15 +122,10 @@ fn the_mode_and_scale_commands_select_step_and_reject_junk(h: &mut Headless) {
     assert_eq!(h.app.ui.histogram_mode, "luminance", "the rebound key cycled the histogram mode");
 }
 
-/// Each mode paints its own distribution: the RGB overlay only ever uses the seven additive
-/// colours, the luminance is neutral, the separated channels are the three channel colours in
-/// three tracks, the chroma is its own colour — with the luminance hairline staying neutral — and
-/// the vectorscope draws its circular graticule, six bracketed targets (`R`, `Mg`, `B`, `Cy`, `G`, `Yl`)
-/// and 2D chrominance cloud inside the disc.
 #[test]
 fn every_mode_paints_its_own_distribution() {
     let mut h = edit_panel();
-    // the RGB overlay: blends of red, green and blue only
+
     let overlay = [
         Color32::from_gray(235),
         Color32::from_rgb(226, 210, 74),
@@ -188,7 +169,7 @@ fn every_mode_paints_its_own_distribution() {
         }
     }
     assert!(!ys.is_empty(), "the three tracks are drawn");
-    // three tracks: the plot's height is split in three, so the fills reach every third of it
+
     let (lo, hi) = (plot.top(), plot.bottom());
     let third = (hi - lo) / 3.0;
     for k in 0..3 {
@@ -204,8 +185,6 @@ fn every_mode_paints_its_own_distribution() {
         );
     }
 
-    // the vectorscope gets a taller plot, paints its circular graticule and six hue targets, and
-    // does not offer 1D tonal-zone dragging across the disc
     let plot_1d = rect(&h, "histogram:plot");
     set(&mut h, "view.histogram.mode", "mode", "vectorscope");
     h.step();
@@ -237,8 +216,6 @@ fn every_mode_paints_its_own_distribution() {
     );
 }
 
-/// The log scale draws the quiet end of the distribution higher than the linear one, and neither
-/// draws outside the plot.
 #[test]
 fn the_logarithmic_scale_lifts_the_quiet_bins() {
     let mut h = edit_panel();
@@ -263,8 +240,6 @@ fn the_logarithmic_scale_lifts_the_quiet_bins() {
     assert!(log <= linear + 0.5, "the log scale never draws taller than the linear one: {log} vs {linear}");
 }
 
-/// The panel's own selector shows the mode, its menu lists every mode and both scales, and a click
-/// on it opens that menu instead of toggling the clipping warnings.
 #[test]
 fn the_panels_own_selector_lists_the_modes_and_scales() {
     let mut h = edit_panel();
@@ -283,7 +258,7 @@ fn the_panels_own_selector_lists_the_modes_and_scales() {
     for label in ["RGB Overlay", "Luminance", "Separated Channels", "Chroma", "Vectorscope", "Linear", "Logarithmic"] {
         assert!(texts.iter().any(|t| t == label), "the menu lists {label}: {texts:?}");
     }
-    // right-clicking the plot opens the same menu
+
     egui::Popup::close_all(&h.view.ctx);
     h.step();
     let plot = rect(&h, "histogram:plot");
@@ -298,8 +273,6 @@ fn the_panels_own_selector_lists_the_modes_and_scales() {
     h.step();
 }
 
-/// The chosen mode and scale are saved with the UI state; a settings file from before them, or one
-/// naming something else, opens on the defaults.
 fn the_mode_and_scale_survive_the_settings(h: &mut Headless) {
     set(h, "view.histogram.mode", "mode", "channels");
     set(h, "view.histogram.scale", "scale", "logarithmic");
@@ -307,12 +280,11 @@ fn the_mode_and_scale_survive_the_settings(h: &mut Headless) {
     let back = serde_json::from_str::<crate::UiState>(&saved).expect("read back").sanitized();
     assert_eq!((back.histogram_mode.as_str(), back.histogram_scale.as_str()), ("channels", "logarithmic"));
 
-    // a ui.json from before the modes existed, and one naming something this build doesn't know
     let old = serde_json::from_str::<crate::UiState>(r#"{"histogram": true}"#).expect("an old file").sanitized();
     assert_eq!((old.histogram_mode.as_str(), old.histogram_scale.as_str()), ("rgb", "linear"));
     let junk = serde_json::from_str::<crate::UiState>(r#"{"histogramMode": "vector", "histogramScale": 7}"#).expect("a hand-edited file").sanitized();
     assert_eq!((junk.histogram_mode.as_str(), junk.histogram_scale.as_str()), ("rgb", "linear"), "junk is the default");
-    // …and the panel draws the default rather than failing on it
+
     h.app.ui.histogram_mode = "vector".into();
     h.step();
     assert!(!plot_colors(h).is_empty());
@@ -325,13 +297,11 @@ fn the_mode_and_scale_commands_select_step_reject_junk_and_survive_the_settings(
     the_mode_and_scale_survive_the_settings(&mut h);
 }
 
-/// The clipping triangles show which channels reach each end, and resting the pointer on one
-/// previews the clipping overlay on the photo without turning the persistent one on.
 #[test]
 fn a_clipping_indicator_previews_the_overlay_it_stands_for() {
     let mut h = edit_panel();
     let id = h.app.session.active().expect("an active photo");
-    // every channel blown: the highlight triangle reports all three and draws neutral
+
     let mut clipped = lcc_raster::Histogram::of_srgb8(&lcc_raster::Rgba8::from_fn(8, 8, |_, _| [255, 255, 255, 255]));
     clipped.chroma = vec![0; lcc_raster::Histogram::BINS];
     if let Some(texture) = h.app.renderer.textures.get_mut(&Slot::Main) {
@@ -347,7 +317,7 @@ fn a_clipping_indicator_previews_the_overlay_it_stands_for() {
     let r = h.request("ui.hoverWidget", json!({"id": "histogram:highlights", "fx": 0.5, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    // the pointer rests there a moment first
+
     h.time += crate::panels::edit::CLIPPING_PREVIEW_REST_S;
     h.step();
     assert!(h.app.clipping_preview, "the hovered indicator previews its mask");
@@ -364,7 +334,7 @@ fn a_clipping_indicator_previews_the_overlay_it_stands_for() {
     h.step();
     assert!(!h.app.clipping_preview, "the preview goes with the pointer");
     assert_eq!(crate::panels::detail::view_overlay(&h.app, &d, false), lcc_pipeline::Overlay::None);
-    // the click still toggles the persistent overlay, exactly once
+
     let r = h.request("ui.clickWidget", json!({"id": "histogram:highlights"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -372,9 +342,6 @@ fn a_clipping_indicator_previews_the_overlay_it_stands_for() {
     assert_eq!(crate::panels::detail::view_overlay(&h.app, &d, false), lcc_pipeline::Overlay::Clipping(None));
 }
 
-/// A click on a clipping indicator ends the preview it was showing: with the pointer still resting on
-/// it, switching the warnings off takes the mask off the photo, and the preview only comes back once
-/// the pointer has left and returned (#1348).
 #[test]
 fn a_click_on_a_clipping_indicator_ends_its_preview_until_the_pointer_leaves() {
     fn overlay(h: &Headless) -> lcc_pipeline::Overlay {
@@ -382,7 +349,7 @@ fn a_click_on_a_clipping_indicator_ends_its_preview_until_the_pointer_leaves() {
         let d = (*h.app.session.develop_of(id).unwrap_or_default()).clone();
         crate::panels::detail::view_overlay(&h.app, &d, false)
     }
-    /// Puts the pointer on the highlight indicator and leaves it there for the preview's rest.
+
     fn rest_on_the_indicator(h: &mut Headless, fx: f64) {
         let r = h.request("ui.hoverWidget", json!({"id": "histogram:highlights", "fx": fx, "fy": 0.5}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -400,11 +367,10 @@ fn a_click_on_a_clipping_indicator_ends_its_preview_until_the_pointer_leaves() {
     rest_on_the_indicator(&mut h, 0.5);
     assert!(h.app.clipping_preview && !h.app.ui.show_clipping, "the resting pointer previews the mask");
 
-    // on: the warnings themselves put the mask on the photo
     click_the_indicator(&mut h);
     assert!(h.app.ui.show_clipping);
     assert_eq!(overlay(&h), lcc_pipeline::Overlay::Clipping(None));
-    // off again, the pointer never having moved: the mask goes, however long the pointer stays
+
     click_the_indicator(&mut h);
     assert!(!h.app.ui.show_clipping, "the second click turns the warnings off");
     for _ in 0..3 {
@@ -413,12 +379,11 @@ fn a_click_on_a_clipping_indicator_ends_its_preview_until_the_pointer_leaves() {
         assert!(!h.app.clipping_preview, "no preview under the pointer that clicked");
         assert_eq!(overlay(&h), lcc_pipeline::Overlay::None, "the click takes the mask off the photo");
     }
-    // moving inside the indicator is not leaving it
+
     rest_on_the_indicator(&mut h, 0.7);
     assert!(!h.app.clipping_preview);
     assert_eq!(overlay(&h), lcc_pipeline::Overlay::None);
 
-    // away and back: the next rest previews again
     let r = h.request("ui.move", json!({"x": 700.0, "y": 500.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -428,9 +393,6 @@ fn a_click_on_a_clipping_indicator_ends_its_preview_until_the_pointer_leaves() {
     assert_eq!(overlay(&h), lcc_pipeline::Overlay::Clipping(None));
 }
 
-/// The Waveform overlays the loupe photo's red, green and blue columns left to right in one track, the RGB
-/// Parade puts the three channels in three side-by-side tracks of their own colours; only the loupe's histogram keeps the
-/// waveform planes, thumbnails' don't.
 #[test]
 fn the_waveform_views_draw_the_photo_by_column() {
     let mut h = edit_panel();
@@ -447,7 +409,7 @@ fn the_waveform_views_draw_the_photo_by_column() {
     assert_eq!(overlay.len(), 3, "red, green and blue");
     assert!(overlay.iter().all(|t| t.0 == plot), "overlaid in one track");
     assert_eq!(scope_pictures(&h), vec![plot], "one picture fills the track");
-    // the picture holds a trace of each channel
+
     let planes: Vec<_> = overlay.iter().map(|(_, c, rgb)| (*c, *rgb)).collect();
     let picture = crate::panels::histogram::waveform_image(&main, &planes, lcc_raster::HistogramScale::Linear);
     for (k, dominant) in [(0usize, "red"), (1, "green"), (2, "blue")] {
@@ -467,7 +429,7 @@ fn the_waveform_views_draw_the_photo_by_column() {
     assert_eq!(tracks.len(), 3);
     assert!(tracks.windows(2).all(|w| w[0].0.right() < w[1].0.left()), "side by side");
     assert_eq!(scope_pictures(&h), tracks.iter().map(|t| t.0).collect::<Vec<_>>(), "a picture per track");
-    // each track's picture is its channel's alone
+
     for (k, (_, plane, rgb)) in tracks.iter().enumerate() {
         let picture = crate::panels::histogram::waveform_image(&main, &[(*plane, *rgb)], lcc_raster::HistogramScale::Linear);
         let lit: Vec<_> = picture.pixels.iter().filter(|c| c.r() > 0 || c.g() > 0 || c.b() > 0).collect();
@@ -482,7 +444,6 @@ fn the_waveform_views_draw_the_photo_by_column() {
     }
 }
 
-/// Where the scope pictures (textured meshes) were drawn last frame, left to right.
 fn scope_pictures(h: &Headless) -> Vec<egui::Rect> {
     let plot = rect(h, "histogram:plot");
     let mut out: Vec<egui::Rect> = h
@@ -500,14 +461,11 @@ fn scope_pictures(h: &Headless) -> Vec<egui::Rect> {
     out
 }
 
-/// In the Library grid the histogram and the scopes show the selected photo, not only the one last opened in the
-/// loupe: a grid thumbnail keeps no waveform (and a cached one may carry no histogram), so the panel renders its
-/// own small picture of the photo when what it has can't draw the mode.
 #[test]
 fn the_grid_shows_the_scopes_of_the_selected_photo() {
     let mut h = edit_panel();
     let loupe = h.app.session.active().expect("a photo");
-    // back to the grid and on to a photo the loupe never showed
+
     let other = h.app.session.visible_cloned().iter().map(|p| p.0).find(|&p| p != loupe.0).expect("a second photo");
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [other]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -516,7 +474,7 @@ fn the_grid_shows_the_scopes_of_the_selected_photo() {
     assert_eq!(h.app.session.active().map(|p| p.0), Some(other), "the selected photo is the active one");
     for mode in ["rgb", "waveform", "parade"] {
         set(&mut h, "view.histogram.mode", "mode", mode);
-        // the grid as it is with real photos: only thumbnails, no loupe render of the selected photo
+
         h.app.renderer.textures.remove(&Slot::Main);
         h.app.renderer.panel_histogram = None;
         h.step();
@@ -527,7 +485,7 @@ fn the_grid_shows_the_scopes_of_the_selected_photo() {
             assert!(!plot_colors(&h).is_empty(), "the histogram draws the selected photo");
         } else {
             assert!(!scope_pictures(&h).is_empty(), "{mode}: the scope draws the selected photo");
-            // the loupe's render of the photo if the grid made one again, else the panel's own
+
             let main = h.app.renderer.textures.get(&Slot::Main).filter(|t| t.photo.0 == other).and_then(|t| t.histogram.clone());
             let own = h.app.renderer.panel_histogram.as_ref().filter(|k| k.0.0 == other).map(|k| k.2.clone());
             let shown = main.or(own).unwrap_or_else(|| panic!("{mode}: no waveform of the selected photo"));
@@ -536,8 +494,6 @@ fn the_grid_shows_the_scopes_of_the_selected_photo() {
     }
 }
 
-/// An RGB Parade with a Waveform as the second histogram: each draws its own picture (they once
-/// shared one texture per track, so the Parade's first track showed the Waveform).
 #[test]
 fn a_parade_beside_a_waveform_keeps_its_own_pictures() {
     let mut h = edit_panel();
@@ -552,7 +508,6 @@ fn a_parade_beside_a_waveform_keeps_its_own_pictures() {
     assert_ne!(parade, wave, "a texture each");
 }
 
-/// Where the curves inside widget `id` reached last frame: the points of its meshes and lines.
 fn curve_points(h: &Headless, id: &str) -> Vec<egui::Pos2> {
     let r = rect(h, id);
     let mut out = Vec::new();
@@ -566,8 +521,6 @@ fn curve_points(h: &Headless, id: &str) -> Vec<egui::Pos2> {
     out
 }
 
-/// A display with HDR headroom: HDR edits show in HDR, and a drag of one sends the loupe only float
-/// drafts.
 struct FakeHdrDisplay;
 
 impl crate::HdrOutput for FakeHdrDisplay {
@@ -579,7 +532,6 @@ impl crate::HdrOutput for FakeHdrDisplay {
     }
 }
 
-/// The demo library on its first photo, made an HDR edit, on an HDR display or an SDR one.
 fn hdr_edit(hdr_display: bool, high_quality_previews: bool) -> Headless {
     let hdr_output: Option<Box<dyn crate::HdrOutput>> = if hdr_display { Some(Box::new(FakeHdrDisplay)) } else { None };
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, hdr_output, ..Default::default() });
@@ -593,9 +545,6 @@ fn hdr_edit(hdr_display: bool, high_quality_previews: bool) -> Headless {
     h
 }
 
-/// Once the loupe shows `h`'s photo (in HDR on an HDR display), an exposure drag in two steps and
-/// its release: each of `plots` (widget ids) follows every step, and every frame after the release
-/// shows the drag's last histogram or the settled one, never the one from before the drag.
 fn drag_and_release(h: &mut Headless, hdr_display: bool, plots: &[&str], what: &str) {
     let hdr_shown = |h: &Headless| h.app.loupe_shown.is_some_and(|(_, s)| s == "hdr");
     if hdr_display {
@@ -618,7 +567,7 @@ fn drag_and_release(h: &mut Headless, hdr_display: bool, plots: &[&str], what: &
     }
     let last = drawn(h);
     h.app.run("develop.endInteraction", json!({})).unwrap();
-    // every frame until the released render has landed and nothing is left to do
+
     let mut released = Vec::new();
     let (t0, mut quiet) = (std::time::Instant::now(), 0);
     while quiet < 12 && t0.elapsed() < SETTLE {
@@ -637,10 +586,6 @@ fn drag_and_release(h: &mut Headless, hdr_display: bool, plots: &[&str], what: &
     }
 }
 
-/// A slider drag of an HDR edit: both histograms follow the drag's live HDR histogram, and the
-/// release goes from the drag's last one to the released render's. On an HDR display the loupe's
-/// float drafts leave its 8-bit render (and that render's histogram) as it was before the drag: the
-/// second histogram once drew only that one, standing still until the release.
 #[test]
 fn both_histograms_follow_an_hdr_drag_and_hold_on_release() {
     for (hdr_display, hq) in [(false, false), (true, false), (true, true)] {
@@ -654,9 +599,6 @@ fn both_histograms_follow_an_hdr_drag_and_hold_on_release() {
     }
 }
 
-/// The Modern layout's floating histogram follows a drag of an HDR edit as the panel's do (it
-/// stays while the rest of the chrome fades). It once drew only the loupe's 8-bit render, which on
-/// an HDR display stands still for the whole drag.
 #[test]
 fn the_modern_histogram_follows_an_hdr_drag_and_holds_on_release() {
     for hdr_display in [false, true] {
@@ -670,10 +612,6 @@ fn the_modern_histogram_follows_an_hdr_drag_and_holds_on_release() {
     }
 }
 
-/// Gliding the pointer across the histogram passes over its clipping triangles: that must not
-/// preview the clipping overlay (each preview re-rendered the photo, every tile at 100 %: the
-/// interface stuttered and the graphics card filled up, CF-ZOOM-FREEZE 2026-11-10). Only a pointer
-/// resting on a triangle previews it.
 #[test]
 fn gliding_over_the_histogram_never_previews_clipping() {
     let mut h = edit_panel();
@@ -683,7 +621,7 @@ fn gliding_over_the_histogram_never_previews_clipping() {
     let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).expect("the widget");
     let plot = rect(&h, "histogram:plot");
     let (lo, hi) = (rect(&h, "histogram:shadows"), rect(&h, "histogram:highlights"));
-    // back and forth along the top of the plot, through both triangles, one point a frame
+
     for pass in 0..2 {
         for i in 0..=24 {
             let f = if pass % 2 == 0 { i as f32 / 24.0 } else { 1.0 - i as f32 / 24.0 };
@@ -695,7 +633,7 @@ fn gliding_over_the_histogram_never_previews_clipping() {
             assert_eq!(crate::panels::detail::view_overlay(&h.app, &d, false), lcc_pipeline::Overlay::None);
         }
     }
-    // resting on one: it previews, and stops as the pointer leaves
+
     let r = h.request("ui.move", json!({"x": hi.center().x, "y": hi.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -708,7 +646,7 @@ fn gliding_over_the_histogram_never_previews_clipping() {
     h.step();
     h.step();
     assert!(!h.app.clipping_preview);
-    // coming back after a while starts the rest over
+
     h.time += 5.0;
     let r = h.request("ui.move", json!({"x": lo.center().x, "y": lo.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");

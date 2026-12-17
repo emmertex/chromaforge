@@ -188,7 +188,9 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
     let long = "The person standing beside the very long fence across the background";
     let r = h.request("engine.execute", json!({"command": "mask.rename", "params": {"id": 1, "name": long}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    for width in [RIGHT_WIDTH.min, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
+    // (from 250: the minimum, 200, cuts the panel's contents at its edge on purpose, for a person who wants a very narrow
+    // panel; the default and wider fit)
+    for width in [250.0, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
         // a long Describe prompt being typed: the field and its Select button stay in the panel
         h.app.ui.describe = Some(("new".into(), long.repeat(2)));
         h.step();
@@ -220,14 +222,29 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
             assert_inside_right_panel(&h, &what);
         }
     }
+    // at the minimum the panel cuts its contents at the edge on purpose, but cutting is all it does: nothing is drawn
+    // over the photo area
+    let r = h.request("ui.set", json!({"rightWidth": RIGHT_WIDTH.min, "tool": ""}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let (panel, canvas) = (widget(&h, "panel:right_panel"), h.app.canvas_rect.expect("the photo area is drawn"));
+    assert_eq!(panel.width(), RIGHT_WIDTH.min);
+    assert!(canvas.right() <= panel.left() + 1.0, "at the minimum width the photo area {canvas:?} stays clear of the panel {panel:?}");
 }
 
-/// The modules that lay out their own sides (Web, Map, Print) resize them by the inner edge too,
+/// The modules that lay out their own sides (Web, Map, Print, Book, Slideshow) resize them by the inner edge too,
 /// into the same right width the Library and Develop panels use (so it carries across modules).
 #[test]
 fn module_side_columns_resize_by_their_inner_edge_and_share_the_width() {
     let mut h = demo([1400.0, 900.0], json!({}));
-    for (module, panel) in [("web", "panel:web:settings"), ("map", "panel:map:side"), ("print", "panel:print:right")] {
+    for (module, panel) in [
+        ("web", "panel:web:settings"),
+        ("map", "panel:map:side"),
+        ("print", "panel:print:right"),
+        ("book", "panel:book:right"),
+        ("slideshow", "panel:slideshow-right"),
+    ] {
         let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
@@ -238,6 +255,44 @@ fn module_side_columns_resize_by_their_inner_edge_and_share_the_width() {
         drag(&mut h, col.left() + 1.0, -grow);
         assert!((h.app.ui.right_width - (before + grow)).abs() <= 2.0, "{module}: {} after a drag from {before}", h.app.ui.right_width);
         assert!((widget(&h, panel).width() - h.app.ui.right_width).abs() <= 1.0, "{module}");
+    }
+    // the left columns, into the left width
+    for (module, panel) in [("print", "panel:print:left"), ("book", "panel:book:left"), ("slideshow", "panel:slideshow-left")] {
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        // (a module keeps its own edges: show the left one)
+        h.request("ui.set", json!({"leftPanel": true}), T);
+        h.settle(SETTLE);
+        let before = h.app.ui.left_width;
+        let col = widget(&h, panel);
+        assert!((col.width() - before).abs() <= 1.0, "{module}: {col:?} vs {before}");
+        let grow = if before + 60.0 <= LEFT_WIDTH.max { 60.0 } else { -60.0 };
+        drag(&mut h, col.right() - 1.0, grow);
+        assert!((h.app.ui.left_width - (before + grow)).abs() <= 2.0, "{module}: {} after a drag from {before}", h.app.ui.left_width);
+        assert!((widget(&h, panel).width() - h.app.ui.left_width).abs() <= 1.0, "{module}");
+    }
+}
+
+/// Dragging the right edge toward the right (narrowing the column) leaves the photo area clear of it.
+#[test]
+fn narrowing_the_right_column_by_a_drag_never_overlaps_the_photo_area() {
+    for module in ["develop", "library"] {
+        let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "none"}));
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let col = widget(&h, "panel:right_panel");
+        let mut x = col.left() + 2.0;
+        for step in 0..12 {
+            let r = h.request("ui.drag", json!({"x": x, "y": 500.0, "toX": x + 30.0, "toY": 500.0, "steps": 4}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let col = widget(&h, "panel:right_panel");
+            let canvas = h.app.canvas_rect.unwrap();
+            assert!(canvas.right() <= col.left() + 1.0, "{module} step {step}: canvas {canvas:?} overlaps panel {col:?}");
+            x = col.left() + 2.0;
+        }
     }
 }
 
@@ -1248,7 +1303,8 @@ fn album_dialogs_without_a_parent_still_deserialize() {
     assert!(matches!(d, Dialog::NewAlbum { parent: None, .. }));
     let d: Dialog = serde_json::from_value(json!({"kind": "newSmartAlbum", "name": "x"})).unwrap();
     assert!(matches!(d, Dialog::NewSmartAlbum { parent: None, .. }));
-    let mut v = serde_json::to_value(Dialog::SmartRules { id: None, name: "x".into(), rules: Default::default(), parent: Some(3) }).unwrap();
+    let mut v =
+        serde_json::to_value(Dialog::SmartRules { id: None, name: "x".into(), rules: Default::default(), parent: Some(3), publish: None }).unwrap();
     assert_eq!(v["parent"], 3);
     v.as_object_mut().unwrap().remove("parent");
     let d: Dialog = serde_json::from_value(v).unwrap();
@@ -1704,7 +1760,7 @@ fn disks_are_bars_over_their_folders() {
 fn choosing_a_library_folder_replaces_whatever_was_shown() {
     use lcc_engine::LibrarySource;
     let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
-    // (a browsed folder in the Library tab's own view: Import as a tab off)
+    // (a browsed folder in the Library tab's own view: Cull before import off)
     h.app.ui.settings.import_as_tab = false;
     click(&mut h, "libraryFolderToggle:/pics");
     for before in [LibrarySource::Picks, LibrarySource::Folder, LibrarySource::RecentlyDeleted, LibrarySource::Missing] {
@@ -2204,6 +2260,12 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut h = folders_app_sized(&paths, size);
+    // a left column narrower than these deep paths need: a wider one could fit the 26-level chain even at the
+    // narrowest step (no sideways bar) and the long library path fits at full steps (no narrowing), so neither test
+    // would see its subject
+    let r = h.request("ui.set", json!({"leftWidth": 268.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     // each level is opened once its row is drawn (a slow machine may need more than a frame)
     for level in &levels[..levels.len() - 1] {
         let toggle = format!("libraryFolderToggle:{level}");
@@ -2238,7 +2300,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     let mut h = deep_folders_app(deep, [1400.0, 1700.0]);
     let xs = chevron_xs(&h, deep);
     let step = crate::panels::left::MIN_INDENT_STEP;
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit the default panel even at the narrowest step");
+    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit a 268-point panel even at the narrowest step");
     assert!(xs.len() == 26 && xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by one indent: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
     assert!(crate::panels::left::content_width(&h.view.ctx) > panel.width(), "the content is wider than the panel: the bar appears");
@@ -2255,7 +2317,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "the row's middle is the row, not its chevron");
 }
 
-/// A library below a deep path (issue #2298): in the default panel the levels step right by
+/// A library below a deep path (issue #2298): in a 268-point panel the levels step right by
 /// less than a full step, so the deepest folder's name has room and nothing scrolls sideways;
 /// a wide panel goes back to full steps, and a shallow tree never narrows.
 #[test]
@@ -2264,7 +2326,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     let mut h = deep_folders_app(deep, [1400.0, 1200.0]);
     let full = crate::panels::left::INDENT_STEP;
     let narrow = crate::panels::left::indent_step(&h.view.ctx);
-    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in the default panel: {narrow}");
+    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in a 268-point panel: {narrow}");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - narrow).abs() < 0.5), "every level still steps right by the same amount: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
@@ -2279,7 +2341,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a wide panel indents by the full step");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - full).abs() < 0.5), "{xs:?}");
-    // a shallow tree keeps the full step in the default panel
+    // a shallow tree keeps the full step in a 268-point panel
     let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a shallow tree is drawn as before");
 }
@@ -2633,7 +2695,7 @@ fn recognise_faces_stays_off_until_a_model_is_chosen() {
 fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     let dir = lcc_testkit::TempDir::new("lc-ui-albums-local");
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
-    // (dragging browsed photos onto the library's albums: Import as a tab off)
+    // (dragging browsed photos onto the library's albums: Cull before import off)
     h.app.ui.settings.import_as_tab = false;
     let album = h.app.session.execute("album.create", &json!({"name": "Trip", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
     let album_id = lcc_catalog::AlbumId(album);
@@ -2745,12 +2807,14 @@ fn right_click_add_to_album_offers_a_new_album_when_there_is_none() {
     assert!(h.app.session.catalog.albums().all(|a| a.folder || a.is_smart()), "no plain album is left");
     let photo = lcc_catalog::PhotoId(h.app.session.visible_cloned()[1].0);
     h.step();
+    let before = h.app.session.selection.clone();
     let thumb = widget(&h, &format!("thumb:{}", photo.0));
     let r = h.request("ui.click", json!({"x": thumb.center().x, "y": thumb.center().y, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(h.app.session.selection.contains(photo), "right-click selects the photo");
+    // the right-click leaves the selection; New Collection… selects the photo before its dialog opens
+    assert_eq!(h.app.session.selection, before, "a right-click leaves the selection");
     let r = h.request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -2864,12 +2928,12 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
 
     // ⌫ and Photo ▸ Delete Photo ask; Cancel keeps the photo
     h.request("ui.key", json!({"key": "delete"}), T);
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the key asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "the key asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
     // (what a click on the menu bar's item runs; `ui.menu.invoke` is the agents' engine.execute)
     crate::menubar::run_item(&mut h.app, "photo.delete", json!({})).unwrap();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "the menu asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
 
@@ -2877,7 +2941,11 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     let thumb = format!("thumb:{}", photo.0);
     right_click(&mut h, &thumb);
     click(&mut h, "button:contextDeletePhoto");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0 }), "the right-click menu asks");
+    assert!(
+        matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })),
+        "the right-click menu asks: {:?}",
+        h.app.ui.dialog
+    );
     assert!(!deleted(&h), "nothing deleted before the answer");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -3002,7 +3070,7 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     exec(&mut h, "library.select", json!({"ids": [id.0]}));
     h.request("ui.key", json!({"key": "delete"}), T);
 
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1 }));
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "{:?}", h.app.ui.dialog);
     h.step();
     assert!(has(&h, "button:dialogDeleteFromDisk"));
 
@@ -3018,12 +3086,78 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     h.app.ui.settings.confirm_delete = false;
     exec(&mut h, "library.select", json!({"ids": [id.0]}));
     crate::menubar::run_item(&mut h.app, "photo.deleteFromDisk", json!({})).unwrap();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1 }), "the menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "the menu asks: {:?}", h.app.ui.dialog);
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(h.app.session.catalog.photo(id).is_some(), "cancel keeps the photo");
     // and an agent calling the command directly has to confirm
     assert!(h.app.session.execute("photo.deleteFromDisk", &json!({})).is_err());
     assert!(h.app.session.catalog.photo(id).is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #1588 (entry 4): the Delete dialog acts on the photos it asked about. The selection can
+/// change while it is open (a background import selects its first new photo, an agent selects
+/// another): Delete from Disk then still trashes only the confirmed photo's file, and Remove only
+/// takes the confirmed photo out of the library.
+#[test]
+fn delete_dialog_acts_on_the_photos_it_asked_about() {
+    use crate::state::Dialog;
+    let tmp = lcc_testkit::TempDir::new("lcc-test-ui-delete-confirmed");
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut add = |name: &str| {
+        let file = tmp.join(name);
+        std::fs::write(&file, b"content").unwrap();
+        let id = h.app.session.catalog.alloc_photo_id();
+        let op = lcc_catalog::Op::AddPhoto {
+            photo: Box::new(lcc_catalog::Photo::new(
+                id,
+                lcc_catalog::Source::File { path: file.to_string_lossy().to_string() },
+                name,
+                "JPEG",
+                100,
+                100,
+                "2026-01-01",
+            )),
+        };
+        h.app.session.commit("Add photo", op).unwrap();
+        (id, file)
+    };
+    let (asked, asked_file) = add("asked.jpg");
+    let (other, other_file) = add("other.jpg");
+    let (third, _) = add("third.jpg");
+    let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let t_clone = trashed.clone();
+    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        t_clone.lock().unwrap().push(p.to_path_buf());
+        Ok(())
+    }));
+
+    // Delete from Disk
+    exec(&mut h, "library.select", json!({"ids": [asked.0]}));
+    h.request("ui.key", json!({"key": "delete"}), T);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, disk_files: 1, .. })), "{:?}", h.app.ui.dialog);
+    h.step();
+    exec(&mut h, "library.select", json!({"ids": [other.0]}));
+    click(&mut h, "button:dialogDeleteFromDisk");
+    assert_eq!(h.app.ui.dialog, None);
+    let gone = trashed.lock().unwrap().clone();
+    assert_eq!(gone, vec![asked_file], "only the confirmed photo's file goes to the trash");
+    assert!(!gone.contains(&other_file));
+    assert!(h.app.session.catalog.photo(asked).is_none());
+    assert!(h.app.session.catalog.photo(other).is_some(), "the photo selected meanwhile stays");
+
+    // Remove (the dialog's confirm)
+    exec(&mut h, "library.select", json!({"ids": [other.0]}));
+    h.request("ui.key", json!({"key": "delete"}), T);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "{:?}", h.app.ui.dialog);
+    exec(&mut h, "library.select", json!({"ids": [third.0]}));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.session.catalog.photo(other).unwrap().deleted, "the confirmed photo is removed");
+    assert!(!h.app.session.catalog.photo(third).unwrap().deleted, "the photo selected meanwhile stays");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -3140,7 +3274,7 @@ fn export_folder_shows_the_folder_selects_its_photos_and_opens_export() {
     let selected: std::collections::BTreeSet<u64> = h.app.session.selection.ids.iter().map(|i| i.0).collect();
     assert_eq!(selected.len(), 2, "the folder's photo and the one in the folder inside it");
     assert_eq!(selected, photos_in(&h, "/pics/trip"));
-    assert_eq!(h.app.ui.module, crate::module::ModuleId::Export, "the Export module is open");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. })), "the Export dialog is open: {:?}", h.app.ui.dialog);
     assert!(!popup_open(&h), "choosing closes the menu");
 }
 
@@ -3481,4 +3615,78 @@ fn face_maintenance_dialog_takes_confirmed_face_snapshots_and_caps_the_cap() {
     assert_eq!(*confirmed_count, 1, "the count follows the snapshot");
     assert_eq!(*max_per_person, 10_000, "the per-person cap stops at the engine's limit");
     assert!(*rebuild_embeddings);
+}
+
+/// Every saved column width (left, right and the Import tab's two) outside the limits, or not a number, loads
+/// clamped to them.
+#[test]
+fn saved_side_widths_outside_the_limits_load_clamped() {
+    use crate::state::{SIDE_WIDTH, UiState};
+    assert_eq!((LEFT_WIDTH, RIGHT_WIDTH), (SIDE_WIDTH, SIDE_WIDTH), "left and right share the limits");
+    let key = ["leftWidth", "rightWidth", "importSourcesWidth", "importSettingsWidth"];
+    let get = |ui: &UiState| [ui.left_width, ui.right_width, ui.import_sources_width, ui.import_settings_width];
+    for (saved, want) in [(json!(1.0), SIDE_WIDTH.min), (json!(99999.0), SIDE_WIDTH.max), (json!(-5.0), SIDE_WIDTH.min)] {
+        let mut v = serde_json::to_value(UiState::default()).unwrap();
+        for k in key {
+            v[k] = saved.clone();
+        }
+        let ui = serde_json::from_value::<UiState>(v).unwrap().sanitized();
+        assert_eq!(get(&ui), [want; 4], "saved {saved}");
+    } // (a NaN can't be written to the file, but `ui.set` and other code can leave one)
+    let mut ui = UiState {
+        left_width: f32::NAN,
+        right_width: f32::INFINITY,
+        import_sources_width: f32::NAN,
+        import_settings_width: f32::NAN,
+        ..UiState::default()
+    };
+    ui.clamp_ranges();
+    assert_eq!(get(&ui), [SIDE_WIDTH.default, SIDE_WIDTH.default, SIDE_WIDTH.default, SIDE_WIDTH.default]);
+}
+
+/// In a window too narrow for both columns at their saved widths, each column leaves the other its minimum and the photo
+/// area keeps its minimum, in every module with two side columns (the Book, Print and Slideshow, and the Import tab (tests_import_tab), cut the
+/// first column off the whole width, so the second was left what remained: about 250 at 900 with both at 520).
+#[test]
+fn two_side_columns_in_a_narrow_window_leave_the_photo_area_its_minimum() {
+    for (module, left, right) in [
+        ("library", "panel:left_panel", "panel:right_panel"),
+        ("develop", "panel:left_panel", "panel:right_panel"),
+        ("book", "panel:book:left", "panel:book:right"),
+        ("print", "panel:print:left", "panel:print:right"),
+        ("slideshow", "panel:slideshow-left", "panel:slideshow-right"),
+    ] {
+        let mut h = demo([900.0, 700.0], json!({"view": "detail", "right": "edit", "leftPanel": true, "leftWidth": 520.0, "rightWidth": 520.0}));
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{module}: {r}");
+        // (a module keeps its own edges: show both)
+        h.request("ui.set", json!({"leftWidth": 520.0, "rightWidth": 520.0}), T);
+        h.settle(SETTLE);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!(r.left() - l.right() >= MIN_PHOTO_WIDTH - 1.0, "{module}: the photo area is {} wide ({l:?} {r:?})", r.left() - l.right());
+        assert!(l.width() >= LEFT_WIDTH.min - 0.5 && r.width() >= RIGHT_WIDTH.min - 0.5, "{module}: {l:?} {r:?}");
+    }
+}
+
+/// Face Maintenance's scope choices wrap whole onto a new row when the dialog is too narrow for all of them: the last
+/// one ("Collection") never gets squeezed into the sliver left at the end of a row with its label a letter per line
+/// (issue #1994).
+#[test]
+fn face_maintenance_scope_choices_wrap_whole() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    h.settle(SETTLE);
+    let result = crate::menus::run_ui_command(&mut h.app, "dialog.faceMaintenance", &json!({"mode": "detect"}));
+    assert!(matches!(result, Some(Ok(_))));
+    h.settle(SETTLE);
+    let mut seen = 0;
+    for value in ["visible", "selected", "people", "confirmed", "all", "folder", "album"] {
+        let id = format!("faceMaintenance:scope:{value}");
+        let Some(r) = h.app.widgets.iter().find(|(w, _)| *w == id).map(|(_, r)| *r) else { continue };
+        seen += 1;
+        assert!(r.height() < 30.0, "{id} is one line high, not wrapped: {r:?}");
+        assert!(r.width() > r.height(), "{id} is wider than it is high: {r:?}");
+    }
+    assert_eq!(seen, 7, "every scope choice is shown");
 }

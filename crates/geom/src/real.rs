@@ -1,9 +1,4 @@
-//! Numbers the coordinate formulas are generic over: `f64` (the reference evaluation) and [`Interval`]
-//! (bounds on the `f64` results over a whole range of inputs, e.g. a block of output pixels).
-//!
-//! Formulas written once over [`Real`] serve both. For `f64` every operator is the plain IEEE operation, so a
-//! generic formula evaluated with `f64` is bit-identical to the same formula written with `f64` directly, as long
-//! as it keeps the operation order (`a * k` instead of `k * a` is fine: IEEE `+` and `×` are commutative).
+//! Scalar abstraction over `f64` and [`Interval`] (interval arithmetic bounds `f64` evaluation).
 
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -18,6 +13,7 @@ pub trait Real:
     + Sub<f64, Output = Self>
     + Mul<f64, Output = Self>
     + Div<f64, Output = Self>
+    + From<f64>
 {
     /// `if |v| < tiny { tiny } else { v }`: the guard of a denominator against zero ([`crate::Homography::apply`]).
     fn clamp_tiny(self, tiny: f64) -> Self;
@@ -26,6 +22,10 @@ pub trait Real:
     fn sqrt_nonneg(self) -> Self;
     /// `self` limited to `lo..=hi` (`lo <= hi`).
     fn clamp_range(self, lo: f64, hi: f64) -> Self;
+    /// `None` when the value is certainly NaN or infinite, the value otherwise. An [`Interval`] is never `None`: its
+    /// undecided state means "cannot say", not "certainly not finite", and a caller that leaves a point alone where a
+    /// factor is not finite must not do so for a block of points some of which have a finite one.
+    fn finite(self) -> Option<Self>;
 }
 
 impl Real for f64 {
@@ -38,19 +38,13 @@ impl Real for f64 {
     fn clamp_range(self, lo: f64, hi: f64) -> f64 {
         if lo <= hi { self.clamp(lo, hi) } else { self }
     }
+    fn finite(self) -> Option<f64> {
+        self.is_finite().then_some(self)
+    }
 }
 
-/// A closed interval `[lo, hi]` with outward rounding, or *undecided* (both NaN).
-///
-/// Invariant: if the `f64` operands of an operation lie in the operand intervals, the `f64` result (rounded to
-/// nearest) lies in the result interval. Each bound is computed in `f64` and then moved one ulp outward
-/// (`next_down` / `next_up`); since rounding to nearest is monotonic and errs by less than one ulp, the moved
-/// bound is on the far side of every rounded result. By induction a formula evaluated with intervals bounds the
-/// *`f64` evaluation* of the same formula (not only the exact real value) for every input in the input intervals.
-///
-/// A result that can't be bounded becomes undecided and stays so: division by an interval that contains zero,
-/// [`Real::clamp_tiny`] when some value could be clamped, and any infinite or NaN bound. Undecided intervals fail
-/// every comparison of their bounds, so callers must test the bounds with conditions that are false for NaN.
+/// Closed interval `[lo, hi]` with 1-ULP outward rounding (`next_down`/`next_up`), or undecided (NaN, NaN).
+/// Bounds the `f64` evaluation of any formula; div-by-zero, clamping across `tiny`, or non-finite -> undecided.
 #[derive(Clone, Copy, Debug)]
 pub struct Interval {
     lo: f64,
@@ -193,6 +187,10 @@ impl Real for Interval {
         }
         Interval::new(self.lo.clamp(lo, hi), self.hi.clamp(lo, hi))
     }
+
+    fn finite(self) -> Option<Interval> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +232,18 @@ mod tests {
             let cl = ib.clamp_range(-1.0, 2.0);
             prop_assert!(contains(cl, b.clamp_range(-1.0, 2.0)));
         }
+    }
+
+    #[test]
+    fn only_a_certainly_non_finite_value_is_none() {
+        assert_eq!(1.5f64.finite(), Some(1.5));
+        assert_eq!(0.0f64.finite(), Some(0.0));
+        assert_eq!(f64::MAX.finite(), Some(f64::MAX));
+        assert!(f64::NAN.finite().is_none() && f64::INFINITY.finite().is_none() && f64::NEG_INFINITY.finite().is_none());
+        let i = Interval::new(-1.0, 1.0);
+        assert!(i.finite().is_some_and(|v| v.lo() == -1.0 && v.hi() == 1.0));
+        assert!(Interval::new(0.0, 0.0).finite().is_some());
+        assert!(Interval::UNDECIDED.finite().is_some(), "undecided is 'cannot say', so it flows on instead of standing for a stay");
     }
 
     #[test]

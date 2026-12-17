@@ -1,26 +1,8 @@
-//! Print colour: a composed print page (16-bit RGB encoded with the BT.2020 / BT.709 curve, as the
-//! `Rec2020` output space renders it) to the samples a print-ready file carries, in the colour space
-//! of the chosen printer / paper profile.
+//! Print colour: 16-bit BT.2020/BT.709-encoded page → printer/paper ICC profile (RGB, CMYK, grey) or
+//! managed RGB space, with BPC (relative colorimetric only: `Y' = Y·(1 − Yb) + Yb`) and print
+//! brightness/contrast folded into a 65,536-entry pre-LUT before moxcms transform.
 //!
-//! - **Target**: a printer / paper ICC profile (RGB, CMYK or grey; matrix or LUT based) converts the
-//!   page to the device's own values. When the printer manages colour instead, the page is sent in a
-//!   well-known RGB space (sRGB, Adobe RGB) and that space's profile travels with it.
-//! - **Rendering intent**: perceptual or relative colorimetric, as for soft proofing ([`ProofIntent`]).
-//! - **Black point compensation** (relative colorimetric only): the darkest colour the device holds is
-//!   measured by a round trip of black through the profile, and the page's linear values are scaled
-//!   so its black lands there instead of every shadow below it clipping to the same ink. Linear
-//!   Rec.2020 is linear in XYZ, so with source black 0 and white 1 this is the published BPC mapping
-//!   `Y' = Y·(1 − Yb) + Yb` for a neutral destination black. Perceptual tables carry their own black
-//!   mapping and are left alone.
-//! - **Print adjustment**: brightness and contrast (−100..100) for prints that come out darker or
-//!   flatter than the screen, on the sRGB-encoded values with black and white held. It is not shown
-//!   on screen (the print is what it corrects).
-//!
-//! Everything before the profile conversion is per channel, so it folds into one 65,536-entry table
-//! indexed by the 16-bit sample; the conversion itself is moxcms's.
-//!
-//! Sources: ICC.1:2022 (rendering intents, profile classes); Adobe Systems, "Adobe Black Point
-//! Compensation" (2006, public white paper) for the black point mapping. Own design otherwise.
+//! Sources: ICC.1:2022; Adobe Systems, "Adobe Black Point Compensation" (2006).
 
 use std::sync::Arc;
 
@@ -30,24 +12,22 @@ use crate::display::MAX_PROFILE_BYTES;
 use crate::proof::ProofIntent;
 use crate::space::{NamedSpace, Trc};
 
-/// Where a print's colours go.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PrintTarget {
-    /// The printer manages colour: the page is sent in this RGB space, with its profile embedded.
+    /// Printer manages colour: sent in this RGB space with its profile embedded.
     Managed(NamedSpace),
-    /// A printer / paper ICC profile: the page is converted to the device's values.
+    /// Printer/paper ICC profile: converted to device values.
     Profile(Arc<Vec<u8>>),
 }
 
-/// How the page is rendered into the target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrintColor {
     pub intent: ProofIntent,
-    /// Map the page's black to the device's darkest (relative colorimetric only).
+    /// Relative colorimetric only.
     pub black_point_compensation: bool,
-    /// −100..100; 0 leaves the page as rendered.
+    /// −100..100.
     pub brightness: f32,
-    /// −100..100; 0 leaves the page as rendered.
+    /// −100..100.
     pub contrast: f32,
 }
 
@@ -57,22 +37,20 @@ impl Default for PrintColor {
     }
 }
 
-/// Pixels per conversion batch: bounds the temporary float buffers whatever the page size.
+/// Bounds temporary float buffers per conversion batch.
 const BATCH: usize = 1 << 16;
 
-/// The darkest black point compensation will lift the page's black to. A profile whose round trip
-/// says more is broken or not a print profile; leave the page alone rather than wash it out.
+/// BPC lift cap; higher round-trip black indicates a broken/non-print profile.
 const MAX_BLACK: f32 = 0.5;
 
 type Executor = Arc<dyn TransformExecutor<f32> + Send + Sync>;
 
-/// A page conversion, built once per print job and applied to every page.
 pub struct PrintTransform {
     forward: Executor,
     layout: Layout,
     channels: usize,
     icc: Arc<Vec<u8>>,
-    /// 16-bit sample → linear Rec.2020 after the print adjustment and black point compensation.
+    /// 16-bit sample → linear Rec.2020 (with print adjustment + BPC).
     pre: Vec<f32>,
     black: f32,
     description: Option<String>,
@@ -99,14 +77,11 @@ fn rendering_intent(intent: ProofIntent) -> RenderingIntent {
     }
 }
 
-/// A slider value as a finite fraction in −1..1 (NaN and infinities count as 0).
 fn amount(v: f32) -> f32 {
     if v.is_finite() { (v / 100.0).clamp(-1.0, 1.0) } else { 0.0 }
 }
 
-/// The print adjustment on one sRGB-encoded value (0..1): brightness bends the mid-tones with a
-/// power curve, contrast steepens (or flattens) them with `e − k·sin(2πe)/2π`, which keeps black,
-/// mid grey and white where they are and stays monotonic for |k| < 1.
+/// Print adjustment on sRGB-encoded [0, 1]: brightness power curve, contrast `e − k·sin(2πe)/2π` (monotonic for |k| < 1).
 pub fn print_adjust(e: f32, brightness: f32, contrast: f32) -> f32 {
     let e = if e.is_finite() { e.clamp(0.0, 1.0) } else { 0.0 };
     let (b, c) = (amount(brightness), amount(contrast));
@@ -117,8 +92,7 @@ pub fn print_adjust(e: f32, brightness: f32, contrast: f32) -> f32 {
 }
 
 impl PrintTransform {
-    /// Build the conversion for a target. Errors say what's wrong with the profile; nothing here
-    /// panics on a hostile one.
+    /// Builds page transform; never panics on hostile profiles.
     pub fn new(target: &PrintTarget, color: &PrintColor) -> Result<PrintTransform, String> {
         let icc = match target {
             PrintTarget::Managed(n) => Arc::new(crate::icc::write_named(*n)),
@@ -166,34 +140,28 @@ impl PrintTransform {
         Ok(PrintTransform { forward, layout, channels, icc, pre, black, description })
     }
 
-    /// Samples per pixel of the converted page: 3 (RGB), 4 (CMYK) or 1 (grey).
     pub fn channels(&self) -> usize {
         self.channels
     }
 
-    /// The profile the converted samples are in: embed it with them.
     pub fn icc(&self) -> &Arc<Vec<u8>> {
         &self.icc
     }
 
-    /// Whether the samples are CMYK (PDF readers show CMYK images inverted unless told otherwise,
-    /// so writers need to know).
+    /// CMYK PDF images display inverted unless flagged.
     pub fn is_cmyk(&self) -> bool {
         self.layout == Layout::Rgba
     }
 
-    /// The linear black black point compensation lifts the page's black to (0 when off).
     pub fn black(&self) -> f32 {
         self.black
     }
 
-    /// The profile's description, for the job's settings and error messages.
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
-    /// Convert a page: `rgb` is interleaved 16-bit RGB in the BT.2020 / BT.709 encoding; the result
-    /// is interleaved 16-bit device samples ([`PrintTransform::channels`] per pixel).
+    /// Converts interleaved 16-bit BT.2020/BT.709 RGB to interleaved 16-bit device samples.
     pub fn apply(&self, rgb: &[u16]) -> Result<Vec<u16>, String> {
         if !rgb.len().is_multiple_of(3) {
             return Err("the page isn't whole RGB pixels".into());

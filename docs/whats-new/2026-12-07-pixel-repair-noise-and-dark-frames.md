@@ -1,0 +1,4 @@
+### Hot pixel repair and dark frames
+- Hot, dead and stuck pixel repair now measures the noise of red, green and blue on every photo. On sensors whose height made the old measurement skip red or blue rows, that colour borrowed the noisier colour's figure, so its thresholds were off; they now follow its own noise.
+- Pixels that sit close to a per-position black level (a camera that records a black level pattern or per-row and per-column corrections) are no longer missed when the difference is near the detection floor.
+- A dark frame is now judged across the whole sensor and in every colour channel, so a frame that is lit in some columns, or only in blue, is refused instead of accepted. The hot pixels a dark frame records stop at the edge of the area the repair reaches, so each one listed can be corrected.

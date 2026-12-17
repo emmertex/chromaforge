@@ -1,5 +1,4 @@
-//! Standard base64 (RFC 4648, with padding) for binary file I/O through the JSON ABI.
-//! Own design; decoding rejects anything malformed instead of guessing.
+//! RFC 4648 base64 (padded); rejects malformed input.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

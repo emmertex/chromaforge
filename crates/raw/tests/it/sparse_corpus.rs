@@ -1,15 +1,15 @@
-//! [`lcc_raw::sparse::header_plan`] over `corpus/raw/**` (git-ignored CC0 samples from
-//! raw.pixls.us, fetched with `cargo xtask corpus --download`; `<PREFIX>_CORPUS` overrides the
-//! corpus root). Skips cleanly when absent.
+//! [`lcc_raw::sparse::header_plan`] over `corpus/raw/**` (git-ignored CC0 samples from raw.pixls.us, fetched with
+//! `cargo xtask corpus --download`; `<PREFIX>_CORPUS` overrides the root). Skips cleanly when absent.
 //!
-//! For every file the plan reaches `Ready` on, probing the partly loaded buffer must give exactly
-//! what probing the whole file gives — with the skipped bytes zero and again with them 0xFF, so a
-//! reader that looked at skipped data would be caught. CR3 and DNG files must be described from a
-//! small part of the file (`cargo test -p lcc-raw --release --test it sparse_corpus:: -- --nocapture`
-//! prints what each format reads).
+//! For every file the plan reaches `Ready` on, observing the partly loaded buffer must equal observing the whole file —
+//! with skipped bytes 0 and again 0xFF, so any read of skipped data is caught. `observe` covers the header probe,
+//! metadata, sensor window, and (preview plan) embedded previews at several sizes and their colour space. CR3 and DNG
+//! must be described from a small part of the file (`cargo test -p lcc-raw --release --test it sparse_corpus:: --
+//! --nocapture` prints what each format reads).
 
+use crate::sparse_common::observe;
 use lcc_raw::sparse::{HeaderPlan, Ranges, header_plan, preview_plan};
-use lcc_raw::{embedded_preview, probe, probe_info};
+use lcc_raw::{embedded_preview, probe};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -40,10 +40,16 @@ fn run(file: &[u8], fill: u8, preview: bool) -> (HeaderPlan, Vec<u8>, Ranges) {
     panic!("no answer after 32 rounds");
 }
 
-/// What an import learns from a file: the raw description and the metadata.
-fn describe(bytes: &[u8]) -> String {
-    let e = lcc_meta::embedded(bytes);
-    format!("{:?}\n{:?}\n{:?}", probe_info(bytes), lcc_meta::extract(bytes), e.xmp)
+/// What the planner's consumers learn from a buffer ([`observe`]): the raw description, the metadata, the embedded previews
+/// at several sizes, their colour space and the sensor window (the placement of a raw is its probe and window).
+fn describe(bytes: &[u8]) -> crate::sparse_common::Seen {
+    observe(bytes)
+}
+
+/// [`describe`] minus embedded previews: what header-plan consumers learn. A header plan holds previews over the bulk
+/// threshold (a CR3 JPEG track, a big DNG preview); the preview plan, checked below, reads them.
+fn describe_header(bytes: &[u8]) -> crate::sparse_common::Seen {
+    crate::sparse_common::Seen { preview: None, covering: Vec::new(), color_space: None, ..observe(bytes) }
 }
 
 #[test]
@@ -76,8 +82,9 @@ fn partial_reads_describe_raws_as_whole_files_do() {
             (HeaderPlan::Ready, zeros, loaded) => {
                 let (plan_ff, ones, loaded_ff) = run(&file, 0xff, false);
                 assert_eq!((plan_ff, &loaded_ff), (HeaderPlan::Ready, &loaded), "{name}: the plan read skipped bytes");
-                assert_eq!(describe(&zeros), whole, "{name}: differs from the whole file (skipped bytes 0)");
-                assert_eq!(describe(&ones), whole, "{name}: differs from the whole file (skipped bytes 0xFF)");
+                let whole_header = describe_header(&file);
+                assert_eq!(describe_header(&zeros), whole_header, "{name}: differs from the whole file (skipped bytes 0)");
+                assert_eq!(describe_header(&ones), whole_header, "{name}: differs from the whole file (skipped bytes 0xFF)");
                 entry.0 += 1;
                 entry.1 += loaded.total();
                 entry.2 += file.len() as u64;

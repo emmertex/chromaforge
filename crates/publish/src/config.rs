@@ -22,7 +22,6 @@ pub struct CollectionConfig {
     pub sidecars: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// One publish service.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConfig {
@@ -42,6 +41,10 @@ pub struct ServiceConfig {
     pub set: Option<AlbumId>,
     #[serde(default)]
     pub collections: Vec<CollectionConfig>,
+    /// Publish only the photo on top of each stack: the photos under it (the sources of a panorama, an HDR merge
+    /// or a denoised copy) stay off the service while the top is in the same collection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_tops_only: bool,
 }
 
 impl ServiceConfig {
@@ -50,7 +53,6 @@ impl ServiceConfig {
     }
 }
 
-/// Every publish service of a library.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PublishConfig {
@@ -73,22 +75,35 @@ impl PublishConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PublishConfig::default()),
             Err(e) => return Err(PublishError::Io(format!("{}: {e}", path.display()))),
         };
-        let mut c: PublishConfig = serde_json::from_slice(&bytes).map_err(|e| PublishError::Config(format!("{} is damaged: {e}", path.display())))?;
-        c.services.truncate(MAX_SERVICES);
-        for s in &mut c.services {
-            s.collections.truncate(MAX_COLLECTIONS);
+        let c: PublishConfig = serde_json::from_slice(&bytes).map_err(|e| PublishError::Config(format!("{} is damaged: {e}", path.display())))?;
+        // Past the caps the file is refused, not cut down: the app saves what it loaded, so a cut-down
+        // copy would drop the services and collections past the cap, and with them where their photos
+        // were published.
+        if c.services.len() > MAX_SERVICES {
+            return Err(PublishError::Config(format!(
+                "{} has {} publish services; at most {MAX_SERVICES} are supported, and the file is left as it is",
+                path.display(),
+                c.services.len()
+            )));
+        }
+        if let Some(s) = c.services.iter().find(|s| s.collections.len() > MAX_COLLECTIONS) {
+            return Err(PublishError::Config(format!(
+                "{}: the service `{}` has {} collections; at most {MAX_COLLECTIONS} are supported, and the file is left as it is",
+                path.display(),
+                s.name,
+                s.collections.len()
+            )));
         }
         Ok(c)
     }
 
-    /// Write `publish.json` atomically.
+    /// Atomic write.
     pub fn save(&self, dir: &Path) -> Result<(), PublishError> {
         let body = serde_json::to_vec_pretty(self).map_err(|e| PublishError::Config(e.to_string()))?;
         let path = dir.join(crate::FILE);
         lcc_catalog::safe_file::write_atomic(&path, &body).map_err(|e| PublishError::Io(format!("{}: {e}", path.display())))
     }
 
-    /// A new service id.
     pub fn alloc_id(&mut self) -> String {
         loop {
             self.next_id = self.next_id.saturating_add(1);
@@ -105,7 +120,6 @@ impl PublishConfig {
     pub fn service_mut(&mut self, id: &str) -> Option<&mut ServiceConfig> {
         self.services.iter_mut().find(|s| s.id == id)
     }
-    /// The service a published collection belongs to.
     pub fn service_of(&self, album: AlbumId) -> Option<&ServiceConfig> {
         self.services.iter().find(|s| s.collection(album).is_some())
     }

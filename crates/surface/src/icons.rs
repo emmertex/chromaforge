@@ -1,11 +1,3 @@
-//! The icon pack shown on LCD keys and in the on-screen readout, and short key labels.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: the icons are TactileBridge's
-//! hand-drawn pack (`assets/surface-icons`, renamed to kebab-case), the key labels its
-//! `deploy_captureone_plugin.ps1` labels.
-//!
-//! The SVGs are compiled into native builds only (the web build has no surfaces).
-
 use serde_json::Value;
 
 use crate::binding::{Binding, Modifier};
@@ -25,18 +17,15 @@ fn icons() -> &'static [(&'static str, &'static str)] {
     &[]
 }
 
-/// The SVG of an icon.
 pub fn svg(name: &str) -> Option<&'static str> {
     let all = icons();
     all.binary_search_by(|(n, _)| (*n).cmp(name)).ok().and_then(|i| all.get(i)).map(|(_, s)| *s)
 }
 
-/// Every icon name.
 pub fn names() -> impl Iterator<Item = &'static str> {
     icons().iter().map(|(n, _)| *n)
 }
 
-/// `Rate5Stars` → `rate-5-stars`, `BWRed` → `bw-red` (the icon file names).
 pub fn kebab(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     let mut out = String::new();
@@ -59,13 +48,11 @@ pub fn kebab(key: &str) -> String {
     out
 }
 
-/// The TactileBridge key a binding came from (the first that maps to it).
 fn tb_key(b: &Binding) -> Option<&'static str> {
     let keys: &[&'static str] = if matches!(b, Binding::Value { .. }) { ADJUSTMENTS } else { COMMANDS };
     keys.iter().copied().find(|k| binding_of(k).as_ref() == Some(b))
 }
 
-/// The icon of a binding, if the pack has one.
 pub fn icon_for(b: &Binding) -> Option<&'static str> {
     if let Some(name) = drawn_icon(b) {
         return svg_name(name);
@@ -75,7 +62,6 @@ pub fn icon_for(b: &Binding) -> Option<&'static str> {
             if let Some(k) = tb_key(b) {
                 kebab(k)
             } else if let Some(field) = target.strip_prefix("mask.") {
-                // a mask slider shows its global slider's icon
                 let global = match field {
                     "exposure" | "contrast" | "highlights" | "shadows" | "whites" | "blacks" => format!("light.{field}"),
                     "temp" => "wb.temp".into(),
@@ -132,8 +118,6 @@ pub fn icon_for(b: &Binding) -> Option<&'static str> {
     svg_name(&name)
 }
 
-/// Functions that shared one of the pack's generic icons get their own: icons drawn for
-/// the app in the pack's style (the pack's originals stay as they are).
 fn drawn_icon(b: &Binding) -> Option<&'static str> {
     let Binding::Command { command, params } = b else { return None };
     Some(match command.as_str() {
@@ -150,19 +134,16 @@ fn drawn_icon(b: &Binding) -> Option<&'static str> {
         "photo.rotateLeft" => "rotate-photo-left",
         "photo.rotateRight" => "rotate-photo-right",
         "develop.reset" => "reset-develop",
-        // a preset on a key (client note 21; an AI-mask preset's "AI" mark is the host's: Host::icon)
         "preset.apply" => "preset-apply",
         _ => return None,
     })
 }
 
 fn svg_name(name: &str) -> Option<&'static str> {
-    // the static name, so callers can keep it
     let all = icons();
     all.binary_search_by(|(n, _)| (*n).cmp(name)).ok().and_then(|i| all.get(i)).map(|(n, _)| *n)
 }
 
-/// TactileBridge's short labels for keys whose split name is too long for a key.
 fn tb_label(key: &str) -> Option<&'static str> {
     Some(match key {
         "Zoom100" => "Zoom 100%",
@@ -214,7 +195,6 @@ fn tb_label(key: &str) -> Option<&'static str> {
     })
 }
 
-/// `RotateLeft` → `Rotate Left`.
 fn split_words(key: &str) -> String {
     kebab(key)
         .split('-')
@@ -227,12 +207,8 @@ fn split_words(key: &str) -> String {
         .join(" ")
 }
 
-/// A short English key label for a command (the host prefers the registry's label when this
-/// only repeats the id).
 pub fn command_label(command: &str, params: &Value) -> String {
     let b = Binding::Command { command: command.to_string(), params: params.clone() };
-    // the app's own words: a curated short label, else the command's own label (the host
-    // looks it up; never a TactileBridge / Capture One action name)
     if let Some(l) = tb_key(&b).and_then(tb_label) {
         return l.to_string();
     }
@@ -308,7 +284,6 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), picked.len(), "{picked:?}");
-        // the plain brush keeps the pack's own drawing
         assert_eq!(icon_for(&brush), Some("draw-mask-tool"));
     }
 
@@ -339,7 +314,6 @@ mod tests {
         assert_eq!(icon_for(&Binding::ApplyToSelected), Some("auto-sync"));
         assert_eq!(icon_for(&Binding::command_with("preset.apply", json!({"id": "x"}))), Some("preset-apply"));
         assert!(svg("preset-apply-ai").is_some());
-        // every built-in key either has an icon or a label
         for p in crate::defaults::profiles() {
             for b in p.pages.iter().flat_map(|pg| pg.bindings.values()) {
                 assert!(icon_for(b).is_some() || !b.describe().is_empty());

@@ -1,11 +1,6 @@
-//! The menu bar model: File, Edit, View, Photo, Window, Help, generated from the command registry
-//! (engine commands with menu paths + [`crate::menus::ui_commands`]) with live labels, shortcuts,
-//! enabled and checked state.
-//!
-//! One model drives every menu surface: the native macOS menu bar (built by the desktop host), the
-//! in-window menu bar (web, Windows, Linux — [`show_in_window`]) and the control channel
-//! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
-//! behave exactly like their keyboard shortcuts.
+//! Menu bar model (File, Edit, View, Photo, Window, Help) from the command registry +
+//! [`crate::menus::ui_commands`]. Drives native macOS menu bar, in-window menu bar
+//! ([`show_in_window`]), and control channel (`ui.menu.tree`); items dispatch via [`run_item`].
 
 use crate::json_ext::JsonExt as _;
 use serde::Serialize;
@@ -186,18 +181,20 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
     ),
     (
         "File",
-        "Libraries",
+        "Catalog",
         &[
-            "app.newLibrary",
-            "app.openLibrary",
-            "---",
             "dialog.exportCatalog",
             "---",
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "---",
             "catalog.checkIntegrity",
             "library.compact",
+            "---",
+            "app.renameLibrary",
+            "---",
+            "app.revealCatalog",
         ],
     ),
     (
@@ -255,6 +252,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.maskOverlayMode",
             "view.maskOverlayColor",
             "view.maskPins",
+            "view.spotPins",
             "view.maskUnselectedPins",
             "view.maskOverlayAuto",
             "---",
@@ -287,13 +285,13 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
         &[
             "view.leftPanel",
             "view.photoCounts",
-            "view.filmstrip",
+            "panel.bottom",
             "panel.toolbar",
             "view.navigator",
             "view.histogram",
             "view.histogram.mode",
             "view.histogram.scale",
-            "view.histogram.second",
+            "view.histogram.float",
             "---",
         ],
     ),
@@ -350,6 +348,8 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in a published collection, as in Lightroom
+        "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
         // what only one view or kind of photo can use shows only there, so the menus stay short
@@ -363,6 +363,16 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
 pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     match app.session.source {
         lcc_engine::LibrarySource::Album(a) => app.session.catalog.album(a).is_some_and(|a| !a.folder && !a.is_smart()),
+        _ => false,
+    }
+}
+
+/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    match app.session.source {
+        #[cfg(not(target_arch = "wasm32"))]
+        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
         _ => false,
     }
 }
@@ -400,13 +410,14 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.focusPoint" => Some(u.settings.focus_point),
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
-        "view.filmstrip" => Some(u.filmstrip),
+        "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
         "view.mirrorImage" => Some(u.settings.mirror_image),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(if crate::modern::on(app) { crate::modern::histogram_shown(app) } else { u.histogram }),
+        "view.histogram.float" => Some(u.histogram_floating),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.colorReadoutRgb" => Some(u.settings.color_readout == crate::color_readout::ColorReadout::Rgb),
@@ -418,6 +429,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.maskOverlay" => Some(u.mask_overlay),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
+        "view.spotPins" => Some(u.spot_pins),
         "view.maskUnselectedPins" => Some(u.mask_unselected_pins),
         "view.maskOverlayAuto" => Some(u.mask_overlay_auto),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
@@ -481,6 +493,7 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "dialog.rename" => crate::i18n::tr("Rename Photo…").to_string(),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "app.revealCatalog" => crate::i18n::tr(crate::menus::catalog_reveal_label()).to_string(),
         // Classic names the module: "Develop Shortcuts"
         "module.help" => crate::i18n::tr_format!("{module} Shortcuts", module = crate::i18n::tr(app.ui.module.label())),
         _ => label.to_string(),
@@ -754,6 +767,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
                 ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
@@ -793,7 +807,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         "Plug-ins" => crate::panels::plugins::menu_items(app).into_iter().map(|(id, p, label)| item(&id, p, label, None, true, None)).collect(),
-        "Libraries" => {
+        "Open Recent" => {
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let mut recent: Vec<String> = Vec::new();
@@ -969,7 +983,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 v.push(MenuNode::Separator);
             }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();
             v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
             if any {
@@ -1452,6 +1466,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
                 (r, g)
             })
             .unzip();
+        crate::popup_typeahead::bar_titles(ui.ctx(), &titles.iter().map(|r| r.id).collect::<Vec<_>>());
         let confirmed = switch_open_title(ui.ctx(), &titles);
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
@@ -1505,6 +1520,9 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
     let popup = egui::Popup::default_response_id;
     let key = egui::Id::new("lc-menubar-hover-opened");
     let open = titles.iter().position(|r| egui::Popup::is_id_open(ctx, popup(r)));
+    // (a pointer resting on a title doesn't undo ← and → moving to another menu: hovering
+    // another title switches menus only once the mouse moves)
+    let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     // the menu a hover opened, until it closes or is clicked
     let mut confirmed = None;
     let mut hover_opened: Option<egui::Id> =
@@ -1518,7 +1536,7 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
                 egui::Popup::toggle_id(ctx, popup(r));
             }
             hover_opened = None;
-        } else if r.hovered() && open.is_some_and(|o| o != i) {
+        } else if r.hovered() && pointer_moved && open.is_some_and(|o| o != i) {
             egui::Popup::open_id(ctx, popup(r));
             hover_opened = Some(popup(r));
             // a pointer move alone doesn't schedule the frame that draws the new menu
@@ -1640,8 +1658,8 @@ mod tests {
     /// third level.
     #[test]
     fn menus_stay_short_and_two_levels_deep() {
-        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's seven with the Image Quality Scanner)
-        const MAX_ROWS: usize = 39;
+        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's eight with the Image Quality Scanner and Clear Analysis Results)
+        const MAX_ROWS: usize = 40;
         let mut a = app();
         let check = |a: &LccApp| {
             for (title, items) in menu_bar(a) {
@@ -1697,6 +1715,25 @@ mod tests {
             MenuNode::Submenu { children, .. } => find(children, id),
             _ => None,
         })
+    }
+
+    /// Window ▸ Panels has one filmstrip item, `panel.bottom` (with its key); the older id `view.filmstrip` is a command only.
+    #[test]
+    fn the_panels_menu_lists_the_filmstrip_once() {
+        fn count(nodes: &[MenuNode], id: &str) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    MenuNode::Item { id: i, .. } => usize::from(i == id),
+                    MenuNode::Submenu { children, .. } => count(children, id),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let app = app();
+        let all: Vec<MenuNode> = menu_bar(&app).iter().flat_map(|(_, v)| v.clone()).collect();
+        assert_eq!(count(&all, "panel.bottom"), 1);
+        assert_eq!(count(&all, "view.filmstrip"), 0);
     }
 
     /// View ▸ Zoom holds Space Zooms To: picking a choice checks it (and Zoom to Focus Point).
@@ -1989,7 +2026,7 @@ mod tests {
             .filter(|n| matches!(n, MenuNode::Item { checked: Some(true), .. }))
             .collect();
         assert!(matches!(&rated[..], [MenuNode::Item { params, .. }] if params["rating"] == 3));
-        let Some(MenuNode::Item { checked, .. }) = find(&all, "view.filmstrip") else { panic!() };
+        let Some(MenuNode::Item { checked, .. }) = find(&all, "panel.bottom") else { panic!() };
         assert_eq!(*checked, Some(app.ui.filmstrip));
     }
 
@@ -2328,8 +2365,8 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
         let t = std::time::Duration::from_secs(30);
         h.settle(t);
-        // (Back Up Catalog… sits in File's catalog group)
-        for id in ["menu:File", "menuitem:file.backupLibrary"] {
+        // (Back Up Catalog… sits in File ▸ Catalog)
+        for id in ["menu:File", "menusub:Catalog", "menuitem:file.backupLibrary"] {
             let r = h.request("ui.clickWidget", json!({"id": id}), t);
             assert_eq!(r["ok"], true, "{id}: {r}");
             h.step();

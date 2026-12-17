@@ -1,27 +1,5 @@
-//! End-to-end render benchmark (min of N runs, robust to a loaded machine):
-//! `cargo run --release -p lcc-engine --example render_bench -- corpus/raw/arw-sony-a7m3-compressed.arw`
-//! (`N=9` runs per scenario, `RAYON_NUM_THREADS=1` for algorithmic comparisons,
-//! `{ENV_PREFIX}_PROFILE=1` for per-stage timings).
-//!
-//! Without a file argument a procedural 6000×4000 source is used. Scenarios: a ~2.5 MP loupe render
-//! of the 2560 px preview (cold, and with a warm stage cache while a slider is dragged), a draft,
-//! and a full-size render + JPEG encode (export); `ONLY=batch` with several files times a full-size
-//! export of each (decode + render + encode). Prints minimum wall-clock and minimum process CPU
-//! time: on a shared machine the CPU time shows the work done, wall-clock also the wait for cores.
-//! Each scenario runs on the CPU pipeline and, when a GPU adapter exists, on `lcc-gpu`
-//! (second column; `{ENV_PREFIX}_GPU=0` for the CPU only, `GPU_ONLY=1` for the GPU only).
-//!
-//! `ONLY=fit`: a Fit view's drafts at the drawn size (1280×1920) of a photo with a gradient, a
-//! subject and a sky mask, while a global slider and a mask's slider are dragged (warm stages).
-//! `ONLY=window`: a 1:1 zoom window cut from the full-size original (the loupe's `Slot::Region`):
-//! the first window of a photo, a pan, and exposure / draft / NR changes with a warm stage cache;
-//! `DUMP=file` writes the GPU window's RGBA bytes, for pixel A/B comparisons between builds.
-//! Opening a photo, per file: `ONLY=source` (decode steps), `ONLY=load` (what the app's loaders
-//! cost: file read, decode, binning, embedded stand-ins, `load_bytes(2560)`, the fs loader),
-//! `ONLY=load1` (decode checksum + `load_bytes(2560)`; `LOADONLY=1`: only that, for a profiler),
-//! `ONLY=jpeg` (a JPEG decoded to fit 256–2560 px boxes).
-//! `ONLY=hdr`: an HDR edit's whole-frame float render made into its HDR display texture (each
-//! update of an HDR view, within the 16 ms slider budget).
+//! End-to-end render benchmark (min of N=9 runs, CPU vs GPU).
+//! Usage: `cargo run --release -p lcc-engine --example render_bench -- [FILE] [ONLY=fit|window|batch|source|load|load1|jpeg|hdr|wbdrag]`
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -113,6 +91,59 @@ fn main() {
                     d.image.height,
                     best(n, || drop(lcc_codecs::decode(&bytes, o).expect("decode")))
                 );
+            }
+        }
+        return;
+    }
+    if only == "wbdrag" {
+        // a white-balance drag in the loupe, process V13 against V14: the raw decoded as the app's preview level decodes it
+        // (binned to about 2560 px, its sensor noise measured for V14), then the draft and the full view re-rendered at a
+        // new temperature each tick with warm stage caches; the mean and the median of `n` ticks after the first
+        let ticks = n.max(5);
+        for path in &args {
+            let bytes = std::fs::read(path).expect("read");
+            let gpu = lcc_engine::gpu::available();
+            for process in [lcc_develop::Process::V13, lcc_develop::Process::V14] {
+                let mut s = DevelopSettings::for_raw(5000.0, 0.0);
+                s.process = process.version();
+                let t = Instant::now();
+                let (preview, info) = lcc_engine::files::load_bytes_with(&bytes, 2560, lcc_engine::media::LoadOptions::of(&s)).expect("decode");
+                let decode = t.elapsed().as_secs_f64() * 1e3;
+                let (temp, tint) = (info.as_shot_temp, info.as_shot_tint);
+                s.wb.temp = temp;
+                s.wb.tint = tint;
+                let preview = Arc::new(preview);
+                println!(
+                    "{path}: {process:?} preview {}×{} decoded in {decode:.0} ms (sensor noise {})",
+                    preview.width,
+                    preview.height,
+                    if info.sensor_noise.is_some() { "carried" } else { "measured on the render" }
+                );
+                let draft = RenderRequest { quality: Quality::Draft, ..RenderRequest::fit(1152, 768) };
+                let view = RenderRequest::fit(1920, 1280);
+                for (name, req) in [("draft 1152×768", &draft), ("view 1920×1280", &view)] {
+                    for g in [false, true].into_iter().filter(|g| !*g || gpu) {
+                        let cache = StageCache::default();
+                        let mut times = Vec::new();
+                        for k in 0..=ticks {
+                            let mut t = s.clone();
+                            t.wb.mode = lcc_develop::WbMode::Custom;
+                            t.wb.temp = temp + 40.0 * k as f64;
+                            let at = Instant::now();
+                            drop(develop(&preview, &info, &t, req, Some(&cache), g));
+                            if k > 0 {
+                                times.push(at.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                        times.sort_by(f64::total_cmp);
+                        let mean = times.iter().sum::<f64>() / times.len() as f64;
+                        println!(
+                            "  {process:?} {name} {}: WB drag mean {mean:.1} ms, median {:.1} ms",
+                            if g { "gpu" } else { "cpu" },
+                            times[times.len() / 2]
+                        );
+                    }
+                }
             }
         }
         return;

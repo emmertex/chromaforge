@@ -1,14 +1,3 @@
-//! Pages and profiles.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT.
-//!
-//! A **profile** (Default, Wedding, Portrait…) is a set of **pages**. Each page binds some
-//! controls; a page belongs to the key group, the dial group or both ([`PageGroup`]), and each
-//! group has its own current page, so the keypad and the dialpad page separately. Controls a page
-//! leaves unbound fall back to the profile's **base** bindings (the Dialpad's buttons, typically).
-//! A profile's **contexts** map what the app shows (`crop`, `masking.mask`, `develop.color`,
-//! `dialog.export` …, see [`crate::context`]) to the pages to show there.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -20,12 +9,9 @@ use crate::devices::{PageGroup, group_of};
 #[serde(default, rename_all = "camelCase")]
 pub struct Page {
     pub name: String,
-    /// The groups this page fills (`[keys]`, `[dials]` or both). Empty = both.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<PageGroup>,
-    /// Control id → binding.
     pub bindings: BTreeMap<String, Binding>,
-    /// Shown only when its context comes up (a tool page): paging by hand skips it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
 }
@@ -40,7 +26,6 @@ impl Page {
         }
     }
 
-    /// Does this page fill `group`?
     pub fn in_group(&self, group: PageGroup) -> bool {
         self.groups.is_empty() || self.groups.contains(&group)
     }
@@ -52,10 +37,8 @@ pub struct Profile {
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// Bindings that hold on every page unless a page binds the same control.
     pub base: BTreeMap<String, Binding>,
     pub pages: Vec<Page>,
-    /// Context key → page names to show there (at most one per group is used).
     pub contexts: BTreeMap<String, Vec<String>>,
 }
 
@@ -64,12 +47,10 @@ impl Profile {
         self.pages.iter().find(|p| p.name == name)
     }
 
-    /// Pages of a group a user pages through by hand (not the automatic tool pages), in order.
     pub fn pages_in(&self, group: PageGroup) -> impl Iterator<Item = &Page> {
         self.pages.iter().filter(move |p| p.in_group(group) && !p.auto)
     }
 
-    /// The page after (`step` 1) or before (`-1`) `current` within `group`, wrapping.
     pub fn step_page(&self, group: PageGroup, current: Option<&str>, step: i32) -> Option<String> {
         let names: Vec<&str> = self.pages_in(group).map(|p| p.name.as_str()).collect();
         if names.is_empty() {
@@ -81,21 +62,15 @@ impl Profile {
         names.get(usize::try_from(j).unwrap_or(0)).map(|s| s.to_string())
     }
 
-    /// The binding of `control` with `pages` current (group → page name): the page of the
-    /// control's group, else the base.
     pub fn binding<'a>(&'a self, control: &str, pages: &BTreeMap<PageGroup, String>) -> Option<&'a Binding> {
         let group = group_of(control);
         pages.get(&group).and_then(|name| self.page(name)).and_then(|p| p.bindings.get(control)).or_else(|| self.base.get(control))
     }
 
-    /// The pages to show for `context`, by group: the context's own entry, else its parents'
-    /// (`masking.mask.brush` → `masking.mask` → `masking`), else `default`.
     pub fn pages_for_context(&self, context: &str) -> BTreeMap<PageGroup, String> {
         self.context_pages(context, true)
     }
 
-    /// As [`Profile::pages_for_context`]; without `default` when `include_default` is false (the
-    /// pages this context asks for itself).
     pub fn context_pages(&self, context: &str, include_default: bool) -> BTreeMap<PageGroup, String> {
         let mut out = BTreeMap::new();
         for key in crate::context::fallbacks(context) {
@@ -119,8 +94,6 @@ impl Profile {
         out
     }
 
-    /// Make the profile safe to use whatever a settings file says: unique page names, context
-    /// entries that name existing pages.
     pub fn sanitize(&mut self) {
         let mut seen = std::collections::BTreeSet::new();
         for (i, p) in self.pages.iter_mut().enumerate() {

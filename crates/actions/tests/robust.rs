@@ -1,7 +1,3 @@
-//! Never-crash (P6.2): `actions.json` (hand-edited, imported from another machine, damaged) and
-//! the arguments an action is played with are errors, never a panic; a full disk while saving
-//! leaves the old file and no temp file.
-
 use lcc_actions::{Action, Param, Step, bind, parse, save, steps_from_journal, to_bytes};
 use serde_json::{Map, Value, json};
 

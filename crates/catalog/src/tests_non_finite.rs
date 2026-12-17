@@ -1,6 +1,4 @@
-//! JSON has no NaN or infinity: `serde_json` writes them as `null`, which a number field can't read back. An op
-//! holding one is refused before it changes the catalog, and the writers of the whole catalog (the v4 checkpoint, the
-//! JSON snapshot) refuse to write one that got in another way, so the next open never drops a photo for it.
+//! Reject non-finite floats in `apply`, v4 checkpoint, and JSON snapshot (JSON writes them as `null`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +19,6 @@ fn nan_settings() -> Arc<DevelopSettings> {
     Arc::new(d)
 }
 
-/// A library of 3 photos, checkpointed.
 fn library(tag: &str) -> Scratch {
     let s = Scratch::new(tag);
     let (mut j, mut c, _) = open(s.path());
@@ -30,8 +27,7 @@ fn library(tag: &str) -> Scratch {
     s
 }
 
-/// Put `settings` on photo `id` in memory without an op: how a value that never went through
-/// [`Catalog::apply`] would reach a writer.
+/// Bypass `Catalog::apply` to inject non-finite settings directly into memory.
 fn force_develop(c: &mut Catalog, id: PhotoId, settings: Arc<DevelopSettings>) {
     let p = c.photos.get_mut(&id).unwrap();
     Arc::make_mut(p).develop = settings;
@@ -57,8 +53,6 @@ fn an_edit_holding_a_non_finite_number_is_refused_before_it_changes_anything() {
     assert_eq!(c.revision, revision, "nothing changed");
 }
 
-/// What the review's proof of concept did: the edit used to stay applied in memory (only the log refused it), and
-/// the checkpoint at close wrote it as `null`; the next open had 2 of the 3 photos and said nothing.
 #[test]
 fn a_non_finite_edit_never_drops_a_photo_at_the_next_open() {
     let s = library("nan-reopen");
@@ -73,8 +67,6 @@ fn a_non_finite_edit_never_drops_a_photo_at_the_next_open() {
     assert!(back.photo(id).unwrap().develop.light.exposure.is_finite());
 }
 
-/// The checkpoint refuses a photo that holds one anyway (it got in without an op): nothing is written, the store
-/// keeps the photo as it was, and the next open has every photo.
 #[test]
 fn the_checkpoint_never_writes_a_non_finite_number() {
     let s = library("nan-checkpoint");
@@ -89,7 +81,6 @@ fn the_checkpoint_never_writes_a_non_finite_number() {
     assert!(back.photo(id).unwrap().develop.light.exposure.is_finite());
 }
 
-/// The same for the catalog's head record (here a saved location), which a load that can't read it refuses whole.
 #[test]
 fn the_checkpoint_never_writes_a_non_finite_head() {
     let s = library("nan-head");
@@ -102,7 +93,6 @@ fn the_checkpoint_never_writes_a_non_finite_head() {
     assert_eq!(back.len(), 3, "the library still opens");
 }
 
-/// The JSON snapshot (the web's store) refuses too, and the snapshot it would have replaced still opens.
 #[test]
 fn the_json_snapshot_never_writes_a_non_finite_number() {
     let m = MemStore::default();
@@ -117,8 +107,7 @@ fn the_json_snapshot_never_writes_a_non_finite_number() {
     assert_eq!(back.len(), 3);
 }
 
-/// A number the file's metadata didn't give (an aperture of 0/0) is a NaN directly in an optional field: it is
-/// written as `null` and reads back as "not known". Such a photo is still added and saved, as before.
+/// Optional metadata (e.g. 0/0 aperture = NaN) serializes as `null` and loads as `None`.
 #[test]
 fn a_non_finite_number_in_an_optional_field_is_saved_as_unknown() {
     let s = library("nan-optional");
@@ -136,7 +125,6 @@ fn a_non_finite_number_in_an_optional_field_is_saved_as_unknown() {
     assert_eq!(back.photo(id).unwrap().meta.aperture, None);
 }
 
-/// The same for a number outside the develop settings (a clip's length).
 #[test]
 fn the_checkpoint_never_writes_a_non_finite_number_outside_the_develop_settings() {
     let s = library("nan-video");

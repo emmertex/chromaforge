@@ -483,10 +483,8 @@ mod tests {
         let mut xmp = XMP_SIG.to_vec();
         xmp.extend(crate::write_xmp(&meta, Some("{\"exposure\":1.5}")).into_bytes());
         j.extend(seg(0xe1, &xmp));
-        // ICC in two chunks, out of order
         j.extend(seg(0xe2, b"ICC_PROFILE\0\x02\x02WORLD"));
         j.extend(seg(0xe2, b"ICC_PROFILE\0\x01\x02HELLO"));
-        // IPTC
         let iim = crate::iptc::tests::sample_iim();
         let mut ps = b"Photoshop 3.0\0".to_vec();
         ps.extend_from_slice(b"8BIM\x04\x0c\0\0");
@@ -625,7 +623,6 @@ mod tests {
         let m = crate::extract(&j);
         assert_eq!(m.caption.as_deref(), Some("Long caption"));
         assert!(m.gps.is_some(), "{m:?}");
-        // not referenced: not read
         let j = jpeg_with_extended(None, &[(GUID, full, 0, ext.as_bytes())]);
         assert!(crate::extract(&j).gps.is_none());
     }

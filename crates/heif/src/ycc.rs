@@ -1,18 +1,9 @@
-//! YCbCr → RGB for decoded HEVC pictures, done here rather than in heic-rs so the result matches
-//! libheif (the reference every HEIF tool is checked against) to within one code value:
-//!
-//! - **Which matrix and range.** The item's `colr` `nclx` box when there is one; otherwise the
-//!   HEVC VUI ([`crate::vui`]); otherwise the H.265 defaults (limited range). An unspecified matrix
-//!   is BT.601, as libheif reads it. heic-rs 0.1.1 ignores the VUI and assumes BT.709 limited
-//!   range for every file without `nclx`, which shifts every iPhone photo (full range, ICC only)
-//!   by about 8 code values.
-//! - **Chroma upsampling.** Nearest neighbour (each chroma sample covers its 2×2 or 2×1 luma
-//!   block), as libheif does by default. libheif switches to a centred bilinear filter (weights
-//!   9/3/3/1 sixteenths, in integers) when a `clap` crop starts at an odd column or row; so does
-//!   [`Upsampling::Bilinear`].
-//!
-//! The arithmetic is floating point and the result 16-bit, whatever the coded depth, so the
-//! develop pipeline gets every bit the conversion produces.
+//! YCbCr -> RGB for decoded HEVC pictures, matching libheif within 1 code value:
+//! - Matrix/range: `colr` `nclx` -> HEVC VUI -> H.265 defaults (limited range, unspecified = BT.601).
+//!   (`heic-rs 0.1.1` ignores VUI and assumes BT.709 limited range.)
+//! - Chroma upsampling: nearest-neighbour by default, centred bilinear (9/3/3/1) when `clap` starts
+//!   at an odd column/row (`Upsampling::Bilinear`).
+//! - Floating-point arithmetic, 16-bit output regardless of coded depth.
 
 use heic_rs::grid::Mosaic;
 use heic_rs::hevc::{ChromaFormat, Frame};
@@ -161,10 +152,7 @@ pub fn to_rgb16(planes: &Planes<'_>, signal: Signal, alpha: bool, mode: Upsampli
     if !(8..=16).contains(&bd) || w == 0 || h == 0 {
         return None;
     }
-    // The default caller limit is 2²8 pixels, at most four channels per pixel, so the largest
-    // legitimate `w·h·ch` is 2²30 samples. Anything more is a malformed or hostile canvas the
-    // decode path would have refused before calling here (CodeRabbit #48): refuse rather than
-    // ask for a multi-gigabuffer (or worse, over usize).
+    // Guard against malformed/hostile canvas before allocating (max_pixels default is 2^28 * 4 ch).
     if w.checked_mul(h)?.checked_mul(ch)? > 1 << 30 {
         return None;
     }

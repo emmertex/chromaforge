@@ -1,6 +1,4 @@
-//! Copy first, then upgrade (`crate::upgrade_backup`): an upgrade keeps a verified copy of the
-//! library as it was, and a full disk, a crash or a damaged catalog mid-upgrade leaves the library
-//! as the older version left it, with an error that says what to do.
+//! `crate::upgrade_backup`: copy-before-upgrade; disk-full/crash/corrupt-catalog leaves older store intact.
 
 use std::path::{Path, PathBuf};
 
@@ -21,13 +19,11 @@ fn with_fault<T>(f: Fault, run: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The folders in `backups/` whose name starts with `prefix`.
 fn kept(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir.join("backups")) else { return Vec::new() };
     rd.map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix)).collect()
 }
 
-/// A v3 library (JSON snapshot) of 10 photos; returns its snapshot text.
 fn v3_library(s: &Scratch) -> String {
     let mut c = Catalog::new();
     for i in 0..10 {
@@ -53,10 +49,8 @@ fn an_upgrade_keeps_a_verified_copy_the_older_version_opens() {
     assert_eq!(std::fs::read(copy.join(LOG)).unwrap_or_default(), log_before);
     assert!(std::fs::read_to_string(copy.join(README)).unwrap().contains("To go back"));
     assert_eq!(library::latest_backup(s.path()), Some(copy.clone()), "offered as the backup to restore");
-    // the copy holds the library's photos: opened (as the older build would), it has them all
     let (_, from_copy, _) = open(&copy).unwrap();
     assert_eq!(from_copy.len(), c.len());
-    // a copy kept before an upgrade is never pruned with the scheduled backups
     assert!(!kept(s.path(), "before-v").is_empty());
 }
 
@@ -69,9 +63,19 @@ fn a_full_disk_while_copying_leaves_the_older_store_and_says_what_to_do() {
     assert!(msg.contains("left unchanged") && msg.contains("free some disk space"), "{msg}");
     assert_eq!(stored_meta(s.path(), "version").as_deref(), Some("11"), "not upgraded");
     assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "no partial copy left");
-    // with room again, the same open upgrades it
     let (_, _, r) = open(s.path()).unwrap();
     assert_eq!(r.upgraded_from, Some(11));
+}
+
+/// Issue #1588 (entry 11): a copy that doesn't read back as the original (a failing drive) is no
+/// backup: the upgrade is refused, nothing is left of the copy, and the library stays as it was.
+#[test]
+fn a_copy_that_reads_back_different_refuses_the_upgrade() {
+    let s = older_store("keep-spoiled", Some("11"));
+    let e = with_fault(Fault::Spoiled, || open(s.path())).err().expect("refused");
+    assert!(e.to_string().contains("doesn't match") && e.to_string().contains("left unchanged"), "{e}");
+    assert_eq!(stored_meta(s.path(), "version").as_deref(), Some("11"), "not upgraded");
+    assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "no copy left");
 }
 
 #[test]
@@ -104,14 +108,12 @@ fn a_v3_migration_copies_first_and_a_full_disk_leaves_the_v3_files() {
 
 #[test]
 fn a_damaged_older_catalog_is_refused_before_anything_is_written() {
-    // a store that isn't one
     let s = older_store("keep-corrupt", Some("11"));
     std::fs::write(s.path().join(DB_FILE), b"not a redb file at all").unwrap();
     let e = open(s.path()).err().expect("refused");
     assert!(matches!(e, CatalogError::Corrupt(_) | CatalogError::Io(_)), "{e:?}");
     assert_eq!(std::fs::read(s.path().join(DB_FILE)).unwrap(), b"not a redb file at all");
     assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty());
-    // a v3 snapshot cut short: the copy is kept, the library stays v3 and opens nothing broken
     let s = Scratch::new("keep-v3-corrupt");
     let snap = v3_library(&s);
     let cut = &snap[..snap.len() / 2];
@@ -123,23 +125,16 @@ fn a_damaged_older_catalog_is_refused_before_anything_is_written() {
     }
 }
 
-/// A store an update left in an older format is brought to the current one without opening the
-/// library ([`library::prepare_upgrade`]) — what the app runs on a worker thread once its window
-/// is up, so the open never blocks the first frame — keeping the verified copy and marking the
-/// version as the open itself would, with the copy's bytes as progress.
+/// `library::prepare_upgrade` upgrades off-thread with monotonic byte-level progress.
 #[test]
 fn an_older_store_is_bumped_with_progress_before_the_open() {
     let s = older_store("prepare-bump", Some("17"));
-    // the entry file padded (trailing spaces keep it the JSON it was; nothing in this flow reads
-    // it), so the byte-verified copy spans several chunks and its progress is surely seen from
-    // another thread
+    // pad entry file with spaces (valid JSON) so copy spans multiple chunks for progress observation
     if let Some(entry) = library::find_entry(s.path()) {
         let mut body = std::fs::read_to_string(&entry).unwrap_or_default();
         body.push_str(&" ".repeat(8 << 20));
         std::fs::write(&entry, body).unwrap();
     }
-    // progress is visible from another thread while it runs (other tests may upgrade too: only
-    // this library's reports count), and never goes backwards
     let ours = s.path().display().to_string();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
@@ -176,8 +171,6 @@ fn an_older_store_is_bumped_with_progress_before_the_open() {
     assert_eq!((r.upgraded_from, c.len()), (None, 3));
 }
 
-/// A store that isn't one is an error naming the backups, not a panic, and nothing is written;
-/// the progress it might have started is cleared.
 #[test]
 fn a_damaged_store_is_refused_by_the_prepare_step() {
     let s = older_store("prepare-damaged", Some("17"));
@@ -188,4 +181,194 @@ fn a_damaged_store_is_refused_by_the_prepare_step() {
     assert_eq!(std::fs::read(s.path().join(DB_FILE)).unwrap(), b"not a redb file at all");
     assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "nothing written");
     assert!(crate::progress::migration().is_none_or(|p| p.library != ours), "progress left behind");
+}
+
+/// An `Interrupted` error is an ordinary failure of the copy, not the test-only "simulated crash": the upgrade is
+/// refused, the library is left as it was, and the half-made copy is removed (it used to be left behind, as a crash
+/// leaves it). A real crash still leaves its partial copy (`a_crash_while_copying_...`).
+#[test]
+fn an_interrupted_copy_is_refused_and_cleaned_up_like_any_other_failure() {
+    let s = older_store("keep-interrupted", Some("11"));
+    let e = with_fault(Fault::Interrupted, || open(s.path())).err().expect("refused");
+    assert!(e.to_string().contains("left unchanged"), "{e}");
+    assert_eq!(stored_meta(s.path(), "version").as_deref(), Some("11"), "not upgraded");
+    assert!(kept(s.path(), "before-v").is_empty() && kept(s.path(), ".before-v").is_empty(), "no partial copy left");
+    let (_, _, r) = open(s.path()).unwrap();
+    assert_eq!(r.upgraded_from, Some(11), "the next open upgrades");
+}
+
+/// Progress counts each byte once: the running total over the files so far, out of the total of all of them (the
+/// second file used to report the first one's bytes twice, so the bar passed 100 %).
+#[test]
+fn backup_progress_never_counts_a_byte_twice() {
+    let s = Scratch::new("backup-progress");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    let names: Vec<String> = ["a", "b", "c"].iter().map(|n| (*n).to_string()).collect();
+    for (n, len) in names.iter().zip([10usize, 20, 30]) {
+        std::fs::write(from.join(n), vec![7u8; len]).unwrap();
+    }
+    crate::upgrade_backup::REPORTED.with(|r| r.borrow_mut().clear());
+    crate::upgrade_backup::copy_synced(&from, &to, &names).unwrap();
+    let reported = crate::upgrade_backup::REPORTED.with(|r| r.borrow().clone());
+    assert_eq!(reported, vec![(10, 60), (30, 60), (60, 60)], "one report per file, each the running total out of the whole");
+}
+
+/// A file already in the backup folder is never overwritten by a copy (it used to be truncated): the copy refuses.
+#[test]
+fn a_backup_never_overwrites_a_file_that_is_already_there() {
+    let s = Scratch::new("backup-no-overwrite");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), b"new").unwrap();
+    std::fs::write(to.join("a"), b"kept").unwrap();
+    let e = crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()]).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(std::fs::read(to.join("a")).unwrap(), b"kept");
+}
+
+/// A live state file (presets, folder stamps) that the app rewrites by renaming a new file over it while it is being
+/// copied is no mismatch: the copy is checked against the file that was read, not against whatever is at its path later.
+#[test]
+fn a_file_rewritten_while_it_is_backed_up_is_checked_against_what_was_read() {
+    let s = Scratch::new("backup-rewritten");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("presets.json"), b"the presets as they were").unwrap();
+    with_fault(Fault::SourceRewritten, || crate::upgrade_backup::copy_synced(&from, &to, &["presets.json".to_string()])).unwrap();
+    assert_eq!(std::fs::read(to.join("presets.json")).unwrap(), b"the presets as they were");
+    assert_ne!(std::fs::read(from.join("presets.json")).unwrap(), b"the presets as they were", "the app's new file is at the path");
+}
+
+/// A copy that reads back different is refused by the shared copy whatever the file is: the file that was read still
+/// decides (the rewritten-source test above must not make every copy pass).
+#[test]
+fn a_backup_copy_that_reads_back_different_is_refused() {
+    let s = Scratch::new("backup-spoiled-file");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), b"bytes").unwrap();
+    let e = with_fault(Fault::Spoiled, || crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()])).unwrap_err();
+    assert!(e.to_string().contains("backup of a") && e.to_string().contains("doesn't match"), "{e}");
+}
+
+/// A signal that interrupts a read of a file being backed up is retried, not a failed backup.
+#[test]
+fn an_interrupted_read_does_not_fail_a_backup() {
+    let s = Scratch::new("backup-eintr");
+    let (from, to) = (s.path().join("from"), s.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a"), vec![9u8; (1 << 20) + 3]).unwrap();
+    with_fault(Fault::InterruptedReads, || crate::upgrade_backup::copy_synced(&from, &to, &["a".to_string()])).unwrap();
+    assert_eq!(std::fs::read(to.join("a")).unwrap(), vec![9u8; (1 << 20) + 3]);
+}
+
+/// The names a backup holds: the files given, then the library's entry file and its settings file.
+#[test]
+fn a_backup_holds_the_given_files_then_the_entry_file_and_the_settings_file() {
+    let s = older_store("backup-names", Some("11"));
+    let names = crate::upgrade_backup::with_entry_and_settings(s.path(), &["a", "b"]);
+    let entry = library::find_entry(s.path()).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).expect("an entry file");
+    assert_eq!(names, ["a".to_string(), "b".to_string(), entry, library::SETTINGS_FILE.to_string()]);
+    assert_eq!(
+        crate::upgrade_backup::with_entry_and_settings(&s.path().join("none"), &[] as &[&str]),
+        [library::SETTINGS_FILE.to_string()],
+        "no entry file: none named"
+    );
+}
+
+/// A tree is walked to the bottom, in name order, taking regular files only: a link (to a file or a folder) is neither
+/// followed nor taken.
+#[test]
+fn a_tree_is_walked_whole_in_name_order_and_links_are_left_alone() {
+    let s = Scratch::new("tree-walk");
+    let root = s.path().join("tree");
+    std::fs::create_dir_all(root.join("7").join("edge")).unwrap();
+    std::fs::create_dir_all(root.join("12")).unwrap();
+    for f in ["7/b-0.lcpatch", "7/a.json", "7/edge/c-0.lcpatch", "12/d.json"] {
+        std::fs::write(root.join(f), f).unwrap();
+    }
+    let outside = s.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret"), b"not the library's").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("7").join("linked-folder")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), root.join("7").join("linked-file")).unwrap();
+    }
+    let names: Vec<String> = crate::upgrade_backup::files_in_tree(&root, 100).unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["12/d.json", "7/a.json", "7/b-0.lcpatch", "7/edge/c-0.lcpatch"]);
+}
+
+/// The cap is on everything the walk meets, files, folders and links: at the cap it passes, one over is an error and
+/// not a partial list.
+#[test]
+fn a_tree_over_the_cap_is_an_error_not_a_partial_copy() {
+    let s = Scratch::new("tree-cap");
+    let root = s.path().join("tree");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a").join("one"), b"1").unwrap();
+    std::fs::write(root.join("two"), b"2").unwrap();
+    // three entries: the folder `a`, `a/one` and `two`
+    assert_eq!(crate::upgrade_backup::files_in_tree(&root, 3).unwrap().len(), 2, "at the cap");
+    let e = crate::upgrade_backup::files_in_tree(&root, 2).unwrap_err();
+    assert!(e.to_string().contains("more than 2 entries"), "{e}");
+    assert!(crate::upgrade_backup::files_in_tree(&root.join("missing"), 3).is_err(), "a folder that is not there");
+}
+
+/// A tree is nested only so far.
+#[test]
+fn a_tree_nested_too_deep_is_an_error() {
+    let s = Scratch::new("tree-deep");
+    let mut deep = s.path().join("tree");
+    for i in 0..12 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("f"), b"f").unwrap();
+    let e = crate::upgrade_backup::files_in_tree(&s.path().join("tree"), 1000).unwrap_err();
+    assert!(e.to_string().contains("nested deeper"), "{e}");
+}
+
+/// A name among the trees is copied whole, folders made as it goes, each file as it was; the same name taken as a plain
+/// folder takes only the files directly in it.
+#[test]
+fn a_named_tree_is_copied_whole_and_a_plain_folder_one_level() {
+    let s = Scratch::new("tree-copy");
+    let (from, to, to_flat) = (s.path().join("from"), s.path().join("to"), s.path().join("to-flat"));
+    for d in [&from, &to, &to_flat] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(from.join("fills").join("7").join("edge")).unwrap();
+    std::fs::write(from.join("fills").join("top.json"), b"top").unwrap();
+    std::fs::write(from.join("fills").join("7").join("a-0.lcpatch"), vec![9u8; 5000]).unwrap();
+    std::fs::write(from.join("fills").join("7").join("edge").join("b-0.lcpatch"), b"edge").unwrap();
+    let names = ["fills".to_string()];
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    assert_eq!(std::fs::read(to.join("fills/7/a-0.lcpatch")).unwrap(), vec![9u8; 5000]);
+    assert_eq!(std::fs::read(to.join("fills/7/edge/b-0.lcpatch")).unwrap(), b"edge");
+    assert_eq!(std::fs::read(to.join("fills/top.json")).unwrap(), b"top");
+    crate::upgrade_backup::copy_synced(&from, &to_flat, &names).unwrap();
+    assert!(to_flat.join("fills/top.json").is_file() && !to_flat.join("fills/7").exists(), "one level, as before");
+}
+
+/// A name that is a tree but is a link, not a folder of the library, is not followed.
+#[cfg(unix)]
+#[test]
+fn a_tree_that_is_a_link_is_not_followed() {
+    let s = Scratch::new("tree-link");
+    let (from, to, elsewhere) = (s.path().join("from"), s.path().join("to"), s.path().join("elsewhere"));
+    for d in [&from, &to, &elsewhere] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(elsewhere.join("x"), b"not the library's").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, from.join("fills")).unwrap();
+    let names = ["fills".to_string()];
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    assert!(!to.join("fills").exists(), "the link was not followed");
 }

@@ -57,7 +57,6 @@ pub(crate) fn as_recipe(own: &DevelopSettings, synced: &mut DevelopSettings) {
     synced.geometry.guides = a.guides.clone();
 }
 
-/// What a worker found for a photo.
 struct Found {
     id: PhotoId,
     mode: Upright,

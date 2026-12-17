@@ -4,9 +4,9 @@
 //! Dust run on a worker thread with a row in the activity stack; `dust.pump` (called every frame by the app) applies
 //! finished Remove Dust results as develop edits.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use lcc_catalog::{PhotoId, Source};
 use lcc_develop::DevelopSettings;
@@ -16,7 +16,7 @@ use super::{CommandSpec, always, bad, cmd, f64_or, has_active, str_param};
 use crate::activity::{Cancel, TaskGuard};
 use crate::dust_map::{self, PhotoContext, PhotoDust};
 use crate::media::RenderJob;
-use crate::sensor_maps::{self, Shot};
+use crate::sensor_maps::{self, PhotoSensor, PixelOutcome, Refusal, Shot};
 use crate::{FrameRefusal, Result, Session};
 
 /// A map build or batch Remove Dust in the background.
@@ -35,6 +35,11 @@ pub struct SensorJob {
     pub errors: Mutex<Vec<Value>>,
     /// Bodies whose dust map a photo of the run could not use or add to, and why ([`dust_map::MapUse`]).
     pub map_issues: Mutex<std::collections::BTreeMap<String, dust_map::MapUse>>,
+    /// Hot pixel map builds: photos the maps counted now and before, and the ones they refused by reason
+    /// ([`sensor_maps::Refusal`]; a photo is in exactly one of these).
+    pub counted: AtomicUsize,
+    pub already_counted: AtomicUsize,
+    pub refused: Mutex<BTreeMap<Refusal, usize>>,
     /// Remove Dust results waiting to be applied (`dust.pump`): photo, spots, replace the earlier auto-dust spots.
     pending: Mutex<Vec<(PhotoId, PhotoDust)>>,
     replace: bool,
@@ -56,6 +61,10 @@ impl SensorJob {
             "errors": self.errors.lock().unwrap_or_else(PoisonError::into_inner).iter().take(20).cloned().collect::<Vec<_>>(),
             "applied": self.applied.load(Ordering::Relaxed),
             "added": self.added.load(Ordering::Relaxed),
+            "counted": self.counted.load(Ordering::Relaxed),
+            "alreadyCounted": self.already_counted.load(Ordering::Relaxed),
+            "refused": self.refused_counts().iter().map(|(why, n)| (why.key().to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            "refusedNotes": self.refused_counts().iter().map(|(why, n)| format!("{n} photo(s) not added to the map, they have {}", why.note())).collect::<Vec<_>>(),
             "mapIssues": self
                 .map_issues
                 .lock()
@@ -64,6 +73,23 @@ impl SensorJob {
                 .map(|(body, why)| json!({"body": body, "map": why, "note": why.note()}))
                 .collect::<Vec<_>>(),
         })
+    }
+
+    fn refused_counts(&self) -> BTreeMap<Refusal, usize> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Count what the maps did with one photo.
+    fn note_outcome(&self, outcome: PixelOutcome) {
+        match outcome {
+            PixelOutcome::Counted { .. } => {
+                self.counted.fetch_add(1, Ordering::Relaxed);
+            }
+            PixelOutcome::AlreadyCounted => {
+                self.already_counted.fetch_add(1, Ordering::Relaxed);
+            }
+            PixelOutcome::Refused(why) => *self.refused.lock().unwrap_or_else(PoisonError::into_inner).entry(why).or_default() += 1,
+        }
     }
 
     /// Remember that body `body`'s dust map could not serve a photo of the run (when [`dust_map::MapUse::note`] has something to say).
@@ -234,6 +260,62 @@ fn start(
     Ok(job.json())
 }
 
+/// Lets the lanes of a build decide things in the order of the job's list although they decode in parallel: a lane
+/// reads and detects freely, then waits until every photo before its own has been handled. What the maps learn, and
+/// which place on the sensor an unplaced map takes, is then a function of the list (oldest capture first), not of which
+/// lane happened to finish first.
+struct Turnstile {
+    state: Mutex<TurnState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct TurnState {
+    /// Every item before this one is finished.
+    floor: usize,
+    /// Finished items at or after the floor.
+    done: BTreeSet<usize>,
+}
+
+impl Turnstile {
+    fn new() -> Turnstile {
+        Turnstile { state: Mutex::new(TurnState::default()), changed: Condvar::new() }
+    }
+
+    /// The ticket of item `index`: dropping it (however the item ended, a panic included) lets the later ones through.
+    fn ticket(&self, index: usize) -> Ticket<'_> {
+        Ticket { turnstile: self, index }
+    }
+}
+
+struct Ticket<'a> {
+    turnstile: &'a Turnstile,
+    index: usize,
+}
+
+impl Ticket<'_> {
+    /// Wait until every item before this one is finished.
+    fn wait_for_turn(&self) {
+        let mut st = self.turnstile.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.floor < self.index {
+            st = self.turnstile.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.turnstile.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = &mut *guard;
+        st.done.insert(self.index);
+        while st.done.remove(&st.floor) {
+            st.floor += 1;
+        }
+        drop(guard);
+        self.turnstile.changed.notify_all();
+    }
+}
+
 /// `camera.pixelMap.rebuild` / `learn`: decode the raws and record their pixel candidates per body.
 fn pixel_build(s: &mut Session, p: &Value, rebuild: bool) -> Result<Value> {
     let c = if rebuild { "camera.pixelMap.rebuild" } else { "camera.pixelMap.learn" };
@@ -255,45 +337,69 @@ fn pixel_build(s: &mut Session, p: &Value, rebuild: bool) -> Result<Value> {
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     start(s, c, job, "Mapping hot pixels", wait, move |job, task| {
         let cleared = Mutex::new(HashSet::<String>::new());
+        let turnstile = Turnstile::new();
         let lanes = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 4).clamp(1, 3);
-        run_lanes(items, lanes, job, |(id, path, _)| {
-            match learn_pixels(&path, only.as_deref(), clear, &cleared) {
-                Ok(Some(body)) => {
-                    job.bodies.lock().unwrap_or_else(PoisonError::into_inner).insert(body);
+        run_lanes(items.into_iter().enumerate().collect(), lanes, job, |(index, (id, path, _))| {
+            let ticket = turnstile.ticket(index);
+            let read = read_candidates(&path, only.as_deref());
+            // (decoding is done in parallel; the maps are written in the list's order)
+            ticket.wait_for_turn();
+            let learnt = read.and_then(|c| c.map(|c| commit_candidates(c, clear, &cleared)).transpose());
+            match learnt {
+                Ok(Some((body, outcome))) => {
+                    job.note_outcome(outcome);
+                    if outcome.is_taken() {
+                        job.bodies.lock().unwrap_or_else(PoisonError::into_inner).insert(body);
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => job.fail(id, e),
             }
+            drop(ticket);
             job.step(task);
         });
     })
 }
 
-/// Decode one raw and record its candidates; `Ok(None)`: not the body asked for (or no body).
-fn learn_pixels(path: &str, only: Option<&str>, clear: bool, cleared: &Mutex<HashSet<String>>) -> std::result::Result<Option<String>, String> {
+/// One decoded photo as a body's map would take it.
+struct Candidates {
+    body: String,
+    photo: PhotoSensor,
+    shot: Shot,
+    found: lcc_raw::defects::Detection,
+}
+
+/// Decode one raw and look for its candidates; `Ok(None)`: not the body asked for (or no body).
+fn read_candidates(path: &str, only: Option<&str>) -> std::result::Result<Option<Candidates>, String> {
     use lcc_raw::defects::{Thresholds, detect};
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).map_err(|e| format!("{path}: {e}"))?;
     let _permit = crate::memory::work_gate().acquire(len.saturating_mul(3));
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| e.to_string())?;
+    let photo = PhotoSensor::of_file(&raw, &bytes);
     drop(bytes);
     let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str());
-    let m = &raw.metadata;
-    let Some(body) = sensor_maps::body_key(m.serial_number.as_deref(), name) else { return Ok(None) };
+    let Some(body) = sensor_maps::body_key(raw.metadata.serial_number.as_deref(), name) else { return Ok(None) };
     sensor_maps::remember_path(path, &body);
     if only.is_some_and(|o| o != body) {
         return Ok(None);
     }
-    if clear && cleared.lock().unwrap_or_else(PoisonError::into_inner).insert(body.clone()) {
-        sensor_maps::clear(&body, true, false)?;
-    }
     let found = detect(&raw, &Thresholds::LEARN);
-    if !found.overflow {
-        let (make, model) = (m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default());
-        let _ = sensor_maps::record_pixels(&body, &make, &model, [raw.width, raw.height], &crate::files::shot_of(&raw), &found.defects);
-    }
+    let shot = crate::files::shot_of(&raw);
+    drop(raw);
     crate::memory::release();
-    Ok(Some(body))
+    Ok(Some(Candidates { body, photo, shot, found }))
+}
+
+/// Offer one photo to its body's map (the first photo of a rebuilt body clears it first, which also forgets its place
+/// on the sensor: a rebuild decides it again from the photos it is rebuilt from, the first that teaches the map in the
+/// job's order). What the map did with it is the outcome (`Refused`: not counted, and why).
+fn commit_candidates(c: Candidates, clear: bool, cleared: &Mutex<HashSet<String>>) -> std::result::Result<(String, PixelOutcome), String> {
+    if clear && cleared.lock().unwrap_or_else(PoisonError::into_inner).insert(c.body.clone()) {
+        sensor_maps::clear(&c.body, true, false)?;
+    }
+    let outcome = sensor_maps::learn_pixels_from(&c.body, &c.photo, || c.shot.clone(), &c.found.defects, c.found.overflow);
+    Ok((c.body, outcome))
 }
 
 /// One photo's dust analysis to run off the UI thread: its render job and what the catalog says about it.
@@ -356,6 +462,7 @@ fn analyse_item(
             body: px.body.clone(),
             model: px.model.clone(),
             sensor: px.sensor,
+            place: crate::sensor_maps::Place::from_parts(px.origin, px.unplaced),
             exif: px.orientation,
             developed: px.developed,
             shot: item.shot,
@@ -490,7 +597,10 @@ fn find_dust(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-/// `camera.pixelMap.calibrate`: dark frames → confirmed hot pixels (and the frames' noise figures, kept as JSON).
+/// `camera.pixelMap.calibrate`: dark frames → confirmed hot pixels (and the frames' noise figures, kept as JSON). A frame
+/// goes through the same checks as a photo ([`sensor_maps::learn_dark_frame`]): a three-sample file, another model or raw
+/// size and another crop mode than the body's map are skipped and the frame's entry says which and why; the first frame
+/// an unplaced map takes gives it its place, so the frames are taken in the order given.
 fn calibrate(_s: &mut Session, p: &Value) -> Result<Value> {
     let c = "camera.pixelMap.calibrate";
     let paths: Vec<String> = match p.get("paths").or_else(|| p.get("path")) {
@@ -499,23 +609,30 @@ fn calibrate(_s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(c, "give `paths`: raw files shot with the lens cap on")),
     };
     let mut out = Vec::new();
+    let mut skipped: BTreeMap<Refusal, usize> = BTreeMap::new();
     for path in paths.iter().take(200) {
-        let r = (|| -> std::result::Result<Value, String> {
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            let raw = crate::raw_decoder::decode(&bytes).map_err(|e| e.to_string())?;
-            let df = lcc_raw::darkframe::analyze(&raw)?;
+        let r = (|| -> std::result::Result<Value, CalibrateStop> {
+            let bytes = std::fs::read(path).map_err(|e| CalibrateStop::Failed(format!("{path}: {e}")))?;
+            let raw = crate::raw_decoder::decode(&bytes).map_err(|e| CalibrateStop::Failed(e.to_string()))?;
+            let photo = PhotoSensor::of_file(&raw, &bytes);
+            drop(bytes);
+            let df = lcc_raw::darkframe::analyze(&raw).map_err(CalibrateStop::Failed)?;
             let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str());
             let body = match str_param(p, "body") {
                 Some(b) => b.to_string(),
-                None => sensor_maps::body_key(df.serial.as_deref(), name).ok_or("the file names no camera body (no serial number); give `body`")?,
+                None => sensor_maps::body_key(df.serial.as_deref(), name)
+                    .ok_or_else(|| CalibrateStop::Failed("the file names no camera body (no serial number); give `body`".into()))?,
             };
-            let (make, model) = (df.make.clone().unwrap_or_default(), df.model.clone().unwrap_or_default());
-            let n = sensor_maps::update(&body, &make, &model, [raw.width, raw.height], |m| m.record_dark_frame(&df))?;
+            let n = sensor_maps::learn_dark_frame(&body, &photo, &df).map_err(|e| match e.refusal() {
+                Some(why) => CalibrateStop::Skipped(why, e.to_string()),
+                None => CalibrateStop::Failed(e.to_string()),
+            })?;
             let kept = sensor_maps::save_dark_frame(&body, &df);
             Ok(json!({
                 "file": path,
                 "body": body,
                 "hot": n,
+                "origin": photo.place.origin(),
                 "iso": df.iso,
                 "exposure": df.exposure,
                 "offset": df.offset,
@@ -525,9 +642,25 @@ fn calibrate(_s: &mut Session, p: &Value) -> Result<Value> {
                 "saved": kept.ok().map(|p| p.to_string_lossy().into_owned()),
             }))
         })();
-        out.push(r.unwrap_or_else(|e| json!({"file": path, "error": e})));
+        out.push(match r {
+            Ok(v) => v,
+            Err(CalibrateStop::Failed(e)) => json!({"file": path, "error": e}),
+            Err(CalibrateStop::Skipped(why, note)) => {
+                *skipped.entry(why).or_default() += 1;
+                json!({"file": path, "skipped": why.key(), "reason": note})
+            }
+        });
     }
-    Ok(json!({"frames": out}))
+    Ok(json!({
+        "frames": out,
+        "skipped": skipped.iter().map(|(why, n)| (why.key().to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
+    }))
+}
+
+/// Why one dark frame added nothing: it could not be read or measured, or the body's map does not take it.
+enum CalibrateStop {
+    Failed(String),
+    Skipped(Refusal, String),
 }
 
 /// `photo.pixelDefects`: what decoding photo `id` corrects (reads the file; nothing is changed).
@@ -540,17 +673,25 @@ fn pixel_defects(s: &mut Session, p: &Value) -> Result<Value> {
     let on = ph.develop.sensor.fixes_pixels();
     let bytes = std::fs::read(path).map_err(|e| bad(c, format!("{path}: {e}")))?;
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| bad(c, e.to_string()))?;
-    let m = &raw.metadata;
-    let body = sensor_maps::body_key(m.serial_number.as_deref(), Some(&ph.file_name));
+    let body = sensor_maps::body_key(raw.metadata.serial_number.as_deref(), Some(&ph.file_name));
     let found = detect(&raw, &Thresholds::LEARN);
     let strict = refine(&raw, &found, &Thresholds::CORRECT);
-    let map = body.as_deref().map(|b| sensor_maps::fixes_for(b, m.model.as_deref().unwrap_or(""), [raw.width, raw.height])).unwrap_or_default();
+    // (what the map gives the photo is decided where decoding decides it: three-sample files and files of another
+    // model, size or crop mode get nothing from it, and this says why)
+    let photo = PhotoSensor::of_file(&raw, &bytes);
+    let (map, refusal) = match body.as_deref().map(|b| sensor_maps::fixes_for_photo_checked(b, &photo)) {
+        Some(Ok(fixes)) => (fixes, None),
+        Some(Err(why)) => (Default::default(), Some(why.key())),
+        None => (Default::default(), None),
+    };
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(500).min(20_000) as usize;
     Ok(json!({
         "on": on,
         "body": body,
+        "origin": photo.place.origin(),
         "fromMap": map.iter().take(limit).map(|f| json!([f.x, f.y, f.s])).collect::<Vec<_>>(),
         "fromMapCount": map.len(),
+        "mapRefusal": refusal,
         "found": strict.iter().take(limit).map(|d| json!({"x": d.x, "y": d.y, "s": d.s, "kind": d.kind, "level": d.level})).collect::<Vec<_>>(),
         "candidates": found.defects.len(),
         "noise": found.noise,
@@ -588,7 +729,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rebuild Hot Pixel Map",
             ["Photo", "Develop Settings"],
             None,
-            "{body?: bodyKey (only that body's photos), ids?: [photoId] (default: the selection, else the photos in view), clear?: bool (true: start the map afresh), wait?: bool} → job {what, total, done, running, bodies…}: reads the raws in the background (activity row \"Mapping hot pixels\"); a pixel found in 3 photos from 3 different 5-minute periods is confirmed and fixed on every photo of the body",
+            "{body?: bodyKey (only that body's photos), ids?: [photoId] (default: the selection, else the photos in view), clear?: bool (true: start the map afresh, forgetting the place on the sensor it was learnt at), wait?: bool} → job {what, total, done, running, bodies, counted, alreadyCounted, refused: {threeSamples?, otherSize?, otherPlace?, tooManyCandidates?: photos}, refusedNotes…}: reads the raws in the background (activity row \"Mapping hot pixels\") in the list's order (oldest capture first), so the first photo the map takes decides its place on the sensor; photos of another crop mode, raw size or model than that, and three-sample files, are not added and are counted; a pixel found in 3 photos from 3 different 5-minute periods is confirmed and fixed on every photo of the body",
             always,
             |s, p| pixel_build(s, p, true)
         ),
@@ -597,7 +738,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Photos to Hot Pixel Map",
             [],
             None,
-            "{ids?, body?, wait?} → job: like camera.pixelMap.rebuild without clearing: adds photos to the maps (photos already counted are skipped)",
+            "{ids?, body?, wait?} → job: like camera.pixelMap.rebuild without clearing: adds photos to the maps (photos already counted are skipped and counted as alreadyCounted; photos the map cannot take are counted by reason in refused)",
             always,
             |s, p| pixel_build(s, p, false)
         ),
@@ -615,7 +756,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Calibrate from Dark Frames",
             [],
             None,
-            "{paths: [file] (raws shot with the lens cap on, at the exposure and ISO you use), body?: bodyKey (default: from each file)} → {frames: [{file, body, hot, iso, exposure, offset, noise, rowNoise, columnNoise, saved} | {file, error}]}: every hot pixel of the frame is confirmed at once; the frame's noise figures are kept as JSON (docs/sensor-defects.md)",
+            "{paths: [file] (raws shot with the lens cap on, at the exposure and ISO you use), body?: bodyKey (default: from each file)} → {frames: [{file, body, hot, origin, iso, exposure, offset, noise, rowNoise, columnNoise, saved} | {file, error} | {file, skipped, reason}], skipped: {reason: count}}: every hot pixel of the frame is confirmed at once; a frame the body's map cannot take (three samples a pixel, another model or raw size, another crop mode than the map's) is skipped with its reason (threeSamples, otherSize, otherPlace, unplacedFrame); the first frame an unplaced map takes gives it its place; the frame's noise figures are kept as JSON (docs/sensor-defects.md)",
             always,
             calibrate
         ),
@@ -674,7 +815,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hot Pixels of Photo",
             [],
             None,
-            "{id?, limit?: 500} → {on, body, fromMap: [[x, y, s]], fromMapCount, found: [{x, y, s, kind, level}], candidates, noise, overflow}: what decoding the photo corrects: the body's confirmed pixels and the ones found in it (raw data coordinates); reads the file, changes nothing",
+            "{id?, limit?: 500} → {on, body, origin, fromMap: [[x, y, s]], fromMapCount, mapRefusal?: threeSamples | otherSize | otherPlace | unplacedFrame (why the body's map gives this photo nothing), found: [{x, y, s, kind, level}], candidates, noise, overflow}: what decoding the photo corrects: the body's confirmed pixels and the ones found in it (raw data coordinates); reads the file, changes nothing",
             has_active,
             pixel_defects
         ),
@@ -745,4 +886,66 @@ fn dust_rebuild(s: &mut Session, p: &Value, rebuild: bool) -> Result<Value> {
             job.step(task);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lanes of a build decode in parallel but the maps are written in the list's order: items that reach the turnstile
+    /// in any order (the early ones slowest) go through it in order, and an item that ends without waiting (a read error, a
+    /// panic) lets the later ones through instead of holding them forever.
+    #[test]
+    fn the_turnstile_lets_items_through_in_the_lists_order_however_they_arrive() {
+        const N: usize = 6;
+        let turnstile = Turnstile::new();
+        let through = Mutex::new(Vec::new());
+        std::thread::scope(|sc| {
+            for index in (0..N).rev() {
+                let (turnstile, through) = (&turnstile, &through);
+                sc.spawn(move || {
+                    // (item 0 is the slowest to read, the last the quickest)
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (N - index) as u64));
+                    let ticket = turnstile.ticket(index);
+                    if index == 2 {
+                        return; // a read error: the ticket is dropped without waiting for a turn
+                    }
+                    ticket.wait_for_turn();
+                    through.lock().unwrap_or_else(PoisonError::into_inner).push(index);
+                });
+            }
+        });
+        assert_eq!(*through.lock().unwrap_or_else(PoisonError::into_inner), vec![0, 1, 3, 4, 5]);
+        // an item that panics lets the later ones through too
+        let turnstile = Turnstile::new();
+        std::thread::scope(|sc| {
+            let t = &turnstile;
+            let later = sc.spawn(move || {
+                let ticket = t.ticket(1);
+                ticket.wait_for_turn();
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ticket = t.ticket(0);
+                std::panic::panic_any("an item that panics")
+            }));
+            assert!(crashed.is_err());
+            assert!(later.join().is_ok(), "item 1 was let through when item 0 panicked");
+        });
+    }
+
+    /// Photos the maps refused are counted by reason in the job's output, which names them.
+    #[test]
+    fn a_jobs_json_counts_what_the_maps_did_with_each_photo() {
+        let job = SensorJob::default();
+        job.note_outcome(PixelOutcome::Counted { changed: false });
+        job.note_outcome(PixelOutcome::AlreadyCounted);
+        job.note_outcome(PixelOutcome::Refused(Refusal::OtherPlace));
+        job.note_outcome(PixelOutcome::Refused(Refusal::OtherPlace));
+        job.note_outcome(PixelOutcome::Refused(Refusal::ThreeSamples));
+        let v = job.json();
+        assert_eq!((v["counted"].clone(), v["alreadyCounted"].clone()), (json!(1), json!(1)));
+        assert_eq!(v["refused"], json!({"otherPlace": 2, "threeSamples": 1}));
+        let notes: Vec<&str> = v["refusedNotes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(notes.iter().any(|n| n.starts_with("2 photo(s) not added") && n.contains("another crop mode")), "{v}");
+    }
 }

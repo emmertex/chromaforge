@@ -592,6 +592,51 @@ fn move_into_the_library_is_saved_before_sources_go() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #1588 (entry 7): the card originals go only once the import's records are on disk. The
+/// catalog log is written by a thread of its own, and the desktop doesn't wait for it after each
+/// command (`wait_for_catalog_log` off). With that thread stalled (a slow share), the originals
+/// must still be there for as long as it holds the import's records; and when its write fails,
+/// they stay.
+#[test]
+fn move_keeps_the_card_originals_until_the_import_is_on_disk() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let base = temp_dir("lib-durable");
+    let (card, lib) = (base.join("card"), base.join("lib"));
+    write_png(&card.join("a.png"), 1);
+    let mut s = session();
+    s.wait_for_catalog_log = false;
+    s.open_library(&lib, false).unwrap();
+    // the log writer stalls for a while, then goes on
+    let hold = lcc_catalog::hold_log_writes_under(&lib);
+    let released = Arc::new(AtomicBool::new(false));
+    let release = {
+        let released = released.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            released.store(true, Ordering::SeqCst);
+            drop(hold);
+        })
+    };
+    let r = s.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "move"})).unwrap();
+    let gone = !card.join("a.png").exists();
+    assert!(!gone || released.load(Ordering::SeqCst), "the original was removed while the import was still waiting to be written: {r}");
+    release.join().unwrap();
+    assert_eq!(len(&r, "moved"), 1, "{r}");
+
+    // a log write that fails keeps the original, unless a snapshot saved the import after all
+    write_png(&card.join("b.png"), 2);
+    let fault = lcc_catalog::fail_log_writes_under(&lib);
+    let r = s.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "move"}));
+    if !card.join("b.png").exists() {
+        assert!(s.flush_catalog().is_ok(), "the original was removed while the import isn't on disk: {r:?}");
+    } else if let Ok(r) = &r {
+        assert!(r["kept"].to_string().contains("could not be saved"), "{r}");
+    }
+    drop(fault);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #367: Import → Copy wrote and verified one file after another on one thread. The copies
 /// now run side by side, with the names, order, duplicates and reports a one-by-one copy gives:
 /// like-named files take -1, -2… in file order (also against a file already there and a literal
@@ -682,6 +727,51 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     std::fs::write(&src, b"edited  bytes!").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");
+    inject(Fault::None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1588 (entry 9): the guards that keep the card original. A copy that is gone, or differs
+/// past the first MiB, keeps it; a failed move removes only the sidecars it made at the
+/// destination, never one that was there before.
+#[test]
+fn move_guards_keep_the_original_and_sidecars_already_there() {
+    use crate::import_move::{finish, place, rollback};
+    let base = temp_dir("guards");
+    let (card, dest) = (base.join("card"), base.join("dest"));
+    std::fs::create_dir_all(&card).unwrap();
+    inject(Fault::NoLink);
+    // the library copy is gone
+    let src = card.join("IMG_1.jpg");
+    std::fs::write(&src, b"original bytes").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    std::fs::remove_file(&placed.dst).unwrap();
+    assert!(finish(&placed).is_err());
+    assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
+    // the copy differs only in its last byte, past the first MiB
+    let big = card.join("IMG_2.jpg");
+    let mut bytes = vec![7u8; 3 << 20];
+    std::fs::write(&big, &bytes).unwrap();
+    let placed = place(&big, &dest, "IMG_2.jpg").unwrap();
+    if let Some(last) = bytes.last_mut() {
+        *last = 8;
+    }
+    std::fs::write(&placed.dst, &bytes).unwrap();
+    assert!(finish(&placed).is_err());
+    assert!(big.is_file(), "a copy that differs at its end keeps the original");
+    // an identical sidecar already at the destination (the other half of a raw + JPEG pair) stays
+    // when the move is taken back
+    let (raw, sc) = (card.join("IMG_3.jpg"), card.join("IMG_3.xmp"));
+    std::fs::write(&raw, b"raw").unwrap();
+    std::fs::write(&sc, xmp(3)).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("IMG_3.xmp"), xmp(3)).unwrap();
+    let placed = place(&raw, &dest, "IMG_3.jpg").unwrap();
+    assert!(placed.sidecars.iter().all(|s| !s.created), "{placed:?}");
+    rollback(&placed);
+    assert!(!placed.dst.exists());
+    assert_eq!(std::fs::read_to_string(dest.join("IMG_3.xmp")).unwrap(), xmp(3), "the sidecar that was there stays");
+    assert!(raw.is_file() && sc.is_file());
     inject(Fault::None);
     let _ = std::fs::remove_dir_all(&base);
 }

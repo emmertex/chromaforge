@@ -141,7 +141,7 @@ fn sshare(q: vec3<f32>, m: vec3<f32>, du: f32, dv: f32, vu: f32, vv: f32, excess
 }
 
 // `nrc_joint::despeck` + `speck_share`: `a` = transformed image, writes it with the chroma of compact
-// colour specks replaced. Noise parameters as `nrcj_pilot`; P[13] = threshold, P[14] = share.
+// colour specks replaced. Noise parameters as `nrcj_pilot`; P[13] = threshold, P[14] = share, P[15] = ceiling (`SpeckBrake`; 0: none).
 @compute @workgroup_size(256)
 fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -179,11 +179,17 @@ fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
             let dv = p.z - m.z;
             let excess = du * du / vu + dv * dv / vv;
             if (excess > threshold) {
+                // far beyond the noise: a thing in the picture (from V14, `speck_brake_for`; 0 for no ceiling)
+                let ceiling = pf(15u);
+                var far = 1.0;
+                if (ceiling > 0.0 && excess > ceiling) {
+                    far = clamp(2.0 - excess / ceiling, 0.0, 1.0);
+                }
                 m.x = med8(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7.x);
                 let dy = p.x - m.x;
                 let luminance = dy * dy / nvar(0u, ym);
                 let alone = clamp((NRCJ_ALONE_REACH * excess - luminance) / excess, 0.0, 1.0);
-                if (alone > 0.0) {
+                if (alone > 0.0 && far > 0.0) {
                     // the two largest border shares (`speck_share`)
                     var top = vec2<f32>(0.0, 0.0);
                     top = top2(top, sshare(r0, m, du, dv, vu, vv, excess));
@@ -203,7 +209,7 @@ fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
                     top = top2(top, sshare(ja(dn - 1u), m, du, dv, vu, vv, excess));
                     top = top2(top, sshare(ja(dn + 1u), m, du, dv, vu, vv, excess));
                     let compact = clamp((NRCJ_COMPACT_FROM - top.y) / NRCJ_COMPACT_SPAN, 0.0, 1.0);
-                    let k = share * sstep(threshold, NRCJ_BRAKE_REACH * threshold, excess) * alone * compact;
+                    let k = share * sstep(threshold, NRCJ_BRAKE_REACH * threshold, excess) * alone * compact * far;
                     if (k > 0.0) {
                         o.y += k * (m.y - p.y);
                         o.z += k * (m.z - p.z);

@@ -30,7 +30,6 @@ pub enum Request {
     StartProgram { path: String, args: Vec<String>, tmp: PathBuf },
 }
 
-/// The hand-offs a session makes to the desktop.
 pub trait Desktop: Send + Sync {
     /// Show `file` in the system file manager.
     fn reveal(&self, file: &Path) -> Result<(), String>;
@@ -114,7 +113,6 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// The requests so far, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -182,7 +180,6 @@ mod programs {
     /// Most programs whose lookups are kept.
     const CACHE_SIZE: usize = 64;
 
-    /// A program's last lookup.
     struct Lookup {
         program: ProgramDecl,
         /// The answer and when it was made (`None`: none yet).

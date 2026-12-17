@@ -1,5 +1,3 @@
-//! Render every demo scene into a contact sheet PNG (simple clamp + sRGB encode, no develop).
-//! `cargo run --release -p lcc-scenes --example contact_sheet -- out.png`
 use lcc_color::{REC2020, SRGB, transfer::encode_srgb8};
 
 fn main() {
@@ -15,7 +13,6 @@ fn main() {
         for y in 0..img.height.min(ch) {
             for x in 0..img.width.min(cw) {
                 let c = m.apply_f32(img.get(x, y));
-                // simple Reinhard-ish shoulder for preview
                 let t = |v: f32| {
                     let v = v.max(0.0);
                     encode_srgb8(v / (1.0 + v * 0.35))

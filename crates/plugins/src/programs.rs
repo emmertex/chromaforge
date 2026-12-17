@@ -1,22 +1,6 @@
-//! Programs a plug-in may start (`permissions.programs`), and the runs it starts.
-//!
-//! A plug-in names a program by identity ([`ProgramDecl`]: macOS bundle ids, a Windows or Linux
-//! executable name), never by path; the app finds the installed program itself
-//! ([`crate::HostApi::find_program`]). Starting one is `program.start`:
-//!
-//! 1. the program must be declared, granted (only the user can grant it: see
-//!    [`crate::Manager::set_grant_by_user`]) and installed;
-//! 2. one run per program per plug-in at a time ([`Reservation`]);
-//! 3. a fresh private folder for the run ([`RunDir`]) gets the plug-in's `files`, and `{tmpDir}`
-//!    in the arguments becomes its path;
-//! 4. the app starts the program with that folder as its temp folder and watches it
-//!    ([`crate::HostApi::start_program`]); when it exits, or the user stops waiting, the plug-in's
-//!    `program.end` hook gets the folder lent for reading ([`crate::Manager::program_end_call`]).
-//!    The folder goes once the hook has returned and the program has exited.
-//!
-//! Run folders live under one parent in the system temp folder, so a start can sweep the ones an
-//! earlier session left behind ([`sweep_old_runs`]). Each has a lock file beside it, locked while
-//! its run lasts, so a sweep never takes the folder of a run another app instance is watching.
+//! External programs (`permissions.programs`), resolved by identity (bundle ID / exe name), never path.
+//! `program.start`: 1 concurrent run per `(plugin, program)` (`Reservation`), private `RunDir` with lockfile
+//! (prevents `sweep_old_runs` from deleting active runs of other instances), `program.end` gets `RunDir` read-only.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -27,34 +11,27 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Most programs one plug-in may declare.
 pub const MAX_PROGRAMS: usize = 8;
-/// Most bundle ids one program may list (its versions).
 pub const MAX_BUNDLE_IDS: usize = 8;
-/// Most arguments `program.start` passes, and the longest one.
 pub const MAX_ARGS: usize = 256;
 pub const MAX_ARG_BYTES: usize = 4096;
-/// Most files `program.start` writes into the run's folder, and their total size.
 pub const MAX_FILES: usize = 64;
 pub const MAX_FILES_BYTES: usize = crate::context::MAX_IO_BYTES;
-/// A run folder an earlier session left behind is removed once it is this old.
 pub const STALE_RUN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A program a plug-in may ask to start: an entry of `permissions.programs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramDecl {
-    /// `[A-Za-z0-9._-]{1,64}`, unique within the plug-in; what `program.start` names.
+    /// `[A-Za-z0-9._-]{1,64}`, unique per plug-in.
     pub id: String,
-    /// Display name ("DxO PureRAW").
     pub name: String,
-    /// macOS: the bundle ids of the product's versions, newest first.
+    /// macOS bundle IDs, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mac_bundle_ids: Vec<String>,
-    /// Windows: the executable's file name (`PureRAW.exe`), found through App Paths, then `PATH`.
+    /// Windows exe name (App Paths, then `PATH`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_exe: Option<String>,
-    /// Linux and other systems: a command name found on `PATH`.
+    /// Linux/POSIX command name (`PATH`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_exe: Option<String>,
     /// The program may also be run from hooks and background jobs (`program.run`; `program.start`

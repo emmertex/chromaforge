@@ -2,48 +2,41 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Logits are stored in steps of 1/`SCALE`, clamped to ±127/`SCALE` (≈ ±15.9: a sigmoid of
-/// 1 − 1.2e-7, i.e. fully in or out).
+/// Logits are stored in steps of 1/`SCALE`, clamped to ±127/`SCALE` (≈±15.9: a saturated sigmoid).
 const SCALE: f32 = 8.0;
-/// Largest grid a stored segmentation may claim (hostile input caps the allocation).
+/// Largest grid a stored segmentation may claim; a hostile input caps the allocation.
 pub const MAX_SIDE: usize = 1024;
 
-/// A segmentation computed by a model (SAM 3 in `lcc-segment`): `side × side` logits
-/// over the uncropped, oriented image stretched to a square (row `y`, column `x` covers
-/// normalized `((x + 0.5) / side, (y + 0.5) / side)`), quantized to `i8`, deflated and base64
-/// encoded. Coverage at a point is the sigmoid of the bilinearly sampled logit, so edges stay
-/// smooth at any output size.
+/// A model segmentation (SAM 3 in `lcc-segment`): `side × side` logits over the uncropped, oriented
+/// image stretched to a square (row `y`, column `x` covers normalized `((x + 0.5) / side,
+/// (y + 0.5) / side)`), quantized to `i8`, deflated and base64; coverage is the sigmoid of the bilinear sample.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SegMask {
     pub side: u32,
     pub data: String,
-    /// The part of the image the grid covers, normalized `[x0, y0, x1, y1]` (`None` = all of
-    /// it). A zoomed-in pass over one object covers just its surroundings, at a higher
-    /// resolution than a pass over the whole photo.
+    /// Normalized `[x0, y0, x1, y1]` covered (`None` = all); a zoomed pass covers one object's surroundings at higher resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<[f64; 4]>,
 }
 
 impl SegMask {
-    /// From `side × side` logits over the whole image.
     pub fn from_logits(side: usize, logits: &[f32]) -> SegMask {
         let q: Vec<u8> = logits.iter().take(side * side).map(|l| ((l * SCALE).round().clamp(-127.0, 127.0) as i8) as u8).collect();
         let z = miniz_oxide::deflate::compress_to_vec(&q, 8);
         SegMask { side: side as u32, data: base64_encode(&z), rect: None }
     }
 
-    /// From `side × side` logits over the part `rect` of the image.
     pub fn from_logits_in(side: usize, logits: &[f32], rect: [f64; 4]) -> SegMask {
         SegMask { rect: Some(rect), ..SegMask::from_logits(side, logits) }
     }
 
-    /// The covered part, normalized (the whole image without a `rect`); `None` when damaged.
+    /// The normalized covered part (whole image without a `rect`); `None` when damaged.
     pub fn bounds(&self) -> Option<[f64; 4]> {
         let r = self.rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
         (r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1]).then_some(r)
     }
 
-    /// The logits, or `None` when the data is damaged or claims an absurd size.
+    /// The logits, or `None` for damaged data or an absurd size.
     pub fn logits(&self) -> Option<Vec<f32>> {
         let side = self.side as usize;
         if side == 0 || side > MAX_SIDE {
@@ -55,12 +48,10 @@ impl SegMask {
     }
 }
 
-/// Most zoomed-in detail patches one AI mask component keeps (the app makes one; each costs a
-/// decode per render, so a hostile document can't make rendering explode).
+/// Most detail patches one AI mask component keeps (each costs a decode per render, so a hostile document can't explode rendering).
 pub const MAX_DETAIL: usize = 4;
 
-/// Deserialize a component's detail patches, keeping at most [`MAX_DETAIL`] (the rest are
-/// skipped without being decoded).
+/// Deserialize detail patches, keeping at most [`MAX_DETAIL`]; the rest are skipped undecoded.
 pub(crate) fn de_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SegMask>, D::Error> {
     struct Capped;
     impl<'de> serde::de::Visitor<'de> for Capped {
@@ -165,7 +156,6 @@ mod tests {
         let s: crate::MaskShape = serde_json::from_value(shape).unwrap();
         let crate::MaskShape::Object { detail, .. } = s else { panic!("an Object") };
         assert_eq!(detail.len(), MAX_DETAIL);
-        // and a whole develop document with them still loads
         let mut d = crate::DevelopSettings::default();
         d.masks.push(crate::Mask {
             id: 1,

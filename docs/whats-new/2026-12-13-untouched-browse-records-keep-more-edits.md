@@ -1,0 +1,3 @@
+### Browsed records with an IPTC, face-name or video-trim edit are no longer forgotten
+- A browsed (Local) record from an older catalog, or one that came by device sync, with no saved baseline was judged unedited by a short list of fields. An edit to the headline, caption writer, categories, subject codes, named faces, a cleared GPS position, export status, a Before view, plug-in fields or a video's trim or poster frame now keeps the record, instead of letting it be forgotten with the edit.
+- Forgetting browsed records with an unusable date no longer stamps never-browsed folders with the unusable text (which kept them from ever being forgotten).

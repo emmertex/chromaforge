@@ -1,13 +1,4 @@
-//! Streaming SHA-1 of a file's bytes, for matching originals with remote services that identify
-//! assets by it (Immich stores the SHA-1 of every original). SHA-1 is used here as a content
-//! identifier agreed with those services, not for security.
-//!
-//! Made to ride along an existing read pass: wrap the reader the import already uses in a
-//! [`HashingReader`] (or feed the chunks it reads to a [`Sha1`]) and take the digest at the end,
-//! so a file is read from disk once. [`sha1_reader`] and [`sha1_file`] cover a standalone pass
-//! (back-filling old catalogs).
-//!
-//! Pure computation; builds everywhere, wasm32 included.
+//! Streaming SHA-1 for content-addressed remote asset matching (e.g. Immich checksums, not security).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -17,17 +8,15 @@ use std::path::Path;
 
 use sha1::Digest;
 
-/// A SHA-1 digest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sha1Digest(pub [u8; 20]);
 
 impl Sha1Digest {
-    /// Lower-case hex (40 characters).
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Parse 40 hex characters (any case).
+    /// Parse 40 hex chars (any case).
     pub fn from_hex(s: &str) -> Option<Sha1Digest> {
         let s = s.trim();
         if s.len() != 40 {
@@ -40,7 +29,7 @@ impl Sha1Digest {
         Some(Sha1Digest(out))
     }
 
-    /// Standard base64, the form Immich's API uses for `checksum`.
+    /// Standard base64 (Immich `checksum` format).
     pub fn to_base64(&self) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::with_capacity(28);
@@ -58,8 +47,7 @@ impl Sha1Digest {
         out
     }
 
-    /// Parse standard base64 (28 characters with padding, or 27 without), or 40 hex characters:
-    /// Immich answers base64 and accepts both.
+    /// Parse base64 (27-28 chars) or 40-char hex.
     pub fn parse(s: &str) -> Option<Sha1Digest> {
         let s = s.trim();
         if s.len() == 40 {
@@ -107,7 +95,6 @@ impl std::fmt::Debug for Sha1Digest {
     }
 }
 
-/// An incremental SHA-1.
 #[derive(Clone, Default)]
 pub struct Sha1(sha1::Sha1);
 
@@ -125,7 +112,6 @@ impl Sha1 {
     }
 }
 
-/// Hashes everything read through it.
 pub struct HashingReader<R> {
     inner: R,
     hasher: Sha1,
@@ -137,13 +123,10 @@ impl<R: Read> HashingReader<R> {
         HashingReader { inner, hasher: Sha1::new(), bytes: 0 }
     }
 
-    /// Bytes read so far.
     pub fn bytes_read(&self) -> u64 {
         self.bytes
     }
 
-    /// The digest of everything read so far, and the reader back. Read to the end first for the
-    /// whole file's SHA-1.
     pub fn finish(self) -> (R, Sha1Digest) {
         (self.inner, self.hasher.finish())
     }
@@ -177,13 +160,11 @@ pub fn sha1_file(path: &Path) -> std::io::Result<Sha1Digest> {
     sha1_reader(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
 }
 
-/// An MD5 digest. MD5 is used here as the content identifier the DNG format fixes for its raw-image digests
-/// (`NewRawImageDigest`, `RawImageDigest`), not for security.
+/// MD5 digest (DNG `NewRawImageDigest` / `RawImageDigest` content ID, not security).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Md5Digest(pub [u8; 16]);
 
 impl Md5Digest {
-    /// Lower-case hex (32 characters).
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -201,7 +182,6 @@ impl std::fmt::Debug for Md5Digest {
     }
 }
 
-/// An incremental MD5.
 #[derive(Clone, Default)]
 pub struct Md5(md5::Md5);
 

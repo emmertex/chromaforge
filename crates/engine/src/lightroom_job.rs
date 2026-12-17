@@ -302,7 +302,8 @@ impl LightroomJob {
             ..ImportOptions::default()
         };
         let import = ImportJob::new(s, opts)?;
-        let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
+        let archive_dir =
+            s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join(lcc_catalog::library_files::INTEROP_DIR));
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
@@ -459,7 +460,7 @@ fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom
     if prepared.originals_to_read > 0 {
         report["originalsToRead"] = serde_json::json!(prepared.originals_to_read);
     }
-    let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
+    let path = prepared.token.library_dir().map(|dir| dir.join(lcc_catalog::library_files::LIGHTROOM_INDEX));
     let bytes = if path.is_some() {
         Some(lcc_diag::traced(lcc_diag::Level::Normal, lcc_diag::Subsystem::Commit, "index_json", &[], crate::diag_outcome, |_| {
             serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))
@@ -564,6 +565,7 @@ mod tests {
                     history: Vec::new(),
                     snapshots: Vec::new(),
                     caption: String::new(),
+                    rights: crate::lightroom_catalog::CatalogRights::default(),
                     original: lightroom_catalog::Original::Local,
                     as_shot_white: None,
                     capture_one: None,
@@ -679,7 +681,8 @@ mod tests {
         let prepared = prepared_for(&session, path, 5);
         commit_prepared(&mut session, prepared).unwrap();
         assert_eq!(session.catalog.photo(id).map(|photo| photo.develop.clone()), before);
-        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(5));
+        // without Update Existing the library's own rating stays too (issue #1591, entry 1)
+        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(4));
         assert_eq!(session.undo.len(), 3);
     }
 
@@ -719,6 +722,7 @@ mod tests {
                         )])],
                         snapshots: Vec::new(),
                         caption: String::new(),
+                        rights: crate::lightroom_catalog::CatalogRights::default(),
                         original: lightroom_catalog::Original::Local,
                         as_shot_white: None,
                         capture_one: None,
@@ -775,6 +779,7 @@ mod tests {
                 history: Vec::new(),
                 snapshots: Vec::new(),
                 caption: String::new(),
+                rights: crate::lightroom_catalog::CatalogRights::default(),
                 original: lightroom_catalog::Original::NotHere,
                 as_shot_white: None,
                 capture_one: None,

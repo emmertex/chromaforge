@@ -1,0 +1,3 @@
+### Optional TensorRT for NVIDIA cards
+- Settings ▸ Performance ▸ External ONNX Runtime library or bundle folder selects and checks an externally installed TensorRT-enabled ONNX Runtime without the app bundling it (issue #2031); **Check Runtime & NVIDIA** reports the runtime's providers and any NVIDIA adapter found.
+- Settings ▸ Performance ▸ ONNX inference engine can prefer TensorRT, and face-recognition ONNX models can opt into cached TensorRT inference; anything unsupported or failing falls back to the usual GPU/CPU paths. Face detection and FaceMesh are unchanged.

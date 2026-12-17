@@ -1,21 +1,20 @@
-//! Matching sensor noise for a generated patch.
+//! Sensor-noise matching for generated patches.
 //!
-//! A generated patch is clean: next to the grain of the photo it would look pasted on, and noise
-//! reduction (which comes after it in the pipeline) would have nothing to remove there. So every
-//! render measures the noise of the original pixels around the patch, in the image it is rendering
-//! (so a small preview, a full-size export, a photo developed from its AI-denoised picture all get
-//! the noise they actually have), and adds the missing part to the patch.
+//! Generated patches are clean: beside photo grain they look pasted on, and downstream NR has
+//! nothing to remove there. Each render measures the noise of the original pixels around the patch
+//! in the image being rendered (preview, export and AI-denoised develop each get their own noise)
+//! and adds the missing part to the patch.
 //!
-//! The model is Poisson-Gaussian per channel, as for raw sensor data: variance = `a·L + b` at
-//! signal level `L` (shot noise grows with the signal, read noise is the floor). It is fitted to
-//! the high-pass residual (`v − 3×3 mean`, whose variance is 8/9 of white noise's) with robust
-//! (MAD) estimates in signal-level bins. The noise added is white; demosaicked noise is slightly
-//! correlated between neighbours, so the fine grain matches and the coarsest grain is a little
-//! weaker than the photo's. It is deterministic per pixel position and seed.
+//! Model: Poisson-Gaussian per channel, as for raw sensors: variance `a·L + b` at signal level `L`
+//! (shot noise grows with signal, read noise is the floor). Fitted to the 3×3 high-pass residual
+//! (`v − 3×3 mean`, variance 8/9 of white noise's) via robust (MAD) estimates in signal-level
+//! bins. Added noise is white and deterministic per pixel position + seed; demosaicked noise is
+//! slightly correlated between neighbours, so fine grain matches and the coarsest grain is a
+//! little weaker than the photo's.
 
 use lcc_raster::Rgb32f;
 
-/// Noise variance per channel: `a[c]·L + b[c]` at signal level `L` (linear).
+/// Per-channel noise variance: `a[c]·L + b[c]` at linear signal level `L`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoiseModel {
     pub a: [f32; 3],
@@ -29,9 +28,9 @@ impl NoiseModel {
     }
 }
 
-/// Fewest residuals a fit is made from.
+/// Fewest residuals a fit uses.
 const MIN_SAMPLES: usize = 64;
-/// Most residuals examined (an even subsample beyond).
+/// Most residuals examined (even subsample beyond).
 const MAX_SAMPLES: usize = 200_000;
 
 fn median(v: &mut [f32]) -> f32 {
@@ -43,8 +42,7 @@ fn median(v: &mut [f32]) -> f32 {
     *m
 }
 
-/// Fit the noise of `img` at the pixels `at` (indices; pixels on the image border are skipped).
-/// `None` when there are too few of them.
+/// Fit `img`'s noise at pixels `at` (indices; border pixels skipped); `None` if too few.
 pub fn estimate(img: &Rgb32f, at: &[usize]) -> Option<NoiseModel> {
     let (w, h) = (img.width, img.height);
     if w < 3 || h < 3 {
@@ -111,7 +109,7 @@ pub fn estimate(img: &Rgb32f, at: &[usize]) -> Option<NoiseModel> {
     Some(model)
 }
 
-/// A standard normal value for (`seed`, `i`, `c`): a hash to two uniforms, Box-Muller.
+/// Standard normal for (`seed`, `i`, `c`): hash → two uniforms, Box-Muller.
 fn gauss(seed: u64, i: u64, c: u64) -> f32 {
     let mut z = seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.wrapping_mul(0xD1B5_4A32_D192_ED03);
     let mut next = || {
@@ -126,9 +124,9 @@ fn gauss(seed: u64, i: u64, c: u64) -> f32 {
     ((-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()) as f32
 }
 
-/// Add noise to the patch pixels `changed` (index, blend weight) of `img` so they carry the noise
-/// of `photo` (measured around them) minus the noise they already have (`own`). `key` positions
-/// the noise (use the pixel's place in the whole output so a windowed render matches the full one).
+/// Add noise to patch pixels `changed` (index, blend weight) of `img` so they carry `photo`'s noise
+/// minus their own (`own`). `key` positions the noise: use the pixel's place in the whole output so
+/// a windowed render matches the full one.
 pub fn add(img: &mut Rgb32f, changed: &[(usize, f32)], photo: &NoiseModel, own: Option<&NoiseModel>, seed: u64, key: impl Fn(usize) -> u64) {
     for &(i, a) in changed {
         let Some(p) = img.data.get_mut(i) else { continue };
@@ -149,7 +147,7 @@ pub fn add(img: &mut Rgb32f, changed: &[(usize, f32)], photo: &NoiseModel, own: 
 mod tests {
     use super::*;
 
-    /// A flat-ish image with Poisson-Gaussian noise of known parameters.
+    /// Flat-ish image with Poisson-Gaussian noise of known parameters.
     fn noisy(w: usize, h: usize, a: f32, b: f32) -> Rgb32f {
         Rgb32f::from_fn(w, h, |x, y| {
             let base = 0.05 + 0.4 * x as f32 / w as f32;
@@ -178,7 +176,7 @@ mod tests {
         let (a, b) = (0.0004, 0.00001);
         let photo = noisy(200, 200, a, b);
         let model = estimate(&photo, &(0..200 * 200).collect::<Vec<_>>()).unwrap();
-        // a clean patch the same tones, made noisy
+        // clean patch of the same tones, made noisy
         let mut clean = Rgb32f::from_fn(200, 200, |x, _| [0.05 + 0.4 * x as f32 / 200.0; 3]);
         let changed: Vec<(usize, f32)> = (0..200 * 200).map(|i| (i, 1.0)).collect();
         add(&mut clean, &changed, &model, None, 7, |i| i as u64);

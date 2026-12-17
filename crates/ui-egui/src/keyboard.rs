@@ -1,50 +1,24 @@
-//! Who owns the keyboard this frame. Keys reach commands two ways: the in-window shortcut handler
-//! ([`crate::shortcuts::handle`]) and, on macOS, the native menu bar, which AppKit hands every ⌘ / ⌃ /
-//! F-key accelerator before the window sees it. Both ask [`owner`], so a modal (a dialog, Settings,
-//! the ⌘/ shortcuts overlay, another window that waits over the app: [`modal_open`]) keeps the
-//! keys from the photos behind it whichever way they come.
-//!
-//! The owner is worked out from app state only: the menu bar and the shortcut handler run in
-//! `logic`, before the dialogs and overlays are drawn. A new surface that takes the keyboard is
-//! added here, in [`owner`] (and, for a modal, [`modal_open`]).
-
 use crate::LccApp;
 
-/// Who has the keyboard, highest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// The keyboard shortcuts editor is recording a key: every key goes to it.
     Recorder,
-    /// A dialog (Settings included), the shortcuts overlay or another window that waits over the
-    /// app ([`modal_open`]): every key but [`PASS_THROUGH`] is its own, or nobody's.
+
     Modal,
-    /// A dropdown, a menu or another popup is open ([`egui::Popup::is_any_open`]): it takes the
-    /// keyboard, and what [`Owner::Modal`] lets through passes ([`PASS_THROUGH`]) too. A dropdown
-    /// inside a dialog is already the dialog's.
+
     Popup,
-    /// A widget with the keyboard focus keeps this frame's keys: a text field, a selected slider
-    /// (↑ / ↓), a handle on the photo (arrows, Return, Space), a name being edited.
+
     Widget,
-    /// The main window: the shortcuts run.
+
     Window,
 }
 
-/// The menu bar's commands a modal lets through: Quit (⌘Q, which can't be given to another
-/// command). ⌘W passes too, as the system's own Close Window, which AppKit runs without asking the
-/// app; a command the user binds to ⌘W waits like any other. The in-window shortcut handler lets
-/// nothing through a modal.
 pub const PASS_THROUGH: &[&str] = &["app.quit"];
 
-/// A dialog (Settings is one), the ⌘/ shortcuts overlay, or another window that sits over the app
-/// and waits for it to be closed is up.
 pub fn modal_open(app: &LccApp) -> bool {
-    // the full-screen preview draws none of the tool windows: they wait, and the keys stay with
-    // the photo on show, until it ends
     answer_waiting(app) || !app.ui.fullscreen && tool_window_open(app)
 }
 
-/// A modal that isn't a tool window ([`tool_window_open`]): a dialog, a question, the ⌘/ key list,
-/// a catalog window, the Export sheet, the Edit In windows, the Immich, sync and tethering ones.
 pub(crate) fn answer_waiting(app: &LccApp) -> bool {
     app.ui.dialog.is_some()
         || app.help.open
@@ -55,14 +29,12 @@ pub(crate) fn answer_waiting(app: &LccApp) -> bool {
         || catalog_dialog_modal(app)
         || app.onboarding.wizard.is_some()
         || library_problem_modal(app)
-        // the Modern layout's Export sheet
+
         || app.modern_sheets.export.is_some()
         || crate::edit_in::modal_open()
         || native_question_open(app)
 }
 
-/// Edited Version Saved Again (Immich), Share the New Collection? (sync) and Tethered Capture
-/// Settings, which the web app doesn't have.
 #[cfg(not(target_arch = "wasm32"))]
 fn native_question_open(app: &LccApp) -> bool {
     crate::panels::connections::resave_asked() || crate::panels::peer_sync::question_open(app) || crate::panels::tether_bar::settings_open()
@@ -73,8 +45,6 @@ fn native_question_open(_: &LccApp) -> bool {
     false
 }
 
-/// Identity Plate Editor, Find Duplicates, Review Comments, Import Warnings, the camera-roll
-/// question, the Plug-in Manager, the Plug-in Marketplace and the plug-ins' own windows.
 fn tool_window_open(app: &LccApp) -> bool {
     app.ui.identity_plate.setup.is_some()
         || app.duplicates.as_ref().is_some_and(|f| f.open)
@@ -83,29 +53,20 @@ fn tool_window_open(app: &LccApp) -> bool {
         || native_window_open(app)
 }
 
-/// New Catalog, Catalog Settings, Export as Catalog, Import from Another Catalog, the XMP conflict,
-/// Refine Photos. Not Welcome: no library is open behind it, and its way to Settings, About and
-/// Check for Updates is the menu bar (issue #929).
 #[cfg(not(target_arch = "wasm32"))]
 fn catalog_dialog_modal(app: &LccApp) -> bool {
     app.catalog_ui.dialog.as_ref().is_some_and(|d| !matches!(d, crate::catalog_ui::CatalogDialog::Welcome { .. }))
 }
 
-/// (the web app has no catalog dialogs)
 #[cfg(target_arch = "wasm32")]
 fn catalog_dialog_modal(_: &LccApp) -> bool {
     false
 }
 
-/// The catalog opening or upgrading, or the catalog chooser over the library open now
-/// (`catalog.chooser`). The other windows of a catalog that won't open come at launch with no
-/// library behind them, and send the user to the File menu: they leave the menu bar alone.
 fn library_problem_modal(app: &LccApp) -> bool {
-    // (the order `library_problem::show` draws them in)
     app.library_problem.as_ref().is_some_and(|p| p.opening || p.upgrading || (!p.dismissed && p.chooser.as_ref().is_some_and(|c| c.over.is_some())))
 }
 
-/// Review Comments and the plug-in windows, which the web app doesn't have.
 #[cfg(not(target_arch = "wasm32"))]
 fn native_window_open(app: &LccApp) -> bool {
     app.review_comments.open || plugin_window_open(app)
@@ -116,8 +77,8 @@ fn native_window_open(_: &LccApp) -> bool {
     false
 }
 
-/// The Plug-in Manager or one of the plug-ins' windows ([`crate::panels::plugins::modal_open`]), or
-/// the Plug-in Marketplace ([`crate::panels::marketplace::modal_open`]).
+/// Plug-in Manager (with Marketplace tab), a plug-in window ([`crate::panels::plugins::modal_open`]), or the
+/// Marketplace signer question ([`crate::panels::marketplace::modal_open`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn plugin_window_open(app: &LccApp) -> bool {
     crate::panels::plugins::modal_open(app) || crate::panels::marketplace::modal_open()
@@ -128,11 +89,6 @@ pub(crate) fn plugin_window_open(_: &LccApp) -> bool {
     false
 }
 
-/// Closes the tool window Back closes as it closes a dialog, when nothing else waits over it:
-/// the Identity Plate Editor (cancelled), Import Warnings, Review Comments, Find Duplicates, each
-/// as its own Cancel or ✕ closes it. The questions that need an answer, the plug-ins' windows and
-/// the Plug-in Marketplace keep their own Esc; in the full-screen preview the tool windows wait
-/// unseen, and stay. Returns what it closed.
 pub(crate) fn close_tool_window(app: &mut LccApp) -> Option<&'static str> {
     if app.ui.fullscreen || answer_waiting(app) || plugin_window_open(app) || crate::camera_roll::prompt_due(app) {
         return None;
@@ -151,14 +107,13 @@ pub(crate) fn close_tool_window(app: &mut LccApp) -> Option<&'static str> {
     }
     if let Some(f) = app.duplicates.as_mut().filter(|f| f.open) {
         f.open = false;
-        // (its thumbnails go, as when its ✕ closes it)
+
         app.renderer.forget_duplicates();
         return Some("findDuplicates");
     }
     None
 }
 
-/// Who has the keyboard now, from app state (and, for [`Owner::Widget`], this frame's keys).
 pub fn owner(app: &LccApp, ctx: &egui::Context) -> Owner {
     if app.recording_shortcut.is_some() {
         Owner::Recorder
@@ -173,19 +128,15 @@ pub fn owner(app: &LccApp, ctx: &egui::Context) -> Owner {
     }
 }
 
-/// What the native menu bar does with an item chosen while `owner` has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuChoice {
-    /// Run the item's command.
     Run,
-    /// Nothing: the keyboard's owner keeps the key, and a click on the item does nothing either.
+
     Drop,
-    /// A text-editing shortcut (⌘A, ⌘C…) edits the focused text field instead (issue #281).
+
     TextField,
 }
 
-/// `command` is the item's command id, `shortcut` its key (none for an item without one, e.g.
-/// About); `text_focus` whether a text field has the keyboard focus.
 pub fn menu_choice(owner: Owner, command: &str, shortcut: Option<&str>, text_focus: bool) -> MenuChoice {
     if text_focus && shortcut.is_some_and(|sc| crate::menubar::TEXT_EDIT_SHORTCUTS.contains(&sc)) {
         return MenuChoice::TextField;

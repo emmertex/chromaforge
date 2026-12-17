@@ -1,10 +1,4 @@
-//! What each running copy of the app advertises over multicast DNS service discovery (RFC 6762 /
-//! RFC 6763) while it looks for devices (Settings ▸ Sync open) or has paired devices: who it is
-//! and where to connect.
-//!
-//! The service type is `_<svc>._tcp.local` ([`service_type`], from the Android package name); the instance name is the device
-//! id; the SRV record names the TCP port; the TXT record carries `v`, `app`, `id`, `name`, `key`
-//! and `pairing`. This works with Bonjour (iOS allows nothing else) and Android's NSD.
+//! mDNS service discovery advert (RFC 6762 / 6763, Bonjour/Android NSD compatible).
 
 /// The UDP port of multicast DNS (tests pass their own to [`crate::Service::start`]).
 pub const PORT: u16 = 5353;
@@ -37,10 +31,7 @@ pub fn service_name(prefix: &str) -> String {
     if s.chars().any(|c| c.is_ascii_lowercase()) { s } else { "app-peer".to_string() }
 }
 
-/// `_<svc>._tcp.local` for this app: `<svc>` follows the Android package's last segment
-/// (`android_package` in brand.toml, e.g. a `com.example.SomeApp` package → `someapp`), so the
-/// app has one network identity on every platform. Devices only find each other when they
-/// advertise the same type, so a renamed package needs every device on the new version.
+/// `_<svc>._tcp.local` from `android_package` last segment.
 pub fn service_type() -> String {
     format!("_{}._tcp.local", service_name(package_segment(lcc_brand::ANDROID_PACKAGE)))
 }

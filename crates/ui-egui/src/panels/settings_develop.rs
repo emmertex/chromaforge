@@ -1,9 +1,3 @@
-//! Settings ▸ Develop (fork-owned, own design): the Develop tool profiles ([`crate::tool_profiles`]). Pick the
-//! profile in use, make, duplicate, rename and delete the user's own; give one a Custom group of chosen sliders in a
-//! chosen order; switch the panel's groups on and off and hide the sliders and options of each. The built-in
-//! profiles (Default, Witchcraft) show what they hold but can't be changed. Every change runs
-//! `view.toolProfile` / `view.toolProfileEdit`, so agents and the CLI can do the same.
-
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
@@ -14,7 +8,6 @@ use crate::theme::Tokens;
 use crate::tool_profiles::{GROUPS, options_of, sliders_of};
 use crate::widgets::{register, text_button};
 
-/// Runs a tool profile command; a refusal is said in a toast.
 fn edit(app: &mut LccApp, ctx: &egui::Context, params: Value) {
     let result = app.run("view.toolProfileEdit", params);
     app.report(ctx, result);
@@ -85,7 +78,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    // everything below changes the profile: shown greyed for a built-in one
     ui.add_enabled_ui(!builtin, |ui| {
         custom_group(app, ui, t, &profile);
         groups(app, ui, t, &profile);
@@ -93,8 +85,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     tool_row(app, ui, t);
 }
 
-/// The buttons of the tool row under the histogram, each shown or hidden (the row's own context menu does the
-/// same, and moves them), and where the mask list goes (#1251). For every tool profile.
 fn tool_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     heading(ui, t, "Tool Row");
     hint(ui, t, "The buttons under the histogram. Right-click the row to move them.");
@@ -113,7 +103,6 @@ fn tool_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     hint(ui, t, "The masks show in a window of their own over the photo; Feather, Refine Edges and the mask's sliders stay in the panel.");
 }
 
-/// The Custom group: its sliders in order, each with Move Up / Move Down / Remove, and a menu to add one.
 fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate::tool_profiles::ToolProfile) {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Custom");
@@ -168,7 +157,6 @@ fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate
     });
 }
 
-/// The panel's groups: each switched on or off, and when on, its sliders and options one by one.
 fn groups(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate::tool_profiles::ToolProfile) {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Groups");

@@ -10,29 +10,16 @@
 //!    own sites is spread first along diagonals to the opposite-colour sites, then along the axes to the green sites,
 //!    each neighbour weighted by how little green changes in its direction, so differences do not bleed across edges.
 //!
-//! A constant-colour mosaic is reproduced exactly and known samples are kept.
+//! A constant-colour mosaic is reproduced (to rounding) and known samples are kept. The mosaic is read as given: the
+//! caller ([`super::try_demosaic_with`]) has already replaced samples that are not finite.
 
-use super::Mosaic;
+use super::{Mosaic, Plane, hamilton_adams};
 use crate::Rgb32f;
 use lcc_raster::par_rows;
 
 const EPS: f32 = 1e-6;
 
-/// A full-size plane read with mirror reflection (keeps Bayer parity).
-struct Plane<'a> {
-    w: usize,
-    h: usize,
-    data: &'a [f32],
-}
-
-impl Plane<'_> {
-    #[inline]
-    fn get(&self, x: isize, y: isize) -> f32 {
-        self.data.get(super::reflect(y, self.h) * self.w + super::reflect(x, self.w)).copied().unwrap_or(0.0)
-    }
-}
-
-/// Finite or 0: a NaN sample (a damaged float raw) must not spread through the weights.
+/// Finite or 0: the green estimate can overflow on huge (finite) samples, and must not write NaN or infinity.
 #[inline]
 fn finite(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
@@ -40,8 +27,8 @@ fn finite(v: f32) -> f32 {
 
 pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
     let (w, h) = (m.w, m.h);
-    let raw: Vec<f32> = m.data.iter().map(|&v| finite(v)).collect();
-    let mo = Mosaic { w, h, data: &raw, cfa: m.cfa };
+    let mo = m;
+    let raw = m.data;
     // directional gradients at every pixel (any row: ±1 is another colour, ±2 the same)
     let mut dh = vec![0.0f32; w * h];
     let mut dv = vec![0.0f32; w * h];
@@ -59,8 +46,8 @@ pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
             *d = (mo.get(x, y - 1) - mo.get(x, y + 1)).abs() + (2.0 * mo.get(x, y) - mo.get(x, y - 2) - mo.get(x, y + 2)).abs();
         }
     });
-    let (ph, pv) = (Plane { w, h, data: &dh }, Plane { w, h, data: &dv });
-    let window = |p: &Plane, x: isize, y: isize| -> f32 {
+    let (ph, pv) = (Plane::new(w, h, &dh), Plane::new(w, h, &dv));
+    let window = |p: &Plane<'_>, x: isize, y: isize| -> f32 {
         let mut s = 0.0;
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -80,11 +67,14 @@ pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
                 *g = c;
                 continue;
             }
-            let gh = (mo.get(xi - 1, yi) + mo.get(xi + 1, yi)) * 0.5 + (2.0 * c - mo.get(xi - 2, yi) - mo.get(xi + 2, yi)) * 0.25;
-            let gv = (mo.get(xi, yi - 1) + mo.get(xi, yi + 1)) * 0.5 + (2.0 * c - mo.get(xi, yi - 2) - mo.get(xi, yi + 2)) * 0.25;
+            let gh = hamilton_adams(mo.get(xi - 1, yi), mo.get(xi + 1, yi), c, mo.get(xi - 2, yi), mo.get(xi + 2, yi));
+            let gv = hamilton_adams(mo.get(xi, yi - 1), mo.get(xi, yi + 1), c, mo.get(xi, yi - 2), mo.get(xi, yi + 2));
             let wh = 1.0 / (window(&ph, xi, yi) + EPS).powi(2);
             let wv = 1.0 / (window(&pv, xi, yi) + EPS).powi(2);
-            let v = (wh * gh + wv * gv) / (wh + wv);
+            // gradients of 1e19 and more square past the float range and both weights vanish (0 / 0): the plain
+            // average of the two estimates then, which is what equal gradients would have given
+            let wsum = wh + wv;
+            let v = if wsum > 0.0 && wsum.is_finite() { (wh * gh + wv * gv) / wsum } else { (gh + gv) * 0.5 };
             // keep the Laplacian correction from overshooting past the four green neighbours by more than their spread
             let n = [mo.get(xi - 1, yi), mo.get(xi + 1, yi), mo.get(xi, yi - 1), mo.get(xi, yi + 1)];
             let (lo, hi) = n.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
@@ -92,7 +82,7 @@ pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
             *g = finite(super::clamp_between(v, lo - spread, hi + spread));
         }
     });
-    let gp = Plane { w, h, data: &green };
+    let gp = Plane::new(w, h, &green);
     // 2. residuals for red (0) and blue (2)
     let mut diff = [vec![0.0f32; w * h], vec![0.0f32; w * h]];
     for (k, colour) in [0u8, 2u8].into_iter().enumerate() {
@@ -107,7 +97,7 @@ pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
             }
         });
         // diagonals → the opposite colour's sites
-        let kp = Plane { w, h, data: &known };
+        let kp = Plane::new(w, h, &known);
         let mut diag = known.clone();
         par_rows(&mut diag, w, |y, row| {
             for (x, d) in row.iter_mut().enumerate() {
@@ -128,7 +118,7 @@ pub(crate) fn detail(m: &Mosaic) -> Rgb32f {
             }
         });
         // axes → the green sites
-        let dp = Plane { w, h, data: &diag };
+        let dp = Plane::new(w, h, &diag);
         let mut full = diag.clone();
         par_rows(&mut full, w, |y, row| {
             for (x, d) in row.iter_mut().enumerate() {

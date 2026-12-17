@@ -1,5 +1,3 @@
-//! The Edit panel at its narrowest with a long profile applied: every row fits (#1759).
-
 use egui::{Rect, vec2};
 use serde_json::json;
 
@@ -53,15 +51,14 @@ fn a_long_profile_name_leaves_the_edit_panel_its_width() {
     let width = crate::state::RIGHT_WIDTH.min;
     let (texts, widgets) = panel(width);
     let rect = |id: &str| widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("{id} not drawn")).1;
-    // no profile row any more (Browse Profiles is in the tool row above the panels): the tool profile's row instead,
-    // its menu clear of the gear and both inside the panel
+
     assert!(!widgets.iter().any(|(w, _)| w == "dropdown:profile"), "the profile row is gone");
     assert!(!texts.iter().any(|t| t.galley.job.text == LONG_NAME), "the profile's name isn't a row of the panel");
     let menu = rect("dropdown:toolProfile");
     let gear = rect("icon:toolProfileSettings");
     assert!(menu.right() <= gear.left(), "the tool profile menu {menu:?} runs into its gear {gear:?}");
     assert!(gear.right() <= width, "the gear {gear:?} is cut off by the {width} pt panel");
-    // every slider drawn, from the profile's Amount down
+
     rect("sliderValue:profile.amount");
     rect("sliderValue:light.exposure");
     for (id, r) in widgets.iter().filter(|(id, _)| id.starts_with("slider")) {
@@ -69,8 +66,6 @@ fn a_long_profile_name_leaves_the_edit_panel_its_width() {
     }
 }
 
-/// #449: the panel's rows share one right margin: a slider's value ends where the buttons above the sliders (HDR)
-/// end, at every panel width.
 #[test]
 fn slider_values_end_on_the_buttons_right_margin() {
     for width in [crate::state::RIGHT_WIDTH.min, 360.0] {

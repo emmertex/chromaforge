@@ -330,5 +330,7 @@
   "The chart's greys measure about {cct:.0} K": "Các ô xám của bảng đo được khoảng {cct:.0} K",
   "These charts come from two different camera bodies ({x}, {y})": "Các bảng này đến từ hai thân máy khác nhau ({x}, {y})",
   "Used by {n} photos; they will update.": "Được {n} ảnh dùng; chúng sẽ được cập nhật.",
-  "Finding “{text}”…": "Đang tìm “{text}”…"
+  "Finding “{text}”…": "Đang tìm “{text}”…",
+  "Detected NVIDIA adapter: {name} · {platform}": "Đã phát hiện bộ điều hợp NVIDIA: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "Không phát hiện bộ điều hợp NVIDIA · {platform}"
 }

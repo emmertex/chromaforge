@@ -19,12 +19,10 @@ fn width(l: &crate::TextLayout) -> f32 {
     l.lines.iter().map(|l| l.x1 - l.x0).fold(0.0, f32::max)
 }
 
-/// Renders at 72 dpi with the text origin at `(x, y)`.
 fn render(e: &mut TextEngine, t: &TextLayer, x: f64, y: f64) -> (crate::TextLayout, Rendered) {
     e.render(t, 72.0, &Xform([1.0, 0.0, 0.0, 1.0, x, y]))
 }
 
-/// Sum of alpha over `[x0, y0, x1, y1)` (target pixels).
 fn alpha_in(r: &Rendered, [x0, y0, x1, y1]: [i32; 4]) -> f64 {
     let mut s = 0.0;
     for y in y0.max(r.y0)..y1.min(r.y0 + r.height as i32) {
@@ -53,7 +51,6 @@ fn raster_coverage_scales_and_is_deterministic() {
     assert!(s12 > 20.0, "{s12}");
     let ratio = s24 / s12;
     assert!((3.6..4.4).contains(&ratio), "ink is proportional to size squared: {ratio}");
-    // Placement: anchored at (10, 50) baseline.
     let [x0, _, _, y1] = rect(&r12);
     assert!((8..=11).contains(&x0) && (50..=53).contains(&y1), "{:?}", rect(&r12));
     let (_, again) = render(&mut e, &point("Ink", 12.0), 10.0, 50.0);
@@ -112,7 +109,6 @@ fn forced_line_break_renders_two_rows() {
 
 #[test]
 fn variable_font_axes_and_outlines() {
-    // Outlines (vector output) follow the layout and the transform.
     let mut e = TextEngine::new();
     let l = e.layout(&point("Ab", 20.0), 72.0);
     let outs = crate::render::outlines(&l, &Xform([1.0, 0.0, 0.0, 1.0, 100.0, 100.0]));
@@ -171,13 +167,11 @@ fn metrics_are_stable_and_scale_with_dpi() {
     let mut e = TextEngine::new();
     let a = e.layout(&point("Hamburgefonstiv", 12.0), 72.0);
     let w = width(&a);
-    // Inter 12 px: stable to a tenth of a pixel across runs.
     let again = width(&e.layout(&point("Hamburgefonstiv", 12.0), 72.0));
     assert_eq!(w, again);
     assert!((80.0..110.0).contains(&w), "{w}");
     let b = e.layout(&point("Hamburgefonstiv", 12.0), 144.0);
     assert!((width(&b) - 2.0 * w).abs() < 0.05, "{} vs {}", width(&b), 2.0 * w);
-    // Point text: first baseline at the anchor.
     assert_eq!(a.lines[0].baseline, 0.0);
     assert!(a.lines[0].ascent > 8.0 && a.lines[0].ascent < 13.0);
 }
@@ -207,7 +201,6 @@ fn auto_and_explicit_leading() {
     let t = styled("a\nb", CharStyle { size_pt: 10.0, leading_pt: Some(30.0), ..Default::default() });
     let l = e.layout(&t, 144.0);
     assert!((l.lines[1].baseline - 60.0).abs() < 1e-3, "{}", l.lines[1].baseline);
-    // Space before/after in points.
     let t = with_para(point("a\nb", 10.0), ParagraphStyle { space_after_pt: 5.0, ..Default::default() });
     let l = e.layout(&t, 72.0);
     assert!((l.lines[1].baseline - 17.0).abs() < 1e-3, "{}", l.lines[1].baseline);
@@ -223,15 +216,12 @@ fn box_text_wraps_inside_width() {
     for line in &l.lines {
         assert!(line.x0 >= 10.0 - 1e-3 && line.x1 <= 110.0 + 1e-3, "{line:?}");
     }
-    // First baseline = top + ascender height ('d'), a bit less than the hhea ascent.
     let drop = l.lines[0].baseline - 20.0;
     assert!(drop > 0.65 * 12.0 && drop < l.lines[0].ascent, "{drop}");
-    // Lines cover the text in order.
     assert_eq!(l.lines[0].range.start, 0);
     for w in l.lines.windows(2) {
         assert!(w[1].range.start >= w[0].range.end);
     }
-    // Overflowing lines are hidden, like Photoshop.
     t.shape = TextShape::Box { x: 0.0, y: 0.0, width: 100.0, height: 30.0 };
     let l2 = e.layout(&t, 72.0);
     assert_eq!(l2.lines.len(), 2);
@@ -252,7 +242,6 @@ fn alignment_point_and_box() {
     let l = e.layout(&t, 72.0);
     assert!(l.lines.len() > 1);
     let first = &l.lines[0];
-    // Justified line: last glyph ends at the right edge (within a pixel).
     let last_glyph_x = l.glyphs.iter().filter(|g| (g.y - first.baseline).abs() < 1e-3).map(|g| g.x).fold(f32::MIN, f32::max);
     assert!(last_glyph_x > 110.0, "{last_glyph_x}");
     let right = with_para(
@@ -266,16 +255,13 @@ fn alignment_point_and_box() {
 #[test]
 fn rtl_text_is_reordered() {
     let mut e = TextEngine::new();
-    // Hebrew isn't in the bundled fonts, but bidi still resolves (glyphs may be .notdef).
     let text = "abc שלום def";
     let l = e.layout(&point(text, 12.0), 72.0);
     let heb: Vec<_> = l.clusters.iter().filter(|c| text[c.range.clone()].chars().all(|ch| ('\u{0590}'..='\u{05FF}').contains(&ch))).collect();
     assert_eq!(heb.len(), 4);
     assert!(heb.iter().all(|c| c.rtl));
-    // Visual order: the first logical Hebrew letter is rightmost among them.
     let first = heb.iter().min_by_key(|c| c.range.start).unwrap();
     assert!(heb.iter().all(|c| c.x <= first.x + 1e-3));
-    // Forced RTL paragraph: the Latin run ends up to the right of the Hebrew.
     let t = with_para(point("שלום abc", 12.0), ParagraphStyle { direction: TextDirection::Rtl, ..Default::default() });
     let l = e.layout(&t, 72.0);
     let a = l.clusters.iter().find(|c| &"שלום abc"[c.range.clone()] == "a").unwrap();
@@ -321,7 +307,6 @@ fn truetype_collections_load() {
     let mut db = fonts::FontDb::new();
     let names = db.register_font_data(ttc);
     assert_eq!(names, vec!["Inter".to_string()]);
-    // Layout with the TTC-backed faces works.
     let mut e = TextEngine { fonts: db, layouter: crate::layout::Layouter::new() };
     let t = styled("semi", CharStyle { font_family: "Inter".into(), weight: 600, ..Default::default() });
     let l = e.layout(&t, 72.0);
@@ -340,7 +325,6 @@ fn opentype_features_and_tracking() {
     assert_ne!(plain, alt, "Inter's `zero` feature selects the slashed zero");
     let a = width(&e.layout(&styled("tracking", CharStyle::default()), 72.0));
     let b = width(&e.layout(&styled("tracking", CharStyle { tracking: 100.0, ..Default::default() }), 72.0));
-    // 100/1000 em at 12 px per letter (8 letters; trailing spacing counts too).
     assert!((b - a - 8.0 * 1.2).abs() < 1.3, "{a} → {b}");
 }
 
@@ -371,8 +355,6 @@ fn empty_text_and_empty_lines() {
     assert_eq!(r.width, 0);
 }
 
-/// line with the paragraph's leading and no paragraph spacing, never a missing-glyph box.
-
 #[test]
 fn postscript_names() {
     let g = fonts::guess_from_postscript("MyriadPro-BoldIt");
@@ -384,7 +366,6 @@ fn postscript_names() {
     let mut db = fonts::FontDb::new();
     let r = db.resolve_postscript("Inter-SemiBold");
     assert_eq!((r.family.as_str(), r.weight, r.exact), ("Inter", 600, true));
-    // Unknown fonts fall back gracefully in layout.
     let mut e = TextEngine::new();
     let t = styled("x", CharStyle { font_family: "Nonexistent Sans".into(), postscript_name: Some("Nope-Bold".into()), ..Default::default() });
     assert!(e.layout(&t, 72.0).glyphs[0].id != 0);
@@ -407,23 +388,18 @@ fn manual_kerning_moves_the_next_glyph() {
     let kerned = e.layout(&runs_of("HOH", &[(1, CharStyle { kern: 100.0, ..s.clone() }), (2, s.clone())]), 72.0);
     let x = |l: &crate::TextLayout, i: usize| l.glyphs[i].x;
     assert_eq!(x(&kerned, 0), x(&plain, 0));
-    // 100/1000 em at 100 px = 10 px, for the next glyph and everything after it.
     assert!((x(&kerned, 1) - x(&plain, 1) - 10.0).abs() < 1e-3, "{} vs {}", x(&kerned, 1), x(&plain, 1));
     assert!((x(&kerned, 2) - x(&plain, 2) - 10.0).abs() < 1e-3);
     assert!((width(&kerned) - width(&plain) - 10.0).abs() < 1e-3);
-    // Carets follow: the cluster after the kerned pair starts 10 px later.
     assert!((kerned.caret(1).0 - plain.caret(1).0 - 10.0).abs() < 1e-3);
-    // Negative kerning tightens; kerning on the last character doesn't move anything.
     let tight = e.layout(&runs_of("HOH", &[(1, CharStyle { kern: -50.0, ..s.clone() }), (2, s.clone())]), 72.0);
     assert!((x(&tight, 1) - x(&plain, 1) + 5.0).abs() < 1e-3);
     let last = e.layout(&runs_of("HOH", &[(2, s.clone()), (1, CharStyle { kern: 500.0, ..s.clone() })]), 72.0);
     assert!((width(&last) - width(&plain)).abs() < 1e-3);
-    // Off replaces the font's pair kerning: "AV" with Off is wider than with Metrics.
     let mut av = |st: CharStyle| e.layout(&styled("AV", st), 72.0).glyphs[1].x;
     let metric = av(s.clone());
     let off = av(CharStyle { kerning: Kerning::Off, ..s.clone() });
     assert!(off > metric + 1.0, "Inter kerns AV: {off} vs {metric}");
-    // Centred point text stays centred around the anchor with kerning.
     let centred = with_para(
         runs_of("HOH", &[(1, CharStyle { kern: 300.0, ..s.clone() }), (2, s.clone())]),
         ParagraphStyle { align: TextAlign::Center, ..Default::default() },
@@ -431,8 +407,6 @@ fn manual_kerning_moves_the_next_glyph() {
     let l = e.layout(&centred, 72.0);
     assert!((l.lines[0].x0 + l.lines[0].x1).abs() < 0.5, "{:?}", l.lines[0]);
 }
-
-/// than the unkerned advance, about neutral for straight stems, and never absurd.
 
 #[test]
 fn optical_kerning_tightens_open_pairs() {
@@ -453,7 +427,6 @@ fn optical_kerning_tightens_open_pairs() {
         let optical = gap(&mut e, pair, Kerning::Optical);
         assert!((optical - off).abs() < 6.0, "{pair}: optical {optical} vs unkerned {off}");
     }
-    // A space breaks the pair; a manual kern replaces the automatic one (as in Photoshop).
     assert_eq!(gap(&mut e, "A V", Kerning::Optical), gap(&mut e, "A V", Kerning::Off));
     for mode in [Kerning::Optical, Kerning::Metrics] {
         let l = e.layout(&styled("AV", CharStyle { kerning: mode, kern: 100.0, ..s.clone() }), 72.0);
@@ -461,8 +434,6 @@ fn optical_kerning_tightens_open_pairs() {
         assert!((l.glyphs[1].x - l.glyphs[0].x - off - 10.0).abs() < 1e-3, "{mode:?}");
     }
 }
-
-/// lose their automatic kerning (Photoshop renders it the same way).
 
 #[test]
 fn kerning_modes_split_pairs() {
@@ -482,14 +453,12 @@ fn kerning_modes_split_pairs() {
 
 #[test]
 fn japanese_dictionary_word_boundaries() {
-    // Use only the existing bundled Latin fonts: segmentation must not require a CJK font.
     let text = "私は学生です";
     let mut fonts = fonts::FontDb::new();
     let mut context = parley::LayoutContext::<[u8; 4]>::new();
     let mut layout = parley::Layout::new();
     let mut builder = context.ranged_builder(&mut fonts.fcx, text, 1.0, false);
     builder.push_default(parley::StyleProperty::FontFamily(parley::FontFamily::named("Inter")));
-    // Suppress CJK line-break opportunities so these flags expose word boundaries alone.
     builder.push_default(parley::StyleProperty::WordBreak(parley::WordBreak::KeepAll));
     builder.build_into(&mut layout, text);
     layout.break_all_lines(None);
@@ -550,8 +519,6 @@ fn craft_fonts_cover_japanese_without_system_fonts() {
     let l = e.layout(&point(text, 24.0), 72.0);
     assert_eq!(l.glyphs.len(), text.chars().count());
     assert!(l.glyphs.iter().all(|g| g.id != 0), "no .notdef with craft-fonts");
-    // Sans (Inter) runs fall back to one craft CJK family: the Gothic UI family, or (outside a
-    // Japanese locale, where shared Han takes the Chinese forms) the Chinese one.
     let fams = craft_family_of(&l);
     let japanese_locale = crate::cjk::ui_script_order()[0] == crate::cjk::CjkScript::Japanese;
     let has_chinese = !crate::craft_fonts::chinese_families().is_empty();
@@ -560,7 +527,6 @@ fn craft_fonts_cover_japanese_without_system_fonts() {
     } else {
         assert_eq!(fams.len(), 1, "{fams:?}");
     }
-    // Serif runs fall back to a Mincho face when the build has one (not the web build).
     if crate::craft_fonts::installed().iter().any(|f| f.is_mincho()) && (japanese_locale || !has_chinese) {
         let mut t = point(text, 24.0);
         t.font_family = "Times New Roman".into();
@@ -569,15 +535,12 @@ fn craft_fonts_cover_japanese_without_system_fonts() {
         let fams = craft_family_of(&l);
         assert!(fams.len() == 1 && fams[0].contains("Mincho"), "{fams:?}");
     }
-    // Latin keeps Inter.
     let l = e.layout(&point("Layer 1", 24.0), 72.0);
     assert!(craft_family_of(&l).is_empty());
 }
 
 #[test]
 fn works_without_craft_fonts() {
-    // Whatever the build: the bundled fonts load, Latin lays out, and Japanese never panics
-    // (without craft-fonts or system fonts it may be .notdef).
     let mut e = TextEngine::new();
     assert!(e.fonts.has_family("Inter"));
     let l = e.layout(&point("日本語 Latin", 12.0), 72.0);
@@ -636,11 +599,9 @@ fn word_and_line_navigation() {
         assert_eq!(line_step(&l, text, n, x, 1), n, "vertical {vertical}");
     }
 
-    // A remembered column stays on the short line's start; the caret's own x falls off its end.
     let text = "WWWWWW\nI";
     let l = e.layout(&point(text, 30.0), 72.0);
     let end0 = line_edge(&l, text, 0, true);
-    // end0 is the first line's end, which is not the second line. Step from there.
     let kept = line_step(&l, text, end0, l.caret(0).0, 1);
     let jumped = line_step(&l, text, end0, l.caret(byte_index(text, end0)).0, 1);
     assert_eq!(kept, char_index(text, l.lines[1].range.start), "kept column");
@@ -652,8 +613,6 @@ const THAI_SAMPLE: &str = "ภาษาไทย สวัสดีครับ 
 
 #[test]
 fn thai_in_latin_font_falls_back_to_installed_thai_font() {
-    // #1909: Thai typed in a Latin-only font (a newly chosen font has no PostScript name to find
-    // the original Thai face) must fall back to an installed Thai-capable font, not .notdef.
     let mut e = TextEngine::with_system_fonts();
     let Some(thai) = fonts::THAI_FAMILIES.iter().find(|f| e.fonts.has_family(f)) else {
         lcc_testkit::skip!(System, "no Thai-capable font installed");
@@ -662,7 +621,6 @@ fn thai_in_latin_font_falls_back_to_installed_thai_font() {
     let l = e.layout(&point(THAI_SAMPLE, 24.0), 72.0);
     assert!(!l.glyphs.is_empty());
     assert!(l.glyphs.iter().all(|g| g.id != 0), "Thai drawn with .notdef although {thai} is installed");
-    // Latin next to Thai keeps the chosen font; only the Thai clusters fall back.
     let l = e.layout(&point("Thai ไทย", 24.0), 72.0);
     assert!(l.glyphs.iter().all(|g| g.id != 0));
     let (first, last) = (l.glyphs.first().map(|g| g.face), l.glyphs.last().map(|g| g.face));
@@ -671,8 +629,6 @@ fn thai_in_latin_font_falls_back_to_installed_thai_font() {
 
 #[test]
 fn thai_fallback_candidates_cover_every_platform() {
-    // Logic-level half of #1909 (runs without Thai fonts): Windows, macOS and Linux each have a
-    // Thai-capable family in the fallback candidates, ahead of the broad last-resort fonts.
     for order in [crate::cjk::script_order(None), crate::cjk::script_order(Some("ja"))] {
         let fb = fonts::fallback_candidates(&order);
         let last = fb.iter().position(|f| *f == "Arial Unicode MS").unwrap();
@@ -683,8 +639,6 @@ fn thai_fallback_candidates_cover_every_platform() {
     }
 }
 
-/// A word wider than its paragraph box wraps at the box edge instead of running past it (#6694);
-/// a normal break opportunity still wins, and a box that fits the word lays out exactly as before.
 #[test]
 fn a_word_wider_than_the_paragraph_box_breaks_at_the_box_edge() {
     let mut e = TextEngine::new();
@@ -716,8 +670,6 @@ fn a_word_wider_than_the_paragraph_box_breaks_at_the_box_edge() {
     assert_eq!(l.lines.len(), 2, "{:?}", l.lines);
     assert_eq!(l.lines[1].range.start, 3, "{:?}", l.lines);
 }
-/// #5565: paragraph text breaks at its horizontally scaled width. At 60% it breaks like 100%
-/// text in a box 1/0.6 as wide, and the lines fill the box instead of wrapping early.
 #[test]
 fn horizontal_scale_breaks_paragraph_lines_at_the_scaled_width() {
     let mut e = TextEngine::new();
@@ -735,15 +687,12 @@ fn horizontal_scale_breaks_paragraph_lines_at_the_scaled_width() {
         assert_eq!(ranges(&scaled), ranges(&plain), "{scale}: same breaks as unscaled text in the widened box");
         for (li, ln) in scaled.lines.iter().enumerate() {
             assert!(ln.x0 >= 10.0 - 1e-3 && ln.x1 <= 130.0 + 1e-3, "{scale}: {ln:?}");
-            // The extent ends at the last glyph, not after the scaled trailing space.
             let ink = scaled.clusters.iter().filter(|c| c.line == li && !text[c.range.clone()].trim().is_empty());
             assert!((ink.map(|c| c.x + c.advance).fold(0.0, f32::max) - ln.x1).abs() < 0.01, "{scale}: {ln:?}");
         }
     }
-    // At 60% the lines use the box: the first would not fit at 100%.
     let scaled = e.layout(&boxed(0.6, 120.0, TextAlign::Left), 72.0);
     assert!(scaled.lines[0].x1 > 110.0, "{:?}", scaled.lines[0]);
-    // Centred and right-aligned lines are placed by their scaled width.
     let c = e.layout(&boxed(0.6, 120.0, TextAlign::Center), 72.0);
     for ln in &c.lines {
         assert!(((ln.x0 + ln.x1) * 0.5 - 70.0).abs() < 0.5, "{ln:?}");

@@ -45,7 +45,7 @@ pub struct PhotoInfo {
     pub pages: usize,
 }
 
-/// `1/250 s`, `1/3 s`, `0.4 s`, `0.3571 s`, `2 s` ([`lcc_meta::format_exposure_time`]: a third-stop time keeps its
+/// `1/250 s`, `0.4 s`, `2 s` ([`lcc_meta::format_exposure_time`]; third-stop times keep their
 /// value instead of rounding to a whole denominator, upstream #1692); empty for no time.
 pub fn format_shutter(t: f64) -> String {
     lcc_meta::format_exposure_time(t).map(|text| format!("{text} s")).unwrap_or_default()

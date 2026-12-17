@@ -1,11 +1,4 @@
-//! SIL scenario: import → develop → export → re-import, on procedural `lcc-scenes` photos (no
-//! media is committed). It drives the engine the way the front ends do (commands by id, the
-//! export batch) and checks behaviour with tolerances, never exact pixels:
-//!
-//! - the develop settings and the photo's metadata survive a sidecar write and a fresh import;
-//! - the exported JPEG decodes, has the photo's aspect ratio, is neither blank nor clipped, and a
-//!   brighter edit exports brighter;
-//! - the exported file re-imports with its title, keywords and creator.
+//! SIL scenario: import -> develop -> export -> re-import on procedural `lcc-scenes` photos.
 use std::path::Path;
 
 use lcc_engine::Session;

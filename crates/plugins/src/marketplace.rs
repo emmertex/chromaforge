@@ -1,19 +1,5 @@
-//! The plug-in marketplace: the index the app fetches ([`read_index`]), what it lists
-//! ([`Entry`]), and what the app remembers about it between runs ([`Store`]).
-//!
-//! The index is one JSON file, rebuilt by the marketplace's own repository from each plug-in's
-//! newest release, and fetched as it is now: no version is pinned here. It isn't signed, so
-//! nothing in it is trusted beyond what it shows. What installs is the downloaded file, which must
-//! match the entry's SHA-256, be the plug-in and version the entry names, and pass every check a
-//! hand install passes (the sandbox's module checks, `requires`, the pinned author key).
-//!
-//! ```json
-//! {"format": 1, "generated": "2026-11-23T04:17:09Z", "plugins": [
-//!   {"id": "org.example.geotag", "name": "Geotag", "version": "1.3.0", "kind": "plugin",
-//!    "tier": "vetted", "summary": "Tags photos from a GPX track", "platforms": ["macos", "linux"],
-//!    "url": "https://github.com/example/geotag/releases/download/v1.3.0/geotag.wasm",
-//!    "sha256": "<64 hex digits>", "size": 231700, "permissions": ["catalog", "network"]}]}
-//! ```
+//! Plug-in marketplace index (`read_index`), entries (`Entry`), and local cache (`Store`).
+//! Unsigned index (advisory only); downloaded `.wasm` is verified against sha256, manifest, `requires`, and pinned signer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,15 +11,10 @@ use crate::about::{hidden, link_field};
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id, version_order};
 use crate::permissions::Group;
 
-/// The index format this version reads.
 pub const FORMAT: u64 = 1;
-/// Largest index the host reads.
 pub const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-/// Most entries read from an index; the rest are counted, not listed.
 pub const MAX_ENTRIES: usize = 4096;
-/// How long a fetched index stands before the automatic update pass fetches it again.
 pub const REFRESH_INTERVAL_SECS: i64 = 24 * 60 * 60;
-/// The platforms an entry may name, in the order they are shown.
 pub const PLATFORMS: &[&str] = &["macos", "windows", "linux", "android", "web"];
 
 const MAX_NAME_CHARS: usize = 100;
@@ -379,14 +360,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub struct Saved {
     /// Community entries are listed too (off by default: only vetted ones are).
     pub community: bool,
-    /// Installed plug-ins update by themselves when an update asks for nothing new.
-    pub auto_update: bool,
-    /// The plug-ins whose own setting differs from [`Saved::auto_update`].
-    pub auto_update_for: BTreeMap<String, bool>,
     /// When the index was last fetched (seconds since 1970), whether or not it could be read.
     pub fetched_at: Option<i64>,
     /// Why the last fetch failed.
     pub error: Option<String>,
+    /// The last fetch failed because the network couldn't be reached (it isn't in `fetched_at`).
+    pub offline: bool,
     /// The last index that could be read.
     pub index: Option<Index>,
     /// Updates the automatic pass left for the user, by plug-in id: the version and why.
@@ -399,14 +378,13 @@ pub struct Saved {
 pub struct Waiting {
     pub version: String,
     pub why: String,
+    /// The update is its plug-in's own feed's, which the index knows nothing of: a new index
+    /// doesn't end the wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feed: bool,
 }
 
 impl Saved {
-    /// Whether plug-in `id` updates by itself.
-    pub fn auto_updates(&self, id: &str) -> bool {
-        self.auto_update_for.get(id).copied().unwrap_or(self.auto_update)
-    }
-
     /// Whether the automatic pass should fetch the index again at `now`.
     pub fn refresh_due(&self, now: i64) -> bool {
         self.fetched_at.is_none_or(|at| now.saturating_sub(at) >= REFRESH_INTERVAL_SECS || at > now)
@@ -458,12 +436,26 @@ impl Store {
         match fetched.and_then(|bytes| read_index(&bytes, log)) {
             Ok(index) => {
                 // an update that is no longer the one offered waits for nothing
-                self.saved.waiting.retain(|id, w| index.get(id).is_some_and(|e| e.version == w.version));
+                self.saved.waiting.retain(|id, w| w.feed || index.get(id).is_some_and(|e| e.version == w.version));
                 self.saved.index = Some(index);
                 self.saved.error = None;
+                self.saved.offline = false;
             }
-            Err(e) => self.saved.error = Some(plain(&e, 400)),
+            Err(e) => {
+                self.saved.error = Some(plain(&e, 400));
+                self.saved.offline = false;
+            }
         }
+    }
+}
+
+impl Store {
+    /// Records that the index couldn't be fetched because the network couldn't be reached: why,
+    /// and nothing else. It isn't a fetch (`fetched_at` stays), so the next opportunity tries
+    /// again instead of waiting a day.
+    pub fn record_unreachable(&mut self, why: &str) {
+        self.saved.error = Some(plain(why, 400));
+        self.saved.offline = true;
     }
 }
 
@@ -486,6 +478,16 @@ mod tests {
     fn read(entries: Value) -> (Index, Vec<String>) {
         let mut log = Vec::new();
         (read_index(&index(entries), &mut log).unwrap(), log)
+    }
+
+    /// A `marketplace.json` from before updates were one setting per plug-in loads, its global switch and
+    /// per-plug-in map dropped, and keeps what it still holds.
+    #[test]
+    fn an_older_saved_file_with_the_global_update_switch_still_loads() {
+        let old = br#"{"community": true, "autoUpdate": true, "autoUpdateFor": {"a.b": true}, "waiting": {"a.b": {"version": "2", "why": "asks for more"}}}"#;
+        let saved: Saved = serde_json::from_slice(old).unwrap();
+        assert!(saved.community, "what it still holds is kept");
+        assert_eq!(saved.waiting.get("a.b").map(|w| (w.version.as_str(), w.feed)), Some(("2", false)));
     }
 
     #[test]
@@ -634,6 +636,27 @@ mod tests {
         }
     }
 
+    /// A fetch that never reached the host leaves the index due (tried again at the next
+    /// opportunity), while one the host answered badly counts as the day's fetch.
+    #[test]
+    fn an_unreachable_network_does_not_use_up_the_days_fetch_but_a_bad_answer_does() {
+        let mut s = Store::in_memory();
+        s.record_fetch(100, Ok(index(json!([entry("a")]))), &mut Vec::new());
+        assert!(!s.saved.refresh_due(200));
+        // a day later the network is down: the failure is kept, the fetch still due
+        let later = 100 + REFRESH_INTERVAL_SECS;
+        assert!(s.saved.refresh_due(later));
+        s.record_unreachable("could not connect: no route to host");
+        assert_eq!(s.saved.error.as_deref(), Some("could not connect: no route to host"));
+        assert!(s.saved.offline, "the pass waits for the next start rather than retrying every half hour");
+        assert!(s.saved.refresh_due(later + 60), "still due: the unreachable attempt was not a fetch");
+        assert_eq!(s.saved.index.as_ref().map(|i| i.entries.len()), Some(1), "the last good index stays");
+        // the host answers, badly: that is the day's fetch
+        s.record_fetch(later + 120, Err("HTTP 503".into()), &mut Vec::new());
+        assert!(!s.saved.offline);
+        assert!(!s.saved.refresh_due(later + 180));
+    }
+
     #[test]
     fn the_store_keeps_the_last_good_index_through_a_failed_fetch() {
         let dir = lcc_testkit::TempDir::new("marketplace-store");
@@ -641,11 +664,10 @@ mod tests {
         assert!(why.is_none() && s.saved.index.is_none() && s.saved.refresh_due(100));
         s.record_fetch(100, Ok(index(json!([entry("a")]))), &mut Vec::new());
         s.saved.community = true;
-        s.saved.auto_update_for.insert("a".into(), true);
-        s.saved.waiting.insert("a".into(), Waiting { version: "1.3.0".into(), why: "asks for more".into() });
+        s.saved.waiting.insert("a".into(), Waiting { version: "1.3.0".into(), why: "asks for more".into(), feed: false });
         s.save().unwrap();
         let (mut s, _) = Store::open(dir.path());
-        assert!(s.saved.community && s.saved.auto_updates("a") && !s.saved.auto_updates("b") && !s.saved.refresh_due(200));
+        assert!(s.saved.community && !s.saved.refresh_due(200));
         s.record_fetch(300, Err("HTTP 503".into()), &mut Vec::new());
         assert_eq!((s.saved.error.as_deref(), s.saved.index.as_ref().map(|i| i.entries.len())), (Some("HTTP 503"), Some(1)));
         // a newer version is offered: the wait for the old one is over

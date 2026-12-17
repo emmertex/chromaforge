@@ -1,6 +1,3 @@
-//! Headless tests of the filmstrip: file-name labels (#266) — a name with multi-byte (CJK)
-//! characters is drawn without panicking — and its stack badges, which expand / collapse a stack.
-
 use std::time::Duration;
 
 use lcc_catalog::{Op, Stack, StackId};
@@ -12,21 +9,19 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// A file name with multi-byte (CJK) characters is drawn without panicking (#266), and a stack's badge expands and
-/// collapses the stack while the loupe keeps its photo.
 #[test]
 fn filmstrip_shows_a_cjk_file_name_and_its_stack_badge_expands_and_collapses_the_stack() {
     let mut session = lcc_engine::Session::with_demo();
     let vis = session.visible_cloned();
     let (loose, top, member) = (vis[0], vis[1], vis[2]);
     let source = session.catalog.photo(loose).expect("demo photo").source.clone();
-    // the name from #266: cutting it at byte 13 lands inside '限'
+
     session.catalog.apply(Op::SetFile { id: loose, file_name: "202407層三限定訂閱圖(4).jpg".into(), source }).unwrap();
     let stack = Stack { id: StackId(1), photos: vec![top, member], collapsed: true };
     session.catalog.apply(Op::AddStack { stack }).unwrap();
     let app = LccApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    // the loose photo is the one in the loupe: the stack isn't selected
+
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [loose.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.set", json!({"view": "detail"}), T);
@@ -50,9 +45,6 @@ fn filmstrip_shows_a_cjk_file_name_and_its_stack_badge_expands_and_collapses_the
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 
-/// The filmstrip rings its selected photos by the same rule as the grid, in the theme's colours:
-/// the active photo's ring is heavier than the other selected photo's, and a light theme gets no
-/// fixed white or grey ring.
 #[test]
 fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     use egui::epaint::Shape;
@@ -90,23 +82,20 @@ fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     assert!(on_unselected.is_empty(), "{on_unselected:?}");
 }
 
-/// Resizing the strip keeps the active photo where it was on screen (#1082).
 #[test]
 fn resizing_the_filmstrip_keeps_the_active_photo_in_place() {
     use crate::panels::detail::film_rescroll;
-    // photo 40 drawn with its centre 300 points into the strip
+
     let (old_w, new_w, at) = (100.0, 150.0, 40usize);
     let old_off = (at as f32 + 0.5) * old_w - 300.0;
     let new_off = film_rescroll(old_off, old_w, new_w, Some(at));
     assert!(((at as f32 + 0.5) * new_w - new_off - 300.0).abs() < 0.01);
-    // never before the start, and hostile numbers do not escape
+
     assert_eq!(film_rescroll(0.0, 100.0, 50.0, Some(0)), 0.0);
     assert_eq!(film_rescroll(f32::NAN, 100.0, 50.0, None), 0.0);
     assert_eq!(film_rescroll(10.0, 0.0, 50.0, None), 0.0);
 }
 
-/// The filmstrip's header filters, as in Lightroom Classic (#1296): flags, then the rating, then the colour
-/// labels, left to right; a click narrows the strip to the matching photos and never flags or rates one.
 #[test]
 fn the_filmstrip_header_filters_by_flag_rating_and_label_in_lightroom_order() {
     let mut session = lcc_engine::Session::with_demo();
@@ -140,7 +129,6 @@ fn the_filmstrip_header_filters_by_flag_rating_and_label_in_lightroom_order() {
     assert!(xs.windows(2).all(|w| w[0] < w[1]), "flags, then rating, then labels: {xs:?}");
     let ratings_before: Vec<u8> = ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().rating).collect();
 
-    // the pick flag filter: only picks stay in the strip
     let r = h.request("ui.clickWidget", json!({"id": "filmfilter:pick"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -149,14 +137,14 @@ fn the_filmstrip_header_filters_by_flag_rating_and_label_in_lightroom_order() {
     assert!(vis.contains(&picked) && !vis.contains(&other), "{vis:?}");
     assert!(vis.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == lcc_catalog::Flag::Pick), "only picks: {vis:?}");
     assert_eq!(h.app.session.catalog.photo(other).unwrap().flag, lcc_catalog::Flag::None, "a filter click flags nothing");
-    // a second flag joins the first (#1317): picked or unflagged, the rejected ones hidden
+
     let r = h.request("ui.clickWidget", json!({"id": "filmfilter:none"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let vis = h.app.session.visible_cloned();
     assert!(vis.contains(&picked) && vis.contains(&other), "{vis:?}");
     assert!(vis.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag != lcc_catalog::Flag::Reject), "{vis:?}");
-    // a second click on each lifts it
+
     for id in ["filmfilter:pick", "filmfilter:none"] {
         let r = h.request("ui.clickWidget", json!({"id": id}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -164,7 +152,6 @@ fn the_filmstrip_header_filters_by_flag_rating_and_label_in_lightroom_order() {
     }
     assert_eq!(h.app.session.filter.flags_shown(), None);
 
-    // three stars or more
     let r = h.request("ui.clickWidget", json!({"id": "filmfilter:star3"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -174,27 +161,25 @@ fn the_filmstrip_header_filters_by_flag_rating_and_label_in_lightroom_order() {
     let ratings_after: Vec<u8> = ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().rating).collect();
     assert_eq!(ratings_before, ratings_after, "a star click rates nothing");
 
-    // a colour label
     let r = h.request("ui.clickWidget", json!({"id": "filmfilter:label-red"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.filter.labels_shown().unwrap_or_default(), vec![lcc_catalog::ColorLabel::Red]);
 }
 
-// #1319: like Lightroom Classic, the last (or first) whole thumbnail in view already scrolls the strip
 #[test]
 fn filmstrip_follows_from_the_last_whole_thumbnail() {
     use crate::panels::detail::film_should_follow;
-    // ten 100 pt cells, 0..450 in view: cells 0-3 whole, cell 4 half shown
+
     let f = |i| film_should_follow(i, 10, 100.0, 0.0, 450.0);
     assert!(!f(0), "the first photo has nothing before it");
     assert!(!f(2));
     assert!(f(3), "the last whole thumbnail scrolls: the next one is half hidden");
     assert!(f(4), "a half-shown thumbnail scrolls");
     assert!(f(8), "off screen scrolls");
-    // scrolled to the end: the last photo has nothing after it
+
     assert!(!film_should_follow(9, 10, 100.0, 550.0, 1000.0));
     assert!(film_should_follow(6, 10, 100.0, 550.0, 1000.0), "the first whole thumbnail after a half-hidden one");
-    // a strip narrower than three cells asks only for the photo itself
+
     assert!(!film_should_follow(1, 10, 100.0, 100.0, 250.0));
 }

@@ -1,16 +1,5 @@
 #!/usr/bin/env bash
-# Headless-browser smoke test of the browser version (plan item 5.6): build it, serve it, load it in
-# headless Chromium and check that the app boots without console errors.
-#
-# Usage: packaging/web/smoke.sh [--skip-build] [--port N]
-#
-# Needs: what `cargo xtask web` needs (wasm32-unknown-unknown target, wasm-bindgen CLI at the
-# Cargo.lock version; docs/web.md) plus a Chromium-family browser on PATH (`chromium`,
-# `chromium-browser`, `google-chrome` or `google-chrome-stable`), or its path in $CHROME. No Node,
-# no WebDriver: Chromium's own `--headless --dump-dom` and `--enable-logging=stderr` are enough.
-#
-# Pass: the loading placeholder (#app_loading) is gone (eframe started), the page shows no
-# "failed to start" or crash overlay, and the browser logged no console error.
+# Headless Chromium smoke test for web build. Usage: packaging/web/smoke.sh [--skip-build] [--port N]
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -44,8 +33,7 @@ OUT="$(mktemp -d)"
 cleanup() { [[ -n "${SERVER:-}" ]] && kill "$SERVER" 2>/dev/null; rm -rf "$OUT"; }
 trap cleanup EXIT
 
-# the xtask server sends the COOP/COEP headers the render workers need; --dev skips the rebuild
-# only when the bundle is current, which it is right after the build above
+# xtask server provides COOP/COEP headers for render workers
 cargo xtask web --dev --serve "$PORT" >"$OUT/server.log" 2>&1 &
 SERVER=$!
 for _ in $(seq 1 600); do
@@ -54,7 +42,7 @@ for _ in $(seq 1 600); do
   sleep 1
 done
 
-# store=memory: no browser storage and no one-tab lock, so a fresh profile boots the demo library
+# store=memory: bypasses browser storage and one-tab lock
 URL="http://127.0.0.1:$PORT/index.html?store=memory"
 timeout 180 "$CHROME" --headless=new --no-sandbox --disable-gpu-sandbox --no-first-run \
   --user-data-dir="$OUT/profile" --use-angle=swiftshader --enable-unsafe-swiftshader \

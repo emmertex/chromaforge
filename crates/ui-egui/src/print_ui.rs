@@ -1,28 +1,7 @@
-//! The Print module: template browser (left), page canvas with rulers and guides (centre),
-//! layout, image, page and print-job panels (right), filmstrip (bottom).
-//!
-//! The settings are a [`lcc_print::PrintSettings`]; the pages come from
-//! [`lcc_print::PrintSettings::build`] over the selected photos (all photos in the filmstrip when
-//! none is selected… as Print One prints just the active photo). The canvas draws the same
-//! layout from thumbnails; Print renders every photo with the export pipeline at the print
-//! resolution on a worker thread and writes a PDF or JPEG files, or sends the PDF to an IPP/CUPS
-//! printer.
-//!
-//! Commands (`printui.*`, listed with the module shell's): `printui.template {name}`,
-//! `printui.set {settings}` (merged into the current settings), `printui.pageSetup {paper,
-//! landscape}`, `printui.page {page | delta}`, `printui.guides {...}`, `printui.print {destination,
-//! path, printer}`, `printui.printOne`, `printui.printers {server}`, `printui.saveTemplate {name}`,
-//! `printui.state`, `printui.saveCreation {name}` (a Saved Print: a collection holding the photos,
-//! the page layout and these settings), `printui.openCreation {id}`, `printui.driver {mediaType,
-//! mediaSource, printQuality, sides}` (the printer's own options; `null` leaves one to the
-//! printer), `printui.trustCertificate {fingerprint?, uri?}` (an `ipps://` printer's certificate)
-//! and `printui.trustOnFirstUse {on}`.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_engine::print::layout::Unit;
 use lcc_layout::tokens::{PhotoInfo, expand};
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
@@ -34,13 +13,61 @@ use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Most photos one print job takes from the filmstrip.
 const MAX_JOB_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 const RULER: f32 = 18.0;
-/// The selected custom cell's resize handle, screen points.
+
 const RESIZE_HANDLE: f32 = 10.0;
 
-/// A user template: `{name, folder, settings}`; `folder` `None` is "User Templates".
+/// The unit rulers, dimensions and typed lengths use (`printui.guides {units}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Unit {
+    #[default]
+    #[serde(rename = "in")]
+    Inches,
+    #[serde(rename = "cm")]
+    Centimeters,
+    #[serde(rename = "mm")]
+    Millimeters,
+    #[serde(rename = "pt")]
+    Points,
+}
+
+impl Unit {
+    /// How many of this unit make an inch.
+    pub fn per_inch(self) -> f64 {
+        match self {
+            Unit::Inches => 1.0,
+            Unit::Centimeters => 2.54,
+            Unit::Millimeters => 25.4,
+            Unit::Points => 72.0,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Unit::Inches => "in",
+            Unit::Centimeters => "cm",
+            Unit::Millimeters => "mm",
+            Unit::Points => "pt",
+        }
+    }
+}
+
+/// What a Custom Package cell snaps to while it is dragged or resized (`printui.guides {snap}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Snap {
+    Off,
+    /// Page edges, margins, centre lines, guides and the other cells.
+    #[default]
+    Cells,
+    /// The grid: every [`PrintUi::grid_size`] points from the margins' top-left corner.
+    Grid,
+}
+
+/// Grid snap spacing limits (points): 1/72 inch to 10 inches.
+const MIN_GRID_PT: f32 = 1.0;
+const MAX_GRID_PT: f32 = 720.0;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserTemplate {
     pub name: String,
@@ -60,26 +87,25 @@ impl lcc_engine::template_folders::Foldered for UserTemplate {
     }
 }
 
-/// The module's state (lives in [`LccApp::print`]).
 #[derive(Clone, Debug)]
 pub struct PrintUi {
     pub settings: PrintSettings,
-    /// The template last applied.
+
     pub template: Option<String>,
-    /// User templates, saved with `printui.saveTemplate`.
+
     pub user_templates: Vec<UserTemplate>,
-    /// The Template Browser's folders besides "User Templates" (empty ones too), sorted by name.
+
     pub template_folders: Vec<String>,
-    /// Preview page (0-based).
+
     pub page: usize,
-    /// Master switch for the guides (margins, image cells, bleed, dimensions); the rulers have their own.
+
     pub show: bool,
     pub rulers: bool,
     pub margins: bool,
     pub cells: bool,
     pub bleed: bool,
     pub dimensions: bool,
-    /// View ▸ Show Info Overlay: paper, printer, page and resolution in a corner box (saved in print.json).
+
     pub info_overlay: bool,
     pub printer_uri: String,
     pub cups_server: String,
@@ -87,33 +113,37 @@ pub struct PrintUi {
     pub output_path: String,
     pub busy: bool,
     pub last: Option<Value>,
-    /// The Saved Print (collection) last saved or opened.
+
     pub creation: Option<u64>,
-    /// Paper sizes the chosen printer reports (IPP `media-col-database` / `media-supported`).
+
     pub media: Vec<lcc_print::ipp::Media>,
-    /// `<config>/print.json` has been read.
+
     pub loaded: bool,
-    /// What was last written to (or read from) `print.json`, to save only on change.
+
     pub stored: Option<Value>,
-    /// The contents whose write to `print.json` failed, and how many attempts were made.
+
     pub save_failed: Option<(Value, u32)>,
-    /// The printer profile's description (Color Management ▸ Profile).
+
     pub profile_name: Option<String>,
-    /// The options the chosen printer offers (paper type, tray, quality, two-sided).
+
     pub options: lcc_print::ipp::PrinterOptions,
-    /// An `ipps://` printer whose certificate was refused: (`host:port`, SHA-256 fingerprint).
+
     pub untrusted: Option<(String, String)>,
-    /// Printer certificates trusted by fingerprint (`host:port`, fingerprint), saved in print.json.
+
     pub trusted_certs: Vec<(String, String)>,
-    /// Trust an `ipps://` printer's certificate the first time it is seen.
+
     pub trust_on_first_use: bool,
-    /// Unit of the rulers, cell dimensions and size fields (saved in print.json).
+
     pub units: Unit,
-    /// Custom Package: the cell chosen on the page, whose size and place the panel edits.
+
+    pub snap: Snap,
+    /// Grid snap spacing in points.
+    pub grid_size: f32,
+
     pub selected: Option<usize>,
-    /// Size of the next custom cell, points.
+
     pub new_cell: (f32, f32),
-    /// Page Setup… was chosen: open the paper choice on the next frame (`dialog.pageSetup`).
+
     pub open_paper: bool,
 }
 
@@ -150,6 +180,8 @@ impl Default for PrintUi {
             trust_on_first_use: false,
             save_failed: None,
             units: Unit::Inches,
+            snap: Snap::Cells,
+            grid_size: 18.0,
             selected: None,
             new_cell: (360.0, 504.0),
             open_paper: false,
@@ -157,7 +189,6 @@ impl Default for PrintUi {
     }
 }
 
-/// UI commands: (id, label, shortcut, menu).
 pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.template", "Apply Print Template", None, ""),
     ("printui.set", "Print Settings", None, ""),
@@ -187,25 +218,20 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("printui.cell", "Print Cell Size", None, ""),
 ];
 
-/// Push the trusted printer certificates and the first-use setting to the IPP client.
 fn apply_trust(pu: &PrintUi) {
     lcc_print::ipp::set_trusted_certificates(&pu.trusted_certs);
     lcc_print::ipp::set_trust_on_first_use(pu.trust_on_first_use);
 }
 
-/// Take in certificates the IPP client trusted on first use (so they are saved).
 fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
-/// The photos a print takes: the filmstrip's selection when it has one, else every photo in the
-/// filmstrip (Print One: the active photo).
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
     }
-    // the photos the filmstrip selects are what prints (Lightroom's Print module works on the
-    // filmstrip selection); only with nothing selected does the job fall back to the whole view
+
     let sel = app.session.selection.ids.clone();
     if !sel.is_empty() {
         return sel.into_iter().take(MAX_JOB_PHOTOS).collect();
@@ -217,19 +243,16 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
     ids.iter().map(|i| i.0.to_string()).collect()
 }
 
-/// Token values of a catalog photo.
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
 
-/// The document for the current settings and photos.
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
     let ids = job_photos(app, false);
     let doc = app.print.settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     Ok((doc, ids))
 }
 
-/// Deep merge of `b` into `a`.
 fn merge(a: &mut Value, b: &Value) {
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => {
@@ -246,7 +269,6 @@ fn merge(a: &mut Value, b: &Value) {
     }
 }
 
-/// Is `id` one of ours, and is it enabled?
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -257,7 +279,6 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     })
 }
 
-/// Run one of our commands; `None`: not one.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -270,15 +291,11 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(r)
 }
 
-// ---------------------------------------------------------------- persistence
-
-/// `<config>/print.json`: the user templates, the current settings and template, the printer.
 #[cfg(not(target_arch = "wasm32"))]
 fn store_path(app: &LccApp) -> Option<std::path::PathBuf> {
     app.session.remote.connections_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("print.json"))
 }
 
-/// The web build keeps print settings for the session only.
 #[cfg(target_arch = "wasm32")]
 fn store_path(_app: &LccApp) -> Option<std::path::PathBuf> {
     None
@@ -301,11 +318,12 @@ fn stored_json(pu: &PrintUi) -> Value {
         "trustedCertificates": pu.trusted_certs.iter().map(|(h, f)| json!({"printer": h, "fingerprint": f})).collect::<Vec<_>>(),
         "trustOnFirstUse": pu.trust_on_first_use,
         "units": pu.units,
+        "snap": pu.snap,
+        "gridSize": pu.grid_size,
         "infoOverlay": pu.info_overlay,
     })
 }
 
-/// Apply a stored `print.json`; anything unreadable is skipped (a damaged file never stops the module).
 fn apply_stored(pu: &mut PrintUi, v: &Value) {
     let settings = |x: &Value| PrintSettings::from_json(&x.to_string()).ok().filter(|s| s.validate().is_ok());
     if let Some(s) = v.get("settings").and_then(settings) {
@@ -331,8 +349,7 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) {
     if let Some(list) = v.get("templateFolders").and_then(Value::as_array) {
         pu.template_folders = list.iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
     }
-    // folders and templates agree: bad or repeated folder names dropped, a template in an unlisted
-    // folder gets it listed (or goes to User Templates)
+
     lcc_engine::template_folders::tidy_folders(&mut pu.template_folders, &mut pu.user_templates);
     if let Some(u) = v.get("printerUri").and_then(Value::as_str) {
         pu.printer_uri = u.to_string();
@@ -354,12 +371,17 @@ fn apply_stored(pu: &mut PrintUi, v: &Value) {
     if let Some(u) = v.get("units").and_then(|u| serde_json::from_value::<Unit>(u.clone()).ok()) {
         pu.units = u;
     }
+    if let Some(s) = v.get("snap").and_then(|s| serde_json::from_value::<Snap>(s.clone()).ok()) {
+        pu.snap = s;
+    }
+    if let Some(g) = v.get("gridSize").and_then(Value::as_f64).map(|g| g as f32).filter(|g| (MIN_GRID_PT..=MAX_GRID_PT).contains(g)) {
+        pu.grid_size = g;
+    }
     if let Some(on) = v.get("infoOverlay").and_then(Value::as_bool) {
         pu.info_overlay = on;
     }
 }
 
-/// Read `print.json` once per session.
 pub fn ensure_loaded(app: &mut LccApp) {
     if app.print.loaded {
         return;
@@ -378,12 +400,8 @@ pub fn ensure_loaded(app: &mut LccApp) {
     app.print.stored = Some(stored_json(&app.print));
 }
 
-/// Attempts to write the same `print.json` contents before waiting for the next change.
 const SAVE_ATTEMPTS: u32 = 3;
 
-/// Write `print.json` when the settings, templates or printer changed since the last successful
-/// write. A failed write is retried (up to [`SAVE_ATTEMPTS`] times for the same contents, then
-/// again on the next change); every failure is returned so the caller can report it.
 pub fn persist(app: &mut LccApp) -> Result<(), String> {
     let now = stored_json(&app.print);
     if app.print.stored.as_ref() == Some(&now) {
@@ -416,7 +434,6 @@ pub fn persist(app: &mut LccApp) -> Result<(), String> {
     }
 }
 
-/// [`persist`], logging a failure and telling the user once the retries for it are used up.
 fn persist_reported(app: &mut LccApp, ctx: Option<&egui::Context>) {
     if let Err(e) = persist(app) {
         log::warn!("print settings not saved: {e}");
@@ -440,7 +457,7 @@ fn state_json(app: &mut LccApp) -> Value {
         "photos": photos,
         "error": err,
         "infoOverlay": pu.info_overlay,
-        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units},
+        "guides": {"show": pu.show, "rulers": pu.rulers, "margins": pu.margins, "cells": pu.cells, "bleed": pu.bleed, "dimensions": pu.dimensions, "units": pu.units, "snap": pu.snap, "gridSize": pu.grid_size, "gridSizeUnit": "pt"},
         "selectedCell": pu.selected,
         "printer": pu.printer_uri,
         "profileName": pu.profile_name,
@@ -465,23 +482,29 @@ fn state_json(app: &mut LccApp) -> Value {
     })
 }
 
-/// Smallest and largest cell side, points (0.1 in and 30 in).
 const MIN_CELL_PT: f32 = 7.2;
 const MAX_CELL_PT: f32 = 2160.0;
-/// Most cells a package holds.
-const MAX_CELLS: usize = 64;
 
-/// Points in one `unit`.
+pub(crate) const MAX_CELLS: usize = 64;
+
 fn pt_per(unit: Unit) -> f32 {
     (72.0 / unit.per_inch()) as f32
 }
 
-/// A length in points shown in `unit`, e.g. "12.70 cm".
+/// `g` (a JSON number in `unit`) as a grid size in points, if it is one the grid takes (1 to 720 pt).
+/// A limit written in another unit (720 pt is 10 in, 25.4 cm or 254 mm) comes out of f32 or f64
+/// arithmetic a hair either side of the edge, so the edges are given 0.001 pt (a size 0.0000139 in
+/// off the edge is the edge) and the result is held to the range.
+fn grid_size_pt(g: &Value, unit: Unit) -> Option<f32> {
+    let (lo, hi) = (f64::from(MIN_GRID_PT), f64::from(MAX_GRID_PT));
+    let pt = g.as_f64()? * 72.0 / unit.per_inch();
+    (lo - 0.001..=hi + 0.001).contains(&pt).then(|| pt.clamp(lo, hi) as f32)
+}
+
 fn fmt_len(pt: f32, unit: Unit) -> String {
     format!("{} {}", fmt_num(pt, unit), unit.label())
 }
 
-/// A length in points as a number in `unit`, without its label.
 fn fmt_num(pt: f32, unit: Unit) -> String {
     let d = match unit {
         Unit::Inches | Unit::Centimeters => 2,
@@ -491,7 +514,6 @@ fn fmt_num(pt: f32, unit: Unit) -> String {
     if v.contains('.') { v.trim_end_matches('0').trim_end_matches('.').to_string() } else { v }
 }
 
-/// Typed text ("12.5", "12,5", "12.5 cm") as points; a unit typed after the number wins over `unit`.
 fn parse_len(text: &str, unit: Unit) -> Option<f32> {
     let t = text.trim().replace(',', ".");
     let split = t.find(|c: char| c.is_ascii_alphabetic() || c == '"').unwrap_or(t.len());
@@ -508,7 +530,6 @@ fn parse_len(text: &str, unit: Unit) -> Option<f32> {
     (v.is_finite() && v > 0.0).then(|| v * pt_per(unit))
 }
 
-/// A `printui.cell` number in `unit`, as points.
 fn len_param(p: &Value, key: &str, unit: Unit) -> Result<Option<f32>, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -527,8 +548,6 @@ fn check_side(key: &str, pt: f32, unit: Unit) -> Result<f32, String> {
     }
 }
 
-/// `printui.cell`: add (no `index`), resize or move (`index` with `w`, `h`, `x`, `y`), or remove
-/// (`index`, `remove: true`) a Picture Package or Custom Package cell; lengths are in `unit`.
 fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, String> {
     let index = match p.get("index") {
         None | Some(Value::Null) => None,
@@ -577,7 +596,7 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
                 pages.push(lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() });
             }
             let Some(pg) = pages.first_mut() else { return Err("no page".into()) };
-            // keep a cell on the paper
+
             let place = |r: &mut lcc_layout::Rect| {
                 r.w = r.w.min(size.w);
                 r.h = r.h.min(size.h);
@@ -620,7 +639,6 @@ fn edit_cell(s: &mut PrintSettings, p: &Value, unit: Unit) -> Result<Value, Stri
     Ok(json!({"index": index, "cells": cells, "unit": unit}))
 }
 
-/// "Custom size: [w] × [h] unit [Add]": true when Add was clicked (the size is in `cell`).
 fn new_cell_row(ui: &mut egui::Ui, ctx: &egui::Context, cell: &mut (f32, f32), unit: Unit) -> bool {
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Custom Size"));
@@ -639,7 +657,6 @@ fn new_cell_row(ui: &mut egui::Ui, ctx: &egui::Context, cell: &mut (f32, f32), u
     .inner
 }
 
-/// A position field in the print unit (0 allowed): the new position in points once committed.
 fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
@@ -658,12 +675,21 @@ fn pos_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
     out
 }
 
-/// A length field in the print unit: the new length in points once an edit is committed.
 fn len_field(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit) -> Option<f32> {
+    len_field_in(ui, id, pt, unit, (MIN_CELL_PT, MAX_CELL_PT))
+}
+
+/// What a length box commits: `text` in `unit` (or its own), held to `limits` (points); `None` for text that isn't a length.
+fn commit_len(text: &str, unit: Unit, limits: (f32, f32)) -> Option<f32> {
+    parse_len(text, unit).map(|v| v.clamp(limits.0, limits.1))
+}
+
+/// [`len_field`] for a length with its own `limits` (points).
+fn len_field_in(ui: &mut egui::Ui, id: &str, pt: f32, unit: Unit, limits: (f32, f32)) -> Option<f32> {
     let key = egui::Id::new(("print-len", id));
     let mut text = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_else(|| fmt_num(pt, unit));
     let r = crate::text_field::TextField::singleline(id, &mut text).width(52.0).select_on_focus(true).show(ui);
-    let out = if r.committed() { parse_len(&text, unit).map(|v| v.clamp(MIN_CELL_PT, MAX_CELL_PT)) } else { None };
+    let out = if r.committed() { commit_len(&text, unit, limits) } else { None };
     if r.editing && !r.committed() && !r.cancelled() {
         ui.data_mut(|d| d.insert_temp(key, text));
     } else {
@@ -705,11 +731,11 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             };
             let s = &mut app.print.settings;
             s.set_paper(size, landscape);
-            // the printer's own paper: keep the layout inside what it can print
+
             if let Some(m) = margins {
                 s.fit_printer_margins(m);
             }
-            // grids and packages adapt; custom cells keep their places
+
             s.validate().map_err(|e| e.to_string())?;
         }
         "printui.page" => {
@@ -726,6 +752,36 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             pu.info_overlay = p.get("on").and_then(Value::as_bool).unwrap_or(!pu.info_overlay);
         }
         "printui.guides" => {
+            // everything is read and checked first, so a refused call changes nothing
+            let unit_of = |u: &Value| serde_json::from_value::<Unit>(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"));
+            let units = p.get("units").map(unit_of).transpose()?;
+            let snap = match p.get("snap") {
+                Some(s) => Some(serde_json::from_value::<Snap>(s.clone()).map_err(|_| format!("unknown snap {s}: off, cells or grid"))?),
+                None => None,
+            };
+            let unit = p.get("unit").map(unit_of).transpose()?;
+            let grid = match p.get("gridSize") {
+                Some(g) => {
+                    // in `unit`, else in the panel's units (as it stands after this call's `units`)
+                    let unit = unit.or(units).unwrap_or(app.print.units);
+                    Some(grid_size_pt(g, unit).ok_or_else(|| {
+                        // the exact limits are in points: the unit's figures are rounded (1 pt is 0.01 in)
+                        format!(
+                            "gridSize must be a number of {} from {} to {} (1 to 720 pt)",
+                            unit.label(),
+                            fmt_num(MIN_GRID_PT, unit),
+                            fmt_num(MAX_GRID_PT, unit)
+                        )
+                    })?)
+                }
+                None if unit.is_some() => return Err("unit is the unit of gridSize: give gridSize too".into()),
+                None => None,
+            };
+            // the flags: a value that is not true or false is refused, not skipped
+            let flags = ["show", "rulers", "margins", "cells", "bleed", "dimensions"];
+            if let Some((k, v)) = flags.iter().find_map(|k| p.get(k).filter(|v| !v.is_boolean()).map(|v| (k, v))) {
+                return Err(format!("{k} must be true or false, not {v}"));
+            }
             let pu = &mut app.print;
             for (k, f) in [
                 ("show", &mut pu.show),
@@ -739,9 +795,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     *f = v;
                 }
             }
-            if let Some(u) = p.get("units") {
-                pu.units = serde_json::from_value(u.clone()).map_err(|_| format!("unknown unit {u}: in, cm, mm or pt"))?;
-            }
+            pu.units = units.unwrap_or(pu.units);
+            pu.snap = snap.unwrap_or(pu.snap);
+            pu.grid_size = grid.unwrap_or(pu.grid_size);
         }
         "printui.toggleGuides" => app.print.show = !app.print.show,
         "printui.toggleRulers" => app.print.rulers = !app.print.rulers,
@@ -760,7 +816,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let settings = app.print.settings.clone();
             let given = crate::template_browser::folder_param(&app.print.template_folders, p)?;
-            // a template saved over its own name stays in its folder unless the call names another
+
             let kept = app.print.user_templates.iter().find(|t| t.name == name).and_then(|t| t.folder.clone());
             let folder = given.unwrap_or(kept);
             app.print.user_templates.retain(|t| t.name != name);
@@ -826,7 +882,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err("printing is not available in the browser".into());
         }
         "printui.driver" => {
-            // each given key sets that option; null or "" leaves it to the printer
             let mut d = app.print.settings.job.driver.clone();
             let keyword = |k: &str| -> Result<Option<Option<String>>, String> {
                 match p.get(k) {
@@ -885,7 +940,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             apply_trust(&app.print);
         }
         "printui.profile" => {
-            // {path: "…icc"} picks a printer profile, {path: null} = Managed by Printer, {} asks
             let path = match p.get("path") {
                 Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -943,7 +997,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             doc.settings = Some(serde_json::to_value(&app.print.settings).map_err(|e| e.to_string())?);
             let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
-            // the Saved Print open keeps its collection when saved under its own name again
+
             let same = app.print.creation.filter(|c| {
                 app.session
                     .catalog
@@ -969,8 +1023,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             if r.field("kind") != "print" {
                 return Err("not a Saved Print".into());
             }
-            // a print saved from this module carries its settings; one made from a template (MCP)
-            // keeps the current settings
+
             if let Some(st) = r.field("document").get("settings").filter(|v| v.is_object()) {
                 app.print.settings = PrintSettings::from_json(&st.to_string()).map_err(|e| e.to_string())?;
                 app.print.template = None;
@@ -983,7 +1036,18 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(state_json(app))
 }
 
-/// Starts a print: renders photos on a worker thread, then writes the file(s) or sends the job.
+/// Writes `files` (path, bytes) with `write`, after every path is checked against the library's
+/// originals once more: the pages were rendered since the first check, and a name that was free
+/// then may be a link to an original now. Any path refused means nothing is written.
+fn write_checked(
+    guard: &lcc_engine::originals::OriginalGuard,
+    files: &[(&str, &[u8])],
+    write: &dyn Fn(&str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    files.iter().try_for_each(|(path, _)| guard.check(std::path::Path::new(path)))?;
+    files.iter().try_for_each(|(path, bytes)| write(path, bytes))
+}
+
 fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
@@ -1031,13 +1095,21 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    if !path.is_empty() {
-        app.session.check_write_target(&path)?;
-    }
     let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
-    // draft mode prints from preview-sized renders
+    // every file this print writes, not only the one the user named: a JPEG print of several
+    // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
+    let targets = match settings.destination {
+        Destination::Printer => Vec::new(),
+        Destination::Pdf => vec![path.clone()],
+        Destination::Jpeg => lcc_engine::creations::page_paths(&path, doc.pages.len(), 1, Some("jpg")),
+    };
+    for t in &targets {
+        app.session.check_write_target(t)?;
+    }
+    let guard = app.session.original_guard();
+
     let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
-    // Color Management: read the printer profile now so a bad one is refused before rendering
+
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
     let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
         lcc_pipeline::OutputDepth::U16
@@ -1112,59 +1184,59 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     }));
                 }
                 let out = lcc_print::output::to_pdf(&doc, &settings, &src, &text, &opt, progress).map_err(|e| e.to_string())?;
-                let bytes = out.files.into_iter().next().unwrap_or_default();
-                {
-                    write_file(&path, &bytes)?;
-                    Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
-                }
+                let bytes = out.files.into_iter().next().ok_or("the PDF was not written")?;
+                write_checked(&guard, &[(&path, &bytes)], &write_file)?;
+                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
             }
             Destination::Jpeg => {
                 let out = lcc_print::output::to_jpeg_icc(&doc, &settings, &src, &text, color.profile.as_deref().map(Vec::as_slice), progress)
                     .map_err(|e| e.to_string())?;
-                let n = out.files.len();
-                let mut paths = Vec::new();
-                for (i, bytes) in out.files.iter().enumerate() {
-                    let p = if n == 1 {
-                        path.clone()
-                    } else {
-                        let (stem, ext) = path.rsplit_once('.').unwrap_or((path.as_str(), "jpg"));
-                        format!("{stem}-{}.{ext}", i + 1)
-                    };
-                    write_file(&p, bytes)?;
-                    paths.push(p);
-                }
+                // all the names are checked again, now, before the first is written
+                let paths = lcc_engine::creations::page_paths(&path, out.files.len(), 1, Some("jpg"));
+                let files: Vec<(&str, &[u8])> = paths.iter().map(String::as_str).zip(out.files.iter().map(Vec::as_slice)).collect();
+                write_checked(&guard, &files, &write_file)?;
                 Ok(json!({"paths": paths, "pages": out.pages, "warnings": out.warnings}))
             }
         }
     };
-    crate::tasks::spawn_tracked(app, "Printing", "export", cancel, work, |app, ctx, r: Result<Value, String>| {
-        app.print.busy = false;
-        sync_trust(&mut app.print);
-        match r {
-            Ok(v) => {
-                let msg = if let Some(j) = v.get("job") {
-                    crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
-                } else {
-                    crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
-                };
-                app.print.last = Some(v);
-                app.toast(ctx, msg);
+    crate::tasks::spawn_tracked_died(
+        app,
+        "Printing",
+        "export",
+        cancel,
+        work,
+        |app, ctx, r: Result<Value, String>| {
+            app.print.busy = false;
+            sync_trust(&mut app.print);
+            match r {
+                Ok(v) => {
+                    let msg = if let Some(j) = v.get("job") {
+                        crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
+                    } else {
+                        crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
+                    };
+                    app.print.last = Some(v);
+                    app.toast(ctx, msg);
+                }
+                Err(e) => {
+                    app.print.last = Some(json!({"error": e}));
+                    app.toast_error(ctx, e);
+                }
             }
-            Err(e) => {
-                app.print.last = Some(json!({"error": e}));
-                app.toast_error(ctx, e);
-            }
-        }
-    })
+        },
+        // a worker that died never reaches the step above, which is the one that frees the next print
+        |app, ctx, why| {
+            app.print.busy = false;
+            app.print.last = Some(json!({"error": why}));
+            app.toast_error(ctx, why);
+        },
+    )
     .inspect_err(|_| app.print.busy = false)?;
     Ok(json!({"background": true, "pages": pages, "photos": ids.len()}))
 }
 
-// ------------------------------------------------------------------------------------------- UI
-
 pub struct PrintModule;
 
-/// Print: `⌘P`-style keys are the global ones; ← → turn preview pages.
 const PRINT_KEYS: &[ModuleKey] =
     &[("Left", "printui.page", r#"{"delta": -1}"#), ("Right", "printui.page", r#"{"delta": 1}"#), crate::help_overlay::KEY];
 
@@ -1251,19 +1323,27 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
-    if crate::module::module_edge(app, Edge::Left) {
-        let left = crate::panels::split_side(ui, &mut area, true, "print:left", &mut app.ui.left_width, crate::state::LEFT_WIDTH);
+    // the left column leaves the right one its minimum
+    let right_min = if crate::module::edge_visible(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
+    if crate::module::edge_visible(app, Edge::Left) {
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
         template_browser(&mut child, app);
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max) {
+            app.ui.set_side_width(true, d);
+        }
     }
-    if crate::module::module_edge(app, Edge::Right) {
-        let right = crate::panels::split_side(ui, &mut area, false, "print:right", &mut app.ui.right_width, crate::state::RIGHT_WIDTH);
+    if crate::module::edge_visible(app, Edge::Right) {
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));
         settings_panels(&mut child, app);
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max) {
+            app.ui.set_side_width(false, d);
+        }
     }
     app.canvas_rect = Some(area);
     canvas(ui, app, area);
@@ -1276,7 +1356,6 @@ fn heading(ui: &mut egui::Ui, title: &str) {
     ui.separator();
 }
 
-/// The commands the Template Browser runs.
 const TEMPLATE_CMDS: crate::template_browser::Cmds = crate::template_browser::Cmds {
     apply: "printui.template",
     delete: "printui.deleteTemplate",
@@ -1365,6 +1444,25 @@ fn template_browser(ui: &mut egui::Ui, app: &mut LccApp) {
                 }
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(crate::i18n::tr("Snap"));
+            for (s, label) in [(Snap::Off, "Off"), (Snap::Cells, "Cells"), (Snap::Grid, "Grid")] {
+                let r = ui.pick_label(g.snap == s, crate::i18n::tr(label));
+                register(&ctx, format!("print:snap:{label}"), r.rect);
+                if r.clicked() {
+                    g.snap = s;
+                }
+            }
+        });
+        if g.snap == Snap::Grid {
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tr("Grid Size"));
+                if let Some(v) = len_field_in(ui, "print:gridSize", g.grid_size, g.units, (MIN_GRID_PT, MAX_GRID_PT)) {
+                    g.grid_size = v;
+                }
+                ui.label(g.units.label());
+            });
+        }
     });
 }
 
@@ -1503,7 +1601,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
                                 r.h = v.min(size.h);
                             }
                             ui.end_row();
-                            // positions may be 0: parsed without the cell-size limits
+
                             ui.label(crate::i18n::tr("X"));
                             if let Some(v) = pos_field(ui, "print:selX", r.x, unit) {
                                 r.x = v.clamp(0.0, (size.w - r.w).max(0.0));
@@ -1563,8 +1661,23 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
         let r = ui.checkbox(&mut o.page_numbers, crate::i18n::tr("Page Numbers"));
         register(&ctx, "print:pageNumbers", r.rect);
         ui.checkbox(&mut o.page_info, crate::i18n::tr("Page Info"));
-        let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
-        register(&ctx, "print:cropMarks", r.rect);
+        if page_has_crop_marks(&s.layout) {
+            let r = ui.checkbox(&mut o.crop_marks, crate::i18n::tr("Crop Marks"));
+            register(&ctx, "print:cropMarks", r.rect);
+        } else {
+            // a package's photos are cut apart along its Cut Guides
+            ui.horizontal(|ui| {
+                use lcc_print::CutGuides;
+                ui.label(crate::i18n::tr("Cut Guides"));
+                for (v, label) in [(CutGuides::Off, "Off"), (CutGuides::Lines, "Lines"), (CutGuides::CropMarks, "Crop Marks")] {
+                    let r = ui.pick_label(o.cut_guides == v, crate::i18n::tr(label));
+                    register(&ctx, format!("print:cutGuides:{label}"), r.rect);
+                    if r.clicked() {
+                        o.cut_guides = v;
+                    }
+                }
+            });
+        }
         let mut info = o.photo_info.is_some();
         let r = ui.checkbox(&mut info, crate::i18n::tr("Photo Info"));
         register(&ctx, "print:photoInfo", r.rect);
@@ -1643,7 +1756,7 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
             for pr in printers {
                 if ui.pick_label(app.print.printer_uri == pr.uri, format!("{} {}", pr.name, pr.info)).clicked() {
                     app.print.printer_uri = pr.uri.clone();
-                    // offer its paper sizes in Page Setup
+
                     cmd(app, &ctx, "printui.media", json!({"uri": pr.uri}));
                 }
             }
@@ -1668,14 +1781,12 @@ fn settings_panels(ui: &mut egui::Ui, app: &mut LccApp) {
     });
     app.print.selected = selected;
     app.print.new_cell = new_cell;
-    // keep only valid edits (sliders can't produce invalid ones, but stay safe)
+
     if app.print.settings != before && app.print.settings.validate().is_err() {
         app.print.settings = before;
     }
 }
 
-/// An `ipps://` printer whose certificate was refused: its fingerprint and Trust Certificate;
-/// and the first-use setting.
 fn printer_trust(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     if let Some((printer, fp)) = app.print.untrusted.clone() {
@@ -1705,7 +1816,6 @@ fn printer_trust(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The printer's own options (once its attributes are read): paper type, tray, quality, two-sided.
 fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     let o = app.print.options.clone();
     let d = app.print.settings.job.driver.clone();
@@ -1764,9 +1874,6 @@ fn printer_options(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Page Setup sits above the page: paper and orientation.
-/// Print Job ▸ 16 Bit Output, Color Management (profile, intent, black point compensation) and
-/// Print Adjustment.
 fn color_management(ui: &mut egui::Ui, app: &mut LccApp, ctx: &egui::Context) {
     use lcc_print::PrintIntent;
     if app.print.settings.destination != Destination::Jpeg {
@@ -1868,7 +1975,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
         }
     });
     register(&ctx, "print:paper", resp.response.rect);
-    // File ▸ Page Setup…: the paper choice, open
+
     if std::mem::take(&mut app.print.open_paper) {
         egui::Popup::open_id(&ctx, resp.response.id.with("popup"));
         ctx.request_repaint();
@@ -1912,7 +2019,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let to = |x: f32, y: f32| pos2(sheet.left() + x * k, sheet.top() + y * k);
     let rect = |r: &lcc_layout::Rect| Rect::from_min_size(to(r.x, r.y), vec2(r.w * k, r.h * k));
     register(ui.ctx(), "print:page", sheet);
-    // shadow + paper
+
     p.rect_filled(sheet.translate(vec2(3.0, 4.0)), 0.0, Color32::from_black_alpha(90));
     let bg = page.background;
     p.rect_filled(sheet, 0.0, Color32::from_rgb(bg[0], bg[1], bg[2]));
@@ -1949,8 +2056,23 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Graphic(g) => {
+                // cut guides are hairlines: at least a pixel wide on screen
+                let r = if r.width() < 1.0 || r.height() < 1.0 {
+                    r.expand2(vec2((1.0 - r.width()).max(0.0) / 2.0, (1.0 - r.height()).max(0.0) / 2.0))
+                } else {
+                    r
+                };
                 if let Some(f) = g.fill {
                     p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(f[0], f[1], f[2], f[3]));
+                }
+                if let Some(s) = g.stroke.filter(|s| s.width.is_finite() && s.width > 0.0) {
+                    let c = s.color;
+                    p.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new((s.width * k).max(1.0), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])),
+                        StrokeKind::Inside,
+                    );
                 }
             }
             CellKind::Text(tc) => {
@@ -1960,7 +2082,6 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
-                    // too small to read: a bar like a print preview shows
                     p.rect_filled(
                         Rect::from_center_size(r.center(), vec2((s.chars().count() as f32 * size * 0.5).min(r.width()), size)),
                         0.0,
@@ -1979,13 +2100,21 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         }
         let _ = i;
     }
-    if app.print.settings.options.crop_marks {
-        let m = 12.0;
-        let col = Color32::from_gray(200);
-        for (x, dx) in [(sheet.left(), -1.0), (sheet.right(), 1.0)] {
-            for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
-                p.line_segment([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)], Stroke::new(1.0, col.gamma_multiply(0.8)));
-                p.line_segment([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))], Stroke::new(1.0, col.gamma_multiply(0.8)));
+    for seg in crop_mark_segments(&app.print.settings, sheet) {
+        p.line_segment(seg, Stroke::new(1.0, Color32::from_gray(200).gamma_multiply(0.8)));
+    }
+    // the snap grid, while cells can be dragged onto it
+    if app.print.show && app.print.snap == Snap::Grid && matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
+        let g = lcc_layout::snap::SnapTargets::grid(page, app.print.grid_size);
+        // no denser than one line every 4 pixels
+        if app.print.grid_size * k >= 4.0 {
+            let c = page.content();
+            let col = Stroke::new(1.0, guide.gamma_multiply(0.25));
+            for x in &g.xs {
+                p.line_segment([to(*x, c.y), to(*x, c.bottom())], col);
+            }
+            for y in &g.ys {
+                p.line_segment([to(c.x, *y), to(c.right(), *y)], col);
             }
         }
     }
@@ -2004,7 +2133,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     if matches!(app.print.settings.layout, LayoutStyle::CustomPackage { .. }) {
         custom_drag(ui, app, sheet, k);
     }
-    // page numbers under the sheet
+
     p.text(
         pos2(sheet.center().x, sheet.bottom() + 12.0),
         Align2::CENTER_CENTER,
@@ -2020,7 +2149,6 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     }
 }
 
-/// The paper's name when it is one of Page Setup's, else its size in the ruler unit.
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
     let near = |a: f32, b: f32| (a - b).abs() < 0.6;
     if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
@@ -2031,7 +2159,6 @@ fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
     format!("{:.2} × {:.2} {}", size.w * per, size.h * per, unit.label())
 }
 
-/// The info overlay's rows: paper, printer, page `page` (0-based) of `pages`, and the resolution.
 pub fn info_rows(pu: &PrintUi, size: lcc_layout::Size, page: usize, pages: usize) -> Vec<crate::overlay::Row> {
     use crate::overlay::Row;
     let printer = if pu.printer_uri.trim().is_empty() {
@@ -2047,7 +2174,6 @@ pub fn info_rows(pu: &PrintUi, size: lcc_layout::Size, page: usize, pages: usize
     ]
 }
 
-/// The photo's thumbnail placed in its cell as the print will place it.
 fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_layout::PhotoCell) {
     let Some(tex) = app.renderer.thumb(id) else {
         p.rect_filled(r, 0.0, Color32::from_gray(120));
@@ -2072,7 +2198,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     if vis.width() <= 0.0 || vis.height() <= 0.0 {
         return;
     }
-    // displayed (u', v') in [0, 1] → texture uv, by quarter turns clockwise
+
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
         match turns {
@@ -2098,6 +2224,29 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     let _ = Fit::Fit;
 }
 
+/// Whether the page has crop (trim) marks at all, so whether the Page panel offers the Crop Marks
+/// box: Single Image / Contact Sheet only; a package has Cut Guides. The same answer as
+/// [`PrintSettings::page_crop_marks`] (which also asks whether the box is ticked).
+fn page_has_crop_marks(layout: &LayoutStyle) -> bool {
+    matches!(layout, LayoutStyle::SingleImage { .. })
+}
+
+/// The preview's crop mark segments around `sheet`: the marks the PDF draws, none when it draws none.
+fn crop_mark_segments(settings: &PrintSettings, sheet: Rect) -> Vec<[Pos2; 2]> {
+    let mut out = Vec::new();
+    if !settings.page_crop_marks() {
+        return out;
+    }
+    let m = 12.0;
+    for (x, dx) in [(sheet.left(), -1.0), (sheet.right(), 1.0)] {
+        for (y, dy) in [(sheet.top(), -1.0), (sheet.bottom(), 1.0)] {
+            out.push([pos2(x + dx * 3.0, y), pos2(x + dx * (3.0 + m), y)]);
+            out.push([pos2(x, y + dy * 3.0), pos2(x, y + dy * (3.0 + m))]);
+        }
+    }
+    out
+}
+
 fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_layout::Size, unit: Unit) {
     let top = Rect::from_min_max(pos2(sheet.left(), sheet.top() - RULER - 6.0), pos2(sheet.right(), sheet.top() - 6.0));
     let left = Rect::from_min_max(pos2(sheet.left() - RULER - 6.0, sheet.top()), pos2(sheet.left() - 6.0, sheet.bottom()));
@@ -2105,7 +2254,7 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
         p.rect_filled(r, 0.0, t.chrome);
     }
     let col = t.text_dim;
-    // (labelled step in points, ticks per step, label value per step)
+
     let (major, subs, per) = match unit {
         Unit::Inches | Unit::Points => (72.0, 4u32, 1u32),
         Unit::Centimeters => (pt_per(Unit::Centimeters), 2, 1),
@@ -2144,10 +2293,25 @@ fn draw_rulers(p: &egui::Painter, t: &Tokens, sheet: Rect, k: f32, size: lcc_lay
     }
 }
 
-/// Custom Package: click a cell to select it, drag it to move it and drag its bottom-right
-/// corner to resize it (both snapped to page, margins and other cells).
+/// How near (page points) a dragged cell's edge must be to a snap target to land on it: 6 egui
+/// points on the screen (not physical pixels: a high-DPI display scales both) at `k` egui points a
+/// page point.
+fn snap_tolerance(k: f32) -> f32 {
+    6.0 / k.max(0.01)
+}
+
+/// What cell `moving` of `layout` snaps to under the Guides panel's snap mode.
+pub fn snap_targets(snap: Snap, grid: f32, page: &lcc_layout::Page, layout: &lcc_layout::PageLayout, moving: usize) -> lcc_layout::snap::SnapTargets {
+    match snap {
+        Snap::Off => lcc_layout::snap::SnapTargets::default(),
+        Snap::Cells => lcc_layout::snap::SnapTargets::for_page(page, layout, Some(moving)),
+        Snap::Grid => lcc_layout::snap::SnapTargets::grid(page, grid),
+    }
+}
+
 fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
     let page = app.print.settings.page.clone();
+    let (snap, grid) = (app.print.snap, app.print.grid_size);
     let mut selected = app.print.selected;
     let LayoutStyle::CustomPackage { pages } = &mut app.print.settings.layout else { return };
     let Some(pg) = pages.first_mut() else { return };
@@ -2156,7 +2320,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
         selected = None;
     }
     let screen = |r: &lcc_layout::Rect| Rect::from_min_size(pos2(sheet.left() + r.x * k, sheet.top() + r.y * k), vec2(r.w * k, r.h * k));
-    let tol = 6.0 / k.max(0.01);
+    let tol = snap_tolerance(k);
     for i in 0..n {
         let Some(c) = pg.cells.get(i) else { continue };
         let r = screen(&c.rect);
@@ -2175,7 +2339,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             raw[0] += d.x;
             raw[1] += d.y;
             ui.data_mut(|m| m.insert_temp(raw_id, raw));
-            let targets = lcc_layout::snap::SnapTargets::for_page(&page, pg, Some(i));
+            let targets = snap_targets(snap, grid, &page, pg, i);
             if let Some(c) = pg.cells.get_mut(i) {
                 let moved = lcc_layout::Rect::new(raw[0], raw[1], c.rect.w, c.rect.h);
                 c.rect = lcc_layout::snap::snap_move(moved, &targets, tol).0;
@@ -2185,7 +2349,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
     }
-    // the selected cell: outline and a corner handle, on top of every cell
+
     if let Some(i) = selected
         && let Some(c) = pg.cells.get(i)
     {
@@ -2206,7 +2370,7 @@ fn custom_drag(ui: &mut egui::Ui, app: &mut LccApp, sheet: Rect, k: f32) {
             raw[0] += d.x;
             raw[1] += d.y;
             ui.data_mut(|m| m.insert_temp(raw_id, raw));
-            let targets = lcc_layout::snap::SnapTargets::for_page(&page, pg, Some(i));
+            let targets = snap_targets(snap, grid, &page, pg, i);
             if let Some(c) = pg.cells.get_mut(i) {
                 let w = raw[0].clamp(MIN_CELL_PT, (page.size.w - c.rect.x).max(MIN_CELL_PT));
                 let h = raw[1].clamp(MIN_CELL_PT, (page.size.h - c.rect.y).max(MIN_CELL_PT));
@@ -2246,9 +2410,6 @@ mod tests {
         assert_eq!(a, json!({"page": {"size": {"w": 5, "h": 2}}, "job": {"dpi": 300}}));
     }
 
-    /// The Print module's own templates: folders (empty ones too) are made through the menu's
-    /// prompt, templates move in and out, everything survives a new session, and deleting a folder
-    /// keeps its templates.
     #[test]
     fn template_folders_group_user_templates_and_persist() {
         let dir = lcc_testkit::TempDir::new("lcc-print-folders");
@@ -2260,7 +2421,7 @@ mod tests {
             LccApp::new(s, crate::Services::default())
         };
         let mut app = open();
-        // New Template Folder asks for a name first
+
         app.run(
             "ui.prompt",
             json!({"title": "New Template Folder", "hint": "Folder name", "command": "printui.createTemplateFolder", "key": "name"}),
@@ -2273,7 +2434,7 @@ mod tests {
         app.run("printui.createTemplateFolder", json!({"name": "Proofs"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Sheet", "folder": "weddings"})).unwrap();
         app.run("printui.saveTemplate", json!({"name": "Plain"})).unwrap();
-        // saving over a name keeps its folder; a move changes only the folder
+
         app.run("printui.saveTemplate", json!({"name": "Sheet"})).unwrap();
         assert_eq!(app.print.user_templates.iter().find(|t| t.name == "Sheet").and_then(|t| t.folder.clone()).as_deref(), Some("Weddings"));
         let r = app.run("printui.moveTemplate", json!({"name": "Plain", "folder": "Proofs"})).unwrap();
@@ -2288,7 +2449,7 @@ mod tests {
         ] {
             assert!(app.run(id, p.clone()).is_err(), "{id} {p}");
         }
-        // a new session finds the folders and where each template is
+
         let mut again = open();
         let st = again.run("printui.state", json!({})).unwrap();
         assert_eq!(st["templateFolders"]["folders"].as_array().unwrap().len(), 3, "{st}");
@@ -2299,13 +2460,13 @@ mod tests {
             .map(|t| (t["name"].as_str().unwrap().into(), t["folder"].as_str().unwrap().into()))
             .collect();
         assert!(places.contains(&("Sheet".into(), "Weddings".into())) && places.contains(&("Plain".into(), "Proofs".into())), "{places:?}");
-        // a folder's rename follows its templates; its deletion keeps them
+
         let r = again.run("printui.renameTemplateFolder", json!({"name": "proofs", "to": "Contact Sheets"})).unwrap();
         assert!(r["templates"].as_array().unwrap().iter().any(|t| t["name"] == "Plain" && t["folder"] == "Contact Sheets"));
         let r = again.run("printui.deleteTemplateFolder", json!({"name": "Contact Sheets"})).unwrap();
         assert!(r["templates"].as_array().unwrap().iter().any(|t| t["name"] == "Plain" && t["folder"] == "User Templates"));
         assert_eq!(r["moved"], 1);
-        // a damaged print.json is ignored, and a stored template in an unlisted or hostile folder is tidied
+
         let hostile = json!({"userTemplates": [
             {"name": "Odd", "folder": "a\nb", "settings": serde_json::to_value(PrintSettings::default()).unwrap()},
             {"name": "Kept", "folder": " family ", "settings": serde_json::to_value(PrintSettings::default()).unwrap()},
@@ -2315,6 +2476,259 @@ mod tests {
         assert_eq!(pu.template_folders, ["Family"]);
         assert_eq!(pu.user_templates.iter().map(|t| t.folder.clone()).collect::<Vec<_>>(), [None, Some("Family".to_string())]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The grid size's limits (1 to 720 pt) at, just under and just over each edge, by the command
+    /// (here `unit: "pt"`; the next test does the same in in, cm and mm) and by a stored `print.json`;
+    /// the panel's box commits down to the grid's own minimum, not the cells' (7.2 pt).
+    #[test]
+    fn grid_size_limits_are_pinned_at_their_edges() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-grid-limits");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let mut s = lcc_engine::Session::with_demo();
+            s.remote.connections_path = Some(dir.join("connections.json"));
+            LccApp::new(s, crate::Services::default())
+        };
+        let mut app = open();
+        let set = |app: &mut LccApp, pt: f64| app.run("printui.guides", json!({"gridSize": pt, "unit": "pt"})).map(|_| app.print.grid_size);
+        for (pt, ok) in [(0.99, false), (1.0, true), (1.01, true), (719.99, true), (720.0, true), (720.01, false), (721.0, false)] {
+            app.print.grid_size = 18.0;
+            let r = set(&mut app, pt);
+            assert_eq!(r.is_ok(), ok, "{pt} pt: {r:?}");
+            let want = if ok { pt as f32 } else { 18.0 };
+            assert!((app.print.grid_size - want).abs() < 1e-3, "{pt} pt → {}", app.print.grid_size);
+            if !ok {
+                assert!(r.unwrap_err().contains("gridSize"), "{pt}");
+            }
+        }
+        // the same edges written in the other units, whatever the panel shows: the limit is the limit
+        // (720 pt is 10 in, 25.4 cm, 254 mm; 1 pt is 0.0139 in, 0.0353 cm, 0.3528 mm), a hundredth of a point
+        // either side of it is not, and the exact edge is not lost to rounding (1 pt in cm comes out of
+        // f32 arithmetic as 0.99999994)
+        for (unit, name) in [(Unit::Inches, "in"), (Unit::Centimeters, "cm"), (Unit::Millimeters, "mm"), (Unit::Points, "pt")] {
+            for panel in [Unit::Inches, Unit::Millimeters] {
+                let in_unit = |pt: f64| pt * unit.per_inch() / 72.0;
+                for (pt, ok) in [(0.99, false), (1.0, true), (1.01, true), (719.99, true), (720.0, true), (720.01, false), (721.0, false)] {
+                    app.print.units = panel;
+                    app.print.grid_size = 18.0;
+                    let r = app.run("printui.guides", json!({"gridSize": in_unit(pt), "unit": name}));
+                    assert_eq!(r.is_ok(), ok, "{pt} pt as {} {name}: {r:?}", in_unit(pt));
+                    let want = if ok { pt as f32 } else { 18.0 };
+                    assert!((app.print.grid_size - want).abs() < 1e-3, "{pt} pt as {name} → {}", app.print.grid_size);
+                    assert_eq!(app.print.units, panel, "the call's unit is not the panel's");
+                    if !ok {
+                        let e = r.unwrap_err();
+                        assert!(e.contains("gridSize") && e.contains("1 to 720 pt"), "{e}");
+                    }
+                }
+            }
+        }
+        // a stored size is held to the same limits
+        for (pt, want) in [(0.99, 18.0), (1.0, 1.0), (720.0, 720.0), (721.0, 18.0), (0.0, 18.0)] {
+            std::fs::write(dir.join("print.json"), format!(r#"{{"gridSize": {pt}}}"#)).unwrap();
+            let mut stored = open();
+            stored.run("printui.state", json!({})).unwrap();
+            assert_eq!(stored.print.grid_size, want, "stored {pt}");
+        }
+        // the panel's box takes what the grid takes, not the cells' 7.2 pt minimum
+        let (lo, hi) = (MIN_GRID_PT, MAX_GRID_PT);
+        assert_eq!(commit_len("1 pt", Unit::Inches, (lo, hi)), Some(1.0));
+        assert_eq!(commit_len("0.5 pt", Unit::Inches, (lo, hi)), Some(1.0), "held to the minimum");
+        assert_eq!(commit_len("5000", Unit::Points, (lo, hi)), Some(720.0), "held to the maximum");
+        assert_eq!(commit_len("100", Unit::Points, (lo, hi)), Some(100.0), "an in-range value is kept");
+        assert_eq!(commit_len("2", Unit::Points, (MIN_CELL_PT, MAX_CELL_PT)), Some(MIN_CELL_PT), "a cell side keeps its own limits");
+        assert_eq!(commit_len("wide", Unit::Points, (lo, hi)), None);
+    }
+
+    /// `printui.state` reports the grid size in points and says so, so feeding it back with that
+    /// unit gives the same grid whatever units the panel shows; and a call with a bad part
+    /// changes none of its other parts.
+    #[test]
+    fn guides_state_round_trips_and_a_refused_call_changes_nothing() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        for unit in ["cm", "in", "mm", "pt"] {
+            app.run("printui.guides", json!({"units": unit, "snap": "grid", "gridSize": 36, "unit": "pt"})).unwrap();
+            let g = app.run("printui.state", json!({})).unwrap()["guides"].clone();
+            assert_eq!(g["gridSizeUnit"], "pt");
+            let reported = g["gridSize"].as_f64().unwrap();
+            assert_eq!(reported, 36.0, "{unit}");
+            app.print.grid_size = 18.0;
+            app.run("printui.guides", json!({"gridSize": reported, "unit": g["gridSizeUnit"]})).unwrap();
+            assert_eq!(app.print.grid_size, 36.0, "round trip with the panel in {unit}");
+        }
+        // a bad gridSize or unit refuses the whole call, including its other keys
+        app.print.units = Unit::Inches;
+        app.print.snap = Snap::Cells;
+        app.print.grid_size = 18.0;
+        app.print.rulers = true;
+        for bad in [
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 0}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 1, "unit": "ft"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": "big"}),
+            json!({"snap": "grid", "units": "ft", "rulers": false}),
+            json!({"snap": "magnet", "units": "mm", "rulers": false}),
+            // a flag that is not true or false is refused, not skipped while the other keys apply
+            json!({"snap": "grid", "units": "mm", "rulers": "yes"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "margins": 1}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "dimensions": null}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "bleed": "true"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "show": [true]}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "cells": {}}),
+            // a unit is the unit of a gridSize: alone it means nothing, so it is refused (a misspelt key)
+            json!({"snap": "grid", "units": "mm", "rulers": false, "unit": "in"}),
+            json!({"snap": "grid", "units": "mm", "rulers": false, "unit": "ft"}),
+        ] {
+            assert!(app.run("printui.guides", bad.clone()).is_err(), "{bad}");
+            assert_eq!((app.print.units, app.print.snap, app.print.grid_size, app.print.rulers), (Unit::Inches, Snap::Cells, 18.0, true), "{bad}");
+        }
+        // a good call applies every key, and a size without a unit follows the call's own `units`
+        app.run("printui.guides", json!({"snap": "grid", "units": "mm", "rulers": false, "gridSize": 10})).unwrap();
+        assert_eq!((app.print.units, app.print.snap, app.print.rulers), (Unit::Millimeters, Snap::Grid, false));
+        assert!((app.print.grid_size - 10.0 * 72.0 / 25.4).abs() < 1e-3);
+        // each flag key sets its own flag, true and false
+        let flags = |a: &LccApp| [a.print.show, a.print.rulers, a.print.margins, a.print.cells, a.print.bleed, a.print.dimensions];
+        for (i, key) in ["show", "rulers", "margins", "cells", "bleed", "dimensions"].into_iter().enumerate() {
+            for v in [false, true] {
+                let before = flags(&app);
+                app.run("printui.guides", json!({ key: v })).unwrap();
+                let mut want = before;
+                want[i] = v;
+                assert_eq!(flags(&app), want, "{key}: {v}");
+            }
+        }
+    }
+
+    /// A grid size with no `unit` in the call is in the panel's own units (as the panel stands before
+    /// the call), or in the call's `units` when it gives them; `unit` beats both.
+    #[test]
+    fn a_grid_size_without_a_unit_is_in_the_panels_units() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let size = |app: &LccApp| app.print.grid_size;
+        // the panel shows mm: 10 means 10 mm (not 10 in, 10 cm or 10 pt)
+        app.run("printui.guides", json!({"units": "mm"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 10})).unwrap();
+        assert!((size(&app) - 10.0 * 72.0 / 25.4).abs() < 1e-3, "{}", size(&app));
+        // the panel shows inches: 0.5 means half an inch
+        app.run("printui.guides", json!({"units": "in"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 0.5})).unwrap();
+        assert_eq!(size(&app), 36.0);
+        // and in cm
+        app.run("printui.guides", json!({"units": "cm"})).unwrap();
+        app.run("printui.guides", json!({"gridSize": 1})).unwrap();
+        assert!((size(&app) - 72.0 / 2.54).abs() < 1e-3);
+        // the call's own `units` come first, and `unit` beats both
+        app.run("printui.guides", json!({"units": "mm", "gridSize": 10})).unwrap();
+        assert!((size(&app) - 10.0 * 72.0 / 25.4).abs() < 1e-3);
+        assert_eq!(app.print.units, Unit::Millimeters);
+        app.run("printui.guides", json!({"gridSize": 1, "unit": "in"})).unwrap();
+        assert_eq!(size(&app), 72.0);
+        assert_eq!(app.print.units, Unit::Millimeters, "`unit` is for the size, the panel keeps its own");
+    }
+
+    /// A dragged cell lands on a grid line within 6 egui points on screen (at, not past) and the
+    /// tolerance grows (in page points) as the page is drawn smaller.
+    #[test]
+    fn snap_tolerance_is_six_pixels_and_lands_at_the_edge_of_it() {
+        assert_eq!((snap_tolerance(1.0), snap_tolerance(2.0), snap_tolerance(0.5)), (6.0, 3.0, 12.0));
+        assert_eq!(snap_tolerance(0.0), 600.0, "no division by zero");
+        let page = lcc_layout::Page::new(lcc_layout::Size::new(612.0, 792.0)).with_margins(lcc_layout::Insets::all(36.0));
+        let layout = lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() };
+        let targets = snap_targets(Snap::Grid, 18.0, &page, &layout, 0);
+        // a 4 pt wide cell at x: its left edge is x - 54 from the grid line at 54 (lines 18 pt apart), its centre
+        // (x + 2) and right edge (x + 4) are 8 and 8 from the lines at 54 and 72: only the left edge is in reach of 6
+        let at = |x: f32| lcc_layout::snap::snap_move(lcc_layout::Rect::new(x, 300.5, 4.0, 4.0), &targets, snap_tolerance(1.0)).0.x;
+        assert_eq!(at(60.0), 54.0, "exactly the tolerance away snaps");
+        assert_eq!(at(59.99), 54.0, "just inside");
+        assert_eq!(at(60.01), 60.01, "just outside stays where it is");
+    }
+
+    #[test]
+    fn snap_mode_and_grid_size_are_set_checked_and_persist() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-snap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let mut s = lcc_engine::Session::with_demo();
+            s.remote.connections_path = Some(dir.join("connections.json"));
+            LccApp::new(s, crate::Services::default())
+        };
+        let mut app = open();
+        assert_eq!(app.run("printui.state", json!({})).unwrap()["guides"]["snap"], "cells");
+        let st = app.run("printui.guides", json!({"snap": "grid", "gridSize": 0.5, "unit": "in"})).unwrap();
+        assert_eq!((st["guides"]["snap"].as_str(), st["guides"]["gridSize"].as_f64()), (Some("grid"), Some(36.0)));
+        // the grid size follows the call's `units` (the panel's own: a_grid_size_without_a_unit_is_in_the_panels_units)
+        app.run("printui.guides", json!({"units": "cm", "gridSize": 1})).unwrap();
+        assert!((app.print.grid_size - 72.0 / 2.54).abs() < 1e-3);
+        for bad in [
+            json!({"snap": "magnet"}),
+            json!({"gridSize": 0}),
+            json!({"gridSize": -1}),
+            json!({"gridSize": 1e30}),
+            json!({"gridSize": "big"}),
+            json!({"gridSize": 1, "unit": "ft"}),
+        ] {
+            assert!(app.run("printui.guides", bad.clone()).is_err(), "{bad}");
+        }
+        assert!((app.print.grid_size - 72.0 / 2.54).abs() < 1e-3, "a refused call changes nothing");
+        // the snap targets follow the mode
+        let page = lcc_layout::Page::new(lcc_layout::Size::new(612.0, 792.0)).with_margins(lcc_layout::Insets::all(36.0));
+        let layout =
+            lcc_layout::PageLayout { cells: vec![lcc_layout::Cell::photo(lcc_layout::Rect::new(100.0, 100.0, 50.0, 50.0))], guides: Vec::new() };
+        assert_eq!(snap_targets(Snap::Off, 18.0, &page, &layout, 0), lcc_layout::snap::SnapTargets::default());
+        assert!(snap_targets(Snap::Grid, 18.0, &page, &layout, 0).xs.contains(&54.0));
+        assert!(snap_targets(Snap::Cells, 18.0, &page, &layout, 0).xs.contains(&36.0));
+
+        let mut again = open();
+        let st = again.run("printui.state", json!({})).unwrap();
+        assert_eq!(st["guides"]["snap"], "grid");
+        assert!((again.print.grid_size - 72.0 / 2.54).abs() < 1e-3);
+        // a damaged value in print.json is ignored
+        std::fs::write(dir.join("print.json"), r#"{"snap": "sideways", "gridSize": -4}"#).unwrap();
+        let mut damaged = open();
+        damaged.run("printui.state", json!({})).unwrap();
+        assert_eq!((damaged.print.snap, damaged.print.grid_size), (Snap::Cells, 18.0));
+    }
+
+    /// The preview draws the page's crop marks exactly when the PDF does: on Single Image /
+    /// Contact Sheet with Crop Marks on, never on a package (whatever `cropMarks` it was saved
+    /// with), and the Page panel offers the box on the same layouts.
+    #[test]
+    fn preview_crop_marks_follow_what_the_pdf_draws() {
+        let sheet = Rect::from_min_max(pos2(100.0, 50.0), pos2(400.0, 450.0));
+        let mut offered = Vec::new();
+        for (name, mut s) in builtin_templates() {
+            for crop in [false, true] {
+                s.options.crop_marks = crop;
+                let drawn = !crop_mark_segments(&s, sheet).is_empty();
+                assert_eq!(drawn, s.page_crop_marks(), "{name} with Crop Marks {crop}");
+                // the box is offered where the setting means something
+                assert_eq!(
+                    page_has_crop_marks(&s.layout),
+                    {
+                        let mut on = s.clone();
+                        on.options.crop_marks = true;
+                        on.page_crop_marks()
+                    },
+                    "{name}"
+                );
+            }
+            offered.push(page_has_crop_marks(&s.layout));
+        }
+        assert!(offered.contains(&true) && offered.contains(&false), "single and package layouts both covered");
+        let mut single = PrintSettings::default();
+        single.options.crop_marks = true;
+        let segs = crop_mark_segments(&single, sheet);
+        assert_eq!(segs.len(), 8, "two marks at each corner");
+        assert!(segs.iter().all(|[a, b]| !sheet.contains(*a) || !sheet.contains(*b)) && segs.iter().all(|[a, _]| a.x.is_finite()));
+        // a package saved with Crop Marks on draws none
+        let mut package = builtin_templates().into_iter().map(|(_, s)| s).find(|s| matches!(s.layout, LayoutStyle::PicturePackage(_))).unwrap();
+        package.options.crop_marks = true;
+        assert!(crop_mark_segments(&package, sheet).is_empty());
+        let mut custom = package.clone();
+        custom.layout = LayoutStyle::CustomPackage { pages: vec![lcc_layout::PageLayout { cells: Vec::new(), guides: Vec::new() }] };
+        assert!(crop_mark_segments(&custom, sheet).is_empty());
     }
 
     #[test]
@@ -2335,20 +2749,20 @@ mod tests {
         assert_eq!(app.print.template, None);
         app.run("printui.saveTemplate", json!({"name": "Mine"})).unwrap();
         assert!(app.run("printui.deleteTemplate", json!({"name": "Gone"})).is_err());
-        // a printer's PWG media name sets the page size (A5: 148 × 210 mm)
+
         app.run("printui.pageSetup", json!({"media": "iso_a5_148x210mm", "landscape": false})).unwrap();
         assert!((app.print.settings.page.size.w - 148.0 * 72.0 / 25.4).abs() < 0.1);
         assert!(app.run("printui.pageSetup", json!({"media": "bogus"})).is_err());
         assert!(app.run("printui.media", json!({"uri": ""})).is_err(), "no printer");
         assert!(dir.join("print.json").is_file());
-        // a new session finds them again
+
         let mut again = open();
         let st = again.run("printui.state", json!({})).unwrap();
         assert_eq!(st["userTemplates"], json!(["Mine"]));
         assert_eq!(st["template"], "Mine");
         assert_eq!(st["settings"]["job"]["dpi"].as_f64(), Some(200.0));
         assert!((again.print.settings.page.size.w - 148.0 * 72.0 / 25.4).abs() < 0.1);
-        // a damaged file is ignored, never a crash
+
         std::fs::write(dir.join("print.json"), b"{not json").unwrap();
         let mut broken = open();
         assert!(broken.run("printui.state", json!({})).unwrap()["userTemplates"].as_array().unwrap().is_empty());
@@ -2387,7 +2801,7 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lcc-print-retry");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // the config "directory" is a file, so print.json cannot be written
+
         let cfg = dir.join("cfg");
         std::fs::write(&cfg, b"").unwrap();
         let mut s = lcc_engine::Session::with_demo();
@@ -2399,10 +2813,10 @@ mod tests {
             assert!(persist(&mut app).is_err());
             assert_eq!(app.print.save_failed.as_ref().map(|f| f.1), Some(n));
         }
-        // bounded: the same contents are not retried forever
+
         assert!(persist(&mut app).is_ok());
         assert_eq!(app.print.save_failed.as_ref().map(|f| f.1), Some(SAVE_ATTEMPTS));
-        // once the directory is usable, the next change is saved
+
         std::fs::remove_file(&cfg).unwrap();
         std::fs::create_dir_all(&cfg).unwrap();
         app.print.settings.job.dpi = 300.0;
@@ -2410,6 +2824,152 @@ mod tests {
         assert!(app.print.save_failed.is_none());
         assert!(cfg.join("print.json").is_file());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The Print module's JPEG page files (`creations::page_paths`, the one numbering every
+    /// command shares): one page keeps the path; several number it before the extension, with a
+    /// dot in a folder name or a missing extension not confusing it; and `write_checked` refuses
+    /// the whole write when any of them is an original.
+    #[test]
+    fn jpeg_pages_are_numbered_before_the_extension_and_each_is_checked() {
+        let names = |p: &str, n: usize| lcc_engine::creations::page_paths(p, n, 1, Some("jpg"));
+        assert_eq!(names("out/Print.jpg", 1), ["out/Print.jpg"]);
+        assert_eq!(names("out/Print.jpg", 2), ["out/Print-1.jpg", "out/Print-2.jpg"]);
+        assert_eq!(names("Print.JPEG", 2), ["Print-1.JPEG", "Print-2.JPEG"]);
+        assert_eq!(names("Print", 2), ["Print-1.jpg", "Print-2.jpg"], "no extension");
+        assert_eq!(names("Print.", 2), ["Print-1.jpg", "Print-2.jpg"], "an empty extension");
+        assert_eq!(names("/a.b/Print", 2), ["/a.b/Print-1.jpg", "/a.b/Print-2.jpg"], "a dot in a folder is not an extension");
+        assert_eq!(names("C:\\a.b\\Print", 2), ["C:\\a.b\\Print-1.jpg", "C:\\a.b\\Print-2.jpg"]);
+        assert_eq!(names("/x/.jpg", 2), ["/x/.jpg-1.jpg", "/x/.jpg-2.jpg"], "a leading dot is part of the name");
+        assert!(names("Print.jpg", 0).is_empty());
+        assert_eq!(names("a.b.c.jpg", 3).len(), 3);
+
+        let dir = lcc_testkit::TempDir::new("lcc-print-jpeg-targets");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("Proof-2.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let mut s = lcc_engine::Session::new();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(1),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "Proof-2.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let guard = s.original_guard();
+        let named = |n: usize| names(&dir.join("Proof.jpg").to_string_lossy(), n);
+        let written = std::sync::Mutex::new(Vec::<String>::new());
+        let write = |p: &str, _: &[u8]| {
+            written.lock().unwrap().push(p.to_string());
+            Ok(())
+        };
+        let put = |paths: &[String]| {
+            let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (p.as_str(), b"page".as_slice())).collect();
+            write_checked(&guard, &files, &write)
+        };
+        assert!(put(&named(1)).is_ok(), "one page is Proof.jpg");
+        assert_eq!(written.lock().unwrap().len(), 1);
+        written.lock().unwrap().clear();
+        let e = put(&named(2)).unwrap_err();
+        assert!(e.contains("Proof-2.jpg") && e.contains("original"), "{e}");
+        assert!(written.lock().unwrap().is_empty(), "Proof-1.jpg is not written when Proof-2.jpg is refused");
+        assert!(put(&[dir.join("Proof.xmp").to_string_lossy().to_string()]).is_ok(), "a name no original has");
+        assert!(put(&[orig.to_string_lossy().to_string()]).is_err());
+        assert!(put(&[]).is_ok());
+        // a write that fails is the print's error
+        assert_eq!(write_checked(&guard, &[("free.jpg", b"x")], &|_, _| Err("disk full".into())), Err("disk full".to_string()));
+    }
+
+    /// The check right before the files are written is a second gate, not a copy of the first: a
+    /// name that was free when the print started (so `Session::check_write_target` let it through)
+    /// can be a link to an original by the time the pages are rendered, and then nothing is
+    /// written. Both outputs end in `write_checked`, which a PDF and a JPEG print share.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_becomes_a_link_to_an_original_during_the_print_is_refused_at_the_write() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-late-link");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("IMG_1.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let mut s = lcc_engine::Session::new();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(1),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "IMG_1.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let (pdf, page_1, page_2) = (dir.join("Late.pdf"), dir.join("Late-1.jpg"), dir.join("Late-2.jpg"));
+        let text = |p: &std::path::Path| p.to_string_lossy().to_string();
+        for p in [&pdf, &page_1, &page_2] {
+            assert!(s.check_write_target(&text(p)).is_ok(), "{p:?} is free when the print starts");
+        }
+        let guard = s.original_guard();
+        // ...the print runs...
+        std::os::unix::fs::symlink(&orig, &pdf).unwrap();
+        std::os::unix::fs::symlink(&orig, &page_2).unwrap();
+        let wrote = std::sync::Mutex::new(Vec::<String>::new());
+        let write = |p: &str, _: &[u8]| {
+            wrote.lock().unwrap().push(p.to_string());
+            Ok(())
+        };
+        let e = write_checked(&guard, &[(&text(&pdf), b"%PDF-")], &write).unwrap_err();
+        assert!(e.contains("original"), "{e}");
+        let pages = [(text(&page_1), b"1".as_slice()), (text(&page_2), b"2".as_slice())];
+        let files: Vec<(&str, &[u8])> = pages.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        assert!(write_checked(&guard, &files, &write).unwrap_err().contains("original"));
+        assert!(wrote.lock().unwrap().is_empty(), "no page is written when one is refused");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original");
+    }
+
+    /// A JPEG print whose page files include an original is refused before anything is rendered or
+    /// written, and the original is untouched.
+    #[test]
+    fn a_jpeg_print_never_numbers_a_page_onto_an_original() {
+        let dir = lcc_testkit::TempDir::new("lcc-print-jpeg-original");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("Proof-2.jpg");
+        std::fs::write(&orig, b"original").unwrap();
+        let wrote = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = wrote.clone();
+        let services = crate::Services {
+            write_shared: Some(std::sync::Arc::new(move |path: &str, _: &[u8]| {
+                log.lock().unwrap().push(path.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut session = lcc_engine::Session::with_demo();
+        let ids: Vec<u64> = session.catalog.photos().take(5).map(|p| p.id.0).collect();
+        let photo = lcc_catalog::Photo::new(
+            PhotoId(9_000_001),
+            lcc_catalog::Source::File { path: orig.to_string_lossy().to_string() },
+            "Proof-2.jpg",
+            "JPEG",
+            10,
+            10,
+            "2026-01-01",
+        );
+        session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+        let mut app = LccApp::new(session, services);
+        app.run("printui.template", json!({"name": "2×2 Cells"})).unwrap();
+        assert!(app.run("printui.state", json!({})).unwrap()["pages"].as_u64().unwrap() >= 2, "five photos on 2×2 pages");
+        let target = dir.join("Proof.jpg").to_string_lossy().to_string();
+        let e = app.run("printui.print", json!({"destination": "jpeg", "path": target})).unwrap_err();
+        assert!(e.contains("Proof-2.jpg") && e.contains("original"), "{e}");
+        assert!(!app.print.busy, "nothing started");
+        assert!(wrote.lock().unwrap().is_empty(), "nothing written");
+        assert_eq!(std::fs::read(&orig).unwrap(), b"original");
     }
 
     #[test]
@@ -2443,7 +3003,7 @@ mod tests {
         let last = h.app.print.last.clone().unwrap();
         assert!(last.get("error").is_none(), "{last}");
         assert!(bytes.lock().unwrap().starts_with(b"%PDF-"));
-        // printer destination without a printer is refused up front
+
         assert!(h.app.run("printui.print", json!({"destination": "printer"})).is_err());
     }
 
@@ -2474,12 +3034,11 @@ mod tests {
             json!({"settings": {"job": {"dpi": 72, "color": {"intent": "relative", "adjust": true, "brightness": 20, "bit16": true}}}}),
         )
         .unwrap();
-        // one photo: every demo photo is a full-size procedural render (~3 CPU-minutes for the
-        // whole library in a debug build), which on a loaded CI runner outlasted any deadline
+
         app.run("printui.printOne", json!({"path": "Print.pdf"})).unwrap();
         let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-        // until the job has reported: under load it may not be busy yet on the first frame
+
         while (h.app.print.busy || h.app.print.last.is_none()) && std::time::Instant::now() < deadline {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2530,8 +3089,6 @@ mod tests {
         assert!(jobs[0].document.starts_with(b"%PDF-"));
     }
 
-    /// The printer's own options come with its paper sizes, show in the Print Job panel, and go
-    /// out with the job; a bad choice is refused.
     #[test]
     fn printer_options_are_offered_drawn_and_sent() {
         use lcc_print::testprinter::{TestPrinter, TestPrinterConfig};
@@ -2571,7 +3128,7 @@ mod tests {
             (j.media_type.as_deref(), j.media_source.as_deref(), j.print_quality, j.sides.as_deref()),
             (Some("photographic-matte"), Some("photo"), Some(5), None)
         );
-        // trust settings: a bad fingerprint is refused, a good one is kept for saving
+
         assert!(h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "zz"})).is_err());
         h.app.run("printui.trustCertificate", json!({"uri": "ipps://printer.local/ipp/print", "fingerprint": "AB".repeat(32)})).unwrap();
         assert!(stored_json(&h.app.print)["trustedCertificates"][0]["printer"] == "printer.local:631");

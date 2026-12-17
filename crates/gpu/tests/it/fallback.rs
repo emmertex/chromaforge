@@ -38,6 +38,8 @@ fn masked(s: &mut DevelopSettings, k: usize) {
 
 #[test]
 fn failed_gpu_renders_fall_back_with_a_reason() {
+    // (its simulated out-of-memory releases the device's shared big source, which the big-source tests count uploads of)
+    let _big = crate::equivalence::BIG_SOURCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     if !lcc_gpu::available() {
         lcc_testkit::skip!(Gpu, "no GPU adapter ({})", lcc_gpu::unavailable_reason().unwrap_or_default());
         return;

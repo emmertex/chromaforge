@@ -3,7 +3,7 @@ name = "lcc-firstclick"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Clicks in a background window (L0, macOS): whether the click that brings the app's window forward is also acted on. One of the crates allowed `unsafe` (one Objective-C method replaced); reports unsupported elsewhere."
+description = "Clicks in a background window (L0, macOS): whether the click that brings the app's window forward is also acted on. One of the crates allowed `unsafe` (Objective-C methods of winit's view replaced: the first click and the right button); reports unsupported elsewhere."
 
 # Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the single
 # `mac` module below; every other crate root has `#![forbid(unsafe_code)]`. See CLAUDE.md.

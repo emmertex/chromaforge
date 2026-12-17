@@ -1,7 +1,3 @@
-//! Never-crash (P6.2): text comes from users and agents (captions, titles, watermarks) and fonts
-//! from the user's system; damaged fonts, hostile strings and absurd sizes or transforms are
-//! laid out and rendered (or refused) without a panic or an unbounded raster.
-
 use lcc_text::fonts::guess_from_postscript;
 use lcc_text::{Orientation, TextBlock, TextEngine, Xform};
 
@@ -38,8 +34,6 @@ fn hostile_strings_and_sizes_never_panic() {
             }
             let dpi = [72.0, 0.0, f32::NAN, 600.0][rng.below(4)];
             let (_, r) = e.render(&block, dpi, &xforms[rng.below(xforms.len())]);
-            // a raster is bounded whatever the input (huge sizes are legitimate, if slow: kept out of
-            // this loop)
             assert!(r.width.saturating_mul(r.height) <= 1 << 28, "{}x{}", r.width, r.height);
         },
     );

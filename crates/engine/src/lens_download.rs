@@ -25,9 +25,7 @@ use crate::activity::{Activity, Cancel, Unit};
 
 /// lensfun's database, as the source archive of its main branch (where database updates land).
 pub const URL: &str = "https://github.com/lensfun/lensfun/archive/master.tar.gz";
-/// Where it comes from, for the attribution line.
 pub const ATTRIBUTION: &str = "Lens profiles from the lensfun project (lensfun.github.io), CC-BY-SA 3.0";
-/// Settings file name (in the settings folder).
 const SETTINGS_FILE: &str = "lens-profiles.json";
 /// Settings-file key recording that the first-run fetch was tried.
 const FIRST_RUN_KEY: &str = "firstRunFetch";
@@ -241,7 +239,6 @@ impl LensSettings {
         }
     }
 
-    /// Settings ▸ Lens profiles, as JSON (`lens.db.status`).
     pub fn status(&self) -> Value {
         let source = crate::lens_profiles::source();
         let db = crate::lens_profiles::database();
@@ -292,7 +289,6 @@ fn write_settings(settings_dir: Option<&Path>, change: impl FnOnce(&mut serde_js
     std::fs::write(&file, Value::Object(v).to_string()).map_err(|e| format!("could not save {}: {e}", file.display()))
 }
 
-/// Save the folder setting.
 fn save(settings_dir: Option<&Path>, dir: Option<&Path>) -> Result<(), String> {
     write_settings(settings_dir, |v| {
         v.insert("dir".into(), dir.map_or(Value::Null, |d| Value::String(d.display().to_string())));
@@ -416,7 +412,6 @@ fn gunzip(gz: &[u8]) -> Result<Vec<u8>, String> {
     })
 }
 
-/// A NUL-terminated header field.
 fn field(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(b.get(..end).unwrap_or_default()).into_owned()
@@ -502,7 +497,6 @@ fn db_files(tar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A tar entry (ustar header).
     pub(crate) fn entry(name: &str, data: &[u8], kind: u8) -> Vec<u8> {
         let mut h = vec![0u8; 512];
         h[..name.len()].copy_from_slice(name.as_bytes());

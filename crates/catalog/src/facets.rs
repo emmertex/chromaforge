@@ -1,13 +1,10 @@
-//! The values a photo takes for each Metadata filter column (issue #218, #777), and the column picks the filter
-//! holds for the fields it has no field of its own for: file format, the IPTC text fields, aspect ratio, develop
-//! preset, AI tools, and "no value" for every field ([`FacetPick`]).
+//! Metadata filter column values & `FacetPick` matching (#218, #777).
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, Flag, MediaKind, Photo};
 
-/// Every field a Metadata column can show: camera to year have filter fields of their own (only their "no value"
-/// pick goes through [`crate::Filter::facets`]), the rest are picked through it.
+/// Metadata column fields in menu order.
 pub const FIELDS: [&str; 26] = [
     "camera",
     "lens",
@@ -37,18 +34,14 @@ pub const FIELDS: [&str; 26] = [
     "ai",
 ];
 
-/// Whether `field` is a Metadata column field.
 pub fn is_field(field: &str) -> bool {
     FIELDS.contains(&field)
 }
 
-/// Every Metadata column field, in menu order.
 pub fn all_fields() -> impl Iterator<Item = &'static str> {
     FIELDS.into_iter()
 }
 
-/// A Metadata column's pick on one field: photos having any of `values` (spelled as [`values`] gives them, any
-/// case), or with `none`, also photos without a value for it. Empty values and no `none`: no constraint.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct FacetPick {
@@ -64,7 +57,6 @@ impl FacetPick {
         self.values.is_empty() && !self.none
     }
 
-    /// Whether photo `p` passes this pick.
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.is_empty() {
             return true;
@@ -74,10 +66,7 @@ impl FacetPick {
     }
 }
 
-/// What a column pick on `field` is matched against: [`values`], except that a Date pick matches by prefix at any
-/// level (the capture time as `YYYY`, `YYYY-MM` and `YYYY-MM-DD`) and a File Type pick also matches the photo's
-/// merged kind (`hdr`, `panorama`, `hdrPanorama`, `focusStack`, as the Type menu lists them). `values` itself is
-/// what `library.facets` counts, so it stays as it is.
+/// Like `values()`, plus date prefixes (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) and merged kinds (`hdr`, `panorama`, etc.).
 fn pick_tokens(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
     match field {
         "year" => {
@@ -110,8 +99,6 @@ pub fn kind_name(k: MediaKind) -> &'static str {
     }
 }
 
-/// The values `field` takes for photo `p` (several for keywords, people, presets and AI tools; none when it has
-/// no value).
 pub fn values(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
     let text = |t: &str| if t.trim().is_empty() { Vec::new() } else { vec![t.trim().to_string()] };
     match field {
@@ -119,7 +106,7 @@ pub fn values(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
         "lens" => text(&p.meta.lens),
         "keyword" => p.meta.keywords.iter().filter(|k| !k.trim().is_empty()).cloned().collect(),
         "person" => p.people().into_iter().map(str::to_string).collect(),
-        // every photo has a count, 0 when no face was found or drawn (issue #1112)
+        // Every photo has a face count, 0 when none (#1112).
         "faces" => vec![p.face_count().to_string()],
         "label" => p.label.map(|l| cat.label_name(l)).into_iter().collect(),
         "flag" => vec![flag_name(p.flag).to_string()],
@@ -148,32 +135,23 @@ pub fn values(p: &Photo, cat: &Catalog, field: &str) -> Vec<String> {
     }
 }
 
-/// An f-number as a Metadata column lists it: `f/2.8`, `f/8`, `f/1.4` (one decimal, a whole number without
-/// it). `None` for anything that isn't a positive, finite f-number.
 pub fn aperture_label(f: f32) -> Option<String> {
     let f = f64::from(f);
     (f.is_finite() && f > 0.0).then(|| format!("f/{}", (f * 10.0).round() / 10.0))
 }
 
-/// An exposure time (seconds) as a Metadata column lists it: `1/250 s` and `1/3 s` for a near-exact reciprocal,
-/// else seconds to four significant digits (`0.4 s`, `0.3571 s`, `2 s`, `30 s`). `None` for anything that isn't a
-/// positive, finite time.
 pub fn shutter_label(secs: f64) -> Option<String> {
     if !(secs.is_finite() && secs > 0.0) {
         return None;
     }
-    // the one shutter formatter: `1/3 s`, `0.4 s`, `0.3571 s`, never a third-stop time rounded to a whole
-    // denominator (upstream #1692)
+    // Single shutter formatter (#1692).
     lcc_meta::format_exposure_time(secs).map(|text| format!("{text} s"))
 }
 
-/// Whether `field`'s values list by their number rather than by their text.
 pub fn is_numeric(field: &str) -> bool {
     matches!(field, "rating" | "year" | "iso" | "focal" | "aperture" | "shutter" | "faces")
 }
 
-/// The number a numeric Metadata column's value sorts by: the value itself, an aperture's f-number, a
-/// shutter speed's seconds. `None` when it isn't one.
 pub fn sort_key(field: &str, value: &str) -> Option<f64> {
     match field {
         "aperture" => value.strip_prefix("f/").and_then(|v| v.parse().ok()),
@@ -183,11 +161,9 @@ pub fn sort_key(field: &str, value: &str) -> Option<f64> {
     .filter(|v: &f64| v.is_finite())
 }
 
-/// The named ratios an aspect is shown as, width first (a portrait photo turns them round).
 const RATIOS: [(u32, u32); 10] = [(1, 1), (5, 4), (4, 3), (7, 5), (3, 2), (16, 10), (5, 3), (16, 9), (2, 1), (3, 1)];
 
-/// The photo's aspect ratio as developed (its crop and orientation): a common ratio (`3:2`, `4:5`, `16:9`…) when
-/// within 1 % of one, else width:height to two decimals (`1.85:1`). `None` without a size.
+/// Developed aspect ratio (named if within 1% of `RATIOS`, else `W.WW:1` / `1:H.HH`).
 pub fn aspect(p: &Photo) -> Option<String> {
     let d = &p.develop;
     let (mut w, mut h) = (f64::from(p.width), f64::from(p.height));
@@ -213,7 +189,6 @@ pub fn aspect(p: &Photo) -> Option<String> {
     })
 }
 
-/// The develop presets applied to the photo, as its history names them (`Preset: <name>`), each once.
 fn presets(p: &Photo) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for step in &p.history {
@@ -226,7 +201,6 @@ fn presets(p: &Photo) -> Vec<String> {
     out
 }
 
-/// The AI and machine-learning tools the photo's current settings use.
 fn ai_tools(p: &Photo) -> Vec<String> {
     use lcc_develop::MaskShape as S;
     let d = &p.develop;

@@ -1,44 +1,28 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/target.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Measurement targets: reading measurement files, choosing the neutral
-//! patch, rebalancing and deriving the per-patch optimization weights.
-//!
-//! A target is a list of patches, each with the reference colour (XYZ), the
-//! camera signal (raw RGB) and optionally the measured spectrum. Everything
-//! downstream — matrix fit, LUT build, error reporting — works on this
-//! structure.
+//! Measurement targets (`PatchSet`), neutral selection, white-point adaptation, and patch weighting.
 
 use crate::color::{Cat, ColorError, chromatic_adaptation, ciede2000, describe_color, lab_to_lch, xyz_to_lab};
 use crate::linalg::Vec3;
 use crate::spectrum::Spectrum;
 use core::fmt;
 
-/// Maximum number of patch classes a target can declare.
 pub const MAX_CLASS_COUNT: usize = 128;
-/// Maximum length of a class name.
 pub const CLASS_NAME_SIZE: usize = 24;
-/// Maximum length of a patch identifier.
 pub const PATCH_ID_SIZE: usize = 32;
 
-/// Errors reported while reading or interpreting a target.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TargetError {
-    /// The file could not be read.
     Io(String),
-    /// A CGATS construct was malformed.
     Syntax {
-        /// One-based line number.
+        /// 1-based.
         line: usize,
-        /// What went wrong.
         message: String,
     },
-    /// The file parsed but lacks data the engine needs.
     Missing {
-        /// What is missing.
         what: String,
     },
-    /// A spectral or colour conversion failed.
     Color(ColorError),
 }
 
@@ -61,90 +45,65 @@ impl From<ColorError> for TargetError {
     }
 }
 
-/// One measurement patch.
 #[derive(Clone, Debug, Default)]
 pub struct Patch {
-    /// Measured spectrum, when the file carried one.
     pub spectrum: Option<Spectrum>,
-    /// Identifier as written in the file, e.g. `A01`.
     pub id: String,
-    /// True when the patch is self-luminous rather than reflective.
     pub emissive: bool,
-    /// Keep this patch regardless of automatic exclusion rules.
     pub force_keep: bool,
-    /// Index into [`PatchSet::class_names`], or `usize::MAX` for unclassified.
+    /// Index into `PatchSet::class_names`, or `usize::MAX` if unclassified.
     pub class: usize,
-    /// Lower and upper acceptance window per LCh dimension for the LUT fit.
+    /// `[L_lo, L_hi, C_lo, C_hi, H_lo, H_hi]` acceptance window for LUT fit.
     pub lut_de_window: [f64; 6],
-    /// Whether the refinement window below should be applied to the matrix.
     pub use_matrix_window: bool,
-    /// Window applied when refining the matrix, per LCh dimension.
+    /// `[L_lo, L_hi, C_lo, C_hi, H_lo, H_hi]` refinement window for matrix fit.
     pub matrix_de_window: [f64; 6],
-    /// Weight used by the matrix fit.
     pub matrix_weight: f64,
-    /// Camera signal.
     pub cam: Vec3,
-    /// Reference colour.
     pub xyz: Vec3,
-    /// Scratch space for the LUT build.
+    /// Scratch space for LUT build.
     pub tmp: Vec3,
 }
 
 impl Patch {
-    /// A patch with neutral defaults.
     pub fn new(id: impl Into<String>) -> Self {
         Self { id: id.into(), class: usize::MAX, lut_de_window: [0.0; 6], matrix_de_window: [0.0; 6], matrix_weight: 1.0, ..Default::default() }
     }
 
-    /// The class index, or `None` when the patch was never classified.
     pub fn class_index(&self) -> Option<usize> {
         if self.class == usize::MAX { None } else { Some(self.class) }
     }
 }
 
-/// Layout hints carried by a measurement file.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TargetLayout {
-    /// Number of rows in the physical chart.
     pub row_count: usize,
-    /// Patch aspect ratio, when the file recorded one.
     pub patch_aspect_ratio: f64,
-    /// Inner patch ratio, when the file recorded one.
     pub patch_inner_ratio: f64,
 }
 
-/// A set of measurement patches plus its metadata.
 #[derive(Clone, Debug, Default)]
 pub struct PatchSet {
-    /// Chart layout hints.
     pub layout: TargetLayout,
-    /// Named illuminant the camera signal was captured under.
     pub illuminant_name: String,
-    /// White point of the capture illuminant.
     pub illuminant_white_point: Vec3,
-    /// Class names; a patch's `class` indexes into this list.
     pub class_names: Vec<String>,
-    /// The patches.
     pub patches: Vec<Patch>,
 }
 
 impl PatchSet {
-    /// An empty target.
     pub fn new() -> Self {
         Self { illuminant_white_point: Vec3::ONE, ..Default::default() }
     }
 
-    /// Number of patches.
     pub fn len(&self) -> usize {
         self.patches.len()
     }
 
-    /// True when the target has no patches.
     pub fn is_empty(&self) -> bool {
         self.patches.is_empty()
     }
 
-    /// Add a patch, assigning its class by name.
     pub fn push(&mut self, mut patch: Patch, class_name: Option<&str>) {
         if let Some(name) = class_name {
             patch.class = self.class_index_or_insert(name);
@@ -152,7 +111,6 @@ impl PatchSet {
         self.patches.push(patch);
     }
 
-    /// Index of `name` in the class list, inserting it when new.
     pub fn class_index_or_insert(&mut self, name: &str) -> usize {
         if let Some(i) = self.class_names.iter().position(|c| c.eq_ignore_ascii_case(name)) {
             return i;
@@ -162,7 +120,7 @@ impl PatchSet {
         self.class_names.len() - 1
     }
 
-    /// Display name of a patch, falling back to its index.
+    /// Patch ID, or 1-based index string if empty.
     pub fn patch_name(&self, idx: usize) -> String {
         match self.patches.get(idx) {
             Some(p) if !p.id.is_empty() => p.id.clone(),
@@ -170,36 +128,25 @@ impl PatchSet {
         }
     }
 
-    /// Indices of the patches belonging to `class`.
     pub fn patches_in_class(&self, class: usize) -> Vec<usize> {
         (0..self.patches.len()).filter(|&i| self.patches[i].class == class).collect()
     }
 
-    /// True when the class list holds nothing but the implicit default.
     pub fn has_named_classes(&self) -> bool {
         self.class_names.iter().any(|c| !c.is_empty())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Patch set analysis
-// ---------------------------------------------------------------------------
-
-/// Result of picking the neutral patch.
 #[derive(Clone, Copy, Debug)]
 pub struct NeutralSelection {
-    /// Index of the chosen patch.
     pub index: usize,
-    /// True when the chosen patch is also the lightest one.
+    /// False if a brighter near-neutral (`C* < 6`) patch exists.
     pub is_lightest: bool,
-    /// Colour difference between the patch and the reference white point.
+    /// CIEDE2000 from reference white point.
     pub white_point_de: f64,
 }
 
-/// Pick the patch that should represent the neutral.
-///
-/// An explicit `white` or `illuminant` class wins; otherwise the least
-/// chromatic sufficiently bright patch is used.
+/// Picks neutral patch: `white`/`illuminant` class first, else brightest `Y >= 0.1` near-neutral (`C* <= 2`), else min chroma.
 pub fn find_neutral_patch(ps: &PatchSet, wp: Vec3) -> NeutralSelection {
     let named = ps
         .class_names
@@ -260,7 +207,6 @@ pub fn find_neutral_patch(ps: &PatchSet, wp: Vec3) -> NeutralSelection {
         best = 0;
     }
 
-    // Is the lightest patch reasonably white? If so nothing is off.
     let mut is_lightest = true;
     for p in ps.patches.iter() {
         if p.xyz[1] <= ps.patches[best].xyz[1] {
@@ -276,10 +222,7 @@ pub fn find_neutral_patch(ps: &PatchSet, wp: Vec3) -> NeutralSelection {
     NeutralSelection { index: best, is_lightest, white_point_de: ciede2000(ps.patches[best].xyz.normalized(), wp, wp) }
 }
 
-/// Transform the target's reference colours so the neutral patch matches
-/// `ref_wp` exactly.
-///
-/// Returns the index of the neutral patch that was used.
+/// Adapts XYZ via CAT02 so `neutral` matches `ref_wp` exactly; returns `neutral`.
 pub fn rebalance_to_white_point(ps: &mut PatchSet, ref_wp: Vec3, neutral: usize) -> usize {
     if ps.is_empty() {
         return 0;
@@ -288,7 +231,6 @@ pub fn rebalance_to_white_point(ps: &mut PatchSet, ref_wp: Vec3, neutral: usize)
     for p in &mut ps.patches {
         p.xyz = chromatic_adaptation(Cat::Cat02, p.xyz, old_wp, ref_wp);
     }
-    // CAT leaves a small residual; force the neutral to land exactly.
     let sum: f64 = ps.patches[neutral].xyz.sum();
     let ref_sum: f64 = ref_wp.sum();
     if ref_sum != 0.0 {
@@ -297,21 +239,12 @@ pub fn rebalance_to_white_point(ps: &mut PatchSet, ref_wp: Vec3, neutral: usize)
     neutral
 }
 
-/// Scale a target so its brightest channels reach 1.0.
-///
-/// The camera signal and the reference colour are normalised independently and
-/// then reconciled at the neutral patch, which is what keeps the fitted matrix
-/// scaled consistently.
+/// Divides both `cam` and `xyz` by `max_xyz` (preserving chromaticity), then scales `cam` so `neutral` matches `xyz.max()`.
 pub fn normalized(ps: &PatchSet, neutral: Option<usize>) -> PatchSet {
     let mut out = ps.clone();
     if out.is_empty() {
         return out;
     }
-    // Both sides are divided by the *same* constant. Scaling each side by its
-    // own maximum would be convenient numerically, but it changes the ratio
-    // between the channels, and with it the chromaticity that a colour
-    // difference is measured on. The reference maximum is used because the
-    // reference is the side whose absolute level is meaningful.
     let mut max_xyz = 0.0f64;
     for p in &out.patches {
         max_xyz = max_xyz.max(p.xyz.max());
@@ -323,28 +256,23 @@ pub fn normalized(ps: &PatchSet, neutral: Option<usize>) -> PatchSet {
         p.cam = p.cam / max_xyz;
         p.xyz = p.xyz / max_xyz;
     }
-    if let Some(w) = neutral {
-        // The neutral patch defines what "white" means for this capture, so its
-        // camera signal is brought to the reference level. This is a change of
-        // units on the camera side only: it is exactly the white balance a raw
-        // processor applies, so it leaves chromaticity intact.
-        if w < out.len() {
-            let cmax = out.patches[w].cam.max();
-            let rmax = out.patches[w].xyz.max();
-            if cmax > 0.0 {
-                let k = rmax / cmax;
-                for p in &mut out.patches {
-                    p.cam = p.cam * k;
-                }
+    // neutral patch defines capture white: scale camera side to reference level (= raw WB; chromaticity unchanged)
+    if let Some(w) = neutral
+        && w < out.len()
+    {
+        let cmax = out.patches[w].cam.max();
+        let rmax = out.patches[w].xyz.max();
+        if cmax > 0.0 {
+            let k = rmax / cmax;
+            for p in &mut out.patches {
+                p.cam = p.cam * k;
             }
         }
     }
     out
 }
-/// Drop patches that are darker than a lighter patch with the same chroma.
-///
-/// These add no colour information and would bias the fit towards shadow
-/// noise. Returns the number of patches removed.
+
+/// Drops darker patches within `uv_de_limit` in `(Y/sum, Z/sum)` chromaticity (unless `force_keep`); returns drop count.
 pub fn exclude_darker_patches(ps: &mut PatchSet, uv_de_limit: f64) -> usize {
     let before = ps.len();
     if before == 0 {
@@ -355,8 +283,6 @@ pub fn exclude_darker_patches(ps: &mut PatchSet, uv_de_limit: f64) -> usize {
         return 0;
     }
     let mut drop = vec![false; before];
-    // Chromaticity is compared as the normalised `y` and `z`, so two patches
-    // of the same paint under different exposures land on the same point.
     let chroma = |v: Vec3| -> (f64, f64) {
         let s = v.sum();
         if s == 0.0 { (0.0, 0.0) } else { (v[1] / s, v[2] / s) }
@@ -388,10 +314,7 @@ pub fn exclude_darker_patches(ps: &mut PatchSet, uv_de_limit: f64) -> usize {
     before - ps.patches.len()
 }
 
-/// Drop patches whose camera signal is negligible in every channel.
-///
-/// Such patches carry no usable information and mostly contribute sensor noise
-/// to the fit. Returns the number removed.
+/// Drops patches with all `cam` channels `< 1e-4 * max_cam` (unless `force_keep`); returns drop count.
 pub fn exclude_weak_signal_patches(ps: &mut PatchSet) -> usize {
     let before = ps.len();
     let max_cam = ps.patches.iter().map(|p| p.cam.max()).fold(0.0f64, f64::max);
@@ -407,24 +330,15 @@ pub fn exclude_weak_signal_patches(ps: &mut PatchSet) -> usize {
     before - ps.patches.len()
 }
 
-/// Optional per-class and per-patch weight overrides.
 #[derive(Clone, Debug, Default)]
 pub struct WeightOverrides {
-    /// Multiplier per class index.
     pub class_weight: Vec<f64>,
-    /// Multiplier per patch index.
     pub patch_weight: Vec<f64>,
-    /// When true every patch starts with weight 1.0 instead of the
-    /// separation-derived base weight.
+    /// Start at weight 1.0 instead of pairwise CIEDE2000 separation.
     pub skip_base_weighting: bool,
 }
 
-/// Assign the matrix optimization weights.
-///
-/// The base weight of a patch grows with its distance from the other patches,
-/// so colours that are isoluminant with many others do not dominate the fit.
-/// A chroma dependent window is computed at the same time; the LUT stage uses
-/// it to decide how tightly each patch must be matched.
+/// Assigns normalized `matrix_weight` (pairwise CIEDE2000 separation * overrides) and chroma-scaled `lut_de_window`.
 pub fn assign_optimization_weights(ps: &mut PatchSet, wp: Vec3, overrides: &WeightOverrides) {
     let n = ps.len();
     if n == 0 {
@@ -454,8 +368,6 @@ pub fn assign_optimization_weights(ps: &mut PatchSet, wp: Vec3, overrides: &Weig
         ps.patches[i].matrix_weight = w;
         sum += w;
 
-        // Chroma dependent acceptance window, wide in the shadows and tight
-        // in saturated colours where the eye is most sensitive to hue error.
         let chroma = lab_to_lch(xyz_to_lab(ps.patches[i].xyz, wp))[1];
         let lo = 30.0;
         let hi = 70.0;
@@ -476,32 +388,24 @@ fn ciede2000_lch_limited(a: Vec3, b: Vec3, wp: Vec3) -> f64 {
     ciede2000(a, b, wp)
 }
 
-/// Sum of the matrix weights, useful for reporting.
 pub fn total_matrix_weight(ps: &PatchSet) -> f64 {
     ps.patches.iter().map(|p| p.matrix_weight).sum()
 }
 
-/// A one line description of a patch, for reports.
 pub fn patch_description(ps: &PatchSet, idx: usize, wp: Vec3) -> String {
     ps.patches.get(idx).map(|p| describe_color(p.xyz, wp)).unwrap_or_default()
 }
 
-/// Convert an XYZ triple to the sRGB hex string used in error reports.
 pub fn xyz_hex(xyz: Vec3, wp: Vec3) -> String {
     format!("#{:06X}", crate::color::xyz_to_srgb_u24(xyz, wp))
 }
 
-/// The DNG reference white point.
-///
-/// DNG quotes D50 as the chromaticity (0.3457, 0.3585) rather than as a
-/// tristimulus triple; converting that through the lightest-in-gamut rule
-/// gives the value below, which is what DNG-aware applications compare
-/// against.
+/// DNG D50 white point from xy `(0.3457, 0.3585)` via `xy_to_xyz_lightest`.
 pub fn dng_d50() -> Vec3 {
     crate::color::xy_to_xyz_lightest(0.3457, 0.3585, Vec3::ONE)
 }
 
-/// The ICC reference white point, as written into `wtpt`.
+/// ICC `wtpt` D50 (`crate::color::D50`).
 pub fn icc_d50() -> Vec3 {
     crate::color::D50
 }
@@ -537,9 +441,9 @@ mod tests {
     #[test]
     fn neutral_patch_falls_back_to_least_chromatic() {
         let mut ps = PatchSet::new();
-        ps.push(Patch::new("A01"), None); // reddish
-        ps.push(Patch::new("D01"), None); // near neutral and lighter
-        ps.push(Patch::new("D02"), None); // dark neutral
+        ps.push(Patch::new("A01"), None);
+        ps.push(Patch::new("D01"), None);
+        ps.push(Patch::new("D02"), None);
         ps.patches[0].xyz = Vec3::new(0.35, 0.20, 0.10);
         ps.patches[1].xyz = Vec3::new(0.93, 0.96, 0.80);
         ps.patches[2].xyz = Vec3::new(0.05, 0.05, 0.04);
@@ -600,8 +504,6 @@ mod tests {
 
     #[test]
     fn darker_patches_are_excluded() {
-        // Two renderings of the same paint: identical chromaticity, different
-        // luminance. The darker one adds no colour information.
         let mut ps = PatchSet::new();
         for (i, scale) in [1.0f64, 0.5].into_iter().enumerate() {
             let mut p = Patch::new(format!("P{i}"));
@@ -612,7 +514,6 @@ mod tests {
         let removed = exclude_darker_patches(&mut ps, 1.0e-3);
         assert_eq!(removed, 1, "{:?}", ps.patches);
         assert_eq!(ps.len(), 1);
-        // The lighter patch survives.
         assert!(ps.patches[0].xyz.sum() > 1.5, "{:?}", ps.patches[0].xyz);
     }
 

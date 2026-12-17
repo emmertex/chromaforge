@@ -1,12 +1,5 @@
-//! Develop settings inside photo records: inline JSON, or a reference into the v4 store's
-//! content-addressed settings table.
-//!
-//! Photos' `develop`, `import_look`, History steps and Versions all hold `Arc<DevelopSettings>`.
-//! The op log and JSON snapshots always write them inline (this module is a no-op there). While a
-//! v4 checkpoint encodes photos ([`encode_scope`]), each one is written as the hex hash of its
-//! JSON instead and collected once; while a v4 load decodes them ([`decode_scope`]), a hash
-//! resolves to an `Arc` shared by every photo with the same settings (unedited photos all share
-//! one), which is most of the memory a large library saves.
+//! `Arc<DevelopSettings>` serde: inline JSON in op-logs/snapshots, or 128-bit SipHash-1-3 hex
+//! refs in v4 checkpoints (`encode_scope` / `decode_scope`) for deduplication.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -17,17 +10,14 @@ use lcc_develop::DevelopSettings;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-/// Settings met while encoding: pointer → hash (valid while the encoded photos are borrowed),
-/// and the JSON of each hash not stored yet.
 #[derive(Default)]
 pub(crate) struct Encoder {
     by_ptr: HashMap<usize, u128>,
-    /// The last few distinct settings hashed (kept alive, so their pointers stay unique).
+    /// Keep recent `Arc`s alive so their addresses aren't reused.
     recent: Vec<(Arc<DevelopSettings>, u128)>,
     pub(crate) new: HashMap<u128, Vec<u8>>,
 }
 
-/// Settings a decode resolves references against.
 pub(crate) type Resolver = Arc<HashMap<u128, Arc<DevelopSettings>>>;
 
 thread_local! {
@@ -35,15 +25,12 @@ thread_local! {
     static DECODE: RefCell<Option<Resolver>> = const { RefCell::new(None) };
 }
 
-/// The content hash of settings JSON.
 pub(crate) fn hash(json: &[u8]) -> u128 {
     let mut h = siphasher::sip128::SipHasher13::new_with_keys(0x5eed_0f5e_7715_9a51, 0x0dd5_e771_e65f_00d4);
     h.write(json);
     siphasher::sip128::Hasher128::finish128(&h).as_u128()
 }
 
-/// Run `f` with references on: returns its result and the settings it met that `known` doesn't
-/// have (hash → JSON).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn encode_scope<T>(known: Arc<dyn Fn(u128) -> bool + Send + Sync>, f: impl FnOnce() -> T) -> (T, HashMap<u128, Vec<u8>>) {
     ENCODE.with(|e| *e.borrow_mut() = Some((Encoder::default(), known)));
@@ -52,7 +39,6 @@ pub(crate) fn encode_scope<T>(known: Arc<dyn Fn(u128) -> bool + Send + Sync>, f:
     (out, enc.map(|(e, _)| e.new).unwrap_or_default())
 }
 
-/// Run `f` with references resolved against `r`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode_scope<T>(r: Resolver, f: impl FnOnce() -> T) -> T {
     DECODE.with(|d| *d.borrow_mut() = Some(r));
@@ -61,7 +47,6 @@ pub(crate) fn decode_scope<T>(r: Resolver, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The reference for `v` in the active encode scope (`None`: no scope, write inline).
 fn reference(v: &Arc<DevelopSettings>) -> Option<Result<u128, String>> {
     ENCODE.with(|e| {
         let mut e = e.borrow_mut();
@@ -70,15 +55,12 @@ fn reference(v: &Arc<DevelopSettings>) -> Option<Result<u128, String>> {
         if let Some(h) = enc.by_ptr.get(&ptr) {
             return Some(Ok(*h));
         }
-        // equal to settings met recently (unedited photos all equal the defaults, each in an
-        // `Arc` of its own): comparing is far cheaper than serialising and hashing
         if let Some((_, h)) = enc.recent.iter().find(|(s, _)| **s == **v) {
             let h = *h;
             enc.by_ptr.insert(ptr, h);
             return Some(Ok(h));
         }
-        // (each distinct settings once: a NaN or infinity would be written as `null`, which the next load can't
-        // read, dropping every photo that refers to it)
+        // Reject non-finite floats before serializing (JSON writes them as `null`).
         if let Some(field) = crate::finite::non_finite_field(v.as_ref()) {
             return Some(Err(format!("develop settings hold a value that can't be saved (`{field}` is not a finite number)")));
         }
@@ -127,7 +109,6 @@ pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DevelopSetting
     d.deserialize_any(V)
 }
 
-/// The same for `Option<Arc<DevelopSettings>>`.
 pub mod opt {
     use super::*;
 

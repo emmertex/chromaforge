@@ -1,26 +1,14 @@
-//! Scene understanding: COCO panoptic segmentation with EoMT-S ("Your ViT is Secretly an Image
-//! Segmentation Model", Kerssies et al., CVPR 2025; checkpoint
-//! `tue-mps/coco_panoptic_eomt_small_640_2x`, MIT).
+//! COCO panoptic segmentation with EoMT-S (`tue-mps/coco_panoptic_eomt_small_640_2x`, MIT;
+//! Kerssies et al., CVPR 2025).
 //!
-//! One pass over the image gives, for each of the 133 COCO panoptic classes (`person`,
-//! `sky-other-merged`, `tree-merged`, …), a probability map, and a list of segment
-//! [`Instance`]s (so the UI can offer "person 1, person 2, …").
+//! ViT-S/16 with 4 register tokens at 640×640; 200 learned queries join before the last 3 layers
+//! -> 200 mask logits (160×160) + 134 class logits (133 classes + no-object). Attention-mask
+//! annealing ends at 0, so inference uses unmasked attention on the final prediction only.
 //!
-//! The model is a DINOv2-style ViT-S/16 with 4 register tokens at 640 × 640: 200 learned
-//! queries join the token sequence before the last 3 layers; a mask head and a 4× upscaler turn
-//! the final tokens into 200 mask logits on a 160 × 160 grid and 134 class logits each
-//! (133 classes + "no object"). The checkpoint's attention-mask annealing ends at probability
-//! 0, so inference needs no masked attention and only the final prediction.
-//!
-//! Preprocessing (matching the reference evaluation): resize so the long edge is 640 (Pillow
-//! bilinear), ImageNet normalization, zero padding at the bottom/right to 640 × 640. Outputs are
-//! cropped to the image part of the 160 × 160 grid.
-//!
-//! Instances follow Mask2Former's panoptic post-processing, simplified: a query is a candidate
-//! when its best real class has probability > [`INSTANCE_THRESHOLD`] (its score); each grid
-//! cell goes to the candidate with the highest score × mask probability; a candidate is kept
-//! when its mask (probability ≥ 0.5) is not empty and it wins more than 80 % of it (which drops
-//! duplicate queries of the same object).
+//! Preprocessing: resize long edge to 640 (bilinear), ImageNet normalize, zero-pad bottom/right
+//! to 640×640; outputs cropped to image region of 160×160. Post-processing: queries with best
+//! class prob > [`INSTANCE_THRESHOLD`] compete per cell by `score * mask_prob`; kept if mask
+//! (prob ≥ 0.5) is non-empty and wins > 80% of its area.
 //!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch EoMT code of Hugging Face Transformers (`models/eomt/modeling_eomt.py`,

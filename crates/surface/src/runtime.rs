@@ -1,18 +1,12 @@
-//! The live engine: input events in, [`Effect`]s out.
+//! Surface input runtime: input events -> [`Effect`]s.
 //!
 //! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: dial focus by key (the
 //! "adjustment dial toggle"), tool-following pages, the coalescing flush, echo suppression and
 //! Auto Sync's idle timeout come from TactileBridge (`ToolContextFolder`, `CaptureOneAdjustment`,
 //! `TipcBridgeService`).
 //!
-//! Time is passed in (milliseconds on any monotonic clock), so everything here is deterministic
-//! and testable. The host:
-//! 1. calls [`Runtime::set_context`] when what the app shows changes;
-//! 2. feeds surface input to [`Runtime::input`];
-//! 3. calls [`Runtime::flush`] every frame (and [`Runtime::interrupt`] when the active photo
-//!    changes or the app takes over the edit);
-//! 4. runs the effects: `Begin`/`End` bracket one undoable gesture, `Adjust` moves a value by a
-//!    delta, `Command` runs a command by id.
+//! Monotonic `ms` is passed in for determinism. Host loop: `set_context` -> `input` -> `flush`
+//! per frame (`interrupt` on photo switch / app takeover) -> execute `Effect`s.
 
 use std::collections::BTreeMap;
 

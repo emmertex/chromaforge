@@ -1,7 +1,3 @@
-//! The Edit panel's grading modes (Eboda, the Lightroom Classic panels; Witchcraft, the DaVinci
-//! Resolve style palettes): the `view.gradingMode` command, the header's segmented control, and
-//! that both modes edit the same photo settings.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -48,7 +44,7 @@ fn the_command_cycles_selects_and_rejects_unknown_modes() {
 #[test]
 fn the_settings_row_switches_modes_and_the_edit_header_stays_clear() {
     let mut h = demo();
-    // the switch lives in Settings ▸ General, not on the Edit panel's face
+
     assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("button:gradingMode-")), "no header toggle");
     h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "general".into() });
     h.settle(SETTLE);

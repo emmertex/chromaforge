@@ -1,15 +1,5 @@
-//! Audio output (L0): the single sound-card path the app uses (slideshow music, video playback),
-//! and [`AudioClock`], the device's position, which playback can follow instead of the system
-//! clock so pictures stay in step with the sound.
-//!
-//! On Linux and the BSDs sound goes to a PulseAudio server (PulseAudio, or PipeWire through
-//! `pipewire-pulse`) over its native protocol in pure Rust ([`pulse`]), in every build. On macOS
-//! and Windows every build plays through cpal (CoreAudio, WASAPI). Elsewhere the opt-in `audio-out`
-//! cargo feature adds cpal (on Linux it links the C library libasound, so there it is only a
-//! fallback when no PulseAudio server answers). With
-//! neither, [`CAN_PLAY`] is false and [`Output::start`] returns an error: callers play silently.
-//!
-//! Sources: own design (a sample counter advanced by the device callback).
+//! L0 audio output & monotonic device-driven [`AudioClock`].
+//! Linux/BSD: native PulseAudio ([`pulse`]) first, cpal fallback (with `audio-out` feature). macOS/Windows: cpal.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -20,8 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
 pub mod pulse;
 
-/// Whether this build has a sound path (PulseAudio / PipeWire on Linux and the BSDs, cpal on macOS /
-/// Windows or with the `audio-out` feature). Playing still needs a running server or device.
+/// Backend compiled in; runtime server/device still required.
 pub const CAN_PLAY: bool = cfg!(any(
     feature = "audio-out",
     target_os = "macos",
@@ -33,11 +22,10 @@ pub const CAN_PLAY: bool = cfg!(any(
     target_os = "openbsd"
 ));
 
-/// Fills an interleaved output buffer; called on the audio thread.
+/// Interleaved f32 output callback (audio thread).
 pub type Fill = Box<dyn FnMut(&mut [f32]) + Send>;
 
-/// Frames handed to the output device, as seconds. Clones share one counter; it only moves while
-/// the device pulls samples (a stalled or stopped stream freezes it), so it is monotonic.
+/// Monotonic device-driven frame clock; clones share one counter.
 #[derive(Clone, Debug)]
 pub struct AudioClock {
     frames: Arc<AtomicU64>,
@@ -45,7 +33,6 @@ pub struct AudioClock {
 }
 
 impl AudioClock {
-    /// A clock at `rate` frames per second, at zero.
     pub fn new(rate: u32) -> Self {
         Self { frames: Arc::new(AtomicU64::new(0)), rate: rate.max(1) }
     }
@@ -54,7 +41,6 @@ impl AudioClock {
         self.rate
     }
 
-    /// Count `frames` more as played.
     pub fn advance(&self, frames: u64) {
         let _ = self.frames.try_update(Ordering::Relaxed, Ordering::Relaxed, |f| Some(f.saturating_add(frames)));
     }
@@ -63,13 +49,11 @@ impl AudioClock {
         self.frames.load(Ordering::Relaxed)
     }
 
-    /// Seconds played since the clock started.
     pub fn seconds(&self) -> f64 {
         self.frames() as f64 / f64::from(self.rate)
     }
 }
 
-/// The default output device's preferred sample rate (None without a device or a sound path).
 pub fn default_rate() -> Option<u32> {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     if let Some(r) = pulse::default_rate() {
@@ -87,7 +71,7 @@ pub fn default_rate() -> Option<u32> {
     }
 }
 
-/// A stream playing on the default output device; dropping it stops the sound.
+/// Active output stream; stops on drop.
 pub struct Output {
     #[cfg(any(feature = "audio-out", target_os = "macos", target_os = "windows"))]
     _stream: Option<cpal::Stream>,
@@ -97,8 +81,7 @@ pub struct Output {
 }
 
 impl Output {
-    /// Start playing interleaved f32 at `rate` Hz with `channels` channels, pulling samples from
-    /// `fill` (which should write silence when it has nothing). Errors without the feature or a device.
+    /// Plays interleaved f32 at `rate` Hz, `channels` ch; `fill` should write silence when idle.
     pub fn start(rate: u32, channels: u16, fill: Fill) -> Result<Output, String> {
         if rate == 0 || channels == 0 {
             return Err(format!("audio output: invalid format ({rate} Hz, {channels} channels)"));
@@ -106,7 +89,7 @@ impl Output {
         let clock = AudioClock::new(rate);
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         let fill = {
-            // PulseAudio / PipeWire first; without a server, hand `fill` back for cpal (if built)
+            // PulseAudio first; recover `fill` for the cpal fallback.
             let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(fill)));
             let s2 = shared.clone();
             let relay: Fill = Box::new(move |out: &mut [f32]| {
@@ -172,7 +155,6 @@ impl Output {
         }
     }
 
-    /// The device clock of this stream.
     pub fn clock(&self) -> AudioClock {
         self.clock.clone()
     }

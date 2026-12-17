@@ -1,5 +1,3 @@
-//! The profile browser in a narrow right panel: names stay inside their cells (#1634).
-
 use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
@@ -25,7 +23,7 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         file: String::new(),
     });
     app.run("develop.profile", json!({"id": LONG_ID})).unwrap();
-    // every group open (only the applied profile's opens by itself, as in Lightroom Classic)
+
     for g in lcc_engine::presets::profile_groups() {
         app.ui.group_open.insert(format!("profile:{g}"), true);
     }
@@ -57,14 +55,14 @@ fn profile_names_stay_inside_their_cells_in_a_narrow_panel() {
     let width = 250.0;
     let (texts, widgets) = panel(width);
     let cell = widgets.iter().find(|(id, _)| id == &format!("profileCell:{LONG_ID}")).unwrap().1;
-    // the cell's name sits below its thumbnail; the header's copy is above every cell
+
     let name = texts.iter().find(|t| t.galley.job.text == LONG_NAME && t.pos.y >= cell.top()).unwrap();
     assert!(name.galley.elided, "a name wider than its cell is cut short");
     let bounds = name.visual_bounding_rect();
     assert!(bounds.left() >= cell.left() && bounds.right() <= cell.right(), "{bounds:?} spills out of {cell:?}");
     let applied = texts.iter().find(|t| t.galley.job.text == LONG_NAME && t.pos.y < cell.top()).unwrap();
     assert!(applied.visual_bounding_rect().right() <= width, "the applied profile's name leaves the panel");
-    // built-in names too: each one stays out of its neighbour's cell
+
     for p in lcc_engine::presets::PROFILES {
         let cell = widgets.iter().find(|(id, _)| id == &format!("profileCell:{}", p.id)).unwrap().1;
         let name = texts.iter().find(|t| t.galley.job.text == p.name && cell.contains(pos2(cell.center().x, t.pos.y))).unwrap();

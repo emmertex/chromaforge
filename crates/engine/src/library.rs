@@ -1,5 +1,5 @@
-//! A persistent library: a directory holding the catalog (op log + snapshot), user presets, the
-//! last view state and the preview cache.
+//! A persistent library: a directory holding the catalog (op log + snapshot), user presets, last view state and
+//! preview cache.
 //!
 //! ```text
 //! <Name> Library/
@@ -10,16 +10,17 @@
 //!   Originals/     (photos imported with "copy into library")
 //! ```
 //!
-//! The files live in [`Store`]s: a directory ([`FsStore`]) natively, or any other implementation
-//! via [`Session::open_library_in`] (the browser build keeps them in OPFS or IndexedDB).
+//! Files live in [`Store`]s: a directory ([`FsStore`]) natively, or any implementation via [`Session::open_library_in`]
+//! (the browser build uses OPFS or IndexedDB).
 //!
-//! Every top-level [`Session::execute`] persists the ops it produced (fsynced) before returning,
-//! so a crash loses at most the command in flight. When that write fails the command returns
-//! [`EngineError::NotSaved`]: its change stays applied in memory and queued, and every later save
-//! retries the queue ([`Session::unsaved`] reports it meanwhile), so nothing is lost once the
-//! disk is writable again. The log is compacted into a snapshot when it
-//! grows (see [`lcc_catalog::SnapshotPolicy`]; written by a worker thread on native, see
-//! [`lcc_catalog::journal`]) and on [`Session::close_library`].
+//! Every top-level [`Session::execute`] persists the ops it produced: with `wait_for_catalog_log` set (the control
+//! channel, the CLI) they are fsynced before it returns, so a crash loses at most the command in flight. Without it
+//! (the UI) `execute` returns once the log thread has the bytes, so a crash or power cut can lose what is still queued
+//! there; a failed write is learned at the next command or frame ([`Session::persist_if_dirty`]) and saved by a
+//! snapshot. On write failure the command returns [`EngineError::NotSaved`]: the change stays applied and
+//! queued, every later save retries the queue ([`Session::unsaved`] reports it meanwhile). The log is compacted into a
+//! snapshot when it grows (see [`lcc_catalog::SnapshotPolicy`]; worker thread on native, see [`lcc_catalog::journal`])
+//! and on [`Session::close_library`].
 
 use std::path::{Path, PathBuf};
 
@@ -27,12 +28,21 @@ use lcc_catalog::{FsStore, Journal, LibraryLock, LoadReport, Store};
 use lcc_develop::Preset;
 use serde::{Deserialize, Serialize};
 
+use crate::presets_save::Outcome;
+// (the limit `profileEdits` has, for presets.json's hidden-profile list and camera-body map too)
+use crate::profile_edits::MAX_ENTRIES as PROFILE_LIST_CAP;
 use crate::{EngineError, LibrarySource, Result, Selection, Session};
 
 /// The catalog migration (v3 → v4) running in this process, if any: what frontends show while
 /// [`migrate_library`] runs on a worker thread.
 pub fn migration_progress() -> Option<lcc_catalog::progress::MigrationProgress> {
     lcc_catalog::progress::migration()
+}
+
+/// How far the catalog being opened has come while its store is read (bytes, then photo records),
+/// if one is being read: what frontends show while a library opens on a worker thread.
+pub fn open_progress() -> Option<lcc_catalog::progress::OpenProgress> {
+    lcc_catalog::progress::opening()
 }
 
 /// Whether opening the library in `dir` first upgrades its catalog (a one-time step that takes
@@ -258,13 +268,13 @@ pub(crate) struct PresetsFile {
     pub profile_recent: Vec<String>,
     /// Profiles the Profile Manager hides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    profile_hidden: Vec<String>,
+    pub(crate) profile_hidden: Vec<String>,
     /// The Profile Manager's renames, regroupings, order and removed looks.
     #[serde(skip_serializing_if = "crate::profile_edits::ProfileEdits::is_empty")]
-    profile_edits: crate::profile_edits::ProfileEdits,
+    pub(crate) profile_edits: crate::profile_edits::ProfileEdits,
     /// Each camera body's camera profile.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    body_profiles: std::collections::BTreeMap<String, String>,
+    pub(crate) body_profiles: std::collections::BTreeMap<String, String>,
 }
 
 /// The state presets.json was last written (or read) from. Saving checks the preset list's
@@ -308,17 +318,32 @@ impl PresetsSaved {
 
     /// `s` changed its presets or profile lists since this state.
     pub(crate) fn differs(&self, s: &Session) -> bool {
-        self.generation != s.presets.generation()
-            || self.folders != s.preset_folders
-            || self.profile_favorites != s.profile_favorites
-            || self.profile_recent != s.profile_recent
-            || self.profile_hidden != s.profile_hidden
-            || self.profile_edits != s.profile_edits
-            || self.body_profiles != s.body_profiles
-            || self.at_import != s.preset_at_import
-            || self.hidden != s.preset_hidden
-            || self.builtin_names != s.preset_builtin_names
-            || self.builtin_groups != s.preset_builtin_groups
+        // (every field named: a field added to the struct fails to compile here until it is compared)
+        let PresetsSaved {
+            generation,
+            folders,
+            profile_favorites,
+            profile_recent,
+            profile_hidden,
+            profile_edits,
+            body_profiles,
+            at_import,
+            hidden,
+            builtin_names,
+            builtin_groups,
+            hash: _,
+        } = self;
+        *generation != s.presets.generation()
+            || *folders != s.preset_folders
+            || *profile_favorites != s.profile_favorites
+            || *profile_recent != s.profile_recent
+            || *profile_hidden != s.profile_hidden
+            || *profile_edits != s.profile_edits
+            || *body_profiles != s.body_profiles
+            || *at_import != s.preset_at_import
+            || *hidden != s.preset_hidden
+            || *builtin_names != s.preset_builtin_names
+            || *builtin_groups != s.preset_builtin_groups
     }
 }
 
@@ -367,6 +392,23 @@ struct ViewFile {
 }
 
 impl Library {
+    /// A presets.json save failed (`why`): presets count as unsaved; the frame loop retries after a backoff. Arms both,
+    /// for every writer of the file (saver thread, inline write).
+    fn presets_failed(&mut self, why: impl std::fmt::Display) {
+        self.presets_error = Some(format!("presets: {why}"));
+        self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
+    /// Take in what the catalog's log thread made durable since, and keep a write it failed as the library's unsaved
+    /// error (the ops it lost count in [`Journal::lost`] until a snapshot saves them). Natively an append only hands
+    /// its bytes over, so this is where a full disk or a dropped share is learned.
+    fn poll_log(&mut self) {
+        if let Err(e) = self.journal.check_log() {
+            self.last_error = Some(e.to_string());
+            self.unsaved_error = Some(e.to_string());
+        }
+    }
+
     /// A small file of the library's own (`people.json`): `None` when missing.
     pub(crate) fn read_file(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.files.read(name)
@@ -412,7 +454,6 @@ pub(crate) fn library_id(dir: &Path) -> String {
     }
 }
 
-/// The folder stamps of the last poll ([`crate::folder_watch`]).
 const FOLDER_STAMPS: &str = "folder-stamps.json";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -424,21 +465,14 @@ struct PrefsFile {
     last_export: Option<serde_json::Value>,
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
-    /// The user's export presets.
     export_presets: Vec<crate::export::ExportPreset>,
-    /// Print templates.
-    print_templates: Vec<crate::print::template::PrintTemplate>,
-    /// Print Template Browser folders, empty ones included.
-    print_template_folders: Vec<String>,
-    /// Metadata presets.
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
-    /// Filter presets.
     filter_presets: Vec<crate::cmd::filters::FilterPreset>,
-    /// Point-curve presets.
     curve_presets: Vec<crate::cmd::curves::CurvePreset>,
-    /// The crop tool's saved and hidden aspect ratios.
+    /// Crop tool's saved and hidden aspect ratios (`CropAspects` reads a wrong-shaped value as an empty list and
+    /// reports it: a damaged `cropAspects` never fails the whole file).
     crop_aspects: crate::cmd::crop_aspects::CropAspects,
     /// Mask effect presets.
     mask_effects: Vec<crate::cmd::mask_effects::MaskEffect>,
@@ -448,7 +482,6 @@ struct PrefsFile {
     label_sets: Vec<crate::cmd::manage::LabelSet>,
     /// File-name templates saved by name (Rename Photos, Export).
     naming_presets: Vec<crate::cmd::manage::NamingPreset>,
-    /// Imported LUT profiles.
     lut_profiles: Vec<crate::cmd::lut_profiles::LutProfile>,
     /// Keyword sets, the one in use, recent keywords.
     keyword_sets: Vec<crate::cmd::keywords::KeywordSet>,
@@ -457,7 +490,6 @@ struct PrefsFile {
     /// The single keyword shortcut of older libraries; read, written empty.
     keyword_shortcut: Option<String>,
     keyword_shortcuts: Vec<String>,
-    /// Develop defaults for imported photos.
     import: crate::import::ImportDefaults,
     /// The default camera profile per camera model (`""` = every camera; issue #723).
     camera_profile_defaults: std::collections::BTreeMap<String, String>,
@@ -481,14 +513,10 @@ struct PrefsFile {
     forget_local_days: Option<u32>,
     /// Preview store settings (standard size, 1:1 discard, previews built at import).
     previews: crate::cmd::previews::PreviewPrefs,
-    /// Slideshow playback settings.
-    slideshow: crate::slideshow::PlaybackSettings,
-    /// Slideshow slide layout (margins, options, backdrop).
-    slide_layout: crate::slide::SlideSettings,
-    /// Slideshow overlays.
-    slide_overlays: crate::slide_overlay::OverlaySettings,
-    /// Slideshow intro and ending screens.
-    slide_titles: crate::slide_title::TitleSettings,
+    /// The retired slideshow settings and print dialog templates, kept as read ([`crate::slideshow_legacy`]); never
+    /// made anew.
+    #[serde(flatten)]
+    legacy: crate::slideshow_legacy::LegacyStored,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`).
     hold_view: bool,
     /// Folder polling (issue #123).
@@ -500,6 +528,14 @@ struct PrefsFile {
     /// What dialogs remember (while the library keeps its own; else in the app store).
     #[serde(skip_serializing_if = "crate::app_store::DialogMemory::is_default", deserialize_with = "crate::app_store::lenient_dialogs")]
     dialogs: crate::app_store::DialogMemory,
+}
+
+impl Library {
+    /// The retired slideshow and print-dialog values this library's own `prefs.json` held when it was opened, as read
+    /// (while the app store holds them they are written back unchanged): [`Session::legacy_slideshow_sources`].
+    pub(crate) fn frozen_legacy(&self) -> crate::slideshow_legacy::LegacyStored {
+        crate::slideshow_legacy::LegacyStored::from_keys(&self.frozen)
+    }
 }
 
 /// The keys of `store`'s prefs.json the app store holds, as they are on disk.
@@ -517,11 +553,12 @@ fn read_frozen(store: &mut dyn Store) -> serde_json::Map<String, serde_json::Val
     frozen
 }
 
-pub(crate) fn presets_json(s: &Session) -> String {
+/// Text of presets.json. An error means don't write (never an empty file in its place).
+pub(crate) fn presets_json(s: &Session) -> Result<String> {
     #[cfg(test)]
     PRESETS_SERIALIZED.with(|c| c.set(c.get() + 1));
     // (borrowed: the 10 000+ presets of an imported collection are not copied to be written)
-    crate::presets_save::Snapshot::of(s).json()
+    crate::presets_save::Snapshot::of(s).json().map_err(|e| EngineError::Other(format!("presets.json could not be serialized: {e}")))
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -536,7 +573,6 @@ fn poll_compaction(lib: &mut Library) {
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `a` and `b` name the same directory.
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -696,6 +732,20 @@ impl OpenStages {
 }
 
 impl Session {
+    /// A library was opened: it is a new identity for the jobs that remember which library they
+    /// started in, and what the previous library's Immich downloads were doing is forgotten (their
+    /// photo ids mean other photos now).
+    pub(crate) fn renew_library_identity(&mut self) {
+        self.library_identity = std::sync::Arc::new(());
+        // The Immich download state lives in `remote`, which the web build does not have.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.remote.fetching.clear();
+            self.remote.fetch_errors.clear();
+            self.remote.versions.clear();
+        }
+    }
+
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
     /// photo galleries took for the person's photos: issues #610, #1066), once for a cache
     /// folder that was not made or tidied by this build yet. On a thread of its own, with a row
@@ -831,6 +881,7 @@ impl Session {
         self.settle_sidecar_writes()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
+        self.media.thumb_dir = on_disk.then(|| crate::smart::thumb_dir(&dir));
         // a damaged catalog-settings.json is set aside here, before anything else reads it, so
         // the user is told (the defaults of a new library, backups on, stand in)
         #[cfg(not(target_arch = "wasm32"))]
@@ -849,6 +900,8 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         self.faces.library_changed();
         self.ml.library_changed();
+        // (written for the old library; the new one's is loaded at its first use)
+        self.skips.library_changed();
         let mut stages = OpenStages::start();
         let (mut journal, mut catalog, report) = match loaded {
             Some(l) => l,
@@ -918,19 +971,46 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
-        self.print_templates = prefs.print_templates;
-        self.print_template_folders = prefs.print_template_folders;
-        crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
-        self.curve_presets = prefs.curve_presets;
-        self.crop_aspects = prefs.crop_aspects.sanitized();
+        // saved lists as the commands could have made them: anything else a hand-edited/newer file holds is left out
+        // and said (the next prefs.json save writes the lists without it)
+        let curves = crate::cmd::curves::sanitize_presets(prefs.curve_presets);
+        if !curves.dropped.is_empty() || curves.adjusted > 0 {
+            let said = curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ");
+            log::warn!("library: prefs.json: {} curve preset(s) left out, {} adjusted: {said}", curves.dropped.len(), curves.adjusted);
+            settings.warnings.push(format!(
+                "prefs.json: {} curve preset(s) were left out and {} adjusted ({said}); the next save writes the list without them.",
+                curves.dropped.len(),
+                curves.adjusted
+            ));
+        }
+        self.curve_presets = curves.presets;
+        let (aspects, dropped) = prefs.crop_aspects.sanitize();
+        if !dropped.is_empty() {
+            let said = dropped.iter().take(5).map(|d| format!("{} {:?}: {}", d.list, d.what, d.reason.describe())).collect::<Vec<_>>().join("; ");
+            log::warn!("library: prefs.json: {} crop aspect entr(ies) left out: {said}", dropped.len());
+            settings.warnings.push(format!(
+                "prefs.json: {} crop aspect entr(ies) were left out ({said}); the next save writes the lists without them.",
+                dropped.len()
+            ));
+        }
+        self.crop_aspects = aspects;
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
+        let naming_read = prefs.naming_presets.len();
         self.naming_presets =
             prefs.naming_presets.into_iter().filter(|p| !p.name.trim().is_empty()).take(crate::cmd::manage::MAX_NAMING_PRESETS).collect();
+        if self.naming_presets.len() < naming_read {
+            let cut = naming_read - self.naming_presets.len();
+            log::warn!("library: prefs.json: {cut} file-name template(s) without a name or past the limit were left out");
+            settings.warnings.push(format!(
+                "prefs.json: {cut} file-name template(s) were left out (no name, or more than {}); the next save writes the list without them.",
+                crate::cmd::manage::MAX_NAMING_PRESETS
+            ));
+        }
         self.lut_profiles = prefs.lut_profiles;
         self.lut_profiles_unloaded = crate::cmd::lut_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
         self.keyword_sets = prefs.keyword_sets;
@@ -956,16 +1036,20 @@ impl Session {
             // the catalog's own settings hold them (catalog-settings.json); prefs.json only for
             // libraries written before they moved, migrated on the next save
             let cs = lcc_catalog::library::CatalogSettings::load(&dir);
-            if let Some(v) = cs.previews.and_then(|v| serde_json::from_value(v).ok()) {
-                self.preview_prefs = v;
+            match cs.previews.map(serde_json::from_value) {
+                Some(Ok(v)) => self.preview_prefs = v,
+                Some(Err(e)) => {
+                    log::warn!("library: catalog-settings.json: previews: {e}");
+                    settings.warnings.push(format!(
+                        "catalog-settings.json: the preview settings couldn't be read ({e}); the ones in prefs.json, or the defaults, are used, and the next save replaces them."
+                    ));
+                }
+                None => {}
             }
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
         crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
-        self.slideshow = prefs.slideshow.sanitized();
-        self.slide_layout = prefs.slide_layout.sanitized();
-        self.slide_overlays = prefs.slide_overlays.sanitized();
-        self.slide_titles = prefs.slide_titles.sanitized();
+        self.set_legacy_stored(prefs.legacy.clone());
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lcc_catalog::DEFAULT_FORGET_DAYS);
         self.hold_view = prefs.hold_view;
         self.dialogs = prefs.dialogs.clone();
@@ -986,30 +1070,52 @@ impl Session {
         }
         self.start_smart_scan();
         // presets
-        if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
-            self.preset_folders = f.folders;
-            self.preset_at_import = f.at_import;
-            self.preset_hidden = f.hidden;
-            self.preset_builtin_names = f.builtin_names;
-            self.preset_builtin_groups = f.builtin_groups;
-            for p in &mut self.presets {
-                p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
-            }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
-                }
-            }
-            self.apply_builtin_edits();
-            let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
-            self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
-            self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
-            // (a hidden id this build doesn't know is kept: a LUT folder may come back)
-            self.profile_hidden = f.profile_hidden.into_iter().take(10_000).collect();
-            self.profile_edits = f.profile_edits.bounded();
-            self.body_profiles = f.body_profiles.into_iter().take(10_000).collect();
+        // Nothing of a previously closed library is this one's: the list starts from the built-in presets; a library
+        // with no presets.json (new) or an unreadable one has the defaults, as its prefs.json does. (App-store mode:
+        // the store's list replaces this one below.)
+        self.presets = crate::presets::PresetList::new(crate::presets::builtin());
+        let f = settings.read::<PresetsFile>(files.as_mut(), "presets.json").unwrap_or_default();
+        self.preset_folders = f.folders;
+        self.preset_at_import = f.at_import;
+        self.preset_hidden = f.hidden;
+        self.preset_builtin_names = f.builtin_names;
+        self.preset_builtin_groups = f.builtin_groups;
+        for p in &mut self.presets {
+            p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
         }
+        let left_out = crate::presets::add_user_presets(&mut self.presets, f.user);
+        if left_out > 0 {
+            log::warn!("library: presets.json: {left_out} user preset(s) share the id of a built-in preset and are left out");
+            settings.warnings.push(format!(
+                "presets.json: {left_out} of your presets have the id of a built-in preset and were left out; the next save writes the list without them."
+            ));
+        }
+        self.apply_builtin_edits();
+        let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
+        self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
+        self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
+        // (a hidden id this build doesn't know is kept: a LUT folder may come back)
+        let (hidden, body_profiles) = (f.profile_hidden.len(), f.body_profiles.len());
+        // (the limit `profileEdits` has: a hand-edited file can't grow these lists without bound either)
+        self.profile_hidden = f.profile_hidden.into_iter().take(PROFILE_LIST_CAP).collect();
+        let edits_read = f.profile_edits.clone();
+        let edits = f.profile_edits.bounded();
+        self.body_profiles = f.body_profiles.into_iter().take(PROFILE_LIST_CAP).collect();
+        // (cut to the limits as before; said, since the next save writes the cut lists back)
+        for (what, read, kept) in [("profileHidden", hidden, self.profile_hidden.len()), ("bodyProfiles", body_profiles, self.body_profiles.len())] {
+            if read > kept {
+                log::warn!("library: presets.json: {what} lists {read} entries; the first {kept} are kept");
+                settings.warnings.push(format!("presets.json: {what} lists {read} entries; only the first {kept} are kept."));
+            }
+        }
+        if edits != edits_read {
+            log::warn!("library: presets.json: profileEdits held entries past its limits or without a name; they were dropped");
+            settings.warnings.push(
+                "presets.json: profileEdits held entries without a name, past its limit or out of order; they were left out, and the next save writes the list without them."
+                    .to_string(),
+            );
+        }
+        self.profile_edits = edits;
         stages.mark("settings + presets");
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
@@ -1137,7 +1243,7 @@ impl Session {
         // an import still being finished when the app closed picks up where it stopped
         self.load_finishing();
         stages.mark("unfinished import");
-        self.library_identity = std::sync::Arc::new(());
+        self.renew_library_identity();
         stages.report();
         Ok(())
     }
@@ -1219,12 +1325,9 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
-        if self.pending_log.is_empty()
-            && let Err(e) = lib.journal.check_log()
-        {
-            // a log write on its thread failed: the snapshot below saves what it lost
-            lib.last_error = Some(e.to_string());
-            lib.unsaved_error = Some(e.to_string());
+        if self.pending_log.is_empty() {
+            // a log write on its thread may have failed: the snapshot below saves what it lost
+            lib.poll_log();
         }
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
@@ -1253,13 +1356,24 @@ impl Session {
             }
             return Ok(());
         }
-        // a background save that failed: the presets count as unsaved and are saved again now
-        if let Some(e) = self.presets_save_failed()
-            && let Some(lib) = self.library.as_mut()
-        {
-            log::error!("library: presets: {e}");
-            lib.presets_error = Some(format!("presets: {e}"));
-            lib.presets_saved = PresetsSaved::default();
+        // background saves' outcome: a failed one makes presets unsaved (saved again below, backing off); only a write
+        // that landed makes them saved again
+        match self.presets_save_outcome() {
+            Some(Outcome::Failed(e)) => {
+                if let Some(lib) = self.library.as_mut() {
+                    log::error!("library: presets: {e}");
+                    lib.presets_failed(e);
+                    lib.presets_saved = PresetsSaved::default();
+                }
+            }
+            Some(Outcome::Saved) => {
+                if let Some(lib) = self.library.as_mut()
+                    && lib.presets_error.take().is_some()
+                {
+                    log::info!("library: presets written to disk");
+                }
+            }
+            None => {}
         }
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
@@ -1274,14 +1388,24 @@ impl Session {
                 let mut state = PresetsSaved::state_of(self);
                 state.hash = known;
                 if let Some(lib) = self.library.as_mut() {
+                    // (`presets_error` stays: only the saver reporting a landed write clears it; a failure of this
+                    // save sets it on the next persist)
                     lib.presets_saved = state;
-                    // (a failure of this save sets it again on the next persist)
-                    lib.presets_error = None;
                 }
                 return Ok(());
             }
         }
-        let presets = presets_json(self);
+        let presets = match presets_json(self) {
+            Ok(p) => p,
+            Err(e) => {
+                // never an empty file over the one on disk: unsaved, retried like a failed write
+                log::error!("library: presets: {e}");
+                if let Some(lib) = self.library.as_mut() {
+                    lib.presets_failed(e);
+                }
+                return Ok(());
+            }
+        };
         let mut state = PresetsSaved::state_of(self);
         state.hash = bytes_hash(presets.as_bytes());
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
@@ -1292,13 +1416,16 @@ impl Session {
             // the state stays stale: retried by the next command and the frame loop (backing off);
             // meanwhile the presets count as unsaved, so the UI warns and a backup refuses
             log::error!("library: presets: {e}");
-            lib.presets_error = Some(format!("presets: {e}"));
-            lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            lib.presets_failed(e);
         } else {
             if lib.presets_error.take().is_some() {
                 log::info!("library: presets written to disk");
             }
             lib.presets_saved = state;
+            // the file now holds these bytes: the saver's cached hash of an earlier write is stale
+            if let Some(saver) = self.presets_saver.as_ref() {
+                saver.forget_hashes();
+            }
         }
         Ok(())
     }
@@ -1307,9 +1434,34 @@ impl Session {
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
-        let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some());
-        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved) && !backing_off {
+        // A log write that failed on the log thread after the last command is learned here, not only by the next
+        // command (after the user's last edit nothing else would poll it).
+        if !backing_off
+            && self.pending_log.is_empty()
+            && let Some(lib) = self.library.as_mut()
+        {
+            lib.poll_log();
+        }
+        // ops a failed log write lost wait for a snapshot (written by `persist`)
+        let log_lost = self.library.as_ref().is_some_and(|l| l.journal.lost() > 0);
+        // (also when a background save has news: a failure must be seen without waiting for a command)
+        let presets_unsaved = self.library.as_ref().is_some_and(|l| l.presets_error.is_some()) || self.presets_save_outcome_ready();
+        if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_lost) && !backing_off {
+            // (the pause of an earlier failed attempt at saving lost ops is over: a success must clear the error)
+            if log_lost
+                && self.pending_log.is_empty()
+                && let Some(lib) = self.library.as_mut().filter(|l| l.presets_error.is_none())
+            {
+                lib.retry_at = None;
+            }
             let _ = self.persist();
+            // lost ops the snapshot could not save: retry after a pause, not on every frame (a snapshot of the whole
+            // catalog)
+            if let Some(lib) = self.library.as_mut()
+                && lib.journal.lost() > 0
+            {
+                lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            }
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
@@ -1336,9 +1488,11 @@ impl Session {
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
     pub fn unsaved(&self) -> Option<(usize, &str)> {
         let lib = self.library.as_ref()?;
-        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        // ops a failed log write lost count too, until a snapshot saves them: their queue was already cleared
+        let lost = usize::try_from(lib.journal.lost()).unwrap_or(usize::MAX);
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty() || lost > 0);
         let presets = lib.presets_error.as_deref();
-        let n = ops.map_or(0, |_| self.pending_log.len()) + usize::from(presets.is_some());
+        let n = ops.map_or(0, |_| self.pending_log.len().saturating_add(lost)).saturating_add(usize::from(presets.is_some()));
         ops.or(presets).map(|why| (n, why))
     }
 
@@ -1346,7 +1500,10 @@ impl Session {
     ///
     /// The snapshot is written even when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued.
+    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued. Also fails, without
+    /// closing anything (library stays open, log made durable), when a background presets.json save still runs after
+    /// the wait: presets may not be on disk and a second write from here could publish a half-written file. Closing
+    /// again once it ends works.
     pub fn close_library(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
@@ -1355,17 +1512,41 @@ impl Session {
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
         self.ml.save_store_now();
+        // and what the background jobs learned they can't do (issue #2236)
+        self.skips.save();
         // the device-sync replica of this catalogue is written now, not on the next tick
         #[cfg(not(target_arch = "wasm32"))]
         crate::device_sync::flush(self);
         let persisted = self.persist();
         // a presets.json save on its way finishes first (it is this library's), and a failed one
         // is made here, in the close
-        self.flush_presets();
-        if self.presets_saver.is_some() {
+        let flushed = self.flush_presets();
+        if self.presets_saver.is_some() && flushed {
             let saves = std::mem::replace(&mut self.background_saves, false);
             let _ = self.persist();
             self.background_saves = saves;
+        } else if self.presets_saver.is_some() {
+            // Still writing after the wait: no second write (could publish a half-written file); newest presets may not
+            // be on disk: unsaved, and said. The library is NOT closed (no closing snapshot, identity stays, the
+            // saver's cached hashes/outcome stay with it): callers read an error as "still open" (switching libraries,
+            // renaming the catalog), and the outcome reaches this library's next persist, not the next library's. The
+            // log is only made durable, as for an error at quit.
+            let why = "presets: the background save was still running when the library closed; the newest presets may not be on disk";
+            let mut text = why.to_string();
+            if let Err(EngineError::NotSaved(e)) = &persisted {
+                text = format!("{e}; {why}");
+            }
+            if let Some(lib) = self.library.as_mut() {
+                lib.presets_error = Some(why.to_string());
+                if let Err(e) = lib.journal.flush() {
+                    log::error!("library: closing: the catalog log could not be flushed: {e}");
+                }
+            }
+            return Err(EngineError::NotSaved(text));
+        }
+        if let Some(saver) = self.presets_saver.as_ref() {
+            // the saver outlives this library: a library opened next must not trust what it cached
+            saver.forget_hashes();
         }
         self.save_view();
         let unlogged = if persisted.is_err() { self.pending_log.len() as u64 } else { 0 };
@@ -1395,7 +1576,7 @@ impl Session {
             (_, Err(s)) => Err(s.into()),
         };
         if result.is_ok() {
-            self.library_identity = std::sync::Arc::new(());
+            self.renew_library_identity();
         }
         result
     }
@@ -1473,16 +1654,27 @@ impl Session {
         lib.files.write_atomic(FOLDER_STAMPS, &v).map_err(|e| EngineError::Other(format!("{FOLDER_STAMPS}: {e}")))
     }
 
-    /// Save the library preferences (no-op for in-memory sessions).
+    /// Save the library preferences (no-op for in-memory sessions). Both writes are made regardless of the first; if
+    /// both fail the library's own file's error is returned and the app store's is logged.
     pub fn save_prefs(&mut self) -> Result<()> {
         let store = self.save_app_store();
-        let v = serde_json::to_value(PrefsFile {
+        match (self.write_prefs_file(), store) {
+            (Err(e), Err(s)) => {
+                log::error!("store: {s}");
+                Err(e)
+            }
+            (Err(e), Ok(())) => Err(e),
+            (Ok(()), store) => store,
+        }
+    }
+
+    /// prefs.json (and the previews in the catalog's settings) of the open library.
+    fn write_prefs_file(&mut self) -> Result<()> {
+        let prefs = PrefsFile {
             xmp: self.xmp,
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
-            print_templates: self.print_templates.clone(),
-            print_template_folders: self.print_template_folders.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),
@@ -1508,18 +1700,17 @@ impl Session {
             forget_local_days: Some(self.forget_local_days),
             // on disk they live in the catalog's settings (below)
             previews: if self.library.as_ref().is_some_and(|l| l.on_disk) { Default::default() } else { self.preview_prefs },
-            slideshow: self.slideshow.clone(),
-            slide_layout: self.slide_layout.clone(),
-            slide_overlays: self.slide_overlays.clone(),
-            slide_titles: self.slide_titles.clone(),
+            legacy: self.legacy_stored(),
             hold_view: self.hold_view,
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),
             dialogs: self.dialogs.clone(),
-        });
+        };
+        let serialize = |e: serde_json::Error| EngineError::Other(format!("prefs: couldn't be serialized: {e}"));
+        let v = serde_json::to_value(prefs).map_err(serialize)?;
         // while the app store holds them, the library's own copies are written back as read
         let v = match (v, self.library.as_ref()) {
-            (Ok(serde_json::Value::Object(mut map)), Some(lib)) if !lib.own_store => {
+            (serde_json::Value::Object(mut map), Some(lib)) if !lib.own_store => {
                 for k in crate::app_store::SHARED_PREFS_KEYS {
                     match lib.frozen.get(k) {
                         Some(old) => map.insert(k.to_string(), old.clone()),
@@ -1529,26 +1720,22 @@ impl Session {
                 // auto import stays with the library
                 let mut import = lib.frozen.get("import").cloned().unwrap_or_else(|| serde_json::json!({}));
                 if let serde_json::Value::Object(im) = &mut import {
-                    im.insert("autoFolder".into(), serde_json::to_value(&self.import_defaults.auto_folder).unwrap_or_default());
+                    im.insert("autoFolder".into(), serde_json::to_value(&self.import_defaults.auto_folder).map_err(serialize)?);
                     im.insert("autoCopy".into(), serde_json::Value::Bool(self.import_defaults.auto_copy));
                     im.insert("autoPaused".into(), serde_json::Value::Bool(self.import_defaults.auto_paused));
-                    im.insert("autoOptions".into(), serde_json::to_value(&self.import_defaults.auto_options).unwrap_or_default());
-                    im.insert("autoAlbum".into(), serde_json::to_value(&self.import_defaults.auto_album).unwrap_or_default());
+                    im.insert("autoOptions".into(), serde_json::to_value(&self.import_defaults.auto_options).map_err(serialize)?);
+                    im.insert("autoAlbum".into(), serde_json::to_value(&self.import_defaults.auto_album).map_err(serialize)?);
                 }
                 map.insert("import".into(), import);
-                serde_json::to_vec_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+                serde_json::to_vec_pretty(&serde_json::Value::Object(map)).map_err(serialize)?
             }
-            (Ok(v), _) => serde_json::to_vec_pretty(&v).unwrap_or_default(),
-            (Err(_), _) => Vec::new(),
+            (v, _) => serde_json::to_vec_pretty(&v).map_err(serialize)?,
         };
-        let Some(lib) = self.library.as_mut() else { return store };
-        if v.is_empty() {
-            return Err(EngineError::Other("prefs: couldn't be serialized".into()));
-        }
+        let Some(lib) = self.library.as_mut() else { return Ok(()) };
         #[cfg(not(target_arch = "wasm32"))]
         if lib.on_disk {
             let mut cs = lcc_catalog::library::CatalogSettings::load(&lib.dir);
-            let v = serde_json::to_value(self.preview_prefs).ok();
+            let v = Some(serde_json::to_value(self.preview_prefs).map_err(serialize)?);
             if cs.previews != v {
                 cs.previews = v;
                 cs.save(&lib.dir).map_err(|e| EngineError::Other(format!("catalog settings: {e}")))?;
@@ -1559,8 +1746,7 @@ impl Session {
                 "prefs: prefs.json couldn't be read when the library opened, so it isn't overwritten; reopen the library to save preferences".into(),
             ));
         }
-        lib.files.write_atomic("prefs.json", &v).map_err(|e| EngineError::Other(format!("prefs: {e}")))?;
-        store
+        lib.files.write_atomic("prefs.json", &v).map_err(|e| EngineError::Other(format!("prefs: {e}")))
     }
 
     /// Warnings about the open library not handed out yet: its settings files, and a lock that
@@ -1878,6 +2064,25 @@ fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<Stri
 /// delete them). The likely cause is a version of the app that wrote something this one can't read.
 fn unreadable_notice(report: &LoadReport) -> Option<String> {
     let n = report.unreadable;
+    // records that failed their checksum were damaged on disk (or by a copy): no other version of the app reads them
+    if report.checksum_failed > 0 {
+        let d = report.checksum_failed;
+        let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
+        let damaged = if d == n {
+            if d == 1 { "It failed its checksum".to_string() } else { "They failed their checksums".to_string() }
+        } else {
+            format!("{d} of them failed {} checksum{}", if d == 1 { "its" } else { "their" }, if d == 1 { "" } else { "s" })
+        };
+        return Some(format!(
+            "{what} in this library's catalog could not be read, so the photos, collections or other items {} are left out \
+             of what the library shows. {damaged}: the catalog file was damaged on disk, so what {} would be wrong. \
+             Nothing was repaired or deleted, and the catalog is not optimised while this lasts. Restore the catalog \
+             from a backup (and check the disk it is on); importing from this library into a new one also brings across \
+             everything that can still be read.",
+            if n == 1 { "it holds" } else { "they hold" },
+            if d == 1 { "it holds" } else { "they hold" },
+        ));
+    }
     (n > 0).then(|| {
         let what = if n == 1 { "1 record".to_string() } else { format!("{n} records") };
         format!(
@@ -1969,6 +2174,18 @@ mod resolve_tests {
         assert!(one.starts_with("1 record ") && one.contains("not optimised") && one.contains("backup"), "{one}");
         let many = unreadable_notice(&r(12)).unwrap();
         assert!(many.starts_with("12 records ") && many.contains("delete them"), "{many}");
+    }
+
+    /// Issue #1903: records that failed their checksum are said as damage on disk (not another version of the app), with
+    /// the way out: a backup, or importing what can still be read.
+    #[test]
+    fn records_that_failed_their_checksum_are_said_as_damage_on_disk() {
+        let r = |unreadable, checksum_failed| LoadReport { unreadable, checksum_failed, ..Default::default() };
+        let one = unreadable_notice(&r(1, 1)).unwrap();
+        assert!(one.starts_with("1 record ") && one.contains("It failed its checksum") && one.contains("damaged on disk"), "{one}");
+        assert!(one.contains("backup") && one.contains("importing") && !one.contains("another version"), "{one}");
+        let some = unreadable_notice(&r(5, 2)).unwrap();
+        assert!(some.starts_with("5 records ") && some.contains("2 of them failed their checksums"), "{some}");
     }
 
     /// `--library <dir>/catalog.snap` failed with the OS's "File exists" (creating a folder over

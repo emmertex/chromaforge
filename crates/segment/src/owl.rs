@@ -1,21 +1,8 @@
-//! OWLv2 (Google, 2023: open-vocabulary object detection) in pure Rust: boxes around what a
-//! text names ("car", "wedding dress"), the first half of Describe without SAM 3. The boxes then
-//! go to SAM 2.1 as box prompts ([`crate::describe`]), which turns each into a mask.
-//!
-//! The image path: the photo padded to a square (black, bottom and right) and resized to
-//! 960 × 960 ([`preprocess`]), a CLIP ViT-B/16 over the 60 × 60 patches, each patch token
-//! multiplied by the class token and normalized; per patch, a box (`box_head` plus a bias that
-//! centres it on the patch) and a class embedding (`class_head`). That is computed once per photo
-//! ([`Owl::encode`]); a text query then costs the 12-layer CLIP text encoder over 16 tokens and a
-//! dot product per patch ([`Owl::detect`]).
-//!
 //! The weights are `google/owlv2-base-patch16-ensemble` (Apache-2.0) in Hugging Face format, read
-//! from the folder they were downloaded to ([`Owl::load`]).
-//!
+
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
-//! the Python/PyTorch OWLv2 code of Hugging Face Transformers (`models/owlv2/modeling_owlv2.py`,
+
 //! `image_processing_owlv2.py`, `processing_owlv2.py`), Copyright The HuggingFace Team and
-//! Google; translated to Rust and restructured. See NOTICE.
 
 use std::path::Path;
 
@@ -26,10 +13,9 @@ use crate::feat::{Act, Dense, Params, add_assign, layer_norm, sigmoid};
 use crate::tokenizer::{EOS, Tokenizer};
 use crate::{Error, Result, WEIGHTS_FILE, weights::Weights};
 
-/// Side of the square model input.
 pub const OWL_INPUT: usize = 960;
 const PATCH: usize = 16;
-/// Patches per side (60).
+
 pub const OWL_GRID: usize = OWL_INPUT / PATCH;
 const V_HIDDEN: usize = 768;
 const V_HEADS: usize = 12;
@@ -37,31 +23,26 @@ const V_LAYERS: usize = 12;
 const T_HIDDEN: usize = 512;
 const T_HEADS: usize = 8;
 const T_LAYERS: usize = 12;
-/// Tokens of a text query (the tokenizer's `model_max_length`).
+
 const T_CONTEXT: usize = 16;
-/// The tokenizer's padding token (`!`).
+
 const T_PAD: u32 = 0;
 const VOCAB: usize = 49408;
 const EPS: f32 = 1e-5;
-/// CLIP's channel means and standard deviations (the OWLv2 processor's).
+
 pub const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 pub const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_1];
-/// The padding's value (0..1): the processor pads with zeros, before normalizing.
+
 const PAD: f32 = 0.0;
-/// Most queries one description is split into.
+
 pub const MAX_QUERIES: usize = 8;
 
-/// The model folder's files.
 pub const OWL_FILES: [&str; 4] = [WEIGHTS_FILE, "config.json", "vocab.json", "merges.txt"];
 
-/// Whether `dir` holds an OWLv2 checkpoint (weights, a `config.json` of `model_type` `owlv2`, and
-/// the tokenizer's `vocab.json` and `merges.txt`).
 pub fn is_owl_dir(dir: &Path) -> bool {
     crate::dino::is_model_dir(dir, "owlv2") && dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file()
 }
 
-/// One box the detector found: `rect` = (x0, y0, x1, y1) normalized to the image (0..1),
-/// `score` 0..1, `query` the index of the query it matched best.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Detection {
     pub rect: [f32; 4],
@@ -69,8 +50,6 @@ pub struct Detection {
     pub query: usize,
 }
 
-/// The queries in a description: comma- or semicolon-separated phrases, trimmed, empty ones and
-/// repeats dropped, at most [`MAX_QUERIES`] ("car, road" → `["car", "road"]`).
 pub fn queries(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for q in text.split([',', ';']) {
@@ -82,14 +61,10 @@ pub fn queries(text: &str) -> Vec<String> {
     out
 }
 
-/// What the text encoder sees for a query: the phrase in the prompt the OWL models were shown
-/// with ("a photo of a car").
 fn prompt(query: &str) -> String {
     format!("a photo of a {query}")
 }
 
-/// The detections to keep: those scoring at least `threshold`, strongest first, dropping any that
-/// overlaps a stronger one by more than `iou`, at most `max`.
 pub fn select(mut dets: Vec<Detection>, threshold: f32, iou: f32, max: usize) -> Vec<Detection> {
     dets.retain(|d| d.score.is_finite() && d.score >= threshold && d.rect.iter().all(|v| v.is_finite()) && area(d.rect) > 0.0);
     dets.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -109,16 +84,12 @@ fn area(r: [f32; 4]) -> f32 {
     (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
 }
 
-/// Intersection over union of two (x0, y0, x1, y1) boxes.
 pub fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     let inter = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
     let union = area(a) + area(b) - inter;
     if union > 0.0 { inter / union } else { 0.0 }
 }
 
-/// The bias that centres each patch's box on it: logits of the patch's corner coordinates
-/// (`k / grid`, k = 1..grid) and of the patch size (`compute_box_bias`); `[grid², 4]` as
-/// (cx, cy, w, h), row-major over (y, x).
 pub fn box_bias(grid: usize) -> Vec<f32> {
     let logit = |v: f32| (v + 1e-4).ln() - (1.0 - v + 1e-4).ln();
     let g = grid.max(1) as f32;
@@ -132,8 +103,6 @@ pub fn box_bias(grid: usize) -> Vec<f32> {
     out
 }
 
-/// A predicted box (cx, cy, w, h over the padded square, 0..1) as (x0, y0, x1, y1) normalized to
-/// the `w × h` image that was padded to `side` (bottom and right), clipped to it.
 pub fn unpad_box(b: [f32; 4], w: usize, h: usize, side: usize) -> [f32; 4] {
     let (sx, sy) = (side as f32 / w.max(1) as f32, side as f32 / h.max(1) as f32);
     let (hw, hh) = (b[2] / 2.0, b[3] / 2.0);
@@ -141,10 +110,6 @@ pub fn unpad_box(b: [f32; 4], w: usize, h: usize, side: usize) -> [f32; 4] {
     [c((b[0] - hw) * sx), c((b[1] - hh) * sy), c((b[0] + hw) * sx), c((b[1] + hh) * sy)]
 }
 
-/// Taps of one output sample along an axis of the padded square (`side` samples) resized to
-/// `OWL_INPUT`: a Gaussian anti-aliasing filter (σ = (factor − 1) / 2, truncated at 4σ, mirrored
-/// at the edges) followed by linear interpolation at the half-pixel-centred position, as the
-/// processor's `resize` (`scipy.ndimage.gaussian_filter` + `zoom(order=1, grid_mode=True)`).
 fn taps(side: usize, out: usize) -> Vec<Vec<(usize, f32)>> {
     let f = side as f64 / out.max(1) as f64;
     let sigma = ((f - 1.0) / 2.0).max(0.0);
@@ -153,7 +118,7 @@ fn taps(side: usize, out: usize) -> Vec<Vec<(usize, f32)>> {
     let sum: f64 = g.iter().sum();
     g.iter_mut().for_each(|v| *v /= sum.max(f64::MIN_POSITIVE));
     let n = side as isize;
-    // scipy's "mirror": d c b | a b c d | c b a
+
     let mirror = |i: isize| -> usize {
         if n <= 1 {
             return 0;
@@ -181,9 +146,6 @@ fn taps(side: usize, out: usize) -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
-/// An 8-bit RGB image (`w × h`, row-major) as OWLv2's input: scaled to 0..1, padded to a square
-/// with black ([`PAD`], bottom and right), resized to 960 × 960 with anti-aliasing, normalized with CLIP's
-/// means and deviations, channel-first. Returns the pixels and the padded square's side.
 pub fn preprocess(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize)> {
     let n = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or_else(|| Error::Message("image too large".into()))?;
     if w == 0 || h == 0 || rgb.len() < n {
@@ -194,7 +156,7 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize)> {
     let px = |x: usize, y: usize, c: usize| -> f32 {
         if x < w && y < h { f32::from(rgb.get((y * w + x) * 3 + c).copied().unwrap_or(0)) / 255.0 } else { PAD }
     };
-    // horizontal pass over the image's rows (the padding rows below are [`PAD`] throughout)
+
     let mut tmp = vec![0f32; h * OWL_INPUT * 3];
     tmp.par_chunks_mut(OWL_INPUT * 3).enumerate().for_each(|(y, row)| {
         for (ox, ws) in t.iter().enumerate() {
@@ -224,12 +186,10 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize)> {
     Ok((out, side))
 }
 
-/// `x · sigmoid(1.702 x)` (CLIP's `quick_gelu`), in place.
 fn quick_gelu(x: &mut [f32]) {
     x.par_chunks_mut(4096).for_each(|c| c.iter_mut().for_each(|v| *v *= sigmoid(1.702 * *v)));
 }
 
-/// Rows of `c` values scaled to unit length (`+ eps` in the denominator), in place.
 fn normalize_rows(x: &mut [f32], c: usize, eps: f32) {
     if c == 0 {
         return;
@@ -240,10 +200,9 @@ fn normalize_rows(x: &mut [f32], c: usize, eps: f32) {
     });
 }
 
-/// A CLIP encoder layer (`Owlv2EncoderLayer`): x + attn(ln1(x)); x + mlp(ln2(x)), quick GELU.
 struct Layer {
     ln1: (Vec<f32>, Vec<f32>),
-    /// q (pre-scaled by head_dim^-½), k and v in one product.
+
     qkv: Dense,
     o: Dense,
     ln2: (Vec<f32>, Vec<f32>),
@@ -283,7 +242,6 @@ impl Layer {
         })
     }
 
-    /// `x`: `n × hidden` tokens; `causal`: each token sees only those before it (text).
     fn forward(&self, x: &mut [f32], n: usize, causal: bool) -> Result<()> {
         let mut h = x.to_vec();
         layer_norm(&mut h, &self.ln1.0, &self.ln1.1, EPS);
@@ -299,9 +257,6 @@ impl Layer {
     }
 }
 
-/// Softmax attention over `n` tokens from their `[n, 3 · hidden]` projections (q pre-scaled):
-/// `[n, hidden]`. The image's 3601 tokens run through the multi-threaded kernel of
-/// [`crate::cpu::sdpa`]; the 16 causal text tokens in plain loops.
 fn attention(qkv: &[f32], n: usize, hidden: usize, heads: usize, causal: bool) -> Result<Vec<f32>> {
     let d = hidden / heads.max(1);
     if qkv.len() != n * 3 * hidden {
@@ -309,7 +264,7 @@ fn attention(qkv: &[f32], n: usize, hidden: usize, heads: usize, causal: bool) -
     }
     if !causal {
         let t = Tensor::from_slice(qkv, (1, n, 3 * hidden), &Device::Cpu)?;
-        // `[1, heads, n, d]` per part, for the multi-threaded kernel
+
         let part = |i: usize| {
             t.narrow(2, i * hidden, hidden).and_then(|p| p.reshape((1, n, heads, d))).and_then(|p| p.transpose(1, 2)).and_then(|p| p.contiguous())
         };
@@ -336,9 +291,7 @@ fn attention(qkv: &[f32], n: usize, hidden: usize, heads: usize, causal: bool) -
     Ok(out)
 }
 
-/// A loaded OWLv2 model.
 pub struct Owl {
-    // vision
     patch: Dense,
     class_embedding: Vec<f32>,
     positions: Vec<f32>,
@@ -346,13 +299,13 @@ pub struct Owl {
     vision: Vec<Layer>,
     post_ln: (Vec<f32>, Vec<f32>),
     merge_ln: (Vec<f32>, Vec<f32>),
-    // heads
+
     class_dense: Dense,
     logit_shift: Dense,
     logit_scale: Dense,
     box_head: [Dense; 3],
     box_bias: Vec<f32>,
-    // text
+
     tokens: Vec<f32>,
     text_positions: Vec<f32>,
     text: Vec<Layer>,
@@ -361,18 +314,15 @@ pub struct Owl {
     tokenizer: Tokenizer,
 }
 
-/// A photo run through the image side: per patch, its box over the image and class embedding.
 pub struct OwlEncoded {
-    /// `[patches, 512]`, unit length.
     class_embeds: Vec<f32>,
     shift: Vec<f32>,
     scale: Vec<f32>,
-    /// (x0, y0, x1, y1) normalized to the image.
+
     boxes: Vec<[f32; 4]>,
 }
 
 impl OwlEncoded {
-    /// Patches (boxes) per photo.
     pub fn len(&self) -> usize {
         self.boxes.len()
     }
@@ -381,21 +331,16 @@ impl OwlEncoded {
         self.boxes.is_empty()
     }
 
-    /// Each patch's box: (x0, y0, x1, y1) normalized to the image after [`Owl::encode`]; (cx, cy,
-    /// w, h) over the padded square after [`Owl::encode_pixels`] (tests).
     pub fn boxes(&self) -> &[[f32; 4]] {
         &self.boxes
     }
 
-    /// The patches' class embeddings, `[patches, 512]`, unit length (tests).
     pub fn class_embeds(&self) -> &[f32] {
         &self.class_embeds
     }
 }
 
 impl Owl {
-    /// Load from a directory holding `model.safetensors`, `config.json`, `vocab.json` and
-    /// `merges.txt` (`google/owlv2-base-patch16-ensemble` in Hugging Face format).
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_inner(dir).map_err(|e| match e {
             Error::Model(m) => Error::Message(format!("OWLv2 model: {m}")),
@@ -457,7 +402,6 @@ impl Owl {
         })
     }
 
-    /// Run the image side on an RGB image (8-bit, row-major, `w × h`).
     pub fn encode(&self, rgb: &[u8], w: usize, h: usize) -> Result<OwlEncoded> {
         let (pixels, side) = preprocess(rgb, w, h)?;
         let mut enc = self.encode_pixels(&pixels)?;
@@ -467,8 +411,6 @@ impl Owl {
         Ok(enc)
     }
 
-    /// The image side on preprocessed pixels (`[3, 960, 960]`, [`preprocess`]); boxes as
-    /// (cx, cy, w, h) over the padded square (tests).
     pub fn encode_pixels(&self, pixels: &[f32]) -> Result<OwlEncoded> {
         let mut prof = crate::feat::Profile::new("owlv2");
         let np = OWL_GRID * OWL_GRID;
@@ -477,7 +419,7 @@ impl Owl {
         if pixels.len() != 3 * plane {
             return Err(Error::Model(format!("{} input values, expected {}", pixels.len(), 3 * plane)));
         }
-        // the patch convolution (16 × 16, stride 16) as one product over unfolded patches
+
         let mut patches = vec![0f32; np * k];
         patches.par_chunks_mut(k).enumerate().for_each(|(pi, row)| {
             let (py, px) = (pi / OWL_GRID, pi % OWL_GRID);
@@ -504,12 +446,12 @@ impl Owl {
         }
         prof.step("vision transformer");
         layer_norm(&mut x, &self.post_ln.0, &self.post_ln.1, EPS);
-        // every patch token times the class token, normalized
+
         let (cls, rest) = x.split_at_mut(V_HIDDEN);
         rest.par_chunks_mut(V_HIDDEN).for_each(|r| r.iter_mut().zip(cls.iter()).for_each(|(v, c)| *v *= c));
         let mut feats = rest.to_vec();
         layer_norm(&mut feats, &self.merge_ln.0, &self.merge_ln.1, EPS);
-        // heads
+
         let mut class_embeds = self.class_dense.forward(&feats, Act::None)?;
         normalize_rows(&mut class_embeds, self.class_dense.out, 1e-6);
         let shift = self.logit_shift.forward(&feats, Act::None)?;
@@ -525,7 +467,6 @@ impl Owl {
         Ok(OwlEncoded { class_embeds, shift, scale, boxes })
     }
 
-    /// The query embedding of `text` (unit length, `[512]`).
     pub fn embed_text(&self, text: &str) -> Result<Vec<f32>> {
         let (ids, valid) = self.tokenizer.encode_padded(text, T_CONTEXT, T_PAD);
         let mut x = Vec::with_capacity(T_CONTEXT * T_HIDDEN);
@@ -538,7 +479,7 @@ impl Owl {
             l.forward(&mut x, T_CONTEXT, true)?;
         }
         layer_norm(&mut x, &self.final_ln.0, &self.final_ln.1, EPS);
-        // pooled at the end token (the first one: padding comes after it)
+
         let eos = ids.iter().zip(&valid).position(|(id, v)| *v && *id == EOS).unwrap_or(0);
         let pooled = x.get(eos * T_HIDDEN..(eos + 1) * T_HIDDEN).ok_or_else(|| Error::Model("pooled text token".into()))?;
         let mut e = self.text_projection.forward(pooled, Act::None)?;
@@ -546,14 +487,12 @@ impl Owl {
         Ok(e)
     }
 
-    /// Every patch's box with its best score over `queries` (phrases, see [`queries`]), unfiltered.
     pub fn detect(&self, enc: &OwlEncoded, queries: &[String]) -> Result<Vec<Detection>> {
         let embeds = queries.iter().map(|q| self.embed_text(&prompt(q))).collect::<Result<Vec<_>>>()?;
         Ok(score(enc, &embeds))
     }
 }
 
-/// Each patch's best query: `sigmoid((⟨patch, query⟩ + shift) · scale)` (`Owlv2ClassPredictionHead`).
 fn score(enc: &OwlEncoded, embeds: &[Vec<f32>]) -> Vec<Detection> {
     let dim = embeds.first().map_or(0, Vec::len);
     if dim == 0 {
@@ -593,21 +532,20 @@ mod tests {
         let g = 4;
         let b = box_bias(g);
         assert_eq!(b.len(), g * g * 4);
-        // patch (row 1, column 2): corner coordinates 3/4, 2/4; size 1/4
+
         let at = (g + 2) * 4;
         let s = |v: f32| sigmoid(v);
         assert!((s(b[at]) - 0.75).abs() < 1e-3 && (s(b[at + 1]) - 0.5).abs() < 1e-3, "{:?}", &b[at..at + 4]);
         assert!((s(b[at + 2]) - 0.25).abs() < 1e-3 && (s(b[at + 3]) - 0.25).abs() < 1e-3);
-        // the last patch's corner is the image corner (clipped, finite)
+
         assert!(b.iter().all(|v| v.is_finite()));
     }
 
     #[test]
     fn boxes_come_back_to_the_unpadded_image() {
-        // a 200 × 100 image padded to 200 × 200: the box over the top half's middle
         let r = unpad_box([0.5, 0.25, 0.5, 0.5], 200, 100, 200);
         assert_eq!(r, [0.25, 0.0, 0.75, 1.0]);
-        // boxes reaching into the padding are clipped; garbage is harmless
+
         assert_eq!(unpad_box([0.5, 0.75, 1.0, 0.5], 200, 100, 200)[1..], [1.0, 1.0, 1.0]);
         assert_eq!(unpad_box([f32::NAN, 0.5, 0.2, 0.2], 0, 0, 0)[0], 0.0);
     }
@@ -624,7 +562,7 @@ mod tests {
             d(f32::NAN, 0.9),
         ];
         let kept = select(dets.clone(), 0.1, 0.5, 10);
-        // the 0.5 box wins over its near-duplicate; the empty, NaN and weak boxes go
+
         assert_eq!(kept.iter().map(|k| k.score).collect::<Vec<_>>(), [0.5, 0.2]);
         assert_eq!(select(dets, 0.1, 0.5, 1).len(), 1);
         assert!((box_iou([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.5, 1.0]) - 0.5).abs() < 1e-6);
@@ -633,30 +571,28 @@ mod tests {
 
     #[test]
     fn preprocessing_pads_and_normalizes() {
-        // a white 64 × 32 image: the top half white, the bottom half the padding
         let rgb = vec![255u8; 64 * 32 * 3];
         let (px, side) = preprocess(&rgb, 64, 32).unwrap();
         assert_eq!((px.len(), side), (3 * OWL_INPUT * OWL_INPUT, 64));
         let at = |c: usize, y: usize, x: usize| px[c * OWL_INPUT * OWL_INPUT + y * OWL_INPUT + x] * CLIP_STD[c] + CLIP_MEAN[c];
         assert!((at(0, 100, 500) - 1.0).abs() < 1e-4, "{}", at(0, 100, 500));
         assert!((at(2, 900, 10) - PAD).abs() < 1e-4);
-        // the seam blends the two
+
         let seam = at(1, OWL_INPUT / 2, 300);
         assert!(seam > PAD && seam < 1.0, "{seam}");
-        // a large image is filtered before resizing: a fine checkerboard averages to grey
+
         let (w, h) = (1920, 1920);
         let checker: Vec<u8> = (0..w * h).flat_map(|i| if (i % w + i / w) % 2 == 0 { [255u8; 3] } else { [0u8; 3] }).collect();
         let (px, _) = preprocess(&checker, w, h).unwrap();
         let v = px[OWL_INPUT * 480 + 480] * CLIP_STD[0] + CLIP_MEAN[0];
         assert!((v - 0.5).abs() < 0.02, "{v}");
-        // bad buffers are errors
+
         assert!(preprocess(&rgb, 64, 33).is_err());
         assert!(preprocess(&[], 0, 0).is_err());
     }
 
     #[test]
     fn causal_attention_sees_only_earlier_tokens() {
-        // 3 tokens, 1 head of 2: values (token index) — the first token can only see itself
         let (n, hidden) = (3, 2);
         let mut qkv = vec![0f32; n * 3 * hidden];
         for t in 0..n {
@@ -665,7 +601,7 @@ mod tests {
         }
         let out = attention(&qkv, n, hidden, 1, true).unwrap();
         assert_eq!(&out[..2], &[0.0, 1.0]);
-        // equal scores: the mean of the tokens seen so far
+
         assert!((out[2] - 0.5).abs() < 1e-6 && (out[4] - 1.0).abs() < 1e-6);
         let full = attention(&qkv, n, hidden, 1, false).unwrap();
         assert!(full.chunks(2).all(|r| (r[0] - 1.0).abs() < 1e-5));

@@ -1,28 +1,6 @@
-//! ISO 21496-1 gain-map AVIF: the SDR base image as the primary `av01` item, a hidden `av01`
-//! item holding the single-channel gain map, and a `tmap` (tone map derived image) item that
-//! carries the ISO 21496-1 metadata and is linked to both by a `dimg` reference. Viewers that
-//! know gain maps rebuild the HDR rendition from the base and the map; the rest show the base,
-//! which is an ordinary AVIF.
-//!
-//! The file is laid out as libavif 1.2 lays it out (itself following ISO/IEC 23008-12:2024
-//! amendment 1, "tone map derived image items", for the `tmap` item and the `tmap` brand, and
-//! ISO 21496-1 clause C.2.2 for the metadata):
-//!
-//! - `ftyp`: the base file's brands plus `tmap` in the compatible brands (ISO/IEC 23008-12:2024
-//!   AMD 1: when the brand is present it shall be among the compatible brands).
-//! - the base `av01` item, the primary item, with the properties its own file had.
-//! - `tmap` item: payload `version` (u8, 0) followed by the ISO 21496-1 `GainMapMetadata`
-//!   (versions, flags, rationals; **no** URN: the URN only names the JPEG APP2 payload). Its
-//!   properties are `ispe` (the base size) and a `colr` nclx describing the alternate (HDR)
-//!   image: the base primaries, a linear transfer, no matrix. It is not hidden. (avifenc writes
-//!   PQ for the transfer, the convention of gain map JPEGs; this writer describes the linear
-//!   light its own gain map rebuilds.)
-//! - the gain map item: a hidden `av01` image, 8-bit monochrome, full range, colour primaries and
-//!   transfer "unspecified" (2), identity matrix, with `ispe`, `av1C` (level 31, as the base's),
-//!   `colr` nclx and `pixi`.
-//! - `iref`: one `dimg` reference from the `tmap` item to `[base, gain map]`, in that order.
-//! - `grpl`/`altr`: the `tmap` item and the base item as alternatives (AVIF v1.2.0 §4.2.2:
-//!   "should be grouped together by an 'altr' entity group").
+//! ISO 21496-1 gain-map AVIF: primary `av01` SDR base, hidden `av01` 8-bit mono gain map, and
+//! `tmap` derived item (`dimg` -> `[base, gain map]`, `altr` group `[tmap, base]`, `tmap` brand in `ftyp`).
+//! `tmap` uses `colr` nclx with base primaries + linear transfer (matching the linear light rebuilt by the map).
 //!
 //! Sources: read as a reference, own code: libavif v1.2.1 `src/write.c`
 //! (`avifWriteGainmapMetadata`, `avifWriteToneMappedImagePayload`, `avifEncoderWrite`, and its
@@ -35,17 +13,15 @@
 use crate::encode::{EncodeImage, EncodeMeta};
 use crate::{Error, Result};
 
-/// The name libavif gives the `tmap` and gain map items.
 const GAIN_MAP_NAME: &[u8] = b"GMap";
 
-/// `seq_level_idx` value that means "no level constraint" (AV1 sequence header).
+/// AV1 `seq_level_idx` meaning "no level constraint".
 const LEVEL_UNCONSTRAINED: u8 = 31;
 
 fn bad(m: impl Into<String>) -> Error {
     Error::Encode(format!("gain map AVIF: {}", m.into()))
 }
 
-/// One box, 32-bit size. More than 4 GiB is an error, not a wrapped size.
 fn r#box(ty: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
     let len = payload.len().checked_add(8).filter(|n| *n <= u32::MAX as usize).ok_or_else(|| bad("the file would be over 4 GiB"))?;
     let mut v = Vec::with_capacity(len);
@@ -55,7 +31,6 @@ fn r#box(ty: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-/// A full box: version and flags lead the payload.
 fn full_box(ty: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Result<Vec<u8>> {
     let mut p = Vec::with_capacity(payload.len().saturating_add(4));
     p.push(version);
@@ -64,19 +39,16 @@ fn full_box(ty: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Result<Vec
     r#box(ty, &p)
 }
 
-/// Whether the property box `p` (size, type, payload) is of type `ty`.
 fn is_box(p: &[u8], ty: &[u8; 4]) -> bool {
     p.get(4..8) == Some(&ty[..])
 }
 
-/// `colr` with an `nclx` colour description, full range.
+/// `colr` (`nclx`), full range.
 fn nclx(primaries: u16, transfer: u16, matrix: u16) -> Result<Vec<u8>> {
     r#box(b"colr", &[b"nclx".as_slice(), &primaries.to_be_bytes(), &transfer.to_be_bytes(), &matrix.to_be_bytes(), &[0x80]].concat())
 }
 
-/// The `av1C` property of the gain map: profile 0, level 31 ("unconstrained", as the base
-/// image's own `av1C` has), 8-bit monochrome (bit 4 of the third byte), identity matrix, full
-/// range (avif-serialize's layout).
+/// `av1C` for 8-bit mono gain map: profile 0, level 31, full range.
 fn gain_av1c() -> Result<Vec<u8>> {
     r#box(b"av1C", &[0x81, LEVEL_UNCONSTRAINED, 0x10, 0])
 }
@@ -106,10 +78,7 @@ struct Base {
     refs: Vec<([u8; 4], u16, Vec<u16>)>,
 }
 
-/// Read the single-image file a base encode produced (avif-serialize's layout, through `ravif`):
-/// version 0 `pitm`, `iloc`, `iinf` and `ipma`, version 2 `infe`, `iref` with 16- or 32-bit ids
-/// (kept: `cdsc` and `auxl`), `ipco`/`ipma`. Anything else is refused: this reads our own output,
-/// not foreign files.
+/// Reads our own `ravif`/`avif-serialize` base output (v0 `pitm`/`iloc`/`iinf`/`ipma`, v2 `infe`, `iref`).
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn read_base(file: &[u8]) -> Result<Base> {
     // a damaged box is a failed export here, not a malformed AVIF

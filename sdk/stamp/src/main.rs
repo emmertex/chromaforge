@@ -1,6 +1,4 @@
-//! `plugin-stamp`: copies a plug-in's manifest into its `.wasm` as a custom section, or checks one;
-//! makes an author key and signs a stamped plug-in with it (the library's docs, and
-//! `docs/plugins.md` → Stamping your plug-in, Signing your plug-in).
+//! `plugin-stamp`: stamps/checks manifest custom section and ed25519 signature (`docs/plugins.md`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -110,13 +108,11 @@ fn parse_sign(args: impl Iterator<Item = OsString>) -> Result<Mode, String> {
     Ok(Mode::Sign { key, input, output })
 }
 
-/// The secret key in the file `path`.
 fn read_key(path: &Path) -> Result<[u8; 32], String> {
     let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?);
     plugin_stamp::secret_key_from_text(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The signature line `--check` prints, and whether it passes.
 fn signature_line(path: &Path) -> Result<(String, bool), String> {
     Ok(match plugin_stamp::signature_file(path).map_err(|e| named(path, e))? {
         Signature::None => (format!("{}: not signed", path.display()), true),
@@ -125,7 +121,6 @@ fn signature_line(path: &Path) -> Result<(String, bool), String> {
     })
 }
 
-/// The error with the file it is about in front; I/O errors name their file already.
 fn named(path: &std::path::Path, e: plugin_stamp::Error) -> String {
     match e {
         plugin_stamp::Error::Io(m) => m,

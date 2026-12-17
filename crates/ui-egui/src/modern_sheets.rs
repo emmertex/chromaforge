@@ -1,21 +1,3 @@
-//! The Modern layout's full screens (fork-owned): Settings and Export.
-//!
-//! **Settings** shows the desktop Settings' own categories and rows ([`crate::panels::settings`]),
-//! so both layouts read and write the same settings; only the presentation differs. On a phone it
-//! is a full-screen page: the list of categories, and a tap opens one as its own page (Back
-//! returns). On a tablet (or a folding phone's inner screen) it is a large sheet with the list
-//! beside the open category. Rows are finger-sized, a label above its controls on a narrow screen,
-//! and the page scrolls by dragging.
-//!
-//! **Export** is a sheet with a few presets (full-size JPEG, a 2048-pixel JPEG for sharing, 16-bit
-//! TIFF, DNG for raw photos), size and quality as segmented choices, and the way the files leave:
-//! on Android saved to Pictures/<app> (the gallery) or shared through the system share sheet,
-//! elsewhere written to the export folder. It exports through `app.export` (the engine's one
-//! encoder, `lcc_engine::export`) in the background; the activity stack shows the export, then the
-//! save to Pictures; failures are toasts.
-//!
-//! Own design (patterns of touch settings and share sheets; no assets taken from any).
-
 use crate::json_ext::JsonExt as _;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -31,39 +13,34 @@ use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Short side, in points, from which Settings is a sheet rather than a full screen.
 const TABLET: f32 = 600.0;
 
-/// What the touch screens remember between frames (`LccApp::modern_sheets`).
 #[derive(Default)]
 pub struct ModernSheets {
-    /// Settings' rail and search ([`crate::settings_screen`]).
     pub settings: crate::settings_screen::SettingsScreen,
-    /// The Export sheet, while it is open.
+
     pub export: Option<ExportSheet>,
-    /// The sheet's choices last time (the next opening starts from them).
+
     last: Option<ExportChoice>,
-    /// A background export the sheet started, and where its files go when it ends.
+
     handoff: Option<Then>,
-    /// Files being saved to Pictures (and shared) by the host.
+
     gallery: Option<Gallery>,
 }
 
 struct Gallery {
     rx: Receiver<Result<Vec<String>, String>>,
-    /// The save's row in the activity stack (it can't be stopped once the host has the files).
+
     _guard: TaskGuard,
     share: bool,
 }
 
-/// Where the exported files go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
-    /// Pictures/<app> (Android's gallery).
     Save,
-    /// Pictures/<app>, then the share sheet.
+
     Share,
-    /// The export folder only (no gallery on this platform).
+
     Folder,
 }
 
@@ -78,7 +55,6 @@ impl Then {
     }
 }
 
-/// The file format the sheet writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Jpeg,
@@ -97,13 +73,12 @@ impl Format {
     }
 }
 
-/// The sheet's choices.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExportChoice {
     pub format: Format,
-    /// Long edge in pixels; 0 = full size.
+
     pub long_edge: u32,
-    /// JPEG quality (1–100).
+
     pub quality: u8,
 }
 
@@ -113,16 +88,14 @@ impl Default for ExportChoice {
     }
 }
 
-/// The open Export sheet: what it exports and how.
 #[derive(Clone, Debug)]
 pub struct ExportSheet {
     pub ids: Vec<u64>,
     pub choice: ExportChoice,
-    /// Some of the photos are raw (DNG is offered).
+
     raw: bool,
 }
 
-/// The presets: (id, label, choice).
 const PRESETS: [(&str, &str, ExportChoice); 4] = [
     ("full", "JPEG · Full Size", ExportChoice { format: Format::Jpeg, long_edge: 0, quality: 90 }),
     ("share", "JPEG · 2048 px, for Sharing", ExportChoice { format: Format::Jpeg, long_edge: 2048, quality: 85 }),
@@ -132,9 +105,6 @@ const PRESETS: [(&str, &str, ExportChoice); 4] = [
 const SIZES: [(u32, &str); 4] = [(0, "Full"), (4096, "4096"), (2048, "2048"), (1080, "1080")];
 const QUALITIES: [(u8, &str); 4] = [(60, "60"), (80, "80"), (90, "90"), (100, "100")];
 
-/// Per frame, before the dialogs: the hand-off of finished exports, the Export sheet (Modern
-/// layout), and Settings ([`crate::settings_screen`], every layout). True when Settings was drawn
-/// here (the dialogs then skip it).
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     poll(app, ctx);
     if !crate::modern::on(app) {
@@ -150,9 +120,9 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
         crate::settings_screen::show(app, ctx);
         return true;
     }
-    // (closed by any route: what the search read of the pages goes with it)
+
     crate::settings_search::forget(ctx);
-    // Export: a full-window screen in every layout
+
     if matches!(app.ui.dialog, Some(Dialog::Export { .. })) {
         crate::panels::dialogs::export_screen(app, ctx);
         return true;
@@ -161,11 +131,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     false
 }
 
-/// Back (`modern.back`) on these screens, before the dialogs: the Export sheet closes; on a
-/// phone, Settings goes from a category's page to the category list (the next Back closes it, as
-/// the dialog it is). `None`: neither was open, or Settings is on its list (Back closes it).
 pub(crate) fn back(app: &mut LccApp) -> Option<&'static str> {
-    // (a dialog over the sheet closes first, as Esc would)
     if app.ui.dialog.is_none() && app.modern_sheets.export.take().is_some() {
         return Some("export");
     }
@@ -175,16 +141,11 @@ pub(crate) fn back(app: &mut LccApp) -> Option<&'static str> {
 
 fn dim(ctx: &egui::Context, screen: Rect) {
     egui::Area::new(Id::new("modern-sheet-dim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        // the backdrop takes the taps under the sheet
         let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));
     });
 }
 
-// ------------------------------------------------------------------------ Export
-
-/// The photos an Export would take: Library's selection (in grid order), else the active photo;
-/// in Develop the photo being edited.
 fn targets(app: &mut LccApp) -> Vec<u64> {
     if app.ui.module == ModuleId::Library && !app.session.selection.ids.is_empty() {
         let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
@@ -211,8 +172,6 @@ fn open_sheet(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"photos": n}))
 }
 
-/// Where the sheet's files are written: the app's own storage on Android (they are then copied
-/// to Pictures), else the usual export folder.
 pub fn export_dir() -> String {
     if cfg!(target_os = "android")
         && let Some(d) = lcc_brand::platform_dirs()
@@ -226,7 +185,6 @@ fn can_hand_off(app: &LccApp) -> bool {
     app.services.save_to_gallery.is_some()
 }
 
-/// Exports `ids` with `choice`, then does `then` with the files. Params of `touch.export`.
 fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: Then, dir: Option<String>) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("no photo selected".into());
@@ -270,7 +228,6 @@ fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: The
     if app.export.is_some() {
         app.modern_sheets.handoff = Some(then);
     } else {
-        // no background writer (a window-less run): written already
         let files = paths(&r);
         hand_off(app, &files, then)?;
     }
@@ -278,7 +235,6 @@ fn start_export(app: &mut LccApp, ids: Vec<u64>, choice: ExportChoice, then: The
     Ok(r)
 }
 
-/// The files an export result lists as written.
 fn paths(result: &Value) -> Vec<String> {
     result
         .get("files")
@@ -290,7 +246,6 @@ fn paths(result: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Gives the files to the host (Pictures, the share sheet); nothing to do for `Folder`.
 fn hand_off(app: &mut LccApp, files: &[String], then: Then) -> Result<(), String> {
     if then == Then::Folder || files.is_empty() {
         return Ok(());
@@ -308,11 +263,10 @@ fn hand_off(app: &mut LccApp, files: &[String], then: Then) -> Result<(), String
     Ok(())
 }
 
-/// A finished background export goes on to Pictures / the share sheet; the host's answer is told.
 fn poll(app: &mut LccApp, ctx: &egui::Context) {
     if app.modern_sheets.handoff.is_some() && app.export.is_none() {
         let then = app.modern_sheets.handoff.take().unwrap_or(Then::Folder);
-        // (an export that failed outright left no result; its toast said why)
+
         let files = match &app.last_export_result {
             Some(r) if r.get("cancelled").and_then(Value::as_bool) != Some(true) => paths(r),
             _ => Vec::new(),
@@ -372,7 +326,7 @@ fn export_sheet(app: &mut LccApp, ctx: &egui::Context) {
         let content = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(w - 32.0);
             ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-            // header: title, count, close
+
             let (head, _) = ui.allocate_exact_size(vec2(w - 32.0, 44.0), Sense::hover());
             ui.painter().text(pos2(head.left(), head.center().y - 8.0), Align2::LEFT_CENTER, crate::i18n::tr("Export"), t.semibold(19.0), t.text);
             let count = format!("{} · {}", crate::i18n::tr("Photos"), sheet.ids.len());
@@ -381,7 +335,7 @@ fn export_sheet(app: &mut LccApp, ctx: &egui::Context) {
             if round_button(ui, shut, "modern:export:close", Icon::Close, "Close", false, true).clicked() {
                 close = true;
             }
-            // presets
+
             for (id, label, preset) in PRESETS {
                 if preset.format == Format::Dng && !sheet.raw {
                     continue;
@@ -477,7 +431,6 @@ fn export_sheet(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// A wide button at the bottom of a sheet; `primary` is filled with the accent.
 fn action_button(ui: &mut egui::Ui, id: &str, icon: Option<Icon>, label: &str, primary: bool, enabled: bool, width: f32) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let name = crate::i18n::tr(label);
@@ -512,14 +465,9 @@ fn action_button(ui: &mut egui::Ui, id: &str, icon: Option<Icon>, label: &str, p
     resp
 }
 
-// ------------------------------------------------------------------------ commands
-
-/// The touch screens' commands (`menus_fork` lists them).
 pub const COMMANDS: &[crate::menus::UiCommand] =
     &[("modern.exportSheet", "Export (Touch Sheet)…", None, ""), ("modern.export", "Export from the Touch Sheet", None, "")];
 
-/// `touch.exportSheet {on?}` opens (or closes) the Export sheet; `touch.export {format?, longEdge?,
-/// quality?, then?, dir?, ids?}` exports as the sheet's buttons do (`then`: save | share | folder).
 pub(crate) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
         "modern.exportSheet" => {

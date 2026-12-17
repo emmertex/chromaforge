@@ -389,16 +389,19 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     set_regions(&mut s, b, vec![region(0.3, None)]);
     let photos = s.catalog.photos().count();
     let searched_photos = if searching { photos - 2 } else { 0 };
+    // the demo photos have no faces where these boxes are: with the face model they are left out of matching
+    // (issue #1616), without it they are cut by their boxes and embedded
+    let faces = if searching { 0 } else { 3 };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut last = json!(null);
     while std::time::Instant::now() < deadline {
         last = s.execute("faces.pump", &json!({})).unwrap();
-        if last["pendingPhotos"] == 0 && s.faces.index.len() == 3 && s.faces.scanned.len() == searched_photos {
+        if last["pendingPhotos"] == 0 && s.faces.index.len() == faces && s.faces.scanned.len() == searched_photos {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (3, searched_photos), "{last}");
+    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (faces, searched_photos), "{last}");
     let (tag, path) = (s.faces.index.tag.clone(), s.faces.index.path.clone().unwrap());
     assert!(path.file_name().unwrap().to_string_lossy().starts_with("face-embeddings-custom-"), "one cache file per model: {}", path.display());
     // the first batch is written at once; whatever is left is written when the session ends, so a launch never redoes
@@ -407,7 +410,7 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     drop(s);
     let mut again = crate::faces_index::Index::default();
     again.reset(&tag, 64, Some(path));
-    assert_eq!(again.len(), 3);
+    assert_eq!(again.len(), faces);
     let mut searched = crate::faces_index::Scanned::default();
     searched.reset(Some(lib.join("face-scanned.bin")));
     assert_eq!(searched.len(), searched_photos, "every photo without faces is remembered as searched");
@@ -1460,6 +1463,41 @@ fn selected_face_recognition_invalidates_only_its_suggestion() {
     assert!(s.faces.suggestions.judged.contains(&(a.0, 1)));
     assert!(s.faces.index.contains(a.0, &first.rect));
     assert!(s.faces.index.contains(a.0, &second.rect));
+}
+
+#[test]
+fn a_maintenance_pass_counts_the_photos_it_leaves_out() {
+    // issue #2030: a large pass says how many photos it scanned and how many needed nothing
+    let d = temp("maintenance-skipped");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let done = region(0.1, None);
+    let todo = region(0.5, None);
+    set_regions(&mut s, a, vec![done.clone()]);
+    set_regions(&mut s, b, vec![todo]);
+    s.faces.index.insert(a.0, &done.rect, unit64(&[(0, 1.0)]));
+    let ids = json!([a.0, b.0]);
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "ids": ids})).unwrap();
+    assert_eq!(r["total"], 1, "only the photo with a face still to embed is queued: {r}");
+    assert_eq!(r["skipped"], 1, "the photo whose face is embedded already is skipped: {r}");
+    assert_eq!(r["unlikely"], 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn skipping_unlikely_photos_is_only_for_a_search() {
+    let d = temp("maintenance-skip-unlikely");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    for mode in ["recognize", "rebuild"] {
+        let e = s.execute("faces.maintain", &json!({"mode": mode, "skipUnlikely": true})).unwrap_err().to_string();
+        assert!(e.contains("skipUnlikely"), "{mode}: {e}");
+    }
+    assert!(s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": "yes"})).is_err());
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": false})).unwrap();
+    assert!(r["skipped"].is_u64(), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

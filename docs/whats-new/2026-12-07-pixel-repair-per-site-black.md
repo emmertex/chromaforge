@@ -1,0 +1,2 @@
+### Pixel repair on sensors whose colours have different black levels
+- Hot, dead and stuck pixel repair and **Remove Hot Pixels** now read every photosite against its own black level, as the develop does. A pixel at the clip level counts as clipped whatever black level its colour has, and a hot pixel on a camera whose colours differ in black by a few tens of counts is found and repaired instead of being taken for light or for a reason to leave the whole photo alone. Photos with one black level for every colour are unchanged.

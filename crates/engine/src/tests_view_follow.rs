@@ -338,7 +338,6 @@ fn relative_clock_unrelated_smart_album_does_not_expire_album_filter_view() {
 #[test]
 fn a_view_that_asks_about_the_last_days_follows_the_clock_too() {
     let (mut s, ids, _, _) = library(60);
-    // Given a smart album of the photos taken in the last 30 days, a day after the latest of them
     let now = std::sync::Arc::new(std::sync::Mutex::new("2026-01-01T12:00:00".to_string()));
     let clock = now.clone();
     s.clock = Box::new(move || clock.lock().unwrap().clone());
@@ -348,12 +347,10 @@ fn a_view_that_asks_about_the_last_days_follows_the_clock_too() {
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
     let shown = s.visible_cloned();
     assert!(!shown.is_empty() && shown.len() < ids.len(), "{} of {}", shown.len(), ids.len());
-    // When a photo is rated two months later
     *now.lock().unwrap() = "2026-03-05T12:00:00".to_string();
     let followed = s.view_followed;
     s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
-    // Then the photos nobody touched have left with the days: the view was asked whole, not followed
     assert!(s.visible_cloned().is_empty(), "{:?}", s.visible_cloned());
     assert_eq!(s.visible_cloned(), s.visible_in_full());
     assert_eq!(s.view_followed, followed);

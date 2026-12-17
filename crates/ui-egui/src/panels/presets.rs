@@ -786,6 +786,8 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool,
 /// the rows in view are built (10 000+ presets made an open picker take seconds a frame).
 /// Returns the id of the preset clicked.
 pub fn picker_rows(ui: &mut egui::Ui, salt: &str, session: &lcc_engine::Session, selected: Option<&str>) -> Option<String> {
+    // folds, stars and the search work in place: a key choosing a row leaves the list open as a click does
+    crate::popup_typeahead::stays_open(ui);
     let presets = &session.presets;
     let t = Tokens::get(ui.ctx());
     // a search over names and groups (LR-PRESET-PICKER), kept per picker while it is open

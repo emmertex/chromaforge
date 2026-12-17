@@ -16,11 +16,11 @@ import Shot from '../../../components/Shot.astro';
 - **Exports**: photos at once, *Use the GPU for exports*, and **Test my machine**, which tries several settings and keeps the fastest.
 - With photos at once on Automatic (and no test run), an export watches how busy the GPU is: while it is saturated, fewer photos run at once, so they don't sit holding memory while they wait for it; while it waits for the processor, more run again, up to the automatic number.
 - **Thumbnail cache**: size limit and **Clear Cache**.
-- **Prepare photos in the background**: next photos are rendered ahead; it shows in the activity stack. Whenever the photo on screen loads, background work waits for it (a few seconds at most), so a photo opened in Develop is not slowed by a batch.
+- **Prepare photos in the background**: next photos are rendered ahead; it shows in the activity stack as **Building previews in the background**. Whenever the photo on screen loads, background work waits for it (a few seconds at most), so a photo opened in Develop is not slowed by a batch.
 - **Who goes first**: the photo on screen, then your own batch work (an export, an import, the previews an import or Build Previews asked for), then everything else. The face scan, photo indexing for search, the focus-point reader, the source-colour reader, Auto Orient and the Image Quality Scan wait while an export or import runs, or while the photo on screen is being made, and pick up again when it is done. Every batch of an import gets its previews, starting from the photo you are on.
 - **Large libraries** open much faster from network shares and hard disks.
 - **Canon C-RAW thumbnails** decode only the coarsest levels of the file's picture data, a sixteenth of it, with the colour and levels of the full decode. A camera set to LibRaw or dnglab (**Settings ▸ Import ▸ Raw decoder**) decodes its thumbnails whole.
-- **Culling stays responsive** while photos are prepared in the background; the first picture of a raw is its camera JPEG, replaced by the full render.
+- **Culling stays responsive** while photos are prepared in the background. A raw shows only the app's own renders, in the Import tab and once imported: a small one first, then a sharper one (a C-RAW CR3's comes from half of its picture data), then the sharp one, all of the same colour, brightness and framing.
 - **Heavily masked exports** stay on the GPU instead of falling back to the CPU.
 - **GPU memory** is freed after batch work (exports, Build Previews).
 - **Zoom at 100 %** no longer stalls on Vulkan; returning to 100 % keeps rendered tiles.
@@ -29,9 +29,10 @@ import Shot from '../../../components/Shot.astro';
 - **Search and face models**: **Settings ▸ Performance** and **AI Models** choose the device for semantic search (Automatic, a named GPU or CPU); **Settings ▸ Faces** chooses **Face models device** (Automatic prefers dedicated NVIDIA GPUs) and **GPU precision** (Automatic uses FP16 when supported).
 - Budgets (measured on one desktop): slider update under 16 ms, loupe under 60 ms, a 24 MP JPEG export about half a second.
 - A GPU backend can be forced or turned off with an environment variable named in the developer docs, if a driver crashes.
+- **Graphics interface** (Windows, **Settings ▸ Performance**): Automatic, DirectX 12 or Vulkan, for both the photos and the window, from the next launch. Try the other one if the window looks washed out or the app is slow to start. After a graphics card reset the window falls back to another interface for a week, or until the next update.
 
 ## Diagnostics
-- **Diagnostics recorder**: off by default. Started with an environment variable named in the developer docs, it keeps a record of the steps of an import (reading files, committing, saving the library) in a `diag` folder in the settings folder; the log says where.
+- **Diagnostics recorder**: off by default. Started with an environment variable named in the developer docs, it keeps a record of the steps of an import (reading files, reading a Lightroom or Capture One catalog table by table, committing, saving the library), of slow frames, and of requests to the control server in a `diag` folder in the settings folder; the log says where.
 - **After a hang or a forced quit**: a file in that folder says which step was running, how far it had got, and that the app did not end cleanly; attach the folder to a bug report.
 - **Private**: step names, counts and timings only, never file names or paths; nothing is sent anywhere.
 
@@ -41,7 +42,7 @@ import Shot from '../../../components/Shot.astro';
 - **Modern**: a floating card under the Library / Develop switch, three rows and "+N more".
 - **Full-screen preview** (F): a quiet card top right with the running task's name and a thin bar, several as "N operations in progress…" over a bar each.
 - Preview builds asked for while one runs wait for their turn and start by themselves when it ends; **Stop Building Previews** stops the running one and drops the waiting ones.
-- **Quitting** asks first while a task is running that quitting would stop or cut off. The prompt names the tasks that can't be stopped (moving files, writing metadata to files, renaming the catalog): **Quit Anyway** waits a few seconds for them and for the tasks it stops, then quits. Tasks that lose nothing when cut off (a face scan, an export preview, counting the cache) don't make Quit ask; the log names every task still running at exit.
+- **Quitting** asks first while a task is running that quitting would stop or cut off. The prompt names the tasks that can't be stopped (moving files, writing metadata to files, renaming the catalog): **Quit Anyway** waits a few seconds for them and for the tasks it stops, then quits. Tasks that lose nothing when cut off (a face scan, an export preview, counting the cache) don't make Quit ask; the log names every task still running at exit. On a Mac the same questions come up when you quit from the Dock, and at logout or shutdown, which wait for your answer; **Cancel** tells the system the app is staying.
 
 <Aside type="note" title="Modern layout">
   Settings: **Edit ▸ Settings… ▸ Performance**.

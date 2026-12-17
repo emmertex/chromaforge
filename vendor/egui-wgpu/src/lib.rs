@@ -21,8 +21,15 @@ pub use wgpu;
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].
 mod renderer;
 
+/// Patch (device recovery): a window whose device ran out of memory or was lost gets a new one.
+mod recover;
+
 mod setup;
 
+pub use recover::{
+    DeviceReplaced, FAILED_FOR, FAILED_FRAMES, FailureWatch, MAX_REPLACEMENTS, REPLACE_EVERY,
+    REPLACEMENT_WINDOW, request_device,
+};
 pub use renderer::*;
 pub use setup::{
     EguiDisplayHandle, NativeAdapterSelectorMethod, WgpuSetup, WgpuSetupCreateNew,
@@ -425,7 +432,27 @@ pub struct WgpuConfiguration {
     /// app can tell a frame that was skipped once from a window that never draws again (a lost
     /// device makes every later frame fail, see [`Self::on_surface_status`]).
     pub on_frame_acquired: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    /// Patch (device recovery): creates the window's replacement device when the old one ran out of memory or was
+    /// lost (the window failed to draw [`FAILED_FRAMES`] frames in a row over [`FAILED_FOR`]). It gets the adapter and
+    /// the old device's features and limits. `None` uses [`request_device`] (a plain `Adapter::request_device` with a
+    /// logging error handler). An `Err` leaves the window as it is and is tried again after [`REPLACE_EVERY`].
+    pub replace_device: Option<ReplaceDeviceHook>,
+
+    /// Patch (device recovery): called after the window got a new device (see [`DeviceReplaced`]), so the app can
+    /// register again what it had put on the old device itself and tell the user.
+    pub on_device_replaced: Option<DeviceReplacedHook>,
 }
+
+/// See [`WgpuConfiguration::replace_device`].
+pub type ReplaceDeviceHook = Arc<
+    dyn Fn(&wgpu::Adapter, &wgpu::DeviceDescriptor<'static>) -> Result<(wgpu::Device, wgpu::Queue), String>
+        + Send
+        + Sync,
+>;
+
+/// See [`WgpuConfiguration::on_device_replaced`].
+pub type DeviceReplacedHook = Arc<dyn Fn(&DeviceReplaced) + Send + Sync>;
 
 /// See [`WgpuConfiguration::open_device`].
 pub type OpenDeviceHook = Arc<
@@ -464,6 +491,8 @@ impl core::fmt::Debug for WgpuConfiguration {
             on_surface_configured,
             choose_present_mode,
             on_frame_acquired,
+            replace_device,
+            on_device_replaced,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
@@ -473,6 +502,8 @@ impl core::fmt::Debug for WgpuConfiguration {
             .field("on_surface_configured", &on_surface_configured.is_some())
             .field("choose_present_mode", &choose_present_mode.is_some())
             .field("on_frame_acquired", &on_frame_acquired.is_some())
+            .field("replace_device", &replace_device.is_some())
+            .field("on_device_replaced", &on_device_replaced.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -521,6 +552,8 @@ impl Default for WgpuConfiguration {
             on_surface_configured: None,
             choose_present_mode: None,
             on_frame_acquired: None,
+            replace_device: None,
+            on_device_replaced: None,
         }
     }
 }

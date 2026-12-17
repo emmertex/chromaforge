@@ -127,7 +127,6 @@ impl Options {
         })
     }
 
-    /// Frames for `photos` photos.
     pub fn frames(&self, photos: usize) -> u64 {
         let n = photos as u64;
         n.saturating_mul(u64::from(self.hold)).saturating_add(n.saturating_sub(1).saturating_mul(u64::from(self.crossfade)))

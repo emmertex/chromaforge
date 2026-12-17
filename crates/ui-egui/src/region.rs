@@ -14,8 +14,40 @@ pub const SNAP: usize = 256;
 /// 4.5 % of an 11:1 view of a 24 MP frame, snapped to [`SNAP`]. The old 768 px cap left Dehaze
 /// tens of codes off the full-frame render from 4:1 up (#1146).
 pub const MAX_MARGIN: usize = 3072;
-/// The most a window may span on either axis: a bound on its texture whatever the window size.
-pub const MAX_SPAN: usize = if cfg!(target_arch = "wasm32") { 3072 } else { 6144 };
+/// A phone: Android, whose GPU shares the RAM with the system and every other app. The caps below
+/// are smaller there (the memory ones follow the memory budget, [`lcc_engine::memory::Shares`]). A
+/// pinch-zoom in the viewer held 4.0 GB of a 7 GB phone (the low-memory killer took the app, and
+/// the music player with it).
+const PHONE: bool = cfg!(target_os = "android");
+
+/// The viewer renders what the screen shows, at the screen's pixels: the whole photo at the size it is drawn (not at
+/// the preview level, [`crate::panels::detail`]'s `rest_edge`), and when zoomed in, the window on screen over a whole
+/// frame as small as the fit view's. A phone (see [`PHONE`]): its GPU memory is its RAM, and the viewer's renders of
+/// the 2560 px preview (five times the screen's pixels, three of them in flight at a swipe) held 444-817 MB of buffers
+/// there. A computer keeps rendering at the preview level and shrinking that once, which is sharper.
+static SCREEN_SIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(PHONE);
+
+/// See [`SCREEN_SIZED`].
+pub fn screen_sized() -> bool {
+    SCREEN_SIZED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make the viewer render as a phone's does (tests of the phone's viewer on a computer, in a process of their own:
+/// this is the process's).
+#[cfg(test)]
+pub(crate) fn set_screen_sized(on: bool) {
+    SCREEN_SIZED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The most a window may span on either axis: a bound on its texture whatever the window size
+/// (6144² is a 151 MB texture, and the render behind it several 450 MB float buffers; 3072² is
+/// 38 MB and 113 MB, and still holds a phone's whole screen at 100 %).
+pub const MAX_SPAN: usize = span_cap(cfg!(target_arch = "wasm32"), PHONE);
+
+/// [`MAX_SPAN`] for a browser (`wasm`) or a `phone` build.
+const fn span_cap(wasm: bool, phone: bool) -> usize {
+    if wasm || phone { 3072 } else { 6144 }
+}
 
 /// A zoomed view the loupe asked tiles for: which photo and side, the size of the zoomed frame,
 /// the part of it the on-screen tiles cover, and the look they are rendered with.
@@ -82,6 +114,9 @@ pub struct ViewSizes {
     /// that needs whole-frame context, or a read too far for one window). Mask
     /// overlays and soft proofing are window-safe.
     pub windows: bool,
+    /// Long edge of the whole photo as drawn at Fit (physical px), where known: zoomed in on a screen-sized viewer
+    /// ([`screen_sized`]) the whole frame under the window is no bigger than that.
+    pub fit_long: Option<f32>,
 }
 
 /// What the loupe renders for a view: the whole frame at about canvas size, and, once the view is
@@ -524,6 +559,24 @@ impl HqDrag {
     }
 }
 
+/// A slider drag's window of more pixels than this drafts in a smaller frame: the slider budget
+/// ([`DRAFT_BUDGET_MS`]) is set for about 2.5 MP.
+pub const WINDOW_DRAFT_PIXELS: usize = 3_000_000;
+
+/// The size of the photo a slider drag drafts its window in, when the window on screen at `full`
+/// holds `pixels`: `full` itself, or half of it (a quarter of the pixels) for a big window, or a
+/// quarter of it for a very big one.
+pub fn draft_frame(full: (usize, usize), pixels: usize) -> (usize, usize) {
+    let by = if pixels <= WINDOW_DRAFT_PIXELS {
+        1
+    } else if pixels <= WINDOW_DRAFT_PIXELS.saturating_mul(6) {
+        2
+    } else {
+        4
+    };
+    (full.0.div_ceil(by).max(1), full.1.div_ceil(by).max(1))
+}
+
 /// The loupe's render plan. The cost of a render follows the canvas, not the zoom: the whole-frame
 /// render is canvas-sized, and the window holds only the pixels on screen at no more than 100 %.
 pub fn plan(settings: &crate::state::AppSettings, v: ViewSizes) -> LoupePlan {
@@ -550,7 +603,13 @@ pub fn plan(settings: &crate::state::AppSettings, v: ViewSizes) -> LoupePlan {
     // with a window over it, the whole-frame draft is hidden (it feeds the histogram and stands in
     // where the window has no pixels yet): the small draft does, and the window keeps the frame time
     let scale = if window_edge.is_some() && v.draft.is_some() { scale.min(CPU_DRAFT_SCALE) } else { scale };
-    LoupePlan { main_edge: edge_at(scale), window_edge }
+    // a screen-sized viewer zoomed in: the whole frame stays the fit view's size (the window covers the screen; the
+    // frame shows only where it has no pixels yet, stretched as it was at fit)
+    let main_edge = match v.fit_long.filter(|f| window_edge.is_some() && screen_sized() && f.is_finite()) {
+        Some(fit) => settings.loupe_edge(fit.max(8.0).min(canvas_long) * scale, v.native_long, v.texture_side).min(source_cap),
+        None => edge_at(scale),
+    };
+    LoupePlan { main_edge, window_edge }
 }
 
 /// How long the photo must stay unchanged in an open interaction before the view renders at full
@@ -736,18 +795,27 @@ pub fn window_for(full_w: usize, full_h: usize, visible: (f32, f32, f32, f32), m
 }
 
 // ---------------------------------------------------------------------------------------------
-// The tile grid (P1.6). A zoomed view is cut into fixed tiles of the zoomed frame: each is its own
-// render (the tile plus a margin of context, cropped back to the tile) and its own texture, kept
-// in a [`TileCache`] by photo, side, frame size, place and look. Panning re-uses every tile already
-// rendered and asks only for the ones that come into view; going back to a look (undo, a toggle)
-// finds its tiles still there while the memory bound allows.
+// The tile grid (P1.6). A zoomed view is cut into fixed tiles of the zoomed frame, each its own
+// texture, kept in a [`TileCache`] by photo, side, frame size, place and look. Panning re-uses every
+// tile already rendered and asks only for the ones that come into view; going back to a look (undo,
+// a toggle) finds its tiles still there while the memory bound allows.
+//
+// A tile is not a render of its own: the context a render needs around it ([`margin_for`]) is bigger
+// than the tile. After an edit the part on screen renders as one window ([`window_for`]) and is cut
+// into tiles; after a pan the tiles that came into view render as a few rectangles ([`batches`]).
+// Only tiles that are on screen are asked for.
 
-/// The side of a tile in pixels of the zoomed frame (a multiple of [`SNAP`]): small enough that a
-/// pan asks for a strip of tiles, big enough that the margin each one renders stays cheap.
-pub const TILE: usize = 1024;
+/// The side of a tile in pixels of the zoomed frame: [`SNAP`], so that the part of a [`window_for`]
+/// render that has all its context ([`accurate_part`]) is exactly the tiles that cover the view.
+pub const TILE: usize = SNAP;
 
-/// The bytes the tile textures may hold together before the least recently drawn go.
-pub const TILE_BUDGET: usize = if cfg!(target_arch = "wasm32") { 96 << 20 } else { 384 << 20 };
+/// The bytes the tile textures may hold together before the least recently drawn go: 384 MiB on a
+/// computer, 96 in a browser, and on a phone a share of the memory budget (an eighth, from 48 MiB: a
+/// phone's screen is 1080 × 2340 px, about 60 tiles at 100 %, and what has scrolled away is rendered
+/// again in moments).
+pub fn tile_budget() -> usize {
+    if cfg!(target_arch = "wasm32") { 96 << 20 } else { lcc_engine::memory::limits().tiles }
+}
 
 /// The tile side on a host whose textures are at most `texture_side` px.
 pub fn tile_side(texture_side: usize) -> usize {
@@ -772,8 +840,8 @@ pub fn tile_rect(full: (usize, usize), side: usize, t: TileId) -> Option<PixelWi
     Some(PixelWindow { x, y, w: side.min(full.0 - x), h: side.min(full.1 - y) })
 }
 
-/// The window rendered for a tile: the tile and the margin of context the spatial stages read
-/// around it ([`margin_for`]), inside the frame.
+/// The window rendered for `tile` (one tile, or a rectangle of them): it and the margin of context
+/// the spatial stages read around it ([`margin_for`]), inside the frame.
 pub fn tile_render_window(full: (usize, usize), tile: PixelWindow) -> PixelWindow {
     let m = margin_for(full.0.max(full.1));
     let x0 = tile.x.saturating_sub(m);
@@ -783,14 +851,105 @@ pub fn tile_render_window(full: (usize, usize), tile: PixelWindow) -> PixelWindo
     PixelWindow { x: x0, y: y0, w: x1.saturating_sub(x0).max(1), h: y1.saturating_sub(y0).max(1) }
 }
 
-/// The most tiles one view asks for in a frame (a bound whatever the zoom and canvas).
-pub const MAX_TILES: usize = 64;
-/// The most tiles from the centre of the view, on each axis, that are looked at.
-const MAX_REACH: usize = 5;
+/// The part of a render of `window` whose pixels had all the context they read: `window` less
+/// [`margin_for`] on every side that is not an edge of the `full` frame. `None`: nothing is left.
+pub fn accurate_part(full: (usize, usize), window: PixelWindow) -> Option<PixelWindow> {
+    let m = margin_for(full.0.max(full.1));
+    let axis = |at: usize, len: usize, full: usize| -> Option<(usize, usize)> {
+        let end = at.saturating_add(len);
+        let a = if at == 0 { 0 } else { at.saturating_add(m) };
+        let b = if end >= full { full } else { end.saturating_sub(m) };
+        b.checked_sub(a).filter(|&len| len > 0).map(|len| (a, len))
+    };
+    let (x, w) = axis(window.x, window.w, full.0)?;
+    let (y, h) = axis(window.y, window.h, full.1)?;
+    Some(PixelWindow { x, y, w, h })
+}
+
+/// Whether `inner` lies wholly inside `outer`.
+pub fn holds(outer: PixelWindow, inner: PixelWindow) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x.saturating_add(inner.w) <= outer.x.saturating_add(outer.w)
+        && inner.y.saturating_add(inner.h) <= outer.y.saturating_add(outer.h)
+}
+
+/// The tiles of a `full` frame that lie wholly inside `area`, with their pixels: at most
+/// [`max_tiles`].
+pub fn tiles_within(full: (usize, usize), side: usize, area: PixelWindow) -> Vec<(TileId, PixelWindow)> {
+    let side = side.max(1);
+    let (first_col, first_row) = (area.x.div_ceil(side), area.y.div_ceil(side));
+    let (end_x, end_y) = (area.x.saturating_add(area.w).min(full.0), area.y.saturating_add(area.h).min(full.1));
+    let mut out = Vec::new();
+    for row in first_row..end_y.div_ceil(side).min(u16::MAX as usize) {
+        for col in first_col..end_x.div_ceil(side).min(u16::MAX as usize) {
+            let t = TileId { col: col as u16, row: row as u16 };
+            if let Some(r) = tile_rect(full, side, t).filter(|r| holds(area, *r)) {
+                if out.len() >= max_tiles() {
+                    return out;
+                }
+                out.push((t, r));
+            }
+        }
+    }
+    out
+}
+
+/// `tiles` grouped into rectangles that hold them and no other tile, so that a pan renders the strips
+/// that came into view (two for a diagonal pan), not a render for each tile or one over everything.
+pub fn batches(tiles: &[TileId]) -> Vec<Vec<TileId>> {
+    let mut sorted: Vec<TileId> = tiles.to_vec();
+    sorted.sort_by_key(|t| (t.row, t.col));
+    sorted.dedup();
+    // each row's runs of neighbouring columns, joined to the rectangle above with the same columns
+    let mut rects: Vec<(u16, u16, u16, Vec<TileId>)> = Vec::new();
+    let mut i = 0;
+    while let Some(&start) = sorted.get(i) {
+        let mut run = vec![start];
+        let mut end = start.col;
+        i += 1;
+        while let Some(&next) = sorted.get(i).filter(|n| n.row == start.row && Some(n.col) == end.checked_add(1)) {
+            run.push(next);
+            end = next.col;
+            i += 1;
+        }
+        match rects.iter_mut().find(|(a, b, last, _)| *a == start.col && *b == end && last.checked_add(1) == Some(start.row)) {
+            Some(r) => {
+                r.2 = start.row;
+                r.3.extend(run);
+            }
+            None => rects.push((start.col, end, start.row, run)),
+        }
+    }
+    rects.into_iter().map(|r| r.3).collect()
+}
+
+/// The pixels the rectangle of tiles `tiles` covers (`None`: none of them is inside the frame).
+pub fn bounds(full: (usize, usize), side: usize, tiles: &[TileId]) -> Option<PixelWindow> {
+    tiles.iter().filter_map(|t| tile_rect(full, side, *t)).fold(None, |all: Option<PixelWindow>, r| {
+        Some(all.map_or(r, |a| {
+            let (x, y) = (a.x.min(r.x), a.y.min(r.y));
+            PixelWindow { x, y, w: (a.x + a.w).max(r.x + r.w) - x, h: (a.y + a.h).max(r.y + r.h) - y }
+        }))
+    })
+}
+
+/// The most tiles one view asks for in a frame (a bound whatever the zoom and canvas), all of which
+/// fit [`tile_budget`] on a computer and a phone (a view's own tiles must not evict each other): 512,
+/// and on a phone as many as its share holds ([`lcc_engine::memory::Shares::max_tiles`]). A browser
+/// keeps [`WEB_MAX_TILES`].
+pub fn max_tiles() -> usize {
+    if cfg!(target_arch = "wasm32") { WEB_MAX_TILES } else { lcc_engine::memory::limits().max_tiles }
+}
+
+/// [`max_tiles`] in a browser (the web build): what it always was.
+const WEB_MAX_TILES: usize = 256;
+/// The most tiles from the centre of the view, on each axis, that are looked at: past [`MAX_SPAN`].
+const MAX_REACH: usize = 12;
 
 /// The tiles of a `full` frame that `visible` (frame pixels, `(x0, y0, x1, y1)`) touches, then a
 /// ring of `ring` tiles around them (asked for at a lower priority, so a pan finds them ready):
-/// `(tile, on screen?)`, nearest the centre of the view first, at most [`MAX_TILES`].
+/// `(tile, on screen?)`, nearest the centre of the view first, at most [`max_tiles`].
 pub fn tiles_for(full: (usize, usize), side: usize, visible: (f32, f32, f32, f32), ring: usize) -> Vec<(TileId, bool)> {
     let side = side.max(1);
     if full.0 == 0 || full.1 == 0 || [visible.0, visible.1, visible.2, visible.3].iter().any(|v| !v.is_finite()) {
@@ -831,7 +990,7 @@ pub fn tiles_for(full: (usize, usize), side: usize, visible: (f32, f32, f32, f32
         x * x + y * y
     };
     out.sort_by(|a, b| b.1.cmp(&a.1).then(dist(&a.0).total_cmp(&dist(&b.0))));
-    out.truncate(MAX_TILES);
+    out.truncate(max_tiles());
     out
 }
 
@@ -878,11 +1037,25 @@ pub struct TileCache<T> {
 
 impl<T> Default for TileCache<T> {
     fn default() -> Self {
-        Self::new(TILE_BUDGET)
+        Self::new(tile_budget())
     }
 }
 
 impl<T> TileCache<T> {
+    /// Hold up to `budget` bytes from now on (the least recently drawn go at once when it is less).
+    pub fn set_budget(&mut self, budget: usize) {
+        if budget == self.budget {
+            return;
+        }
+        self.budget = budget;
+        while self.bytes > self.budget {
+            let Some(victim) = self.map.iter().min_by_key(|(_, e)| e.used).map(|(o, _)| *o) else { break };
+            if let Some(e) = self.map.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+            }
+        }
+    }
+
     pub fn new(budget: usize) -> Self {
         TileCache { map: Default::default(), bytes: 0, budget, clock: 0 }
     }
@@ -1013,8 +1186,44 @@ mod tests {
 
     const BIG: usize = 16384;
 
+    /// A phone's windows and tiles are a fraction of the desktop's, and a view's own tiles
+    /// always fit the budget (else they would evict each other every frame), at every RAM.
+    #[test]
+    fn a_phone_holds_smaller_windows_and_fewer_tiles_than_a_desktop() {
+        use lcc_engine::memory::{TILE_BYTES, shares};
+        assert!(span_cap(false, true) < span_cap(false, false));
+        // a phone's screen at 100 % (1080 x 2340 px) in one window, whatever the margin around it
+        assert!(span_cap(false, true) >= 2340 + 2 * SNAP.min(512));
+        assert_eq!(TILE_BYTES, TILE * TILE * 4);
+        let desktop = shares(1 << 31, false);
+        for gb in [3usize, 4, 6, 8, 12, 16] {
+            let phone = shares((gb << 30) / 8, true);
+            assert!(phone.tiles < desktop.tiles, "{gb} GB");
+            assert!(phone.max_tiles * TILE_BYTES <= phone.tiles, "{gb} GB: {} tiles in {}", phone.max_tiles, phone.tiles);
+        }
+        assert!(desktop.max_tiles * TILE_BYTES <= desktop.tiles);
+        assert!(cfg!(target_arch = "wasm32") || max_tiles() * TILE_BYTES <= tile_budget(), "this build");
+        // a computer asks for up to 512 tiles a view and the browser for 256 (the phone's caps are its own)
+        assert_eq!(desktop.max_tiles, 512);
+        assert_eq!(super::WEB_MAX_TILES, 256);
+        assert_eq!(MAX_SPAN % SNAP, 0);
+    }
+
+    /// A smaller budget drops the least recently drawn tiles at once.
+    #[test]
+    fn a_smaller_tile_budget_drops_the_oldest_tiles() {
+        let key = |col| TileKey { photo: lcc_catalog::PhotoId(1), pane: 0, full: (4000, 4000), tile: TileId { col, row: 0 }, look: 0 };
+        let mut c: TileCache<u8> = TileCache::new(10 << 20);
+        for col in 0..3 {
+            c.insert(key(col), 0, 4 << 20, false);
+        }
+        c.set_budget(5 << 20);
+        assert_eq!((c.len(), c.bytes()), (1, 4 << 20));
+        assert!(c.contains(&key(2)), "the newest stays");
+    }
+
     fn sizes(drawn: f32, canvas: f32, native: usize) -> ViewSizes {
-        ViewSizes { drawn_long: drawn, canvas_long: canvas, native_long: native, texture_side: BIG, draft: None, windows: true }
+        ViewSizes { drawn_long: drawn, canvas_long: canvas, native_long: native, texture_side: BIG, draft: None, windows: true, fit_long: None }
     }
 
     fn auto() -> AppSettings {
@@ -1698,25 +1907,80 @@ mod tests {
     #[test]
     fn tiles_cover_the_frame_exactly() {
         let full = (8256, 5504);
-        let all = tiles_for(full, TILE, (0.0, 0.0, full.0 as f32, full.1 as f32), 0);
-        assert_eq!(all.len(), 9 * 6);
-        let area: usize = all.iter().filter_map(|(t, _)| tile_rect(full, TILE, *t)).map(|r| r.w * r.h).sum();
+        let all: Vec<PixelWindow> = (0..22).flat_map(|row| (0..33).filter_map(move |col| tile_rect(full, TILE, TileId { col, row }))).collect();
+        assert_eq!(all.len(), 33 * 22);
+        let area: usize = all.iter().map(|r| r.w * r.h).sum();
         assert_eq!(area, full.0 * full.1);
-        assert_eq!(tile_rect(full, TILE, TileId { col: 8, row: 5 }), Some(PixelWindow { x: 8192, y: 5120, w: 64, h: 384 }));
-        assert_eq!(tile_rect(full, TILE, TileId { col: 9, row: 0 }), None);
+        assert_eq!(tile_rect(full, TILE, TileId { col: 32, row: 21 }), Some(PixelWindow { x: 8192, y: 5376, w: 64, h: 128 }));
+        assert_eq!(tile_rect(full, TILE, TileId { col: 33, row: 0 }), None);
     }
 
     // Given a view, its on-screen tiles come first (nearest the centre first), then a ring
     #[test]
     fn on_screen_tiles_first_then_the_ring() {
-        let t = tiles_for((8256, 5504), TILE, (2100.0, 2100.0, 2600.0, 2400.0), 1);
-        assert_eq!(t[0], (TileId { col: 2, row: 2 }, true));
+        let t = tiles_for((8256, 5504), TILE, (2100.0, 2100.0, 2250.0, 2200.0), 1);
+        assert_eq!(t[0], (TileId { col: 8, row: 8 }, true));
         assert_eq!(t.iter().filter(|x| x.1).count(), 1);
         assert_eq!(t.len(), 9, "one tile and the eight around it");
         assert!(tiles_for((8256, 5504), TILE, (f32::NAN, 0.0, 1.0, 1.0), 1).is_empty());
         assert!(tiles_for((8256, 5504), TILE, (9000.0, 0.0, 9100.0, 10.0), 1).is_empty(), "off the frame");
         assert!(tiles_for((0, 0), TILE, (0.0, 0.0, 1.0, 1.0), 1).is_empty());
-        assert!(tiles_for((1 << 30, 1 << 30), 1, (0.0, 0.0, 1e9, 1e9), 1).len() <= MAX_TILES, "bounded whatever the zoom");
+        assert!(tiles_for((1 << 30, 1 << 30), 1, (0.0, 0.0, 1e9, 1e9), 1).len() <= max_tiles(), "bounded whatever the zoom");
+    }
+
+    // Given a view's window, the part of it with all its context holds every tile that covers the
+    // view (and, away from the frame's edges, no other): its render fills them all
+    #[test]
+    fn a_views_window_holds_exactly_the_tiles_on_screen() {
+        for full in [(8192, 5464), (6000, 4000), (3200, 2400), (900, 700)] {
+            for vis in [
+                (0.0, 0.0, 800.0, 600.0),
+                (1234.5, 877.0, 3001.0, 2100.5),
+                (full.0 as f32 - 700.0, full.1 as f32 - 500.0, full.0 as f32, full.1 as f32),
+            ] {
+                let Some(win) = window_for(full.0, full.1, vis, MAX_SPAN) else { continue };
+                let kept = accurate_part(full, win).unwrap();
+                let ids: Vec<TileId> = tiles_for(full, TILE, vis, 0).into_iter().map(|t| t.0).collect();
+                let seen = bounds(full, TILE, &ids).unwrap();
+                assert!(holds(kept, seen), "{full:?} {vis:?}: {kept:?} lacks {seen:?}");
+                let m = margin_for(full.0.max(full.1));
+                let inside = win.x > 0 && win.y > 0 && win.x + win.w < full.0 && win.y + win.h < full.1;
+                if inside {
+                    assert_eq!(seen, kept, "{full:?} {vis:?}");
+                }
+                // at an edge of the frame it holds no more than the margin's worth of extra tiles
+                assert!(kept.w <= seen.w + m + SNAP && kept.h <= seen.h + m + SNAP, "{full:?} {vis:?}");
+                assert!(tiles_within(full, TILE, kept).len() >= ids.len());
+            }
+        }
+        assert_eq!(accurate_part((9000, 9000), PixelWindow { x: 100, y: 100, w: 20, h: 20 }), None, "all margin");
+    }
+
+    // Given a slider drag, a window past the draft budget drafts in a smaller frame
+    #[test]
+    fn a_big_window_drafts_in_a_smaller_frame() {
+        let full = (8192, 5464);
+        assert_eq!(draft_frame(full, 2_000_000), full);
+        assert_eq!(draft_frame(full, WINDOW_DRAFT_PIXELS), full);
+        assert_eq!(draft_frame(full, 7_000_000), (4096, 2732));
+        assert_eq!(draft_frame(full, 30_000_000), (2048, 1366));
+        assert_eq!(draft_frame((1, 1), usize::MAX), (1, 1));
+    }
+
+    // Given tiles that came into view, they are rendered as rectangles that hold them and no other
+    #[test]
+    fn missing_tiles_are_grouped_into_rectangles() {
+        let t = |col, row| TileId { col, row };
+        let grid =
+            |c: std::ops::Range<u16>, r: std::ops::Range<u16>| r.flat_map(|row| c.clone().map(move |col| TileId { col, row })).collect::<Vec<_>>();
+        assert_eq!(batches(&grid(0..4, 0..3)), vec![grid(0..4, 0..3)], "a whole view is one");
+        assert_eq!(batches(&grid(5..6, 0..3)), vec![grid(5..6, 0..3)], "a sideways pan's strip is one");
+        // a diagonal pan: a column on the right and a row below
+        let l = [t(4, 0), t(4, 1), t(0, 2), t(1, 2), t(2, 2), t(3, 2), t(4, 2)];
+        let made = batches(&l);
+        assert_eq!(made, vec![vec![t(4, 0), t(4, 1)], vec![t(0, 2), t(1, 2), t(2, 2), t(3, 2), t(4, 2)]]);
+        assert!(batches(&[]).is_empty());
+        assert_eq!(batches(&[t(u16::MAX, 0), t(u16::MAX, u16::MAX)]).len(), 2, "the last column and row don't overflow");
     }
 
     // Given a tile, it is rendered with the margin of context around it, inside the frame, and
@@ -1724,13 +1988,13 @@ mod tests {
     #[test]
     fn a_tile_renders_with_its_margin_and_is_cropped_back() {
         let full = (8256, 5504);
-        let tile = tile_rect(full, TILE, TileId { col: 0, row: 1 }).unwrap();
+        let tile = tile_rect(full, TILE, TileId { col: 0, row: 4 }).unwrap();
         let win = tile_render_window(full, tile);
         let m = margin_for(8256);
-        assert_eq!(win, PixelWindow { x: 0, y: 1024 - m, w: 1024 + m, h: 1024 + 2 * m });
+        assert_eq!(win, PixelWindow { x: 0, y: 4 * TILE - m, w: TILE + m, h: TILE + 2 * m });
         let img = lcc_raster::Rgba8::from_fn(win.w, win.h, |x, y| [(x % 251) as u8, (y % 251) as u8, 0, 255]);
         let part = crop_tile(&img, win, tile).unwrap();
-        assert_eq!((part.width, part.height), (1024, 1024));
+        assert_eq!((part.width, part.height), (TILE, TILE));
         assert_eq!(part.data[0], [0, (m % 251) as u8, 0, 255], "the tile's first pixel");
         assert!(crop_tile(&img, PixelWindow { x: 4096, ..win }, tile).is_none(), "not inside the render");
     }

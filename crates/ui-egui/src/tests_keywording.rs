@@ -1,5 +1,4 @@
-//! The Keywording box at the top of the right panel's Keywords: the selection's keywords, driven
-//! through the control channel.
+//! Keywording panel tests via control channel.
 
 use std::time::Duration;
 
@@ -11,8 +10,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The Library grid with the Keywords panel open and two photos selected: the first with beach and
-/// Weddings, the second with beach.
 fn two_selected() -> (Headless, Vec<u64>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -44,8 +41,6 @@ fn keywords_of(h: &Headless, id: u64) -> Vec<String> {
     h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.keywords.clone()
 }
 
-/// The chips are the keywords of every selected photo, not only the active one's; a keyword only
-/// some of them have is marked.
 fn the_chips_are_the_selections_keywords(h: &mut Headless) {
     assert!(
         has(h, "keywordChip:beach") && has(h, "keywordChip:Weddings"),
@@ -56,7 +51,6 @@ fn the_chips_are_the_selections_keywords(h: &mut Headless) {
     assert!(!has(h, "keywordChipPartial:beach"), "both have beach");
 }
 
-/// Only the × removes a keyword, from every selected photo; a click on the chip itself doesn't.
 #[test]
 fn only_the_cross_removes_a_keyword() {
     let (mut h, ids) = two_selected();
@@ -66,9 +60,6 @@ fn only_the_cross_removes_a_keyword() {
     assert!(ids.iter().all(|id| !keywords_of(&h, *id).contains(&"beach".to_string())), "× took it off both");
 }
 
-/// A chip's menu acts on the selection, never on the whole library: give a keyword only some have
-/// to all of them, take it off them, show its photos, or edit it (Edit Keyword Tag). Deleting a
-/// keyword from every photo of the library is the Keyword List's.
 #[test]
 fn a_chips_menu_acts_on_the_selection() {
     let (mut h, ids) = two_selected();
@@ -85,8 +76,6 @@ fn a_chips_menu_acts_on_the_selection() {
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::KeywordTag { editing: Some(k), .. }) if k == "Weddings"), "{:?}", h.app.ui.dialog);
 }
 
-/// The "Add keyword" box is a shared text field: right-click ▸ Paste fills it, Return gives the
-/// keywords to every selected photo, and Esc gives up what was typed.
 #[test]
 fn the_add_keyword_box_pastes_adds_and_gives_up() {
     let (mut h, ids) = two_selected();

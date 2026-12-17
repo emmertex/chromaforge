@@ -1,5 +1,4 @@
-//! WebP decode via `image-webp` (lossy + lossless, alpha, ICCP/EXIF/XMP chunks; first frame of
-//! animations).
+//! WebP decode via `image-webp` (lossy/lossless, alpha, ICCP/EXIF/XMP, first animation frame).
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
@@ -12,8 +11,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(err)?;
-    // RIFF chunk lengths are untrusted. Metadata cannot exceed the input;
-    // otherwise a tiny truncated file can request gigabytes before read_exact fails.
+    // RIFF chunk lengths are untrusted; cap metadata allocation to input size.
     d.set_memory_limit(bytes.len());
     let (w, h) = d.dimensions();
     check_size(F, w as u64, h as u64, opts)?;
@@ -28,10 +26,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (w, h), opts)
 }
 
-/// Stored dimensions and EXIF orientation from the RIFF chunks and the bitstream header, without
-/// decoding the image. Refused, as a decode would refuse it: no image chunk (`VP8 `, `VP8L` or an
-/// animation frame), or one that runs past the end of the file (truncated). The compressed data
-/// itself is not checked.
+/// Returns `(width, height, orientation)` from RIFF chunks and bitstream header without decoding pixels.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let mut p = 12usize;
     loop {

@@ -1,14 +1,9 @@
-//! The side panels' tallies of the library (folders, keywords, dates, people, counts) are kept through an edit that
-//! cannot have changed them, and are never kept through one that did.
-
 use std::sync::Arc;
 
 use serde_json::json;
 
 use crate::{LccApp, Services};
 
-/// A library of photos that are files in folders, taken on different days (the demo's photos are in no folder),
-/// some of them keyworded.
 fn app() -> LccApp {
     use lcc_catalog::{Op, Photo, Source};
     let mut s = lcc_engine::Session::new();
@@ -26,7 +21,6 @@ fn app() -> LccApp {
     LccApp::new(s, Services { png: None, ..Default::default() })
 }
 
-/// The tallies as the panels would show them now.
 fn shown(a: &mut LccApp) -> String {
     let cat = &a.session.catalog;
     format!(
@@ -39,7 +33,6 @@ fn shown(a: &mut LccApp) -> String {
     )
 }
 
-/// The same tallies made from every photo.
 fn fresh(a: &LccApp) -> String {
     let cat = &a.session.catalog;
     format!(
@@ -65,11 +58,11 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
     assert!(!a.caches.folder_tree(&a.session.catalog).is_empty() && !a.caches.date_groups(&a.session.catalog).is_empty());
     for step in 0..600 {
         let id = ids[roll(ids.len())];
-        // (a photo in Recently Deleted can't be chosen: the edit is then not made, which is an edit too)
+
         let _ = a.session.execute("library.select", &json!({"ids": [id]}));
         let keyword = ["travel", "weddings", "pets|dogs"][roll(3)];
         let flag = ["pick", "reject", "none"][roll(3)];
-        // where a file is, when a photo was taken, a photo that comes or goes for good
+
         {
             use lcc_catalog::{Op, Photo, PhotoId, Source};
             let n = roll(1000);
@@ -110,7 +103,7 @@ fn a_tally_kept_through_an_edit_is_the_tally_made_from_every_photo() {
             9 => a.session.execute("photo.label", &json!({"label": "red"})),
             _ => a.session.undo_step().map(|_| serde_json::Value::Null),
         };
-        // (not every frame asks for every tally: sometimes several edits pass between two looks)
+
         if roll(3) > 0 {
             assert_eq!(shown(&mut a), fresh(&a), "after edit {step}");
         }
@@ -127,22 +120,22 @@ fn a_rating_or_a_slider_keeps_every_tally_and_a_keyword_keeps_the_folders_and_da
         (a.caches.folder_tree(cat), a.caches.keyword_tree(cat), a.caches.date_groups(cat), a.caches.person_names(cat))
     };
     let was = look(&mut a);
-    // a rating, then a slider: nothing is tallied again
+
     a.session.execute("photo.rate", &json!({"rating": 2})).unwrap();
     a.session.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
     let now = look(&mut a);
-    // (the folder tree is left out: its disk folders are listed again after any catalog change, off the UI thread)
+
     assert!(Arc::ptr_eq(&was.1, &now.1) && Arc::ptr_eq(&was.2, &now.2) && Arc::ptr_eq(&was.3, &now.3));
-    // a keyword: the keyword tree is made again, the folders and the dates are not
+
     a.session.execute("photo.setMeta", &json!({"addKeywords": ["travel"]})).unwrap();
     let now = look(&mut a);
     assert!(Arc::ptr_eq(&was.2, &now.2), "dates kept");
     assert!(!Arc::ptr_eq(&was.1, &now.1), "keywords tallied again");
-    // a photo deleted: every tally is made again
+
     a.session.execute("photo.delete", &json!({})).unwrap();
     let gone = look(&mut a);
     assert!(!Arc::ptr_eq(&now.0, &gone.0) && !Arc::ptr_eq(&now.1, &gone.1) && !Arc::ptr_eq(&now.2, &gone.2));
-    // an album made (more than a photo's own change): nothing is assumed
+
     let before = look(&mut a);
     a.session.execute("album.create", &json!({"name": "Trip"})).unwrap();
     let after = look(&mut a);

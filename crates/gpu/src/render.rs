@@ -1,6 +1,4 @@
-//! The GPU renderer: the CPU pipeline's stages, evaluated on the device where a kernel exists and
-//! on the CPU otherwise (per-stage hybrid). Stage results stay on the device and are cached per
-//! view exactly like [`lcc_pipeline::StageCache`] (same keys, see [`lcc_pipeline::Plan`]).
+//! Per-stage hybrid GPU renderer; caches device-resident stages keyed like [`lcc_pipeline::StageCache`].
 
 use std::sync::{Arc, Mutex};
 
@@ -164,6 +162,12 @@ impl GpuStages {
         let b = Arc::new(upload());
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = Some((src.clone(), b.clone()));
         b
+    }
+
+    /// Let go of the uploaded source (a render that keeps none).
+    fn drop_source(&self) {
+        let old = self.source.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
@@ -400,9 +404,14 @@ pub(crate) fn rgb_words(img: &Rgb32f) -> &[f32] {
 const CHUNK: usize = 16;
 
 /// One box pass of radius `r` (clamped edges) over a `w × h` image of `nc` interleaved channels,
-/// `src → dst`: horizontal or vertical.
-fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize) {
-    let plan = box_plan(horizontal, r);
+/// `src → dst`: horizontal or vertical. `own_sums`: a vertical pass sums every pixel's own window (see
+/// [`gaussian_own_sums`]).
+fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize, own_sums: bool) {
+    let mut plan = box_plan(horizontal, r);
+    if own_sums && !horizontal {
+        // (a run of one row: the thread sums the window and slides nowhere)
+        plan.chunk = 1;
+    }
     let p = [w as u32, h as u32, nc as u32, r as u32, plan.chunk as u32];
     let groups = match plan.kernel {
         "box_h" => groups2(w, h, [64, 4]),
@@ -443,6 +452,18 @@ fn box_plan(horizontal: bool, r: usize) -> BoxPlan {
 /// Gaussian blur of a `w × h` image of `nc` interleaved channels: three box passes each way
 /// (`lcc_raster::blur::gaussian`).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    gaussian_with(cx, src, w, h, nc, sigma, false)
+}
+
+/// [`gaussian`] whose pixels each sum their own window, in both directions, for a small `sigma` (a few reads a pixel).
+/// A running sum slid down runs of rows counted from the buffer's top rounds its last bits by where the run began, so
+/// a band cut at another row came out slightly different (issue #1938). Summed per pixel, every band gives the whole
+/// image's bits.
+fn gaussian_own_sums(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    gaussian_with(cx, src, w, h, nc, sigma, true)
+}
+
+fn gaussian_with(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32, own_sums: bool) -> Buf {
     let Some(radii) = lcc_raster::blur::radii_for(sigma, w, h) else {
         return cx.copy(src);
     };
@@ -454,7 +475,7 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     let mut bufs = [cx.gpu.buffer(w * h * nc), cx.gpu.buffer(w * h * nc)];
     for (i, (horizontal, r)) in passes.iter().enumerate() {
         let (out, prev) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
-        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r);
+        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r, own_sums);
     }
     let last = (passes.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
@@ -658,6 +679,21 @@ fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usiz
 /// The largest source (bytes on the device) a view's stages keep uploaded between renders.
 const RETAIN_SOURCE_BYTES: usize = 96 << 20;
 
+/// A view keeps its uploaded source only when the output has at least `1/n` of its pixels (0: whatever the output,
+/// within [`RETAIN_SOURCE_BYTES`]); see [`crate::set_view_source_share`].
+pub(crate) static VIEW_SOURCE_SHARE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a render of `out_px` from a `src_px` source that no view keeps samples it on the CPU: only where views keep
+/// sources by `share` (a phone's), and for an output under 1/64 of the source's pixels.
+fn samples_on_cpu(src_px: usize, out_px: usize, share: usize) -> bool {
+    share != 0 && out_px.saturating_mul(64) < src_px
+}
+
+/// Whether a view's stages keep the upload of a `src_px` source rendered at `out_px`.
+fn keeps_source(src_px: usize, out_px: usize, share: usize) -> bool {
+    src_px.saturating_mul(12) <= RETAIN_SOURCE_BYTES && (share == 0 || src_px <= out_px.saturating_mul(share))
+}
+
 /// Big sources uploaded to the shared copy so far (diagnostics and tests).
 static SOURCE_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -856,13 +892,28 @@ pub fn render(
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
     let sampled = match &cached {
         Some(e) => e.sampled.clone(),
+        // (a render far smaller than its source and kept by no view, on a device that keeps sources only for views
+        // that render enough of them: sampled on the CPU, with no upload of the whole source; the warm-up of a photo's
+        // full-size source renders one pixel of it, which uploaded the 288 MB of a 24 MP photo)
+        None if stages.is_none() && samples_on_cpu(src.data.len(), n, VIEW_SOURCE_SHARE.load(std::sync::atomic::Ordering::Relaxed)) => {
+            let img = plan.frame.sample(src, w, h);
+            let b = Arc::new(gpu.upload(rgb_words(&img)));
+            host.sampled = Some(img);
+            b
+        }
         // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
         None if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) => {
             let upload = || gpu.upload(rgb_words(src));
             // (a source too big for a view's stages to keep is the one shared copy: a window is
             // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
             let src_buf = match stages {
-                Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => c.source(src, upload),
+                Some(c) if keeps_source(src.data.len(), n, VIEW_SOURCE_SHARE.load(std::sync::atomic::Ordering::Relaxed)) => c.source(src, upload),
+                // (a source much bigger than the screen-sized output it is sampled to: uploaded for the render
+                // alone, the view keeping what it sampled from it)
+                Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => {
+                    c.drop_source();
+                    Arc::new(upload())
+                }
                 // (an export keeps its own: photos side by side would take the one copy from each other)
                 Some(_) if !crate::gate::is_batch() => shared_source(src, gpu.generation, upload),
                 Some(_) => Arc::new(upload()),
@@ -886,10 +937,12 @@ pub fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() && draft_col.is_none() {
-                colour_noise = frame_noise(src, plan.frame_lin_key)
+                // (kept under the frame and the model's own key: two processes may share a frame but not its model)
+                let frame_key = plan.frame_lin_key ^ plan.noise_key.rotate_left(29);
+                colour_noise = frame_noise(src, frame_key)
                     .or_else(|| {
                         let n = lcc_pipeline::colour_noise(src, info, plan)?;
-                        keep_frame_noise(src, plan.frame_lin_key, n);
+                        keep_frame_noise(src, frame_key, n);
                         Some(n)
                     })
                     .map(|n| (plan.noise_key, n));
@@ -897,6 +950,9 @@ pub fn render(
             Arc::new(linear(&mut cx, &sampled, info, plan, &mut host, colour_noise.as_ref().map(|c| &c.1), &mut draft_col))
         }
     };
+    // (only a view's stages keep the sampled image: a render without them lets it go before the planes are made,
+    // instead of holding it to the end beside them)
+    let sampled = stages.map(|_| sampled);
     lap("wb/nr", &mut t, &mut cx);
 
     // 3. spatial planes
@@ -917,7 +973,7 @@ pub fn render(
     let kept = kept_masks(plan);
     let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
-    if let Some(c) = stages {
+    if let (Some(c), Some(sampled)) = (stages, sampled) {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
     }
 
@@ -1325,7 +1381,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
 }
 
 /// The whole frame's colour noise model ([`lcc_pipeline::colour_noise`]) of the photos rendered
-/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] (the same for
+/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] with [`lcc_pipeline::Plan::noise_key`] (the same for
 /// every window of a frame). A zoomed view renders its window and each of its tiles as jobs of their
 /// own, the tiles with no stage cache: each measured the whole frame's noise again on the CPU, 270–450
 /// ms of a 45 MP raw's 700–900 ms render, so the sharp view after a slider was let go at 1:2 came
@@ -1416,6 +1472,7 @@ fn pre_nr(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         let m = local::wb_matrix_for(info, s);
         let mut p = vec![m.is_some() as u32];
         p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        p.push(local::wb_floors(s.process.process()) as u32);
         let out = cx.gpu.buffer(n * 3);
         map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
@@ -1584,12 +1641,27 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         b.put("BW", &[l.bw as u32]).put("BH", &[l.bh as u32]).put("NPTS", &[l.pts.len() as u32]);
         b.put_f("R", &[l.r]).put_f("INNER", &[l.inner]).put_f("OPACITY", &[l.opacity]);
         b.put_f("OFFX", &[offset.0]).put_f("OFFY", &[offset.1]);
-        b.put("HEAL", &[l.heal as u32]).put("FLAT", &[l.flat as u32]);
+        // Heal as processes V1–V11 render it: the shader adds the blurred difference
+        let blur_heal = l.heal && !spots::heals_from_edge(plan.settings.process.process());
+        b.put("HEAL", &[blur_heal as u32]).put("FLAT", &[l.flat as u32]);
         let p = b.finish();
         let groups = groups2(l.bw, l.bh, [16, 16]);
         cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
-        // Heal: the tone correction is the masked difference's normalized blur
-        let blurred = l.heal.then(|| {
+        // Heal from V12: the patch takes the edge's tone on the CPU (`spots::heal_patch`, only this box is read back)
+        let sp = if l.heal && !blur_heal {
+            let alpha: Vec<f32> = cx.read(&al, nb);
+            let patch: Vec<f32> = cx.read(&sp, 3 * nb);
+            // with HEAL unset `df` is target − patch over the whole box
+            let diff: Vec<f32> = cx.read(&df, 3 * nb);
+            let mut src: Vec<[f32; 3]> = patch.as_chunks::<3>().0.to_vec();
+            let tgt: Vec<[f32; 3]> = src.iter().zip(diff.as_chunks::<3>().0).map(|(s, d)| [s[0] + d[0], s[1] + d[1], s[2] + d[2]]).collect();
+            spots::heal_patch(&alpha, &tgt, &mut src, l.bw, l.bh, l.r);
+            cx.gpu.upload(&src.into_flattened())
+        } else {
+            sp
+        };
+        // Heal up to V11: the tone correction is the masked difference's normalized blur
+        let blurred = blur_heal.then(|| {
             let sigma = spots::surround_sigma(l.r);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
@@ -1657,7 +1729,8 @@ fn denoise_lum_of(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Option<Buf> {
     map(cx, "log_lum_k", n, &[], [Some(img), None, None], &l);
     let f = guided(cx, &l, w, h, nr.sigma, nr.eps);
     let out = cx.gpu.buffer(n * 3);
-    map(cx, "nr_lum", n, &[nr.k.to_bits()], [Some(img), Some(&l), Some(&f)], &out);
+    let knee = local::nr_contrast_knee(nr.contrast);
+    map(cx, "nr_lum", n, &[nr.k.to_bits(), knee.to_bits()], [Some(img), Some(&l), Some(&f)], &out);
     Some(out)
 }
 
@@ -1670,7 +1743,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     if local::joint_colour_nr_runs(&plan.settings, plan.detail_scale) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
-        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {
+        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, plan.settings.process.process(), None) {
             return out;
         }
         // too small for the noise samples, not even one band fits the device, or a batch render holds
@@ -1716,6 +1789,23 @@ static RENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// The bytes the joint colour noise reduction's bands may take when pinned with
 /// [`crate::set_nr_band_budget`] (0: not pinned, planned from the device by [`band_budget_from`]).
 pub(crate) static NR_BAND_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most bytes the joint colour noise reduction's bands may take besides its output (0: no cap), see
+/// [`crate::set_nr_band_cap`].
+pub(crate) static NR_BAND_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Rows per band: the `planned` rows held to the `capped` ones, but never under one band's halo either side and a
+/// few rows of its own (the cap must not send the step to the CPU), nor above what was planned.
+fn capped_band_rows(planned: usize, capped: usize, halo: usize) -> usize {
+    planned.min(capped.max(2 * halo + 64))
+}
+
+/// Rows per band of an export's render: the `planned` ones, but never under the narrowest band holding its halo
+/// (`limit`: most the device's largest buffer takes). With little memory free an export stays on the card: band size
+/// changes only the time, while the processor rounds the last bits its own way (issue #1938).
+fn export_band_rows(planned: usize, halo: usize, limit: usize) -> usize {
+    planned.max((2 * halo + 64).min(limit))
+}
 
 /// Held while a noise reduction plans its bands and runs them: two plans made at once from the same
 /// memory would together ask for more than there is.
@@ -1812,11 +1902,12 @@ fn color_nr_joint(
     detail: f32,
     amount: f32,
     frame_noise: Option<&JointNoise>,
+    process: lcc_develop::Process,
     budget: Option<usize>,
 ) -> Option<Buf> {
     use lcc_pipeline::nrc_joint;
     let strength = nrc_joint::strength(amount);
-    let brake = nrc_joint::speck_brake(amount);
+    let brake = nrc_joint::speck_brake_for(amount, process);
     if w < 3 || h < 3 {
         return None;
     }
@@ -1905,6 +1996,13 @@ fn color_nr_joint(
     // no band may exceed the device's largest buffer either (3 values per pixel are the largest)
     let limit_rows = (usize::try_from(cx.gpu.limit()).unwrap_or(usize::MAX) / (12 * w)).max(1);
     let rows = (budget.saturating_sub(out_bytes) / per_row).min(limit_rows);
+    // a cap on the bands' bytes (a phone's: `crate::set_nr_band_cap`) narrows them, but never so far that no band fits
+    let rows = match NR_BAND_CAP.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => rows,
+        cap => capped_band_rows(rows, cap / per_row.max(1), halo),
+    };
+    // (a pinned budget is taken as it is)
+    let rows = if fixed.is_none() && crate::gate::is_batch() { export_band_rows(rows, halo, limit_rows) } else { rows };
     let core = if rows >= h {
         h
     } else if rows > 2 * halo {
@@ -1950,12 +2048,14 @@ fn joint_band(
     nrcj(cx, "nrcj_yuv", n, &[n as u32, (b0 * w) as u32], img, None, &yuv);
     if brake.share > 0.0 {
         let mut sp = np.clone();
-        sp.extend([brake.threshold.to_bits(), brake.share.to_bits()]);
+        // (no ceiling goes as 0: the kernel never compares with an infinity)
+        let ceiling = if brake.ceiling.is_finite() { brake.ceiling } else { 0.0 };
+        sp.extend([brake.threshold.to_bits(), brake.share.to_bits(), ceiling.to_bits()]);
         let despecked = cx.gpu.buffer(3 * n);
         nrcj(cx, "nrcj_speck", n, &sp, &yuv, None, &despecked);
         yuv = despecked;
     }
-    let blurred = gaussian(cx, &yuv, w, bh, 3, 0.8);
+    let blurred = gaussian_own_sums(cx, &yuv, w, bh, 3, 0.8);
     let guide = cx.gpu.buffer(3 * n);
     nrcj(cx, "nrcj_pilot", n, &np, &yuv, Some(&blurred), &guide);
     drop(blurred);
@@ -2663,14 +2763,25 @@ fn mask_plane(
                     None
                 }
                 None => {
-                    // no kernel: evaluate on the CPU
-                    let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
-                    let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-                    let mut v = lcc_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
-                    if comp.invert {
-                        v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                    if let Some(auto) = lcc_pipeline::masks::auto_grid_alpha(&comp.shape, frame, w, h, plan.mattes.as_deref()) {
+                        // an AI selection: its grid is enlarged here, and the card snaps its edges to the photo's
+                        let coarse = cx.gpu.upload(&auto.coarse.data);
+                        let eps = lcc_pipeline::masks::AUTO_EDGE_EPS;
+                        let snapped = guided_cross(cx, &prep.log_l, &coarse, w, h, auto.sigma, eps, Combine::Mix(1.0));
+                        if auto.complement != comp.invert {
+                            cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, None, Some(&snapped)], groups1(n));
+                        }
+                        Some(snapped)
+                    } else {
+                        // no kernel: evaluate on the CPU
+                        let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
+                        let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
+                        let mut v = lcc_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
+                        if comp.invert {
+                            v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                        }
+                        Some(cx.gpu.upload(&v.data))
                     }
-                    Some(cx.gpu.upload(&v.data))
                 }
             };
             let cbuf = plane.as_ref().unwrap_or(comp_plane);
@@ -2758,6 +2869,31 @@ mod tests {
         assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
         assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
         assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
+    }
+
+    /// A cap narrows the colour NR's bands, never below one band with its halo, never above the plan.
+    #[test]
+    fn the_band_cap_narrows_bands_but_never_sends_them_to_the_cpu() {
+        assert_eq!(capped_band_rows(3000, 500, 100), 500);
+        assert_eq!(capped_band_rows(3000, 10, 100), 264, "at least a band's halo and some rows");
+        assert_eq!(capped_band_rows(200, 10_000, 100), 200, "never above the plan");
+        assert_eq!(capped_band_rows(0, 10_000, 100), 0, "a plan with no band stays one");
+    }
+
+    /// A view keeps its source upload within the byte cap; with a share set, only when it renders at least that
+    /// share of the source's pixels (a phone's screen-sized view of a 2560 px preview does not). A render no view
+    /// keeps, of a sliver of its source, samples it on the CPU there.
+    #[test]
+    fn a_view_keeps_its_source_only_when_it_renders_enough_of_it() {
+        let preview = 2560 * 1707;
+        assert!(keeps_source(preview, 1088 * 725, 0), "no share: kept as before");
+        assert!(!keeps_source(preview, 1088 * 725, 2), "a screen-sized view of a preview: not kept");
+        assert!(keeps_source(preview, 2560 * 1707, 2), "a view at the preview's size keeps it");
+        assert!(keeps_source(preview, 1920 * 1280, 2));
+        assert!(!keeps_source(6000 * 4000, 6000 * 4000, 0), "over the byte cap whatever the share");
+        assert!(samples_on_cpu(6000 * 4000, 1, 2), "one pixel of a 24 MP source: no upload of it");
+        assert!(!samples_on_cpu(6000 * 4000, 1, 0), "not where views keep their sources whatever they render");
+        assert!(!samples_on_cpu(2560 * 1707, 1088 * 725, 2), "a screen-sized render samples on the device");
     }
 
     fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
@@ -3168,6 +3304,14 @@ mod tests {
         assert_eq!(band_budget_from(vram, 0, 1 << 40, 1), (4000usize << 20) - VRAM_RESERVE as usize, "more pooled than allocated");
     }
 
+    /// An export short of memory takes the narrowest band that holds its halo, not the processor.
+    #[test]
+    fn an_export_short_of_memory_still_gets_a_band() {
+        assert_eq!(export_band_rows(0, 168, 100_000), 400);
+        assert_eq!(export_band_rows(1700, 168, 100_000), 1700, "memory enough: as planned");
+        assert_eq!(export_band_rows(0, 168, 300), 300, "never past the device's largest buffer");
+    }
+
     /// An interactive render never waits for the bands a batch render holds (that one may be waiting for
     /// the interface to go quiet: both would hang); it runs the step on the CPU instead. It does wait
     /// for another interactive render's, and a batch render waits for any.
@@ -3260,14 +3404,20 @@ mod tests {
         local::denoise_with(&mut cpu, &s, 1.0, false, None);
         let mut cx = Cx::new(&gpu);
         let src = gpu.upload(rgb_words(&img));
-        let mut run = |budget: usize| color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, Some(budget)).map(|b| cx.read_rgb(&b, w, h));
+        let mut run = |budget: usize| {
+            color_nr_joint(&mut cx, &src, w, h, &p, detail, amount, None, lcc_develop::Process::LATEST, Some(budget)).map(|b| cx.read_rgb(&b, w, h))
+        };
         let whole = run(1 << 30).expect("one piece fits 1 GB");
         // (the halo at Color 100 is 168 rows: a band of 420 rows holds 84 of its own, so 9 bands)
         let banded = run(12 * w * h + 48 * w * 420).expect("bands of 420 rows fit");
+        // (narrow bands that start at odd rows)
+        let narrow = run(12 * w * h + 48 * w * 359).expect("bands of 359 rows fit");
         assert!(run(12 * w * h + 48 * w * 8).is_none(), "8 rows can't hold a band and its halo");
         let worst =
             |a: &Rgb32f, b: &Rgb32f| a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max);
-        assert!(worst(&whole, &banded) < 1e-3, "bands vs one piece: {}", worst(&whole, &banded));
+        // to the bit: how much memory was free must not show in an export
+        assert_eq!(worst(&whole, &banded), 0.0, "bands vs one piece");
+        assert_eq!(worst(&whole, &narrow), 0.0, "narrow bands vs one piece");
         assert!(worst(&whole, &cpu) < 1e-3, "GPU vs CPU: {}", worst(&whole, &cpu));
         // where a loupe tile falls back to the CPU (`Bands::take`) it sits beside GPU tiles: no visible seam,
         // at most one 8-bit level apart once encoded

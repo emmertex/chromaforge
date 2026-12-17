@@ -1,6 +1,3 @@
-//! Headless tests of issue #642: the mask sliders in folding sections (Light, Color, Color
-//! Grading, Effects, Detail), Color Grading inside a mask, and the bin on a mask's row.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -57,23 +54,21 @@ fn sections_fold_grading_sets_its_zone_and_the_row_bin_deletes() {
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:exposure"), "Light open again");
 
-    // Color Grading in a mask sets the picked zone
     assert!(has(&mut h, "slider:grade_shadows_sat"), "Shadows is the first zone");
     req(&mut h, "ui.clickWidget", json!({"id": "button:maskGradeZone:highlights"}));
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:grade_highlights_sat") && !has(&mut h, "slider:grade_shadows_sat"));
-    // a drag to the right along the saturation track
+
     req(&mut h, "ui.dragWidget", json!({"id": "slider:grade_highlights_sat", "fx": 0.1, "dx": 600.0, "steps": 8}));
     h.settle(SETTLE);
     let a = masks(&h)[0].adjust;
     assert!(a.grade_highlights_sat > 50.0, "highlights saturation raised: {}", a.grade_highlights_sat);
     assert_eq!(a.grade_shadows_sat, 0.0, "other zones untouched");
-    // and `mask.adjust` clamps grading values
+
     exec(&mut h, "mask.adjust", json!({"values": {"grade_midtones_hue": 720, "grade_midtones_sat": 150, "grade_global_lum": -400}}));
     let a = masks(&h)[0].adjust;
     assert_eq!((a.grade_midtones_hue, a.grade_midtones_sat, a.grade_global_lum), (360.0, 100.0, -100.0));
 
-    // the bin on a hovered mask row deletes that mask
     exec(&mut h, "mask.add", json!({"kind": "linear"}));
     h.settle(SETTLE);
     let list = masks(&h);
@@ -91,8 +86,6 @@ fn sections_fold_grading_sets_its_zone_and_the_row_bin_deletes() {
     assert_ne!(left[0].id, first, "the hovered one");
 }
 
-/// Issue #1145: the Color swatch under Saturation opens a tint (hue in degrees, strength) that
-/// the mask takes; with no strength there is no tint.
 #[test]
 fn the_color_swatch_tints_the_mask() {
     let mut h = masking();
@@ -114,8 +107,6 @@ fn rect_of(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} shown"))
 }
 
-/// Issue #1305: Color Grading is its own section right under Color, Color's tools are distinct
-/// rows, and `mask.solo` keeps one mask section open at a time.
 #[test]
 fn mask_solo_keeps_one_section_open_and_grading_sits_under_color() {
     let mut h = masking();
@@ -129,12 +120,10 @@ fn mask_solo_keeps_one_section_open_and_grading_sits_under_color() {
         "Color, its tools, then Color Grading, then Effects"
     );
 
-    // Color Grading folds on its own, Color's tools stay
     req(&mut h, "ui.clickWidget", json!({"id": "section:mask:grading"}));
     h.settle(SETTLE);
     assert!(!has(&mut h, "slider:grade_shadows_sat") && has(&mut h, "flyout:maskMixer"));
 
-    // Solo Mode: turning it on keeps the first open section; opening another folds the rest
     exec(&mut h, "mask.solo", json!({"on": true}));
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:exposure"), "Light (the first open) stays");
@@ -142,7 +131,7 @@ fn mask_solo_keeps_one_section_open_and_grading_sits_under_color() {
     req(&mut h, "ui.clickWidget", json!({"id": "section:mask:effects"}));
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:clarity") && !has(&mut h, "slider:exposure"), "Effects open, Light folded");
-    // {section} solos one even with the mode off; the mode toggles with no params
+
     exec(&mut h, "mask.solo", json!({}));
     assert!(!h.app.ui.mask_solo);
     exec(&mut h, "mask.solo", json!({"section": "grading"}));
@@ -152,7 +141,6 @@ fn mask_solo_keeps_one_section_open_and_grading_sits_under_color() {
     h.settle(SETTLE);
     assert!(has(&mut h, "slider:grade_shadows_sat"), "mode off: opening Detail keeps Grading open");
 
-    // hostile arguments are errors, never a panic or a change
     for bad in [json!({"section": "nope"}), json!({"section": 3}), json!({"on": "yes"}), json!({"section": ""})] {
         let r = h.request("engine.execute", json!({"command": "mask.solo", "params": bad}), T);
         assert_eq!(r["ok"], false, "{bad} refused: {r}");
@@ -160,7 +148,6 @@ fn mask_solo_keeps_one_section_open_and_grading_sits_under_color() {
     assert!(!h.app.ui.mask_solo);
 }
 
-/// Issue #1301: the Targeted Adjustment buttons and the mask's colour rows draw distinct icons.
 #[test]
 fn colour_tools_have_distinct_icons() {
     use crate::icons::Icon;

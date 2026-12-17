@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 # The project distribution is GPL-3.0-or-later; Apache-2.0 portions keep their notices (NOTICE).
 license = "GPL-3.0-or-later OR Apache-2.0"
-description = "Model downloads: mirrors, resume, pinned SHA-256, over HTTPS in pure Rust (L0)"
+description = "Model downloads: mirrors, resume, pinned SHA-256, over lcc-net (L0)"
 
 [lints]
 workspace = true
@@ -12,8 +12,6 @@ workspace = true
 # downloads run natively only (the web build fetches no models)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-brand = { workspace = true }
+lcc-net = { workspace = true }
 log = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.0.2-alpha"
-webpki-roots = "1"
 sha2 = { version = "0.10", default-features = false, features = ["std"] }

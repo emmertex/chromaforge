@@ -12,7 +12,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The store's file in the library.
 pub const FILE: &str = "people.json";
 /// Largest store read (a damaged or hostile file isn't parsed).
 const MAX_BYTES: usize = 32 << 20;
@@ -80,7 +79,6 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SuggestionDecision {
     pub photo: u64,
-    /// The face's region index in the photo.
     pub index: usize,
     /// The person the suggestion was about (trimmed; matched ignoring capitalization, as names are).
     pub person: String,
@@ -129,10 +127,8 @@ impl Default for PeopleStore {
 #[derive(Clone, Debug, Default)]
 pub struct PhotoContext {
     pub id: u64,
-    /// The folder holding it ('/'-separated).
     pub folder: Option<String>,
     pub albums: Vec<u64>,
-    /// Its date (`YYYY-MM-DD…`).
     pub date: String,
 }
 
@@ -218,7 +214,7 @@ impl PeopleStore {
     /// The roles that apply to this photo: `(role, person)`, one per role.
     pub fn roles_for(&self, p: &PhotoContext) -> Vec<(String, String)> {
         let mut roles: Vec<String> = self.roles.iter().map(|b| b.role.clone()).collect();
-        roles.sort_by_key(|r| r.to_lowercase());
+        roles.sort_by_cached_key(|r| lcc_catalog::names::name_key(r));
         roles.dedup_by(|a, b| same(a, b));
         roles.into_iter().filter_map(|r| self.role_for(&r, p).map(|n| (r.clone(), n.to_string()))).collect()
     }
