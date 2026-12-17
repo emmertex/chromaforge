@@ -1267,8 +1267,6 @@ pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
     r
 }
 
-pub(crate) const SECTION_TITLE: f32 = 13.0;
-
 /// Title size of a Compact sub-tool row (Defringe, SDR Rendition…): smaller and regular weight, so
 /// it reads as part of its section.
 pub(crate) const SUB_TITLE: f32 = 12.0;
@@ -1677,12 +1675,6 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
         ui.add_space(2.0);
     }
     clicked
-}
-
-fn one_line_clipped(ui: &Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
 }
 
 /// [`segmented`] with icons: one row of equal icon segments, each with its label as hover text and
