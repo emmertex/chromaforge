@@ -1,0 +1,2 @@
+### Colour noise reduction keeps fine colour
+- Colour noise reduction no longer washes out small coloured details such as brown or yellow leaves among green foliage, which was most visible in smaller exports. It now removes the noise your camera's sensor actually has: measured once per raw file when you first view the photo, then kept in the catalog. High-ISO colour noise is removed as before. It applies to photos on the new process V14. Photos edited before keep their look until you choose Update to Current Process.

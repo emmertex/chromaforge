@@ -1,11 +1,4 @@
-//! Migration check: how close the app's render of an *edited* photo gets to the edited export from the editor it came
-//! from. Each raw is imported the way a person would bring it over, so the app reads its XMP sidecar. If the export
-//! carries its own `crs:` settings (Lightroom writes them into exports that include all metadata), those settings
-//! are applied instead, because they are exactly what was exported. The photo is then rendered in the export's own
-//! colour space, so both are clipped to one gamut, and compared against the export with [`crate::compare`]. Results
-//! are grouped by the controls the edit used, so a group that stands out points at the import mapping to fix.
-//!
-//! Sources: own design.
+//! Migration check: compares app render of edited raws (XMP sidecar or embedded `crs:` settings) against reference exports, grouped by control group.
 use crate::compare::{self, CompareOptions, Stats};
 use crate::dataset::{self, ExportSet};
 use crate::deltae::quantile;
@@ -139,9 +132,7 @@ fn export_space(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// `xmp` without its `crs:AlreadyApplied` flag (attribute or element). Lightroom marks every export's settings as
-/// already applied, which is right for importing the export itself (its pixels contain them) and makes the sidecar
-/// import skip them; here they are the edit to apply to the raw.
+/// Strip `crs:AlreadyApplied` (attribute or element) so sidecar import applies the embedded export settings to the raw.
 fn as_edit(xmp: &str) -> String {
     const NAME: &str = "crs:AlreadyApplied";
     let mut out = String::with_capacity(xmp.len());

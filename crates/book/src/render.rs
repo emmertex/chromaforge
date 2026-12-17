@@ -14,20 +14,16 @@ use lcc_text::TextEngine;
 use crate::text::{Placed, expand_kerned, layout_box_kerned};
 use crate::{Book, BookError, BookPage, CellContent, Graphic, NumberPos, PageRef, PageTextPos, PhotoTextPos, Result, TEXT_SAFE, TypeStyle, VAlign};
 
-/// Largest rendered page, pixels.
 pub const MAX_PIXELS: usize = 400_000_000;
 
-/// Render settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
     pub dpi: f32,
-    /// Include the bleed around the trim.
     pub bleed: bool,
-    /// Editor overlay: the book's guides, filler text and empty photo slots.
+    /// Editor overlay: guides, filler text, empty photo slots.
     pub editor: bool,
-    /// Draw the text (off for the PDF's raster layer, whose text is vector).
+    /// Draw text (off for the PDF raster layer; PDF text is vector).
     pub text: bool,
-    /// Highlight this cell (editor).
     pub selected: Option<usize>,
 }
 
@@ -37,10 +33,9 @@ impl Default for Options {
     }
 }
 
-/// Filler shown in empty text cells while editing.
 pub const FILLER: &str = "Add text here. Type or paste a story, a caption or a quote; the Type panel sets its font, size, colour and columns.";
 
-/// A text box on a page: its rectangle in trim points, the expanded text and its style.
+/// A text box: rect in trim points, expanded text, style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextItem {
     pub rect: Rect,
@@ -48,11 +43,10 @@ pub struct TextItem {
     pub style: TypeStyle,
     /// Manual kerning: byte offsets into `text` (see [`crate::text::expand_kerned`]).
     pub kerns: crate::text::Kerns,
-    /// Editor filler (not exported).
+    /// Editor filler; not exported.
     pub filler: bool,
 }
 
-/// The 1-based number a page shows, if it shows one.
 pub fn page_number(book: &Book, r: PageRef) -> Option<usize> {
     match r {
         PageRef::Page(i) if book.numbers.show && !book.pages.get(i).is_some_and(|p| p.hide_number) => Some(i + 1),
@@ -67,7 +61,7 @@ fn info(photos: &dyn PhotoSource, id: Option<&str>, page: usize, pages: usize) -
     i
 }
 
-/// Every text box of a page (trim coordinates), tokens expanded.
+/// Page's text boxes (trim coords), tokens expanded.
 pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: bool) -> Vec<TextItem> {
     let Some(page) = book.page(r) else { return Vec::new() };
     let trim = book.trim();
@@ -157,7 +151,6 @@ pub fn text_items(book: &Book, r: PageRef, photos: &dyn PhotoSource, editor: boo
     out
 }
 
-/// Lays a text item out at `dpi`.
 pub fn layout_item(engine: &mut TextEngine, item: &TextItem, dpi: f32) -> Vec<Placed> {
     layout_box_kerned(engine, &item.text, &item.style, &item.kerns, item.rect.w, item.rect.h, dpi)
 }
@@ -166,7 +159,6 @@ fn rgba(c: [u8; 3]) -> [u8; 4] {
     [c[0], c[1], c[2], 255]
 }
 
-/// `src` over `dst` (same size) at `opacity`.
 fn composite(dst: &mut Rgba8, src: &Rgba8, opacity: f32) {
     if dst.width != src.width || dst.height != src.height {
         return;
@@ -205,7 +197,7 @@ fn outline(img: &mut Rgba8, r: Rect, t: f32, c: [u8; 3], a: f32) {
     fill(img, r.right() - t, r.y, r.right(), r.bottom(), c, a);
 }
 
-/// The graphic's shapes in trim points: rectangles to fill.
+/// Graphic shapes as fill rectangles, in trim points.
 pub fn graphic_rects(g: Graphic, w: f32, h: f32) -> Vec<Rect> {
     let line = 1.5;
     match g {
@@ -251,13 +243,12 @@ fn photo_layer(page: &Page, cells: Vec<Cell>, photos: &dyn PhotoSource, ro: &Ren
     Ok(Some(r.image))
 }
 
-/// A rendered page and its warnings (missing photos are drawn as grey slots).
+/// Rendered page + warnings (missing photos render as grey slots).
 pub struct Rendered {
     pub image: Rgba8,
     pub warnings: Vec<String>,
 }
 
-/// Renders a page.
 pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &mut TextEngine, opt: &Options) -> Result<Rendered> {
     let page: &BookPage = book.page(r).ok_or_else(|| BookError::Bad(format!("no {}", r.label())))?;
     if !(opt.dpi.is_finite() && opt.dpi > 0.0 && opt.dpi <= 1200.0) {
@@ -276,7 +267,6 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
     let ro = RenderOptions { dpi: opt.dpi, include_bleed: opt.bleed, show_guides: false, page: 1, pages: 1 };
     let mut warnings = Vec::new();
     let px = |v: f32| (v + bleed) * k;
-    // background photo
     if let Some(id) = &bg.photo {
         let mut c = Cell::photo(Rect::new(-bleed, -bleed, trim.w + 2.0 * bleed, trim.h + 2.0 * bleed));
         if let Some(p) = c.as_photo_mut() {
@@ -287,11 +277,9 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
             composite(&mut img, &layer, bg.photo_opacity);
         }
     }
-    // graphic
     for g in graphic_rects(bg.graphic, trim.w, trim.h) {
         fill(&mut img, px(g.x), px(g.y), px(g.right()), px(g.bottom()), bg.graphic_color, bg.graphic_opacity);
     }
-    // photos
     let cells: Vec<Cell> = page
         .cells
         .iter()
@@ -312,14 +300,12 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
     if let Some(layer) = photo_layer(&lpage, cells, photos, &ro, &mut warnings)? {
         composite(&mut img, &layer, 1.0);
     }
-    // text
     if opt.text {
         for item in text_items(book, r, photos, opt.editor) {
             let placed = layout_item(engine, &item, opt.dpi);
             crate::text::draw(&mut img, &placed, px(item.rect.x), px(item.rect.y), item.rect.w * k, item.rect.h * k);
         }
     }
-    // guides
     if opt.editor && book.guides.show {
         let t = 1.0f32.max(k * 0.5);
         let g = &book.guides;

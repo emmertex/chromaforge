@@ -97,6 +97,14 @@ fn a_lightroom_import_leaves_its_steps_a_clean_end_and_nothing_in_flight() {
     for op in ["lightroom_commit", "import_commit", "apply_photos", "apply_collections", "index_json", "persist"] {
         assert_eq!(outcome(op), Some(Value::from("ok")), "{op}: {entries:?}");
     }
+    // the catalog's read (issue #1363's reader spans): the whole read, and each table as a step naming it
+    assert_eq!(outcome("read_catalog"), Some(Value::from("ok")), "read_catalog: {entries:?}");
+    let tables: Vec<Value> = entries.iter().filter(|e| e["op"] == "read_table").map(|e| field(e, "table")).collect();
+    for table in ["AgLibraryRootFolder", "AgLibraryFolder", "AgLibraryFile", "Adobe_images"] {
+        assert!(tables.contains(&Value::from(table)), "{table} read as a step: {tables:?}");
+    }
+    let images = entries.iter().find(|e| e["op"] == "read_table" && field(e, "table") == "Adobe_images").unwrap();
+    assert_eq!(field(images, "rows"), Value::from(1), "the step counts the table's rows: {images}");
     let photos = entries.iter().find(|e| e["op"] == "apply_photos").unwrap();
     assert_eq!(field(photos, "done"), field(photos, "photos"), "the finished stage says every photo was done: {photos}");
     let stats = only(&diag_dir, "stats");

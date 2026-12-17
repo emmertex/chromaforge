@@ -1,15 +1,4 @@
-//! `cargo xtask ci --quick`: the checks a branch's own changes can break, for a pre-push check.
-//!
-//! The full `ci` builds the workspace four ways (clippy, heif, tests, wasm) plus the CLI for the
-//! parity check, ~23 minutes cold. `--quick` looks at what changed since the merge base with
-//! `origin/main` (or `--base REF`), committed or not, and runs:
-//!
-//! - fmt, layers, assets: always (seconds);
-//! - clippy on the changed packages and their dependents (check builds only; catches callers broken by
-//!   an API change), the whole workspace when a workspace-wide file changed;
-//! - the tests of the changed packages only (not their dependents), built with `-p`;
-//! - heif when `lcc-codecs` / `lcc-heif` changed;
-//! - toasts when a file under `crates/` or `apps/` changed (it only reads the source);
+//! `cargo xtask ci --quick [--base REF]`: pre-push gate running fmt, layers, assets, affected clippy/tests, and conditional heif/toasts.
 //! - clippy of `sdk/stamp` when a file under it changed, or a root lint, toolchain or cargo config file
 //!   its build reads (its own workspace, so no package above covers it; its fmt check runs with every `--quick`);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and

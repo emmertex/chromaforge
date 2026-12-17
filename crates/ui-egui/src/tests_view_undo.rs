@@ -1,6 +1,3 @@
-//! Switching module is a step of the history, as in Lightroom Classic (Edit ▸ Undo Module Change):
-//! Undo goes back to the module the person came from, Redo returns.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -15,7 +12,7 @@ fn library() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
     h.settle(SETTLE);
-    // start in the Library with a history of its own
+
     h.app.run("module.switch", json!({"module": "library"})).unwrap();
     h.settle(SETTLE);
     h.app.session.undo.clear();

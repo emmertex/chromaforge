@@ -52,12 +52,30 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
     if legacy.exists() { legacy } else { sharded }
 }
 
+/// A proxy path as [`sharded_file_path`] gives it, or the flat one of an older release beside it when only that
+/// exists. For the render worker, which may touch the file system (the UI thread only has cached answers).
+pub fn resolve(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let flat = path.file_name().zip(path.parent()).and_then(|(name, shard)| {
+        let dir = shard.parent()?;
+        let is_shard = shard.file_name().and_then(|s| s.to_str()).zip(name.to_str()).is_some_and(|(s, n)| s.len() == 2 && n.starts_with(s));
+        is_shard.then(|| dir.join(name))
+    });
+    flat.filter(|f| f.exists()).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
 
 /// The header field that records which version of the camera-look fit (`camera_preview::LOOK_VERSION`)
 /// wrote the proxy's pixels (colour matrix and profile are baked into them) and stored tone curve.
 const LOOK_FIELD: &str = "look_version";
+
+/// The header field that records which rendering of linear DNGs ([`crate::linear_dng::VERSION`]) the proxy's pixels are
+/// from; missing in older ones. It only matters for a DNG that [`crate::linear_dng::matches`].
+const LINEAR_FIELD: &str = "linear_dng";
 
 /// The JPEG quality a smart preview's pixels are stored at. The original 92 left the 8×8 DCT's
 /// quantised DC — each block's own mean, luma and chroma — visible as block steps across the frame
@@ -97,6 +115,11 @@ struct SmartFacts {
     lens: Option<lcc_develop::EmbeddedLens>,
     camera_color: Option<lcc_pipeline::CameraColor>,
     local_tone: Option<lcc_pipeline::local_tone::LocalTone>,
+    /// The sensor's noise and how the proxy's picture was developed from the mosaic ([`SourceInfo::sensor_noise`]), so an
+    /// offline original's colour NR filters the same noise (process V14 on). Absent from proxies written before it, and
+    /// for sources without one: those keep the noise measured on the render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensor_noise: Option<lcc_pipeline::sensor_noise::SourceNoise>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
@@ -148,9 +171,98 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     Some((facts, mattes))
 }
 
+/// What kind of proxy [`encode_as`] writes: the same file format at a size and JPEG setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proxy {
+    /// The longest edge the picture is shrunk to (never enlarged); `None` keeps the source's size.
+    pub long_edge: Option<usize>,
+    pub quality: u8,
+    pub subsampling: lcc_codecs::ChromaSubsampling,
+}
+
+/// A smart preview: the source as decoded at preview size (about 2560 px), at [`JPEG_QUALITY`].
+pub const SMART: Proxy = Proxy { long_edge: None, quality: JPEG_QUALITY, subsampling: lcc_codecs::ChromaSubsampling::S444 };
+
+/// A thumbnail, the proxy device sync sends a device that takes Thumbnails: a small smart preview
+/// (512 px, JPEG quality 80, 4:2:0), about a fortieth of a smart preview's bytes. It stands in for
+/// the grid's cells, which a phone draws at 384 px or less, so 512 px is all the picture it is asked
+/// for, and a quarter of the pixels of the 1024 px, 4:4:4 thumbnail it replaces (which the phone
+/// decoded whole and shrank for every cell). Chroma is halved: a thumbnail is looked at, not
+/// edited at its own size for long (a photo that has only one still opens and edits like a smart
+/// preview, at its size, the colour detail of a 512 px picture being what it is). The same format
+/// as a smart preview. Thumbnails made at the old size (1024 px, 4:4:4) stay valid: [`is_current`]
+/// looks at the encoding version, not the size.
+pub const THUMB: Proxy = Proxy { long_edge: Some(512), quality: 80, subsampling: lcc_codecs::ChromaSubsampling::S420 };
+
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
 pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String> {
+    encode_as(img, info, &SMART)
+}
+
+/// [`encode`] as `kind` says: a picture longer than its edge is shrunk first (Lanczos), and so are
+/// stored mattes longer than a quarter of it (they are smooth; full size they would outweigh the
+/// picture).
+pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Result<Vec<u8>, String> {
+    let source = img;
+    use lcc_raster::resample::{Filter, fit};
+    let fitted;
+    let img = match kind.long_edge {
+        Some(edge) if img.width.max(img.height) > edge => {
+            fitted = fit(img, edge, edge, Filter::Lanczos3);
+            &fitted
+        }
+        _ => img,
+    };
+    let small_mattes;
+    let info = match (info, kind.long_edge) {
+        (Some(i), Some(edge)) => {
+            small_mattes = shrink_mattes(i, (edge / 4).max(1));
+            Some(small_mattes.as_ref().unwrap_or(i))
+        }
+        (i, _) => i,
+    };
+    // a proxy smaller than its source: the sensor noise's development goes on through that fit
+    let resized;
+    let info = match info {
+        Some(i) if (img.width, img.height) != (source.width, source.height) && i.sensor_noise.is_some() => {
+            let mut n = i.sensor_noise.as_deref().cloned();
+            if let Some(n) = n.as_mut() {
+                n.steps.push(lcc_pipeline::sensor_noise::Resample::Resize {
+                    from: (source.width, source.height),
+                    to: (img.width, img.height),
+                    filter: Filter::Lanczos3,
+                });
+            }
+            resized = SourceInfo { sensor_noise: n.map(Arc::new), ..i.clone() };
+            Some(&resized)
+        }
+        i => i,
+    };
+    encode_pixels(img, info, kind)
+}
+
+/// `info` with its mattes fitted within `edge`, when one is longer; `None` when none is.
+fn shrink_mattes(info: &SourceInfo, edge: usize) -> Option<SourceInfo> {
+    use lcc_raster::resample::{Filter, fit};
+    let m = info.mattes.as_deref()?;
+    if m.iter().all(|(_, a)| a.width.max(a.height) <= edge) {
+        return None;
+    }
+    let mut out = Mattes::default();
+    for (kind, a) in m.iter() {
+        if a.width.max(a.height) <= edge {
+            out.push(kind, a.clone());
+            continue;
+        }
+        let f: Image<f32> = Image { width: a.width, height: a.height, data: a.data.iter().map(|v| f32::from(*v)).collect() };
+        let s = fit(&f, edge, edge, Filter::Lanczos3);
+        out.push(kind, Image { width: s.width, height: s.height, data: s.data.iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect() });
+    }
+    Some(SourceInfo { mattes: Some(Arc::new(out)), ..info.clone() })
+}
+
+fn encode_pixels(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Result<Vec<u8>, String> {
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -170,7 +282,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
         })
         .collect();
     let rgba = Rgba8 { width: img.width, height: img.height, data };
-    let jpg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&rgba), JPEG_QUALITY, lcc_codecs::ChromaSubsampling::S444, &Default::default())
+    let jpg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&rgba), kind.quality, kind.subsampling, &Default::default())
         .map_err(|e| e.to_string())?;
     let mut out = MAGIC.to_vec();
     let mut head = serde_json::json!({
@@ -179,6 +291,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
         "scale": scale,
         LOOK_FIELD: crate::camera_preview::LOOK_VERSION,
         ENC_FIELD: ENCODE_VERSION,
+        LINEAR_FIELD: crate::linear_dng::VERSION,
     });
     // The tail: the decoder facts (and the file's semantic mattes) after the JPEG, so the header
     // stays small. `tail` records its byte count from the end of the file, so a header rewritten
@@ -202,6 +315,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            sensor_noise: i.sensor_noise.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -225,6 +339,13 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
 /// decoder facts (an invalid curve or tail is ignored, like a missing one).
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    decode_fit(bytes, None)
+}
+
+/// [`decode`], the picture no longer than `max_edge` on its long side (`None`: its own size). The JPEG is
+/// decoded smaller in the DCT domain (1/2, 1/4, 1/8) before the last fit, so a grid thumbnail of a 2560 px
+/// smart preview never holds the 2560 px picture as 3 × f32 a pixel (56 MB) on the way to 512 px.
+pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
     let rest = bytes.strip_prefix(MAGIC).ok_or("not a smart preview")?;
     let nl = rest.iter().position(|b| *b == b'\n').ok_or("bad smart preview")?;
     let head: serde_json::Value = serde_json::from_slice(&rest[..nl]).map_err(|e| e.to_string())?;
@@ -236,11 +357,15 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     if end <= start {
         return Err("bad smart preview".into());
     }
-    let opts = lcc_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
+    let edge = max_edge.map(|e| u32::try_from(e.max(1)).unwrap_or(u32::MAX));
+    let opts = lcc_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, max_size: edge.map(|e| (e, e)), ..Default::default() };
     let d = lcc_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
+    // (the sensor noise describes the proxy at its own size: a picture decoded smaller in the DCT domain has been through
+    // a resampling it does not describe, and keeps the noise measured on the render)
+    let whole = head["w"].as_u64() == u64::try_from(img.width).ok() && head["h"].as_u64() == u64::try_from(img.height).ok();
     let info = stored_facts(&head, bytes).map(|(f, mattes)| SourceInfo {
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
@@ -252,6 +377,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         camera_tone: tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        sensor_noise: f.sensor_noise.filter(|_| whole).map(Arc::new),
         native_long: None,
         // (the fork's own facts: the process's filters, and no colorimetric matrices on record)
         // (a smart preview keeps no transparency: an offline original exports onto white)
@@ -261,9 +387,39 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     Ok((img, tone, info))
 }
 
+/// The name of a library's own smart previews folder ([`dir`]).
+const DIR_NAME: &str = "Smart Previews";
+
 /// Where a library keeps its smart previews.
 pub fn dir(library: &Path) -> PathBuf {
-    library.join("Smart Previews")
+    library.join(DIR_NAME)
+}
+
+/// Where a library keeps the thumbnails device sync brings or makes ([`THUMB`]): beside the smart
+/// previews, named and sharded the same way ([`sharded_file_path`]), so a photo can hold both.
+pub fn thumb_dir(library: &Path) -> PathBuf {
+    library.join("Thumbnails")
+}
+
+/// The thumbnail that stands in for the smart preview at `smart` when that one is missing: the same
+/// name in the same shard of the `Thumbnails` folder beside the library's own `Smart Previews`
+/// folder ([`dir`], [`thumb_dir`]), whichever layout `smart` is in. `None` for a smart preview in a
+/// folder the user chose (thumbnails stay in the library). For the render worker's fallback, which
+/// knows only the smart preview's path.
+pub fn thumb_beside(smart: &Path) -> Option<PathBuf> {
+    let name = smart.file_name()?;
+    let parent = smart.parent()?;
+    let dir = if parent.file_name()? == DIR_NAME { parent } else { parent.parent()? };
+    if dir.file_name()? != DIR_NAME {
+        return None;
+    }
+    let shard = name.to_str()?.get(..2)?;
+    Some(thumb_dir(dir.parent()?).join(shard).join(name))
+}
+
+/// Whether the proxy at `path` is complete and current: [`is_valid`], not [`is_stale_for`].
+pub fn is_current(path: &Path, look: bool) -> bool {
+    is_valid(path) && !is_stale_for(path, look)
 }
 
 /// Check that smart previews can be written to `dir`: it must be (or, when its parent exists,
@@ -454,20 +610,28 @@ fn header_encode_version(head: &serde_json::Value) -> u64 {
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
 pub fn is_stale_for(path: &Path, look: bool) -> bool {
-    use std::io::Read;
-    if !is_valid(path) {
-        return false;
-    }
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut head = Vec::with_capacity(1024);
-    if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    let Some(rest) = head.strip_prefix(MAGIC) else { return false };
-    let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()).is_some_and(|h| {
+    header_of(path).is_some_and(|h| {
         header_encode_version(&h) < ENCODE_VERSION || (look && header_look_version(&h) < u64::from(crate::camera_preview::LOOK_VERSION))
     })
+}
+
+/// Whether the complete proxy at `path` was made before linear DNGs rendered as this build renders them: out of date when
+/// its photo is one of those ([`crate::linear_dng::matches`], which reads the original's header).
+pub fn precedes_linear_dngs(path: &Path) -> bool {
+    header_of(path).is_some_and(|h| h.get(LINEAR_FIELD).and_then(serde_json::Value::as_u64).unwrap_or(0) < crate::linear_dng::VERSION)
+}
+
+/// The header of the complete proxy at `path`; `None` when there is none to read.
+fn header_of(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    if !is_valid(path) {
+        return None;
+    }
+    let mut head = Vec::with_capacity(1024);
+    std::fs::File::open(path).ok()?.take(HEADER_MAX).read_to_end(&mut head).ok()?;
+    let rest = head.strip_prefix(MAGIC)?;
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    serde_json::from_slice(rest.get(..nl)?).ok()
 }
 
 /// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
@@ -493,8 +657,10 @@ pub fn look_checked(dir: &Path) -> bool {
     }
     let mut versions = text.split_whitespace();
     let (Some(look), Some(enc)) = (versions.next(), versions.next()) else { return false };
+    // (a marker from before linear DNGs were checked has no third number)
+    let linear = versions.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= crate::linear_dng::VERSION;
     match (look.parse::<u64>(), enc.parse::<u64>()) {
-        (Ok(look), Ok(enc)) => look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
+        (Ok(look), Ok(enc)) => linear && look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
         _ => false,
     }
 }
@@ -503,14 +669,19 @@ pub fn look_checked(dir: &Path) -> bool {
 /// version.
 pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
     let path = dir.join(LOOK_MARKER);
-    let text = format!("{} {}\n", crate::camera_preview::LOOK_VERSION, ENCODE_VERSION);
+    let text = format!("{} {} {}\n", crate::camera_preview::LOOK_VERSION, ENCODE_VERSION, crate::linear_dng::VERSION);
     lcc_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Load the proxy at `path`.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
+    load_fit(path, None)
+}
+
+/// [`load`], the picture no longer than `max_edge` ([`decode_fit`]; `None` or a size the proxy is within: its own
+/// size).
+pub fn load_fit(path: &Path, max_edge: Option<usize>) -> Result<crate::media::DecodedSource, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
+    decode_fit(&b, max_edge).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
         info,
         camera_tone,
@@ -911,5 +1082,127 @@ mod tests {
         std::fs::write(dir.join(LOOK_MARKER), "99\n").unwrap();
         assert!(!look_checked(&dir), "a look-only marker is not enough to skip the rebuild");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scene with a photo's texture: the procedural scenes alone are far smoother than a photo,
+    /// which flatters a JPEG's size. Pseudo-random detail of `amount` at every scale from a pixel to
+    /// 32 px (a photo has detail at every scale, so a smaller copy keeps some of it; grain of single
+    /// pixels alone would average out), independent per channel.
+    fn textured(w: usize, h: usize, amount: f32) -> Rgb32f {
+        let mut img = lcc_scenes::demo_library()[0].render(w, h);
+        let hash = |x: usize, y: usize, s: usize, ch: usize| -> f32 {
+            let mut v = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ ((s * 3 + ch) as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+            v ^= v >> 29;
+            v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            v ^= v >> 32;
+            (v % 1000) as f32 / 1000.0 - 0.5
+        };
+        for (i, c) in img.data.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            for (ch, v) in c.iter_mut().enumerate() {
+                let n: f32 = (0..6).map(|s| hash(x >> s, y >> s, s, ch)).sum::<f32>() / 6.0;
+                *v *= 1.0 + n * amount * 2.0;
+            }
+        }
+        img
+    }
+
+    /// A thumbnail is the same format at 512 px, 4:2:0 and a lower JPEG quality: it decodes like a smart
+    /// preview, at its size, and weighs a fraction of one (sizes printed with --nocapture).
+    #[test]
+    fn a_thumbnail_is_a_small_smart_preview() {
+        for (what, img) in [
+            ("smooth", lcc_scenes::demo_library()[0].render(2560, 1707)),
+            ("light texture", textured(2560, 1707, 0.1)),
+            ("photo-like texture", textured(2560, 1707, 0.3)),
+        ] {
+            let smart = encode_as(&img, None, &SMART).unwrap();
+            let thumb = encode_as(&img, None, &THUMB).unwrap();
+            assert_eq!(smart, encode(&img, None).unwrap(), "a smart preview is written as before");
+            let (back, _, _) = decode(&thumb).unwrap();
+            assert_eq!((back.width, back.height), (512, 341), "{what}: the long edge is 512");
+            assert_eq!(decode(&smart).unwrap().0.width, 2560, "a smart preview keeps its size");
+            println!("{what}: smart preview {} KB, thumbnail {} KB", smart.len() / 1024, thumb.len() / 1024);
+            assert!(thumb.len() * 8 < smart.len(), "{what}: a thumbnail ({}) is far smaller than a smart preview ({})", thumb.len(), smart.len());
+            assert!(thumb.len() < 100 * 1024, "{what}: about 10 KB, not {}", thumb.len());
+        }
+        // a picture already small enough isn't enlarged; quality is the kind's
+        let small = textured(400, 300, 0.1);
+        let (back, _, _) = decode(&encode_as(&small, None, &THUMB).unwrap()).unwrap();
+        assert_eq!((back.width, back.height), (400, 300));
+        let lower = Proxy { quality: 50, ..THUMB };
+        assert!(encode_as(&small, None, &lower).unwrap().len() < encode_as(&small, None, &THUMB).unwrap().len());
+    }
+
+    /// A thumbnail's stored mattes are shrunk with it (to a quarter of its edge); a smart preview's
+    /// are kept as they are.
+    #[test]
+    fn a_thumbnail_shrinks_its_mattes() {
+        let img = lcc_scenes::demo_library()[0].render(2048, 1536);
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Sky, Image { width: 1024, height: 768, data: vec![200; 1024 * 768] });
+        mattes.push(MatteKind::Sky, Image { width: 100, height: 75, data: vec![9; 100 * 75] });
+        let info = SourceInfo { mattes: Some(Arc::new(mattes)), ..Default::default() };
+        let sizes = |b: &[u8]| -> Vec<(usize, usize)> {
+            decode(b).unwrap().2.and_then(|i| i.mattes).map(|m| m.iter().map(|(_, a)| (a.width, a.height)).collect()).unwrap_or_default()
+        };
+        assert_eq!(sizes(&encode_as(&img, Some(&info), &THUMB).unwrap()), vec![(128, 96), (100, 75)]);
+        assert_eq!(sizes(&encode_as(&img, Some(&info), &SMART).unwrap()), vec![(1024, 768), (100, 75)]);
+        let back = decode(&encode_as(&img, Some(&info), &THUMB).unwrap()).unwrap().2.unwrap();
+        let m = back.mattes.unwrap();
+        assert!(m.iter().next().unwrap().1.data.iter().all(|v| *v == 200), "a flat matte stays flat");
+    }
+
+    /// [`is_current`]: complete and written by this build's encoding.
+    #[test]
+    fn a_current_proxy_is_complete_and_of_this_encoding() {
+        let dir = temp("current");
+        let path = dir.join("p.lcsp");
+        assert!(!is_current(&path, false), "missing");
+        let bytes = encode_as(&lcc_scenes::demo_library()[0].render(64, 40), None, &THUMB).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(is_current(&path, false) && is_current(&path, true));
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(!is_current(&path, false), "cut short");
+        // the same file with its encode version lowered (one digit: the version is below 10)
+        let mut stale = bytes.clone();
+        let field = format!("\"{ENC_FIELD}\":{ENCODE_VERSION}");
+        let at = stale.windows(field.len()).position(|w| w == field.as_bytes()).unwrap() + field.len() - 1;
+        stale[at] = b'1';
+        std::fs::write(&path, &stale).unwrap();
+        assert!(is_valid(&path) && !is_current(&path, false), "an older encoding");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thumbnails made at the old size (1024 px, 4:4:4) are current, whole and open like any proxy:
+    /// the PC's builder does not remake them (it skips a proxy that [`is_current`]) and a phone that has
+    /// one does not ask for another, so changing [`THUMB`]'s size starts no rebuild of every photo.
+    #[test]
+    fn a_thumbnail_made_at_the_old_size_is_still_current() {
+        let old = Proxy { long_edge: Some(1024), quality: 80, subsampling: lcc_codecs::ChromaSubsampling::S444 };
+        let dir = temp("old-thumb");
+        let path = dir.join("t.lcsp");
+        let img = textured(2560, 1707, 0.2);
+        let (old_bytes, new_bytes) = (encode_as(&img, None, &old).unwrap(), encode_as(&img, None, &THUMB).unwrap());
+        std::fs::write(&path, &old_bytes).unwrap();
+        assert!(is_current(&path, false) && is_current(&path, true), "not stale: the encoding is the same");
+        assert_eq!(load(&path).unwrap().image.width, 1024, "and it still opens at its own size");
+        assert_eq!(decode(&new_bytes).unwrap().0.width, 512);
+        assert!(new_bytes.len() * 2 < old_bytes.len(), "the new one is the lighter ({} against {})", new_bytes.len(), old_bytes.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The thumbnail beside a library's own smart preview, in either layout; none for a chosen folder.
+    #[test]
+    fn a_thumbnail_is_found_beside_the_librarys_smart_preview() {
+        let lib = Path::new("/lib");
+        let name = "ab0123456789abcdef0123456789abcd.lcsp";
+        let want = Some(thumb_dir(lib).join("ab").join(name));
+        assert_eq!(thumb_beside(&dir(lib).join("ab").join(name)), want);
+        assert_eq!(thumb_beside(&dir(lib).join(name)), want, "an older flat smart preview");
+        assert_eq!(thumb_beside(&Path::new("/elsewhere/ab").join(name)), None);
+        assert_eq!(thumb_beside(&want.clone().unwrap()), None, "a thumbnail has no thumbnail");
     }
 }

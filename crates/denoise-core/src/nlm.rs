@@ -1,12 +1,4 @@
-//! The built-in denoiser's filter: variance stabilisation and a non-local-means average whose weights come from all
-//! four colour planes of a tile at once, so the planes are cleaned together instead of each on its own.
-//!
-//! Noise in a raw file has variance `a · signal + b`. The generalised Anscombe transform ([`Stabiliser`]) turns that
-//! into noise of variance 1 everywhere, so one threshold fits every brightness. The four planes are then rotated
-//! (a Hadamard transform, which keeps unit noise) into a brightness plane and three colour-difference planes.
-//! Each cell becomes the average of the cells around it whose patch, over all four planes, looks like its own
-//! within the noise, in two passes: the second finds matches on the first pass's much cleaner picture, so it can
-//! look further and keep finer detail.
+//! Two-pass 4-plane NLM on Anscombe-stabilised (`var = a*x + b` -> unit noise) Hadamard-rotated Bayer planes.
 
 use crate::bayer::reflect;
 

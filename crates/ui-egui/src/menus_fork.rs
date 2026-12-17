@@ -1,7 +1,3 @@
-//! The fork's UI commands, kept out of the shared `menus.rs` (U.5): the command tables of the
-//! fork's modules, their dispatch and enabled state, and the fork's own UI command arms. A child
-//! module of `menus`; `ui_commands`, `run_ui_command` and `ui_enabled` call in here once each.
-
 use serde_json::{Value, json};
 
 use super::UiCommand;
@@ -9,7 +5,6 @@ use crate::LccApp;
 use crate::pick::{PickRequest, Picked};
 use crate::state::{Dialog, ViewMode};
 
-/// The fork's command tables, after upstream's.
 pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
     crate::module::SHELL_COMMANDS
         .iter()
@@ -30,30 +25,27 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
         .chain(GRADING_COMMANDS)
+        .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
         .chain(crate::quick_bar::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
+        .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
 
-/// The Edit panel's grading modes: Eboda, the Lightroom Classic panels (the default), and
-/// Witchcraft, the DaVinci Resolve style colour-grading palettes. `view.gradingMode` cycles, or
-/// takes `{mode: eboda|witchcraft}`; the Edit panel's header shows the same choice.
+/// The Publish button of a published collection on screen (`panels::publish::now`).
+const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), ("dialog.publishService", "Publish Service Settings…", None, "")];
+
 const GRADING_COMMANDS: &[UiCommand] = &[("view.gradingMode", "Grading Mode", Some("Cmd+Shift+G"), "Window>Grading Mode")];
 
-/// Settings ▸ Interface ▸ Click through (macOS): `app.backgroundClicks` takes
-/// `{accept: bool}` (false: a click only brings the window forward) and answers `{accept}`; without
-/// `accept` it answers the current choice.
-///
-/// Settings ▸ Develop ▸ Detach the mask list: `view.masksDetached` takes `{on: bool}` (without it, switches) and
-/// answers `{on}` (#1251).
-const WINDOW_COMMANDS: &[UiCommand] = &[("app.backgroundClicks", "Click Through", None, ""), ("view.masksDetached", "Detach Mask List", None, "")];
+const WINDOW_COMMANDS: &[UiCommand] = &[
+    ("app.backgroundClicks", "Click Through", None, ""),
+    ("view.masksDetached", "Detach Mask List", None, ""),
+    ("app.externalControl", "External Control", None, ""),
+];
 
-/// The Edit panel's sections the fork adds: Transform (Upright and the transform sliders, upstream's Geometry in the
-/// Crop tool), as Lightroom Classic's Transform panel, and Plug-in Filters (the photo's pixel-filter stack). Opened and
-/// closed like the others (`section.*`).
 const EDIT_SECTIONS: &[UiCommand] = &[
     ("section.levels", "Levels", None, "Window>Edit Sections"),
     ("section.toneEq", "Tone Equalizer", None, "Window>Edit Sections"),
@@ -67,10 +59,8 @@ const EDIT_SECTIONS: &[UiCommand] = &[
     ("section.pluginFilters", "Plug-in Filters", None, "Window>Edit Sections"),
 ];
 
-/// P4.3: the Plug-in Manager (`crate::panels::plugins`); native only, so the web build lists none.
 #[cfg(not(target_arch = "wasm32"))]
 const PLUGIN_COMMANDS: &[UiCommand] = &[
-    // Lightroom Classic's key for its Plug-in Manager (Ctrl+Alt+Shift+, on Windows and Linux)
     ("plugins.manager", "Plug-in Manager…", Some("Cmd+Alt+Shift+,"), "File>Plug-ins"),
     ("plugins.marketplace", "Plug-in Marketplace…", None, "File>Plug-ins"),
     ("plugins.marketplaceLink", "Open Marketplace Link", None, ""),
@@ -83,14 +73,25 @@ const PLUGIN_COMMANDS: &[UiCommand] = &[
 #[cfg(target_arch = "wasm32")]
 const PLUGIN_COMMANDS: &[UiCommand] = &[];
 
-/// The fork's modules' commands, then the fork's own UI command arms.
 pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    // a greyed "Coming soon" menu item never runs anything
     if let Some(c) = crate::lrc_menus::coming_soon(id) {
         return Some(Err(format!("{} is coming soon", c.label)));
     }
     if let Some(r) = crate::module::run(app, id, p) {
         return Some(r);
+    }
+    // `{service?}` (an id or name): Edit Settings… for that service; none: Set Up Publish Service…
+    if id == "dialog.publishService" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::open_dialog_for(app, p));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
+    }
+    if id == "publish.now" {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(crate::panels::publish::now(app));
+        #[cfg(target_arch = "wasm32")]
+        return Some(Err("publishing needs the desktop app".into()));
     }
     if let Some(r) = crate::catalog_ui::run(app, id, p) {
         return Some(r);
@@ -155,12 +156,14 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::onboarding::run(app, id, p) {
         return Some(r);
     }
+    if let Some(r) = crate::video_ui::run(app, id, p) {
+        return Some(r);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(r) = crate::panels::tether_bar::run(app, id, p) {
         return Some(r);
     }
     Some(match id {
-        // the fork's Edit sections, opened and closed as upstream's are (⌥-click: just this one)
         "section.levels"
         | "section.toneEq"
         | "section.lensBlur"
@@ -172,7 +175,10 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         | "section.geometry"
         | "section.pluginFilters" => {
             let sec = &id["section.".len()..];
-            app.ui.right = crate::state::RightPanel::Edit;
+            // in Library there is no Edit panel to open a section of
+            if !crate::module::show_edit_for_section(app) {
+                return Some(Ok(Value::Null));
+            }
             if p.get("solo").and_then(Value::as_bool) == Some(true) {
                 app.ui.solo_section(sec);
             } else {
@@ -191,6 +197,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             }
             Ok(json!({"accept": app.ui.settings.accept_background_clicks}))
         }
+        "app.externalControl" => crate::control_channel::command(app, p),
         "view.masksDetached" => {
             match p.get("on") {
                 None | Some(Value::Null) => app.ui.settings.masks_detached = !app.ui.settings.masks_detached,
@@ -200,7 +207,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"on": app.ui.settings.masks_detached}))
         }
         "view.gradingMode" => {
-            // {mode?: eboda|witchcraft}; without one, cycles Eboda → Witchcraft → Eboda
             let mode = match p.get("mode") {
                 None | Some(Value::Null) => app.ui.settings.grading_mode.next(),
                 Some(v) => match v.as_str().and_then(crate::state::GradingMode::parse) {
@@ -212,7 +218,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"mode": mode.id()}))
         }
         "view.colorReadout" | "view.colorReadoutRgb" | "view.colorReadoutHsl" | "view.colorReadoutLab" => {
-            // {format?: rgb|hsl|lab}; `view.colorReadout` without one cycles RGB → HSL → Lab
             use crate::color_readout::ColorReadout;
             let format = match (id, p.get("format")) {
                 ("view.colorReadoutRgb", _) => ColorReadout::Rgb,
@@ -228,7 +233,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"format": format.id()}))
         }
         "view.zoomLevel" => {
-            // {level: fit|fill|1:4|1:3|1:2|1:1|2:1|3:1|4:1|8:1|11:1} → {zoom}
             const LEVELS: &str = "fit, fill, 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, 8:1 or 11:1";
             let Some(level) = p.get("level").and_then(Value::as_str) else {
                 return Some(Err(format!("view.zoomLevel: level is required ({LEVELS})")));
@@ -263,7 +267,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         }
         "view.thumbLarger" | "view.thumbSmaller" => {
             let k = if id == "view.thumbLarger" { 1.15 } else { 1.0 / 1.15 };
-            app.ui.thumb_size = (app.ui.thumb_size * k).clamp(90.0, 480.0);
+            app.ui.thumb_size = (app.ui.thumb_size * k).clamp(crate::panels::grid::thumb_min(app), 480.0);
             Ok(json!({"thumbSize": app.ui.thumb_size}))
         }
         "library.first" | "library.last" => {
@@ -286,7 +290,10 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
                         lcc_develop::SpotMode::Remove => "heal",
                         lcc_develop::SpotMode::Heal => "clone",
                         lcc_develop::SpotMode::Clone => "fill",
-                        lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat => "remove",
+                        lcc_develop::SpotMode::Fill
+                        | lcc_develop::SpotMode::Generate
+                        | lcc_develop::SpotMode::Flat
+                        | lcc_develop::SpotMode::Cable => "remove",
                     };
                     app.run("spot.update", json!({"index": i, "mode": next})).map(|_| json!({"mode": next}))
                 }
@@ -332,7 +339,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     })
 }
 
-/// Whether `<PREFIX>_DISABLE_UPDATES` turned the updater off; the web build has no updater, so never.
 pub(crate) fn updates_disabled_by_env() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -344,12 +350,19 @@ pub(crate) fn updates_disabled_by_env() -> bool {
     }
 }
 
-/// Enabled state of the fork's modules' commands.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn publish_now_enabled(app: &LccApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::panels::publish::now_enabled(app);
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
 pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if crate::lrc_menus::is_coming_soon(id) {
         return Some(false);
     }
-    // a distro package turned updates off (`<PREFIX>_DISABLE_UPDATES`, upstream #4663)
+
     if id == "app.checkForUpdates" && updates_disabled_by_env() {
         return Some(false);
     }
@@ -362,6 +375,10 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| crate::duplicates_ui::enabled(app, id))
         .or_else(|| crate::comments_ui::enabled(app, id))
         .or_else(|| crate::face_menu::enabled(app, id))
+        .or_else(|| crate::video_ui::enabled(app, id))
+        .or_else(|| (id == "publish.now").then(|| publish_now_enabled(app)))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
+        // only where the host can open a control port
+        .or_else(|| (id == "app.externalControl").then(|| app.services.control_listener.is_some()))
 }

@@ -199,6 +199,60 @@ pub fn suggested_stars(score: f32) -> Option<u8> {
     })
 }
 
+/// Runs smaller than this keep [`suggested_stars`] as they are: too few photos to rank against each other.
+const SPREAD_MIN_PHOTOS: usize = 5;
+
+/// The share of a run's photos (best first) that each star rank takes when [`spread_stars`] spreads it: 15 % five
+/// stars, 25 % four, 30 % three, 20 % two, the last 10 % one.
+const SPREAD_SHARES: [(u8, f32); 4] = [(5, 0.15), (4, 0.40), (3, 0.70), (2, 0.90)];
+
+/// How far below its own [`suggested_stars`] the rank may take a photo: a technically good photo ranked low in a
+/// strong run drops to three stars at most, never to a reject.
+const SPREAD_MAX_DROP: u8 = 2;
+
+/// Suggested stars for every photo of one culling run, spread by rank (issue #1769): fixed cuts put most of a good
+/// folder at five stars (132 of 191 in the report), which hardly separates the photos. Each photo's stars are its rank
+/// in the run ([`SPREAD_SHARES`]), never above its own [`suggested_stars`] and at most [`SPREAD_MAX_DROP`] below it, so
+/// a weak run is not lifted and a strong one is not rejected. Equal scores share the better rank. Runs of fewer than
+/// [`SPREAD_MIN_PHOTOS`] scored photos, and photos without a score, keep [`suggested_stars`].
+#[must_use]
+pub fn spread_stars(scores: &[Option<f32>]) -> Vec<Option<u8>> {
+    let own: Vec<Option<u8>> = scores.iter().map(|s| s.and_then(suggested_stars)).collect();
+    let mut ranked: Vec<(usize, f32)> =
+        scores.iter().enumerate().filter_map(|(i, s)| s.filter(|v| !v.is_nan()).map(|v| (i, v.clamp(0.0, 1.0)))).collect();
+    let n = ranked.len();
+    if n < SPREAD_MIN_PHOTOS {
+        return own;
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut out = own.clone();
+    let mut tie_rank = 0usize;
+    for (pos, &(i, v)) in ranked.iter().enumerate() {
+        if pos == 0 || ranked.get(pos - 1).is_none_or(|p| p.1 != v) {
+            tie_rank = pos;
+        }
+        // the share of the run ranked above this photo
+        let above = tie_rank as f32 / n as f32;
+        let rank_stars = SPREAD_SHARES.iter().find(|(_, upto)| above < *upto).map_or(1, |(stars, _)| *stars);
+        if let (Some(slot), Some(Some(own_stars))) = (out.get_mut(i), own.get(i)) {
+            let floor = own_stars.saturating_sub(SPREAD_MAX_DROP).max(1);
+            *slot = Some(rank_stars.max(floor).min(*own_stars));
+        }
+    }
+    out
+}
+
+/// The suggested flag (0 none, 1 pick, 2 reject) once a run's stars are spread: a Pick is a photo [`spread_stars`] left
+/// at five stars, a Reject one whose own score is a reject ([`suggested_flag`]); the rank alone never rejects a photo.
+#[must_use]
+pub fn spread_flag(score: f32, spread: Option<u8>) -> u8 {
+    match (suggested_flag(score), spread) {
+        (2, _) => 2,
+        (1, Some(5)) => 1,
+        _ => 0,
+    }
+}
+
 /// Suggested Pick / Reject flag from the combined cull score: the worst shots (below [`REJECT_BELOW`]) are
 /// rejected, the clear keepers (at least [`KEEPER_FROM`]) picked, and everything between is left alone for
 /// the user. The cuts of [`suggested_stars`]: one star is a reject, five a pick.
@@ -858,6 +912,37 @@ fn measure_frame_from_luma(img: &Rgb32f, l: &[f32], w: usize, h: usize, face_box
 
 #[cfg(test)]
 mod tests {
+    /// Issue #1769: a strong run (every photo a keeper on its own) is spread over 5, 4 and 3 stars, not left at five;
+    /// a photo never goes above its own stars nor more than two below, ties share a rank, and small runs are untouched.
+    #[test]
+    fn spread_stars_separates_a_strong_run_without_lifting_or_rejecting() {
+        use super::{spread_flag, spread_stars, suggested_stars};
+        let strong: Vec<Option<f32>> = (0..20).map(|i| Some(0.71 + i as f32 * 0.01)).collect();
+        let spread = spread_stars(&strong);
+        let count = |k: u8| spread.iter().filter(|s| **s == Some(k)).count();
+        assert_eq!((count(5), count(4), count(3), count(2), count(1)), (3, 5, 12, 0, 0));
+        assert_eq!(spread.get(19), Some(&Some(5)), "the best photo keeps five stars");
+        assert!(spread.iter().zip(&strong).all(|(s, v)| s.unwrap() <= suggested_stars(v.unwrap()).unwrap()), "never lifted");
+
+        let weak: Vec<Option<f32>> = (0..10).map(|i| Some(0.1 + i as f32 * 0.01)).collect();
+        assert!(spread_stars(&weak).iter().all(|s| *s == Some(1)), "a weak run is not lifted by its rank");
+
+        let tied = vec![Some(0.9); 8];
+        assert!(spread_stars(&tied).iter().all(|s| *s == Some(5)), "equal scores share the best rank");
+
+        let small = [Some(0.9), Some(0.8), None, Some(f32::NAN)];
+        assert_eq!(spread_stars(&small), vec![Some(5), Some(5), None, None]);
+        let with_gaps = [Some(0.9), None, Some(0.8), Some(0.75), Some(0.72), Some(0.71), Some(f32::NAN)];
+        let s = spread_stars(&with_gaps);
+        assert_eq!((s.get(1), s.get(6)), (Some(&None), Some(&None)), "no score, no stars");
+        assert!(spread_stars(&[]).is_empty());
+
+        assert_eq!(spread_flag(0.9, Some(5)), 1);
+        assert_eq!(spread_flag(0.9, Some(4)), 0, "a keeper the rank moved down is not picked");
+        assert_eq!(spread_flag(0.1, Some(1)), 2);
+        assert_eq!(spread_flag(0.45, Some(1)), 0, "the rank alone never rejects");
+    }
+
     use super::*;
 
     fn blur(img: &Rgb32f, r: usize) -> Rgb32f {

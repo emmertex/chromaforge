@@ -1,22 +1,6 @@
-//! A prioritized job pool with per-slot de-duplication.
-//!
-//! Each job targets a *slot* (a grid cell, the loupe…). Submitting for a slot replaces a job for
-//! that slot that hasn't started yet, so scrolling or dragging never builds a backlog. Workers
-//! take the highest priority first (newest first among equals). Frontends re-prioritize or drop
-//! queued jobs when the view changes (e.g. thumbnails scrolled out of view).
-//!
-//! Native: a fixed set of worker threads, started on first use. wasm32 (no threads): the host
-//! calls [`JobPool::run_inline`] once per frame.
-//!
-//! A pool may keep a few workers for cheap jobs only ([`JobPool::with_fast_lane`]): the stand-ins
-//! a view shows first (a raw's embedded JPEG, a cached thumbnail) never wait for a worker while
-//! every other one is busy with a render that takes seconds. Background jobs (below a priority,
-//! [`JobPool::cap_background`]) may be limited to a few at once, so a worker stays free for what
-//! is on screen.
-//!
-//! No worker outlives its pool by more than a deadline (issue #620: a render still inside the GPU
-//! driver while the process exits crashes there): [`JobPool::shutdown`] and dropping the pool
-//! discard the queued jobs and wait, bounded, for the running ones.
+//! Prioritized job pool with per-slot deduplication (highest priority, newest first).
+//! Native: worker threads (with optional fast-lane and background cap); wasm32: [`JobPool::run_inline`].
+//! [`JobPool::shutdown`] / Drop discard queued jobs and wait bounded for running ones (#620).
 
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

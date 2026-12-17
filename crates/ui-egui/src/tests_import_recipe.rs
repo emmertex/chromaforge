@@ -1,7 +1,3 @@
-//! The import review's "Batch edits" section: the recipe in the dialog is what the import sets on
-//! the photos it adds, "Save as Preset" needs a name and a recipe, and cancelling the review
-//! changes neither the catalog nor the presets.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -14,7 +10,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// A folder of two small PNGs, removed when the test ends.
 fn folder(tag: &str) -> lcc_testkit::TempDir {
     let dir = lcc_testkit::TempDir::new(&format!("lc-ui-import-recipe-{tag}"));
     for i in 0..2u8 {
@@ -26,8 +21,6 @@ fn folder(tag: &str) -> lcc_testkit::TempDir {
     dir
 }
 
-/// The app with an empty library and the import review open on a folder of two photos. The folder comes
-/// first: bound as `let (dir, h)`, the app drops before the folder goes.
 fn review(tag: &str) -> (lcc_testkit::TempDir, Headless) {
     let dir = folder(tag);
     let app = LccApp::new(lcc_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
@@ -47,8 +40,6 @@ fn dialog(h: &mut Headless) -> &mut ImportDialog {
     }
 }
 
-/// Click a widget of the review (the Import screen lays the Batch edits section out in its
-/// options column, which is on screen at the test's window size).
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
@@ -59,7 +50,6 @@ fn toast(h: &Headless) -> String {
     h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default()
 }
 
-/// Wait for the import the review started to finish.
 fn finish_import(h: &mut Headless) {
     let t0 = std::time::Instant::now();
     while h.app.import.is_some() && t0.elapsed() < Duration::from_secs(60) {
@@ -69,8 +59,6 @@ fn finish_import(h: &mut Headless) {
     h.settle(SETTLE);
 }
 
-/// "Save as Preset" saves nothing without a name or without a recipe, and with both saves exactly
-/// the recipe as a preset, leaving the review's own choices (its preset, the photos) as they were.
 #[test]
 fn save_as_preset_needs_a_name_and_a_recipe() {
     let (dir, mut h) = review("save");
@@ -104,7 +92,6 @@ fn save_as_preset_needs_a_name_and_a_recipe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Cancelling the review with a recipe in it adds no photo and saves no preset.
 #[test]
 fn cancelling_the_review_discards_the_recipe() {
     let (dir, mut h) = review("cancel");
@@ -122,8 +109,6 @@ fn cancelling_the_review_discards_the_recipe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Confirming the review with a recipe imports the photos with it: each has the values and the
-/// Import adjustments step, and the import is still one undo step.
 #[test]
 fn confirming_with_a_recipe_sets_it_on_the_new_photos() {
     let (dir, mut h) = review("confirm");
@@ -145,7 +130,6 @@ fn confirming_with_a_recipe_sets_it_on_the_new_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Confirming without a recipe adds no Import adjustments step.
 #[test]
 fn confirming_without_a_recipe_adds_no_adjustment_step() {
     let (dir, mut h) = review("plain");

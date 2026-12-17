@@ -1,15 +1,7 @@
-//! HDR toning settings: the Color Mode Data of 32-bit-per-channel documents.
+//! HDR toning settings (Color Mode Data for 32-bit documents: `hdrt` + `hdra` records).
 //!
-//! Adobe's specification only documents the Color Mode Data section for
-//! indexed and duotone images, but every 32-bit file Photoshop saves carries
-//! an `hdrt` record there (the defaults of Image › Mode › 8/16 Bits/Channel ›
-//! HDR Toning), and current versions append an `hdra` record. Photoshop 2026
-//! refuses to open a 32-bit file whose Color Mode Data is empty or not in this
-//! form ("the open options are incorrect", #291), so writers must emit it.
-//!
-//! The layout below was established by observing Photoshop-saved files (the
-//! `photocraft-corpus` oracles); fields whose meaning is not known are written
-//! with the values Photoshop writes for a new document.
+//! Photoshop 2026 rejects 32-bit files with empty/missing `hdrt` (#291). Layout observed
+//! from Photoshop-saved `photocraft-corpus` oracles; unknown fields use new-document defaults.
 
 use crate::io::WriteExt;
 

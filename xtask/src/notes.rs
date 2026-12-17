@@ -1,12 +1,4 @@
-//! `cargo xtask notes`: release notes kept one file per change (`lcc-notes`, `docs/whats-new/README.md`).
-//!
-//! - `--check` (a `cargo xtask ci` step): every What's New entry (`docs/whats-new/`) and changelog entry
-//!   (`docs/changelog/unreleased/`) is well-formed, and `docs/whats-new.md`, upstream's entries only, is the file
-//!   the last upstream merge recorded (`docs/whats-new/upstream.sha256`). An entry added there instead of in its
-//!   own file fails here, so the conflicts the files avoid don't come back.
-//! - `--upstream`: records `docs/whats-new.md` as upstream's, after an upstream merge (`upstream-merge` does it).
-//! - `--release <version> [--dry-run]`: gathers the changelog entries into `docs/changelog/<version>.md` (adding to
-//!   a file already started by hand) and deletes them; `--dry-run` prints the result and changes nothing.
+//! `cargo xtask notes [--check | --upstream | --release <version> [--dry-run]]`: per-change release notes (`docs/whats-new/`, `docs/changelog/unreleased/`).
 
 use std::path::Path;
 
@@ -47,7 +39,6 @@ fn stamp_path(root: &Path) -> std::path::PathBuf {
     root.join(WHATS_NEW_DIR).join(UPSTREAM_STAMP)
 }
 
-/// Records `docs/whats-new.md` as upstream's, as the merge just left it.
 pub fn record_upstream(root: &Path) -> Result<(), String> {
     let hash = whats_new_hash(root)?;
     let path = stamp_path(root);

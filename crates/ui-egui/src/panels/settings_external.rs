@@ -1,9 +1,3 @@
-//! Settings ▸ External Editing (its own page): the editors Photo ▸ Edit In offers — the default
-//! (the operating system's application for the file), PhotoCraft, and as many saved editors as
-//! the user adds, each with the file it hands over — and the question Edit In asks. The saved
-//! editors are the engine's Edit In presets (`editors.json`), the same list the Photo ▸ Edit In
-//! menu shows, so the page and the menu never disagree.
-
 use egui::RichText;
 use serde_json::json;
 
@@ -14,8 +8,6 @@ use crate::i18n::tr;
 use crate::state::{EditFormat, EditInMode, EditSpace};
 use crate::theme::Tokens;
 
-/// The page's local state: which editor row is open for editing, what it is being edited to, and
-/// the photo editors the host found (asked for once, when a form first opens its application).
 #[derive(Default)]
 struct Page {
     open: Option<String>,
@@ -31,16 +23,12 @@ fn page<R>(f: impl FnOnce(&mut Page) -> R) -> R {
     PAGE.with_borrow_mut(f)
 }
 
-/// The format choices the form shows. `original` is not a file format: the editor gets the
-/// photo's own file (or its copy) plus an XMP sidecar, whatever the format is.
 const FORMATS: &[(&str, &str)] =
     &[("tiff", "TIFF"), ("psd", "PSD (layered)"), ("png", "PNG"), ("exr", "OpenEXR"), ("dng", "DNG (+XMP)"), ("original", "Original (+XMP)")];
 
-/// The colour spaces a rendered copy takes ([`lcc_engine::cmd::edit_in::space`] parses them).
 const SPACES: &[(&str, &str)] =
     &[("proPhoto", "ProPhoto RGB"), ("adobeRgb", "Adobe RGB"), ("displayP3", "DisplayP3"), ("srgb", "sRGB"), ("rec2020", "Rec. 2020")];
 
-/// The bit-depth label a format's depth shows.
 fn depth_label(format: &str, depth: u8) -> &'static str {
     match (format, depth) {
         ("exr", 16) => "16-bit half float",
@@ -50,7 +38,6 @@ fn depth_label(format: &str, depth: u8) -> &'static str {
     }
 }
 
-/// The colour space's name as the summary shows it (the same keys the engine accepts).
 fn space_label(s: &str) -> &'static str {
     match s {
         "srgb" | "sRGB" => "sRGB",
@@ -61,7 +48,6 @@ fn space_label(s: &str) -> &'static str {
     }
 }
 
-/// What a saved editor shows on its row when it is closed: the file it hands over.
 fn summary(p: &lcc_engine::cmd::edit_in::EditorPreset) -> String {
     use lcc_engine::cmd::edit_in::{Format, Mode};
     match p.mode {
@@ -89,7 +75,6 @@ fn summary(p: &lcc_engine::cmd::edit_in::EditorPreset) -> String {
 }
 
 pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    // Photo ▸ Edit In (#616): the window that asks which file to edit, or the remembered choice
     heading_help(ui, t, "Edit In", "externalEditing");
     row(ui, t, "Edit In", |ui| {
         choices(
@@ -130,7 +115,6 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         );
     });
 
-    // the saved editors: the engine's Edit In presets, the Photo ▸ Edit In menu's list
     let presets = lcc_engine::cmd::edit_in::presets_of(&app.session).unwrap_or_default();
     for p in &presets {
         if p.name.is_empty() {
@@ -214,7 +198,6 @@ pub(crate) fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     );
 }
 
-/// One row of the editors list: a name that opens its form below (`add` draws the form).
 fn editor_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label: &str, add: impl FnOnce(&mut LccApp, &mut egui::Ui, &Tokens)) {
     let open = page(|pg| pg.open.as_deref() == Some(key));
     row(ui, t, "", |ui| {
@@ -239,10 +222,6 @@ fn editor_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str, label:
     }
 }
 
-/// The file a built-in editor hands over: format, bit depth and colour space. The saved editors'
-/// richer form is [`form`]; these rows are the built-ins', which the menu commands read
-/// (`defaultFile` backs Edit in Default Editor, `photocraftFile` Edit in PhotoCraft,
-/// `externalFile` Edit in Other Editor).
 fn file_rows(ui: &mut egui::Ui, t: &Tokens, id: &str, file: &mut crate::state::EditFile) {
     row(ui, t, "", |ui| {
         choices(ui, &format!("{id}Format"), &[(EditFormat::Psd, "PSD"), (EditFormat::Tiff, "TIFF")], &mut file.format);
@@ -264,7 +243,6 @@ fn file_rows(ui: &mut egui::Ui, t: &Tokens, id: &str, file: &mut crate::state::E
     });
 }
 
-/// The form of a saved editor: its name, application, launch options and the file it hands over.
 fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: &mut Draft) {
     row(ui, t, "Name", |ui| {
         crate::text_field::TextField::singleline("field:editorName", &mut draft.name).width(220.0).show(ui);
@@ -321,7 +299,6 @@ fn form(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, old_name: &str, draft: 
     ui.add_space(4.0);
 }
 
-/// Save the draft under its (possibly new) name; a rename removes the row it was edited from.
 fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), String> {
     let params = draft.to_params();
     app.session.execute("editIn.savePreset", &params).map_err(|e| e.to_string())?;
@@ -335,7 +312,6 @@ fn save_preset(app: &mut LccApp, old_name: &str, draft: &Draft) -> Result<(), St
     Ok(())
 }
 
-/// The photo editors the host found on this machine, asked for once and kept for the page.
 fn detected(app: &mut LccApp) -> Vec<crate::DetectedEditor> {
     page(|pg| pg.detected.clone()).unwrap_or_else(|| {
         let found = app.services.detect_editors.as_ref().map(|f| f()).unwrap_or_default();
@@ -344,7 +320,6 @@ fn detected(app: &mut LccApp) -> Vec<crate::DetectedEditor> {
     })
 }
 
-/// The application combo: the editors found on this machine, one click instead of a browse.
 fn application_combo(ui: &mut egui::Ui, draft: &mut Draft, app: &mut LccApp) {
     let detected = detected(app);
     if detected.is_empty() {
@@ -360,7 +335,6 @@ fn application_combo(ui: &mut egui::Ui, draft: &mut Draft, app: &mut LccApp) {
     });
 }
 
-/// The file the editor hands over: a rendered copy's format, or the original itself (+XMP).
 fn format_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     row(ui, t, "Format Options", |ui| {
         let hand_over = matches!(draft.mode.as_str(), "copy" | "original");
@@ -373,7 +347,6 @@ fn format_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
         };
         egui::ComboBox::from_id_salt("combo:editorFormat").selected_text(shown).show_ui(ui, |ui| {
             if hand_over {
-                // picking a rendered format moves the preset back to a rendered copy
                 for (v, l) in FORMATS.iter().filter(|(v, _)| *v != "original") {
                     if ui.selectable_label(draft.format == *v, tr(l)).clicked() {
                         draft.mode = "copyWithAdjustments".into();
@@ -402,7 +375,6 @@ fn format_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     });
 }
 
-/// The bit level the copy is written with, as its format offers.
 fn depth_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     row(ui, t, "Bit Level", |ui| {
         let depths = lcc_engine::cmd::edit_in::Format::bit_depths(lcc_engine::cmd::edit_in::Format::parse(&draft.format).unwrap_or_default());
@@ -423,7 +395,6 @@ fn depth_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     });
 }
 
-/// The colour space of a rendered copy (a DNG and the original have no choice to make).
 fn space_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     row(ui, t, "Colour Space", |ui| match draft.format.as_str() {
         "exr" if !matches!(draft.mode.as_str(), "copy" | "original") => {
@@ -449,8 +420,6 @@ fn space_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     });
 }
 
-/// A copy of, or the, original file can also carry an XMP sidecar (a raw developer that reads
-/// Lightroom-style sidecars).
 fn xmp_row(ui: &mut egui::Ui, t: &Tokens, draft: &mut Draft) {
     if matches!(draft.mode.as_str(), "copy" | "original") {
         row(ui, t, "XMP Sidecar", |ui| {

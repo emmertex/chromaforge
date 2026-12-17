@@ -1,6 +1,4 @@
-//! TIFF decode via the `tiff` crate: 1/2/4/8/16/32/64-bit integer, 16/32/64-bit float, gray/RGB/CMYK,
-//! alpha (associated or not), ICC (34675), XMP (700), orientation (274). First image only. Palette
-//! (indexed-colour) images are refused by the `tiff` crate itself, on every read path.
+//! TIFF decode via `tiff` (1–64-bit int, 16/32/64-bit float, gray/RGB/CMYK, alpha, ICC 34675, XMP 700, orientation 274; first IFD only).
 
 use crate::convert::{Buf, Meta, Model, Raw, check_budget, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
@@ -30,9 +28,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 
     let (model, n_color, n_samples, bits) = layout(ct, compression, planar)?;
     check_samples(w, h, n_samples, bits, opts)?;
-    // A film scanner's RGBI file: RGB plus the infrared pass as a fourth 16-bit sample, declared
-    // as nothing (no ExtraSamples), by VueScan or SilverFast. Read as alpha it would make the
-    // photo see-through and every dust speck a hole; it is kept as [`crate::Decoded::infrared`].
+    // Film scanner RGBI (VueScan/SilverFast): 4th 16-bit sample without ExtraSamples is infrared, not alpha.
     let software = tag_bytes(&mut d, Tag::Software).map(|v| String::from_utf8_lossy(&v).trim_end_matches('\0').trim().to_string());
     let infrared_layout = model == Model::Rgb
         && n_color == 3
@@ -40,16 +36,12 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         && bits == 16
         && extra.is_empty()
         && software.as_deref().is_some_and(|s| s.starts_with("VueScan") || s.starts_with("SilverFast"));
-    // ExtraSamples 0 is "unspecified data" (TIFF 6.0 §18), never transparency: only 1
-    // (associated) and 2 (unassociated) are alpha; a missing tag keeps the old alpha guess (#1212).
-    // (The `tiff` crate already reports RGB + one unspecified sample as plain RGB and drops the
-    // sample, so its data — an infrared pass, say — is not recoverable here; this guards the rest.)
+    // ExtraSamples 0 is unspecified data (TIFF 6.0 §18), not alpha; missing tag falls back to alpha (#1212).
     let unspecified_extra = extra.first() == Some(&0);
     let has_alpha = !infrared_layout && !unspecified_extra && n_samples > n_color && !matches!(ct, ColorType::Palette(_));
     let premultiplied = has_alpha && extra.first() == Some(&1);
 
-    // `read_image` reads only the first plane of a planar image (#2462); this reads them all, or
-    // only the first when every plane together would pass the decoding buffer limit.
+    // `read_image` only reads first plane of planar TIFFs (#2462); `read_image_to_buffer` reads all planes.
     let mut res = DecodingResult::U8(Vec::new());
     let read = d.read_image_to_buffer(&mut res).map_err(err)?;
     if res.as_buffer(0).as_bytes().len() < read.complete_len {
@@ -61,7 +53,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         DecodingResult::U8(v) if bits < 8 => Buf::U8(unpack(&v, wu, hu, n_samples, bits)?),
         DecodingResult::U8(v) => Buf::U8(v),
         DecodingResult::U16(v) => Buf::U16(v),
-        // Rare integer widths: keep 16 significant bits (plenty for display-referred data).
+        // Rare integer widths: keep 16 MSBs.
         DecodingResult::U32(v) => Buf::U16(v.into_iter().map(|x| (x >> 16) as u16).collect()),
         DecodingResult::U64(v) => Buf::U16(v.into_iter().map(|x| (x >> 48) as u16).collect()),
         DecodingResult::I8(v) => Buf::U8(v.into_iter().map(|x| (x.max(0) as u8) << 1).collect()),
@@ -78,7 +70,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         buf = interleave(buf, n, n_samples);
     }
 
-    // Palette → 16-bit RGB.
     if let ColorType::Palette(b) = ct {
         let map = colormap.ok_or_else(|| err("palette image without ColorMap"))?;
         let entries = 1usize << b.min(16);
@@ -101,11 +92,9 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return finish(F, raw, meta, (w, h), opts);
     }
 
-    // WhiteIsZero needs nothing here: the `tiff` crate inverts those samples as it reads them (and
-    // refuses WhiteIsZero layouts it can't invert), so inverting again would show a negative.
+    // `tiff` crate already inverts WhiteIsZero samples.
 
     let infrared = if infrared_layout { channel_plane(&buf, wu, hu, n_samples, 3) } else { None };
-    // Drop extra samples beyond colour + one alpha.
     let keep = n_color + has_alpha as usize;
     if n_samples != keep {
         buf = select_channels(buf, n, n_samples, keep);
@@ -115,14 +104,10 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, (w, h), opts)
 }
 
-/// Most bytes of samples a pixel may hold: RGBA at 64 bits a sample. More is a multiband file (up to
-/// 65535 samples a pixel) of which only colour and one alpha are kept, and whose `read_image` result
-/// is allocated whole up front: 4000 samples make a 4 GB buffer from a 1 MP deflate file of a few KB
-/// (upstream #2125).
+/// Cap per-pixel bytes (RGBA 64-bit) to prevent multiband OOM bombs (upstream #2125).
 const MAX_PIXEL_BYTES: u64 = 32;
 
-/// The `tiff` crate's result buffer, `n_samples` a pixel of `bits` each (packed narrower samples are
-/// counted as bytes, as [`unpack`] spreads them), against [`MAX_PIXEL_BYTES`] and the byte budget.
+/// Checks `tiff` buffer size against `MAX_PIXEL_BYTES` and byte budget.
 fn check_samples(w: u32, h: u32, n_samples: usize, bits: u8, opts: &DecodeOptions) -> Result<()> {
     let per_pixel = (n_samples as u64).saturating_mul(u64::from(bits).div_ceil(8).max(1));
     if per_pixel > MAX_PIXEL_BYTES {
@@ -133,19 +118,15 @@ fn check_samples(w: u32, h: u32, n_samples: usize, bits: u8, opts: &DecodeOption
 
 fn limits(opts: &DecodeOptions) -> Limits {
     let mut limits = Limits::default();
-    // the byte budget, not a multiple of the pixel cap (which allowed 32 GiB, upstream #2125)
+    // Byte budget, not a multiple of pixel cap (upstream #2125).
     limits.decoding_buffer_size = opts.max_bytes.min(isize::MAX as u64) as usize;
-    // A strip or tile whose declared byte count exceeds this is refused: the default 128 MiB refuses a
-    // single-strip uncompressed 16-bit export of ~22 MP (#1983). Raised to the decoded image's cap
-    // (32 bytes per allowed pixel), never lowered: a strip or tile can outgrow the pixels it shows
-    // (JPEG headers, padding to the tile size).
+    // Raise intermediate_buffer_size to decoding_buffer_size so large single-strip 16-bit exports (~22 MP, #1983) aren't rejected.
     limits.intermediate_buffer_size = limits.intermediate_buffer_size.max(limits.decoding_buffer_size);
     limits.ifd_value_size = 32 << 20;
     limits
 }
 
-/// The sample layout of a colour type we can decode: (model, colour samples, samples per pixel,
-/// bits per sample).
+/// Returns `(model, color_channels, total_samples, bits_per_sample)`.
 fn layout(ct: ColorType, compression: Option<u32>, planar: bool) -> Result<(Model, usize, usize, u8)> {
     let l = match ct {
         ColorType::Gray(b) => (Model::Gray, 1, 1, b),
@@ -167,9 +148,7 @@ fn layout(ct: ColorType, compression: Option<u32>, planar: bool) -> Result<(Mode
     Ok(l)
 }
 
-/// Stored dimensions and orientation from the first IFD, without reading the image data. Refused,
-/// as a decode would refuse it: a layout or compression we can't decode, or strips/tiles that
-/// start past the end of the file (truncated). The compressed data itself is not checked.
+/// Returns `(width, height, orientation)` from first IFD without decoding pixels.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let mut d = Decoder::new(std::io::Cursor::new(bytes)).map_err(err)?.with_limits(limits(&DecodeOptions::default()));
     let (w, h) = d.dimensions().map_err(err)?;
@@ -179,7 +158,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let planar = d.get_tag_u32(Tag::PlanarConfiguration).ok() == Some(2);
     let (_, _, n_samples, bits) = layout(ct, compression, planar)?;
     check_samples(w, h, n_samples, bits, &DecodeOptions::default())?;
-    // what this build of the `tiff` crate decompresses: none, CCITT G4, LZW, JPEG, Deflate, PackBits
+    // Supported compressions: none, CCITT G4, LZW, JPEG, Deflate, PackBits.
     if !matches!(compression.unwrap_or(1), 1 | 4 | 5 | 7 | 8 | 32773 | 32946) {
         return Err(Error::Unsupported(F, "compression method"));
     }
@@ -189,8 +168,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let (offsets, counts) = chunks(Tag::StripOffsets, Tag::StripByteCounts, &mut d)
         .or_else(|| chunks(Tag::TileOffsets, Tag::TileByteCounts, &mut d))
         .ok_or_else(|| err("no image data"))?;
-    // Only where each chunk starts: some writers overstate StripByteCounts, and the `tiff` crate
-    // decodes such files (it stops once it has the pixels), so a chunk's end proves nothing.
+    // Only check chunk start offsets; some writers overstate StripByteCounts.
     let len = bytes.len() as u64;
     if offsets.is_empty() || offsets.iter().zip(&counts).any(|(&o, &c)| c > 0 && o >= len) {
         return Err(err("truncated: image data past the end of the file"));

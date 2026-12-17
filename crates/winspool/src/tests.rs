@@ -38,10 +38,8 @@ fn hostile_jobs_are_errors_not_panics() {
 
 #[test]
 fn placement_fits_centres_and_rejects_empty_pages() {
-    // A4 portrait page on an A4 device page at 600 dpi: fills it, offset subtracted
     let p = placement([2480, 3508], [4960, 7016], [100, 120]).unwrap();
     assert_eq!(p, [-100, -120, 4960, 7016]);
-    // a landscape layout on a portrait device page: scaled to the width, centred vertically
     let [x, y, w, h] = placement([3000, 2000], [3000, 4000], [0, 0]).unwrap();
     assert_eq!((x, w), (0, 3000));
     assert!(y > 0 && y + h <= 4000 && (y - (4000 - y - h)).abs() <= 1);
@@ -55,7 +53,6 @@ fn bands_are_bgr_padded_and_short_rasters_stay_white() {
     let px = [1u8, 2, 3, 255, 4, 5, 6, 255];
     let b = bgr_band(&px, 2, 0, 1);
     assert_eq!(b, vec![3, 2, 1, 6, 5, 4, 0xff, 0xff]);
-    // rows past the end: white, no panic
     let b = bgr_band(&px, 2, 0, 3);
     assert_eq!(b.len(), 24);
     assert!(b.get(8..).unwrap().iter().all(|&v| v == 255));
@@ -67,14 +64,12 @@ fn printers_list_or_report_unsupported() {
     match printers() {
         Ok(list) => {
             assert!(list.iter().all(|p| !p.name.is_empty()));
-            // the default (if any) comes first
             assert!(list.iter().skip(1).all(|p| !p.default));
         }
         Err(e) => assert!(!AVAILABLE && e == Error::Unsupported, "{e}"),
     }
 }
 
-/// Prints a two-page job through Microsoft Print to PDF into a file (no dialog), where it exists.
 #[test]
 fn printing_to_microsoft_print_to_pdf_writes_a_pdf() {
     const NAME: &str = "Microsoft Print to PDF";
@@ -115,7 +110,6 @@ fn printing_to_microsoft_print_to_pdf_writes_a_pdf() {
     assert_eq!(seen, vec![(0, 2), (1, 2)]);
     let bytes = std::fs::read(&path).unwrap();
     assert!(bytes.starts_with(b"%PDF"), "not a PDF");
-    // cancelling, a page that fails to render and a malformed page are errors (the job is aborted)
     assert_eq!(print(&j, &mut |_| Ok(blank(w, h)), &mut |_, _| false), Err(Error::Cancelled));
     assert!(matches!(print(&j, &mut |_| Err("no photo".into()), &mut |_, _| true), Err(Error::Render(_))));
     let bad = PageImage { rgba: vec![0; 8], width: w, height: h };

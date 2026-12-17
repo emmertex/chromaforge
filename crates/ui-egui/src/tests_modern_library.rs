@@ -1,6 +1,3 @@
-//! Headless tests of the Modern Library's extras (`crate::modern_library`): the Info card edits every
-//! selected photo, leaves mixed values alone unless edited, and the search pill narrows the grid.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -37,7 +34,6 @@ fn title(h: &Headless, id: u64) -> String {
     h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.meta.title.clone()).unwrap_or_default()
 }
 
-/// Types into a field of the card and ends the edit with Return.
 fn type_into(h: &mut Headless, field: &str, text: &str) {
     assert_eq!(ask(h, "ui.clickWidget", json!({"id": field}))["ok"], true, "{field}");
     ask(h, "ui.key", json!({"key": "A", "cmd": true}));
@@ -52,11 +48,11 @@ fn type_into(h: &mut Headless, field: &str, text: &str) {
 fn the_info_card_writes_to_every_selected_photo_and_leaves_mixed_values_alone() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
-    // two photos share a caption, the third differs: mixed
+
     exec(&mut h, "photo.setMeta", json!({"ids": [ids[0], ids[1]], "caption": "same"}));
     exec(&mut h, "photo.setMeta", json!({"ids": [ids[2]], "caption": "other"}));
     exec(&mut h, "library.select", json!({"ids": ids}));
-    // Info lives in the second bar, opened from the top bar's button
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:actionsButton"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:infoButton"}));
     assert!(h.app.ui.modern.info && has(&h, "modern:info"), "the card shows");
@@ -64,14 +60,14 @@ fn the_info_card_writes_to_every_selected_photo_and_leaves_mixed_values_alone() 
     for id in &ids {
         assert_eq!(title(&h, *id), "Alps", "photo {id}");
     }
-    // the mixed caption was never edited: each photo keeps its own
+
     let caption = |h: &Headless, id: u64| h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.meta.caption.clone()).unwrap_or_default();
     assert_eq!((caption(&h, ids[0]), caption(&h, ids[2])), ("same".to_string(), "other".to_string()));
-    // keywords as a comma list
+
     type_into(&mut h, "modernInfo:keywords", "snow,  peak ,");
     let kw = h.app.session.catalog.photo(lcc_catalog::PhotoId(ids[1])).map(|p| p.meta.keywords.clone()).unwrap_or_default();
     assert!(kw.iter().any(|k| k.ends_with("snow")) && kw.iter().any(|k| k.ends_with("peak")), "{kw:?}");
-    // Window ▸ Panels ▸ Info (I) hides and shows this card in Modern
+
     exec(&mut h, "panel.info", json!({}));
     assert!(!h.app.ui.modern.info, "panel.info hides the card");
     exec(&mut h, "panel.info", json!({}));
@@ -145,12 +141,12 @@ fn the_search_pill_narrows_the_grid_and_takes_any_text() {
     type_into(&mut h, "modernSearch", "zebracrossing");
     let n = h.app.session.visible_cloned().len();
     assert!(n >= 1 && n < all, "narrowed: {n} of {all} (filter text {:?}, title {:?})", h.app.session.filter.text, title(&h, first));
-    // hostile text is only a search
+
     type_into(&mut h, "modernSearch", "\u{0}%%' OR 1=1 --\u{202e}🦀");
     assert!(h.app.session.visible_cloned().len() < all);
     type_into(&mut h, "modernSearch", "");
     assert_eq!(h.app.session.visible_cloned().len(), all, "cleared");
-    // the chips
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:search:stars"}));
     assert_eq!(h.app.session.filter.rating, 3);
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:search:stars"}));
@@ -159,7 +155,6 @@ fn the_search_pill_narrows_the_grid_and_takes_any_text() {
     assert_eq!(h.app.session.filter.flag, Some(lcc_catalog::Flag::Pick));
 }
 
-/// On a phone the Info card is a sheet along the bottom (full width), and its ✕ closes it.
 #[test]
 fn on_a_phone_the_info_card_is_a_bottom_sheet() {
     let app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });

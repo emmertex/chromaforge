@@ -1,0 +1,2 @@
+### Scaled linear DNGs no longer dark under a base curve
+- Some linear (already demosaiced) DNGs store their data scaled down, so that the white-balanced white fits, and make up for it with their baseline exposure. With a base curve set they rendered about one stop too dark and, with that, too pale; they now meet the curve as brightly as the camera's own raw. Such photos you have already edited look brighter and more colourful than before, so an exposure you raised to make up for it may need lowering. This only concerns photos with a base curve.

@@ -1,7 +1,3 @@
-//! Headless tests of the Find Duplicates window: a re-imported copy groups with its original,
-//! the best copy stays unmarked, the marks drive the buttons, and Remove sends what is marked to
-//! Recently Deleted.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -11,7 +7,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// A scratch folder that goes away with the test, however it ends.
 struct Scratch(std::path::PathBuf);
 
 impl Drop for Scratch {
@@ -52,7 +47,6 @@ fn a_reimported_copy_groups_and_remove_sends_the_marked_photo_away() {
     );
     assert_eq!(r["result"]["imported"].as_array().map(Vec::len), Some(2), "{r}");
 
-    // the window opens with one group: the original first and unmarked, the copy marked
     let r = h.request("engine.execute", json!({"command": "library.findDuplicates", "params": {}}), T);
     assert_eq!(r["result"]["groups"].as_array().map(Vec::len), Some(1), "{r}");
     let marked = r["result"]["groups"][0]["photos"][1]["id"].as_u64().expect("the marked copy's id");
@@ -66,7 +60,6 @@ fn a_reimported_copy_groups_and_remove_sends_the_marked_photo_away() {
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:duplicates.remove"), "the Remove button is shown");
     assert!(h.app.widgets.iter().any(|(w, _)| w.starts_with("duplicates:")), "the members are shown");
 
-    // Remove: the marked photo lands in Recently Deleted, the group is gone, the keeper stays
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:duplicates.remove"}), T)["ok"], true);
     h.step();
     assert!(h.app.session.catalog.photo(lcc_catalog::PhotoId(marked)).is_some_and(|p| p.deleted), "removed to Recently Deleted");
@@ -89,7 +82,6 @@ fn clicking_a_photo_changes_what_is_marked() {
     h.request("engine.execute", json!({"command": "library.findDuplicates", "params": {}}), T);
     h.settle(Duration::from_millis(300));
 
-    // unmark the copy, mark the keeper instead: the buttons follow
     assert_eq!(h.request("ui.clickWidget", json!({"id": "duplicates:1"}), T)["ok"], true);
     h.step();
     let f = h.app.duplicates.as_ref().expect("the window is open");
@@ -107,7 +99,6 @@ fn clicking_a_photo_changes_what_is_marked() {
     assert_eq!(deleted.len(), 1, "one photo in Recently Deleted");
 }
 
-/// Two copies of one picture, imported and shown in the window.
 fn two_copies(name: &str) -> (Headless, Scratch) {
     let src = scratch(name);
     gradient_jpeg(&src.0.join("one.jpg"), 512, 384);
@@ -138,7 +129,7 @@ fn every_member_shows_its_whole_folder_name_size_and_date() {
         assert!(text.iter().any(|t| t.contains("512 × 384")), "the size in pixels is shown");
     }
     assert!(text.iter().any(|t| *t == "one-copy-with-a-rather-long-file-name-to-wrap.jpg"), "a long name is not cut: {text:?}");
-    // a copy without a capture time says so rather than showing nothing
+
     let dated = |id| h.app.session.catalog.photo(id).is_some_and(|p| p.captured.is_some());
     if f.groups[0].members.iter().any(|m| !dated(m.id)) {
         assert!(text.iter().any(|t| t == "No capture date"));
@@ -149,7 +140,7 @@ fn every_member_shows_its_whole_folder_name_size_and_date() {
 fn a_group_opens_large_side_by_side_in_survey_and_the_window_returns_with_its_marks() {
     let (mut h, _src) = two_copies("survey");
     let ids: Vec<u64> = h.app.duplicates.as_ref().expect("open").groups[0].members.iter().map(|m| m.id.0).collect();
-    // unmark the copy so a kept mark proves the window came back as it was
+
     h.request("ui.clickWidget", json!({"id": "duplicates:1"}), T);
     h.step();
 
@@ -163,7 +154,6 @@ fn a_group_opens_large_side_by_side_in_survey_and_the_window_returns_with_its_ma
     }
     assert!(!h.app.duplicates.as_ref().is_some_and(|f| f.open), "the window steps aside");
 
-    // choosing Find Duplicates… again brings it back, marks kept
     h.request("engine.execute", json!({"command": "library.findDuplicates", "params": {}}), T);
     h.step();
     let f = h.app.duplicates.as_ref().expect("the window is back");
@@ -181,7 +171,6 @@ fn comparing_a_group_that_is_not_there_is_an_error_not_a_panic() {
     }
 }
 
-/// Three pictures, each imported twice: three groups in the window, each copy marked.
 fn three_groups(name: &str) -> (Headless, Scratch) {
     let src = scratch(name);
     for (i, (w, h)) in [(512, 384), (480, 320), (400, 300)].into_iter().enumerate() {
@@ -205,7 +194,6 @@ fn deleted(h: &Headless) -> Vec<u64> {
     h.app.session.catalog.photos().filter(|p| p.deleted).map(|p| p.id.0).collect()
 }
 
-/// Groups as (member ids, marked ids).
 fn groups(h: &Headless) -> Vec<(Vec<u64>, Vec<u64>)> {
     let f = h.app.duplicates.as_ref().expect("the window is open");
     f.groups.iter().map(|g| (g.members.iter().map(|m| m.id.0).collect(), g.members.iter().filter(|m| m.marked).map(|m| m.id.0).collect())).collect()
@@ -215,14 +203,13 @@ fn groups(h: &Headless) -> Vec<(Vec<u64>, Vec<u64>)> {
 fn one_group_is_settled_at_once_and_the_others_wait() {
     let (mut h, _src) = three_groups("settle-one");
     let before = groups(&h);
-    // the middle group's button: its marked copy goes, the group leaves, the others keep their marks
+
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:duplicates.apply:0"), "the first group has its button");
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:duplicates.apply:0"}), T)["ok"], true);
     h.step();
     assert_eq!(deleted(&h), before[0].1, "the first group's marked copy is in Recently Deleted");
     assert_eq!(groups(&h), before[1..].to_vec(), "the other groups wait, marks kept");
 
-    // Keep All keeps every photo of a group whatever is marked
     let r = h.request("engine.execute", json!({"command": "library.applyDuplicateGroup", "params": {"group": 0, "keepAll": true}}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(deleted(&h), before[0].1, "nothing more removed");
@@ -234,7 +221,7 @@ fn apply_this_and_all_above_settles_the_top_of_the_list_in_one_undo_step() {
     let (mut h, _src) = three_groups("settle-above");
     let before = groups(&h);
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:duplicates.applyAbove:0"), "the first group has nothing above it");
-    // unmark the second group's copy: it is kept whole when the groups above are settled
+
     let second_copy = before[1].1[0];
     h.app.duplicates.as_mut().unwrap().groups[1].members.iter_mut().for_each(|m| m.marked = false);
     h.step();

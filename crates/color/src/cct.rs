@@ -1,14 +1,10 @@
-//! Correlated colour temperature, tint, and white-balance adaptation.
-//!
-//! The Planckian locus uses the Kim et al. (2002) cubic approximation (1667–25000 K); outside that
-//! range it is extended linearly in mired space. Tint is a signed offset perpendicular to the locus in
-//! CIE 1960 (u, v). Tint describes the **correction**: positive adds magenta, negative adds green.
-//! A positive correction neutralises a green illuminant above the locus, so its source white uses
-//! `Duv = tint / TINT_SCALE`. Bradford adaptation removes that source cast.
+//! Planckian locus: Kim et al. (2002) cubic (1667–25000 K), mired-linear outside.
+//! Tint is signed correction in CIE 1960 (u, v) perpendicular to locus: +magenta/-green,
+//! so source white has `Duv = tint / TINT_SCALE`.
 
 use crate::{Mat3, RgbSpace, Xy, bradford};
 
-/// Tint units per unit of Duv.
+/// Tint units per Duv.
 pub const TINT_SCALE: f64 = 3000.0;
 pub const MIN_K: f64 = 1667.0;
 pub const MAX_K: f64 = 25000.0;
@@ -42,7 +38,6 @@ pub fn uv_to_xy(u: f64, v: f64) -> Xy {
     Xy::new(3.0 * u / d, 2.0 * v / d)
 }
 
-/// Planckian locus in (u, v) with mired-linear extension outside the approximation's range.
 fn locus_uv(t: f64) -> (f64, f64) {
     let t = t.max(1000.0);
     if (MIN_K..=MAX_K).contains(&t) {
@@ -56,7 +51,7 @@ fn locus_uv(t: f64) -> (f64, f64) {
     (ua + (ub - ua) * s, va + (vb - va) * s)
 }
 
-/// Unit normal of the locus at `t` pointing towards green (increasing v).
+/// Unit normal pointing toward green (+v).
 fn locus_normal(t: f64) -> (f64, f64) {
     let m = 1e6 / t;
     let (u0, v0) = locus_uv(1e6 / (m + 1.0));
@@ -67,8 +62,7 @@ fn locus_normal(t: f64) -> (f64, f64) {
     if ny < 0.0 { (-nx, -ny) } else { (nx, ny) }
 }
 
-/// Source illuminant chromaticity for temperature `t` (K) and correction `tint`.
-/// Positive tint means a green source white, whose correction adds magenta to the image.
+/// Source illuminant chromaticity for `t` (K) and correction `tint` (+tint = greener source).
 pub fn temp_tint_to_xy(t: f64, tint: f64) -> Xy {
     let (u, v) = locus_uv(t);
     let (nu, nv) = locus_normal(t);
@@ -76,14 +70,14 @@ pub fn temp_tint_to_xy(t: f64, tint: f64) -> Xy {
     uv_to_xy(u + nu * duv, v + nv * duv)
 }
 
-/// Inverse of [`temp_tint_to_xy`]: nearest locus temperature (searched in mired space) and tint.
+/// Inverse of `temp_tint_to_xy`.
 pub fn xy_to_temp_tint(p: Xy) -> (f64, f64) {
     let (u, v) = xy_to_uv(p);
     let dist = |m: f64| {
         let (lu, lv) = locus_uv(1e6 / m);
         (u - lu).powi(2) + (v - lv).powi(2)
     };
-    // coarse scan then golden-section refine over mired 20..1000 (50000 K .. 1000 K)
+    // Coarse scan + golden-section over mired 20..1000 (50000..1000 K).
     let mut best = 20.0;
     let mut bd = f64::MAX;
     let mut m = 20.0;
@@ -110,8 +104,7 @@ pub fn xy_to_temp_tint(p: Xy) -> (f64, f64) {
     (t, duv * TINT_SCALE)
 }
 
-/// Matrix (linear RGB in `space` → same space) that white-balances a scene lit by `src` so that it
-/// renders as if lit by the space's white (von-Kries/Bradford adaptation).
+/// Linear RGB white-balance matrix (`src` → `space.white`, Bradford).
 pub fn wb_matrix(space: &RgbSpace, src: Xy) -> Mat3 {
     let adapt = bradford(src, space.white);
     space.from_xyz().mul(&adapt).mul(&space.to_xyz())

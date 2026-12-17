@@ -1,8 +1,8 @@
-//! Book edits as JSON operations, shared by the UI, the control channel, MCP and the CLI.
+//! Book edits as JSON ops (`book.*`), shared by UI, control channel, MCP and CLI.
 //!
-//! [`apply`] runs one operation on a book and returns a JSON reply. It is atomic: when the
-//! result would be invalid, the book is left unchanged and the error says why. Pages are named
-//! `"front"`, `"back"` or by 1-based number; cells by 0-based index.
+//! [`apply`] runs one op and returns a JSON reply; it is atomic — an invalid result leaves the
+//! book unchanged and the error says why. Pages: `"front"`, `"back"` or 1-based number; cells:
+//! 0-based index.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,7 +14,7 @@ use crate::{
     Result, TextPreset, TypeStyle, templates,
 };
 
-/// `(id, label, params)` of every operation.
+/// Every op as `(id, label, params)`.
 pub const OPS: &[(&str, &str, &str)] = &[
     ("book.new", "New Book", "{name?, size?, kind?: pdf|jpeg, cover?: hardcover|softcover|none}"),
     ("book.get", "Book Document", "{} → the book JSON"),
@@ -125,7 +125,6 @@ fn cell_mut<'a>(book: &'a mut Book, p: &Value) -> Result<&'a mut BookCell> {
     page_mut(book, r)?.cells.get_mut(i).ok_or_else(|| bad(format!("no cell {i} on {}", r.label())))
 }
 
-/// The photo at a `{page, cell}` slot.
 fn slot_photo<'a>(book: &'a mut Book, p: &Value) -> Result<&'a mut Option<String>> {
     match &mut cell_mut(book, p)?.content {
         CellContent::Photo { photo, .. } => Ok(photo),
@@ -133,7 +132,7 @@ fn slot_photo<'a>(book: &'a mut Book, p: &Value) -> Result<&'a mut Option<String
     }
 }
 
-/// Runs one operation (`book.*`) on `book`. Unknown ids are errors.
+/// Run one `book.*` op on `book`; unknown ids error.
 pub fn apply(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
     let before = book.clone();
     let r = run(book, id, p).and_then(|v| book.validate().map(|_| v));
@@ -388,7 +387,7 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
                 },
                 t => return Err(bad(format!("unknown target: {t}"))),
             };
-            // a preset sets the look; the text's manual kerning stays
+            // a preset sets the look; the text's manual kerns stay
             if let Some(b) = base {
                 *style = TypeStyle { kerns: std::mem::take(&mut style.kerns), ..b };
             }
@@ -591,7 +590,7 @@ mod tests {
         apply(&mut book, "book.type", &json!({"target": "pageText", "page": 1, "preset": "Title"})).unwrap();
         let style = &book.pages[0].text.as_ref().unwrap().style;
         assert_eq!((style.size, style.kern_at(2)), (30.0, -40.0));
-        // a preset saved from a kerned style doesn't carry the kerning
+        // a preset saved from a kerned style carries no kerns
         apply(&mut book, "book.textPreset", &json!({"name": "K", "style": {"kerns": [{"at": 1, "amount": 5}]}})).unwrap();
         assert!(crate::text::find_preset(&book, "K").unwrap().kerns.is_empty());
         let r = apply(&mut book, "book.type", &json!({"target": "pageText", "page": 1, "clearKerns": true})).unwrap();

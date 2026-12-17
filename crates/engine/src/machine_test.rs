@@ -24,7 +24,6 @@ use crate::export::ExportOptions;
 pub struct TestRun {
     /// Photos side by side.
     pub lanes: usize,
-    /// The GPU was used.
     pub gpu: bool,
     /// The processor rendered photos too while the GPU was busy ([`crate::export::export_mix`]).
     pub mix: bool,
@@ -61,7 +60,6 @@ pub struct MachineReport {
     pub mix: bool,
     /// Photos a minute with the choice.
     pub photos_per_min: f64,
-    /// What limits it, in plain words.
     pub limit: String,
     /// The report in plain words.
     pub summary: String,

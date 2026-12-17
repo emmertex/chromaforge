@@ -1,8 +1,6 @@
-//! Golden PDF test for slideshow export (Phase 3 gate): a PDF of the demo library is parsed back
-//! with `lopdf` (valid xref, one page per frame, page size = slide at 96 ppi, one JPEG per page
-//! at the slide's pixel size) and every page is rasterised with `hayro` (pure Rust,
-//! MIT/Apache-2.0, dev-only) and compared with the embedded frame decoded on its own: the PDF
-//! must show the frame exactly where and how it was composed.
+//! Golden PDF test: parse the exported PDF back with `lopdf` (valid xref, one page per frame,
+//! 96-ppi page size, one full-resolution DCTDecode JPEG per page), rasterise every page with
+//! `hayro` (dev-only) and compare with the embedded frame decoded on its own.
 
 use std::sync::Arc;
 
@@ -57,7 +55,7 @@ fn slideshow_pdf_pages_match_their_frames() {
         frames.push(lcc_codecs::decode_thumbnail(&im.content, 4096).unwrap().image);
     }
 
-    // Rasterise at 4/3 px per pt = the frame's own pixel grid, compare with the decoded frame.
+    // 4/3 px per pt = the frame's own pixel grid.
     let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).unwrap();
     let rendered = hayro::render_pdf(&pdf, 320.0 / 240.0, hayro::hayro_interpret::InterpreterSettings::default(), None).unwrap();
     assert_eq!(rendered.len(), 3);
@@ -79,7 +77,7 @@ fn slideshow_pdf_pages_match_their_frames() {
             }
         }
         let mean = diff as f64 / (320.0 * 180.0 * 3.0);
-        // Same pixels up to resampling at the edges and JPEG decoder differences.
+        // Tolerance: edge resampling and JPEG decoder differences.
         assert!(mean < 3.0, "page {k}: mean abs difference {mean:.2} (worst {worst})");
     }
 }

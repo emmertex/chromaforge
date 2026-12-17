@@ -1,6 +1,3 @@
-//! Issue #221: the buttons in the bars under the right column share its width, as the left column's
-//! Import… / Export… do, instead of sitting at their own text's width.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -21,7 +18,6 @@ fn rect(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no {id} on screen"))
 }
 
-/// Two buttons of one width side by side, together nearly as wide as `span` (what is left of the bar).
 fn share(a: egui::Rect, b: egui::Rect, span: f32, what: &str) {
     assert!((a.width() - b.width()).abs() <= 1.0, "{what}: the same width ({} and {})", a.width(), b.width());
     assert!(a.right() < b.left() && (a.center().y - b.center().y).abs() < 1.0, "{what}: side by side");

@@ -1,5 +1,4 @@
-//! Shared tail of every decoder: interpret device samples (with ICC / container hints), linearize,
-//! split alpha, and optionally downscale in linear light.
+//! Shared decoder tail: interpret device samples (ICC/container hints), linearize, split alpha, optional linear downscale.
 
 use crate::icc::{self, IccColorModel, IccKind};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
@@ -49,14 +48,7 @@ impl Buf {
     }
 }
 
-/// The least alpha (float) a colour is recovered under: below it the colour is left as the sample holds it (premultiplied,
-/// about 0) rather than divided into a huge number by an alpha that small, as the resize path does
-/// (`fit` with alpha) and [`crate::unflatten`] do.
 pub(crate) const VISIBLE_ALPHA: f32 = 1.0 / 1024.0;
-
-/// Divide associated alpha out of the colour samples of interleaved pixels of `ch` channels, the
-/// last of which is alpha (integer colour is capped at full scale; zero alpha leaves the colour, and so does a float
-/// alpha below [`VISIBLE_ALPHA`]).
 fn unpremultiply(buf: &mut Buf, ch: usize) {
     fn each<T: Copy>(v: &mut [T], ch: usize, f: impl Fn(T, T) -> T) {
         if ch < 2 {
@@ -93,39 +85,35 @@ pub(crate) fn normalize_float(value: f32) -> f32 {
     }
 }
 
-/// Interleaved device samples as produced by a format decoder.
+/// Interleaved device samples from a format decoder.
 pub(crate) struct Raw {
     pub width: usize,
     pub height: usize,
     pub model: Model,
-    /// One extra (last) channel of alpha.
     pub alpha: bool,
-    /// Alpha is premultiplied into the colour channels.
     pub premultiplied: bool,
     pub buf: Buf,
     pub bit_depth: u8,
 }
 
-/// Metadata and colour hints gathered from the container.
 #[derive(Default)]
 pub(crate) struct Meta {
     pub icc: Option<Vec<u8>>,
-    /// An ICC profile was declared by the container but its sequence was invalid.
+    /// ICC profile declared by container, but sequence invalid.
     pub icc_invalid: bool,
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<String>,
-    /// Orientation from the container itself (e.g. TIFF tag); EXIF blob is consulted otherwise.
+    /// Container orientation (e.g. TIFF tag); falls back to EXIF.
     pub orientation: Option<u16>,
-    /// Container-level colour description (PNG cHRM/gAMA/sRGB/cICP, JXL enum encoding, …).
+    /// Container colour hint (PNG cHRM/gAMA/sRGB/cICP, JXL enum, ...).
     pub hint: Option<SourceSpace>,
-    /// `image` already went through a CMS/transform producing this space (skip interpretation).
+    /// Already converted by CMS/transform into this linear space; skip interpretation.
     pub already_linear: Option<SourceSpace>,
-    /// A film scanner's infrared pass (see [`crate::Decoded::infrared`]), the image's size, 0..1.
+    /// Film scanner infrared pass (image-sized, 0..1).
     pub infrared: Option<Plane>,
 }
 
-/// [`check_size`], and the decoder's own sample buffer of `bytes_per_pixel` a pixel against
-/// [`DecodeOptions::max_bytes`].
+/// [`check_size`] + `w * h * bytes_per_pixel <= opts.max_bytes`.
 pub(crate) fn check_budget(format: Format, w: u64, h: u64, bytes_per_pixel: u64, opts: &DecodeOptions) -> Result<()> {
     check_size(format, w, h, opts)?;
     if w.saturating_mul(h).saturating_mul(bytes_per_pixel) > opts.max_bytes {
@@ -134,8 +122,7 @@ pub(crate) fn check_budget(format: Format, w: u64, h: u64, bytes_per_pixel: u64,
     Ok(())
 }
 
-/// `n` copies of `v`, or [`Error::TooLarge`] when the allocation fails: the full-size buffers of a
-/// decode are sized by the file's header, so failing to get one is an error, not an abort.
+/// Fallibly allocate `n` copies of `v` (returns [`Error::TooLarge`] on OOM).
 pub(crate) fn try_filled<T: Clone>(n: usize, v: T, dims: (usize, usize)) -> Result<Vec<T>> {
     let mut out = Vec::new();
     out.try_reserve_exact(n).map_err(|_| Error::TooLarge(dims.0 as u64, dims.1 as u64))?;
@@ -143,7 +130,6 @@ pub(crate) fn try_filled<T: Clone>(n: usize, v: T, dims: (usize, usize)) -> Resu
     Ok(out)
 }
 
-/// A zeroed full-size image, allocated fallibly ([`try_filled`]).
 pub(crate) fn try_image<T: Copy + Default>(w: usize, h: usize) -> Result<lcc_raster::Image<T>> {
     let n = w.checked_mul(h).ok_or(Error::TooLarge(w as u64, h as u64))?;
     Ok(lcc_raster::Image { width: w, height: h, data: try_filled(n, T::default(), (w, h))? })

@@ -3,39 +3,26 @@
 use crate::{ByteOrder, Entry, FieldType, Ifd, Result, Tiff, TiffError, Value, tags};
 use std::collections::HashSet;
 
-/// The default [`ParseOptions::max_entries`]: the most entries read from one IFD. Every reader of IFDs in the workspace
-/// takes its limit from here (the image decoders' EXIF walker in `lcc-codecs` does), so one directory reads the same in all of them.
+/// Default max entries per IFD (shared with `lcc-codecs` EXIF walker).
 pub const DEFAULT_MAX_ENTRIES: usize = 8192;
-/// The default [`ParseOptions::max_ifds`]: the most IFDs visited in all (chain and children, every copy of a shared one).
+/// Default max IFDs visited (chain + children, including shared copies).
 pub const DEFAULT_MAX_IFDS: usize = 1024;
-/// The default [`ParseOptions::max_entries_total`]: the most entries read across all IFDs. `lcc-raw`'s sparse header
-/// walk holds itself to the same figures (it decides which bytes of a file a reader needs, so it must not stop later
-/// than the reader does).
+/// Default max total entries across all IFDs (shared with `lcc-raw` sparse header walk).
 pub const DEFAULT_MAX_ENTRIES_TOTAL: usize = 65536;
 
-/// Limits applied while parsing. The defaults are generous for real files and safe for hostile ones.
+/// Parsing limits; defaults are safe for hostile inputs.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
-    /// Maximum number of IFDs visited in total (chain + children).
     pub max_ifds: usize,
-    /// Maximum nesting depth of child IFDs.
     pub max_depth: usize,
-    /// Maximum number of entries read from one IFD.
     pub max_entries: usize,
-    /// Maximum total number of entries read across all IFDs (chain + children).
-    ///
-    /// Hostile files can reuse the same bytes for up to `max_ifds` tables of `max_entries`
-    /// entries each (overlapping IFD tables via SubIFD pointers shifted by one entry), which can
-    /// allocate millions of `Entry`s from a small input (~100 KB → ~400 MB). This hard cap bounds
-    /// that amplification regardless of entry size. 65 536 is generous for real files — a 50 MB
-    /// scanned TIFF with thousands of entries across chain + children stays well under it — yet
-    /// stops a small file from allocating hundreds of megabytes of `Entry`s.
+    /// Caps amplification from overlapping IFD tables via shifted SubIFD pointers (~100 KB -> ~400 MB).
     pub max_entries_total: usize,
-    /// Maximum total bytes of decoded values; `None` = `8 × input length + 1 MiB`.
+    /// Max decoded value bytes; `None` = `8 * input_len + 1 MiB`.
     pub value_budget: Option<u64>,
     /// Follow `SubIFDs` / Exif / GPS / Interop pointers.
     pub follow_children: bool,
-    /// Accept the TIFF-like magic numbers used by some raw formats (ORF `IIRO`/`IIRS`, RW2 `IIU`).
+    /// Accept raw-format TIFF-like magics (ORF `IIRO`/`IIRS`, RW2 `IIU`).
     pub accept_raw_magic: bool,
 }
 
@@ -59,6 +46,11 @@ impl ParseOptions {
         self.value_budget.unwrap_or((data_len as u64).saturating_mul(8).saturating_add(1 << 20))
     }
 }
+
+/// The tags whose values the reader follows as child directories, in the order it visits them: `SubIFDs` (every value of
+/// it) and then the Exif, GPS and Interop pointers (the first value of each). No other tag names a directory to the
+/// reader; whoever must see the same directories (the byte-range planner of `lcc-raw`) takes the list from here.
+pub const CHILD_IFD_TAGS: [u16; 4] = [tags::SUB_IFDS, tags::EXIF_IFD, tags::GPS_IFD, tags::INTEROP_IFD];
 
 /// Where a directory's entries are and how many of them the reader reads, as [`directory_entries`] found them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,27 +288,33 @@ impl<'a> Ctx<'a> {
     }
 
     fn children(&mut self, ifd: &mut Ifd, base: u64, depth: usize) {
-        if let Some(v) = ifd.value(tags::SUB_IFDS) {
-            let offs = v.to_u64_vec();
-            for o in offs {
-                if let Some(abs) = base.checked_add(o)
-                    && let Ok((sub, _)) = self.ifd(abs, base, depth.saturating_add(1))
-                {
-                    ifd.sub_ifds.push(sub);
+        for tag in CHILD_IFD_TAGS {
+            if tag == tags::SUB_IFDS {
+                if let Some(v) = ifd.value(tag) {
+                    for o in v.to_u64_vec() {
+                        if let Some(abs) = base.checked_add(o)
+                            && let Ok((sub, _)) = self.ifd(abs, base, depth.saturating_add(1))
+                        {
+                            ifd.sub_ifds.push(sub);
+                        }
+                    }
                 }
+                continue;
+            }
+            let child = self.child(ifd, tag, base, depth);
+            match tag {
+                tags::EXIF_IFD => ifd.exif = child,
+                tags::GPS_IFD => ifd.gps = child,
+                _ => ifd.interop = child,
             }
         }
-        let child = |tag: u16, ctx: &mut Self| -> Option<Box<Ifd>> {
-            let o = ifd.value(tag)?.get_u64(0)?;
-            let abs = base.checked_add(o)?;
-            ctx.ifd(abs, base, depth.saturating_add(1)).ok().map(|(i, _)| Box::new(i))
-        };
-        let exif = child(tags::EXIF_IFD, self);
-        let gps = child(tags::GPS_IFD, self);
-        let interop = child(tags::INTEROP_IFD, self);
-        ifd.exif = exif;
-        ifd.gps = gps;
-        ifd.interop = interop;
+    }
+
+    /// The directory the first value of `tag` points at.
+    fn child(&mut self, ifd: &Ifd, tag: u16, base: u64, depth: usize) -> Option<Box<Ifd>> {
+        let o = ifd.value(tag)?.get_u64(0)?;
+        let abs = base.checked_add(o)?;
+        self.ifd(abs, base, depth.saturating_add(1)).ok().map(|(i, _)| Box::new(i))
     }
 
     fn entry(&mut self, p: usize, base: u64) -> Option<Entry> {
@@ -384,6 +382,31 @@ mod tests {
     use crate::Value;
     use crate::tags as t;
     use crate::writer::{IfdBuilder, TiffWriter};
+
+    /// [`CHILD_IFD_TAGS`] is what the reader follows: a directory behind each of them is read (every `SubIFDs` value, the
+    /// Exif, GPS and Interop pointers), and one behind a tag that is not listed is not.
+    #[test]
+    fn the_child_tags_are_the_pointers_the_reader_follows() {
+        let marker = |tag: u16, v: u16| IfdBuilder::new().with(tag, Value::Short(vec![v]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.add_sub_ifd(marker(t::MAKE, 1));
+        ifd0.add_sub_ifd(marker(t::MAKE, 2));
+        ifd0.set_child(t::EXIF_IFD, marker(t::MODEL, 3));
+        ifd0.set_child(t::GPS_IFD, marker(t::MODEL, 4));
+        ifd0.set_child(t::INTEROP_IFD, marker(t::MODEL, 5));
+        let bytes = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).expect("writes");
+        let tiff = crate::Tiff::parse(&bytes).expect("reads");
+        let ifd = &tiff.ifds[0];
+        assert_eq!(ifd.sub_ifds.len(), 2);
+        assert!(ifd.exif.is_some() && ifd.gps.is_some() && ifd.interop.is_some());
+        assert_eq!(tiff.all_ifds().len(), 6, "the chain's one directory and five children");
+        // a pointer-like tag that is not listed (a private one) leads nowhere: the directory it names is not read
+        let mut other = IfdBuilder::new();
+        other.set(0xf000, Value::Long(vec![8]));
+        let bytes = TiffWriter::new(ByteOrder::Little, false).write(&[other]).expect("writes");
+        let tiff = crate::Tiff::parse(&bytes).expect("reads");
+        assert_eq!(tiff.all_ifds().len(), 1);
+    }
 
     /// TIFF ASCII is 7-bit by the spec, but files carry other text there. UTF-8 stays UTF-8; a byte that isn't
     /// part of valid UTF-8 (Latin-1 or Windows-1252 text: "©" is 0xA9 in both) is read as the Latin-1 character

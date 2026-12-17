@@ -236,7 +236,6 @@ pub fn sha256_file(path: &Path, max_bytes: u64) -> Result<(u64, String), VerifyE
 }
 
 impl ModelManifest {
-    /// Parse and validate a `manifest.json` payload.
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge(bytes.len()));
@@ -293,7 +292,6 @@ impl ModelManifest {
         Ok(manifest)
     }
 
-    /// Validate all fields, bounds, file names and hashes.
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(self.version));
@@ -395,27 +393,22 @@ mod tests {
 
     #[test]
     fn rejects_hostile_manifest_inputs() {
-        // Oversized manifest
         let huge = vec![b' '; MAX_MANIFEST_BYTES + 1];
         assert_eq!(ModelManifest::parse(&huge), Err(ManifestError::TooLarge(MAX_MANIFEST_BYTES + 1)));
 
-        // Path traversal id
         let mut m = sample_manifest();
         m.id = "../escape".into();
         assert_eq!(m.validate(), Err(ManifestError::InvalidId("../escape".into())));
 
-        // Path traversal filename
         let mut m = sample_manifest();
         m.files[0].name = "../weights.bin".into();
         assert_eq!(m.validate(), Err(ManifestError::InvalidFileName("../weights.bin".into())));
 
-        // Duplicate filename
         let mut m = sample_manifest();
         let dup = m.files[0].clone();
         m.files.push(dup);
         assert_eq!(m.validate(), Err(ManifestError::DuplicateFileName("model.safetensors".into())));
 
-        // Zero std or NaN normalization
         let mut m = sample_manifest();
         m.input.std[1] = 0.0;
         assert_eq!(m.validate(), Err(ManifestError::InvalidNormalization));
@@ -424,7 +417,6 @@ mod tests {
         m.input.mean[0] = f32::NAN;
         assert_eq!(m.validate(), Err(ManifestError::InvalidNormalization));
 
-        // Bad SHA-256 (uppercase or short)
         let mut m = sample_manifest();
         m.files[0].sha256 = "ABCD".into();
         assert!(matches!(m.validate(), Err(ManifestError::InvalidSha256 { .. })));

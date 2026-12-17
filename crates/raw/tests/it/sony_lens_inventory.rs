@@ -318,13 +318,11 @@ fn synthetic_arw(unsupported: bool) -> Vec<u8> {
 
 #[test]
 fn files_that_fail_to_decode_fail_the_check() {
-    // a file that is no raw at all fails the check, whatever is expected
     let dir = Scratch::new("decode-error");
     std::fs::write(dir.0.join("not-a-raw.arw"), b"not a raw file").unwrap();
     let report = check(&dir.0, None, false, 0);
     assert!(!report.problems.is_empty(), "an ARW that does not decode passed the check");
     assert!(!check(&dir.0, None, false, 1).problems.is_empty(), "a decode error counted as an unsupported variant");
-    // an unsupported variant is counted, and must be expected
     let dir = Scratch::new("unsupported");
     std::fs::write(dir.0.join("good.arw"), synthetic_arw(false)).unwrap();
     std::fs::write(dir.0.join("arw6-12bit.arw"), synthetic_arw(true)).unwrap();
@@ -340,7 +338,6 @@ fn files_that_fail_to_decode_fail_the_check() {
     report.problems.sort();
     assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     assert!(report.problems[0].contains("arw6-12bit.arw") && report.problems[0].contains("not in the inventory"), "{:?}", report.problems);
-    // listed but failing, and listed and decoding
     std::fs::write(&csv, "file,distortion_setting_raw\ngood.arw,0\narw6-12bit.arw,0\n").unwrap();
     let report = check(&dir.0, Some(&csv), false, 1);
     assert!(report.problems.len() == 1 && report.problems[0].contains("arw6-12bit.arw: does not decode"), "{:?}", report.problems);

@@ -24,7 +24,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut effects = Vec::new();
     let mut effect_failed = Vec::new();
     // metadata and export presets (Lightroom Classic .lrtemplate, XMP metadata templates, ours)
-    let mut meta_found = Vec::new();
+    // (one cap over the whole import, shared with metadata.importPresets)
+    let mut meta = super::metadata_files::Gathered::default();
     let mut export_found = Vec::new();
     // every file's presets, added in one go below (adding one at a time indexed the library each time)
     let mut pending: Vec<(lcc_develop::Preset, Value)> = Vec::new();
@@ -50,18 +51,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let is_zip = lower.ends_with(".zip");
-            let mut other_kind = false;
-            match super::metadata_files::parse_bytes(&f, &bytes) {
-                Some(Ok(list)) => {
-                    meta_found.extend(list);
-                    other_kind = true;
-                }
-                Some(Err(e)) => {
-                    failed.push(json!([f, e]));
-                    other_kind = true;
-                }
-                None => {}
-            }
+            // (a metadata preset file, read or refused: its rows, and what the cap left out, are in `failed`)
+            let mut other_kind = meta.read(&f, &bytes, &mut failed);
             match super::export_preset_files::parse_bytes(&f, &bytes) {
                 Some(Ok(parsed)) => {
                     super::export_preset_files::gather(&mut export_found, parsed, &f, &mut failed);
@@ -125,10 +116,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
     let (effects, dividers) = mef::add_found(s, effects, group.as_deref(), dry)?;
+    let (meta_found, meta_left_out) = meta.finish();
     let metadata_presets = super::metadata_files::add_found(s, meta_found, dry)?;
     let export_presets = super::export_preset_files::add_found(s, export_found, dry)?;
     Ok(json!({"imported": imported, "skipped": skipped, "failed": failed, "effects": effects, "effectDividers": dividers,
-        "metadataPresets": metadata_presets, "exportPresets": export_presets}))
+        "metadataPresets": metadata_presets, "exportPresets": export_presets,
+        "metadataPresetsLeftOut": meta_left_out, "warnings": super::metadata_files::cap_warnings(meta_left_out)}))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -218,7 +211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Presets",
             [],
             None,
-            "{paths: [file or folder], group?, dryRun?}: .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); a profile the preset names applies when it was imported with profile.import (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], metadataPresets: [as metadata.importPresets rows], exportPresets: [as export.importPresets rows]}; Lightroom Classic metadata and export presets, XMP metadata templates, .lcmeta and .lcexport files become metadata / export presets",
+            "{paths: [file or folder], group?, dryRun?}: .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); a profile the preset names applies when it was imported with profile.import (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], metadataPresets: [as metadata.importPresets rows], exportPresets: [as export.importPresets rows], metadataPresetsLeftOut: metadata presets the 10000-per-import cap left out, warnings: [{code: \"metadataPresetCapReached\", limit, leftOut}]}; Lightroom Classic metadata and export presets, XMP metadata templates, .lcmeta and .lcexport files become metadata / export presets",
             always,
             import
         ),

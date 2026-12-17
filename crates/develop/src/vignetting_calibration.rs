@@ -1,40 +1,27 @@
-//! Flat-field maps (Capture One's LCC "Uniform Light"), by reference. A map is measured from a reference shot through
-//! a diffuser (`lcc_raw::vignetting_calibration`) and stored once per catalog, keyed by its [`VignettingMapId`] (the SHA-256 of its
-//! canonical JSON). A photo's settings hold only that id ([`crate::Optics::vignetting_calibration`]) and the amount
-//! ([`crate::Optics::vignetting_calibration_amount`]), so History steps, Versions, copy, paste and sync within a catalog carry the
-//! reference, not the map. The pipeline gets the map from the catalog through the source's facts.
-//!
-//! Where settings leave the catalog (sidecars, presets, the clipboard, the control channel), the map travels with
-//! them in their *portable form*: the settings JSON with the map under `optics.vignetting_calibration_map`
-//! ([`embed_portable`]); reading them takes it out again ([`absorb_portable`]) for the catalog to store. A map is
-//! self-contained (grid, sensor, window, the reference shot's facts): nothing ever reads the reference raw again.
-//!
-//! The gains are stored as their log2 (EV), quantised to 1/4096 EV in unsigned 16-bit little-endian codes, base64:
-//! a 96 × 64 grid is about 16 KB of JSON. A map that doesn't read back whole (bad base64, the wrong number of codes,
-//! an impossible grid or window) is no map.
+//! Flat-field maps (Capture One's LCC "Uniform Light"), measured from a reference shot through a diffuser
+//! (`lcc_raw::vignetting_calibration`), catalog-stored by [`VignettingMapId`]; settings hold only id + amount
+//! ([`crate::Optics::vignetting_calibration`]), so History/Versions/copy/sync carry the reference. Portable forms carry
+//! the map under `optics.vignetting_calibration_map` ([`embed_portable`]). Gains: log2 EV, 1/4096 EV per `u16` code.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
 
-/// Where the portable form of settings carries the map: `optics.vignetting_calibration_map` ([`embed_portable`]).
 pub const PORTABLE_MAP_KEY: &str = "vignetting_calibration_map";
 
-/// A flat-field map's id: the SHA-256 of its canonical JSON (the serialized [`EmbeddedVignettingMap`]), 64 lower-case
-/// hex digits. One id names exactly one map, so a photo's settings (and their `hash64`) say which map renders.
+/// SHA-256 of its canonical JSON (`EmbeddedVignettingMap`), 64 lower-case hex digits; one id names one map.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct VignettingMapId(String);
 
 impl VignettingMapId {
-    /// The id of `map`.
     pub fn of(map: &EmbeddedVignettingMap) -> VignettingMapId {
         let bytes = serde_json::to_vec(map).unwrap_or_default();
         let digest = sha2::Sha256::digest(&bytes);
         VignettingMapId(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// `text` as an id, when it is one (64 lower-case hex digits).
+    /// `text` as an id, when it is 64 lower-case hex digits.
     pub fn parse(text: &str) -> Option<VignettingMapId> {
         (text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| VignettingMapId(text.to_string()))
     }
@@ -43,7 +30,6 @@ impl VignettingMapId {
         &self.0
     }
 
-    /// The first eight digits (file names, logs).
     pub fn short(&self) -> &str {
         self.0.get(..8).unwrap_or(&self.0)
     }
@@ -62,25 +48,23 @@ impl std::fmt::Display for VignettingMapId {
     }
 }
 
-/// The format this build writes and reads.
 pub const EMBEDDED_VIGNETTING_CALIBRATION_VERSION: u32 = 1;
-/// Fewest and most cells per side of a map's grid (as `lcc_raw::vignetting_calibration` measures them).
+/// Grid cells per side, as `lcc_raw::vignetting_calibration` measures them.
 pub const MIN_VIGNETTING_CALIBRATION_GRID: usize = 2;
 pub const MAX_VIGNETTING_CALIBRATION_GRID: usize = 256;
-/// Codes per EV.
 pub const VIGNETTING_CALIBRATION_EV_STEP: f64 = 4096.0;
-/// Largest sensor side a map may name, in pixels.
+/// Largest sensor side a map may name, pixels.
 const MAX_SENSOR_SIDE: usize = 1 << 20;
-/// Longest text a map's source fields may hold.
+/// Longest text a source field may hold.
 const MAX_TEXT: usize = 256;
-/// Longest base64 string of codes read: a 256 × 256 grid's (anything longer is refused before decoding).
+/// Longest base64 accepted: a 256 × 256 grid's; longer is refused before decoding.
 const MAX_CODES_B64: usize = (MAX_VIGNETTING_CALIBRATION_GRID * MAX_VIGNETTING_CALIBRATION_GRID * 2).div_ceil(3) * 4;
 
-/// The default amount, % of the measured correction.
+/// Default amount, % of the measured correction.
 pub const DEFAULT_VIGNETTING_CALIBRATION_PERCENT: f64 = 100.0;
 
-/// What the reference shot was, as its file said. Informational: it's shown with the map and used to suggest maps,
-/// never to refuse one (the sensor geometry decides that).
+/// Reference shot facts as its file said: informational, shown with the map and used to suggest maps, never to refuse
+/// one (sensor geometry decides).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VignettingMapOrigin {
@@ -98,7 +82,7 @@ pub struct VignettingMapOrigin {
     /// F-number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aperture: Option<f64>,
-    /// SHA-1 of the reference file (lower-case hex): how the catalog finds the reference photo.
+    /// SHA-1 of the reference file (lower-case hex), to find the reference photo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
     /// The reference file's name (no folder).
@@ -123,17 +107,16 @@ impl VignettingMapOrigin {
     }
 }
 
-/// A flat-field map as the catalog stores it (keyed by [`VignettingMapId::of`]) and the portable form of settings carries
-/// it. Sensor coordinates are pixels of the reference's active area, unrotated, as in `lcc_raw::vignetting_calibration`.
+/// A flat-field map as the catalog stores it (keyed by [`VignettingMapId::of`]) and portable settings carry it.
+/// Sensor coords are pixels of the reference's active area, unrotated, as in `lcc_raw::vignetting_calibration`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedVignettingMap {
     pub version: u32,
-    /// Width and height of the active area the grid spans, in sensor pixels.
+    /// Active-area width and height the grid spans, in sensor pixels.
     pub sensor: [usize; 2],
-    /// Cells across and down.
     pub grid: [usize; 2],
-    /// Where that active area sits on the camera's full sensor, when the reference's file said: full sensor width
-    /// and height, origin x and y, size width and height (the size is [`Self::sensor`]).
+    /// Where the active area sits on the full sensor when the reference said: full sensor w/h, origin x/y, size w/h
+    /// (size is [`Self::sensor`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<[usize; 6]>,
     #[serde(default, skip_serializing_if = "VignettingMapOrigin::is_empty")]
@@ -175,8 +158,8 @@ impl<'de> Deserialize<'de> for EvCodes {
 }
 
 impl EmbeddedVignettingMap {
-    /// A map from its gains in EV (row-major, `grid[0] · grid[1]` of them; negative and non-finite values count as
-    /// no gain, values past what a code holds as its largest). `None` when the result isn't a valid map.
+    /// Map from gains in EV (row-major, `grid[0] · grid[1]`; negative and non-finite count as no gain, values past a
+    /// code's largest clamp to it). `None` when the result isn't a valid map.
     pub fn from_ev(sensor: [usize; 2], grid: [usize; 2], window: Option<[usize; 6]>, source: VignettingMapOrigin, ev: &[f64]) -> Option<Self> {
         let codes = ev
             .iter()
@@ -192,8 +175,7 @@ impl EmbeddedVignettingMap {
     }
 
     /// Whether the map can be used: this format, a grid of 2 to 256 cells per side over at least as many pixels, one
-    /// code per cell, a window (when there is one) inside its sensor and the size of this map's active area, and
-    /// source fields of sane size.
+    /// code per cell, a window (when present) inside its sensor and the active area's size, sane source fields.
     pub fn is_valid(&self) -> bool {
         let [cols, rows] = self.grid;
         let [w, h] = self.sensor;
@@ -216,13 +198,12 @@ impl EmbeddedVignettingMap {
     }
 }
 
-/// A map read from untrusted JSON (a sidecar, a preset, a peer): `None` unless it reads back whole and is valid.
+/// Map from untrusted JSON (sidecar, preset, peer): `None` unless it reads back whole and is valid.
 pub fn map_from_json(v: &Value) -> Option<EmbeddedVignettingMap> {
     serde_json::from_value::<EmbeddedVignettingMap>(v.clone()).ok().filter(EmbeddedVignettingMap::is_valid)
 }
 
-/// Make settings JSON `v` (whole or partial) portable: when it references a map that `lookup` knows, put the map at
-/// `optics.vignetting_calibration_map`. Readers that don't know the key ignore it, as they ignore any unknown key.
+/// Put the map `lookup` knows at `optics.vignetting_calibration_map` in settings JSON `v`; older readers ignore the key.
 pub fn embed_portable(v: &mut Value, lookup: impl FnOnce(&VignettingMapId) -> Option<EmbeddedVignettingMap>) {
     let Some(optics) = v.get_mut("optics").and_then(Value::as_object_mut) else { return };
     let Some(id) = optics.get("vignetting_calibration").and_then(Value::as_str).and_then(VignettingMapId::parse) else { return };
@@ -231,10 +212,9 @@ pub fn embed_portable(v: &mut Value, lookup: impl FnOnce(&VignettingMapId) -> Op
     }
 }
 
-/// Take the map out of portable settings JSON `v` ([`embed_portable`]): `v` is left referencing it by id, and the map
-/// is returned for the catalog to store. The id is always the map's own: a portable form whose id disagrees with
-/// its map (edited by hand, or damaged) gets the map's id. A map that doesn't read back whole is dropped; the id
-/// stays, and resolves if the catalog already has that map.
+/// Take the map out of portable settings `v` ([`embed_portable`]): `v` keeps only the id, the map is returned for the
+/// catalog. The map's own id wins (a disagreeing hand-edited id is corrected); a map that doesn't read back whole is
+/// dropped and the id stays.
 pub fn absorb_portable(v: &mut Value) -> Option<(VignettingMapId, EmbeddedVignettingMap)> {
     let optics = v.get_mut("optics").and_then(Value::as_object_mut)?;
     let raw = optics.remove(PORTABLE_MAP_KEY)?;
@@ -244,8 +224,8 @@ pub fn absorb_portable(v: &mut Value) -> Option<(VignettingMapId, EmbeddedVignet
     Some((id, map))
 }
 
-/// The flat-field rule for partial settings (presets, `develop.merge`, `render --settings`): a partial naming a map
-/// but no amount sets the amount to the default. Returns the partial as it should be merged.
+/// Partial-settings rule (presets, `develop.merge`, `render --settings`): naming a map without an amount sets the
+/// default amount; returns the partial to merge.
 pub(crate) fn complete_partial(partial: &Value) -> std::borrow::Cow<'_, Value> {
     let names_map = partial.get("optics").and_then(|o| o.get("vignetting_calibration")).is_some_and(|m| !m.is_null());
     let names_amount = partial.get("optics").and_then(|o| o.get("vignetting_calibration_amount")).is_some();

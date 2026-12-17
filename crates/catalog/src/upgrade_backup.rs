@@ -1,43 +1,63 @@
-//! Copy first, then upgrade: before a library's catalog is rewritten in a newer format (the v3 →
-//! v4 migration, or a v4 store marked with this build's format version), the files an older
-//! build reads are copied to `backups/before-v<N> <time>/` and checked byte for byte. Only then
-//! is the library itself upgraded, so the version that made it can still open the copy, and the
-//! user can go back by opening that folder with it (or copying its files back).
-//!
-//! The copy is made in a hidden `.before-v<N> <time>.partial` folder that is renamed into place
-//! only once every file is copied, synced and verified. A failure on the way (a full disk, an
-//! unwritable folder, a source that changed while it was read) removes the partial folder and
-//! returns an error that says the library was left unchanged and what to do; a crash leaves only
-//! the partial folder, which the next upgrade removes. Nothing in the library is written before
-//! the copy is complete.
+//! Pre-upgrade byte-verified backup to `backups/before-v<N> <time>/` via `.partial` staging dir.
 //!
 //! Sources: own design (after OneSlips' "upgraded copy" of an older library).
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::library::{BACKUPS_DIR, SETTINGS_FILE, find_entry, now_secs};
+use crate::library::{BACKUPS_DIR, BEFORE_UPGRADE_PREFIX, SETTINGS_FILE, find_entry, now_secs};
 use crate::{CatalogError, Result};
 
-/// The file a kept copy carries to say what it is and how to go back.
 pub const README: &str = "README.txt";
-/// Copy buffer and compare chunk.
 const CHUNK: usize = 1 << 20;
-/// Leftover partial folders removed per upgrade (bounded: a hostile backups folder stays cheap).
-const MAX_SCAN: usize = 10_000;
+/// The most entries of the backups folder looked at when stale `.partial` folders are swept (the cap the rest of the
+/// backup code scans with).
+pub(crate) const MAX_SCAN: usize = 100_000;
 
-/// Test-only fault injection: what the next copy runs into.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Fault {
-    /// The disk fills up once this many bytes of the copy are written.
-    DiskFull { after: u64 },
-    /// The process dies after the first file is copied: the partial folder stays behind.
+    DiskFull {
+        after: u64,
+    },
     Crash,
-    /// The volume can't flush the copy to disk (an unplugged drive, a share that stopped
-    /// answering).
     FlushFails,
+    /// The copy reads back different from what was written (a failing drive).
+    Spoiled,
+    /// An `Interrupted` error (a real EINTR that got past the read retry, or a signal during a write) ends the copy.
+    Interrupted,
+    /// Every other read of the source is interrupted by a signal (`EINTR`): the copy must read on, not fail.
+    InterruptedReads,
+    /// The app rewrites the source (a new file renamed over its path) after the copy was made and before it is checked.
+    SourceRewritten,
+}
+
+/// What [`Fault::Crash`] fails with: told apart by its type, never by its error kind (a real `Interrupted` is an
+/// ordinary failure whose partial copy is cleaned up).
+#[cfg(test)]
+#[derive(Debug)]
+struct SimulatedCrash;
+
+#[cfg(test)]
+impl std::fmt::Display for SimulatedCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated crash")
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for SimulatedCrash {}
+
+#[cfg(test)]
+fn is_simulated_crash(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<SimulatedCrash>())
+}
+
+// (tests) The `(bytes so far, total)` every copied chunk reported, whether or not a progress bar is listening.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPORTED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -46,14 +66,16 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static INTERRUPT_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
 fn fault() -> Option<Fault> {
     FAULT.with(std::cell::Cell::get)
 }
 
-/// Copy `files` of the library in `dir` (names relative to it; the ones that don't exist are
-/// skipped), plus its entry point and catalog settings, to a new verified backup folder before the
-/// catalog is upgraded from format `from` to `to`. Returns the folder.
-pub(crate) fn keep_copy(dir: &Path, from: u32, to: u32, files: &[&str]) -> Result<PathBuf> {
+pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> Result<PathBuf> {
     keep_copy_inner(dir, from, to, files).map_err(|e| {
         let full = e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28);
         let fix = if full { "free some disk space" } else { "make sure the library's folder can be written to and has free space" };
@@ -64,25 +86,27 @@ pub(crate) fn keep_copy(dir: &Path, from: u32, to: u32, files: &[&str]) -> Resul
     })
 }
 
-fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result<PathBuf> {
+fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<PathBuf> {
     let root = dir.join(BACKUPS_DIR);
     std::fs::create_dir_all(&root)?;
     remove_partials(&root);
     let stamp = crate::library::stamp(now_secs());
-    let mut name = format!("before-v{to} {stamp}");
+    let mut name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}");
     for n in 2..1000 {
         if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
             break;
         }
-        name = format!("before-v{to} {stamp}-{n}");
+        name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}-{n}");
     }
     let partial = root.join(format!(".{name}.partial"));
     let done = root.join(&name);
     std::fs::create_dir(&partial)?;
     match fill(dir, &partial, from, to, files) {
         Ok(()) => {}
-        // a crash: nothing runs after it, the partial folder stays
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+        // (tests) a simulated crash leaves `.partial` behind, as a real one would; any other error, an
+        // `Interrupted` one included, is a failure that cleans up
+        #[cfg(test)]
+        Err(e) if is_simulated_crash(&e) => return Err(e),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&partial);
             return Err(e);
@@ -97,28 +121,19 @@ fn keep_copy_inner(dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result
     Ok(done)
 }
 
-/// Copy and verify every file into `to_dir`, then write the README. Byte progress goes to
-/// [`crate::progress`] while a catalog operation that shows it is running.
-fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Result<()> {
-    let mut names: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
+/// `files`, then the entry file of the library in `dir` and its settings file: what a backup of the library holds, as
+/// names (the one place that adds those two to the list of [`crate::library`]'s files to keep).
+pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) -> Vec<String> {
+    let mut names: Vec<String> = files.iter().map(|f| f.as_ref().to_string()).collect();
     if let Some(entry) = find_entry(dir).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
         names.push(entry);
     }
     names.push(SETTINGS_FILE.to_string());
-    let mut written = 0u64;
-    let total = names.iter().map(|n| dir.join(n)).filter(|p| p.is_file()).map(|p| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
-    for (i, name) in names.iter().enumerate() {
-        let src = dir.join(name);
-        if !src.is_file() {
-            continue;
-        }
-        copy_verified(&src, &to_dir.join(name), written, total, &mut written)?;
-        #[cfg(test)]
-        if i == 0 && fault() == Some(Fault::Crash) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated crash"));
-        }
-        let _ = i;
-    }
+    names
+}
+
+fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S]) -> io::Result<()> {
+    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[])?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
          The version of the app that made the library can open this folder as a library.\n\
@@ -132,30 +147,175 @@ fn fill(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[&str]) -> io::Re
     Ok(())
 }
 
-/// Copy each of `names` that exists in `dir` to `to_dir` (a new, empty folder), each synced and
-/// read back, then sync `to_dir`: what a scheduled backup is made with ([`crate::Journal::backup`]).
+/// (the plain copy, for the tests of it: a backup takes [`copy_synced_trees`])
+#[cfg(test)]
 pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    let sources: Vec<(&String, PathBuf)> = names.iter().map(|n| (n, dir.join(n))).filter(|(_, p)| p.is_file()).collect();
-    let total = sources.iter().map(|(_, p)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
-    let mut written = 0u64;
-    for (name, src) in sources {
-        copy_verified(&src, &to_dir.join(name), written, total, &mut written)
-            .map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
-    }
+    copy_synced_trees(dir, to_dir, names, &[])
+}
+
+/// [`copy_synced`], where each of `trees` (a name among `names`) that is a folder is taken whole, at any depth.
+pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
+    copy_all(dir, to_dir, names, trees)?;
     crate::safe_file::sync_dir(to_dir);
     Ok(())
 }
 
-/// Copy `src` to `dst`, sync it, then read both back and compare. `written`/`total` say how many
-/// of the copy's bytes are done (reported to [`crate::progress`] while something is running, so
-/// the interface can show a moving bar over a store of gigabytes).
-fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u64) -> io::Result<()> {
-    let report = crate::progress::active();
+/// Each of `names` that is a file in `dir`, copied into `to_dir` ([`copy_verified`]); one that is a folder is made in
+/// `to_dir` and the regular files directly inside it are copied into it (nothing deeper: a library's own folders of
+/// state, `Profiles/`, are flat). A name with a folder in it (`Interop/lightroom-index.json`: one file of a folder the
+/// copy does not take whole) is copied with its folder made in `to_dir`, and only when every folder in the name is a
+/// folder of the library itself, not a link to somewhere else. A name that is none of these is skipped. The progress
+/// counts every byte of all of them once. A failure names the file. A folder among `trees` is taken whole instead, at
+/// any depth ([`files_in_tree`]): its links are not followed, and a file that is gone by the time it is copied (a fill
+/// deleted while the backup ran) is skipped, not a failed backup.
+fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String]) -> io::Result<()> {
+    let mut sources: Vec<(String, PathBuf, bool)> = Vec::new();
+    for name in names {
+        if !inside_real_folders(dir, name) {
+            continue;
+        }
+        let src = dir.join(name);
+        if trees.contains(name) {
+            // (a link is not the library's own folder: not followed)
+            if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
+                    log::warn!("backup: {} is a link, so it was not copied", src.display());
+                }
+                continue;
+            }
+            std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, true)));
+        } else if src.is_file() {
+            sources.push((name.clone(), src, false));
+        } else if src.is_dir() {
+            std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            let inside = files_in(&src, MAX_SCAN).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, false)));
+        }
+    }
+    let total = sources.iter().map(|(_, p, _)| p.metadata().map(|m| m.len()).unwrap_or(0)).sum();
+    let mut written = 0u64;
+    for (name, src, in_tree) in sources {
+        let dest = to_dir.join(&name);
+        if name.contains('/')
+            && let Some(parent) = dest.parent()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
+        }
+        match copy_verified(&src, &dest, Some((total, &mut written))) {
+            Ok(()) => {}
+            Err(e) if in_tree && e.kind() == io::ErrorKind::NotFound => {
+                log::warn!("backup: {} was gone when it was copied, so it is not in the backup", src.display());
+                continue;
+            }
+            Err(e) => return Err(io::Error::new(e.kind(), format!("backup of {name}: {e}"))),
+        }
+        #[cfg(test)]
+        // (the first file is the only one that was copied when it ends the backup)
+        if fault() == Some(Fault::Crash) {
+            return Err(io::Error::other(SimulatedCrash));
+        }
+    }
+    Ok(())
+}
+
+/// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
+pub(crate) const MAX_TREE_ENTRIES: usize = 1_000_000;
+/// How deep a tree taken whole may go (`genfill/<photo>/edge/` is three below the library).
+const MAX_TREE_DEPTH: usize = 8;
+
+/// The regular files of the tree under `root` as `(name, path)`, the name relative to `root` with `/` between its
+/// parts, sorted by name. Links are neither followed nor taken. A tree with more than `cap` entries, or one deeper than
+/// [`MAX_TREE_DEPTH`], is an error: a copy that left some out would be no copy of it.
+pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    let mut seen = 0usize;
+    let mut pending = vec![(root.to_path_buf(), String::new(), 0usize)];
+    while let Some((folder, prefix, depth)) = pending.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            seen += 1;
+            if seen > cap {
+                return Err(io::Error::other(format!("{} holds more than {cap} entries", root.display())));
+            }
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if kind.is_dir() {
+                if depth + 1 > MAX_TREE_DEPTH {
+                    return Err(io::Error::other(format!("{} is nested deeper than {MAX_TREE_DEPTH} folders", root.display())));
+                }
+                pending.push((entry.path(), format!("{name}/"), depth + 1));
+            } else if kind.is_file() {
+                found.push((name, entry.path()));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a
+/// file, not a link. A name with no folder in it passes.
+fn inside_real_folders(dir: &Path, name: &str) -> bool {
+    let mut path = dir.to_path_buf();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The regular files directly in `folder` as `(name, path)`; a folder with more than `cap` entries is an error (a copy
+/// that left some out would be no copy of it).
+fn files_in(folder: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for (n, entry) in std::fs::read_dir(folder)?.enumerate() {
+        if n >= cap {
+            return Err(io::Error::other(format!("{} holds more than {cap} entries", folder.display())));
+        }
+        let entry = entry?;
+        if entry.path().is_file() {
+            found.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        }
+    }
+    Ok(found)
+}
+
+/// What a copy reads its source through: [`read_retrying`] reads it, so a signal is no failure. (tests)
+/// [`Fault::InterruptedReads`] interrupts every other read, as a signal would.
+struct Source<'a>(&'a mut File);
+
+impl Read for Source<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if fault() == Some(Fault::InterruptedReads) && INTERRUPT_NEXT.with(|c| c.replace(!c.get())) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        self.0.read(buf)
+    }
+}
+
+/// Copy `src` to a NEW file `dst` (never over one that is there), sync it and read it back against what was read from
+/// `src` (the file as it was opened: an app that renames a new file over its path meanwhile is no mismatch). The one
+/// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
+/// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
+pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>) -> io::Result<()> {
+    let counted = progress.is_some();
+    let report = counted && crate::progress::active();
+    let mut own = 0u64;
+    let (total, written) = progress.unwrap_or((0, &mut own));
     let mut input = File::open(src)?;
-    let mut out = File::create(dst)?;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = input.read(&mut buf)?;
+        let n = read_retrying(&mut Source(&mut input), &mut buf)?;
         if n == 0 {
             break;
         }
@@ -170,8 +330,16 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
         }
         out.write_all(chunk)?;
         *written = written.saturating_add(n as u64);
+        #[cfg(test)]
+        if counted {
+            REPORTED.with(|r| r.borrow_mut().push((*written, total)));
+        }
         if report {
-            crate::progress::bytes(done.saturating_add(*written), total);
+            crate::progress::bytes(*written, total);
+        }
+        #[cfg(test)]
+        if fault() == Some(Fault::Interrupted) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
     }
     #[cfg(test)]
@@ -180,21 +348,36 @@ fn copy_verified(src: &Path, dst: &Path, done: u64, total: u64, written: &mut u6
     }
     crate::safe_file::sync_file(&out, false)?;
     drop(out);
-    if !same_bytes(src, dst)? {
+    #[cfg(test)]
+    if fault() == Some(Fault::Spoiled) {
+        let mut bytes = std::fs::read(dst)?;
+        if let Some(b) = bytes.first_mut() {
+            *b ^= 0xff;
+        }
+        std::fs::write(dst, bytes)?;
+    }
+    #[cfg(test)]
+    if fault() == Some(Fault::SourceRewritten) {
+        let next = src.with_extension("rewritten");
+        std::fs::write(&next, b"what the app wrote meanwhile, and longer than the file was")?;
+        std::fs::rename(&next, src)?;
+    }
+    // (against the file that was read, from its start: `src` by its path may be another file by now)
+    input.seek(SeekFrom::Start(0))?;
+    if !same_bytes(&mut input, &mut File::open(dst)?)? {
         return Err(io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));
     }
     Ok(())
 }
 
-fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+fn same_bytes(fa: &mut File, fb: &mut File) -> io::Result<bool> {
     if fa.metadata()?.len() != fb.metadata()?.len() {
         return Ok(false);
     }
     let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
     loop {
-        let n = read_full(&mut fa, &mut ba)?;
-        let m = read_full(&mut fb, &mut bb)?;
+        let n = read_full(fa, &mut ba)?;
+        let m = read_full(fb, &mut bb)?;
         if n != m || ba.get(..n) != bb.get(..m) {
             return Ok(false);
         }
@@ -204,11 +387,21 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
+/// One `read` that is tried again when a signal interrupted it (`EINTR` is not an end of file and not a failure).
+fn read_retrying(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
 fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         let Some(rest) = buf.get_mut(n..) else { break };
-        let k = f.read(rest)?;
+        let k = read_retrying(f, rest)?;
         if k == 0 {
             break;
         }
@@ -217,13 +410,113 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-/// Remove the partial copies an earlier upgrade left when it was cut short.
 fn remove_partials(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
-    for e in rd.take(MAX_SCAN).flatten() {
+    let mut entries = rd.flatten();
+    for e in entries.by_ref().take(MAX_SCAN) {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".before-v") && name.ends_with(".partial") && e.path().is_dir() {
+        if name.strip_prefix('.').is_some_and(|n| n.starts_with(BEFORE_UPGRADE_PREFIX)) && name.ends_with(".partial") && e.path().is_dir() {
             let _ = std::fs::remove_dir_all(e.path());
         }
+    }
+    if entries.next().is_some() {
+        log::warn!("backups: {} holds more than {MAX_SCAN} entries; only the first {MAX_SCAN} were looked at for unfinished copies", root.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that fails with `Interrupted` `times` times, then reads `data` (a signal arriving mid-copy).
+    struct Flaky {
+        times: u32,
+        data: &'static [u8],
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.times > 0 {
+                self.times -= 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = self.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    fn names(of: &[&str]) -> Vec<String> {
+        of.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    /// A named folder is made in the copy with the regular files directly in it; nothing deeper, and a name that is
+    /// not there is skipped as it always was (an empty folder is an empty folder).
+    #[test]
+    fn a_named_folder_is_copied_one_level_deep() {
+        let s = crate::tests_v4::Scratch::new("copy-folder");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(from.join("Profiles").join("deeper")).unwrap();
+        std::fs::create_dir_all(from.join("Empty")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("Profiles").join("warm.cube"), b"warm").unwrap();
+        std::fs::write(from.join("Profiles").join("cool.cube"), b"cool").unwrap();
+        std::fs::write(from.join("Profiles").join("deeper").join("lost.cube"), b"deeper").unwrap();
+        std::fs::write(from.join("plain.json"), b"plain").unwrap();
+        copy_synced(&from, &to, &names(&["plain.json", "Profiles", "Empty", "missing", "Missing.d"])).unwrap();
+        assert_eq!(std::fs::read(to.join("plain.json")).unwrap(), b"plain", "a file as before");
+        assert_eq!(std::fs::read(to.join("Profiles").join("warm.cube")).unwrap(), b"warm");
+        assert_eq!(std::fs::read(to.join("Profiles").join("cool.cube")).unwrap(), b"cool");
+        assert!(!to.join("Profiles").join("deeper").exists(), "a folder inside is not copied");
+        assert!(to.join("Empty").is_dir() && std::fs::read_dir(to.join("Empty")).unwrap().next().is_none(), "an empty folder stays empty");
+        assert!(!to.join("missing").exists() && !to.join("Missing.d").exists(), "a name that is not there is skipped");
+    }
+
+    /// A folder that is already in the copy is an error naming it (a copy never goes over what is there), and nothing in
+    /// it is touched.
+    #[test]
+    fn a_folder_already_in_the_copy_is_refused_and_named() {
+        let s = crate::tests_v4::Scratch::new("copy-folder-fail");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(from.join("Profiles")).unwrap();
+        std::fs::create_dir_all(to.join("Profiles")).unwrap();
+        std::fs::write(from.join("Profiles").join("warm.cube"), b"warm").unwrap();
+        std::fs::write(to.join("Profiles").join("theirs.cube"), b"theirs").unwrap();
+        let e = copy_synced(&from, &to, &names(&["Profiles"])).unwrap_err();
+        assert!(e.to_string().contains("Profiles"), "{e}");
+        assert!(!to.join("Profiles").join("warm.cube").exists(), "nothing is added to a folder that was already there");
+        assert_eq!(std::fs::read(to.join("Profiles").join("theirs.cube")).unwrap(), b"theirs");
+    }
+
+    /// A folder with more entries than the cap is refused whole, not copied without some of its files.
+    #[test]
+    fn a_folder_past_the_cap_is_refused_not_cut_short() {
+        let s = crate::tests_v4::Scratch::new("copy-folder-cap");
+        for i in 0..3 {
+            std::fs::write(s.path().join(format!("{i}.cube")), b"x").unwrap();
+        }
+        assert_eq!(files_in(s.path(), 4).unwrap().len(), 3, "room to spare");
+        assert_eq!(files_in(s.path(), 3).unwrap().len(), 3, "exactly full");
+        let e = files_in(s.path(), 2).unwrap_err();
+        assert!(e.to_string().contains("more than 2"), "{e}");
+        assert_eq!(files_in(s.path(), 0).unwrap_err().kind(), io::ErrorKind::Other, "a cap of none holds nothing");
+    }
+
+    /// An interrupted read is tried again, as many times as it takes, and end of file is still end of file; any other
+    /// error is passed on.
+    #[test]
+    fn an_interrupted_read_is_retried_not_taken_for_a_failure() {
+        let mut buf = [0u8; 8];
+        let n = read_retrying(&mut Flaky { times: 3, data: b"abc" }, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"abc");
+        assert_eq!(read_retrying(&mut Flaky { times: 2, data: b"" }, &mut buf).unwrap(), 0, "end of file after the interruptions");
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        assert_eq!(read_retrying(&mut Broken, &mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

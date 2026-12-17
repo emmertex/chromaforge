@@ -24,6 +24,7 @@ use crate::lens_metadata::{
     SonyComponent, SonyCopy, SonyField, SonyFieldError, SonyLensCorrections, SonyLensGeometry, SonyLensStatus, SonySetting, SonySettingMeaning,
     SonySource,
 };
+use crate::opcodes::OpticalFrame;
 use crate::{Opcode, Rect};
 use lcc_tiff::{ByteOrder, FieldType, Ifd, Value};
 
@@ -425,14 +426,16 @@ fn a7cr_distortion(table: &[i16; 16], active: Rect, crop: Rect) -> Option<Opcode
             return None;
         }
     }
+    // (`radius` above is the crop's own half diagonal, the table's scale: not the frame's radius, which is the active
+    // area's farthest corner from the crop's centre)
     let (ax, ay) = (active.width as f64 - 1.0, active.height as f64 - 1.0);
     let (cx, cy) = (crop.x as f64 + (cw - 1.0) / 2.0, crop.y as f64 + (ch - 1.0) / 2.0);
-    let farthest = cx.max(ax - cx).hypot(cy.max(ay - cy));
-    let ratio2 = (farthest / radius).powi(2);
+    let frame = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+    let ratio2 = (frame.radius() / radius).powi(2);
     for (i, coefficient) in k.iter_mut().enumerate() {
         *coefficient *= ratio2.powi(i as i32);
     }
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [cx / ax, cy / ay] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
 /// The validated conversion of a raw-IFD distortion table into a `WarpRectilinear`. Only independently validated
@@ -508,12 +511,12 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     // after the engine translates the opcode into default-cropped and EXIF-oriented coordinates.
     let (ax, ay) = (active.width as f64 - 1.0, active.height as f64 - 1.0);
     let (cx, cy) = (crop.x as f64 + cw / 2.0, crop.y as f64 + ch / 2.0);
-    let farthest = cx.max(ax - cx).hypot(cy.max(ay - cy));
-    let ratio2 = (2.0 * farthest / diagonal).powi(2);
+    let frame = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+    let ratio2 = (2.0 * frame.radius() / diagonal).powi(2);
     for (i, coefficient) in k.iter_mut().enumerate() {
         *coefficient *= ratio2.powi(i as i32);
     }
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [cx / ax, cy / ay] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
 /// Small fixed-size least-squares system; partial pivoting, no input-sized allocations.
@@ -1246,7 +1249,7 @@ mod tests {
         let crop = Rect::new(32, 20, 9504, 6336);
         let mut maps = Vec::new();
         for (w, h) in [(9600, 6376), (9728, 6656)] {
-            let Opcode::WarpRectilinear { planes, center } = a7cr_distortion(&A7CR_WIDE, Rect::new(0, 0, w, h), crop).unwrap() else {
+            let Opcode::WarpRectilinear { planes, center, .. } = a7cr_distortion(&A7CR_WIDE, Rect::new(0, 0, w, h), crop).unwrap() else {
                 panic!("warp")
             };
             let (cx, cy) = (center[0] * (w - 1) as f64, center[1] * (h - 1) as f64);
@@ -1285,7 +1288,7 @@ mod tests {
         let crop = Rect::new(32, 20, 9504, 6336);
         let radius = 9503f64.hypot(6335.0) / 2.0;
         for (table, reference, supported) in cases {
-            let Opcode::WarpRectilinear { planes, center } = a7cr_distortion(&table, Rect::new(0, 0, 9728, 6656), crop).unwrap() else {
+            let Opcode::WarpRectilinear { planes, center, .. } = a7cr_distortion(&table, Rect::new(0, 0, 9728, 6656), crop).unwrap() else {
                 panic!("warp")
             };
             let (cx, cy) = (center[0] * 9727.0, center[1] * 6655.0);
@@ -1388,7 +1391,7 @@ mod tests {
     #[test]
     fn matches_independent_sony_reference_geometry() {
         // On/off feature correspondences from Imaging Edge 4.1 at 600 mm, independently fitted.
-        let Opcode::WarpRectilinear { planes, center } = distortion("ILCE-7RM4A", &TELE, AREA, AREA).unwrap() else { panic!("warp") };
+        let Opcode::WarpRectilinear { planes, center, .. } = distortion("ILCE-7RM4A", &TELE, AREA, AREA).unwrap() else { panic!("warp") };
         assert_eq!(center, [0.5, 0.5]);
         let reference = [0.9760159044, 0.0254891644, -0.0005984764, -0.0010120638];
         for i in 0..=100 {
@@ -1403,7 +1406,7 @@ mod tests {
         let crop = Rect::new(32, 20, 9504, 6336);
         let active = Rect::new(0, 0, 9600, 6376);
         let Opcode::WarpRectilinear { planes: a, .. } = distortion("ILCE-7RM4A", &WIDE, AREA, AREA).unwrap() else { panic!("warp") };
-        let Opcode::WarpRectilinear { planes: b, center } = distortion("ILCE-7RM4A", &WIDE, active, crop).unwrap() else { panic!("warp") };
+        let Opcode::WarpRectilinear { planes: b, center, .. } = distortion("ILCE-7RM4A", &WIDE, active, crop).unwrap() else { panic!("warp") };
         assert!(a[0][0] > 1.02 && a[0][0] < 1.03, "barrel correction expands the middle");
         assert!((center[0] * 9599.0 - 4783.5).abs() < 1e-10);
         assert!((center[1] * 6375.0 - 3187.5).abs() < 1e-10);
@@ -1443,7 +1446,7 @@ mod tests {
         let frame = Rect::new(0, 0, 6000, 4000);
         let evaluate = |k: &[f64], r: f64| r * (k[0] + r * r * (k[1] + r * r * (k[2] + r * r * k[3])));
         for (values, reference) in A7M3 {
-            let Opcode::WarpRectilinear { planes, center } = distortion("ILCE-7M3", &values, frame, frame).unwrap() else { panic!("warp") };
+            let Opcode::WarpRectilinear { planes, center, .. } = distortion("ILCE-7M3", &values, frame, frame).unwrap() else { panic!("warp") };
             assert_eq!(center, [0.5, 0.5]);
             // The camera fills its frame with its own zoom; compare the shape over the measured radii (to 0.97).
             let radii: Vec<f64> = (1..=97).map(|i| i as f64 / 100.0).collect();

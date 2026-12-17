@@ -1,8 +1,5 @@
-//! What a scan, an import and Synchronize Folder cost before they read the disk, and what
-//! naming one photo's sidecar costs, by the size of the library (`N`, default 100,000 photos; the
-//! folder looked at holds 500 of them).
-//!
-//! `N=3500000 cargo run --release -p lcc-engine --example scan_setup_bench`
+//! Benchmarks scan/import/sync setup and sidecar naming cost vs library size (`N`, default 100k).
+//! Usage: `N=3500000 cargo run --release -p lcc-engine --example scan_setup_bench`
 use std::time::Instant;
 
 use lcc_catalog::{Op, Photo, Source};

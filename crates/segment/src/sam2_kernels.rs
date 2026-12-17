@@ -1,10 +1,3 @@
-//! Multi-threaded CPU kernels for the hot paths of the SAM 2 encoder.
-//!
-//! candle runs element-wise operations (bias, GELU, residual adds) on one thread, and its
-//! batched matmul is slow for many small matrices (the Hiera windows). These kernels split the
-//! same arithmetic over rayon's threads; on other devices the plain candle operations run.
-//! Own design (OneSlips).
-
 use candle_core::{CpuStorage, CustomOp2, CustomOp3, Layout, Shape, Tensor};
 use candle_nn::Linear;
 use rayon::prelude::*;
@@ -24,10 +17,8 @@ fn gelu(v: f32) -> f32 {
     (candle_core::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.0) * 0.5 * v
 }
 
-/// Rows per parallel task for row-wise kernels.
 const ROWS: usize = 64;
 
-/// `y + bias`, then GELU (erf) when `gelu`.
 struct BiasAct {
     gelu: bool,
 }
@@ -56,7 +47,6 @@ impl CustomOp2 for BiasAct {
     }
 }
 
-/// `y + bias + residual`.
 struct BiasResidual;
 
 impl CustomOp3 for BiasResidual {
@@ -82,15 +72,12 @@ impl CustomOp3 for BiasResidual {
     }
 }
 
-/// What follows a linear layer.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Act {
     None,
     Gelu,
 }
 
-/// `x · Wᵀ + b` over the last axis (then `act`, then `+ residual`), as one 2-D matmul and a
-/// multi-threaded epilogue on the CPU.
 pub fn linear(x: &Tensor, l: &Linear, act: Act, residual: Option<&Tensor>) -> Result<Tensor> {
     let w = l.weight();
     let (out_c, in_c) = w.dims2()?;
@@ -126,7 +113,6 @@ pub fn linear(x: &Tensor, l: &Linear, act: Act, residual: Option<&Tensor>) -> Re
     Ok(y.reshape(shape)?)
 }
 
-/// Queries per parallel attention task.
 const TILE: usize = 16;
 
 #[inline]
@@ -144,7 +130,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
-/// Softmax attention of `q` `[BH, Lq, d]` over `k`, `v` `[BH, Lk, d]` (contiguous).
 struct Attention {
     scale: f32,
 }
@@ -163,7 +148,7 @@ impl CustomOp3 for Attention {
         }
         let scale = self.scale;
         let mut out = vec![0f32; q.len()];
-        // tasks: (head, tile of queries)
+
         out.par_chunks_mut(lq * d).zip(q.par_chunks(lq * d)).zip(k.par_chunks(lk * d).zip(v.par_chunks(lk * d))).for_each(|((o, q), (k, v))| {
             o.par_chunks_mut(TILE * d).zip(q.par_chunks(TILE * d)).for_each(|(o, q)| {
                 let n = q.len() / d;
@@ -199,7 +184,6 @@ impl CustomOp3 for Attention {
     }
 }
 
-/// Scaled dot-product attention on `[B, H, L, d]` (no mask).
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
     if !q.device().is_cpu() {
         return crate::nn::sdpa(q, k, v, None, scale);

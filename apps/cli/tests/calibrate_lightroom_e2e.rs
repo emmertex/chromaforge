@@ -73,6 +73,7 @@ fn hidden_calibration() -> Calibration {
             forward_matrix: [fm, fm2],
             hue_sat_map: None,
             raw_baseline_exposure: None,
+            dng_baseline_exposure: None,
         },
         looks: vec![Look { name: LOOK.into(), baseline_exposure_offset: 0.2, look_table: Some(table), tone_curve: curve }],
         evidence: Evidence::default(),

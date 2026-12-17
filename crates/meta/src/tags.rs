@@ -508,7 +508,6 @@ mod tests {
     fn raw_compression_is_the_sensor_images_not_the_thumbnails() {
         let b = synthetic_raw(None);
         assert_eq!(compression(&file_tag_rows(&b)), ["Nikon NEF Compressed"]);
-        // plain tiff keeps its own compression
         {
             let b = [b"II*    ".to_vec(), ifd(&[entry(0x0103, 3, 1, 8)])].concat();
             assert_eq!(compression(&file_tag_rows(&b)), ["Deflate"]);
@@ -526,7 +525,6 @@ mod tests {
     #[test]
     fn dng_raw_sub_ifd_jpeg_is_lossless_but_a_plain_jpeg_tiff_is_not() {
         let b = synthetic_raw(None);
-        // switch the sensor sub-IFD's Compression from 34713 to 7
         let pos = b.windows(12).position(|w| w == entry(0x0103, 3, 1, 34713).as_slice()).unwrap();
         let mut dng = b.clone();
         dng[pos + 8] = 7;

@@ -1,30 +1,17 @@
-//! Dial ticks to value changes: speed, the acceleration curve, modifiers and direction.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: the acceleration curve, its
-//! clamps and the speed model are TactileBridge's `CaptureOneAdjustment.GetAcceleration` and
-//! `ApplyAdjustment`.
-
 use std::collections::BTreeMap;
 
 use crate::binding::Modifier;
 use crate::settings::{MotionSettings, Tuning};
 
-/// The largest acceleration factor, whatever the multipliers say.
 pub const MAX_ACCELERATION: f64 = 25.0;
-/// The most ticks one input event may carry (a hostile or confused client can't jump a value
-/// further than this in one go).
 pub const MAX_TICKS: i32 = 1000;
 
-/// Remembers when each value last got a tick, to measure turning speed.
 #[derive(Clone, Debug, Default)]
 pub struct Accelerator {
     last_tick_ms: BTreeMap<String, f64>,
 }
 
 impl Accelerator {
-    /// The acceleration for a tick of `target` at `now_ms`: the floor when ticks are slow, the
-    /// ceiling when they are fast, and a quadratic curve between (calm at moderate speed,
-    /// explosive only near the fast end, like a mouse).
     pub fn acceleration(&mut self, target: &str, now_ms: f64, tuning: &Tuning, motion: &MotionSettings) -> f64 {
         let t = tuning.sanitized();
         let min = t.acceleration_min.max(0.1);
@@ -47,13 +34,11 @@ impl Accelerator {
         min + (max - min) * x * x
     }
 
-    /// Forget a value's timing (its gesture ended).
     pub fn reset(&mut self, target: &str) {
         self.last_tick_ms.remove(target);
     }
 }
 
-/// The step factor of the held modifiers (Fine wins over Coarse when both are held).
 pub fn modifier_factor(held: &[Modifier], motion: &MotionSettings) -> f64 {
     let d = MotionSettings::default();
     if held.contains(&Modifier::Fine) {
@@ -65,9 +50,6 @@ pub fn modifier_factor(held: &[Modifier], motion: &MotionSettings) -> f64 {
     }
 }
 
-/// The value change for `ticks` of a value whose step is `step` units per tick: ticks × step ×
-/// speed × acceleration × modifier, turned around when inverted (global XOR per value), limited to
-/// `max_delta`. Never NaN or infinite.
 pub fn delta(ticks: i32, step: f64, acceleration: f64, modifier: f64, tuning: &Tuning, motion: &MotionSettings, max_delta: f64) -> f64 {
     let t = tuning.sanitized();
     let ticks = ticks.clamp(-MAX_TICKS, MAX_TICKS);
@@ -87,7 +69,6 @@ pub fn delta(ticks: i32, step: f64, acceleration: f64, modifier: f64, tuning: &T
 mod tests {
     use super::*;
 
-    /// A 1:1 dial feel: the tests check the arithmetic, not the shipped speed.
     fn unit() -> MotionSettings {
         MotionSettings { speed: 1.0, acceleration: 1.0, ..MotionSettings::default() }
     }
@@ -99,10 +80,8 @@ mod tests {
         assert_eq!(a.acceleration("x", 0.0, &t, &m), 1.0, "first tick");
         assert_eq!(a.acceleration("x", 1000.0, &t, &m), 1.0, "slow");
         assert_eq!(a.acceleration("x", 1010.0, &t, &m), 10.0, "fast");
-        // halfway between fast (20) and slow (200): quadratic, so a quarter of the way up
         let mid = a.acceleration("x", 1010.0 + 110.0, &t, &m);
         assert!((mid - (1.0 + 9.0 * 0.25)).abs() < 1e-9, "{mid}");
-        // targets are timed separately
         assert_eq!(a.acceleration("y", 1121.0, &t, &m), 1.0);
         a.reset("x");
         assert_eq!(a.acceleration("x", 1122.0, &t, &m), 1.0);
@@ -153,12 +132,10 @@ mod tests {
 
     #[test]
     fn slow_speeds_are_not_raised_to_a_floor() {
-        // 0.3 overall × 0.1 for this value: 0.03 of a step per tick, as set (it used to become 0.1)
         let m = MotionSettings { speed: 0.3, ..unit() };
         let t = Tuning { speed: 0.1, ..Tuning::default() };
         let d = delta(1, 1.0, 1.0, 1.0, &t, &m, 100.0);
         assert!((d - 0.03).abs() < 1e-9, "{d}");
-        // the shipped acceleration lets a fast spin move at most 2×
         let mut a = Accelerator::default();
         let shipped = MotionSettings::default();
         a.acceleration("wb.tint", 0.0, &Tuning::default(), &shipped);

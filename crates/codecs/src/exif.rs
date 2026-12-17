@@ -1,8 +1,6 @@
-//! Minimal, bounds-checked TIFF/EXIF walking: just what decoding needs (orientation, embedded
-//! thumbnail, colour-space hint). Full EXIF parsing lives in `lcc-meta`. A directory is read as `lcc-tiff` reads it
-//! (one entry limit, [`lcc_tiff::DEFAULT_MAX_ENTRIES`]), so a file reads the same here and there (FX-240).
+//! Minimal, bounds-checked TIFF/EXIF walking (orientation, thumbnail, colour-space hint).
+//! Directory entry limit matches `lcc-tiff` (`DEFAULT_MAX_ENTRIES`, FX-240).
 
-/// Byte-order aware reader over a TIFF-structured blob.
 #[derive(Clone, Copy)]
 pub(crate) struct Tiff<'a> {
     pub data: &'a [u8],
@@ -43,10 +41,8 @@ impl<'a> Tiff<'a> {
         }
         Some(self.u32_at(4)? as usize)
     }
-    /// Entries of the IFD at `pos` and the offset of the next IFD (0 = none), read as `lcc-tiff` reads a directory
-    /// ([`lcc_tiff::directory_entries`], with its [`lcc_tiff::DEFAULT_MAX_ENTRIES`] limit): the declared count cut to
-    /// the entries the data holds and to that limit, and the next IFD followed only when the whole table was read.
-    /// `None` for an empty directory or one with no room for an entry.
+    /// IFD entries at `pos` and next-IFD offset (0 = none), capped at `lcc_tiff::DEFAULT_MAX_ENTRIES`.
+    /// Next IFD is followed only when the full table was read.
     pub fn ifd(&self, pos: usize) -> Option<(Vec<Entry>, usize)> {
         let order = if self.le { lcc_tiff::ByteOrder::Little } else { lcc_tiff::ByteOrder::Big };
         let dir = lcc_tiff::directory_entries(self.data, u64::try_from(pos).ok()?, order, false, lcc_tiff::DEFAULT_MAX_ENTRIES).ok()?;
@@ -142,8 +138,7 @@ pub(crate) fn summarize(blob: &[u8]) -> ExifSummary {
     s
 }
 
-/// Build a tiny EXIF blob (little-endian TIFF) with just an orientation tag. Used by tests and by
-/// callers that need to stamp orientation on export when no source EXIF exists.
+/// Build a tiny little-endian TIFF EXIF blob with only an orientation tag.
 pub fn minimal_exif(orientation: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(26);
     v.extend_from_slice(b"II");
@@ -175,8 +170,7 @@ mod tests {
         }
     }
 
-    /// A little-endian TIFF whose IFD0 declares `declared` entries and holds `present` of them: entry `at` (if any) is
-    /// Orientation = 6, the others ImageWidth. `next` is the next-IFD pointer after the table (when the table is whole).
+    /// Little-endian TIFF with `declared` IFD0 entries and `present` actual entries (`at` = Orientation 6, rest ImageWidth).
     fn tiff_with_ifd0(declared: u16, present: usize, at: Option<usize>, next: u32) -> Vec<u8> {
         let mut v = b"II*\0\x08\0\0\0".to_vec();
         v.extend_from_slice(&declared.to_le_bytes());
@@ -192,7 +186,6 @@ mod tests {
         v
     }
 
-    /// `tiff_with_ifd0` followed by an IFD1 holding a JPEG thumbnail (SOI + padding), which IFD0's next pointer names.
     fn tiff_with_thumbnail(entries: u16, at: Option<usize>) -> Vec<u8> {
         let ifd1 = 8 + 2 + entries as usize * 12 + 4;
         let mut v = tiff_with_ifd0(entries, entries as usize, at, ifd1 as u32);
@@ -209,8 +202,6 @@ mod tests {
         v
     }
 
-    /// The entry limit is the one `lcc-tiff` applies, at, just below and just above it, and at the old 4096: an IFD0 of
-    /// 4097..8192 entries no longer reads as nothing (its orientation was lost, a rotated photo shown upright).
     #[test]
     fn the_entry_limit_is_lcc_tiffs_at_below_and_above() {
         let limit = lcc_tiff::DEFAULT_MAX_ENTRIES;
@@ -231,8 +222,6 @@ mod tests {
         }
     }
 
-    /// The next IFD (the thumbnail's) follows a whole table only: at the limit it is read, one entry past it is not,
-    /// as `lcc-tiff` leaves the chain after a cut table.
     #[test]
     fn the_next_ifd_follows_a_table_read_whole_and_not_one_that_was_cut() {
         for (n, thumb) in [(4097u16, true), (8192, true), (8193, false)] {
@@ -242,7 +231,6 @@ mod tests {
         }
     }
 
-    /// Hostile layouts end with nothing or a partial read, never a panic or a loop.
     #[test]
     fn hostile_directories_are_bounded_and_do_not_panic() {
         // 65535 declared, three present: what the data holds is read, no next IFD

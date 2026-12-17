@@ -15,7 +15,6 @@ pub struct RgbImage {
 }
 
 impl RgbImage {
-    /// Construct a validated `RgbImage`.
     pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self, String> {
         if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
             return Err(format!("invalid image dimensions {width}x{height}"));

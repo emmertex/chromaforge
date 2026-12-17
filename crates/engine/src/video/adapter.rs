@@ -9,17 +9,14 @@ use super::VideoMeta;
 use super::{UNAVAILABLE, VideoBackend};
 use crate::{EngineError, Result, Session};
 
-/// The photo is a video clip.
 pub fn is_video(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.kind == MediaKind::Video)
 }
 
-/// The installed decoder, or the "not available in this build" error.
 pub fn backend(s: &Session) -> Result<std::sync::Arc<dyn VideoBackend>> {
     s.video.backend.clone().ok_or_else(|| EngineError::Other(UNAVAILABLE.into()))
 }
 
-/// The clip's file on disk.
 pub fn clip_path(s: &Session, id: PhotoId) -> Result<PathBuf> {
     match s.catalog.photo(id).map(|p| &p.source) {
         Some(Source::File { path }) => Ok(PathBuf::from(path)),
@@ -28,7 +25,7 @@ pub fn clip_path(s: &Session, id: PhotoId) -> Result<PathBuf> {
     }
 }
 
-/// The clip's metadata: as catalogued, or probed now (and saved, not as an undo step).
+/// Returns catalogued metadata or probes and saves it without an undo step.
 pub fn meta(s: &mut Session, id: PhotoId) -> Result<VideoMeta> {
     if !is_video(s, id) {
         return Err(EngineError::Other("the photo isn't a video".into()));
@@ -47,12 +44,10 @@ pub fn meta(s: &mut Session, id: PhotoId) -> Result<VideoMeta> {
     Ok(m)
 }
 
-/// Set the trim (an undo step labelled `label`).
 pub fn commit_trim(s: &mut Session, id: PhotoId, trim_in: f64, trim_out: Option<f64>, label: &str) -> Result<()> {
     s.commit(label, Op::SetVideoTrim { id, trim_in, trim_out })
 }
 
-/// Set the poster frame time (an undo step labelled `label`).
 pub fn commit_poster(s: &mut Session, id: PhotoId, time: Option<f64>, label: &str) -> Result<()> {
     s.commit(label, Op::SetVideoPoster { id, time })
 }

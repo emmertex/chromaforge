@@ -10,7 +10,6 @@ pub use lcc_codecs::proof::ProofIntent;
 pub struct ProofProfile {
     /// Pass as [`Proof::profile`](lcc_pipeline::Proof::profile).
     pub id: u64,
-    /// The profile's description, else the file name.
     pub name: String,
 }
 

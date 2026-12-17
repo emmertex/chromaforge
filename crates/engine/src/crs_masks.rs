@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 /// Top-level properties keyed `prefix:name`, with structure.
 pub type Values = BTreeMap<String, XmpValue>;
 
-/// The containers this module reads.
 pub const CONTAINERS: [&str; 4] =
     ["crs:MaskGroupBasedCorrections", "crs:GradientBasedCorrections", "crs:CircularGradientBasedCorrections", "crs:PaintBasedCorrections"];
 

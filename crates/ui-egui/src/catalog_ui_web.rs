@@ -1,6 +1,3 @@
-//! The browser build has one library in browser storage: no catalog files to create, open, back
-//! up or move, so the catalog UI (`catalog_ui.rs` natively) is empty here.
-
 use serde_json::Value;
 
 use crate::LccApp;

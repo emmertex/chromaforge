@@ -1,7 +1,3 @@
-//! P6.2: a camera (or something pretending to be one on the network) is untrusted. Mutated PTP
-//! datasets, containers, PTP/IP packets and whole sessions with a lying camera are errors,
-//! never a panic, a hang or an unbounded allocation.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +10,6 @@ fn cam() -> SimCamera {
     SimCamera::new(Some(Box::new(|n| vec![n as u8; 2000])), true)
 }
 
-/// The simulated camera's real datasets: device info, object info, property descriptions.
 fn datasets(c: &SimCamera) -> Vec<Vec<u8>> {
     let mut out = vec![c.handle(op::GET_DEVICE_INFO, &[], None).1];
     let _ = c.handle(op::OPEN_SESSION, &[1], None);
@@ -57,7 +52,6 @@ fn mutated_containers_and_ptpip_packets_never_panic() {
     });
 }
 
-/// A transport that passes everything to the simulated camera, then garbles what comes back.
 struct Liar {
     inner: Box<dyn Transport>,
     rng: Arc<Mutex<Rng>>,

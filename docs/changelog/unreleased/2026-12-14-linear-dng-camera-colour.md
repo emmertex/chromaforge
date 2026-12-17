@@ -1,0 +1,3 @@
+## Develop
+
+- **Camera colour for linear DNGs:** a linear (demosaiced) DNG that carries colour matrices but no look and no usable preview of its own now takes the colour profile of its camera, built in or local, as the camera's raws do; its plain matrices rendered it far paler. DNGs with a mosaic or a look of their own and pixel-shift merges are unchanged. Already edited photos of this kind look more colourful; Calibrated camera colour selects the file's own matrices. Only these files render their cached pictures and smart previews again. Without a base curve they can still look paler and darker than the raws, whose tone comes from the camera's JPEG.

@@ -1,0 +1,70 @@
+<!-- Generated from `crates/catalog/src/library_files.rs` by the test `the_contents_page_is_generated_from_the_tables`. Do not edit: change the table, then run that test with `BK_UPDATE_DOCS=1`. -->
+
+# What a backup holds
+
+A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked "a backup only", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, and the engine's tests fail when the app writes one.
+
+## In a library's folder
+
+| Name | What it is | In a backup | Why |
+|---|---|---|---|
+| `catalog.redb` | the catalog | **yes** |  |
+| `catalog.log` | the catalog | **yes** |  |
+| `catalog.snap` | the catalog | **yes** |  |
+| `prefs.json` | your own work | **yes** |  |
+| `presets.json` | your own work | **yes** |  |
+| `folder-stamps.json` | tied to the catalog | **yes** |  |
+| `people.json` | your own work | **yes** |  |
+| `concepts.json` | your own work | **yes** |  |
+| `publish.json` | your own work | **yes** |  |
+| `Profiles/` | your own work | **yes** |  |
+| `face-prototypes-*.json` | your own work | **yes** |  |
+| `Interop/lightroom-index.json` | your own work | **yes** |  |
+| `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
+| `view.json` | where you left off | no | where the user left off (source, sort, selection), not something set up; rewritten at every close |
+| `import-finishing.json` | where you left off | no | the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done |
+| `background-skipped.json` | tied to the catalog | no | which photos the background jobs found nothing to do for; they are tried again if it is lost |
+| `focus-scanned.bin` | tied to the catalog | no | a cache: photos whose focus point was looked for; rebuilt by the focus scan |
+| `face-scanned.bin` | tied to the catalog | no | a cache: photos the face scan has seen; rebuilt by the face scan |
+| `face-embeddings-*.bin` | tied to the catalog | no | a cache: face embeddings per model; rebuilt by the face scan |
+| `ml-embeddings-*.bin` | tied to the catalog | no | a cache: the search index's embeddings per model; rebuilt by indexing |
+| `thumbs/` | large, built again on demand | no | a cache: thumbnails |
+| `Smart Previews/` | large, built again on demand | no | a cache: smart previews, built again from the originals |
+| `fills/` | large, built again on demand | no | a cache: spot-removal fills, computed again |
+| `denoise/` | large, built again on demand | no | a cache: denoised products, safe to delete, made again |
+| `subject-masks/` | large, built again on demand | no | a cache: the Subject model's selections, found again |
+| `Originals/` | photos and other programs' files | no | the photo files the library copied in: the photos themselves, backed up as files, not with the catalog |
+| `Synced/` | photos and other programs' files | no | copies of photos synced from other devices, which still have them |
+| `Immich/` | photos and other programs' files | no | files downloaded from the Immich server, which still has them |
+| `Backups/` | backups | no | the backups themselves, under the name the first versions used |
+| `backups/` | backups | no | the backups themselves |
+| `Interop/` | photos and other programs' files | no | archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
+| `sync/` | not decided | no | device-sync state (the replica of the library); whether a backup keeps it is not decided |
+| `catalog.lock` | a working file | no | the lock that keeps a second program out of the open library |
+| `catalog.lock.owner` | a working file | no | a note of who holds the lock |
+| `*.tmp` | a working file | no | a file being written, renamed into place when whole |
+| `*.new` | a working file | no | a store being made, renamed into place when whole |
+| `*.rewrite` | a working file | no | a store being rewritten, renamed into place when whole |
+| `*.migrating` | a working file | no | a store being migrated, renamed into place when whole |
+| `*.partial` | a working file | no | a backup or copy being made, renamed into place when whole |
+| `*.corrupt-*` | set aside for you to look at | no | a damaged settings file the app set aside, kept for the user to look at |
+
+## In the app's settings folder
+
+None of this belongs to one library, so no backup of a library holds it, and a restore never touches it.
+
+| Name | What it is | Why |
+|---|---|---|
+| `ui.json` | your own work | the interface's settings and the list of recent libraries |
+| `Library Store/` | your own work | presets, folders and favourites shared by the libraries that keep none of their own |
+| `sensor-maps/` | your own work | each camera's sensor map, learned over many shots, and the dark frames |
+| `connections.json` | not decided | the connected services (machine-local); what a restore does with it is not decided |
+| `genfill-consent.json` | not decided | the generative-fill terms accepted (machine-local); what a restore does with it is not decided |
+| `genfill-keys.json` | a secret | the API keys of the generative-fill services |
+| `credentials.enc` | a secret | the credentials of the connected services |
+| `credentials.json` | a secret | which credentials are stored |
+| `instance.json` | a secret | a token and the process id of the running copy |
+| `control-token-*` | a secret | the token of the control channel, written while it is on |
+| `immich/` | large, built again on demand | the Immich accounts' cache |
+| `logs/` | a working file | the log files |
+| `window-init.marker` | a working file | a marker that a window opened, to notice a graphics failure |

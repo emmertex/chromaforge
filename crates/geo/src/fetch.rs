@@ -1,7 +1,4 @@
-//! Tile downloads (native): the cache first, then the server through `lcc-net` (which sends the
-//! brand's User-Agent). Only tiles on screen are ever requested — no bulk prefetch, as the
-//! OpenStreetMap tile usage policy asks. A stale cached tile is returned when the server can't be
-//! reached, so the map keeps working offline.
+//! Native tile fetcher: cache-first via `lcc-net` (no bulk prefetch per OSM policy); falls back to stale cache offline.
 
 use std::time::Duration;
 
@@ -12,12 +9,10 @@ use crate::cache::{MAX_TILE_BYTES, TileCache};
 use crate::mercator::TileKey;
 use crate::tiles::TileServer;
 
-/// Where a tile came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Cache,
     Network,
-    /// The server failed; an expired cached copy was used.
     StaleCache,
 }
 
@@ -25,7 +20,6 @@ pub enum Source {
 pub struct TileFetcher {
     client: Client,
     pub cache: Option<TileCache>,
-    /// Never touch the network (cache only).
     pub offline: bool,
 }
 
@@ -41,7 +35,6 @@ impl TileFetcher {
         Ok(TileFetcher { client, cache, offline: false })
     }
 
-    /// One tile's encoded image (PNG / JPEG / WebP).
     pub fn fetch(&self, server: &TileServer, k: TileKey) -> Result<(Vec<u8>, Source), GeoError> {
         if k.z > server.max_zoom {
             return Err(GeoError::Invalid(format!("{} stops at zoom {}", server.name, server.max_zoom)));
@@ -89,7 +82,6 @@ mod tests {
 
     use super::*;
 
-    /// A fake tile server on 127.0.0.1: answers `n` requests with the path as the body (or 500).
     pub(crate) fn fake_server(n: usize, fail: bool) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();

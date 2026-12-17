@@ -1,35 +1,5 @@
-//! The macOS install: the new app from the disk image replaces the running bundle in place.
-//!
-//! All of it happens in this process, step by step, and every step that fails leaves the
-//! installed app as it was:
-//!
-//! 1. The program has to run from an `.app` bundle: that bundle is what gets replaced. A program
-//!    outside one (a source build, the CLI) is told where the release page is instead; nothing
-//!    else on the machine (`/Applications` included) is ever a fallback target.
-//! 2. The image is mounted read-only, hidden from Finder, at a fresh folder beside it in the
-//!    download cache (`hdiutil attach -nobrowse -readonly -noautoopen`), and detached again
-//!    however the install ends.
-//! 3. The app is taken by its expected name, `<display name>.app`, never "the first app in the
-//!    image"; a missing bundle or a symlink in its place is refused.
-//! 4. It is copied beside the installed bundle as `.<name>.app.partial` (`ditto`, without
-//!    resource forks, extended attributes or ACLs), and its `Info.plist` must name the release's
-//!    version.
-//! 5. The new bundle's `LSMinimumSystemVersion` must not be newer than this Mac's macOS: a
-//!    release that needs a newer system is refused, rather than installed and unable to open.
-//! 6. The swap is two renames in one folder: installed → `.<name>.app.old`, staged → installed.
-//!    If the second fails the first is undone. The `.old` copy stays until the new version has
-//!    started ([`remove_previous`], at its start), so a new version that can't start, or a power
-//!    cut before the new copy reached the disk, still leaves the previous app beside it.
-//! 7. The new bundle is opened (`open -n`) once this process has quit, so it does not find the
-//!    library still locked by this one.
-//!
-//! macOS lets a running app's bundle be renamed and replaced: the running process keeps the files
-//! it has open. Every tool is called by absolute path and every path is passed as its own
-//! argument, so folders with spaces (or quotes) in their names need no quoting.
-//!
 //! Sources: own design, after the in-process DMG install of craft-launcher
 //! (storytold/craft-launcher, Apache-2.0; no code copied) and the documented options of
-//! `hdiutil(1)`, `ditto(1)`, `plutil(1)` and `open(1)`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,17 +14,10 @@ const DITTO: &str = "/usr/bin/ditto";
 const PLUTIL: &str = "/usr/bin/plutil";
 const SW_VERS: &str = "/usr/bin/sw_vers";
 const SH: &str = "/bin/sh";
-/// An `Info.plist` larger than this is not one we wrote.
 const MAX_PLIST: u64 = 1 << 20;
-/// Waits (up to 10 minutes) for process `$1` to end, then opens bundle `$2` as a new instance.
-/// When `$1` is still running after that (an install from the control port, a quit that was
-/// cancelled), nothing is opened: a second instance would find the library locked. A fixed text:
-/// the pid and the path are arguments, never spliced into it.
 const RELAUNCH: &str =
     "i=0; while kill -0 \"$1\" 2>/dev/null; do [ \"$i\" -ge 6000 ] && exit 0; /bin/sleep 0.1; i=$((i+1)); done; exec /usr/bin/open -n \"$2\"";
 
-/// Install the disk image `dmg` (release `version`) over the bundle this program runs from, and
-/// start it again once this process has quit.
 pub(super) fn install_dmg(dmg: &Path, version: &str) -> Result<Outcome, UpdateError> {
     if let Some(refused) = super::current_exe().and_then(|exe| super::cli_in_bundle(&exe, super::command_line_tool(&exe))) {
         return Err(refused);
@@ -62,8 +25,6 @@ pub(super) fn install_dmg(dmg: &Path, version: &str) -> Result<Outcome, UpdateEr
     install_dmg_at(dmg, super::app_bundle().as_deref(), version, &mut relaunch)
 }
 
-/// [`install_dmg`] over `bundle` (the program's `.app`, `None` outside one), with the relaunch
-/// done by `launch`.
 pub(super) fn install_dmg_at(
     dmg: &Path,
     bundle: Option<&Path>,
@@ -84,20 +45,16 @@ pub(super) fn install_dmg_at(
     let name = name.to_string_lossy();
     let staged = dir.join(format!(".{name}.partial"));
     let old = dir.join(format!(".{name}.old"));
-    // Gatekeeper runs a quarantined app from a random read-only folder until the user moves it:
-    // there is nothing there to replace, and the copy would vanish at the next start
     if bundle.components().any(|c| c.as_os_str() == "AppTranslocation") {
         return Err(move_first(bundle));
     }
     if !bundle.is_dir() {
-        // an install interrupted between its two renames leaves the previous app as `.old`
         let hint = if old.is_dir() { format!("; the previous version may be at {}: rename it back to use it", old.display()) } else { String::new() };
         return Err(UpdateError::Install(format!("{} is not an app bundle this update can replace{hint}", bundle.display())));
     }
     if !dmg.is_file() {
         return Err(UpdateError::Install(format!("the disk image {} is not there any more; download the update again", dmg.display())));
     }
-    // what an earlier attempt may have left: the installed bundle exists, so these are spare
     clear(&staged)?;
     clear(&old)?;
 
@@ -105,7 +62,7 @@ pub(super) fn install_dmg_at(
         let mount = Mount::attach(dmg)?;
         let source = mount.app()?;
         copy(&source, &staged)?;
-    } // detached here, before anything is swapped
+    }
     if let Err(e) = check_version(&staged, version) {
         remove_quietly(&staged);
         return Err(e);
@@ -128,28 +85,21 @@ pub(super) fn install_dmg_at(
     }
 }
 
-/// The version without a leading `v`.
 fn plain(version: &str) -> &str {
     let v = version.trim();
     v.strip_prefix(['v', 'V']).unwrap_or(v)
 }
 
-/// The release's page on the brand's repository.
 fn release_page(version: &str) -> String {
     let repo = lcc_brand::REPOSITORY.trim().trim_end_matches('/').trim_end_matches(".git");
     let repo = if repo.contains("://") { repo.to_string() } else { format!("https://github.com/{repo}") };
     format!("{repo}/releases/tag/v{}", plain(version))
 }
 
-/// The bundle's `CFBundleShortVersionString`: the release's version up to its first `-` (a
-/// prerelease suffix is dropped there; the full version is in `AppFullVersion`). The same rule as
-/// the packaging that writes it (`packaging/env.sh`'s `short_version`, rendered into
-/// `packaging/macos/Info.plist.in`), which a test here runs.
 fn short_version(version: &str) -> &str {
     plain(version).split('-').next().unwrap_or_default()
 }
 
-/// A disk image mounted read-only at a fresh folder; detached and the folder removed on drop.
 struct Mount {
     point: PathBuf,
 }
@@ -159,7 +109,6 @@ impl Mount {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = dmg.parent().ok_or_else(|| UpdateError::Install(format!("could not tell which folder {} is in", dmg.display())))?;
         let point = dir.join(format!(".mount-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        // `create_dir`, not `create_dir_all`: the folder must be new and ours
         std::fs::create_dir(&point)
             .map_err(|e| UpdateError::Install(format!("could not make a folder to open the disk image in ({}): {e}", point.display())))?;
         let out = Command::new(HDIUTIL)
@@ -180,15 +129,11 @@ impl Mount {
         Ok(Mount { point })
     }
 
-    /// The app in the image: `<display name>.app`, a real folder, not a link; or, from an image
-    /// built while the app had an earlier display name ([`lcc_brand::LEGACY_DISPLAY_NAMES`]), the
-    /// bundle under that name.
     fn app(&self) -> Result<PathBuf, UpdateError> {
         app_in(&self.point)
     }
 }
 
-/// [`Mount::app`] for the image mounted at `point`.
 fn app_in(point: &Path) -> Result<PathBuf, UpdateError> {
     let name = format!("{}.app", lcc_brand::DISPLAY_NAME);
     let names = std::iter::once(lcc_brand::DISPLAY_NAME).chain(lcc_brand::LEGACY_DISPLAY_NAMES.iter().copied());
@@ -228,12 +173,6 @@ impl Drop for Mount {
     }
 }
 
-/// Copy the bundle `from` to `to` (which must not exist); a failed copy leaves nothing behind.
-///
-/// `--noextattr` also drops `com.apple.quarantine`, so Gatekeeper does not assess the new bundle
-/// on its first start. That is acceptable because the download was checked against the release's
-/// SHA-256 before it got here; anything that authenticates the release (a signature) belongs to that
-/// download step, not here.
 fn copy(from: &Path, to: &Path) -> Result<(), UpdateError> {
     let out = Command::new(DITTO).args(["--norsrc", "--noextattr", "--noacl"]).arg(from).arg(to).stdin(Stdio::null()).output();
     let failed = match out {
@@ -252,8 +191,6 @@ fn copy(from: &Path, to: &Path) -> Result<(), UpdateError> {
     )))
 }
 
-/// The app runs from somewhere read-only (its disk image, a translocated copy): it has to be
-/// moved somewhere writable before it can be updated.
 fn move_first(place: &Path) -> UpdateError {
     UpdateError::Install(format!(
         "the app is running from a read-only place ({}), probably straight from its disk image or a download folder macOS keeps apart. Move {}.app to the Applications folder (or another folder you can write to), start it from there and update again",
@@ -262,11 +199,8 @@ fn move_first(place: &Path) -> UpdateError {
     ))
 }
 
-/// The staged bundle must have a readable `Info.plist` that names the release's version.
 fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
     let contents = bundle.join("Contents");
-    // `ditto` copies links as links: a `Contents` pointing elsewhere would show someone else's
-    // Info.plist (and run someone else's code)
     if !std::fs::symlink_metadata(&contents).is_ok_and(|m| m.is_dir()) {
         return Err(UpdateError::Install(
             "the new version's Contents folder is missing or a link; the disk image is not a release of this app".into(),
@@ -282,7 +216,6 @@ fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
     if !meta.is_file() || meta.len() > MAX_PLIST {
         return Err(unreadable("not a property list file".into()));
     }
-    // `plutil` reads binary and XML property lists alike and writes XML
     let out = Command::new(PLUTIL)
         .args(["-convert", "xml1", "-o", "-"])
         .arg(&plist)
@@ -297,10 +230,6 @@ fn check_version(bundle: &Path, version: &str) -> Result<(), UpdateError> {
     check_system(&xml, system_version().as_deref())
 }
 
-/// The new bundle's Info.plist (`xml`) names the release's `version`: its
-/// `CFBundleShortVersionString` and its `AppFullVersion` (a prerelease shares its short version
-/// with the release: the full one tells them apart). The packaging writes both from one version; a
-/// plist without either, or with a full version this can't read, is not a release of this app.
 fn check_plist(xml: &str, version: &str) -> Result<(), UpdateError> {
     let not_ours =
         |why: &str| UpdateError::Install(format!("the new version's Info.plist {why}; the disk image is damaged or not a release of this app"));
@@ -323,11 +252,6 @@ fn check_plist(xml: &str, version: &str) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// The new bundle's `LSMinimumSystemVersion` (from its Info.plist `xml`) against this Mac's macOS
-/// version `have`: a release that needs a newer macOS is refused, since it would be installed over
-/// the app and then not open. When either version can't be read the install goes ahead (macOS
-/// itself still refuses to open it, and the previous app is kept beside it until the new one
-/// starts).
 fn check_system(xml: &str, have: Option<&str>) -> Result<(), UpdateError> {
     let Some(need) = plist_string(xml, "LSMinimumSystemVersion") else { return Ok(()) };
     let Some(have) = have else {
@@ -346,8 +270,6 @@ fn check_system(xml: &str, have: Option<&str>) -> Result<(), UpdateError> {
     }
 }
 
-/// Whether macOS version `have` is `need` or later (`11.0`, `14.6.1`: dot-separated numbers, a
-/// missing part is 0). `None` when either is not such a version.
 fn system_at_least(have: &str, need: &str) -> Option<bool> {
     let parts = |v: &str| -> Option<Vec<u32>> {
         let v = v.trim();
@@ -363,7 +285,6 @@ fn system_at_least(have: &str, need: &str) -> Option<bool> {
     Some(have >= need)
 }
 
-/// This Mac's macOS version (`sw_vers -productVersion`), `None` when it can't be read.
 fn system_version() -> Option<String> {
     let out = Command::new(SW_VERS).arg("-productVersion").stdin(Stdio::null()).output().ok()?;
     if !out.status.success() {
@@ -373,8 +294,6 @@ fn system_version() -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
-/// The `<string>` value of `key` in the top-level `<dict>` of an XML property list (keys of
-/// nested dictionaries, such as the document types', and comments are skipped).
 fn plist_string(xml: &str, key: &str) -> Option<String> {
     let mut depth: usize = 0;
     let mut matched = false;
@@ -395,7 +314,6 @@ fn plist_string(xml: &str, key: &str) -> Option<String> {
         let open = !tag.ends_with('/');
         let name = tag.trim_end_matches('/').split_whitespace().next().unwrap_or_default();
         if matched {
-            // the element right after the key is its value
             if name != "string" || !open {
                 return None;
             }
@@ -419,8 +337,6 @@ fn unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
-/// Put `staged` where `bundle` is, keeping the old bundle as `old`: it stays there until the new
-/// version has started ([`remove_previous`]).
 pub(super) fn swap(bundle: &Path, staged: &Path, old: &Path) -> Result<(), UpdateError> {
     if let Err(e) = std::fs::rename(bundle, old) {
         remove_quietly(staged);
@@ -444,10 +360,6 @@ pub(super) fn swap(bundle: &Path, staged: &Path, old: &Path) -> Result<(), Updat
     Ok(())
 }
 
-/// At the start of the app in `bundle` (the program's `.app`, `None` outside one): delete the
-/// previous version an update kept beside it (`.<name>.old`, a real folder; a link or a file
-/// under that name is not ours). The new version has started, so it is no longer needed. The
-/// deleted folder, if any.
 pub(super) fn remove_previous(bundle: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
     let Some(bundle) = bundle.filter(|b| b.is_dir()) else { return Ok(None) };
     let (Some(dir), Some(name)) = (bundle.parent(), bundle.file_name()) else { return Ok(None) };
@@ -460,7 +372,6 @@ pub(super) fn remove_previous(bundle: Option<&Path>) -> std::io::Result<Option<P
     }
 }
 
-/// Remove a file, link or folder at `path` left by an earlier update, if there is one.
 fn clear(path: &Path) -> Result<(), UpdateError> {
     let removed = match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -478,7 +389,6 @@ fn remove_quietly(path: &Path) {
     }
 }
 
-/// A tool's error output, shortened for a dialog.
 fn tool_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
@@ -486,8 +396,6 @@ fn tool_error(stderr: &[u8]) -> String {
     if short.is_empty() { "no details".into() } else { short }
 }
 
-/// Open `bundle` as a new instance once this process has quit (it holds the library's lock until
-/// then). A short-lived `sh` waits for this process id; no file is written and no terminal opens.
 fn relaunch(bundle: &Path) -> Result<(), String> {
     Command::new(SH)
         .arg("-c")
@@ -510,7 +418,6 @@ mod tests {
 
     const RELEASE: &str = "1.2.3";
 
-    /// A scratch folder whose path holds spaces, removed (made writable first) when dropped.
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -523,12 +430,10 @@ mod tests {
             Scratch(dir)
         }
 
-        /// The folder the installed app lives in.
         fn apps(&self) -> PathBuf {
             self.0.join("Apps folder")
         }
 
-        /// The download cache the disk image sits in.
         fn cache(&self) -> PathBuf {
             self.0.join("cache dir").join("updates")
         }
@@ -563,8 +468,6 @@ mod tests {
         )
     }
 
-    /// A fake bundle at `at`: `Contents/MacOS/marker` holds `marker`, and `Contents/Info.plist`
-    /// gives `short` as its version (no Info.plist when `None`).
     fn fake_app(at: &Path, short: Option<&str>, marker: &str) {
         std::fs::create_dir_all(at.join("Contents/MacOS")).expect("bundle folders");
         std::fs::write(at.join("Contents/MacOS/marker"), marker).expect("marker");
@@ -573,14 +476,12 @@ mod tests {
         }
     }
 
-    /// The installed app: version 0.0.1, marker "old".
     fn installed(s: &Scratch) -> PathBuf {
         let app = s.apps().join(app_name());
         fake_app(&app, Some("0.0.1"), "old");
         app
     }
 
-    /// A read-only disk image in the cache folder, its root filled by `fill`.
     fn image(s: &Scratch, fill: impl FnOnce(&Path)) -> PathBuf {
         let src = s.0.join("image root");
         std::fs::create_dir_all(&src).expect("image root");
@@ -601,14 +502,12 @@ mod tests {
         std::fs::read_to_string(app.join("Contents/MacOS/marker")).unwrap_or_default()
     }
 
-    /// Hidden names beside the installed app: a `.partial` or `.old` left behind shows up here.
     fn leftovers(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with('.')).collect())
             .unwrap_or_default()
     }
 
-    /// The cache folder holds nothing but the image: the mount point is detached and removed.
     fn assert_unmounted(s: &Scratch) {
         let names: Vec<String> =
             std::fs::read_dir(s.cache()).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
@@ -628,11 +527,10 @@ mod tests {
     fn an_image_from_before_a_rename_is_found_under_the_earlier_name() {
         let s = Scratch::new("legacy name");
         let Some(old) = lcc_brand::LEGACY_DISPLAY_NAMES.first() else {
-            return; // a brand with no earlier name has nothing to find
+            return;
         };
         std::fs::create_dir_all(s.0.join(format!("{old}.app"))).expect("old bundle");
         assert_eq!(app_in(&s.0).expect("found"), s.0.join(format!("{old}.app")));
-        // the current name wins when the image holds both
         std::fs::create_dir_all(s.0.join(app_name())).expect("bundle");
         assert_eq!(app_in(&s.0).expect("found"), s.0.join(app_name()));
     }
@@ -675,20 +573,16 @@ mod tests {
         assert!(out.exit, "the app has to quit so the new one can start");
         assert_eq!(marker(&app), "new", "the new bundle should be in place");
         assert_eq!(launched, vec![app.clone()], "the installed bundle should be started again");
-        // the previous app stays beside it until the new one has started
         let old = s.apps().join(format!(".{}.old", app_name()));
         assert_eq!(leftovers(&s.apps()), vec![format!(".{}.old", app_name())], "only the previous app is kept");
         assert_eq!(marker(&old), "old");
         assert_unmounted(&s);
-        // the new version's start deletes it
         assert_eq!(remove_previous(Some(&app)).expect("removed"), Some(old));
         assert!(leftovers(&s.apps()).is_empty(), "no .partial or .old should be left: {:?}", leftovers(&s.apps()));
         assert_eq!(marker(&app), "new");
         assert_eq!(remove_previous(Some(&app)).expect("nothing to do"), None);
     }
 
-    /// Only a real folder under the previous app's name goes: a link or a file there is not ours,
-    /// and nothing happens outside a bundle.
     #[test]
     fn the_previous_app_is_deleted_only_as_a_real_folder_beside_the_bundle() {
         let s = Scratch::new("previous");
@@ -706,8 +600,6 @@ mod tests {
         assert_eq!(remove_previous(None).expect("no bundle"), None);
     }
 
-    /// A release that needs a newer macOS than this Mac runs is refused before anything is swapped:
-    /// installed, it would not open, and the previous app would be gone.
     #[test]
     fn a_new_bundle_that_needs_a_newer_macos_is_refused() {
         let plist =
@@ -721,14 +613,12 @@ mod tests {
         assert!(check_system(&plist("14.1"), Some("14")).is_err());
         assert!(check_system(&plist("10.15"), Some("11.0")).is_ok(), "compared as numbers, not text");
         assert!(check_system(&info_plist(RELEASE), Some("11.0")).is_ok(), "no minimum: nothing to check");
-        // an unreadable version on either side doesn't block the install
         assert!(check_system(&plist("15.0"), None).is_ok());
         assert!(check_system(&plist("fifteen"), Some("14.6.1")).is_ok());
         assert!(check_system(&plist("15.0"), Some("")).is_ok());
         assert_eq!(system_at_least("14.6.1", "15.0"), Some(false));
         assert_eq!(system_at_least("15.0", "15.0"), Some(true));
         assert_eq!(system_at_least("1.2.x", "1.0"), None);
-        // the whole install: refused, the installed app untouched
         let s = Scratch::new("too new");
         let app = installed(&s);
         let dmg = image(&s, |root| {
@@ -774,13 +664,9 @@ mod tests {
         assert_unmounted(&s);
     }
 
-    /// The CLI and the fonts in the bundle (`Contents/MacOS/<cli>`, `Contents/Resources/fonts`) are
-    /// replaced with the app, and a CLI started from the old bundle before the update finishes its
-    /// work after it, with the fonts it read at start.
     #[test]
     fn an_update_replaces_the_cli_and_its_fonts_and_a_running_cli_finishes() {
         use std::io::{BufRead, Read, Write};
-        // like the real CLI, it reads its bundle's font when it starts, then works on (here: waits for a line)
         fn fake_cli(app: &Path, font: &str, script: &str) -> PathBuf {
             let face = app.join("Contents/Resources/fonts/face/Face.ttf");
             std::fs::create_dir_all(face.parent().unwrap()).unwrap();
@@ -800,7 +686,6 @@ mod tests {
         let mut first = String::new();
         out.read_line(&mut first).unwrap();
         assert_eq!(first, "started\n", "the old CLI is running before the update");
-        // what a running program holds: its executable and files it opened, read after the update
         let mut held = [std::fs::File::open(&cli).unwrap(), std::fs::File::open(app.join("Contents/Resources/fonts/face/Face.ttf")).unwrap()];
 
         let dmg = image(&s, |root| {
@@ -836,7 +721,6 @@ mod tests {
         let app = installed(&s);
         let staged = s.apps().join(format!(".{}.partial", app_name()));
         let old = s.apps().join(format!(".{}.old", app_name()));
-        // the staged bundle vanished before the swap: moving it in fails after the old one moved
         let err = swap(&app, &staged, &old).expect_err("nothing to move in");
         assert!(matches!(err, UpdateError::Install(_)), "{err}");
         assert_eq!(marker(&app), "old", "the old app should be back in place");
@@ -888,11 +772,6 @@ mod tests {
         assert_unmounted(&s);
     }
 
-    /// A real install of a real build, run by hand (`crates/updater/README.md` → Testing the macOS
-    /// install): `UPDATER_TEST_DMG` (the newer build's image), `UPDATER_TEST_BUNDLE` (a scratch copy
-    /// of the older `.app`, never under `/Applications`), `UPDATER_TEST_VERSION` (the newer version),
-    /// `UPDATER_TEST_CONFIG_DIR` and `UPDATER_TEST_LIBRARY` (scratch settings and library the
-    /// relaunched app opens instead of the user's).
     #[test]
     #[ignore = "installs a real build over a scratch copy and starts it; run by hand"]
     fn a_real_build_is_replaced_in_place_and_started_again() {
@@ -901,19 +780,14 @@ mod tests {
             (path("UPDATER_TEST_DMG"), path("UPDATER_TEST_BUNDLE"), path("UPDATER_TEST_CONFIG_DIR"), path("UPDATER_TEST_LIBRARY"));
         let version = std::env::var("UPDATER_TEST_VERSION").expect("set UPDATER_TEST_VERSION");
         assert!(!bundle.starts_with("/Applications"), "run this on a scratch copy, never on /Applications");
-        // the relaunched app must not check GitHub: the settings file is the engine's
-        // `{version, updates: {checkAtStartup}}`, and anything else reads as "check on"
         let prefs: serde_json::Value =
             std::fs::read_to_string(cfg.join("updates.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        // a settings file newer than version 1 is ignored by the engine, which then checks
         let readable = prefs.get("version").is_none_or(|v| v.as_u64() == Some(1));
         assert!(
             readable && prefs.pointer("/updates/checkAtStartup") == Some(&serde_json::Value::Bool(false)),
             "write {{\"version\": 1, \"updates\": {{\"checkAtStartup\": false}}}} to {}/updates.json first",
             cfg.display()
         );
-        // what `relaunch` does, plus scratch settings and library: an app started by `open` gets
-        // LaunchServices' environment, not this shell's
         let mut launch = |b: &Path| {
             Command::new("/usr/bin/open")
                 .arg("-n")
@@ -953,8 +827,6 @@ mod tests {
         assert_unmounted(&s);
     }
 
-    /// The full version tells a prerelease from the release it precedes: a plist without it, or
-    /// with one that can't be read, is not a release of this app (no check is skipped).
     #[test]
     fn a_plist_without_a_readable_full_version_is_refused() {
         let with = |full: Option<&str>| {
@@ -975,9 +847,6 @@ mod tests {
         assert!(check_plist(&with(Some(RELEASE)), "v1.2.3").is_ok(), "a tag's leading v");
     }
 
-    /// The real template, rendered by the real packaging (`packaging/env.sh`'s `brand_render`, as
-    /// `packaging/macos/package.sh` does), names the version this check expects: each derivation of
-    /// the short version agrees with the others, and the full version is there.
     #[test]
     fn the_packaged_info_plist_names_the_version_the_update_check_expects() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1019,7 +888,6 @@ mod tests {
     fn a_new_bundle_whose_contents_is_a_symlink_is_refused() {
         let s = Scratch::new("contents link");
         let app = installed(&s);
-        // a bundle whose Contents points elsewhere: its Info.plist would be someone else's
         let elsewhere = s.0.join("elsewhere");
         fake_app(&elsewhere, Some(RELEASE), "new");
         let dmg = image(&s, |root| {
@@ -1052,7 +920,6 @@ mod tests {
     #[test]
     fn an_app_on_a_read_only_disk_is_told_to_move_first() {
         let s = Scratch::new("read-only disk");
-        // the installed app lives on a read-only volume (a disk image mounted read-only)
         let ro = s.0.join("ro image");
         fake_app(&ro.join(app_name()), Some("0.0.1"), "old");
         let ro_dmg = s.0.join("ro.dmg");
@@ -1100,7 +967,6 @@ mod tests {
 
     #[test]
     fn the_install_runs_no_terminal_and_calls_its_tools_by_absolute_path() {
-        // the needles are split so this file's own text does not match them
         let sources = [include_str!("../install.rs"), include_str!("macos.rs")];
         for needle in [concat!("osa", "script"), concat!("\"Term", "inal\""), concat!("do ", "script")] {
             assert!(sources.iter().all(|s| !s.contains(needle)), "the install must not use {needle}");

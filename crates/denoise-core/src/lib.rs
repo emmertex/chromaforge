@@ -1,5 +1,4 @@
-//! Model metadata, bounded archive/cache formats and Bayer tiling, independent of inference.
-//! Used by featureless engine and web builds; no neural-network or matrix backend is linked.
+//! L1 model metadata, archive/cache formats, and Bayer tiling; no inference backend.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod archive;

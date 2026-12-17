@@ -1,5 +1,5 @@
 //! The Settings window (⌘,): one row of tabs ([`TABS`]: General, Import, Folders, Performance,
-//! Display, Interface, Slideshow, Faces, Profiles, AI Denoise, AI Models, Generative Fill,
+//! Display, Interface, Faces, Profiles, AI Denoise, AI Models, Generative Fill,
 //! Shortcuts, Controls, Connections, Sync), those that don't fit under More. The touch screen
 //! (`crate::settings_screen`) shows the same tabs' rows by section.
 //!
@@ -9,9 +9,8 @@
 //!   Catalog… asks where a catalog goes) and Auto Advance live in
 //!   the UI state,
 //!   saved by the host in its config folder (`ui.json`);
-//! - **library settings** (import defaults, XMP sidecars, thumbnail cache size, slideshow
-//!   playback) go through the `library.preferences` / `library.xmpPreferences` /
-//!   `slideshow.playback` commands into the library's `prefs.json`,
+//! - **library settings** (import defaults, XMP sidecars, thumbnail cache size) go through the
+//!   `library.preferences` / `library.xmpPreferences` commands into the library's `prefs.json`,
 //!   so they travel with the library.
 
 use crate::json_ext::JsonExt as _;
@@ -40,7 +39,6 @@ pub const TABS: &[(&str, &str)] = &[
     ("display", "Display"),
     ("interface", "Interface"),
     ("notifications", "Notifications"),
-    ("slideshow", "Slideshow"),
     ("faces", "Faces"),
     ("profiles", "Profiles"),
     ("develop", "Develop"),
@@ -53,15 +51,12 @@ pub const TABS: &[(&str, &str)] = &[
     ("sync", "Sync"),
 ];
 
-/// The room Settings ▸ Slideshow wants: its settings column, the gap and the live preview.
-pub(crate) const SLIDESHOW_W: f32 = SLIDESHOW_COLUMN_W + 12.0 + super::slide_layout::PREVIEW_W;
-
 /// Thumbnail cache sizes offered (MB).
 const CACHE_SIZES: [u32; 5] = [512, 1024, 2048, 4096, 8192];
 
 /// The label column of the Settings window's rows (it gives up room in a narrow window).
 pub(crate) const LABEL_W: f32 = 170.0;
-/// The label column of the same rows outside the dialog (the slideshow panels).
+/// The label column of the same rows outside the dialog.
 const PANEL_LABEL_W: f32 = 150.0;
 
 /// The Settings window's size (points, inside its frame) when it first opens, before the user
@@ -368,7 +363,6 @@ fn tab_body_page(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tab: &str) {
         "display" => display_tab(app, ui, t),
         "interface" => interface_tab(app, ui, t),
         "notifications" => super::notifications::settings_tab(app, ui, t),
-        "slideshow" => slideshow_tab(app, ui, t),
         "faces" => super::faces::settings_tab(app, ui, t),
         "denoise" => super::denoise::settings_tab(app, ui, t),
         "ai" => super::ai_models::settings_tab(app, ui, t),
@@ -482,7 +476,7 @@ pub(super) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
 /// Help text: small and muted; in a dialog form, under the control column.
 /// "8 GB", "1.5 GB", "512 MB"; within a few per cent of whole gigabytes it reads as whole ones (a computer's "64 GB"
 /// is a little less, so its automatic quarter is "16 GB", not "15.9 GB").
-fn memory_size(mb: u64) -> String {
+pub(super) fn memory_size(mb: u64) -> String {
     if mb < 1024 {
         return format!("{mb} MB");
     }
@@ -787,7 +781,7 @@ fn cameras(app: &LccApp) -> Vec<String> {
         .map(|p| p.meta.camera.clone())
         .chain(app.session.import_defaults.cameras.iter().map(|c| c.camera.clone()))
         .collect();
-    v.sort_by_key(|c| c.to_lowercase());
+    v.sort_by_cached_key(|c| lcc_catalog::names::name_key(c));
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
 }
@@ -868,17 +862,175 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let d = app.session.import_defaults.clone();
-    // (browsing folders needs a file system: the web keeps the import review)
+    // (native only: the web has no folder browsing, card detection, drop import or watched folders)
     if !cfg!(target_arch = "wasm32") {
         heading_help(ui, t, crate::i18n::tr("Import Window"), "importWindow");
-        check(ui, "settings.importAsTab", &mut app.ui.settings.import_as_tab, "Import as a tab");
+        check(ui, "settings.importAsTab", &mut app.ui.settings.import_as_tab, "Cull before import");
         hint(
             ui,
             t,
             crate::i18n::tr(
-                "On: Import is a tab beside Library, where a card or folder is culled before its picks are imported. Off: Import… opens the import review.",
+                "On: Cull photos from a card or folder before importing picked photos to your library.\nOff: Go directly to a review screen, apply presets, then import photos.",
             ),
         );
+        heading(ui, t, crate::i18n::tr("Cameras and Cards"));
+        let mut on_card = d.show_on_card;
+        if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
+            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
+        }
+        heading(ui, t, crate::i18n::tr("Drag and Drop"));
+        check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped photos without review");
+        hint(ui, t, crate::i18n::tr("Off: photos and folders dropped on the window open the import review first."));
+        let r = ui.scope(|ui| heading_help(ui, t, crate::i18n::tr("Auto Import"), "autoImport")).response;
+        register(ui.ctx(), "section:autoImport", r.rect);
+        if app.ui.settings_section.as_deref() == Some("autoImport") {
+            r.scroll_to_me(Some(egui::Align::TOP));
+            app.ui.settings_section = None;
+        }
+        hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
+        if d.auto_folder.is_some() {
+            let mut on = !d.auto_paused;
+            if check(ui, "settings.autoImportEnabled", &mut on, "Enable Auto Import") {
+                let _ = app.run("library.autoImport", json!({"enabled": on}));
+            }
+        }
+        row(ui, t, crate::i18n::tr("Watched folder"), |ui| {
+            match &d.auto_folder {
+                Some(folder) => path_label(
+                    ui,
+                    "settingsAutoFolder",
+                    folder,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    t.text,
+                    button_width(ui, crate::i18n::tr("Choose…")) + button_width(ui, crate::i18n::tr("Turn Off")),
+                ),
+                None => drop(ui.label(RichText::new(crate::i18n::tr("Off")).color(t.text))),
+            }
+            let can = app.services.pick_folder.is_some();
+            let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose…")));
+            register(ui.ctx(), "button:settingsAutoFolder", r.rect);
+            if r.clicked()
+                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+                && let Err(e) = app.run("library.autoImport", json!({"folder": f}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+            if d.auto_folder.is_some() && ui.button(crate::i18n::tr("Turn Off")).clicked() {
+                let _ = app.run("library.autoImport", json!({"folder": null}));
+            }
+        });
+        // the last listing of the watched folder failed: say why (it reads "path: reason")
+        if let (Some(folder), Some((failed, e))) = (&d.auto_folder, &app.ui.auto_import_error)
+            && folder == failed
+        {
+            let reason = e.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(": ")).unwrap_or(e);
+            row(ui, t, "", |ui| {
+                ui.label(RichText::new(crate::i18n::tr_format!("Can't read this folder: {reason}", reason = reason)).size(11.0).color(t.caution));
+            });
+        }
+        if d.auto_folder.is_some() {
+            row(ui, t, "", |ui| {
+                let mut copy = d.auto_copy;
+                if ui.checkbox(&mut copy, crate::i18n::tr("Copy into the catalog (else use the files where they are)")).changed() {
+                    let _ = app.run("library.autoImport", json!({"copy": copy}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Collection"), |ui| {
+                let id = egui::Id::new("auto-album");
+                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| d.auto_album.clone().unwrap_or_default());
+                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("None")).desired_width(180.0));
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, name));
+            });
+            let o = d.auto_options.clone();
+            row(ui, t, "", |ui| {
+                let mut sub = o.subfolders;
+                if ui.checkbox(&mut sub, crate::i18n::tr("Include subfolders")).changed() {
+                    let _ = app.run("library.autoImport", json!({"subfolders": sub}));
+                }
+            });
+            hint(ui, t, crate::i18n::tr("Added to every photo that arrives. The file naming applies to copies; separate keywords with commas."));
+            row(ui, t, crate::i18n::tr("File naming"), |ui| {
+                let id = egui::Id::new("auto-rename");
+                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.rename.clone());
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("keep names, or e.g. {date}_{seq:3}")).desired_width(240.0));
+                register(ui.ctx(), "field:settings.autoImportRename", r.rect);
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"rename": text.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, text));
+            });
+            row(ui, t, crate::i18n::tr("Develop preset"), |ui| {
+                if let Some(v) = preset_combo(app, ui, "settingsAutoPreset", o.preset.as_deref(), "None") {
+                    let _ = app.run("library.autoImport", json!({"preset": v}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Metadata preset"), |ui| {
+                let cur = o.metadata_preset.clone();
+                let mut pick = None;
+                let r = crate::widgets::combo_box("settingsAutoMetaPreset")
+                    .width(240.0)
+                    .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
+                    .show_ui(ui, |ui| {
+                        if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
+                            pick = Some(String::new());
+                        }
+                        for m in &app.session.metadata_presets {
+                            if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
+                                pick = Some(m.name.clone());
+                            }
+                        }
+                    });
+                register(ui.ctx(), "combo:settingsAutoMetaPreset", r.response.rect);
+                if let Some(n) = pick {
+                    let _ = app.run("library.autoImport", json!({"metadataPreset": n}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Keywords"), |ui| {
+                let id = egui::Id::new("auto-keywords");
+                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.keywords.join(", "));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("None")).desired_width(240.0));
+                register(ui.ctx(), "field:settings.autoImportKeywords", r.rect);
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"keywords": text.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, text));
+            });
+        }
+        // issue #123: off by default, as listing folders costs something on a VPN or a slow link
+        heading_help(ui, t, crate::i18n::tr("Folder Polling"), "folderPolling");
+        hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Look for photos other apps added to the catalog's folders when the catalog opens, when the app comes to the front and every few minutes. Only folders whose listing changed are scanned.",
+            ),
+        );
+        let mut w = app.session.folder_watch;
+        if check(ui, "settings.folderPoll", &mut w.poll, "Check folders for new photos") {
+            let _ = app.run("folder.watchPreferences", json!({"poll": w.poll}));
+        }
+        row(ui, t, crate::i18n::tr("Every"), |ui| {
+            let mut m = w.interval_minutes;
+            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
+                let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
+            }
+        });
+        row(ui, t, crate::i18n::tr("New photos"), |ui| {
+            use lcc_engine::folder_watch::NewFilePolicy as P;
+            let mut p = w.new_files;
+            if choices(
+                ui,
+                "settingsFolderNewFiles",
+                &[(P::Ask, crate::i18n::tr("Ask (show “N new”)")), (P::Add, crate::i18n::tr("Add automatically"))],
+                &mut p,
+            ) {
+                let _ = app.run("folder.watchPreferences", json!({"newFiles": p.as_str()}));
+            }
+        });
     }
     heading_help(ui, t, crate::i18n::tr("Raw defaults"), "rawDefaults");
     hint(ui, t, crate::i18n::tr("Settings new raw photos start from. Changing them doesn't touch photos already in the catalog."));
@@ -1112,6 +1264,10 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if check(ui, "settings.autoReadXmp", &mut xmp.auto_read, "Automatically read XMP sidecars other apps changed (photos unchanged here)") {
         let _ = app.run("library.xmpPreferences", json!({"autoRead": xmp.auto_read}));
     }
+    // issue #1769: off by default, as a scan of a whole library would otherwise rewrite every sidecar
+    if check(ui, "settings.writeAnalysisXmp", &mut xmp.write_analysis, "Write quality and culling scores into XMP sidecars") {
+        let _ = app.run("library.xmpPreferences", json!({"writeAnalysis": xmp.write_analysis}));
+    }
     row(ui, t, crate::i18n::tr("Sidecar names"), |ui| {
         use lcc_engine::sidecar::SidecarNaming as N;
         let mut n = xmp.naming;
@@ -1120,166 +1276,6 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("library.xmpPreferences", json!({"naming": naming}));
         }
     });
-    if !cfg!(target_arch = "wasm32") {
-        // issue #123: off by default, as listing folders costs something on a VPN or a slow link
-        heading_help(ui, t, crate::i18n::tr("Folder Polling"), "folderPolling");
-        hint(
-            ui,
-            t,
-            crate::i18n::tr(
-                "Look for photos other apps added to the catalog's folders when the catalog opens, when the app comes to the front and every few minutes. Only folders whose listing changed are scanned.",
-            ),
-        );
-        let mut w = app.session.folder_watch;
-        if check(ui, "settings.folderPoll", &mut w.poll, "Check folders for new photos") {
-            let _ = app.run("folder.watchPreferences", json!({"poll": w.poll}));
-        }
-        row(ui, t, crate::i18n::tr("Every"), |ui| {
-            let mut m = w.interval_minutes;
-            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
-                let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
-            }
-        });
-        row(ui, t, crate::i18n::tr("New photos"), |ui| {
-            use lcc_engine::folder_watch::NewFilePolicy as P;
-            let mut p = w.new_files;
-            if choices(
-                ui,
-                "settingsFolderNewFiles",
-                &[(P::Ask, crate::i18n::tr("Ask (show “N new”)")), (P::Add, crate::i18n::tr("Add automatically"))],
-                &mut p,
-            ) {
-                let _ = app.run("folder.watchPreferences", json!({"newFiles": p.as_str()}));
-            }
-        });
-        heading(ui, t, crate::i18n::tr("Drag and Drop"));
-        check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped photos without review");
-        hint(ui, t, crate::i18n::tr("Off: photos and folders dropped on the window open the import review first."));
-        heading(ui, t, crate::i18n::tr("Cameras and Cards"));
-        let mut on_card = d.show_on_card;
-        if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
-            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
-        }
-        let r = ui.scope(|ui| heading_help(ui, t, crate::i18n::tr("Auto Import"), "autoImport")).response;
-        register(ui.ctx(), "section:autoImport", r.rect);
-        if app.ui.settings_section.as_deref() == Some("autoImport") {
-            r.scroll_to_me(Some(egui::Align::TOP));
-            app.ui.settings_section = None;
-        }
-        hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
-        if d.auto_folder.is_some() {
-            let mut on = !d.auto_paused;
-            if check(ui, "settings.autoImportEnabled", &mut on, "Enable Auto Import") {
-                let _ = app.run("library.autoImport", json!({"enabled": on}));
-            }
-        }
-        row(ui, t, crate::i18n::tr("Watched folder"), |ui| {
-            match &d.auto_folder {
-                Some(folder) => path_label(
-                    ui,
-                    "settingsAutoFolder",
-                    folder,
-                    egui::TextStyle::Body.resolve(ui.style()),
-                    t.text,
-                    button_width(ui, crate::i18n::tr("Choose…")) + button_width(ui, crate::i18n::tr("Turn Off")),
-                ),
-                None => drop(ui.label(RichText::new(crate::i18n::tr("Off")).color(t.text))),
-            }
-            let can = app.services.pick_folder.is_some();
-            let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose…")));
-            register(ui.ctx(), "button:settingsAutoFolder", r.rect);
-            if r.clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-                && let Err(e) = app.run("library.autoImport", json!({"folder": f}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
-            if d.auto_folder.is_some() && ui.button(crate::i18n::tr("Turn Off")).clicked() {
-                let _ = app.run("library.autoImport", json!({"folder": null}));
-            }
-        });
-        // the last listing of the watched folder failed: say why (it reads "path: reason")
-        if let (Some(folder), Some((failed, e))) = (&d.auto_folder, &app.ui.auto_import_error)
-            && folder == failed
-        {
-            let reason = e.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(": ")).unwrap_or(e);
-            row(ui, t, "", |ui| {
-                ui.label(RichText::new(crate::i18n::tr_format!("Can't read this folder: {reason}", reason = reason)).size(11.0).color(t.caution));
-            });
-        }
-        if d.auto_folder.is_some() {
-            row(ui, t, "", |ui| {
-                let mut copy = d.auto_copy;
-                if ui.checkbox(&mut copy, crate::i18n::tr("Copy into the catalog (else use the files where they are)")).changed() {
-                    let _ = app.run("library.autoImport", json!({"copy": copy}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Collection"), |ui| {
-                let id = egui::Id::new("auto-album");
-                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| d.auto_album.clone().unwrap_or_default());
-                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("None")).desired_width(180.0));
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, name));
-            });
-            let o = d.auto_options.clone();
-            row(ui, t, "", |ui| {
-                let mut sub = o.subfolders;
-                if ui.checkbox(&mut sub, crate::i18n::tr("Include subfolders")).changed() {
-                    let _ = app.run("library.autoImport", json!({"subfolders": sub}));
-                }
-            });
-            hint(ui, t, crate::i18n::tr("Added to every photo that arrives. The file naming applies to copies; separate keywords with commas."));
-            row(ui, t, crate::i18n::tr("File naming"), |ui| {
-                let id = egui::Id::new("auto-rename");
-                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.rename.clone());
-                let r = ui
-                    .add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("keep names, or e.g. {date}_{seq:3}")).desired_width(240.0));
-                register(ui.ctx(), "field:settings.autoImportRename", r.rect);
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"rename": text.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, text));
-            });
-            row(ui, t, crate::i18n::tr("Develop preset"), |ui| {
-                if let Some(v) = preset_combo(app, ui, "settingsAutoPreset", o.preset.as_deref(), "None") {
-                    let _ = app.run("library.autoImport", json!({"preset": v}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Metadata preset"), |ui| {
-                let cur = o.metadata_preset.clone();
-                let mut pick = None;
-                let r = crate::widgets::combo_box("settingsAutoMetaPreset")
-                    .width(240.0)
-                    .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
-                    .show_ui(ui, |ui| {
-                        if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
-                            pick = Some(String::new());
-                        }
-                        for m in &app.session.metadata_presets {
-                            if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
-                                pick = Some(m.name.clone());
-                            }
-                        }
-                    });
-                register(ui.ctx(), "combo:settingsAutoMetaPreset", r.response.rect);
-                if let Some(n) = pick {
-                    let _ = app.run("library.autoImport", json!({"metadataPreset": n}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Keywords"), |ui| {
-                let id = egui::Id::new("auto-keywords");
-                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.keywords.join(", "));
-                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("None")).desired_width(240.0));
-                register(ui.ctx(), "field:settings.autoImportKeywords", r.rect);
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"keywords": text.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, text));
-            });
-        }
-    }
     if app.session.library.is_none() {
         hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits."));
     }
@@ -1461,7 +1457,10 @@ fn gpu_card_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         l
     };
-    let name_of = |setting: &str| cards.iter().find(|e| gpu::cards::AdapterKey::parse(setting).is_some_and(|k| k == e.key)).map(label);
+    // (a card saved on another backend — DX12 vs Vulkan — is still that card)
+    let name_of = |setting: &str| {
+        gpu::cards::AdapterKey::parse(setting).and_then(|k| gpu::cards::find_card(&cards, &k, |_| true)).and_then(|i| cards.get(i)).map(label)
+    };
     let auto = crate::i18n::tr("Automatic").to_string();
     row(ui, t, crate::i18n::tr("Graphics card for editing"), |ui| {
         let current = name_of(&app.ui.settings.gpu_card).unwrap_or_else(|| auto.clone());
@@ -1637,6 +1636,7 @@ fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     {
         let ml_status = crate::panels::ml_models::cached_status(app, ui.ctx());
         crate::panels::ml_models::ml_device_selector(app, ui, t, &ml_status);
+        crate::panels::ml_models::onnx_runtime_library_row(app, ui, t);
     }
     check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "HDR display where the screen supports it (applies at next launch)");
     // `available` waits for a device still being created: say so instead of blocking the frame
@@ -2218,185 +2218,6 @@ pub(super) fn view_options(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     check(ui, "viewOptions.loupeMessages", &mut app.ui.settings.loupe_messages, "Show message when loading or rendering photos");
 }
 
-// ----------------------------------------------------------------------------------- Slideshow
-
-/// A playback duration slider (`slider:{id}`). While it is dragged the value changes in memory
-/// (the slideshow reads it); letting go saves it through `slideshow.playback`.
-fn duration_slider(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: f64, range: std::ops::RangeInclusive<f64>) {
-    let mut v = value;
-    let r = ui.add(egui::Slider::new(&mut v, range).logarithmic(key == "slideDuration").suffix(" s").max_decimals(1));
-    register(ui.ctx(), format!("slider:{id}"), r.rect);
-    if r.changed()
-        && let Ok(next) = app.session.slideshow.merged(&json!({ key: v }))
-    {
-        app.session.slideshow = next;
-    }
-    if r.drag_stopped() || (r.changed() && !r.dragged()) {
-        let _ = app.run("slideshow.playback", json!({ key: v }));
-    }
-}
-
-/// Width of the Slideshow tab's settings column (the slide preview is beside it).
-const SLIDESHOW_COLUMN_W: f32 = 480.0;
-
-fn slideshow_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    // the settings scroll on the left, the composed slide stays in view on the right
-    let top_down = egui::Layout::top_down(egui::Align::Min);
-    // as tall as the window allows (the dialog's title, tabs and Close button take ~260 pt)
-    // (in the dialog: as tall as its content area, which scrolls no further)
-    let tall = if crate::dialog_frame::in_form(ui) {
-        (ui.clip_rect().height() - 8.0).clamp(200.0, 760.0)
-    } else {
-        (ui.ctx().content_rect().height() - 260.0).clamp(300.0, 760.0)
-    };
-    // (no group panels in the plain Settings window, so no room for their edges)
-    let pad = if crate::dialog_frame::plain(ui) { 0 } else { crate::dialog_frame::GROUP_PAD as i8 };
-    // the touch Settings screen on a narrow screen: the preview above, the settings under it, in
-    // the page's own scrolling
-    if crate::dialog_frame::finger_sized(ui) && ui.available_width() < SLIDESHOW_COLUMN_W + 12.0 + super::slide_layout::PREVIEW_W {
-        super::slide_layout::preview(app, ui, t, f32::INFINITY);
-        ui.add_space(6.0);
-        super::slide_templates::section(app, ui, t);
-        ui.add_space(6.0);
-        playback_section(app, ui, t);
-        ui.add_space(6.0);
-        super::slide_layout::sections(app, ui, t);
-        ui.add_space(6.0);
-        super::slide_overlays::sections(app, ui, t);
-        ui.add_space(6.0);
-        super::slide_titles::sections(app, ui, t);
-        ui.add_space(6.0);
-        export_section(app, ui, t);
-        return;
-    }
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(SLIDESHOW_COLUMN_W, tall), top_down, |ui| {
-            ui.set_width(SLIDESHOW_COLUMN_W);
-            // (room inside the scroll area for the group panels' edges)
-            let framed = egui::Frame::NONE.inner_margin(egui::Margin { left: pad, right: pad, top: 0, bottom: 0 });
-            egui::ScrollArea::vertical().id_salt("settingsSlideshowScroll").max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
-                framed.show(ui, |ui| {
-                    super::slide_templates::section(app, ui, t);
-                    ui.add_space(6.0);
-                    playback_section(app, ui, t);
-                    ui.add_space(6.0);
-                    super::slide_layout::sections(app, ui, t);
-                    ui.add_space(6.0);
-                    super::slide_overlays::sections(app, ui, t);
-                    ui.add_space(6.0);
-                    super::slide_titles::sections(app, ui, t);
-                    ui.add_space(6.0);
-                    export_section(app, ui, t);
-                    // (each column closes its own groups)
-                    crate::dialog_frame::group_end(ui);
-                })
-            });
-        });
-        ui.add_space(12.0);
-        ui.allocate_ui_with_layout(egui::vec2(super::slide_layout::PREVIEW_W, tall), top_down, |ui| {
-            ui.set_width(super::slide_layout::PREVIEW_W);
-            super::slide_layout::preview(app, ui, t, f32::INFINITY);
-            crate::dialog_frame::group_end(ui);
-        });
-    });
-}
-
-/// Export: PDF, JPEG sequence or video of the slideshow (View ▸ Export Slideshow…).
-fn export_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    heading(ui, t, crate::i18n::tr("Export"));
-    let running = app.session.slideshow_export.as_ref().is_some_and(|r| r.running());
-    ui.horizontal_wrapped(|ui| {
-        for (id, label, format) in [
-            ("slideshowExportPdf", "Export PDF…", "pdf"),
-            ("slideshowExportJpeg", "Export JPEG…", "jpeg"),
-            ("slideshowExportVideo", "Export Video…", "video"),
-        ] {
-            let r = ui.add_enabled(!running, egui::Button::new(crate::i18n::tr(label)));
-            register(ui.ctx(), format!("button:{id}"), r.rect);
-            if r.clicked() {
-                let _ = app.run("dialog.slideshowExport", json!({"format": format}));
-            }
-        }
-    });
-    hint(ui, t, crate::i18n::tr("The photos in view as slides, with the settings above. Progress shows in the activity stack."));
-}
-
-fn playback_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    use lcc_engine::slideshow::{FADE_MAX, SLIDE_MAX, SLIDE_MIN};
-    heading_help(ui, t, crate::i18n::tr("Playback"), "slideshow");
-    let s = app.session.slideshow.clone();
-    let mut v = s.manual;
-    if check(ui, "settings.slideshowManual", &mut v, "Manual slideshow") {
-        let _ = app.run("slideshow.playback", json!({"manual": v}));
-    }
-    hint(ui, t, crate::i18n::tr("A manual slideshow shows each slide until → or ← changes it. Exports still use the slide duration."));
-    row(ui, t, crate::i18n::tr("Slide duration"), |ui| {
-        duration_slider(app, ui, "slideshowSlide", "slideDuration", s.slide_duration, SLIDE_MIN..=SLIDE_MAX)
-    });
-    row(ui, t, crate::i18n::tr("Fade duration"), |ui| {
-        duration_slider(app, ui, "slideshowFade", "fadeDuration", s.fade_duration, 0.0..=FADE_MAX.min(s.slide_duration))
-    });
-    hint(ui, t, crate::i18n::tr("A slide stays up for its duration, its fade in included. A fade of 0 cuts."));
-    row(ui, t, crate::i18n::tr("Fade"), |ui| {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Fade {
-            Cross,
-            Black,
-            White,
-            Color,
-        }
-        let mut f = match s.fade_color {
-            None => Fade::Cross,
-            Some([0, 0, 0]) => Fade::Black,
-            Some([255, 255, 255]) => Fade::White,
-            Some(_) => Fade::Color,
-        };
-        let opts = [(Fade::Cross, "Crossfade"), (Fade::Black, "Through black"), (Fade::White, "Through white"), (Fade::Color, "Through a colour")];
-        if choices(ui, "settingsSlideshowFade", &opts, &mut f) {
-            let c = match f {
-                Fade::Cross => Value::Null,
-                Fade::Black => json!("#000000"),
-                Fade::White => json!("#ffffff"),
-                Fade::Color => json!([64, 64, 64]),
-            };
-            let _ = app.run("slideshow.playback", json!({"fadeColor": c}));
-        }
-        if f == Fade::Color
-            && let Some(mut c) = s.fade_color
-        {
-            let r = egui::color_picker::color_edit_button_srgb(ui, &mut c);
-            register(ui.ctx(), "button:slideshowFadeColor", r.rect);
-            if r.changed() {
-                let _ = app.run("slideshow.playback", json!({"fadeColor": c}));
-            }
-        }
-    });
-    let mut v = s.random_order;
-    if check(ui, "settings.slideshowRandom", &mut v, "Random order") {
-        let _ = app.run("slideshow.playback", json!({"randomOrder": v}));
-    }
-    let mut v = s.repeat;
-    if check(ui, "settings.slideshowRepeat", &mut v, "Repeat (off: the slideshow ends after the last photo)") {
-        let _ = app.run("slideshow.playback", json!({"repeat": v}));
-    }
-    let mut v = s.prepare_previews;
-    if check(ui, "settings.slideshowPrepare", &mut v, "Prepare previews in advance") {
-        let _ = app.run("slideshow.playback", json!({"preparePreviews": v}));
-    }
-    hint(
-        ui,
-        t,
-        crate::i18n::tr(
-            "Renders the next slides while the current one is up, so fades never wait. Off: each slide renders when it is due (less memory and work).",
-        ),
-    );
-    hint(
-        ui,
-        t,
-        crate::i18n::tr("Slideshow in the View menu plays the photos in view from the selected one. These settings are saved with the catalog."),
-    );
-}
-
 /// Appearance Mode (`button:settingsAppearance-{0,1,2}`: Auto, Dark, Light) above the light and
 /// dark theme cards (`radio:theme-{id}`), each with a preview of the chosen theme. The card in
 /// use is outlined. Applied on the next frame ([`LccApp::sync_theme`]). Then the font size and the
@@ -2753,6 +2574,8 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     // the library being left goes in the list too (also when it was opened at launch)
     let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+    // window layout goes with the catalog being left (the next one's is applied once open)
+    crate::window_config::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;

@@ -1,12 +1,3 @@
-//! The SAM 2.1 port against the reference implementation (Hugging Face `transformers`
-//! `Sam2Model`, fp32 CPU), stage by stage.
-//!
-//! Needs the `facebook/sam2.1-hiera-tiny` checkpoint (Hugging Face format) and a reference file
-//! made with Hugging Face `transformers` (a scratch script, not in the repository) (inputs, backbone stages, neck levels, decoder
-//! features and the decoder outputs for a one-click and a two-click prompt):
-//! `{ENV_PREFIX}_SAM2_DIR=<model dir> {ENV_PREFIX}_SAM2_REF=<ref.safetensors> cargo test -p lcc-segment --release --test sam2_reference -- --nocapture`.
-//! Skipped (passes) when either is missing.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -24,7 +15,6 @@ fn vec(t: &Tensor) -> Vec<f32> {
     t.to_device(&Device::Cpu).unwrap().to_dtype(candle_core::DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
 }
 
-/// Max |a − b| relative to the reference's max |b|.
 fn rel_err(name: &str, a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "{name}: length");
     let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
@@ -33,7 +23,6 @@ fn rel_err(name: &str, a: &[f32], b: &[f32]) -> f32 {
     err / scale
 }
 
-/// Fraction of pixels where the two logit maps disagree on the mask (> 0).
 fn mask_disagreement(name: &str, a: &[f32], b: &[f32]) -> f32 {
     let d = a.iter().zip(b).filter(|(x, y)| (**x > 0.0) != (**y > 0.0)).count() as f32 / a.len() as f32;
     eprintln!("{name:>20}: mask disagreement {d:.2e}");
@@ -55,7 +44,6 @@ fn matches_reference() {
     let model = Sam2::load_on(&dir, Device::Cpu).unwrap();
     eprintln!("load: {:?}", t.elapsed());
 
-    // preprocessing: our resize against the processor's (8-bit rounding may differ by a level)
     let rgb: Vec<u8> = r["rgb"].flatten_all().unwrap().to_vec1().unwrap();
     let size: Vec<i64> = r["size"].to_vec1().unwrap();
     let (w, h) = (size[0] as usize, size[1] as usize);
@@ -67,7 +55,6 @@ fn matches_reference() {
     eprintln!("       preprocessing: {off} of {} values off by more than half a level, max diff {:.2} levels", ours.len(), max / level);
     assert!(max < 1.6 * level && (off as f32) < 0.01 * ours.len() as f32);
 
-    // encoder, stage by stage, from the reference's own pixels
     let px = &r["pixel_values"];
     let t = std::time::Instant::now();
     let (stages, levels) = model.encoder_stages(px).unwrap();
@@ -106,13 +93,11 @@ fn matches_reference() {
         let obj = vec(&r[&format!("{name}_obj")]);
         assert!(rel_err(&format!("{name} object score"), &[d.object_score], &obj) < 1e-3);
 
-        // the reference's `multimask_output=False` (single mask with the stability fallback)
         let p = model.segment_clicks_with(&enc, &c, false).unwrap();
         let want = vec(&r[&format!("{name}_single_mask")]);
         assert!(rel_err(&format!("{name} single"), &p.logits, &want) < 1e-3);
         assert!(mask_disagreement(&format!("{name} single"), &p.logits, &want) < 1e-3);
 
-        // the public choice: one click → best of three; more → single
         let p = model.segment_clicks(&enc, &c).unwrap();
         let want = if c.len() == 1 {
             let best = (0..3).max_by(|a, b| iou[*a].partial_cmp(&iou[*b]).unwrap()).unwrap();

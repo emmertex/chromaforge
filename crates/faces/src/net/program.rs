@@ -1,24 +1,16 @@
-//! A network lowered to a flat list of steps over numbered values, for an [`Accelerator`] that keeps every activation
-//! on its device between layers (one upload, one read-back per run instead of one per convolution).
-//!
-//! Shapes are resolved for one input shape; every step names the values it reads and the one it writes, and which
-//! values nothing reads after it. Shape-only operators (`Reshape`, `Flatten`, `Identity`, `Dropout`) make no step: their
-//! output is the same value under another name. Anything this cannot express (a broadcast past four dimensions, a
-//! transposed or batched `Gemm`, a slope that is not per channel) makes the whole lowering `None`, and the net runs
-//! the CPU path instead.
+//! Lowers a `Net` for a fixed input shape into flat steps over numbered values for [`Accelerator`].
+//! Shape-only ops (`Reshape`, `Flatten`, `Identity`, `Dropout`) alias values; unsupported ops/shapes return `None` (falls back to CPU).
 
 use std::borrow::Cow;
 
 use super::*;
 
-/// Value 0 is the network's input.
 pub const INPUT: usize = 0;
 
-/// An operand: a value computed on the device, or a constant (uploaded once and kept, by `id`).
 #[derive(Clone, Debug)]
 pub enum Arg<'a> {
     Value(usize),
-    /// `id` is the same for every run of the same net, so the device can keep the data.
+    /// Stable `id` per net so the device can cache constants across runs.
     Const {
         id: usize,
         data: Cow<'a, [f32]>,

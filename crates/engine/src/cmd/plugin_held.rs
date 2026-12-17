@@ -17,7 +17,8 @@ use lcc_plugins::HostApi;
 use serde_json::{Value, json};
 
 use super::library::{edit_meta, meta_edit_args};
-use super::plugin_library::{id_of, steps_since};
+use super::plugin_library::id_of;
+use super::steps_since;
 use crate::Session;
 
 /// Most photo edits and added files one job may hold: a call that would pass it fails.

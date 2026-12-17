@@ -1,14 +1,14 @@
 //! Clip audio for export: decode the trimmed range of the source's first audio track with
-//! `lcc_video::AudioReader` (AAC, Opus, AC-3 / E-AC-3 in MP4/MOV, Matroska or MPEG-TS), fold it to
-//! mono or stereo, and encode it once per clip for the muxer: AAC-LC for MP4 (resampled to 48 kHz
-//! when the source rate is not an AAC rate), 16-bit little-endian PCM (`sowt`) for ProRes MOV.
+//! `lcc_video::AudioReader` (AAC, Opus, AC-3 / E-AC-3 in MP4/MOV, Matroska or MPEG-TS), fold to
+//! mono or stereo, encode once per clip: AAC-LC for MP4 (resampled to 48 kHz off AAC rates),
+//! 16-bit little-endian PCM (`sowt`) for ProRes MOV.
 //!
-//! Sync: the reader's block times are seconds from the clip's first video frame, so samples are
-//! placed at `(block.time - start) * rate` relative to the first exported frame; a gap becomes
-//! silence and an overlap is skipped. The AAC encoder delay is hidden with an edit list
-//! (`media_start` = priming samples); PCM needs none.
+//! Sync: reader block times are seconds from the clip's first video frame, so samples go at
+//! `(block.time - start) * rate` relative to the first exported frame; a gap becomes silence,
+//! an overlap is skipped. AAC encoder delay is hidden with an edit list (`media_start` =
+//! priming samples); PCM needs none.
 //!
-//! Sources: own design over FilmCraft's public crate APIs; the stereo fold-down uses the usual
+//! Sources: own design over FilmCraft's public crate APIs; stereo fold-down uses the usual
 //! −3 dB centre/surround coefficients (ITU-R BS.775).
 
 use std::path::Path;
@@ -21,14 +21,13 @@ use crate::native::{ClipFormat, ExportClipError};
 
 /// AAC bitrate per channel.
 const AAC_BPS_PER_CHANNEL: u32 = 96_000;
-/// Output rate when the source rate cannot be carried as is.
+/// Output rate when the source rate is not an AAC rate.
 const FALLBACK_RATE: u32 = 48_000;
-/// PCM frames per written sample chunk.
+/// Frames per written PCM chunk.
 const PCM_CHUNK: usize = 4096;
 /// −3 dB.
 const MINUS_3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Audio output codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioCodecOut {
     /// AAC-LC (MP4).
@@ -37,28 +36,26 @@ pub enum AudioCodecOut {
     PcmS16,
 }
 
-/// One encoded audio packet: `duration` in the track timescale (the sample rate).
+/// One encoded packet: `duration` in the track timescale (the sample rate).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioPacket {
     pub data: Vec<u8>,
     pub duration: u32,
 }
 
-/// The encoded audio track of a trimmed clip, ready to mux.
 #[derive(Clone, Debug)]
 pub struct EncodedAudioTrack {
     pub codec: AudioCodecOut,
     pub sample_rate: u32,
     pub channels: usize,
-    /// Leading samples the edit list hides (AAC priming); 0 for PCM.
+    /// Samples the edit list hides (AAC priming); 0 for PCM.
     pub priming: u32,
-    /// AAC AudioSpecificConfig (empty for PCM).
+    /// AAC AudioSpecificConfig; empty for PCM.
     pub asc: Vec<u8>,
     pub packets: Vec<AudioPacket>,
 }
 
 impl EncodedAudioTrack {
-    /// The muxer track for these packets.
     pub fn track_config(&self) -> TrackConfig {
         match self.codec {
             AudioCodecOut::Aac => {
@@ -82,8 +79,8 @@ impl EncodedAudioTrack {
     }
 }
 
-/// Decode `[start, end)` seconds of `src`'s audio and encode it for `format`. `Ok(None)` when the
-/// clip has no audio track this build decodes (the movie is then written without audio).
+/// Decode `[start, end)` seconds of `src`'s audio and encode it for `format`. `Ok(None)` when no
+/// decodable audio track (the movie is written without audio).
 pub fn encode_audio_range(
     src: &Path,
     start: f64,
@@ -113,7 +110,7 @@ pub fn encode_audio_range(
         let have = pcm.len() / out_ch;
         let pos = ((b.time - start) * f64::from(sr)).round();
         let pos = if pos.is_finite() { pos.clamp(-1e12, 1e12) as i64 } else { have as i64 };
-        // pad a gap with silence (bounded by the range), skip what overlaps what we hold
+        // gap → silence (bounded by the range); overlap → skip
         let gap = usize::try_from(pos.saturating_sub(have as i64)).unwrap_or(0).min(n.saturating_sub(have));
         pcm.resize(pcm.len() + gap * out_ch, 0.0);
         let skip = usize::try_from((have as i64).saturating_sub(pos)).unwrap_or(0);
@@ -150,9 +147,8 @@ pub fn encode_audio_range(
     Ok(Some(track))
 }
 
-/// Encode interleaved PCM the caller already holds (`channels` 1 or 2, −1..1, e.g. slideshow
-/// music) for `format`: AAC for MP4 (resampled to 48 kHz when `rate` is not an AAC rate), 16-bit
-/// PCM for MOV.
+/// Encode caller-held interleaved PCM (`channels` 1–2, −1..1, e.g. slideshow music) for `format`:
+/// AAC for MP4 (48 kHz fallback off AAC rates), 16-bit PCM for MOV.
 pub fn encode_pcm_track(
     pcm: &[f32],
     channels: usize,
@@ -179,7 +175,7 @@ pub fn encode_pcm_track(
     }
 }
 
-/// Append one frame folded to `out_ch` channels (WAV order assumed beyond stereo: L R C LFE Ls Rs …).
+/// Fold one frame to `out_ch` channels (WAV order beyond stereo: L R C LFE Ls Rs …).
 fn fold(f: &[f32], out_ch: usize, out: &mut Vec<f32>) {
     let g = |i: usize| f.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
     let (l, r) = match f.len() {

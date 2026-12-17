@@ -1,21 +1,13 @@
-//! The pill on a photo or a collection: two letters (where the original lives, how much of it is
-//! here) and an arrow (which way changes are still to travel).
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Collection, Grant};
 
-/// Where the original lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Location {
-    /// This device owns the original.
     Local,
-    /// Another device owns the original.
     Remote,
-    /// An Immich server holds the original.
     Immich,
-    /// Every device holds the originals and may add to them.
     Equal,
 }
 
@@ -30,44 +22,52 @@ impl Location {
     }
 }
 
-/// How much of a photo is synced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Depth {
-    /// Neither the image nor a preview.
     #[default]
     None,
-    /// The owning device keeps the original; a preview (good for developing) travels.
+    /// A thumbnail (small preview, 512 px) travels; the owner keeps the original.
+    Thumb,
     Preview,
-    /// The original travels.
     Full,
 }
 
 impl Depth {
+    /// Every depth above `None`, shallowest first: the levels a device can hold (or lack) of a photo.
+    /// A new depth goes here and in [`Depth::level`], and counts built on them follow.
+    pub const LEVELS: [Depth; 3] = [Depth::Thumb, Depth::Preview, Depth::Full];
+
+    /// Where this depth is in [`Depth::LEVELS`] (`None` is not a level).
+    pub fn level(self) -> Option<usize> {
+        match self {
+            Depth::None => None,
+            Depth::Thumb => Some(0),
+            Depth::Preview => Some(1),
+            Depth::Full => Some(2),
+        }
+    }
+
     pub fn letter(self) -> char {
         match self {
             Depth::None => 'N',
+            Depth::Thumb => 'T',
             Depth::Preview => 'P',
             Depth::Full => 'F',
         }
     }
 }
 
-/// Which way changes are still to travel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
-    /// Nothing waits on either side.
     #[default]
     Synced,
-    /// This device has changes the others don't have yet.
     LocalAhead,
-    /// Another device has something this one hasn't fetched yet.
     RemoteAhead,
 }
 
 impl Status {
-    /// `↑` out, `↓` in, nothing when in step.
     pub fn arrow(self) -> Option<char> {
         match self {
             Status::Synced => None,
@@ -77,23 +77,19 @@ impl Status {
     }
 }
 
-/// What is shown on a photo or a collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pill {
     pub location: Location,
     pub depth: Depth,
     pub status: Status,
-    /// Travelling right now (the arrow pulses).
     pub syncing: bool,
 }
 
 impl Pill {
-    /// The two letters, e.g. `RF`.
     pub fn letters(&self) -> String {
         [self.location.letter(), self.depth.letter()].iter().collect()
     }
-    /// The letters and the arrow, e.g. `RF ↓`.
     pub fn text(&self) -> String {
         match self.status.arrow() {
             Some(a) => format!("{} {a}", self.letters()),
@@ -102,7 +98,6 @@ impl Pill {
     }
 }
 
-/// The letters of collection `c` on device `me`.
 pub fn of_collection(c: &Collection, me: &str) -> (Location, Depth) {
     if c.is_immich() {
         return (Location::Immich, c.take_of(me).depth());
@@ -120,8 +115,6 @@ pub fn of_collection(c: &Collection, me: &str) -> (Location, Depth) {
     (location, take.depth())
 }
 
-/// The letters of a photo in several collections: those of the collection that syncs the most
-/// of it (the first such, so the answer doesn't flicker).
 pub fn of_photo<'a>(collections: impl Iterator<Item = &'a Collection>, me: &str) -> Option<(Location, Depth)> {
     let mut best: Option<(Location, Depth)> = None;
     for c in collections.filter(|c| !c.gone()) {
@@ -139,6 +132,28 @@ mod tests {
     use crate::clock::{Lww, Stamp};
     use crate::model::{CollectionKind, Take};
 
+    #[test]
+    fn the_levels_are_every_depth_above_none_in_order() {
+        assert_eq!(Depth::None.level(), None);
+        for (i, d) in Depth::LEVELS.iter().enumerate() {
+            assert_eq!(d.level(), Some(i));
+            assert!(*d > Depth::None);
+        }
+        assert!(Depth::LEVELS.windows(2).all(|w| w[0] < w[1]), "shallowest first");
+        assert_eq!(Depth::LEVELS, [Depth::Thumb, Depth::Preview, Depth::Full], "a thumbnail sits between nothing and a preview");
+        assert_eq!(Depth::LEVELS.map(Depth::letter), ['T', 'P', 'F']);
+    }
+
+    /// Replica files and wire messages name depths in camelCase: the names written before the
+    /// thumbnail level read as they did, and the new one is `thumb`.
+    #[test]
+    fn depths_keep_their_names_and_the_new_one_is_thumb() {
+        for (d, name) in [(Depth::None, "none"), (Depth::Thumb, "thumb"), (Depth::Preview, "preview"), (Depth::Full, "full")] {
+            assert_eq!(serde_json::to_value(d).unwrap(), serde_json::json!(name));
+            assert_eq!(serde_json::from_value::<Depth>(serde_json::json!(name)).unwrap(), d);
+        }
+    }
+
     fn coll(owner: &str, grant: Grant) -> Collection {
         Collection::new("c", owner, CollectionKind::Album, "Trip", None, grant, Stamp::ZERO)
     }
@@ -151,6 +166,8 @@ mod tests {
         assert_eq!(of_collection(&coll("me", Grant::Sync), "me"), (Location::Equal, Depth::Full));
         let mut c = coll("other", Grant::Sync);
         assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::None));
+        c.takes.insert("me".into(), Lww::new(Take::Thumbnails, Stamp::ZERO));
+        assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::Thumb));
         c.takes.insert("me".into(), Lww::new(Take::Previews, Stamp::ZERO));
         assert_eq!(of_collection(&c, "me"), (Location::Remote, Depth::Preview));
         c.takes.insert("me".into(), Lww::new(Take::FullQuality, Stamp::ZERO));

@@ -1,11 +1,10 @@
-# Font setup for local packaging; dot-sourced by package.ps1.
 function Initialize-CraftFonts([string] $WorkspaceRoot) {
   $fontDir = $env:CRAFT_FONTS_DIR
   if (-not $fontDir) { $fontDir = Join-Path $WorkspaceRoot '../craft-fonts' }
   if (-not [IO.Path]::IsPathRooted($fontDir)) { $fontDir = Join-Path $WorkspaceRoot $fontDir }
 
   if (-not $env:CRAFT_FONTS_DIR -and -not (Test-Path -LiteralPath $fontDir)) {
-    # Same revision as release.yml and packaging/fonts.sh. Existing checkouts stay untouched.
+    # Pinned to release.yml rev; never update existing checkout
     $revision = 'b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3'
     Write-Output "==> downloading craft-fonts ($revision) to $fontDir"
     & git clone --no-checkout https://github.com/storytold/craft-fonts $fontDir

@@ -1,31 +1,22 @@
-//! Base curves: a selectable base tone for raw photos, read at runtime from a curve file.
-//!
-//! A *base curve* replaces the app's base tone (the camera look's tone or the generic raw curve) for the photo that
-//! selects it (`profile.base_curve`, an id `base:<file stem>`). Nothing is bundled: the files live in a folder the
-//! user fills (the engine's `base_curves` module scans it and installs the result with [`install_library`]).
-//!
-//! This module holds the file format ([`parse`], documented in `docs/base-curve-format.md`), the evaluation of a
-//! curve ([`BaseCurve::eval_luminance`]) and the library of the installed curves. It knows nothing about any
-//! other program's file format.
-//!
-//! The Tone Curve tool (the point curve of `ToneCurve`) is a different thing: it edits display values after the
-//! base tone.
+//! Base curves: a selectable base tone for raw photos, read at runtime from a curve file (`docs/base-curve-format.md`;
+//! clean-room, no other program's format). A curve replaces the app's base tone (camera look's tone or generic raw
+//! curve) for the photo whose `profile.base_curve` is its id (`base:<file stem>`). Nothing is bundled: the user fills a
+//! folder and the engine's `base_curves` module installs it ([`install_library`]). Here live [`parse`],
+//! [`BaseCurve::eval_luminance`] and the library; the Tone Curve point curve edits display values after the base tone.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// `format` field of a curve file.
 pub const FORMAT: &str = "base-curve";
-/// The newest format version this build reads. Version 2 adds the `natural-cubic-spline` interpolation and the
-/// `encode` and `decode` steps; a version 1 file may not use them.
+/// The newest format version this build reads; version 2 adds `natural-cubic-spline` and `encode`/`decode`, which a
+/// version 1 file may not use.
 pub const VERSION: u32 = 2;
 /// Largest curve file read (bytes).
 pub const MAX_FILE: u64 = 1 << 20;
 pub const MAX_CURVES: usize = 8;
 pub const MAX_POINTS: usize = 256;
 pub const MAX_STEPS: usize = 8;
-/// Prefix of a base curve id in the settings.
 pub const ID_PREFIX: &str = "base:";
 const MAX_ID: usize = 128;
 
@@ -35,7 +26,7 @@ const MAX_ID: usize = 128;
 pub enum Interpolation {
     Linear,
     MonotoneCubic,
-    /// A C2 cubic spline through the points with natural ends (second derivative 0 at both), clamped to 0..=1. Not
+    /// A C2 cubic spline through the points with natural ends (second derivative 0 at both), clamped to 0..=1; not
     /// monotone by construction. Format version 2.
     NaturalCubicSpline,
 }
@@ -46,7 +37,6 @@ pub enum Interpolation {
 pub enum On {
     /// The luminance of the colour; the colour follows by ratio.
     Luminance,
-    /// Each of the three channels on its own.
     EachChannel,
 }
 
@@ -54,10 +44,8 @@ pub enum On {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Extension {
-    /// Holds the last value.
     #[default]
     Clamp,
-    /// Continues with the slope of the last segment.
     Linear,
     /// Closes the gap to 1 exponentially at the last segment's slope.
     Rolloff,
@@ -152,7 +140,6 @@ enum RawStep {
     },
 }
 
-/// The post-tone colour map as the file writes it.
 #[derive(Deserialize)]
 struct RawColourMap {
     hues: usize,
@@ -162,9 +149,9 @@ struct RawColourMap {
     hue_shift: Vec<f64>,
 }
 
-/// A validated post-tone colour map: knots over hue (`hues` of them, evenly spaced from 0 degrees round the OkLab hue circle),
-/// lightness (OkLab L, ascending, in 0..=1) and chroma (OkLab chroma, ascending). `gain` (a multiplier of the chroma, 1 = no
-/// change) and `shift` (the hue shift in degrees, 0 = none) hold one value per knot, ordered chroma, then lightness, then hue.
+/// A validated post-tone colour map: `hues` knots evenly spaced from 0° round the OkLab hue circle, ascending lightness
+/// (OkLab L, 0..=1) and chroma knots, and per knot a chroma `gain` (1 = unchanged) and hue `shift` in degrees (0 =
+/// none), ordered chroma, then lightness, then hue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColourMap {
     pub hues: usize,
@@ -208,7 +195,6 @@ impl RawColourMap {
 }
 
 impl ColourMap {
-    /// Whether the map changes nothing (every gain 1, every shift 0).
     pub fn is_identity(&self) -> bool {
         self.gain.iter().all(|g| *g == 1.0) && self.shift.iter().all(|s| *s == 0.0)
     }
@@ -245,7 +231,6 @@ pub struct Curve {
     second: Vec<f64>,
 }
 
-/// One step of a curve file's `apply` list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Curve {
@@ -271,7 +256,6 @@ pub enum Step {
     },
 }
 
-/// The `encode` step.
 fn encode(x: f64, gamma: f64, offset: f64) -> f64 {
     let x = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
     let p = 1.0 / gamma;
@@ -282,7 +266,6 @@ fn encode(x: f64, gamma: f64, offset: f64) -> f64 {
     if x < knee { (1.0 + offset) * p * knee.powf(p - 1.0) * x } else { (1.0 + offset) * x.powf(p) - offset }
 }
 
-/// The `decode` step.
 fn decode(e: f64, gamma: f64, knee: f64) -> f64 {
     let e = if e.is_nan() { 0.0 } else { e.clamp(0.0, 1.0) };
     if knee > 0.0 && e < knee { knee.powf(gamma - 1.0) * e } else { e.powf(gamma) }
@@ -314,20 +297,18 @@ fn natural_second(p: &[[f64; 2]]) -> Vec<f64> {
     m
 }
 
-/// A parsed, validated curve file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BaseCurve {
     pub name: String,
-    /// The camera model the curve is meant for (free text, e.g. `Nikon Z 8`; empty: any). A selector lists the curves of the
-    /// photo's camera first; rendering ignores it.
+    /// The camera model the curve targets (free text, e.g. `Nikon Z 8`; empty: any). A selector lists the photo's
+    /// camera's curves first; rendering ignores it.
     pub camera: String,
     pub input: Input,
     pub extension: Extension,
-    /// How much of the curve acts on each colour channel on its own instead of on luminance, 0..=1 (0: luminance only, the
-    /// default). See `docs/base-curve-format.md`.
+    /// How much of the curve acts per channel instead of on luminance, 0..=1 (0: luminance only, the default).
     pub channel_share: f64,
-    /// An optional post-tone colour map (hue x lightness x chroma, a chroma gain and a hue shift per knot); `None`: none, or
-    /// one that changes nothing. See `docs/base-curve-format.md`.
+    /// Optional post-tone colour map (hue × lightness × chroma; a chroma gain and hue shift per knot); `None` when absent
+    /// or a no-op.
     pub colour_map: Option<ColourMap>,
     pub curves: BTreeMap<String, Curve>,
     pub apply: Vec<Step>,
@@ -386,7 +367,6 @@ impl Curve {
         (w1 + w2) / (w1 / d0 + w2 / d1)
     }
 
-    /// Slope of the last segment.
     fn end_slope(&self) -> f64 {
         let n = self.points.len();
         (self.points[n - 1][1] - self.points[n - 2][1]) / (self.points[n - 1][0] - self.points[n - 2][0])
@@ -420,10 +400,8 @@ impl BaseCurve {
         })
     }
 
-    /// The display-linear luminance for scene value `v` (what the curve's `white` and `gain` are relative to), the
-    /// steps applied in order: each step's output is the next step's x. Non-finite or negative `v` gives 0.
-    ///
-    /// Only valid when [`BaseCurve::unsupported`] is `None` (other steps are skipped).
+    /// Display-linear luminance for scene value `v` (what `white` and `gain` are relative to): each step's output is the
+    /// next step's x; non-finite or negative `v` gives 0. Only valid when [`BaseCurve::unsupported`] is `None`.
     pub fn eval_luminance(&self, v: f32) -> f32 {
         if !v.is_finite() || v <= 0.0 {
             return 0.0;
@@ -474,8 +452,8 @@ fn validate_curve(name: &str, c: &RawCurve) -> Result<Curve, String> {
     Ok(Curve::new(c.interpolation, p.clone()))
 }
 
-/// Parse and validate a curve file. Unknown fields are ignored; an unknown step, encoding or interpolation, a
-/// version above [`VERSION`], or any limit exceeded is an error.
+/// Parse and validate a curve file: unknown fields are ignored; an unknown step, encoding or interpolation, a version
+/// above [`VERSION`], or any limit exceeded is an error.
 pub fn parse(bytes: &[u8]) -> Result<BaseCurve, String> {
     if bytes.len() as u64 > MAX_FILE {
         return Err("file too large".into());
@@ -595,7 +573,6 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-/// The id of the curve file `stem`.
 pub fn id_for(stem: &str) -> String {
     format!("{ID_PREFIX}{stem}")
 }
@@ -606,7 +583,6 @@ pub fn is_valid_id(id: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && id.len() <= MAX_ID && !s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')))
 }
 
-/// One installed curve file.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: String,
@@ -620,7 +596,6 @@ fn registry() -> &'static RwLock<Vec<Entry>> {
     R.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Replace the installed curves.
 pub fn install_library(list: Vec<(String, BaseCurve, u64)>) {
     let entries = list.into_iter().map(|(id, c, hash)| Entry { id, curve: Arc::new(c), hash }).collect();
     *registry().write().unwrap_or_else(|e| e.into_inner()) = entries;
@@ -901,14 +876,12 @@ mod tests {
         }
         // above x = 1 the clamped curve holds 1, so the whole transfer holds white
         assert!((c.eval_luminance(5.0) - 1.0).abs() < 1e-6);
-        // the steps are monotone together
         let mut prev = 0.0;
         for i in 0..=3000 {
             let y = c.eval_luminance(i as f32 / 1000.0);
             assert!(y >= prev - 1e-6, "{i}");
             prev = y;
         }
-        // bad parameters are rejected
         let bad = |step: serde_json::Value| {
             let d = v2(json!({ "interpolation": "linear", "points": [[0, 0], [1, 1]] }), json!([step]));
             assert!(parse(d.to_string().as_bytes()).is_err(), "{d}");

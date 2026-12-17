@@ -9,7 +9,6 @@
 use lcc_develop::Preset;
 use serde_json::{Value, json};
 
-/// The group the smart presets are listed under.
 pub const GROUP: &str = "Smart Masks";
 
 fn p(id: &str, name: &str, masks: Value) -> Preset {

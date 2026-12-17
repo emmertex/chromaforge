@@ -222,7 +222,6 @@ mod tests {
     fn hostile_files_are_errors() {
         let mosaic = vec![7u16; 24];
         let good = synth(6, 4, 4, 2, true, 1, &mosaic);
-        // every truncation
         for cut in 0..good.len() {
             let _ = crate::decode(&good[..cut]);
             let _ = crate::probe_info(&good[..cut]);

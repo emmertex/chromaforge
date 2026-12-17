@@ -413,7 +413,7 @@ pub(crate) fn photo_box_in_output(frame: &Frame, b: [f64; 4], w: usize, h: usize
 /// `(x0, x1, y0, y1)` of a `w × h` render of `frame`, row by row: a plane `(x1 - x0) × (y1 - y0)`. The grid is on the photo
 /// before the warp (the oriented photo, no flips, lens or perspective correction: [`Frame::out_to_mask`]), so each pixel
 /// is looked up through the frame's mask seam. The one loop Smooth Skin ([`plan`]), the retouch of people's parts
-/// ([`crate::retouch::coverage`]) and Find Blemishes' skin plane ([`crate::blemish::skin_plane`]) share, so they agree on
+/// ([`crate::retouch::refined_coverage`]) and Find Blemishes' skin plane ([`crate::blemish::skin_plane`]) share, so they agree on
 /// where the skin is: outside the grid's rectangle there is none (a stored grid's edge cells are not extended over the
 /// photo), and the sigmoid is [`fast_exp2`].
 pub(crate) fn grid_coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize, (x0, x1, y0, y1): (usize, usize, usize, usize)) -> Plane {

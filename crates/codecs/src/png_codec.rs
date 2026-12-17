@@ -1,4 +1,4 @@
-//! PNG decode via the `png` crate (8/16-bit, palette, tRNS, iCCP, eXIf, iTXt XMP, sRGB/cICP/cHRM/gAMA).
+//! PNG decode via `png` (8/16-bit, palette, tRNS, iCCP, eXIf, iTXt XMP, sRGB/cICP/cHRM/gAMA).
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish, try_filled};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
@@ -7,15 +7,13 @@ use lcc_color::{Mat3, RgbSpace, Xy};
 
 const F: Format = Format::Png;
 
-/// Expansion cap for a compressed text chunk's payload: real XMP documents are a few hundred
-/// kilobytes, so anything past this is hostile input, not metadata.
+/// Decompressed text chunk cap (XMP); prevents zip bombs.
 const MAX_TEXT_CHUNK: usize = 4 << 20;
 
-/// Deflate's largest expansion: a 258-byte match coded in two bits, 1032 bytes per input byte.
+/// Max deflate expansion ratio (258-byte match in 2 bits).
 const MAX_DEFLATE_RATIO: u64 = 1032;
 
-/// The bytes the first run of IDAT chunks holds in this file, as much of a chunk as the file has. Later runs are not
-/// the image: the decoder refuses an IDAT after other chunks. Adapted from upstream #3912.
+/// Total bytes in the first contiguous IDAT run (later runs are rejected by decoder). Adapted from upstream #3912.
 fn idat_bytes(b: &[u8]) -> u64 {
     let (mut p, mut total, mut in_run) = (8usize, 0u64, false);
     while let (Some(len), Some(kind)) = (b.get(p..p.saturating_add(4)), b.get(p.saturating_add(4)..p.saturating_add(8))) {
@@ -39,7 +37,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
-    // the byte budget, not a multiple of the pixel cap (which allowed 8 GiB, issue #2125)
+    // Byte budget, not a multiple of pixel cap (issue #2125).
     dec.set_limits(png::Limits { bytes: opts.max_bytes.min(isize::MAX as u64) as usize });
     let mut reader = dec.read_info().map_err(err)?;
     let (w, h, bits) = {
@@ -53,8 +51,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         (i.width, i.height, samples * i.bit_depth as u64)
     };
     check_size(F, w as u64, h as u64, opts)?;
-    // The pixel bytes inflate from the file's IDAT data and Deflate expands at most 1032:1: an IHDR claiming more pixel
-    // bytes than its IDAT data can inflate to is refused before the output buffer is made (upstream #3912).
+    // Reject IHDR claiming more pixel bytes than IDAT can inflate to (upstream #3912).
     let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(bits) / 8;
     let idat = idat_bytes(bytes);
     if pixel_bytes > idat.saturating_mul(MAX_DEFLATE_RATIO) {
@@ -66,7 +63,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     }
     let mut buf = try_filled(size, 0u8, (w as usize, h as usize))?;
     let out = reader.next_frame(&mut buf).map_err(err)?;
-    // Text chunks after IDAT land in `info` once the stream is finished; ignore trailing errors.
+    // Finish stream so post-IDAT text chunks land in `info`; ignore trailing errors.
     let _ = reader.finish();
     let info = reader.info();
 
@@ -84,9 +81,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let raw = Raw { width: out.width as usize, height: out.height as usize, model, alpha, premultiplied: false, buf: samples, bit_depth: depth };
 
-    // png's `get_text()` inflates a compressed chunk with no bound of its own: a tiny
-    // iTXt can claim an XMP document of arbitrary size. Expand through the bounded path
-    // instead, and drop any XMP bigger than the cap.
+    // `png::get_text()` inflates unboundedly; use bounded decompression and drop oversized XMP.
     let xmp = info
         .utf8_text
         .iter()
@@ -106,8 +101,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, meta, (w, h), opts)
 }
 
-/// The embedded ICC profile (`iCCP`) of a PNG, read from the chunks before the image data, which is not touched. Its
-/// inflated size is bounded; a malformed file has none.
 pub fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     std::panic::catch_unwind(|| {
         let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -118,11 +111,6 @@ pub fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     .ok()
     .flatten()
 }
-
-/// Stored dimensions and EXIF orientation (`eXIf`, wherever it is) from the chunk headers, without
-/// inflating the image data. Refused, as a decode would refuse it: an invalid IHDR, an indexed
-/// image without a palette, no IDAT, or a file that ends before the chunk after the last IDAT
-/// begins (truncated image data). Chunk CRCs and the deflate stream are not checked.
 pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
     if !b.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(err("bad signature"));
@@ -151,7 +139,6 @@ pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
     while let Some(len) = be32(p) {
         let Some(kind) = p.checked_add(4).and_then(|k| b.get(k..k.checked_add(4)?)) else { break };
         if idat && kind != b"IDAT" {
-            // a chunk follows the image data: the IDAT run is complete
             after_idat = true;
         }
         if kind == b"IEND" {
@@ -161,13 +148,13 @@ pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
         let data = (len <= i32::MAX as u32).then(|| start.checked_add(len as usize).and_then(|end| b.get(start..end))).flatten();
         let Some(data) = data else {
             if after_idat {
-                break; // a damaged chunk after the image data: a decode ignores it too
+                break;
             }
             return Err(err("truncated"));
         };
         match kind {
             b"PLTE" => palette = true,
-            b"IDAT" if after_idat => {} // a stray IDAT after other chunks: the first run is the image
+            b"IDAT" if after_idat => {}
             b"IDAT" => {
                 if color == 3 && !palette {
                     return Err(err("indexed image without a palette"));

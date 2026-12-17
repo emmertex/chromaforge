@@ -1,9 +1,4 @@
-//! `cargo xtask web`: build `apps/web` for wasm32 and bundle it with `wasm-bindgen`
-//! into `<target>/web-site/` (index.html + worker.js + lcc_web.js + lcc_web_bg.wasm),
-//! with gzip and brotli precompressed copies (`*.gz`, `*.br`) next to each file.
-//! `--serve [port]` then serves that folder with a tiny static HTTP server (std only) that sends
-//! the cross-origin isolation headers (COOP/COEP) and the precompressed files when the browser
-//! accepts them.
+//! `cargo xtask web [--dev] [--serve [port]]`: build `apps/web` (wasm32 + wasm-bindgen) into `<target>/web-site/` with `.gz`/`.br`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,24 +8,17 @@ use std::process::Command;
 use crate::{cargo, metadata, root, run as step};
 
 const TARGET: &str = "wasm32-unknown-unknown";
-/// Cargo profile for the optimized (`--dev` off) browser build; see `[profile.web]` in `Cargo.toml`.
 const WEB_PROFILE: &str = "web";
-/// Directory under `<target>` that receives the bundle. It must **not** be a Cargo profile name:
-/// cross-compiling with `--target wasm32-unknown-unknown` makes Cargo write the selected profile's
-/// *host* artifacts (build scripts, proc-macros, `deps/`, `build/`, `.fingerprint/`) to
-/// `<target>/<profile>/`, and `packaging/web/package.sh` zips the whole bundle directory (issue #793).
+/// Must not be a Cargo profile name: wasm cross-compile writes host artifacts to `<target>/<profile>/` (#793).
 const SITE_DIR: &str = "web-site";
 const CHINESE_FONT_FILE: &str = "app_zh_hans.otf";
 const CHINESE_FONT_LICENSE_FILE: &str = "OFL-noto-sans-cjk-sc.txt";
 
-/// Files copied from `apps/web/` into the bundle as they are.
 const STATIC_FILES: [&str; 2] = ["index.html", "worker.js"];
 
-/// Bundle files that get precompressed copies.
 const COMPRESSED: [&str; 4] = ["index.html", "worker.js", "lcc_web.js", "lcc_web_bg.wasm"];
 
-/// The Noto face is shipped beside the WASM rather than embedded in it: hosts such as Cloudflare
-/// Pages cap individual files at 25 MiB, while the complete site can contain larger assets.
+/// Shipped beside WASM (not embedded) to stay under 25 MiB per-file host limits (e.g. Cloudflare Pages).
 fn chinese_font_in_manifest(manifest: &str) -> Option<(&str, &str)> {
     manifest.lines().find_map(|line| {
         let fields: Vec<_> = line.split('|').map(str::trim).collect();
@@ -43,7 +31,7 @@ fn chinese_font_in_manifest(manifest: &str) -> Option<(&str, &str)> {
 }
 
 fn copy_chinese_font(out: &Path) -> Result<bool, String> {
-    // A previous font-enabled build must not leave an unlicensed/stale asset in a font-free one.
+    // Avoid leaving stale/unlicensed font assets from a prior build.
     for name in [CHINESE_FONT_FILE, CHINESE_FONT_LICENSE_FILE, "app_zh_hans.otf.gz", "app_zh_hans.otf.br"] {
         let path = out.join(name);
         match std::fs::remove_file(&path) {
@@ -74,7 +62,6 @@ fn copy_chinese_font(out: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The `wasm-bindgen` version pinned in Cargo.lock (the CLI must match it exactly).
 fn locked_bindgen_version() -> Result<String, String> {
     let lock = std::fs::read_to_string(root().join("Cargo.lock")).map_err(|e| format!("Cargo.lock: {e}"))?;
     let mut lines = lock.lines();
@@ -123,7 +110,6 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     }
     step(b, &format!("wasm-bindgen {} → {}", wasm.display(), out.display()))?;
 
-    // optional size pass when binaryen is installed
     let bg = out.join("lcc_web_bg.wasm");
     if !dev && Command::new("wasm-opt").arg("--version").output().is_ok() {
         let mut o = Command::new("wasm-opt");
@@ -140,7 +126,6 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     }
     let chinese_font = copy_chinese_font(&out)?;
 
-    // precompressed copies (skipped for --dev: they'd only slow the edit loop down)
     println!("\n{:<26} {:>12} {:>12} {:>12}", "file", "bytes", "gzip -9", "brotli -11");
     for f in COMPRESSED.into_iter().chain(chinese_font.then_some(CHINESE_FONT_FILE)) {
         let p = out.join(f);
@@ -200,24 +185,18 @@ fn mime(path: &Path) -> &'static str {
     }
 }
 
-/// Response headers every file gets. `Cross-Origin-Opener-Policy: same-origin` +
-/// `Cross-Origin-Embedder-Policy: require-corp` make the page cross-origin isolated
-/// (`crossOriginIsolated == true`): required for `SharedArrayBuffer` (a wasm-threads build) and
-/// for full-resolution `performance.now()`. The current worker design (separate wasm instances)
-/// works without them; they are sent so the dev server matches the recommended deployment.
+/// COOP/COEP headers for cross-origin isolation (`SharedArrayBuffer`, high-res `performance.now()`).
 pub const ISOLATION_HEADERS: [(&str, &str); 3] = [
     ("Cross-Origin-Opener-Policy", "same-origin"),
     ("Cross-Origin-Embedder-Policy", "require-corp"),
     ("Cross-Origin-Resource-Policy", "same-origin"),
 ];
 
-/// Pick the precompressed variant to send: (`Content-Encoding`, file suffix).
 fn negotiate(accept_encoding: &str, has: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
     let accepts = |enc: &str| accept_encoding.split(',').any(|e| e.split(';').next().is_some_and(|n| n.trim().eq_ignore_ascii_case(enc)));
     [("br", ".br"), ("gzip", ".gz")].into_iter().find(|(enc, suffix)| accepts(enc) && has(suffix))
 }
 
-/// Serve `dir` on 127.0.0.1:`port` (GET/HEAD only, no directory listing). Blocks.
 fn serve_dir(dir: &Path, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
     println!("serving {} at http://127.0.0.1:{port}/  (Ctrl+C to stop)", dir.display());
@@ -232,14 +211,10 @@ fn serve_dir(dir: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a request path names a file inside the site folder: relative, made of plain names
-/// only (no `..`, no root, no `C:` drive or other `:`, which `Path::join` on Windows would take as
-/// the whole path).
 fn safe_site_path(rel: &str) -> bool {
     !rel.contains(['\\', ':']) && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// A regular file's bytes (a symlink, folder or device under the name is refused, not read).
 fn read_site_file(path: &Path) -> std::io::Result<Vec<u8>> {
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::other("not a file"));
@@ -270,8 +245,6 @@ fn handle(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     let file = dir.join(rel);
     let safe = safe_site_path(rel);
     let encoding = if safe { negotiate(&accept_encoding, |suffix| dir.join(format!("{rel}{suffix}")).is_file()) } else { None };
-    // only a plain file of the site, read after the path check: a device or a path outside the
-    // folder is never opened
     let read = match (safe, encoding) {
         (false, _) => Err(std::io::Error::other("unsafe path")),
         (true, Some((_, suffix))) => read_site_file(&dir.join(format!("{rel}{suffix}"))),
@@ -316,10 +289,7 @@ mod tests {
 
     #[test]
     fn site_dir_is_not_a_cargo_profile() {
-        // Cross-compiling writes the selected profile's *host* artifacts (build scripts,
-        // proc-macros, `deps/`, `build/`, `.fingerprint/`) to `<target>/<profile>/`, so the bundle
-        // must not live in a profile directory or `packaging/web/package.sh` would zip them
-        // (issue #793).
+        // Bundle dir must not be a profile dir (host artifacts end up in `<target>/<profile>/`, #793).
         let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
         let is_profile = |name: &str| {
             let header = format!("[profile.{name}]");

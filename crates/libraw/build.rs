@@ -1,13 +1,7 @@
-//! Builds the C shim against LibRaw, when there is one:
-//!
-//! - `LIBRAW_DIR=<LibRaw source checkout>` (<https://github.com/LibRaw/LibRaw>): LibRaw's sources are compiled and
-//!   linked in statically (any desktop platform with a C++ compiler);
-//! - `LIBRAW_SYSTEM=1`: the system's LibRaw (`libraw_r`, e.g. `libraw-dev` or Homebrew `libraw`) is linked; its
-//!   headers are looked for in `LIBRAW_INCLUDE_DIR` (default: the compiler's own paths), the library in
-//!   `LIBRAW_LIB_DIR`.
-//!
-//! With neither the crate builds as a stub (`cfg(lcc_libraw)` unset) that answers "not available". `LIBRAW_REQUIRED=1`
-//! (release builds that promise LibRaw) makes that an error instead.
+//! Builds the C shim against LibRaw when there is one: `LIBRAW_DIR=<checkout>` compiles and statically links
+//! LibRaw's sources; `LIBRAW_SYSTEM=1` links the system `libraw_r` (headers via `LIBRAW_INCLUDE_DIR`, library
+//! via `LIBRAW_LIB_DIR`). With neither, a stub builds without `cfg(lcc_libraw)` and reports "not available" —
+//! an error instead with `LIBRAW_REQUIRED=1`.
 
 use std::path::{Path, PathBuf};
 
@@ -66,7 +60,7 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// Every `.cpp` under `dir`, recursively, except the `*_ph.cpp` placeholders LibRaw's own makefiles leave out.
+/// Every `.cpp` under `dir`, recursively, except the `*_ph.cpp` placeholders LibRaw's makefiles leave out.
 fn collect_cpp(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();

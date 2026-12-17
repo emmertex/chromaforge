@@ -1,37 +1,5 @@
-//! Turns at the GPU for batch work (exports), so many photos rendering side by side share the
-//! graphics card without over-committing its memory, and the window's own work (the loupe, the
-//! grid, drawing frames) always comes first.
-//!
-//! A thread marks its renders as batch work with [`crate::as_batch`]. Each batch render then holds
-//! a [`Permit`] for the device memory it needs ([`job_bytes`]) while it runs: it waits while the
-//! renders already holding permits use the budget ([`crate::set_batch_limits`]; by default a share
-//! of the card's memory, [`auto_limit`]) or the most jobs at once, while an interactive render is
-//! on the GPU, and while the window asked for room ([`crate::hold_batch`], e.g. while it resizes).
-//! One batch render may always run, whatever its size (a photo bigger than the budget still uses
-//! the GPU, alone). Interactive renders never wait: they are only counted.
-//!
-//! Between its submissions a batch render waits for its previous one to finish ([`throttle`]), so
-//! the queue never holds more than about one submission per export: the window's frames slot in
-//! between instead of waiting behind seconds of export work (with 14–16 exports queued at once
-//! the window drew no frame for 5 s, and resizing it failed with "Failed to wait for GPU to come
-//! idle").
-//!
-//! The second graphics card (`helper.rs`) has a gate of its own: its batch renders share its
-//! memory, never the editing card's (by default [`HELPER_SHARE_PERCENT`] of it: it draws no
-//! window), and only the thumbnails sent there come first. A thread's renders use the second
-//! card's gate inside [`on_helper`].
-//!
-//! **Both cards take batch photos** ([`order`]): each gate measures its card's speed for batch
-//! work ([`measured_rate`]), and a photo goes to the card whose running photos plus this one would
-//! finish soonest, so both cards work in proportion to their speed (the second card first on a
-//! tie, and whenever it has none while the interface is tracked).
-//!
-//! **The editing card yields to the interface** once the app tracks it ([`track`]; the desktop
-//! app does): batch work there waits until nothing was touched and no view rendered for [`idle`]
-//! (~1 s), takes one job at a time while a second card works, and a batch render already running
-//! there pauses between its submissions ([`yield_to_interaction`]) the moment a slider, brush, pan
-//! or photo change starts, so it never holds the card for a whole render while a draft waits. The
-//! second card draws no window: its batch work never waits for the interface.
+//! Batch GPU scheduling: memory/concurrency permits (`crate::as_batch`), submission throttling, and dual-card load balancing.
+//! Interactive renders never wait for batch; editing card yields to UI interaction (`yield_to_interaction`), while the helper card runs unthrottled.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};

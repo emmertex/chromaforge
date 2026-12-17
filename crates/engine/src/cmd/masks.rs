@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lcc_develop::{
-    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent, MaskOp,
-    MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
+    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_MASK_COMPONENTS, MAX_MASKS, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS,
+    Mask, MaskComponent, MaskOp, MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
 };
 use lcc_geom::Point;
 use serde_json::{Value, json};
@@ -11,21 +11,19 @@ use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_p
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
 
-/// A colour-range mask compares every pixel against every sample, so render and export cost is
-/// pixels x samples. The interactive sampler stops at 5; automation (`mask.add`/`mask.update`)
-/// passed its `samples` array straight through, so a few hundred samples on a large render hung.
+/// Cap color-range samples: render cost is pixels * samples (automation could pass hundreds).
 const MAX_COLOR_RANGE_SAMPLES: usize = 64;
 
-/// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
     if let MaskShape::ColorRange { samples, .. } = shape {
         samples.truncate(MAX_COLOR_RANGE_SAMPLES);
     }
 }
 
-fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
+pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
+        "path" | "lasso" => super::mask_path::path_shape(kind, p),
         "linear" => {
             MaskShape::Linear { start: point(p, "start").unwrap_or(Point::new(0.5, 0.25)), end: point(p, "end").unwrap_or(Point::new(0.5, 0.6)) }
         }
@@ -101,15 +99,14 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
             return Err(bad(
                 c,
                 format!(
-                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
+                    "unknown mask kind `{other}` (brush|linear|radial|path|lasso|sky|subject|background|luminanceRange|colorRange|depthRange|object|prompt|people|landscape|concept)"
                 ),
             ));
         }
     })
 }
 
-/// The Landscape classes `mask.add {kind: "landscape"}` takes ("Select Landscape"): the first three the photo analysis
-/// finds, the rest need the EoMT scene model.
+/// First 3 use photo analysis; rest require EoMT scene model.
 pub const LANDSCAPE_CLASSES: &[&str] = &["sky", "water", "vegetation", "mountains", "architecture", "natural ground", "artificial ground"];
 
 /// The canonical Landscape class a name means (`Mountain`, `building`, `sand`, `road`…), `None` for anything else.
@@ -131,8 +128,7 @@ fn landscape_class(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// The whole-mask Feather a new mask starts with: a People mask of the eyebrows alone comes soft (#1458), since
-/// the brows' thin hard-edged shape reads as drawn-on once adjusted, as in Lightroom; everything else starts at 0.
+/// Eyebrows-only People mask starts soft (#1458) to avoid drawn-on look; others start at 0.
 fn default_feather(shape: &MaskShape) -> f64 {
     match shape {
         MaskShape::People { parts, .. } if !parts.is_empty() && parts.iter().all(|n| n.eq_ignore_ascii_case("Eyebrows")) => EYEBROW_FEATHER,
@@ -148,7 +144,7 @@ const PEOPLE_PARTS: &[&str] =
     &["Entire Person", "Face Skin", "Body Skin", "Eyebrows", "Eye Sclera", "Iris and Pupil", "Eyes", "Lips", "Teeth", "Hair", "Clothes"];
 
 /// `[[x, y], …]` normalized points under `key`.
-fn points(p: &Value, key: &str) -> Vec<Point> {
+pub(super) fn points(p: &Value, key: &str) -> Vec<Point> {
     p.get(key)
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
@@ -161,7 +157,7 @@ fn seg_param(p: &Value) -> Option<lcc_develop::SegMask> {
 }
 
 /// What a new AI shape still needs once it is added.
-enum Later {
+pub(crate) enum Later {
     Nothing,
     /// Background mode: these Object clicks are segmented on the worker.
     Clicks(Vec<Point>, Vec<Point>),
@@ -176,7 +172,7 @@ enum Later {
 /// mode, say what to queue. An Object without clicks stays empty until the photo is clicked
 /// (the photo is analyzed meanwhile); a Prompt that matches nothing is an error. Shapes given
 /// with their `seg` need no model.
-fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
+pub(crate) fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
     match shape {
@@ -219,7 +215,7 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         MaskShape::People { seg: None, .. } if background => return Ok(Later::Recompute),
         MaskShape::Concept { name, seg: None } if background => {
             s.segmenter.require_sam2()?;
-            if !s.concept_store().get(name).is_some_and(|c| !c.examples.is_empty()) {
+            if !s.concept_store_checked().map_err(ai_err)?.get(name).is_some_and(|c| !c.examples.is_empty()) {
                 return Err(ai_err(format!("no remembered object called “{name}” with examples")));
             }
             return Ok(Later::Recompute);
@@ -235,6 +231,115 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         _ => {}
     }
     Ok(Later::Nothing)
+}
+
+/// Most people `mask.addPeople` takes at once.
+const MAX_PEOPLE_PICKED: usize = 64;
+
+/// The person entries of `mask.addPeople` as `mask.add` People params (`person`, or `who` with person 0).
+fn people_picked(p: &Value) -> Result<Vec<Value>> {
+    let c = "mask.addPeople";
+    let list = match p.get("people") {
+        None | Some(Value::Null) => return Ok(vec![json!({"person": 0})]),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad(c, "`people` is a list of person numbers or {name}")),
+    };
+    if list.len() > MAX_PEOPLE_PICKED {
+        return Err(bad(c, format!("at most {MAX_PEOPLE_PICKED} people at once")));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for v in list {
+        let one = match v {
+            Value::Number(n) => {
+                let n = n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(c, "a person number is 0 or more"))?;
+                json!({"person": n})
+            }
+            Value::Object(o) if o.contains_key("name") || o.contains_key("role") => json!({"person": 0, "who": v}),
+            _ => return Err(bad(c, "each of `people` is a person number or {name}")),
+        };
+        if !out.contains(&one) {
+            out.push(one);
+        }
+    }
+    // everyone covers each person picked with it
+    if out.is_empty() || out.iter().any(|o| o == &json!({"person": 0})) {
+        return Ok(vec![json!({"person": 0})]);
+    }
+    Ok(out)
+}
+
+/// `mask.addPeople`: masks from the people and parts picked, as one mask or a mask for each.
+fn add_people(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "mask.addPeople";
+    let people = people_picked(p)?;
+    let parts: Vec<Value> = match p.get("parts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().filter(|v| v.as_str() != Some("Entire Person")).cloned().collect(),
+        Some(_) => return Err(bad(c, "`parts` is a list of People parts")),
+    };
+    let separate = bool_or(p, "separate", false);
+    // each new mask: its components' shapes
+    let mut groups: Vec<Vec<MaskShape>> = Vec::new();
+    let shape = |who: &Value, parts: Vec<Value>| {
+        let mut q = who.clone();
+        q["parts"] = Value::Array(parts);
+        shape_from("people", &q, c)
+    };
+    if separate {
+        for who in &people {
+            if parts.is_empty() {
+                groups.push(vec![shape(who, Vec::new())?]);
+            }
+            for part in &parts {
+                groups.push(vec![shape(who, vec![part.clone()])?]);
+            }
+        }
+    } else {
+        groups.push(people.iter().map(|who| shape(who, parts.clone())).collect::<Result<_>>()?);
+    }
+    let photo = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let have = s.develop_of(photo).map_or(0, |d| d.masks.len());
+    if have.saturating_add(groups.len()) > MAX_MASKS {
+        return Err(bad(c, format!("a photo holds at most {MAX_MASKS} masks ({have} already, {} more asked)", groups.len())));
+    }
+    if groups.iter().any(|g| g.len() > MAX_MASK_COMPONENTS) {
+        return Err(bad(c, format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+    }
+    let mut recompute = false;
+    for shape in groups.iter_mut().flatten() {
+        recompute |= matches!(resolve_ai(s, shape, c)?, Later::Recompute);
+    }
+    let adjust = super::mask_effects::new_mask_adjust(s, "people");
+    let mut next = s.next_mask_id_here();
+    let mut ids: Vec<u32> = Vec::new();
+    let out = masks_edit(s, c, "Add Masks", |masks, active| {
+        for components in groups {
+            while masks.iter().any(|m| m.id == next) {
+                next = next.checked_add(1).ok_or_else(|| bad(c, "no mask id left"))?;
+            }
+            let feather = components.first().map_or(0.0, default_feather);
+            masks.push(Mask {
+                id: next,
+                name: format!("Mask {next}"),
+                components: components
+                    .into_iter()
+                    .map(|shape| MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape })
+                    .collect(),
+                adjust,
+                feather,
+                ..Default::default()
+            });
+            ids.push(next);
+        }
+        *active = ids.first().copied();
+        Ok(())
+    })?;
+    if recompute {
+        s.want_missing_masks(photo);
+    }
+    let mut out = out;
+    out["masks"] = json!(ids);
+    Ok(out)
 }
 
 /// Queue what a new AI component (component `comp` of mask `mask`) still needs.
@@ -278,10 +383,15 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 
 /// A mask selects nothing when it has no components, or every component is a brush without a stroke.
 pub(crate) fn mask_is_empty(m: &Mask) -> bool {
-    m.components.iter().all(|c| matches!(&c.shape, MaskShape::Brush { strokes, .. } if strokes.is_empty()))
+    m.components.iter().all(|c| match &c.shape {
+        MaskShape::Brush { strokes, .. } => strokes.is_empty(),
+        // a path outlines nothing until it has three points
+        MaskShape::Path { nodes, .. } => nodes.len() < 3,
+        _ => false,
+    })
 }
 
-fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+pub(super) fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let before = d.masks.clone();
@@ -296,7 +406,11 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     }
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
-    s.set_develop(id, d, label)?;
+    s.note_masks_gone(id, &before, &d.masks);
+    // (an edit that changes nothing, such as a pin of an Object or Prompt mask moved by key, is no undo step)
+    if d.masks != before {
+        s.set_develop(id, d, label)?;
+    }
     s.active_mask = active;
     Ok(json!({"activeMask": active}))
 }
@@ -363,7 +477,7 @@ pub(crate) fn mask_id_param(p: &Value, c: &str) -> Result<Option<u32>> {
     }
 }
 
-fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
+pub(super) fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
     mask_id_param(p, c)?.or(active).ok_or_else(|| bad(c, "no mask selected (give `id`)"))
 }
 
@@ -418,7 +532,7 @@ fn mixer_values(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
         .collect()
 }
 
-fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
+pub(super) fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
     masks.iter().position(|m| m.id == id).ok_or_else(|| bad(c, format!("no mask {id}")))
 }
 
@@ -545,7 +659,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|path|lasso|sky|subject|background|landscape|luminanceRange|colorRange|object|prompt, ...shape params (landscape: class sky|water|vegetation|mountains|architecture|natural ground|artificial ground, loose names like building, sand or road work; the last four need the EoMT scene model, else ModelMissing) (start/end, center/rx/ry/angle/feather, lo/hi…; path: points [[x,y],…] corner anchors or nodes [{at, h_in?, h_out?}], feather? 0..100, grow? -100..100, density? 0..100; lasso: points, a freehand trace smoothed into anchors, tolerance?; object: points/exclude [[x,y],…]; prompt: text; concept: name (a remembered object, found on each photo); people: person? (0 everyone, n the n-th from the left), parts? [Entire Person|Face Skin|Body Skin|Eyebrows|Eye Sclera|Iris and Pupil|Eyes|Lips|Teeth|Hair|Clothes], who? {name}|{role}; object/prompt/people: seg? a stored segmentation, no model needed), name?}: AI kinds need the SAM 3 model; a People mask of the eyebrows alone starts with Feather 30; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -563,11 +677,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
                     return Ok(json!({"pending": true}));
                 }
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 // the next-mask settings (what was dialed in with no mask selected)
                 let adjust = super::mask_effects::new_mask_adjust(s, &kind);
                 let feather = default_feather(&shape);
                 let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
+                    if masks.len() >= MAX_MASKS {
+                        return Err(bad("mask.add", format!("a photo holds at most {MAX_MASKS} masks")));
+                    }
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
@@ -581,6 +698,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 })?;
                 queue_later(s, later, next, 0, out)
             }
+        ),
+        cmd!(
+            "mask.addPeople",
+            "Create Masks from Selected People",
+            [],
+            None,
+            "{people?: [n (the n-th person from the left; 0 everyone) | {name} | {role}, …] (none: everyone), parts?: [People part, …] (none: Entire Person), separate?: bool}: one mask selecting every chosen person and part (one Add component per person), or with `separate` a mask for each chosen person and part → {activeMask, masks: [id, …]}; the first new mask is selected and the whole lot is one undo step",
+            has_active,
+            add_people
         ),
         cmd!(
             "mask.addComponent",
@@ -609,6 +735,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
+                    if masks[i].components.len() >= MAX_MASK_COMPONENTS {
+                        return Err(bad("mask.addComponent", format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+                    }
                     masks[i].components.push(MaskComponent { anchor: None, name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
@@ -637,7 +766,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a ⇧-click line goes on from one click, not a gesture in parts or a live update
                 let connect = bool_or(p, "connect", false) && new.len() == 1 && !again;
                 let mut connected = false;
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let want = mask_id_param(p, "mask.brushStroke")?.or(s.active_mask);
                 // (the next-mask settings are used up only when a new mask is made)
                 let exists = want.is_some_and(|m| s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.iter().any(|x| x.id == m)));
@@ -1125,6 +1254,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objectModelInUse": g.object_model_in_use(),
                     "sceneModel": g.scene_model().key(),
                     "sceneModelInUse": g.scene_model_in_use(),
+                    "fillModel": g.fill_model().key(),
+                    "fillModelInUse": g.fill_model_in_use(),
                     "models": g.model_status(),
                 }))
             }
@@ -1134,7 +1265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Model",
             [],
             None,
-            "{id: sam3|subject|sam2|scene|depth, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{id: sam3|subject|sam2|scene|depth|migan|lama, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "ai.models.download";
@@ -1203,6 +1334,21 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            query "ai.models.setFillModel",
+            "Set Content-Aware Model",
+            [],
+            None,
+            "{model: migan|lama}: which network fills Remove's Content-Aware spots: MI-GAN (MIT; the default, fetched on first use, ai.models.download {\"id\": \"migan\"}) or LaMa (Apache-2.0, larger and slower; ai.models.download {\"id\": \"lama\"}). LaMa chosen but not installed: MI-GAN stands in. → {fillModel, fillModelInUse: migan|lama|smooth}",
+            super::always,
+            |s, p| {
+                let c = "ai.models.setFillModel";
+                let v = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(c, "missing `model` (migan or lama)"))?;
+                let m = crate::segment::models::FillModel::parse(v).ok_or_else(|| bad(c, format!("unknown model `{v}` (migan or lama)")))?;
+                s.segmenter.set_fill_model(m).map_err(ai_err)?;
+                Ok(json!({"fillModel": m.key(), "fillModelInUse": s.segmenter.fill_model_in_use()}))
+            }
+        ),
+        cmd!(
             "mask.refine",
             "Refine Mask Edges",
             [],
@@ -1252,7 +1398,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     Ok(clamp_local(a))
                 };
                 // no mask selected (nor named), a tool armed or not: the settings for the next new mask
-                if s.active_mask.is_none() && p.get("id").and_then(Value::as_u64).is_none() {
+                // (a selection that names no mask any more, after an undo, counts as none)
+                let selected = s.active().and_then(|photo| s.develop_of(photo)).is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
+                // (an `id` that is not a mask id is an error, never "no id": the next mask's settings are not set by it)
+                if !selected && mask_id_param(p, "mask.adjust")?.is_none() {
                     s.mask_next = merged(s.mask_next)?;
                     s.mask_next_set = true;
                     return Ok(json!({"next": s.mask_next}));
@@ -1604,12 +1753,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let mid = mask_id(p, s.active_mask, "mask.duplicate")?;
                 let invert = bool_or(p, "invert", false);
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let label = if invert { "Duplicate and Invert Mask" } else { "Duplicate Mask" };
                 masks_edit(s, "mask.duplicate", label, |masks, active| {
                     let i = find(masks, mid, "mask.duplicate")?;
                     let mut m = masks[i].clone();
                     m.id = next;
+                    // (the copy is a mask of its own: sharing the original's link would make an edit or a delete of
+                    // the copy reach the original's counterparts on the other photos; Auto Sync links the copy afresh)
+                    m.link.clear();
                     m.name = format!("{} copy", m.name);
                     if invert {
                         m.invert = !m.invert;
@@ -1721,12 +1873,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                     generated: None,
                     auto: None,
+                    selection: None,
                 };
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 // a brushed Remove stroke is rebuilt from its surroundings (no single source fits it)
                 let synthesised = spot.mode == SpotMode::Remove && lcc_pipeline::spots::brushed(&spot);
-                if spot.source_offset.is_none() && !synthesised && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat) {
+                if spot.source_offset.is_none()
+                    && !synthesised
+                    && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat | SpotMode::Cable)
+                {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
@@ -1734,6 +1890,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let n = dd.spots.len();
                 s.set_develop(id, dd, "Remove")?;
                 s.active_spot = Some(n - 1);
+                s.spot_picked = None;
                 Ok(json!({"index": n - 1}))
             }
         ),
@@ -1744,6 +1901,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some(_) => return Err(bad("spot.select", "no such spot")),
                 None => None,
             };
+            s.spot_picked = s.active_spot;
             Ok(json!({"activeSpot": s.active_spot}))
         }),
         cmd!(
@@ -1751,7 +1909,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), keepSource?: bool (with `move`: the source stays where it is on the photo), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1764,14 +1922,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let before = s.develop_of(id).unwrap_or_default();
                 let mut dd = (*before).clone();
                 let sp = dd.spots.get_mut(i).ok_or_else(|| bad(c, "no such spot"))?;
-                // a generated fill is paid for and fits only the stroke it was made for: its spot is not moved or
-                // resized (a brush size or a nudge meant for the next stroke hid it, test note 5)
-                if sp.shown_gen().is_some() && (p.get("move").is_some() || p.get("size").is_some()) {
+                // a generated fill is paid for and fits only the stroke it was made for: its spot is not resized (a
+                // brush size meant for the next stroke hid it, test note 5). Moving it is allowed: the fill then
+                // shows as stale (Put Back or Generate again) and is never generated again on its own
+                if sp.shown_gen().is_some() && p.get("size").is_some() {
                     return Err(bad(c, GENERATED_STAYS));
                 }
                 if let Some(d) = point(p, "move") {
                     sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                    // the source moves along (its offset is relative to the target)
+                    // the source moves along (its offset is relative to the target) unless it is to stay put
+                    if bool_or(p, "keepSource", false)
+                        && let Some(o) = sp.source_offset
+                    {
+                        sp.source_offset = Some(Point::new(o.x - d.x, o.y - d.y));
+                    }
                 }
                 if let Some(o) = point(p, "source") {
                     sp.source_offset = Some(o);
@@ -1849,11 +2013,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 spots.remove(i);
                 Ok(())
             })?;
-            s.active_spot = match s.active_spot {
+            let after = |a: Option<usize>| match a {
                 Some(a) if a == i => None,
                 Some(a) if a > i => Some(a - 1),
                 a => a,
             };
+            s.active_spot = after(s.active_spot);
+            s.spot_picked = after(s.spot_picked);
             ok()
         }),
         // ---- Red eye / pet eye

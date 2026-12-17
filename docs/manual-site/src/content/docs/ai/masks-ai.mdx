@@ -58,13 +58,14 @@ Open **Masks** and pick a tile. Only masks that use **Subject** run the subject 
 - **Subject** and **Background** use the downloadable BiRefNet_lite matte when installed; otherwise a built-in whole-photo analysis. A raw that carries its own person mattes (for example iPhone ProRAW) uses those.
 - **Sky** uses a built-in colour analysis, the file's sky matte when it has one, or the optional EoMT model (Settings ▸ AI Models ▸ Sky, Landscape and People masks use).
 - Partial: measured only on synthetic demo scenes (Sky 0.79 overlap, Subject 0.88 with the built-in analysis). Calm seas under sunset skies, aurora and a sea the same blue as the sky are weak cases. BiRefNet_lite reads sharp synthetic bokeh as objects. Real-photo accuracy is unmeasured.
-- Subject and Background run on the graphics card the first time (about 2 s per photo during an export on a recent card, about 14 s on the processor when no card can run them). The result is kept with the library (a `subject-masks` folder beside it), so an export, Build Previews and the next session reuse the subject a preview found. Several photos find their subjects at once. Each kept subject takes about 3 MB. The folder keeps room for every photo in the library (at least 512 MB); past that, the subjects used least recently make way first, and the photo on screen keeps its subject.
+- Subject and Background run on the graphics card the first time (about 2 s per photo during an export on a recent card, about 14 s on the processor when no card can run them; on a Mac about 1.3 s on an M4 Max and 4 s on an M4). The result is kept with the library (a `subject-masks` folder beside it), so an export, Build Previews and the next session reuse the subject a preview found. Several photos find their subjects at once. Each kept subject takes about 3 MB. The folder keeps room for every photo in the library (at least 512 MB); past that, the subjects used least recently make way first, and the photo on screen keeps its subject.
 
 ## People
 
 <Shot name="ai-mask-people" menu="Masks in the dock, then People" alt="The People picker: Everyone, then the parts to select" />
 
-- Pick **Everyone** or one person found on the photo (by name when faces are named), then the parts: Entire Person, Face Skin, Body Skin, Hair, Clothes, Eyebrows, Eye Sclera, Iris and Pupil, Lips, Teeth.
+- Pick **Everyone** or any of the people found on the photo (click a person again to leave them out) (by name when faces are named), then the parts: Entire Person, Face Skin, Body Skin, Hair, Clothes, Eyebrows, Eye Sclera, Iris and Pupil, Lips, Teeth.
+- With more than one person or part picked, **Create Mask** makes one mask that selects them all. Tick **Create N separate masks** to get a mask for each person and part instead (two people and their Hair and Lips make four masks), each with its own sliders. One **Undo** takes them all away.
 - A mask of the eyebrows alone starts with **Feather** at 30, so the brows blend in; set it back to 0 for a hard edge.
 - Needs the MediaPipe people and face models. Without them, the file's own mattes or the Subject analysis stand in.
 - A People mask that finds nobody selects nothing. A mask can name who it is about, so presets and Sync follow the right person on other photos ([Faces](../faces/)).
