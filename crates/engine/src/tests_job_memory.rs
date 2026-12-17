@@ -208,3 +208,12 @@ fn the_override_command_sets_clears_and_refuses_bad_figures() {
     }
     assert!(s.execute("library.memory", &serde_json::json!({})).unwrap()["jobs"]["pool"].as_u64().is_some_and(|b| b > 0));
 }
+
+#[test]
+fn a_need_one_byte_over_reads_as_more_than_what_is_given() {
+    assert_eq!([0, 1, MIB, MIB + 1].map(needed_mb), [0, 1, 1, 2]);
+    let ledger = MemoryLedger::new();
+    let no = ledger.try_claim(JobClass::Render, 512 * MIB + 1, "job", &desktop(16), Some(512 * MIB)).unwrap_err();
+    let text = refusal_message("this sheet", "select fewer photos", &no);
+    assert!(text.contains("about 513 MB") && text.contains("give it 512 MB"), "{text}");
+}

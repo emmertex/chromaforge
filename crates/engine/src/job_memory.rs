@@ -273,6 +273,12 @@ fn refusal(class: JobClass, need: u64, grant: Grant, claimed: u64, machine: &Mac
     Refusal { needed: need, granted: grant.bytes, basis: grant.basis, holder, advice }
 }
 
+/// `bytes` needed, in whole megabytes, rounded up: what is given is rounded down, so a refusal never reads as if the
+/// two were the same.
+pub fn needed_mb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
 /// What a refusal says to someone reading it: how much `what` needs, what it can have and why, and what to do
 /// (`shrink` is the job's own way to need less). A program reads the [`Refusal`] instead.
 pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
@@ -295,7 +301,7 @@ pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
     format!(
         "{what} needs about {} MB of renders (this computer can give it {} MB{why}): {shrink}, {close}or set {}=<GiB> (or run \
          app.jobMemoryOverride) to allow more",
-        mb(refusal.needed),
+        needed_mb(refusal.needed),
         mb(refusal.granted),
         lcc_brand::env_var(RENDER_MEMORY_ENV)
     )

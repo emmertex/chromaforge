@@ -5927,7 +5927,7 @@ pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<S
     let mb = |bytes: u64| bytes >> 20;
     let mut lines = vec![crate::i18n::tr_format!(
         "This needs about {needed} MB of memory. This computer can give it {granted} MB.",
-        needed = mb(refusal.needed),
+        needed = lcc_engine::job_memory::needed_mb(refusal.needed),
         granted = mb(refusal.granted)
     )];
     match (refusal.holder, refusal.basis) {
