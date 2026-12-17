@@ -2387,6 +2387,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/pick.rs::poll::toast::·",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/pick.rs::poll::toast_error::<e>",
    "class": "failure"
   },

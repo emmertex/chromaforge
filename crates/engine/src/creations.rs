@@ -279,28 +279,39 @@ fn render_width() -> usize {
 /// Disk left free beside a job's scratch files.
 const DISK_SPARE: u64 = 1 << 30;
 
-/// The scratch space a job needs and the space there is, where keeping its renders under `root` would let this
-/// computer do it and holding them would not.
-fn spill_offer(
+/// Whether keeping a job's renders on disk would let this computer do it.
+#[derive(Debug, PartialEq)]
+enum Disk {
+    /// It would: the scratch space needed and the space there is.
+    Offer { scratch: u64, free: u64 },
+    /// It would, but the disk hasn't the room.
+    NoRoom { scratch: u64, free: u64 },
+    /// It wouldn't (or there is nowhere to put the files).
+    NoUse,
+}
+
+/// What the disk can do for a job that memory can't hold; `free_space` is [`lcc_sysmem::free_disk_space`].
+fn disk_for(
     doc: &Document,
     dpi: f32,
     depth: OutputDepth,
     output: JobOutput,
     budget: &JobBudget,
     root: Option<&std::path::Path>,
-) -> Option<(u64, u64)> {
+    free_space: &dyn Fn(&std::path::Path) -> Option<u64>,
+) -> Disk {
     if depth != OutputDepth::U8 || matches!(output, JobOutput::Raster { .. }) {
-        return None;
+        return Disk::NoUse;
     }
-    let root = root?;
+    let Some(root) = root else { return Disk::NoUse };
     let (memory, scratch) = spill_need(doc, dpi, output);
     if memory >= render_need(doc, dpi, depth, output) || !budget.ledger.fits(JobClass::Render, memory, &budget.machine, budget.override_bytes) {
-        return None;
+        return Disk::NoUse;
     }
     // what a job that was cut off left doesn't count against this one
     crate::spill::sweep(root);
-    let free = lcc_sysmem::free_disk_space(root)?;
-    (scratch.saturating_add(DISK_SPARE) <= free).then_some((scratch, free))
+    let Some(free) = free_space(root) else { return Disk::NoUse };
+    if scratch.saturating_add(DISK_SPARE) <= free { Disk::Offer { scratch, free } } else { Disk::NoRoom { scratch, free } }
 }
 
 /// [`precheck_job`] for a job that can keep its renders on disk: `Ok(true)` to do so (`asked`, and it helps),
@@ -316,13 +327,18 @@ pub fn precheck_print(
 ) -> std::result::Result<bool, PrepareError> {
     match precheck_job(doc, dpi, depth, output, budget) {
         Ok(()) => Ok(false),
-        Err(PrepareError::Refusal(mut refusal)) => match spill_offer(doc, dpi, depth, output, budget, root) {
-            Some(_) if asked => Ok(true),
-            Some((scratch_bytes, free_bytes)) => {
-                refusal.advice.push(crate::refusal::Advice::UseDisk { scratch_bytes, free_bytes });
+        Err(PrepareError::Refusal(mut refusal)) => match disk_for(doc, dpi, depth, output, budget, root, &lcc_sysmem::free_disk_space) {
+            Disk::Offer { .. } if asked => Ok(true),
+            Disk::Offer { scratch, free } => {
+                refusal.advice.push(crate::refusal::Advice::UseDisk { scratch_bytes: scratch, free_bytes: free });
                 Err(PrepareError::Refusal(refusal))
             }
-            None => Err(PrepareError::Refusal(refusal)),
+            Disk::NoRoom { scratch, free } if asked => Err(PrepareError::Failed(format!(
+                "keeping the renders on disk needs {} MB of free space beside the spare and there is {} MB: free some, or print fewer photos",
+                crate::job_memory::needed_mb(scratch),
+                free >> 20
+            ))),
+            Disk::NoRoom { .. } | Disk::NoUse => Err(PrepareError::Refusal(refusal)),
         },
         Err(e) => Err(e),
     }
@@ -722,11 +738,19 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         show_guides: p.get("guides").and_then(Value::as_bool).unwrap_or(false),
         ..RenderOptions::default()
     };
+    let as_bad = |e: EngineError| match e {
+        EngineError::Other(msg) => bad(c, msg),
+        e => e,
+    };
+    // (only a print to PDF uses it, but a wrong value is an error everywhere)
+    let asked = spill_asked(p).map_err(as_bad)?;
+    check_photos(s, &doc).map_err(|e| bad(c, e))?;
+    // one reading of the machine, for the check and the claim
+    let budget = JobBudget::here(s.job_memory_override, None);
     // a large print is asked about, once the computer is known to hold it (books have their own page limit)
     let mut spill = false;
     if kind == CreationKind::Print {
         let pdf = path.to_ascii_lowercase().ends_with(".pdf");
-        let budget = JobBudget::here(s.job_memory_override, None);
         let (at, output) = if pdf {
             (dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI), JobOutput::Pdf)
         } else {
@@ -735,13 +759,8 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let destination = if pdf { lcc_print::job::Destination::Pdf } else { lcc_print::job::Destination::Jpeg };
         let named = p.get("ids").is_some() || p.get("document").is_some() || !s.selection.ids.is_empty();
         let basis = if named { SelectionBasis::Selection } else { SelectionBasis::AllVisible };
-        let as_bad = |e: EngineError| match e {
-            EngineError::Other(msg) => bad(c, msg),
-            e => e,
-        };
         let review = review_of(s, &doc, at, destination, 1, basis);
         if pdf {
-            let asked = spill_asked(p).map_err(as_bad)?;
             spill = precheck_print(&doc, at, OutputDepth::U8, output, &budget, s.scratch_dir.as_deref(), asked).map_err(|e| render_refused(c, e))?;
         } else if review.is_some() {
             precheck_job(&doc, at, OutputDepth::U8, output, &budget).map_err(|e| render_refused(c, e))?;
@@ -755,7 +774,6 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let mut settings = lcc_print::PrintSettings::default();
         settings.job.dpi = dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI);
         settings.options.crop_marks = p.get("cropMarks").and_then(Value::as_bool).unwrap_or(false);
-        let budget = JobBudget::here(s.job_memory_override, None);
         let prepared = match s.scratch_dir.clone().filter(|_| spill) {
             Some(root) => prepare_jobs_on_disk(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render", &root),
             None => prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render"),
@@ -776,7 +794,6 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         return Err(bad(c, format!("dpi must be at most {} for JPEG and PNG pages", lcc_layout::render::MAX_DPI)));
     }
     let format = if path.to_ascii_lowercase().ends_with(".png") { ExportFormat::Png } else { ExportFormat::Jpeg };
-    let budget = JobBudget::here(s.job_memory_override, None);
     let (pages, warning, _claim) = render_document(s, &doc, &opt, &budget).map_err(|e| render_refused(c, e))?;
     // every file is checked before the first is written: a page numbered onto an original leaves no partial set
     let targets = page_paths(path, pages.len(), 3, None);
@@ -1136,10 +1153,26 @@ fn prepare_contact_sheet_within(s: &mut Session, p: &Value, budget: &JobBudget) 
     Ok(ContactSheetWork { doc, settings, prepared, photos })
 }
 
+/// Refuses a layout naming a photo the library doesn't have, before anything is asked about the job.
+fn check_photos(s: &Session, doc: &Document) -> std::result::Result<(), String> {
+    for cell in doc.pages.iter().flat_map(|p| &p.cells) {
+        if let CellKind::Photo(p) = &cell.kind
+            && let Some(key) = &p.photo
+        {
+            let id = key.parse::<u64>().map_err(|_| format!("{key:?} is not a photo id"))?;
+            if s.catalog.photo(PhotoId(id)).is_none() {
+                return Err(format!("no photo {key}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Lays the sheet out, refuses it where the computer can't hold it, and asks about a large one. The last figure says
 /// to keep its renders on disk.
 fn admit_contact_sheet(s: &mut Session, p: &Value, budget: &JobBudget) -> Result<(Document, lcc_print::PrintSettings, usize, bool)> {
     let (doc, settings, photos) = lay_out_contact_sheet(s, p).map_err(EngineError::Other)?;
+    check_photos(s, &doc).map_err(EngineError::Other)?;
     let root = s.scratch_dir.as_deref();
     let spill = precheck_print(&doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, budget, root, spill_asked(p)?)
         .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
@@ -1771,6 +1804,52 @@ mod tests {
         assert!(spill_need(&turned, 40.0, pdf).0 >= render_need(&turned, 40.0, u8_, pdf));
     }
 
+    /// The disk's room is the need and 1 GiB to spare; asked for without it, the reason is given.
+    #[test]
+    fn the_disk_needs_room_to_spare() {
+        let s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lc-spill-room");
+        let (doc, _) = sheet_of(&s, 24, false);
+        let need = render_need(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf);
+        let scratch = spill_need(&doc, 40.0, JobOutput::Pdf).1;
+        let budget = JobBudget { override_bytes: Some(need - 1), ..roomy() };
+        let with = |free: u64| disk_for(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| Some(free));
+        assert_eq!(with(scratch + DISK_SPARE), Disk::Offer { scratch, free: scratch + DISK_SPARE });
+        assert_eq!(with(scratch + DISK_SPARE - 1), Disk::NoRoom { scratch, free: scratch + DISK_SPARE - 1 });
+        let unknown = disk_for(&doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &budget, Some(dir.path()), &|_| None);
+        assert_eq!(unknown, Disk::NoUse);
+        // weighing the disk clears what a cut-off job left
+        let left = dir.join("spill-1-0");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("lock"), b"").unwrap();
+        with(0);
+        assert!(!left.exists());
+    }
+
+    /// Nothing is asked about a photo that isn't there, and a wrong `spill` is an error whatever is rendered.
+    #[test]
+    fn a_render_that_cannot_run_is_refused_before_it_is_asked_about() {
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lc-render-order");
+        let gone = vec![u64::MAX; 201];
+        for (command, name, params) in [
+            ("export.contactSheet", "c.pdf", json!({"ids": gone, "columns": 1, "rows": 1})),
+            ("print.render", "p.pdf", json!({"ids": gone, "template": "1 Large, Letter"})),
+            ("print.render", "p.jpg", json!({"ids": gone, "template": "1 Large, Letter"})),
+        ] {
+            let mut p = params.clone();
+            p["path"] = json!(dir.join(name).to_string_lossy());
+            let e = s.execute(command, &p).unwrap_err();
+            assert!(e.to_string().contains("no photo"), "{command} {name}: {e}");
+        }
+        let id = s.catalog.photos().next().unwrap().id.0;
+        for name in ["p.pdf", "p.jpg"] {
+            let p = json!({"ids": [id], "template": "1 Large, Letter", "dpi": 40, "path": dir.join(name).to_string_lossy(), "spill": "yes"});
+            let e = s.execute("print.render", &p).unwrap_err();
+            assert!(e.to_string().contains("`spill`"), "{name}: {e}");
+        }
+    }
+
     /// The commands: a script is told of the disk in the refusal, takes it with `spill`, and nothing is left.
     #[test]
     fn a_script_takes_the_disk_it_is_offered() {
@@ -1794,7 +1873,7 @@ mod tests {
             let advice = e.wire_data().unwrap()["advice"].to_string();
             assert!(advice.contains("useDisk") && advice.contains("scratchBytes"), "{command}: {advice}");
             p["spill"] = json!("yes");
-            assert!(s.execute(command, &p).is_err(), "{command}");
+            assert!(s.execute(command, &p).is_err_and(|e| e.to_string().contains("`spill`")), "{command}");
             assert!(!path.exists(), "{command}");
             p["spill"] = json!(true);
             s.execute(command, &p).unwrap();

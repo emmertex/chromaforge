@@ -525,6 +525,19 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)").into()),
         None => book.settings.kind,
     };
+    let refused =
+        |e: lcc_engine::creations::PrepareError| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages"));
+    // whether this computer can hold it, before a file name is asked for
+    #[cfg(not(target_arch = "wasm32"))]
+    let (layout, output, dpi, budget) = {
+        let layout = lcc_book::layoutdoc::to_layout(&book);
+        // (both kinds draw every page as a picture, a PDF with its bleed)
+        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
+        let budget = JobBudget::here(app.session.job_memory_override, None);
+        let dpi = book.settings.resolution as f32;
+        lcc_engine::creations::precheck_job(&layout, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
+        (layout, output, dpi, budget)
+    };
     let path = match p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         Some(s) => s.to_string(),
         None => {
@@ -547,14 +560,11 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let layout = lcc_book::layoutdoc::to_layout(&book);
-        // (both kinds draw every page as a picture, a PDF with its bleed)
-        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
-        let budget = JobBudget::here(app.session.job_memory_override, None);
-        let dpi = book.settings.resolution as f32;
-        let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export")
-            .map_err(|e| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages")))?;
+        let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
         let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
+        for warning in &warnings {
+            log::warn!("book export: {warning}");
+        }
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -1998,7 +2008,31 @@ mod tests {
         assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
         h.app.ui.dialog = None;
         assert!(!over.exists() && !with_status(|s| s.running));
+        // with no path, too: refused before a file name is asked for
+        let names = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, answer) = (names.clone(), dir.join("picked.pdf").to_string_lossy().into_owned());
+        h.app.services.picker = Some(Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+            Ok(rx)
+        }));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["dialog"], "jobRefusal");
+        assert_eq!(names.load(std::sync::atomic::Ordering::SeqCst), 0);
+        h.app.ui.dialog = None;
         h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+        // the warning of an export started from the save window is said
+        let largest = h.app.ui.book.book.clone();
+        run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
+        run(&mut h, "book.cell", json!({"zoom": 10}));
+        run(&mut h, "book.settings", json!({"resolution": 600}));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["waiting"], "dialog");
+        h.step();
+        let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(shown.contains("below the resolution"), "{shown:?}");
+        assert!(h.step_until(Duration::from_secs(120), |_| !with_status(|s| s.running)));
+        h.app.ui.book.book = largest;
+        h.app.services.picker = None;
 
         {
             let _gate = test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner);

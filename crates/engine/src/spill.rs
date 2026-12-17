@@ -108,9 +108,20 @@ pub fn sweep(root: &Path) -> usize {
     entries
         .filter_map(std::result::Result::ok)
         // (the entry's own type: a link is not followed)
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX)) && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_str().is_some_and(is_job_folder) && e.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|e| remove_if_stale(&e.path()))
         .count()
+}
+
+/// `spill-<process id>-<number>`, as [`Scratch::create`] names a job's folder; nothing else is touched.
+fn is_job_folder(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(PREFIX).and_then(|rest| rest.split_once('-')).is_some_and(|(process, number)| digits(process) && digits(number))
+}
+
+/// Removes a job's folder, saying so where it can't.
+fn remove(dir: &Path) -> bool {
+    std::fs::remove_dir_all(dir).inspect_err(|e| log::warn!("could not remove old scratch files in {}: {e}", dir.display())).is_ok()
 }
 
 /// Removes one job's folder if its job is over.
@@ -118,10 +129,10 @@ fn remove_if_stale(dir: &Path) -> bool {
     match File::options().read(true).write(true).open(dir.join(LOCK)) {
         // (a lock another handle holds, in this process or another, can't be taken; ours is kept until the folder
         // is gone, so that a job just making it can't take it in between)
-        Ok(lock) => lock.try_lock().is_ok() && std::fs::remove_dir_all(dir).is_ok(),
+        Ok(lock) => lock.try_lock().is_ok() && remove(dir),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let old = std::fs::metadata(dir).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED_AFTER));
-            old && std::fs::remove_dir_all(dir).is_ok()
+            old && remove(dir)
         }
         Err(_) => false,
     }
@@ -182,6 +193,35 @@ mod tests {
         assert!(!dead.exists());
         assert!(live.dir.exists() && young.exists() && other.exists() && root.join("spill-file").exists());
         assert_eq!(sweep(&tmp.join("nowhere")), 0);
+    }
+
+    #[test]
+    fn only_folders_named_as_jobs_name_them_are_jobs() {
+        for job in ["spill-1-0", "spill-999999999-12"] {
+            assert!(is_job_folder(job), "{job}");
+        }
+        for other in ["spill-", "spill-1", "spill-1-", "spill--1", "spill-1-2-3", "spill-old-project", "spill-1-a", "keep", "xspill-1-0"] {
+            assert!(!is_job_folder(other), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_follows_no_link_and_takes_a_lockless_folder_only_once_old() {
+        let tmp = lcc_testkit::TempDir::new("lc-spill-links");
+        let root = tmp.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(LOCK), b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("spill-1-0")).unwrap();
+        let old = root.join("spill-1-1");
+        std::fs::create_dir(&old).unwrap();
+        let past = std::time::SystemTime::now() - ABANDONED_AFTER - std::time::Duration::from_secs(60);
+        File::open(&old).unwrap().set_modified(past).unwrap();
+        assert_eq!(sweep(&root), 1);
+        assert!(!old.exists());
+        assert!(elsewhere.join(LOCK).exists() && root.join("spill-1-0").exists());
     }
 
     #[cfg(unix)]

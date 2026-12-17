@@ -648,3 +648,40 @@ fn button_text(h: &mut Headless, id: &str) -> String {
         })
         .collect()
 }
+
+/// A job needing both the disk and a yes: the refusal, then the question, then the save window, and the answers hold.
+#[test]
+fn a_large_job_keeps_the_disk_through_the_question_and_the_save_window() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(180);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-chain");
+    h.app.session.scratch_dir = Some(dir.join("scratch"));
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72}}})).unwrap();
+    let ids: Vec<_> = h.app.session.catalog.photos().take(24).map(|p| p.id).collect();
+    h.app.session.selection.ids = ids.iter().copied().cycle().take(201).collect();
+    let answer = dir.join("chain.pdf").to_string_lossy().into_owned();
+    h.app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let needed = h.app.run_typed("printui.print", json!({})).unwrap_err().data.unwrap()["needed"].as_u64().unwrap();
+    let short = (needed - 1024 * 1024) as f64 / f64::from(1 << 30);
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": short})).unwrap();
+
+    assert_eq!(h.app.run("printui.print", json!({})).unwrap()["dialog"], "jobRefusal");
+    for dialog in ["refusal", "review"] {
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true, "{dialog}");
+        h.step();
+        if dialog == "refusal" {
+            assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "{:?}", h.app.ui.dialog);
+        }
+    }
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.print.last.as_ref().unwrap()["pages"], 201);
+    assert!(dir.join("chain.pdf").exists() && dir.join("scratch").exists());
+}
