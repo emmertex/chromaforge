@@ -1,4 +1,4 @@
-//! Each catalog's window configuration: how its windows were left (Primary's size, place, zoom, screen mode; the
+//! Each catalog's window configuration: how its windows were left (Primary's size, place, screen mode; the
 //! Secondary Display's too, plus whether it was open and what it showed), saved with the catalog and restored on open.
 //! Kept in the catalog's own settings (`catalog-settings.json`, [`lcc_catalog::library::CatalogSettings::windows`]), not
 //! `prefs.json`: that file counts in the catalog's backup mark, and a window moved is not a change to back up.
@@ -349,7 +349,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
             Event::Settled { from, to } => {
                 log::info!("windows: displays settled: {} display(s)", to.displays());
                 let removed = from.as_ref().is_some_and(|from| to.displays() < from.displays());
-                display_set_changed(app, &to, removed);
+                display_set_changed(app, from.as_ref(), &to, removed);
             }
             Event::Nothing => {}
         }
@@ -414,7 +414,7 @@ fn restore_set(app: &mut LccApp) {
 /// most recently used). A set with none keeps the windows where they are, brought onto a display where the system left
 /// them out of reach, and a full screen on a display that is gone drops to Normal; the configuration of the set before
 /// is left as it was, and one is started for this set when the windows are next saved.
-fn display_set_changed(app: &mut LccApp, to: &Key, removed: bool) {
+fn display_set_changed(app: &mut LccApp, from: Option<&Key>, to: &Key, removed: bool) {
     app.catalog_windows.records.touch(to);
     let displays = app.catalog_windows.displays.clone().unwrap_or_default();
     let count = to.displays();
@@ -422,7 +422,12 @@ fn display_set_changed(app: &mut LccApp, to: &Key, removed: bool) {
     let reachable = !out_of_reach(app.ui.window) && !(app.ui.second_window && out_of_reach(app.ui.second_display));
     let (was_primary, was_secondary) = app.catalog_windows.places;
     // (the system has already moved a window whose display went: where it was before says whether it was moved)
-    let lost = removed && (out_of_reach(was_primary) || out_of_reach(was_secondary));
+    // (the system re-arranges the displays that stay, so a window's old place may still overlap one of them: it was
+    // on a display that went when no display of the set it was on is left the same)
+    let on_a_gone_display =
+        |place: Option<WindowPlace>| place.and_then(|p| from?.display_under(p.position?, p.size)).is_some_and(|display| !to.has(&display));
+    let lost =
+        removed && (out_of_reach(was_primary) || out_of_reach(was_secondary) || on_a_gone_display(was_primary) || on_a_gone_display(was_secondary));
     if app.catalog_windows.displaced.is_none() {
         app.catalog_windows.peak = app.catalog_windows.peak.max(count);
     }
@@ -475,7 +480,7 @@ fn display_set_changed(app: &mut LccApp, to: &Key, removed: bool) {
 /// `place` moved onto a display of `displays` when it is out of reach of all of them.
 fn clamped(place: WindowPlace, displays: &[Display]) -> Option<WindowPlace> {
     let (position, size) = clamp_place(place.position?, place.size, displays)?;
-    Some(WindowPlace { size, position: Some(position), ..place })
+    Some(WindowPlace { size, position: Some(position) })
 }
 
 /// A catalog opened (or none is now): its configuration for the display set now, where it has one, becomes the

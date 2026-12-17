@@ -29,7 +29,7 @@ impl Drop for Scratch {
 }
 
 fn place(w: f32, h: f32, x: f32, y: f32) -> WindowPlace {
-    WindowPlace { size: [w, h], zoomed: false, position: Some([x, y]) }
+    WindowPlace { size: [w, h], position: Some([x, y]) }
 }
 
 /// The `ui.json` the app writes for `ui` (via `PrefsWriter`).
@@ -54,7 +54,7 @@ fn windows_of(dir: &std::path::Path) -> Option<Value> {
 #[test]
 fn every_window_field_survives_the_app_settings() {
     let mut ui = UiState {
-        window: Some(WindowPlace { size: [1500.0, 950.0], zoomed: true, position: Some([-1200.0, 40.0]) }),
+        window: Some(WindowPlace { size: [1500.0, 950.0], position: Some([-1200.0, 40.0]) }),
         screen_mode: ScreenMode::FullScreenHidePanels,
         // (smaller than the Primary's minimum: the Secondary has its own)
         second_display: Some(place(700.0, 500.0, 2600.0, 80.0)),
@@ -63,7 +63,7 @@ fn every_window_field_survives_the_app_settings() {
         ..UiState::default()
     };
     let back = read_file(file_of(&ui));
-    assert_eq!(back.window, ui.window, "the Primary's frame and zoom");
+    assert_eq!(back.window, ui.window, "the Primary's frame");
     assert_eq!(back.screen_mode, ScreenMode::FullScreenHidePanels, "its screen mode, all four kept as they are");
     assert_eq!(back.second_display, ui.second_display, "the Secondary's frame");
     assert!(back.second_window, "the Secondary open");
@@ -630,6 +630,62 @@ fn a_window_the_system_moved_off_a_display_that_went_goes_back_when_the_set_is_w
     assert_eq!(h.app.ui.window, Some(home), "the whole set is back: the window returns to its place on the right display");
 }
 
+/// A Secondary as wide as a display, left where it was when its display went: the system re-arranges the displays
+/// that stay, so its old place still overlaps one of them, though it was on the display that went.
+#[test]
+fn a_window_whose_old_place_overlaps_a_display_that_stayed_still_returns_with_its_display() {
+    let s = Scratch::new("overlap-after-rearrange");
+    let a = s.path("a");
+    let builtin = || display(0.0, 0.0, 1512.0, 982.0, true);
+    let left = || display(-1805.0, 982.0, 2560.0, 1440.0, false);
+    let right = || display(755.0, 982.0, 2560.0, 1440.0, false);
+    // (with the left one gone the system puts the right one at -529)
+    let right_moved = || display(-529.0, 982.0, 2560.0, 1440.0, false);
+    let mut h = app_with(&a, vec![builtin(), left(), right()]);
+    let primary = place(2560.0, 1440.0, 755.0, -1440.0);
+    let second = place(2560.0, 1412.0, -1805.0, -1440.0);
+    h.app.ui.window = Some(primary);
+    h.app.ui.second_display = Some(second);
+    h.app.ui.second_window = true;
+    run_for(&mut h, 1.1);
+    h.app.catalog_windows.set_displays(vec![builtin(), right_moved()]);
+    h.app.ui.window = Some(place(2560.0, 1440.0, -529.0, -1440.0));
+    run_for(&mut h, 1.6);
+    h.app.catalog_windows.set_displays(vec![builtin(), left(), right()]);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.second_host.move_to.or(h.app.ui.second_display), Some(second), "the Secondary goes back to its display");
+    assert_eq!(h.app.ui.window, Some(primary), "and the Primary to its");
+}
+
+/// Only the Secondary was on the display that went: the system leaves it overlapping a display that stayed, and the
+/// Primary, on the built-in display, stays put throughout.
+#[test]
+fn a_secondary_the_system_moved_returns_while_the_primary_on_the_built_in_display_stays() {
+    let s = Scratch::new("secondary-only");
+    let a = s.path("a");
+    let builtin = || display(0.0, 0.0, 1512.0, 982.0, true);
+    let left = || display(-1805.0, 982.0, 2560.0, 1440.0, false);
+    let right = || display(755.0, 982.0, 2560.0, 1440.0, false);
+    let right_moved = || display(-529.0, 982.0, 2560.0, 1440.0, false);
+    let mut h = app_with(&a, vec![builtin(), left(), right()]);
+    let primary = place(1300.0, 800.0, 100.0, 50.0);
+    let second = place(2560.0, 1412.0, -1805.0, -1440.0);
+    h.app.ui.window = Some(primary);
+    h.app.ui.second_display = Some(second);
+    h.app.ui.second_window = true;
+    run_for(&mut h, 1.1);
+    // the left display goes: the system puts the Secondary on the right one, which it re-arranges
+    h.app.catalog_windows.set_displays(vec![builtin(), right_moved()]);
+    let moved = place(2560.0, 1412.0, -529.0, -1440.0);
+    h.app.ui.second_display = Some(moved);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.ui.window, Some(primary), "the Primary, on a display that stayed as it was, is not moved");
+    h.app.catalog_windows.set_displays(vec![builtin(), left(), right()]);
+    run_for(&mut h, 1.6);
+    assert_eq!(h.app.second_host.move_to.or(h.app.ui.second_display), Some(second), "the Secondary goes back to its display");
+    assert_eq!(h.app.ui.window, Some(primary), "and the Primary is still where it was");
+}
+
 #[test]
 fn the_exit_save_writes_nothing_while_the_displays_are_changing() {
     let s = Scratch::new("exit");
@@ -672,4 +728,21 @@ fn a_catalog_opened_on_a_set_it_has_not_seen_brings_an_unreachable_window_onto_a
     window_config::apply_at_launch(&mut ui, &a, Some(&[main_display()]));
     let at = ui.window.and_then(|w| w.position).expect("a place");
     assert!(at[0] >= 0.0 && at[0] < 1512.0, "the window was on a display that is gone: it opens on the one that is there, {at:?}");
+}
+
+/// Records written before the zoom flag was dropped (the per-set list and the older single shape) still read, with
+/// the flag ignored; nothing written carries it.
+#[test]
+fn an_older_record_with_a_zoom_flag_reads_and_is_written_without_it() {
+    let old = json!({"size": [2560, 1335], "zoomed": true, "position": [0, 25], "screenMode": "normal"});
+    let record = Record::read(&old, crate::window_place::MIN_SIZE);
+    assert_eq!(record.place, Some(place(2560.0, 1335.0, 0.0, 25.0)), "the frame is kept, the flag ignored");
+    assert!(!record.to_value().to_string().contains("zoom"), "not written back: {}", record.to_value());
+
+    let mut fields = serde_json::Map::new();
+    fields.insert("window".into(), old);
+    window_config::ui_json_from_file(&mut fields);
+    let ui: UiState = serde_json::from_value(Value::Object(fields)).unwrap();
+    assert_eq!(ui.window, Some(place(2560.0, 1335.0, 0.0, 25.0)));
+    assert!(file_of(&ui)["window"].get("zoomed").is_none(), "ui.json's window carries no zoom: {}", file_of(&ui)["window"]);
 }

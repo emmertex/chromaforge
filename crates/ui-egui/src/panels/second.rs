@@ -124,11 +124,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             .with_inner_size(place.map_or([960.0, 640.0], |p| points(p.size)))
             .with_min_inner_size(points(crate::window_place::SECOND_MIN_SIZE))
             .with_visible(false);
-        let b = match place.and_then(|p| p.position) {
+        match place.and_then(|p| p.position) {
             Some(at) => b.with_position(points(at)),
             None => b,
-        };
-        if place.is_some_and(|p| p.zoomed) { b.with_maximized(true) } else { b }
+        }
     });
     // only the title follows the interface while open (language's; a changed title moves nothing)
     builder.title = Some(crate::i18n::tr("{app}: Secondary Display").to_string());
@@ -165,7 +164,7 @@ fn follow(app: &mut LccApp, ctx: &egui::Context) {
     let zoom = ctx.zoom_factor();
     let (now, seen) = ctx.input(|i| (i.time, crate::window_place::Seen::of(i.viewport(), i.content_rect(), zoom)));
     if let Some(place) = host.move_to.take() {
-        for command in crate::window_place::moved_to(place, seen.zoomed, zoom) {
+        for command in crate::window_place::moved_to(place, zoom) {
             ctx.send_viewport_cmd(command);
         }
         host.watch = second_watch();

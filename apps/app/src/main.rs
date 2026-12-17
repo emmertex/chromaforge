@@ -417,30 +417,16 @@ fn config_dir() -> Option<std::path::PathBuf> {
     lcc_engine::config::config_dir()
 }
 
-/// The window at the size it was last used at, zoomed if it was (`window`), or at the usual size
-/// when nothing is remembered, where it was left if that is known (issue #153). A zoomed window is
-/// given the size and place it goes back to.
-///
-/// Windows: a window built maximized could open covering half the screen while
-/// the system took it for maximized, so there (`maximize_later`) it is built at its size and
-/// maximized once it shows ([`lcc_ui_egui::window_place::StartPlace`]).
-fn as_remembered(
-    builder: egui::ViewportBuilder,
-    window: Option<lcc_ui_egui::window_place::WindowPlace>,
-    maximize_later: bool,
-) -> egui::ViewportBuilder {
+/// The window at the frame it was last used at (`window`), or at the usual size when nothing is remembered, where it
+/// was left if that is known (issue #153). Never built maximized: a window that was zoomed was remembered as the
+/// frame it filled.
+fn as_remembered(builder: egui::ViewportBuilder, window: Option<lcc_ui_egui::window_place::WindowPlace>) -> egui::ViewportBuilder {
     let builder = builder.with_inner_size(window.map_or(lcc_ui_egui::window_place::DEFAULT_SIZE, |w| w.size));
-    let builder = match window.and_then(|w| w.position) {
+    match window.and_then(|w| w.position) {
         Some(at) => builder.with_position(at),
         None => builder,
-    };
-    // (only ever asked to zoom: asked not to, macOS un-zooms a window whose size fills the screen
-    // to a size of its own choosing)
-    if window.is_some_and(|w| w.zoomed) && !maximize_later { builder.with_maximized(true) } else { builder }
+    }
 }
-
-/// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
-const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");
 
 /// `<config>/ui.json`, the saved UI state and app settings — `None` when nothing is read or
 /// written: `<PREFIX>_NO_PREFS` (tests, scripts) or no home folder.
@@ -702,7 +688,7 @@ impl PrefsWriter {
             && !app.window_is_fullscreen
             && let Some(place) = self.move_to.take()
         {
-            for command in lcc_ui_egui::window_place::moved_to(place, seen.zoomed, zoom) {
+            for command in lcc_ui_egui::window_place::moved_to(place, zoom) {
                 ctx.send_viewport_cmd(command);
             }
             // its frame is not the new catalog's: what it was seen at starts over
@@ -1855,7 +1841,7 @@ fn run() -> eframe::Result {
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lcc_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
         renderer,
-        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as, MAXIMIZE_LATER)
+        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as)
             .with_min_inner_size(lcc_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
@@ -1991,7 +1977,7 @@ fn run() -> eframe::Result {
                     written: ui_file_bytes(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
-                    start: Some(lcc_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))),
+                    start: Some(lcc_ui_egui::window_place::StartPlace::new()),
                     full_screen_at_start: app.ui.screen_mode.window_fullscreen(),
                     ..Default::default()
                 };
@@ -3002,27 +2988,16 @@ mod tests {
     }
 
     /// Given what the settings remember of the window, when the app's window is built, then it
-    /// opens at that size, zoomed if it was, where the system puts it; with nothing remembered it
-    /// opens at the usual size.
+    /// opens at that frame, never maximized; with nothing remembered it opens at the usual size.
     #[test]
     fn the_window_opens_as_it_was() {
         use lcc_ui_egui::window_place::{DEFAULT_SIZE, WindowPlace};
-        let fresh = as_remembered(egui::ViewportBuilder::default(), None, false);
+        let fresh = as_remembered(egui::ViewportBuilder::default(), None);
         assert_eq!((fresh.inner_size, fresh.position, fresh.maximized), (Some(egui::Vec2::from(DEFAULT_SIZE)), None, None));
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, Some(true)));
-        // Windows: built at its size, maximized once it shows
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), true);
-        assert_eq!((b.inner_size, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None));
-        // (not asked to un-zoom: macOS would then resize a window that fills its screen)
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, None));
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [2560.0, 1335.0], position: None }));
+        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(2560.0, 1335.0)), None, None));
         // where it was left (issue #153)
-        let b = as_remembered(
-            egui::ViewportBuilder::default(),
-            Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: Some([-900.0, 40.0]) }),
-            false,
-        );
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], position: Some([-900.0, 40.0]) }));
         assert_eq!((b.inner_size, b.position), (Some(egui::vec2(1300.0, 800.0)), Some(egui::pos2(-900.0, 40.0))));
     }
 
@@ -3041,7 +3016,7 @@ mod tests {
         writer.save(&app).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(saved["window"].get("size").is_none(), "no frame to remember yet (only the screen mode): {saved}");
-        let window = WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None };
+        let window = WindowPlace { size: [1300.0, 800.0], position: None };
         app.ui.window = Some(window);
         writer.save(&app).unwrap();
         let (restored, warning, _) = load_prefs_at(&path, false);
@@ -3060,11 +3035,11 @@ mod tests {
 
         // resized, and the app quits a moment later: the new size is what is written
         let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-        let rest = Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None });
+        let rest = Some(WindowPlace { size: [1300.0, 800.0], position: None });
         writer.window.note(rest, &Seen { size: Some([1500.0, 900.0]), ..Default::default() }, 0.0);
         writer.window_since = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(400));
         assert!(writer.window_since.is_some());
-        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], zoomed: false, position: None }));
+        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], position: None }));
         assert_eq!(PrefsWriter::default().window_at_exit(rest), rest, "a window that was never seen");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3090,14 +3065,14 @@ mod tests {
         for _ in 0..3 {
             pass(&mut |_| {});
         }
-        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], zoomed: true, position: None });
+        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], position: None });
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert_eq!(app.ui.window, None, "no window, and not yet at rest");
         assert!(asked.is_some_and(|wait| wait <= std::time::Duration::from_secs(1)), "{asked:?}");
         // a second later
         writer.window_since = writer.window_since.and_then(|since| since.checked_sub(std::time::Duration::from_secs(1)));
         pass(&mut |ctx| writer.tick(&mut app, ctx));
-        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }));
+        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], position: None }));
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert!(asked.is_none_or(|wait| wait > std::time::Duration::from_secs(3600)), "at rest and remembered: {asked:?}");
     }
