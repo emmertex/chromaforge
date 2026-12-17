@@ -1156,3 +1156,20 @@ fn settings_import_starts_with_how_an_import_begins() {
         last = r.min.y;
     }
 }
+
+/// The Import tab's columns end at the one maximum width when both are saved wider (a window 1000 wide: 320 each).
+#[test]
+fn the_import_columns_have_one_maximum_width() {
+    for (sources, settings) in [(520.0, 520.0), (520.0, 250.0)] {
+        let mut h = app([1000.0, 800.0], "classic");
+        h.settle(SETTLE);
+        exec(&mut h, "dialog.import", json!({}));
+        h.app.ui.import_sources_width = sources;
+        h.app.ui.import_settings_width = settings;
+        h.settle(SETTLE);
+        let (l, r) =
+            (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+        let (want_l, want_r) = (f32::min(sources, 320.0), f32::min(settings, 320.0));
+        assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {l:?} {r:?}");
+    }
+}

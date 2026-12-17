@@ -136,7 +136,7 @@ impl Module for WebModule {
             return;
         }
         let mut preview_rect = area;
-        let (col_rect, col_max) = crate::panels::side_rect(&mut preview_rect, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+        let (col_rect, col_max) = crate::panels::side_rect(&mut preview_rect, false, app.ui.right_width, crate::state::RIGHT_WIDTH, None);
         ui.painter().rect_filled(col_rect, 0.0, t.chrome);
         ui.painter().vline(col_rect.left(), col_rect.y_range(), egui::Stroke::new(1.0, t.divider));
         preview(ui, app, &st.settings, preview_rect);
